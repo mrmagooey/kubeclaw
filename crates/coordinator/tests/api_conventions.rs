@@ -11,6 +11,9 @@
 
 mod common;
 
+#[path = "api_conventions/seed.rs"]
+mod seed;
+
 use common::activity_world::{self, open_entry, AW};
 use common::approvals_world::{seed_password, PASSWORD};
 use common::delegated_http as dh;
@@ -42,6 +45,21 @@ enum Kind {
     Stream,
 }
 
+/// What a GET route answers, declared on the route (convention 6): the completeness test fails when a GET route without a path
+/// parameter carries none, so a new list cannot be added unpaged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Unmarked,
+    /// `{items, next_cursor}`: `limit`, `cursor`, a keyset walk.
+    Collection,
+    /// A computed report or snapshot of several parts (no `items`).
+    Report,
+    /// One object.
+    Single,
+    /// Server-sent events or NDJSON.
+    Stream,
+}
+
 struct R {
     method: &'static str,
     path: &'static str,
@@ -53,8 +71,9 @@ struct R {
     query: &'static str,
     /// Needs no credential (`POST /v1/session`).
     public: bool,
-    /// A route of cycle A: also checked for paging, timestamp and user-reference shapes, and its valid twin must not be a 400.
+    /// A route of cycle A: also checked for user-reference shapes, and its valid twin must not be a 400.
     cycle_a: bool,
+    shape: Shape,
 }
 
 const fn r(method: &'static str, path: &'static str, who: Who, kind: Kind) -> R {
@@ -67,6 +86,7 @@ const fn r(method: &'static str, path: &'static str, who: Who, kind: Kind) -> R 
         query: "",
         public: false,
         cycle_a: false,
+        shape: Shape::Unmarked,
     }
 }
 
@@ -81,6 +101,22 @@ impl R {
     }
     const fn a(mut self) -> Self {
         self.cycle_a = true;
+        self
+    }
+    const fn collection(mut self) -> Self {
+        self.shape = Shape::Collection;
+        self
+    }
+    const fn report(mut self) -> Self {
+        self.shape = Shape::Report;
+        self
+    }
+    const fn single(mut self) -> Self {
+        self.shape = Shape::Single;
+        self
+    }
+    const fn stream(mut self) -> Self {
+        self.shape = Shape::Stream;
         self
     }
     const fn open(mut self) -> Self {
@@ -141,17 +177,17 @@ fn session_and_users() -> Vec<R> {
             .open()
             .b(r#"{"type":"local","username":"zz","password":"zz"}"#),
         r("DELETE", "/v1/session", Root, Item),
-        r("GET", "/v1/session", Root, Report),
+        r("GET", "/v1/session", Root, Report).single(),
         r("POST", "/v1/password", Root, Item).b(r#"{"current_password":"zz","new_password":"zz"}"#),
-        r("GET", "/v1/audit", Root, GROW),
-        r("GET", "/v1/api-keys", Root, LIST),
+        r("GET", "/v1/audit", Root, GROW).collection(),
+        r("GET", "/v1/api-keys", Root, LIST).collection(),
         r("POST", "/v1/api-keys", Root, Item).b(r#"{"name":"k"}"#),
         r("GET", "/v1/api-keys/:id", Root, Item),
         r("DELETE", "/v1/api-keys/:id", Root, Item),
-        r("GET", "/admin/users", Root, LIST),
+        r("GET", "/admin/users", Root, LIST).collection(),
         r("POST", "/admin/users", Root, Item)
             .b(r#"{"username":"zz-new","password":"a-long-enough-password"}"#),
-        r("GET", "/admin/users/:username", Root, Report),
+        r("GET", "/admin/users/:username", Root, Report).single(),
         r("POST", "/admin/users/:username/password", Root, Item)
             .b(r#"{"password":"a-long-enough-password"}"#),
         r("POST", "/admin/users/:username/disable", Root, Item),
@@ -161,22 +197,22 @@ fn session_and_users() -> Vec<R> {
         r("PUT", "/admin/users/:username/integration", Root, Item)
             .b(r#"{"integration":false}"#)
             .a(),
-        r("GET", "/admin/users/:username/api-keys", Root, LIST),
+        r("GET", "/admin/users/:username/api-keys", Root, LIST).collection(),
         r("POST", "/admin/users/:username/api-keys", Root, Item).b(r#"{"name":"k"}"#),
         r("DELETE", "/admin/users/:username/api-keys", Root, Item).a(),
         r("GET", "/admin/users/:username/api-keys/:id", Root, Item),
         r("DELETE", "/admin/users/:username/api-keys/:id", Root, Item),
-        r("GET", "/admin/registration", Root, Report),
+        r("GET", "/admin/registration", Root, Report).single(),
         r("PUT", "/admin/registration", Root, Item).b(
             r#"{"mode":"closed","allowed_groups":[],"allowed_email_domains":[],"pending_max":0}"#,
         ),
-        r("GET", "/admin/identities", Root, LIST),
+        r("GET", "/admin/identities", Root, LIST).collection(),
         r("POST", "/admin/identities", Root, Item)
             .b(r#"{"provider":"channel:zz","subject":"s","username":"alice"}"#),
         r("GET", "/admin/identities/:provider/:subject", Root, Item),
         r("DELETE", "/admin/identities/:provider/:subject", Root, Item),
         r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"instance":"zz"}"#),
-        r("GET", "/admin/access-grants", Root, LIST).a(),
+        r("GET", "/admin/access-grants", Root, LIST).collection().a(),
         r("POST", "/admin/access-grants", Root, Item)
             .b(GRANT_BODY)
             .a(),
@@ -188,12 +224,12 @@ fn roles_registry_services() -> Vec<R> {
     use Kind::*;
     use Who::*;
     vec![
-        r("GET", "/admin/roles", Root, LIST),
+        r("GET", "/admin/roles", Root, LIST).collection(),
         r("GET", "/admin/roles/:name", Root, Item),
         r("PUT", "/admin/roles/:name", Root, Item)
             .b(r#"{"permissions":[{"verb":"read","resource":"admin:users"}]}"#),
         r("DELETE", "/admin/roles/:name", Root, Item),
-        r("GET", "/admin/bindings", Root, LIST),
+        r("GET", "/admin/bindings", Root, LIST).collection(),
         r("POST", "/admin/bindings", Root, Item)
             .b(r#"{"role":"zz","subject_kind":"user","subject":"alice"}"#),
         r(
@@ -208,11 +244,11 @@ fn roles_registry_services() -> Vec<R> {
             Root,
             Item,
         ),
-        r("GET", "/admin/groups", Root, LIST),
+        r("GET", "/admin/groups", Root, LIST).collection(),
         r("POST", "/admin/groups", Root, Item).b(r#"{"name":"zz"}"#),
         r("GET", "/admin/groups/:name", Root, Item),
         r("DELETE", "/admin/groups/:name", Root, Item),
-        r("GET", "/admin/groups/:name/members", Root, LIST),
+        r("GET", "/admin/groups/:name/members", Root, LIST).collection(),
         r("PUT", "/admin/groups/:name/members/:username", Root, Item),
         r(
             "DELETE",
@@ -220,11 +256,11 @@ fn roles_registry_services() -> Vec<R> {
             Root,
             Item,
         ),
-        r("GET", "/admin/registry/tools", Root, LIST),
+        r("GET", "/admin/registry/tools", Root, LIST).collection(),
         r("PUT", "/admin/registry/tools/:name", Root, Item).b(TOOL_BODY),
         r("GET", "/admin/registry/tools/:name", Root, Item),
         r("DELETE", "/admin/registry/tools/:name", Root, Item),
-        r("GET", "/admin/registry/capabilities", Root, LIST),
+        r("GET", "/admin/registry/capabilities", Root, LIST).collection(),
         r("PUT", "/admin/registry/capabilities/:name", Root, Item).b(CAPABILITY_BODY),
         r("GET", "/admin/registry/capabilities/:name", Root, Item),
         r("DELETE", "/admin/registry/capabilities/:name", Root, Item),
@@ -233,7 +269,7 @@ fn roles_registry_services() -> Vec<R> {
             "/admin/registry/capabilities/:name/tools",
             Root,
             Report,
-        ),
+        ).report(),
         r(
             "POST",
             "/admin/registry/capabilities/:name/service-token",
@@ -248,24 +284,24 @@ fn roles_registry_services() -> Vec<R> {
             Item,
         )
         .b(r#"{"ttl_secs":60}"#),
-        r("GET", "/admin/registry/channels", Root, LIST),
+        r("GET", "/admin/registry/channels", Root, LIST).collection(),
         r("PUT", "/admin/registry/channels/:name", Root, Item).b(CHANNEL_BODY),
         r("GET", "/admin/registry/channels/:name", Root, Item),
         r("DELETE", "/admin/registry/channels/:name", Root, Item),
-        r("GET", "/admin/sandboxes", Root, LIST),
+        r("GET", "/admin/sandboxes", Root, LIST).collection(),
         r("PUT", "/admin/sandboxes/:name", Root, Item).b(SANDBOX_BODY),
         r("GET", "/admin/sandboxes/:name", Root, Item),
         r("DELETE", "/admin/sandboxes/:name", Root, Item),
-        r("GET", "/admin/tool-output-rules", Root, LIST),
+        r("GET", "/admin/tool-output-rules", Root, LIST).collection(),
         r("PUT", "/admin/tool-output-rules/:name", Root, Item).b(RULE_BODY),
         r("GET", "/admin/tool-output-rules/:name", Root, Item),
         r("DELETE", "/admin/tool-output-rules/:name", Root, Item),
-        r("GET", "/admin/secrets", Root, LIST),
+        r("GET", "/admin/secrets", Root, LIST).collection(),
         r("POST", "/admin/secrets", Root, Item).b(r#"{"name":"zz","external_ref":"vault:zz"}"#),
         r("GET", "/admin/secrets/:name", Root, Item),
         r("PUT", "/admin/secrets/:name", Root, Item).b(r#"{"value":"v"}"#),
         r("DELETE", "/admin/secrets/:name", Root, Item),
-        r("GET", "/admin/services", Root, LIST),
+        r("GET", "/admin/services", Root, LIST).collection(),
         r("POST", "/admin/services", Root, Item)
             .b(r#"{"name":"zz","url":"https://example.com","auth":"bearer","secret":"s"}"#),
         r("GET", "/admin/services/:id", Root, Item),
@@ -280,7 +316,7 @@ fn instances_runtime_views() -> Vec<R> {
     use Kind::*;
     use Who::*;
     vec![
-        r("GET", "/admin/channel-instances", Root, LIST),
+        r("GET", "/admin/channel-instances", Root, LIST).collection(),
         r("PUT", "/admin/channel-instances/:id", Root, Item).b(INSTANCE_BODY),
         r("GET", "/admin/channel-instances/:id", Root, Item),
         r("DELETE", "/admin/channel-instances/:id", Root, Item),
@@ -292,26 +328,30 @@ fn instances_runtime_views() -> Vec<R> {
         ),
         r("POST", "/admin/channel-tokens", Root, Item)
             .b(r#"{"channel_type":"zz","workload":"zz","principal":"p"}"#),
-        r("GET", "/admin/schedules", Root, LIST),
+        r("GET", "/admin/schedules", Root, LIST)
+            .q("include_cancelled=true")
+            .collection(),
         r("GET", "/admin/schedules/:id", Root, Item),
         r("DELETE", "/admin/schedules/:id", Root, Item),
-        r("GET", "/admin/tasks", Root, LIST),
+        r("GET", "/admin/tasks", Root, LIST).collection(),
         r("GET", "/admin/tasks/:id", Root, Item),
         r("DELETE", "/admin/tasks/:id", Root, Item),
-        r("GET", "/admin/turns", Root, LIST),
+        r("GET", "/admin/turns", Root, LIST).collection(),
         r("GET", "/admin/turns/:turn_id", Root, Item),
         r("DELETE", "/admin/turns/:turn_id", Root, Item),
-        r("GET", "/admin/agent-profiles", Root, LIST),
+        r("GET", "/admin/agent-profiles", Root, LIST).collection(),
         r("PUT", "/admin/agent-profiles/:name", Root, Item).b(PROFILE_BODY),
         r("GET", "/admin/agent-profiles/:name", Root, Item),
         r("DELETE", "/admin/agent-profiles/:name", Root, Item),
-        r("GET", "/admin/agent-runs", Root, LIST),
+        r("GET", "/admin/agent-runs", Root, LIST).collection(),
         r("GET", "/admin/agent-runs/:id", Root, Item),
-        r("GET", "/admin/approvals", Root, LIST),
+        r("GET", "/admin/approvals", Root, LIST).collection(),
         r("GET", "/admin/approvals/:id", Root, Item),
         r("POST", "/admin/approvals/:id/deny", Root, Item),
-        r("GET", "/admin/audit/authz", Root, GROW),
-        r("GET", "/admin/audit/authz/export", Root, Stream),
+        r("GET", "/admin/audit/authz", Root, GROW)
+            .q("resource=admin:roles")
+            .collection(),
+        r("GET", "/admin/audit/authz/export", Root, Stream).stream(),
     ]
 }
 
@@ -319,33 +359,33 @@ fn usage_conversations_volumes() -> Vec<R> {
     use Kind::*;
     use Who::*;
     vec![
-        r("GET", "/admin/usage", Root, Report),
-        r("GET", "/admin/usage/calls", Root, LIST),
-        r("GET", "/admin/usage/budgets", Root, LIST),
+        r("GET", "/admin/usage", Root, Report).report(),
+        r("GET", "/admin/usage/calls", Root, LIST).collection(),
+        r("GET", "/admin/usage/budgets", Root, LIST).collection(),
         r("PUT", "/admin/usage/budgets", Root, Item)
             .b(r#"{"subject":{"user":"alice"},"metric":"tokens","period":"day","limit":100}"#),
         r("GET", "/admin/usage/budgets/:subject_kind/:subject/:metric/:period", Root, Item),
         r("DELETE", "/admin/usage/budgets/:subject_kind/:subject/:metric/:period", Root, Item),
-        r("GET", "/admin/quota", Root, LIST),
+        r("GET", "/admin/quota", Root, LIST).collection(),
         r("PUT", "/admin/quota", Root, Item)
             .b(r#"{"subject":{"user":"alice"},"kind":"llm_call","capacity":10.0,"refill_per_second":1.0}"#),
         r("GET", "/admin/quota/:subject_kind/:subject/:kind", Root, Item),
         r("DELETE", "/admin/quota/:subject_kind/:subject/:kind", Root, Item),
-        r("GET", "/admin/conversations", Root, LIST),
+        r("GET", "/admin/conversations", Root, LIST).collection(),
         r("GET", "/admin/conversations/:id", Root, Item),
         r("DELETE", "/admin/conversations/:id", Root, Item),
         r("PUT", "/admin/conversations/:id/owner", Root, Item).b(r#"{"username":"alice"}"#),
         r("PUT", "/admin/conversations/:id/hold", Root, Item).b(r#"{"hold":true}"#),
-        r("GET", "/admin/retention/conversations/preview", Root, Report),
-        r("GET", "/admin/volumes", Root, LIST),
-        r("GET", "/admin/volumes/orphans", Root, Report),
+        r("GET", "/admin/retention/conversations/preview", Root, Report).report(),
+        r("GET", "/admin/volumes", Root, LIST).collection(),
+        r("GET", "/admin/volumes/orphans", Root, Report).report(),
         r("PUT", "/admin/volumes/orphans", Root, Item),
         r("DELETE", "/admin/volumes/orphans", Root, Item),
         r("POST", "/admin/volumes/orphans/release", Root, Item).b(r#"{"expected_orphans":0}"#),
         r("GET", "/admin/volumes/:name", Root, Item),
         r("PUT", "/admin/volumes/:name", Root, Item).b(VOLUME_BODY),
         r("DELETE", "/admin/volumes/:name", Root, Item),
-        r("GET", "/admin/volumes/:name/instances", Root, LIST),
+        r("GET", "/admin/volumes/:name/instances", Root, LIST).collection(),
         r("DELETE", "/admin/volumes/:name/instances", Root, Item),
         r("DELETE", "/admin/volumes/:name/instances/:id", Root, Item),
     ]
@@ -355,40 +395,40 @@ fn user_apis_and_delegated() -> Vec<R> {
     use Kind::*;
     use Who::*;
     vec![
-        r("GET", "/v1/access-grants", Alice, LIST).a(),
-        r("GET", "/v1/usage", Alice, Report).a(),
-        r("GET", "/v1/approvals", Alice, LIST),
+        r("GET", "/v1/access-grants", Alice, LIST).collection().a(),
+        r("GET", "/v1/usage", Alice, Report).report().a(),
+        r("GET", "/v1/approvals", Alice, LIST).collection(),
         r("GET", "/v1/approvals/:id", Alice, Item),
         r("POST", "/v1/approvals/:id/decision", Alice, Item).b(DECISION_BODY),
-        r("GET", "/v1/approvals/events", Alice, Stream),
-        r("GET", "/v1/activity/turns", Alice, Report),
+        r("GET", "/v1/approvals/events", Alice, Stream).stream(),
+        r("GET", "/v1/activity/turns", Alice, LIST).collection(),
         r("GET", "/v1/activity/turns/:turn_id", Alice, Item),
-        r("GET", "/v1/activity/events", Alice, Stream),
+        r("GET", "/v1/activity/events", Alice, Stream).stream(),
         r("POST", "/v1/agent-runs", Alice, Item).b(r#"{"profile":"zz","task":"t"}"#),
-        r("GET", "/v1/agent-runs", Alice, LIST),
+        r("GET", "/v1/agent-runs", Alice, LIST).collection(),
         r("GET", "/v1/agent-runs/:id", Alice, Item),
         r("POST", "/v1/agent-runs/:id/cancel", Alice, Item),
         r("DELETE", "/v1/agent-runs/:id", Alice, Item),
         r("POST", "/v1/tool-calls", Alice, Item).b(r#"{"tool":"zz","arguments":{}}"#),
-        r("GET", "/v1/tool-calls", Alice, LIST),
+        r("GET", "/v1/tool-calls", Alice, LIST).collection(),
         r("GET", "/v1/tool-calls/:id", Alice, Item),
         r("POST", "/v1/tool-calls/:id/cancel", Alice, Item),
         r("DELETE", "/v1/tool-calls/:id", Alice, Item),
-        r("GET", "/v1/delegated/users", Bob, LIST).a(),
-        r("GET", "/v1/delegated/usage", Bob, Report)
+        r("GET", "/v1/delegated/users", Bob, LIST).collection().a(),
+        r("GET", "/v1/delegated/usage", Bob, Report).report()
             .q("user=alice")
             .a(),
-        r("GET", "/v1/delegated/approvals", Bob, LIST).a(),
+        r("GET", "/v1/delegated/approvals", Bob, LIST).collection().a(),
         r("GET", "/v1/delegated/approvals/:id", Bob, Item).a(),
         r("POST", "/v1/delegated/approvals/:id/decision", Bob, Item)
             .b(DECISION_BODY)
             .a(),
-        r("GET", "/v1/delegated/approvals/events", Bob, Stream).a(),
-        r("GET", "/v1/delegated/activity/turns", Bob, LIST).a(),
-        r("GET", "/v1/delegated/activity/events", Bob, Stream).a(),
-        r("GET", "/v1/delegated/runs", Bob, LIST).a(),
+        r("GET", "/v1/delegated/approvals/events", Bob, Stream).stream().a(),
+        r("GET", "/v1/delegated/activity/turns", Bob, LIST).collection().a(),
+        r("GET", "/v1/delegated/activity/events", Bob, Stream).stream().a(),
+        r("GET", "/v1/delegated/runs", Bob, LIST).collection().a(),
         r("GET", "/v1/delegated/runs/:id", Bob, Item).a(),
-        r("GET", "/v1/delegated/audit", Bob, GROW).a(),
+        r("GET", "/v1/delegated/audit", Bob, GROW).collection().a(),
     ]
 }
 
@@ -401,6 +441,8 @@ struct World {
     aw: AW,
     root: String,
     base: String,
+    /// How many instants the timestamp check has seen across every response.
+    instants: std::sync::atomic::AtomicUsize,
 }
 
 async fn add(aw: &AW, name: &str) -> String {
@@ -468,7 +510,15 @@ async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
     }
     let root = aw.admin_token.clone();
     let base = format!("http://{}", aw.w.addr);
-    (World { aw, root, base }, turns)
+    (
+        World {
+            aw,
+            root,
+            base,
+            instants: Default::default(),
+        },
+        turns,
+    )
 }
 
 impl World {
@@ -547,8 +597,10 @@ impl World {
         if status >= 400 {
             check_error(&v, status, retry_after.is_some(), &ctx);
         }
+        let instants = check_timestamps(&v, &ctx);
+        self.instants.fetch_add(instants, std::sync::atomic::Ordering::Relaxed);
         if route.cycle_a {
-            check_shapes(&v, &ctx);
+            check_user_refs(&v, &ctx);
         }
         (status, v)
     }
@@ -601,22 +653,68 @@ fn check_error(v: &Value, status: u16, has_retry_after: bool, ctx: &str) {
     );
 }
 
-/// Timestamps are `YYYY-MM-DDTHH:MM:SS.mmmZ`; a user reference is `{id, username, integration}`.
-fn check_shapes(v: &Value, ctx: &str) {
+/// The keys whose value is a document of the caller's, the model's or the operator's own (tool arguments and results, task text,
+/// manifests, stored configuration): convention 9 never touches what is inside them, so the timestamp walk does not enter them.
+const OPEN_VALUES: &[&str] = &[
+    "arguments",
+    "result",
+    "result_content",
+    "result_preview",
+    "task",
+    "task_text",
+    "payload",
+    "config",
+    "args_json_schema",
+    "description",
+    "descriptions",
+    "hook_config",
+    "pins",
+    "resources",
+    "profile_snapshot",
+    "effective_tools",
+    "attachments",
+    "reasons",
+    "source",
+    "rationale",
+    "dump",
+    "tools",
+    "exec",
+    "commands",
+    "manifest",
+];
+
+fn looks_like_instant(s: &str) -> bool {
+    s.len() >= 19
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[10] == b'T'
+        && s[..4].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Every string of the body that looks like an instant is `YYYY-MM-DDTHH:MM:SS.mmmZ` (open values are not entered). Returns the number
+/// of instants seen, so a test can insist that a route had some.
+fn check_timestamps(v: &Value, ctx: &str) -> usize {
     match v {
-        Value::String(s) => {
-            let looks = s.len() >= 19
-                && s.as_bytes()[4] == b'-'
-                && s.as_bytes()[10] == b'T'
-                && s[..4].bytes().all(|b| b.is_ascii_digit());
-            if looks {
-                assert!(
-                    is_canonical_timestamp(s),
-                    "timestamp {s:?} is not RFC 3339 UTC with milliseconds: {ctx}"
-                );
-            }
+        Value::String(s) if looks_like_instant(s) => {
+            assert!(
+                is_canonical_timestamp(s),
+                "timestamp {s:?} is not RFC 3339 UTC with milliseconds: {ctx}"
+            );
+            1
         }
-        Value::Array(a) => a.iter().for_each(|x| check_shapes(x, ctx)),
+        Value::Array(a) => a.iter().map(|x| check_timestamps(x, ctx)).sum(),
+        Value::Object(m) => m
+            .iter()
+            .filter(|(k, _)| !OPEN_VALUES.contains(&k.as_str()))
+            .map(|(_, x)| check_timestamps(x, ctx))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// A user reference is `{id, username, integration}`.
+fn check_user_refs(v: &Value, ctx: &str) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| check_user_refs(x, ctx)),
         Value::Object(m) => {
             for (k, x) in m {
                 if matches!(
@@ -633,11 +731,17 @@ fn check_shapes(v: &Value, ctx: &str) {
                         "`{k}` is not a user reference: {ctx}"
                     );
                 }
-                check_shapes(x, ctx);
+                check_user_refs(x, ctx);
             }
         }
         _ => {}
     }
+}
+
+/// Both shape checks, for a body of the converted routes.
+fn check_shapes(v: &Value, ctx: &str) {
+    check_timestamps(v, ctx);
+    check_user_refs(v, ctx);
 }
 
 fn is_canonical_timestamp(s: &str) -> bool {
@@ -1361,12 +1465,12 @@ fn identities(v: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn every_converted_collection_pages_by_cursor_and_a_limit_one_walk_reaches_every_row() {
-    let (w, _turns) = world().await;
+async fn every_collection_pages_by_cursor_and_a_limit_one_walk_reaches_every_row() {
+    let (w, _held) = world_seeded().await;
     let mut lists = 0;
-    for route in cycle_a() {
+    for route in converted().into_iter().filter(|r| r.shape == Shape::Collection) {
         let Kind::List { stable } = route.kind else {
-            continue;
+            panic!("{} {}: a collection is a List", route.method, route.path);
         };
         lists += 1;
         let ctx = format!("{} {}", route.method, route.path);
@@ -1409,9 +1513,13 @@ async fn every_converted_collection_pages_by_cursor_and_a_limit_one_walk_reaches
         }
         let unique: std::collections::BTreeSet<_> = seen.iter().collect();
         assert_eq!(unique.len(), seen.len(), "{ctx}: a row came twice");
+        let min = seed::MIN_ROWS
+            .iter()
+            .find(|(p, _)| *p == route.path)
+            .map_or(1, |(_, n)| *n);
         assert!(
-            seen.len() >= 3,
-            "{ctx}: the world holds three or more rows, the walk saw {}",
+            seen.len() >= min,
+            "{ctx}: the seeded world holds {min} or more rows, the walk saw {}",
             seen.len()
         );
         if stable {
@@ -1443,7 +1551,7 @@ async fn every_converted_collection_pages_by_cursor_and_a_limit_one_walk_reaches
             "{ctx}"
         );
     }
-    assert!(lists >= 7, "every collection was walked: {lists}");
+    assert!(lists >= 40, "every collection was walked: {lists}");
 }
 
 #[tokio::test]
@@ -1729,4 +1837,211 @@ async fn key_and_session_instants_are_canonical_on_both_key_route_sets() {
     )
     .await;
     assert!(one["revoked_at"].is_string(), "{one}");
+}
+
+/// [`world`] plus the rows of [`seed::seed`]; the second member keeps the live turn slots open.
+async fn world_seeded() -> (World, seed::Held) {
+    let (w, _turns) = world().await;
+    let held = seed::seed(&w).await;
+    (w, held)
+}
+
+#[test]
+fn every_get_route_without_a_path_parameter_is_marked_collection_report_single_or_stream() {
+    let mut collections = 0;
+    for r in converted().iter().filter(|r| r.method == "GET") {
+        if !r.path.contains(':') {
+            assert_ne!(
+                r.shape,
+                Shape::Unmarked,
+                "GET {} must be marked collection(), report(), single() or stream(): a new list cannot be added unpaged",
+                r.path
+            );
+        }
+        match r.shape {
+            Shape::Collection => {
+                collections += 1;
+                assert!(matches!(r.kind, Kind::List { .. }), "{}", r.path);
+            }
+            Shape::Stream => assert_eq!(r.kind, Kind::Stream, "{}", r.path),
+            Shape::Report | Shape::Single | Shape::Unmarked => {
+                assert!(!matches!(r.kind, Kind::List { .. }), "{}: a list is a collection()", r.path)
+            }
+        }
+    }
+    assert!(collections >= 40, "{collections}");
+}
+
+/// The keys of an object that name an instant: `*_at`, `*_until`.
+fn instant_key(k: &str) -> bool {
+    k.ends_with("_at") || k.ends_with("_until")
+}
+
+/// Instants that no seeded row of their collection can carry, with the reason.
+const NEVER_SET: &[(&str, &str)] = &[
+    ("/admin/users", "status_changed_at is always set; `created_at` is null only for pre-migration rows"),
+    ("/v1/delegated/audit", "rows carry only `created_at`"),
+];
+
+/// Convention 9 on every route: every response of every route of the table (reads first, then the writes, each with a valid request)
+/// holds only canonical instants, and every optional instant of every collection is set on at least one seeded row, so the check
+/// really looked at it.
+#[tokio::test]
+async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every_optional_one() {
+    let (w, _held) = world_seeded().await;
+    let routes = converted();
+    let mut unset = Vec::new();
+    for route in routes.iter().filter(|r| r.method == "GET" && r.kind != Kind::Stream) {
+        let (status, v) = w.valid(route, SOME_ID, route.query).await;
+        if route.shape == Shape::Collection {
+            assert_eq!(status, 200, "{}: {v}", route.path);
+            let items = v["items"].as_array().unwrap();
+            let mut keys = std::collections::BTreeSet::new();
+            for i in items {
+                keys.extend(i.as_object().unwrap().keys().filter(|k| instant_key(k)).cloned());
+            }
+            for k in keys {
+                let set = items.iter().any(|i| i[&k].is_string());
+                let excused = NEVER_SET.iter().any(|(p, _)| *p == route.path);
+                if !set && !excused {
+                    unset.push(format!("{} .{k}", route.path));
+                }
+            }
+        }
+    }
+    // Writes after the reads: their answers are bodies too (created objects carry instants; a one-time `expires_at` is RFC 3339).
+    for route in routes.iter().filter(|r| r.method != "GET" && !r.public) {
+        w.valid(route, SOME_ID, route.query).await;
+    }
+    let seen = w.instants.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(seen >= 300, "only {seen} instants were looked at");
+    assert!(unset.is_empty(), "optional instants no seeded row sets (the check never saw them): {unset:?}");
+}
+
+/// The frames of an event stream read for a moment: `(event, data)` pairs.
+async fn sse_frames(w: &World, path: &str, token: &str) -> Vec<(String, Value)> {
+    let mut resp = w
+        .aw
+        .w
+        .http
+        .get(format!("{}{path}", w.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{path}");
+    let (mut text, mut frames) = (String::new(), Vec::new());
+    while let Ok(Ok(Some(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(1500), resp.chunk()).await {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    for block in text.split("\n\n") {
+        let (mut event, mut data) = (String::new(), String::new());
+        for line in block.lines() {
+            if let Some(e) = line.strip_prefix("event:") {
+                event = e.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data.push_str(d.trim());
+            }
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+            frames.push((event, v));
+        }
+    }
+    frames
+}
+
+/// Convention 9 on the SSE frames of the approvals and activity streams (owner and delegated) and on the NDJSON audit export.
+#[tokio::test]
+async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
+    let (w, _held) = world_seeded().await;
+    let (alice, bob) = (w.token(Who::Alice).to_string(), w.token(Who::Bob).to_string());
+    for (path, token) in [
+        ("/v1/approvals/events", &alice),
+        ("/v1/activity/events", &alice),
+        ("/v1/delegated/approvals/events", &bob),
+        ("/v1/delegated/activity/events", &bob),
+    ] {
+        let frames = sse_frames(&w, path, token).await;
+        assert!(!frames.is_empty(), "{path}: no frame within the wait");
+        let seen: usize = frames.iter().map(|(_, d)| check_timestamps(d, path)).sum();
+        assert!(seen >= 1, "{path}: the frames held no instant ({} frames)", frames.len());
+    }
+    // The NDJSON export: one JSON object per line, each row's `created_at` canonical.
+    let resp = w
+        .aw
+        .w
+        .http
+        .get(format!("{}/admin/audit/authz/export", w.base))
+        .bearer_auth(w.token(Who::Root))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
+    assert!(rows.len() >= 3, "{} rows", rows.len());
+    let seen: usize = rows.iter().map(|r| check_timestamps(r, "export")).sum();
+    assert_eq!(seen, rows.len(), "every export row has exactly its `created_at`");
+}
+
+/// Convention 7: the old filter names are gone everywhere (`unknown_parameter`, naming the parameter), and an unknown `user` is
+/// `404` naming `user` on every route that takes it.
+#[tokio::test]
+async fn the_filter_vocabulary_is_one_and_an_unknown_user_is_404_on_every_route_that_takes_one() {
+    let (w, _held) = world_seeded().await;
+    let mut taking_user = Vec::new();
+    for route in converted().iter().filter(|r| r.method == "GET" && !r.public) {
+        for old in ["principal", "owner", "instance", "state", "from", "to", "created_after", "username"] {
+            let q = if route.query.is_empty() { format!("{old}=alice") } else { format!("{}&{old}=alice", route.query) };
+            let (status, v) = w.valid(route, SOME_ID, &q).await;
+            assert_eq!(
+                (status, code_of(&v)),
+                (400, ("unknown_parameter", Some(old))),
+                "GET {} takes `{old}`",
+                route.path
+            );
+        }
+        if route.kind == Kind::Stream {
+            continue;
+        }
+        // A route whose own query already names a `user` (a delegated report needs one) is asked with the unknown one in its place.
+        let with = |user: &str| match (route.query.is_empty(), route.query.contains("user=")) {
+            (true, _) => format!("user={user}"),
+            (false, true) => route.query.replace("user=alice", &format!("user={user}")),
+            (false, false) => format!("{}&user={user}", route.query),
+        };
+        let (status, v) = w.valid(route, SOME_ID, &with("alice")).await;
+        if code_of(&v).0 == "unknown_parameter" {
+            continue;
+        }
+        taking_user.push(route.path);
+        let q = with("no-such-user");
+        let (status2, v2) = w.valid(route, SOME_ID, &q).await;
+        assert_eq!(
+            (status2, code_of(&v2)),
+            (404, ("not_found", Some("user"))),
+            "GET {} with an unknown user (the known one answered {status})",
+            route.path
+        );
+    }
+    for expected in [
+        "/admin/users/:username/api-keys",
+        "/admin/agent-runs",
+        "/admin/approvals",
+        "/admin/audit/authz",
+        "/admin/conversations",
+        "/admin/schedules",
+        "/admin/services",
+        "/admin/tasks",
+        "/admin/turns",
+        "/admin/usage",
+        "/admin/usage/calls",
+        "/v1/delegated/approvals",
+        "/v1/delegated/audit",
+        "/v1/delegated/runs",
+    ] {
+        if expected != "/admin/users/:username/api-keys" {
+            assert!(taking_user.contains(&expected), "{expected} takes `user`: {taking_user:?}");
+        }
+    }
 }
