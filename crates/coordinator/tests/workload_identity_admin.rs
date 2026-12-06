@@ -996,8 +996,6 @@ async fn a_workload_put_warns_for_each_declared_credential_the_principal_is_not_
 /// Delegates `authorize` to the real engine (so the admin's own grant check passes) but fails `effective_grants`.
 struct FailingEffectiveGrants {
     inner: SqlPolicyEngine,
-    /// Off until the test has logged in: the login's session object (`POST /v1/session`) reads the effective grants too.
-    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -1005,30 +1003,23 @@ impl PolicyEngine for FailingEffectiveGrants {
     async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
         self.inner.authorize(req).await
     }
-    async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet> {
-        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
-            return self.inner.effective_grants(principal).await;
-        }
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
         anyhow::bail!("simulated effective_grants failure")
     }
 }
 
 #[tokio::test]
 async fn a_failure_to_read_the_grants_downgrades_to_no_warning_and_the_put_still_succeeds() {
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let armed_in = armed.clone();
-    let e = env_with(async move {
+    let e = env_with(async {
         let (pool, g) = kubeclaw_test_support::fresh_db().await;
         let policy = Arc::new(FailingEffectiveGrants {
             inner: SqlPolicyEngine::new(pool.clone()),
-            armed: armed_in,
         });
         let addr =
             spawn_admin_server_with_policy(pool.clone(), policy, catalog_of(&ids_named(1))).await;
         (addr, pool, g)
     })
     .await;
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut m = ext("docs_index");
     m["credentials"] = json!(["c00"]);
     assert_eq!(

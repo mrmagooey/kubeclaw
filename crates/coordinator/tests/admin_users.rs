@@ -112,8 +112,6 @@ async fn spawn_admin_server_with_policy(
 /// untouched by delegating the whole call.
 struct FailingEffectiveGrants {
     inner: SqlPolicyEngine,
-    /// Off until the test has logged in: the login's session object (`POST /v1/session`) reads the effective grants too.
-    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -122,10 +120,7 @@ impl PolicyEngine for FailingEffectiveGrants {
         self.inner.authorize(req).await
     }
 
-    async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet> {
-        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
-            return self.inner.effective_grants(principal).await;
-        }
+    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
         anyhow::bail!("simulated effective_grants failure")
     }
 }
@@ -745,10 +740,8 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_passwor
 
     let before_hash = password_hash_of(&pool, "broken-grants-target").await;
 
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
         inner: SqlPolicyEngine::new(pool.clone()),
-        armed: armed.clone(),
     });
     let addr =
         spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
@@ -761,7 +754,6 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_passwor
     )
     .await;
 
-    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let sp_resp = client
         .post(format!(
             "http://{addr}/admin/users/broken-grants-target/password"

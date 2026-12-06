@@ -80,6 +80,27 @@ struct Switches {
     agent_run_api: bool,
     activity_off: bool,
     oidc: bool,
+    /// The policy engine fails `effective_grants` (and delegates `authorize`).
+    broken_grants: bool,
+}
+
+/// Delegates `authorize` to the real engine but cannot read effective grants.
+struct FailingEffectiveGrants(SqlPolicyEngine);
+
+#[async_trait::async_trait]
+impl PolicyEngine for FailingEffectiveGrants {
+    async fn authorize(
+        &self,
+        req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Decision> {
+        self.0.authorize(req).await
+    }
+    async fn effective_grants(
+        &self,
+        _principal: PrincipalId,
+    ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        anyhow::bail!("simulated effective_grants failure")
+    }
 }
 
 async fn env_with(sw: Switches) -> Env {
@@ -96,9 +117,14 @@ async fn env_with(sw: Switches) -> Env {
             ..Default::default()
         }));
     }
+    let policy: Arc<dyn PolicyEngine> = if sw.broken_grants {
+        Arc::new(FailingEffectiveGrants(SqlPolicyEngine::new(pool.clone())))
+    } else {
+        Arc::new(SqlPolicyEngine::new(pool.clone()))
+    };
     let state = AdminState::new(
         auth,
-        Arc::new(SqlPolicyEngine::new(pool.clone())),
+        policy,
         pool.clone(),
         Arc::new(Catalog::default()),
         Arc::new(ConnectionRegistry::new()),
@@ -194,6 +220,26 @@ impl Env {
         (s, v)
     }
 
+    /// Logs in until the limiter's backoff has passed (the answer is no longer `429`): polls with a generous deadline instead of sleeping
+    /// for the backoff, which this loaded host can stretch. Returns the final status.
+    async fn login_eventually(&self, username: &str, password: &str) -> u16 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let r = self.login_raw(username, password).await;
+            let status = r.status().as_u16();
+            if status != 429 || std::time::Instant::now() > deadline {
+                return status;
+            }
+            let wait = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1);
+            tokio::time::sleep(std::time::Duration::from_millis(250 * wait.clamp(1, 4))).await;
+        }
+    }
+
     /// A key of the caller through `/v1/api-keys`; `(id, plaintext)`.
     async fn own_key(&self, session: &str, body: Value) -> (String, String) {
         let (s, v) = self
@@ -235,6 +281,19 @@ async fn login_answers_201_with_the_token_and_the_session_object_that_get_descri
     );
     assert!(Uuid::parse_str(user["id"].as_str().unwrap()).is_ok());
     assert_eq!(got["credential"]["kind"], "session");
+    // `credential` has the same keys for every kind; a session leaves the key's own ones `null`.
+    assert_eq!(
+        got["credential"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["approvals", "created_at", "id", "kind", "name", "tools"].into()
+    );
+    for k in ["id", "name", "approvals", "tools"] {
+        assert!(got["credential"][k].is_null(), "{k}");
+    }
     assert!(got["credential"]["created_at"]
         .as_str()
         .unwrap()
@@ -276,7 +335,12 @@ async fn logout_is_204_and_not_repeatable_the_second_call_is_401() {
     let t2 = e.login("alice", PW).await;
     let (_, key) = e.own_key(&t2, json!({"name": "k"})).await;
     let (s, v) = e.send(Method::DELETE, "/v1/session", &key, None).await;
-    assert_eq!((s, code(&v)), (400, "not_a_session"));
+    assert_eq!((s, code(&v)), (403, "session_required"));
+    assert_eq!(
+        e.get("/v1/session", &key).await.0,
+        200,
+        "the refused logout leaves the key alone"
+    );
 }
 
 #[tokio::test]
@@ -348,8 +412,18 @@ async fn an_api_key_is_described_with_its_own_credential_and_every_kind_works() 
         v["permissions"],
         json!([{"resource": "tool:echo", "verb": "invoke"}])
     );
+    assert_eq!(v["is_operator"], json!(false));
+    assert_eq!(
+        c.as_object().unwrap().len(),
+        6,
+        "a key's credential has the same six keys as a session's"
+    );
 
     let (_, v) = e.get("/v1/session", &approvals).await;
+    assert!(
+        v["permissions"].is_array() && v["is_operator"].is_boolean(),
+        "an approvals key keeps the full view: {v}"
+    );
     assert_eq!(
         (
             v["credential"]["approvals"].clone(),
@@ -367,6 +441,15 @@ async fn an_api_key_is_described_with_its_own_credential_and_every_kind_works() 
         ),
         (Some(scoped_id.as_str()), json!(["echo", "other"]))
     );
+    // A tool-scoped key gets the restricted view: no `permissions`, no `is_operator`; everything else is there.
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["credential", "expires_at", "features", "user", "version"],
+        "{v}"
+    );
+    assert_eq!(v["credential"].as_object().unwrap().len(), 6);
 
     // A revoked key describes nothing.
     assert_eq!(
@@ -555,6 +638,7 @@ async fn features_follow_the_switches_of_the_coordinator() {
         agent_run_api: true,
         activity_off: true,
         oidc: true,
+        broken_grants: false,
     })
     .await;
     seed_user(&on.pool, "alice", Some(PW)).await;
@@ -851,10 +935,10 @@ async fn the_password_rules_are_the_operators_and_a_refused_change_changes_nothi
         .await;
     assert_eq!(
         (st, code(&v), v["field"].clone()),
-        (400, "invalid_password", json!("password")),
+        (400, "invalid_password", json!("new_password")),
         "{v}"
     );
-    // The operator's route says the same.
+    // The operator's route says the same code, on its own field (`password`).
     let root = seed_user(&e.pool, "root", Some(PW)).await;
     role(&e.pool, "user", &root.to_string(), &[("admin", "admin:*")]).await;
     let r = e.login("root", PW).await;
@@ -866,7 +950,10 @@ async fn the_password_rules_are_the_operators_and_a_refused_change_changes_nothi
             Some(json!({"password": "short"})),
         )
         .await;
-    assert_eq!((st, code(&ov)), (400, code(&v)));
+    assert_eq!(
+        (st, code(&ov), ov["field"].clone()),
+        (400, code(&v), json!("password"))
+    );
     assert_eq!(
         e.get("/v1/session", &s).await.0,
         200,
@@ -954,13 +1041,169 @@ async fn a_wrong_current_password_is_403_and_counts_against_the_login_throttle()
         "the same counter backs login off"
     );
     // Nothing was changed: the old password still works once the backoff has passed.
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    assert_eq!(e.login_raw("alice", PW).await.status(), 201);
+    assert_eq!(e.login_eventually("alice", PW).await, 201);
     // The wrong attempts are in the user's own audit as denials.
     let (_, a) = e
         .get("/v1/audit?verdict=deny&resource=user:alice", &s)
         .await;
     assert_eq!(a["items"].as_array().unwrap().len(), 5, "{a}");
+}
+
+/// The new password names `new_password` when it is refused, an unchanged one is `password_unchanged`, and both passwords are capped.
+#[tokio::test]
+async fn an_unchanged_or_over_long_password_is_refused_with_its_field() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", Some(PW)).await;
+    let s = e.login("alice", PW).await;
+    let long = "x".repeat(1025);
+    let change = |cur: String, new: String| json!({"current_password": cur, "new_password": new});
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(change(PW.into(), PW.into())),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v), v["field"].clone()),
+        (400, "password_unchanged", json!("new_password")),
+        "{v}"
+    );
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(change(PW.into(), long.clone())),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v), v["field"].clone()),
+        (400, "invalid_password", json!("new_password")),
+        "{v}"
+    );
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(change(long.clone(), "another good password".into())),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v), v["field"].clone()),
+        (400, "invalid_password", json!("current_password")),
+        "{v}"
+    );
+    // The cap itself (1024 bytes) is accepted by the rule, the operator's route refuses one byte more.
+    let root = seed_user(&e.pool, "root", Some(PW)).await;
+    role(&e.pool, "user", &root.to_string(), &[("admin", "admin:*")]).await;
+    let r = e.login("root", PW).await;
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/alice/password",
+            &r,
+            Some(json!({"password": long})),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v), v["field"].clone()),
+        (400, "invalid_password", json!("password")),
+        "{v}"
+    );
+    assert_eq!(e.get("/v1/session", &s).await.0, 200, "nothing was changed");
+}
+
+/// An over-long password is a failed login: the bodiless `401`, counted by the limiter (five of them throttle the next, correct one).
+#[tokio::test]
+async fn an_over_long_login_password_is_a_counted_bodiless_401() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", Some(PW)).await;
+    let long = "x".repeat(100_000);
+    for _ in 0..5 {
+        let r = e.login_raw("alice", &long).await;
+        assert_eq!(r.status(), 401);
+        assert!(r.bytes().await.unwrap().is_empty());
+    }
+    assert_eq!(e.login_raw("alice", PW).await.status(), 429);
+    assert_eq!(e.login_eventually("alice", PW).await, 201);
+}
+
+/// Two concurrent changes with the same current password: exactly one wins. The loser either lost the compare-and-swap (`409
+/// password_changed`) or verified after the winner committed (`403 wrong_password`, or `401` once the winner's stamp ended its session).
+#[tokio::test]
+async fn two_concurrent_password_changes_never_both_succeed() {
+    let e = env().await;
+    seed_user(&e.pool, "alice", Some(PW)).await;
+    let s = e.login("alice", PW).await;
+    let (a, b) = ("first brand new password", "second brand new password");
+    let body = |n: &str| Some(json!({"current_password": PW, "new_password": n}));
+    let ((sa, va, _), (sb, vb, _)) = tokio::join!(
+        e.call(Method::POST, "/v1/password", Some(&s), body(a)),
+        e.call(Method::POST, "/v1/password", Some(&s), body(b)),
+    );
+    let outcomes = [(sa, code(&va).to_string()), (sb, code(&vb).to_string())];
+    assert_eq!(
+        outcomes.iter().filter(|(st, _)| *st == 204).count(),
+        1,
+        "exactly one change succeeds: {outcomes:?}"
+    );
+    let loser = outcomes.iter().find(|(st, _)| *st != 204).unwrap();
+    assert!(
+        matches!(
+            (loser.0, loser.1.as_str()),
+            (409, "password_changed") | (403, "wrong_password") | (401, _)
+        ),
+        "{outcomes:?}"
+    );
+    // Whichever won, exactly its password logs in, and the old one does not.
+    assert_eq!(e.login_raw("alice", PW).await.status(), 401);
+    let winner = if sa == 204 { a } else { b };
+    assert_eq!(e.login_raw("alice", winner).await.status(), 201);
+}
+
+/// The login does not depend on the session object: with a policy engine that cannot read grants an operator still logs in
+/// (`201 {token, session: null}`), `GET /v1/session` answers the `500` itself, and the routes that need the grants fail closed.
+#[tokio::test]
+async fn a_login_survives_a_broken_grant_read_and_the_guarded_routes_fail_closed() {
+    let e = env_with(Switches {
+        broken_grants: true,
+        ..Default::default()
+    })
+    .await;
+    let root = seed_user(&e.pool, "root", Some(PW)).await;
+    role(&e.pool, "user", &root.to_string(), &[("admin", "admin:*")]).await;
+    seed_user(&e.pool, "bob", Some(PW)).await;
+    let r = e.login_raw("root", PW).await;
+    assert_eq!(r.status(), 201);
+    let login: Value = r.json().await.unwrap();
+    assert!(login["session"].is_null(), "{login}");
+    let token = login["token"].as_str().unwrap();
+    let (st, v) = e.get("/v1/session", token).await;
+    assert_eq!((st, code(&v)), (500, "internal_error"), "{v}");
+    // The escalation guard needs the caller's grants: it fails closed and writes nothing.
+    let before: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = 'bob'"#)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/bob/password",
+            token,
+            Some(json!({"password": "a brand new password"})),
+        )
+        .await;
+    assert_eq!((st, code(&v)), (500, "internal_error"), "{v}");
+    let after: String =
+        sqlx::query_scalar(r#"SELECT password_hash FROM "user" WHERE username = 'bob'"#)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(before, after);
 }
 
 // ---------------------------------------------------------------------------------------------------------- own audit
