@@ -101,13 +101,17 @@ pub async fn get_schedule_route(
     AdminPath(id): AdminPath<uuid::Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let id = ScheduleId(id);
-    let row = schedule::get_schedule_admin(&state.pool, id)
-        .await
-        .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no schedule with id `{}`", id.0)))?;
+    let row = load_schedule(&state, ScheduleId(id)).await?;
     let users = users_of(&state, std::slice::from_ref(&row)).await?;
     Ok(Json(schedule_json(&row, &users)))
+}
+
+/// The schedule row of `id` (the loader of the read and of the cancel's answer): 404 when unknown.
+async fn load_schedule(state: &AdminState, id: ScheduleId) -> Result<ScheduleSummary, AdminError> {
+    schedule::get_schedule_admin(&state.pool, id)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(|| AdminError::not_found(format!("no schedule with id `{}`", id.0)))
 }
 
 /// The owners and cancelling users of `rows`, in one lookup.
@@ -147,11 +151,11 @@ pub async fn cancel_schedule_route(
         admin = %principal.0, kind = "schedule", name = %id.0, action = "cancel",
         outcome = outcome_str, "admin schedule cancel"
     );
-    get_schedule_route(
-        State(state),
-        Authed { principal, credential: super::Credential::Session },
-        AdminPath(id.0),
-        StrictQuery(NoParams {}),
-    )
-    .await
+    // The cancel has taken effect: a failed user lookup falls back to unresolved references instead of an error answer.
+    let row = load_schedule(&state, id).await?;
+    let ids = std::iter::once(row.principal.0)
+        .chain(row.cancelled_by.as_deref().and_then(super::userref::actor_user))
+        .collect();
+    let users = UserRefs::load_after_effect(&state.pool, ids).await;
+    Ok(Json(schedule_json(&row, &users)))
 }

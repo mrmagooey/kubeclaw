@@ -197,7 +197,7 @@ pub async fn create_service_route(
         position: serde_json::to_value(&position).map_err(|_| internal())?,
         shared_secret: body.secret.clone(),
         status: ServiceStatus::Active,
-        origin_channel_instance: None,
+        origin_instance: None,
         origin_conversation: None,
         created_by: format!("admin:{}", principal.0),
     };
