@@ -930,7 +930,7 @@ enum AgentRunAction {
     List {
         /// Filter to one user by username. Unknown username -> 404.
         #[arg(long)]
-        principal: Option<String>,
+        user: Option<String>,
         /// Filter to one conversation id (UUID).
         #[arg(long)]
         conversation: Option<String>,
@@ -973,7 +973,7 @@ enum RunAction {
         task_file: Option<String>,
         /// The run's deadline in seconds (30 to 86400; the profile's default when absent).
         #[arg(long)]
-        deadline_seconds: Option<u64>,
+        deadline_secs: Option<u64>,
         /// Let a tool that needs approval park the run for a decision on `/v1/approvals` (otherwise such tools are not offered).
         #[arg(long)]
         approvals: bool,
@@ -986,7 +986,7 @@ enum RunAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List your runs, newest first, as one page `{items, next_cursor}` (`--limit`, `--cursor` page through it).
+    /// List your runs, newest first, as one JSON array (every page is followed; the global `--limit` caps the rows).
     List {
         /// pending | running | waiting | completed | max_iterations | context_exhausted | timed_out | cancelled | failed
         #[arg(long)]
@@ -994,9 +994,6 @@ enum RunAction {
         /// Filter to one profile name.
         #[arg(long)]
         profile: Option<String>,
-        /// The `next_cursor` of the previous page.
-        #[arg(long)]
-        cursor: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1051,7 +1048,7 @@ enum ToolCallAction {
         arguments: String,
         /// The call's deadline in seconds (30 to 86400; 300 when absent).
         #[arg(long)]
-        deadline_seconds: Option<u64>,
+        deadline_secs: Option<u64>,
         /// Let a tool that needs approval park the call for a decision on `/v1/approvals` (otherwise such a tool is not available).
         #[arg(long)]
         approvals: bool,
@@ -1064,12 +1061,10 @@ enum ToolCallAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List your calls, newest first (`--limit` pages; `--cursor` continues).
+    /// List your calls, newest first, as one JSON array (every page is followed; the global `--limit` caps the rows).
     List {
         #[arg(long)]
         status: Option<String>,
-        #[arg(long)]
-        cursor: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1095,13 +1090,13 @@ enum ToolCallAction {
     },
 }
 
-/// The `POST /v1/tool-calls` body: `deadline_seconds` and `approvals` only when given. `arguments` must be a JSON object.
-fn tool_call_start_body(tool: &str, arguments: &str, deadline_seconds: Option<u64>, approvals: bool) -> anyhow::Result<serde_json::Value> {
+/// The `POST /v1/tool-calls` body: `deadline_secs` and `approvals` only when given. `arguments` must be a JSON object.
+fn tool_call_start_body(tool: &str, arguments: &str, deadline_secs: Option<u64>, approvals: bool) -> anyhow::Result<serde_json::Value> {
     let arguments: serde_json::Value = serde_json::from_str(arguments).context("--arguments is not JSON")?;
     anyhow::ensure!(arguments.is_object(), "--arguments must be a JSON object");
     let mut body = serde_json::json!({"tool": tool, "arguments": arguments});
-    if let Some(d) = deadline_seconds {
-        body["deadline_seconds"] = serde_json::json!(d);
+    if let Some(d) = deadline_secs {
+        body["deadline_secs"] = serde_json::json!(d);
     }
     if approvals {
         body["approvals"] = serde_json::json!(true);
@@ -1202,10 +1197,10 @@ enum UsageAction {
     Report {
         /// First UTC day, YYYY-MM-DD (inclusive).
         #[arg(long)]
-        from: Option<String>,
+        from_date: Option<String>,
         /// Last UTC day, YYYY-MM-DD (inclusive); the span is at most 400 days.
         #[arg(long)]
-        to: Option<String>,
+        to_date: Option<String>,
         #[arg(long, value_enum, default_value = "user")]
         group_by: UsageGroupBy,
         /// Only this user (username or id).
@@ -1234,10 +1229,10 @@ enum UsageAction {
     Calls {
         /// RFC 3339 timestamp; calls at or after it.
         #[arg(long)]
-        from: Option<String>,
+        since: Option<String>,
         /// RFC 3339 timestamp; calls before it.
         #[arg(long)]
-        to: Option<String>,
+        until: Option<String>,
         #[arg(long)]
         user: Option<String>,
         #[arg(long)]
@@ -1712,7 +1707,7 @@ enum IdentityAction {
         #[arg(long)]
         needs_relink: bool,
         #[arg(long)]
-        instance: Option<String>,
+        channel_instance: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1736,11 +1731,11 @@ enum IdentityAction {
     },
 }
 
-/// `GET /admin/identities[?needs_relink=true][&instance=..]`; without `--needs-relink` every link is listed.
+/// `GET /admin/identities[?needs_relink=true][&channel_instance=..]`; without `--needs-relink` every link is listed.
 fn identity_list_url(
     base: &str,
     needs_relink: bool,
-    instance: Option<&str>,
+    channel_instance: Option<&str>,
 ) -> anyhow::Result<reqwest::Url> {
     let mut url = admin_url(base, &["identities"])?;
     {
@@ -1748,8 +1743,8 @@ fn identity_list_url(
         if needs_relink {
             q.append_pair("needs_relink", "true");
         }
-        if let Some(i) = instance {
-            q.append_pair("instance", i);
+        if let Some(i) = channel_instance {
+            q.append_pair("channel_instance", i);
         }
     }
     Ok(url)
@@ -1835,7 +1830,7 @@ enum ApprovalAction {
         user: Option<String>,
         /// pending | approved | denied | expired | cancelled
         #[arg(long)]
-        state: Option<String>,
+        status: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1864,9 +1859,9 @@ enum ConversationAction {
     /// List conversations. Requires `read admin:conversations`. The global `--limit` caps the rows.
     Ls {
         #[arg(long)]
-        instance: Option<String>,
+        channel_instance: Option<String>,
         #[arg(long, conflicts_with = "unowned")]
-        owner: Option<String>,
+        user: Option<String>,
         /// Only shared (NULL-owner) conversations, i.e. legacy ones an operator can bind with `set-owner`.
         #[arg(long)]
         unowned: bool,
@@ -1908,10 +1903,10 @@ enum ConversationAction {
     },
 }
 
-/// The `conversation ls` query string (no leading `?`); `--unowned` is `owner=none`.
+/// The `conversation ls` query string (no leading `?`); `--unowned` is `unowned=true`.
 fn conversation_ls_query(
-    instance: Option<&str>,
-    owner: Option<&str>,
+    channel_instance: Option<&str>,
+    user: Option<&str>,
     unowned: bool,
     conversation_ref: Option<&str>,
     limit: Option<u32>,
@@ -1919,13 +1914,13 @@ fn conversation_ls_query(
     use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
     let enc = |v: &str| utf8_percent_encode(v, NON_ALPHANUMERIC).to_string();
     let mut parts: Vec<String> = Vec::new();
-    if let Some(i) = instance {
-        parts.push(format!("instance={}", enc(i)));
+    if let Some(i) = channel_instance {
+        parts.push(format!("channel_instance={}", enc(i)));
     }
     if unowned {
-        parts.push("owner=none".into());
-    } else if let Some(o) = owner {
-        parts.push(format!("owner={}", enc(o)));
+        parts.push("unowned=true".into());
+    } else if let Some(o) = user {
+        parts.push(format!("user={}", enc(o)));
     }
     if let Some(r) = conversation_ref {
         parts.push(format!("ref={}", enc(r)));
@@ -2086,9 +2081,12 @@ enum UsersAction {
         /// active, disabled or pending.
         #[arg(long)]
         status: Option<String>,
-        /// RFC 3339; only users created strictly after it (users from before the upgrade have no creation time and never match).
+        /// RFC 3339; only users created at or after it (users from before the upgrade have no creation time and never match).
         #[arg(long)]
-        created_after: Option<String>,
+        since: Option<String>,
+        /// RFC 3339; only users created before it.
+        #[arg(long)]
+        until: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -2252,16 +2250,16 @@ fn v1_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
-/// The `POST /v1/agent-runs` body: `deadline_seconds` and `approvals` only when given.
+/// The `POST /v1/agent-runs` body: `deadline_secs` and `approvals` only when given.
 fn run_start_body(
     profile: &str,
     task: &str,
-    deadline_seconds: Option<u64>,
+    deadline_secs: Option<u64>,
     approvals: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({"profile": profile, "task": task});
-    if let Some(d) = deadline_seconds {
-        body["deadline_seconds"] = serde_json::json!(d);
+    if let Some(d) = deadline_secs {
+        body["deadline_secs"] = serde_json::json!(d);
     }
     if approvals {
         body["approvals"] = serde_json::json!(true);
@@ -2762,8 +2760,8 @@ fn render_usage_report(body: &serde_json::Value) -> String {
     );
     format!(
         "{} to {}\n{table}",
-        clean(body["from"].as_str().unwrap_or("?")),
-        clean(body["to"].as_str().unwrap_or("?"))
+        clean(body["from_date"].as_str().unwrap_or("?")),
+        clean(body["to_date"].as_str().unwrap_or("?"))
     )
 }
 
@@ -3453,14 +3451,14 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
             profile,
             task,
             task_file,
-            deadline_seconds,
+            deadline_secs,
             approvals,
             idempotency_key,
             wait,
             token: TokenArg { token },
         } => {
             let task = run_task_text(task, task_file)?;
-            let body = run_start_body(&profile, &task, deadline_seconds, approvals);
+            let body = run_start_body(&profile, &task, deadline_secs, approvals);
             let (_, mut view) = run_request(
                 client,
                 reqwest::Method::POST,
@@ -3483,23 +3481,19 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
         RunAction::List {
             status,
             profile,
-            cursor,
             token: TokenArg { token },
         } => {
             let mut url = v1_url(base, &["agent-runs"])?;
             {
                 let mut q = url.query_pairs_mut();
-                for (k, v) in [("status", &status), ("profile", &profile), ("cursor", &cursor)] {
+                for (k, v) in [("status", &status), ("profile", &profile)] {
                     if let Some(v) = v {
                         q.append_pair(k, v);
                     }
                 }
-                if let Some(limit) = limit {
-                    q.append_pair("limit", &limit.to_string());
-                }
             }
-            let (_, page) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
-            println!("{}", render_manifest_json(&page));
+            let all = list_all(client, url, &token, limit, rbac_error_message).await?;
+            println!("{}", render_manifest_json(&all));
         }
         RunAction::Get { id, wait, token: TokenArg { token } } => {
             let url = run_get_url(base, &id, wait.unwrap_or(0))?;
@@ -3544,8 +3538,8 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
 /// The `tool-call` commands (`/v1/tool-calls`): each prints the JSON view of the call.
 async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: ToolCallAction) -> anyhow::Result<()> {
     match action {
-        ToolCallAction::Start { tool, arguments, deadline_seconds, approvals, idempotency_key, wait, token: TokenArg { token } } => {
-            let body = tool_call_start_body(&tool, &arguments, deadline_seconds, approvals)?;
+        ToolCallAction::Start { tool, arguments, deadline_secs, approvals, idempotency_key, wait, token: TokenArg { token } } => {
+            let body = tool_call_start_body(&tool, &arguments, deadline_secs, approvals)?;
             let (_, mut view) =
                 run_request(client, reqwest::Method::POST, v1_url(base, &["tool-calls"])?, &token, Some(&body), idempotency_key.as_deref()).await?;
             if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
@@ -3557,21 +3551,13 @@ async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u
             }
             println!("{}", render_manifest_json(&view));
         }
-        ToolCallAction::List { status, cursor, token: TokenArg { token } } => {
+        ToolCallAction::List { status, token: TokenArg { token } } => {
             let mut url = v1_url(base, &["tool-calls"])?;
-            {
-                let mut q = url.query_pairs_mut();
-                for (k, v) in [("status", &status), ("cursor", &cursor)] {
-                    if let Some(v) = v {
-                        q.append_pair(k, v);
-                    }
-                }
-                if let Some(limit) = limit {
-                    q.append_pair("limit", &limit.to_string());
-                }
+            if let Some(v) = &status {
+                url.query_pairs_mut().append_pair("status", v);
             }
-            let (_, page) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
-            println!("{}", render_manifest_json(&page));
+            let all = list_all(client, url, &token, limit, rbac_error_message).await?;
+            println!("{}", render_manifest_json(&all));
         }
         ToolCallAction::Get { id, wait, token: TokenArg { token } } => {
             let url = tool_call_get_url(base, &id, wait.unwrap_or(0))?;
@@ -3676,7 +3662,8 @@ async fn run() -> anyhow::Result<()> {
             }
             Some(UsersAction::List {
                 status,
-                created_after,
+                since,
+                until,
                 token: TokenArg { token },
             }) => {
                 let mut url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
@@ -3686,8 +3673,11 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &status {
                         q.append_pair("status", s);
                     }
-                    if let Some(c) = &created_after {
-                        q.append_pair("created_after", c);
+                    if let Some(c) = &since {
+                        q.append_pair("since", c);
+                    }
+                    if let Some(c) = &until {
+                        q.append_pair("until", c);
                     }
                 }
                 let all =
@@ -4658,7 +4648,7 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::AgentRun(AgentRunArgs { action }) => match action {
             AgentRunAction::List {
-                principal,
+                user,
                 conversation,
                 status,
                 profile,
@@ -4668,7 +4658,7 @@ async fn run() -> anyhow::Result<()> {
                 {
                     let mut q = url.query_pairs_mut();
                     for (k, v) in [
-                        ("principal", &principal),
+                        ("user", &user),
                         ("conversation", &conversation),
                         ("status", &status),
                         ("profile", &profile),
@@ -4766,8 +4756,8 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Usage(UsageArgs { action }) => match action {
             UsageAction::Report {
-                from,
-                to,
+                from_date,
+                to_date,
                 group_by,
                 user,
                 group,
@@ -4781,8 +4771,8 @@ async fn run() -> anyhow::Result<()> {
                 let url = with_query(
                     admin_url(&cli.url, &["usage"])?,
                     &[
-                        ("from", &from),
-                        ("to", &to),
+                        ("from_date", &from_date),
+                        ("to_date", &to_date),
                         ("group_by", &group_by),
                         ("user", &user),
                         ("group", &group),
@@ -4799,8 +4789,8 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             UsageAction::Calls {
-                from,
-                to,
+                since,
+                until,
                 user,
                 channel_instance,
                 model,
@@ -4811,8 +4801,8 @@ async fn run() -> anyhow::Result<()> {
                 let url = with_query(
                     admin_url(&cli.url, &["usage", "calls"])?,
                     &[
-                        ("from", &from),
-                        ("to", &to),
+                        ("since", &since),
+                        ("until", &until),
                         ("user", &user),
                         ("channel_instance", &channel_instance),
                         ("model", &model),
@@ -5443,10 +5433,10 @@ async fn run() -> anyhow::Result<()> {
         Command::Identity(IdentityArgs { action }) => match action {
             IdentityAction::List {
                 needs_relink,
-                instance,
+                channel_instance,
                 token: TokenArg { token },
             } => {
-                let url = identity_list_url(&cli.url, needs_relink, instance.as_deref())?;
+                let url = identity_list_url(&cli.url, needs_relink, channel_instance.as_deref())?;
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
@@ -5584,7 +5574,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Approval(ApprovalArgs { action }) => match action {
             ApprovalAction::List {
                 user,
-                state,
+                status,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["approvals"])?;
@@ -5593,8 +5583,8 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(u) = &user {
                         q.append_pair("user", u);
                     }
-                    if let Some(s) = &state {
-                        q.append_pair("state", s);
+                    if let Some(s) = &status {
+                        q.append_pair("status", s);
                     }
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
@@ -5635,16 +5625,16 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Conversation(ConversationArgs { action }) => match action {
             ConversationAction::Ls {
-                instance,
-                owner,
+                channel_instance,
+                user,
                 unowned,
                 conversation_ref,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["conversations"])?;
                 let q = conversation_ls_query(
-                    instance.as_deref(),
-                    owner.as_deref(),
+                    channel_instance.as_deref(),
+                    user.as_deref(),
                     unowned,
                     conversation_ref.as_deref(),
                     None,
@@ -5934,7 +5924,7 @@ mod tests {
             "identity",
             "list",
             "--needs-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             "t"
@@ -5985,7 +5975,7 @@ mod tests {
         let url = identity_list_url("http://h", true, Some("dev")).unwrap();
         assert_eq!(
             url.as_str(),
-            "http://h/admin/identities?needs_relink=true&instance=dev"
+            "http://h/admin/identities?needs_relink=true&channel_instance=dev"
         );
         assert_eq!(
             identity_list_url("http://h", true, None).unwrap().query(),
@@ -5995,7 +5985,7 @@ mod tests {
             identity_list_url("http://h", false, Some("dev"))
                 .unwrap()
                 .query(),
-            Some("instance=dev"),
+            Some("channel_instance=dev"),
             "without --needs-relink every link is listed"
         );
     }
@@ -6339,7 +6329,7 @@ mod tests {
                 "list",
                 "--status",
                 "pending",
-                "--created-after",
+                "--since",
                 "2026-01-01T00:00:00Z",
                 "--token",
                 "t",
@@ -6774,13 +6764,13 @@ mod tests {
     #[test]
     fn approval_subcommands_parse() {
         let list = Cli::try_parse_from([
-            "kubeclaw-admin", "--url", "http://x", "approval", "list", "--user", "alice", "--state", "pending",
+            "kubeclaw-admin", "--url", "http://x", "approval", "list", "--user", "alice", "--status", "pending",
             "--token", "t",
         ])
         .unwrap();
         assert!(matches!(
             list.command,
-            Command::Approval(ApprovalArgs { action: ApprovalAction::List { user: Some(_), state: Some(_), .. } })
+            Command::Approval(ApprovalArgs { action: ApprovalAction::List { user: Some(_), status: Some(_), .. } })
         ));
         let id = uuid::Uuid::new_v4().to_string();
         for sub in ["get", "deny"] {
@@ -7240,13 +7230,13 @@ mod tests {
             Cli::try_parse_from(full).is_ok()
         };
         let c = Cli::try_parse_from([
-            "kubeclaw-admin", "--url", "http://x", "conversation", "ls", "--unowned", "--instance",
+            "kubeclaw-admin", "--url", "http://x", "conversation", "ls", "--unowned", "--channel-instance",
             "web", "--limit", "5", "--token", "t",
         ])
         .unwrap();
         assert!(matches!(c.command, Command::Conversation(_)));
         assert_eq!(c.limit, Some(5));
-        assert!(!ok(&["conversation", "ls", "--unowned", "--owner", "alice", "--token", "t"]));
+        assert!(!ok(&["conversation", "ls", "--unowned", "--user", "alice", "--token", "t"]));
         assert!(ok(&["conversation", "rm", id, "--token", "t"]));
         assert!(ok(&["conversation", "set-owner", id, "alice", "--token", "t"]));
         assert!(ok(&["user", "erase", "alice", "--token", "t"]));
@@ -7254,14 +7244,14 @@ mod tests {
     }
 
     #[test]
-    fn conversation_ls_query_encodes_unowned_as_owner_none() {
+    fn conversation_ls_query_encodes_unowned_as_unowned_true() {
         assert_eq!(
             conversation_ls_query(Some("web"), None, true, None, Some(5)),
-            "instance=web&owner=none&limit=5"
+            "channel_instance=web&unowned=true&limit=5"
         );
         assert_eq!(
             conversation_ls_query(None, Some("alice"), false, Some("r e"), None),
-            "owner=alice&ref=r%20e"
+            "user=alice&ref=r%20e"
         );
     }
 
@@ -7813,9 +7803,9 @@ mod tests {
                 "report",
                 "--group-by",
                 "channel-instance",
-                "--from",
+                "--from-date",
                 "2026-12-01",
-                "--to",
+                "--to-date",
                 "2026-12-02",
                 "--json",
             ],
@@ -7952,7 +7942,7 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains('\u{1b}'));
-        let report = serde_json::json!({"from": "2026-12-01", "to": "2026-12-02", "group_by": "user", "rows": [
+        let report = serde_json::json!({"from_date": "2026-12-01", "to_date": "2026-12-02", "group_by": "user", "rows": [
             {"key": "alice", "tokens": 10, "input_tokens": 4, "cache_creation_tokens": 1, "cache_read_tokens": 7,
              "output_tokens": 5, "cost_usd": "0.01", "calls": 2, "unpriced_calls": 0}]});
         let out = render_usage_report(&report);
@@ -8011,14 +8001,14 @@ mod tests {
 
     #[test]
     fn run_start_parses_every_flag() {
-        let RunAction::Start { profile, task, task_file, deadline_seconds, approvals, idempotency_key, wait, token } = parse_run(&[
-            "start", "--profile", "general", "--task", "find it", "--deadline-seconds", "600", "--approvals",
+        let RunAction::Start { profile, task, task_file, deadline_secs, approvals, idempotency_key, wait, token } = parse_run(&[
+            "start", "--profile", "general", "--task", "find it", "--deadline-secs", "600", "--approvals",
             "--idempotency-key", "k-1", "--wait", "25",
         ]) else {
             panic!("not start");
         };
         assert_eq!((profile.as_str(), task.as_deref(), task_file), ("general", Some("find it"), None));
-        assert_eq!((deadline_seconds, approvals, idempotency_key.as_deref(), wait), (Some(600), true, Some("k-1"), Some(25)));
+        assert_eq!((deadline_secs, approvals, idempotency_key.as_deref(), wait), (Some(600), true, Some("k-1"), Some(25)));
         assert_eq!(token.token, "t");
         let RunAction::Start { task, task_file, approvals, wait, .. } = parse_run(&["start", "--profile", "p", "--task-file", "-"]) else {
             panic!("not start");
@@ -8041,10 +8031,11 @@ mod tests {
 
     #[test]
     fn run_list_get_wait_cancel_delete_parse() {
-        let RunAction::List { status, profile, cursor, .. } = parse_run(&["list", "--status", "running", "--profile", "g", "--cursor", "abc"]) else {
+        let RunAction::List { status, profile, .. } = parse_run(&["list", "--status", "running", "--profile", "g"]) else {
             panic!("not list");
         };
-        assert_eq!((status.as_deref(), profile.as_deref(), cursor.as_deref()), (Some("running"), Some("g"), Some("abc")));
+        assert_eq!((status.as_deref(), profile.as_deref()), (Some("running"), Some("g")));
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "list", "--cursor", "abc", "--token", "t"]).is_err(), "list follows every page itself");
         let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "list", "--limit", "5", "--token", "t"]).unwrap();
         assert_eq!(cli.limit, Some(5), "the global --limit pages the list");
         let id: uuid::Uuid = ID.parse().unwrap();
@@ -8079,12 +8070,12 @@ mod tests {
 
     #[test]
     fn tool_call_commands_parse() {
-        let ToolCallAction::Start { tool, arguments, deadline_seconds, approvals, idempotency_key, wait, .. } = parse_tool_call(&[
-            "start", "--tool", "http_get", "--arguments", r#"{"path":"/get"}"#, "--deadline-seconds", "60", "--approvals", "--idempotency-key", "k", "--wait", "25",
+        let ToolCallAction::Start { tool, arguments, deadline_secs, approvals, idempotency_key, wait, .. } = parse_tool_call(&[
+            "start", "--tool", "http_get", "--arguments", r#"{"path":"/get"}"#, "--deadline-secs", "60", "--approvals", "--idempotency-key", "k", "--wait", "25",
         ]) else {
             panic!("not start");
         };
-        assert_eq!((tool.as_str(), arguments.as_str(), deadline_seconds, approvals), ("http_get", r#"{"path":"/get"}"#, Some(60), true));
+        assert_eq!((tool.as_str(), arguments.as_str(), deadline_secs, approvals), ("http_get", r#"{"path":"/get"}"#, Some(60), true));
         assert_eq!((idempotency_key.as_deref(), wait), (Some("k"), Some(25)));
         let ToolCallAction::Start { arguments, approvals, wait, .. } = parse_tool_call(&["start", "--tool", "t"]) else { panic!("not start") };
         assert_eq!((arguments.as_str(), approvals, wait), ("{}", false, None));
@@ -8106,7 +8097,7 @@ mod tests {
         assert_eq!(tool_call_start_body("t", "{}", None, false).unwrap(), serde_json::json!({"tool": "t", "arguments": {}}));
         assert_eq!(
             tool_call_start_body("t", r#"{"a":1}"#, Some(90), true).unwrap(),
-            serde_json::json!({"tool": "t", "arguments": {"a": 1}, "deadline_seconds": 90, "approvals": true})
+            serde_json::json!({"tool": "t", "arguments": {"a": 1}, "deadline_secs": 90, "approvals": true})
         );
         for not_an_object in ["[1]", "\"x\"", "not json"] {
             assert!(tool_call_start_body("t", not_an_object, None, false).is_err(), "{not_an_object}");
@@ -8135,7 +8126,7 @@ mod tests {
         assert_eq!(run_start_body("general", "do it", None, false), serde_json::json!({"profile": "general", "task": "do it"}));
         assert_eq!(
             run_start_body("general", "do it", Some(300), true),
-            serde_json::json!({"profile": "general", "task": "do it", "deadline_seconds": 300, "approvals": true})
+            serde_json::json!({"profile": "general", "task": "do it", "deadline_secs": 300, "approvals": true})
         );
     }
 
