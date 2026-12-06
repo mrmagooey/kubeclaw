@@ -175,7 +175,12 @@ fn not_found(kind: Kind) -> AdminError {
 }
 
 /// The full view of a run for the API it is served on.
-async fn view_of(state: &AdminState, run: &ApiRun, kind: Kind, user: &Value) -> Result<Value, AdminError> {
+async fn view_of(
+    state: &AdminState,
+    run: &ApiRun,
+    kind: Kind,
+    user: &Value,
+) -> Result<Value, AdminError> {
     match kind {
         Kind::Run => run_view(state, run, user).await,
         Kind::ToolCall => Ok(super::tool_call_api::full_view(
@@ -187,7 +192,10 @@ async fn view_of(state: &AdminState, run: &ApiRun, kind: Kind, user: &Value) -> 
 }
 
 /// The caller as the `user` of the runs they read: `{id, username, integration}`.
-pub(crate) async fn owner_ref(state: &AdminState, principal: PrincipalId) -> Result<Value, AdminError> {
+pub(crate) async fn owner_ref(
+    state: &AdminState,
+    principal: PrincipalId,
+) -> Result<Value, AdminError> {
     super::session_routes::user_reference(state, principal).await
 }
 
@@ -353,7 +361,11 @@ pub fn list_item(run: &ApiRun, user: &Value) -> Value {
 }
 
 /// The full view `V`: a terminal run carries its result (the task's text, else the preview, else `null`/`null`).
-pub(crate) async fn run_view(state: &AdminState, run: &ApiRun, user: &Value) -> Result<Value, AdminError> {
+pub(crate) async fn run_view(
+    state: &AdminState,
+    run: &ApiRun,
+    user: &Value,
+) -> Result<Value, AdminError> {
     let r = &run.row;
     let mut v = base_view(run, user);
     v.insert("task".into(), json!(r.task_text));
@@ -495,7 +507,10 @@ async fn start(
         // A replay is the CURRENT run (possibly finished), whose view reads the result and the pending approval: a failed read is a 500.
         ApiStartOutcome::Replayed(run) => {
             let user = owner_ref(state, principal).await?;
-            Ok(json_response(StatusCode::OK, run_view(state, &run, &user).await?))
+            Ok(json_response(
+                StatusCode::OK,
+                run_view(state, &run, &user).await?,
+            ))
         }
         // A busy gate is a 503 the client retries after a short wait.
         ApiStartOutcome::Refused(ApiRefusal::StartBusy) => {
@@ -749,7 +764,10 @@ pub(crate) async fn cancel(
     // The row as it is now: the run's watcher or the agent pass ends it within seconds.
     let run = load(state, id, principal, kind).await?;
     let user = owner_ref(state, principal).await?;
-    Ok(json_response(status, view_of(state, &run, kind, &user).await?))
+    Ok(json_response(
+        status,
+        view_of(state, &run, kind, &user).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -777,7 +795,9 @@ pub(crate) async fn delete(
     // Repeating a delete (the run is gone) answers `204`; an id that is another user's answers the same, so it tells nothing.
     let run = match load(state, id, principal, kind).await {
         Ok(run) => run,
-        Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+            return Ok(StatusCode::NO_CONTENT.into_response())
+        }
         Err(e) => return Err(e),
     };
     if !is_terminal(&run.row) {

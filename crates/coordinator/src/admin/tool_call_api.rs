@@ -82,7 +82,14 @@ pub fn list_item(run: &ApiRun, user: &Value) -> Value {
     Value::Object(v)
 }
 
-fn view(run: &ApiRun, user: &Value, result: Value, is_error: Value, truncated: bool, pending: Value) -> Value {
+fn view(
+    run: &ApiRun,
+    user: &Value,
+    result: Value,
+    is_error: Value,
+    truncated: bool,
+    pending: Value,
+) -> Value {
     let mut v = list_item(run, user);
     v["arguments"] = tool_and_arguments(run).1;
     v["pending_approval_id"] = pending;
@@ -111,7 +118,14 @@ pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
         .and_then(DirectResult::parse)
         .filter(|_| completed)
     {
-        Some(r) => view(run, user, json!(r.text), json!(r.is_error), r.truncated, pending),
+        Some(r) => view(
+            run,
+            user,
+            json!(r.text),
+            json!(r.is_error),
+            r.truncated,
+            pending,
+        ),
         None => view(run, user, json!(read.text), json!(true), false, pending),
     }
 }
@@ -338,7 +352,8 @@ mod tests {
     fn a_completed_call_carries_the_tools_own_result_and_error_flag() {
         let ok = full_view(
             &call(RunStatus::Completed),
-            &read(Some(r#"{"is_error":false,"text":"out"}"#)), &Value::Null,
+            &read(Some(r#"{"is_error":false,"text":"out"}"#)),
+            &Value::Null,
         );
         assert_eq!(
             (
@@ -352,7 +367,8 @@ mod tests {
             &call(RunStatus::Completed),
             &read(Some(
                 r#"{"is_error":true,"text":"upstream returned 500","truncated":true}"#,
-            )), &Value::Null,
+            )),
+            &Value::Null,
         );
         assert_eq!(
             (
@@ -367,7 +383,11 @@ mod tests {
     #[test]
     fn a_call_that_ended_otherwise_is_an_error_with_the_report_as_its_result() {
         for status in [RunStatus::TimedOut, RunStatus::Cancelled, RunStatus::Failed] {
-            let v = full_view(&call(status), &read(Some("the run timed out")), &Value::Null);
+            let v = full_view(
+                &call(status),
+                &read(Some("the run timed out")),
+                &Value::Null,
+            );
             assert_eq!(
                 (v["result"].clone(), v["is_error"].clone()),
                 (json!("the run timed out"), json!(true)),
@@ -377,7 +397,8 @@ mod tests {
         // A report that happens to look like a result is still the report of a call that did not complete.
         let v = full_view(
             &call(RunStatus::Cancelled),
-            &read(Some(r#"{"is_error":false,"text":"x"}"#)), &Value::Null,
+            &read(Some(r#"{"is_error":false,"text":"x"}"#)),
+            &Value::Null,
         );
         assert_eq!(v["is_error"], json!(true));
         let none = full_view(&call(RunStatus::Failed), &read(None), &Value::Null);
@@ -396,7 +417,8 @@ mod tests {
                 text: None,
                 source: None,
                 pending: Some(id),
-            }, &Value::Null,
+            },
+            &Value::Null,
         );
         assert_eq!(
             (

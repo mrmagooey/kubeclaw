@@ -555,7 +555,11 @@ pub async fn calls_route(
             id.to_string(),
         ])
     });
-    let users = super::userref::UserRefs::load(&state.pool, result.rows.iter().map(|r| r.principal).collect()).await?;
+    let users = super::userref::UserRefs::load(
+        &state.pool,
+        result.rows.iter().map(|r| r.principal).collect(),
+    )
+    .await?;
     Ok(Json(Page {
         items: result
             .rows

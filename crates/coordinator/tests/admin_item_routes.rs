@@ -649,7 +649,11 @@ async fn services_and_secrets_have_item_gets_and_one_vocabulary() {
     let created = json_of(created).await;
     let id = created["id"].as_str().unwrap().to_string();
     assert!(created["user"].is_null());
-    assert!(created.get("owner").is_none() && created.get("owner_id").is_none() && created.get("user_id").is_none());
+    assert!(
+        created.get("owner").is_none()
+            && created.get("owner_id").is_none()
+            && created.get("user_id").is_none()
+    );
     let owned = uuid::Uuid::new_v4();
     common::seed_service(
         &pool,

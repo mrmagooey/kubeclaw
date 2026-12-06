@@ -161,7 +161,14 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
     let first = del(run_id.clone()).await;
     assert_eq!(first.status(), 202);
     let first: Value = first.json().await.unwrap();
-    assert_eq!((first["id"].as_str(), first["status"].as_str(), first["cancelling"].as_bool()), (Some(run_id.as_str()), Some("running"), Some(true)));
+    assert_eq!(
+        (
+            first["id"].as_str(),
+            first["status"].as_str(),
+            first["cancelling"].as_bool()
+        ),
+        (Some(run_id.as_str()), Some("running"), Some(true))
+    );
     assert!(token.is_cancelled());
     let again = del(run_id.clone()).await;
     assert_eq!(again.status(), 200);

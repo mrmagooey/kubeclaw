@@ -63,7 +63,9 @@ impl UserRefs {
                 tracing::error!(error = %e, "looking up the users of a page failed");
                 AdminError::internal()
             })?;
-        Ok(Self(rows.into_iter().map(|(i, u, g)| (i, (u, g))).collect()))
+        Ok(Self(
+            rows.into_iter().map(|(i, u, g)| (i, (u, g))).collect(),
+        ))
     }
 
     /// The reference of `id`.
@@ -98,8 +100,14 @@ mod tests {
     fn an_unresolved_user_is_the_id_with_a_null_username_and_no_user_is_null() {
         let id = Uuid::from_u128(5);
         assert_eq!(joined(None, None, None), Value::Null);
-        assert_eq!(joined(Some(id), None, None), json!({"id": id, "username": null, "integration": false}));
-        assert_eq!(joined(Some(id), Some("a"), Some(true)), json!({"id": id, "username": "a", "integration": true}));
+        assert_eq!(
+            joined(Some(id), None, None),
+            json!({"id": id, "username": null, "integration": false})
+        );
+        assert_eq!(
+            joined(Some(id), Some("a"), Some(true)),
+            json!({"id": id, "username": "a", "integration": true})
+        );
         assert_eq!(UserRefs::default().get(id), unresolved(id));
         assert_eq!(UserRefs::default().opt(None), Value::Null);
     }
@@ -110,7 +118,13 @@ mod tests {
         for kind in ["admin", "self", "api", "user"] {
             assert_eq!(actor_user(&format!("{kind}:{id}")), Some(id), "{kind}");
         }
-        for other in ["system:principal_disabled", "tool:x", "api", "admin:not-a-uuid", ""] {
+        for other in [
+            "system:principal_disabled",
+            "tool:x",
+            "api",
+            "admin:not-a-uuid",
+            "",
+        ] {
             assert_eq!(actor_user(other), None, "{other}");
         }
     }

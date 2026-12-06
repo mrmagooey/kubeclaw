@@ -813,12 +813,7 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
     assert_eq!(items[0]["id"], other.body["id"], "newest first");
     assert!(list.body["next_cursor"].is_null());
     for item in items {
-        for gone in [
-            "task",
-            "result",
-            "result_source",
-            "pending_approval_id",
-        ] {
+        for gone in ["task", "result", "result_source", "pending_approval_id"] {
             assert!(item.get(gone).is_none(), "an item has no `{gone}`: {item}");
         }
         for kept in [
@@ -985,7 +980,11 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
             )
             .await;
             // A delete of an id that is not the caller's is the repeat of a delete: 204, and nothing is touched.
-            let (want, code) = if method == Method::DELETE { (204, None) } else { (404, Some("not_found")) };
+            let (want, code) = if method == Method::DELETE {
+                (204, None)
+            } else {
+                (404, Some("not_found"))
+            };
             assert_eq!(
                 (m.status, m.code()),
                 (want, code),

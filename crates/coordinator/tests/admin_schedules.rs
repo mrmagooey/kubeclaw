@@ -205,8 +205,16 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
     let first = del(id.0.to_string()).await;
     assert_eq!(first.status(), 200);
     let first: Value = first.json().await.unwrap();
-    assert_eq!((first["id"].as_str(), first["status"].as_str()), (Some(id.0.to_string().as_str()), Some("cancelled")), "{first}");
-    assert_eq!(first["cancelled_by"]["id"], root.0.to_string(), "the operator who cancelled is a user reference");
+    assert_eq!(
+        (first["id"].as_str(), first["status"].as_str()),
+        (Some(id.0.to_string().as_str()), Some("cancelled")),
+        "{first}"
+    );
+    assert_eq!(
+        first["cancelled_by"]["id"],
+        root.0.to_string(),
+        "the operator who cancelled is a user reference"
+    );
     // Cancelling again is the same schedule, unchanged, 200.
     let again = del(id.0.to_string()).await;
     assert_eq!(again.status(), 200);

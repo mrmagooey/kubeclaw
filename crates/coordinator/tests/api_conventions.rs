@@ -304,7 +304,8 @@ fn roles_registry_services() -> Vec<R> {
         r("GET", "/admin/tool-output-rules/:name", Root, Item),
         r("DELETE", "/admin/tool-output-rules/:name", Root, Item),
         r("GET", "/admin/secrets", Root, LIST).collection(),
-        r("POST", "/admin/secrets", Root, Item).b(r#"{"name":"zz","external_ref":"vault:kv/zz#value"}"#),
+        r("POST", "/admin/secrets", Root, Item)
+            .b(r#"{"name":"zz","external_ref":"vault:kv/zz#value"}"#),
         r("GET", "/admin/secrets/:name", Root, Item),
         r("PUT", "/admin/secrets/:name", Root, Item).b(r#"{"value":"v"}"#),
         r("DELETE", "/admin/secrets/:name", Root, Item),
@@ -769,7 +770,9 @@ fn walk_object_keys(v: &Value, parent: &str, ctx: &str) {
                     !REMOVED_KEYS.contains(&k.as_str()),
                     "a `{k}` key is gone from the API (convention 8): {ctx}"
                 );
-                let excused = NOT_A_REFERENCE.iter().any(|(p, key, _)| *p == parent && *key == k);
+                let excused = NOT_A_REFERENCE
+                    .iter()
+                    .any(|(p, key, _)| *p == parent && *key == k);
                 if USER_REF_KEYS.contains(&k.as_str()) && !excused {
                     match x {
                         Value::Null => {}
@@ -781,8 +784,14 @@ fn walk_object_keys(v: &Value, parent: &str, ctx: &str) {
                                 ["id", "integration", "username"],
                                 "`{k}` is not a user reference: {ctx}"
                             );
-                            assert!(o["id"].is_string() && o["integration"].is_boolean(), "`{k}`: {ctx}");
-                            assert!(o["username"].is_string() || o["username"].is_null(), "`{k}`: {ctx}");
+                            assert!(
+                                o["id"].is_string() && o["integration"].is_boolean(),
+                                "`{k}`: {ctx}"
+                            );
+                            assert!(
+                                o["username"].is_string() || o["username"].is_null(),
+                                "`{k}`: {ctx}"
+                            );
                             // The unresolved form is the id with a null username and `integration: false`.
                             if o["username"].is_null() {
                                 assert_eq!(o["integration"], false, "`{k}`: {ctx}");
@@ -2107,7 +2116,8 @@ async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
     assert!(rows.len() >= 3, "{} rows", rows.len());
     rows.iter().for_each(|r| check_object_keys(r, "export"));
     assert!(
-        rows.iter().all(|r| r["user"].is_null() || r["user"]["id"].is_string()),
+        rows.iter()
+            .all(|r| r["user"].is_null() || r["user"]["id"].is_string()),
         "an export row names its principal as a user reference"
     );
     let seen: usize = rows.iter().map(|r| check_timestamps(r, "export")).sum();
@@ -2199,7 +2209,6 @@ async fn the_filter_vocabulary_is_one_and_an_unknown_user_is_404_on_every_route_
     }
 }
 
-
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Convention 3 (verbs) and convention 8 (the run object), cycle D part 2
 
@@ -2212,7 +2221,11 @@ fn cancel_is_always_a_post_and_the_three_old_cancel_deletes_are_gone() {
     for t in table.iter().filter(|t| t.path.ends_with("/cancel")) {
         assert_eq!(t.method.as_str(), "POST", "{} is a cancel", t.path);
     }
-    for p in ["/admin/tasks/:id", "/admin/turns/:turn_id", "/admin/schedules/:id"] {
+    for p in [
+        "/admin/tasks/:id",
+        "/admin/turns/:turn_id",
+        "/admin/schedules/:id",
+    ] {
         assert!(!has("DELETE", p), "DELETE {p} was a cancel and is gone");
         assert!(has("GET", p), "GET {p} stays");
     }
@@ -2250,7 +2263,11 @@ async fn deleting_twice_is_204_on_every_delete_route_except_the_stated_ones() {
         let want = exception.map_or(204, |(_, s, _)| *s);
         for attempt in 1..=2 {
             let (status, v) = w.valid(route, SOME_ID, route.query).await;
-            assert_eq!(status, want, "DELETE {} (attempt {attempt}): {v}", route.path);
+            assert_eq!(
+                status, want,
+                "DELETE {} (attempt {attempt}): {v}",
+                route.path
+            );
         }
         driven += 1;
     }
@@ -2282,13 +2299,21 @@ async fn every_put_create_is_201_then_a_replace_is_200_and_its_delete_is_204_twi
         .await;
     assert_eq!(st, 201, "{v}");
     // The channel type the instance body names.
-    let http = r("PUT", "/admin/registry/channels/http", Who::Root, Kind::Item);
+    let http = r(
+        "PUT",
+        "/admin/registry/channels/http",
+        Who::Root,
+        Kind::Item,
+    );
     let (st, v) = w
         .send(
             &http,
             "/admin/registry/channels/http",
             "",
-            Some(serde_json::from_str(&CHANNEL_BODY.replace(r#""type":"zz""#, r#""type":"http""#)).unwrap()),
+            Some(
+                serde_json::from_str(&CHANNEL_BODY.replace(r#""type":"zz""#, r#""type":"http""#))
+                    .unwrap(),
+            ),
             Some(&w.root),
         )
         .await;
@@ -2305,15 +2330,25 @@ async fn every_put_create_is_201_then_a_replace_is_200_and_its_delete_is_204_twi
         assert_eq!(second, 200, "PUT {} replaces: {v2}", route.path);
         driven.push(route.path);
     }
-    assert!(driven.len() >= 12, "only {} PUT routes were driven: {driven:?}", driven.len());
+    assert!(
+        driven.len() >= 12,
+        "only {} PUT routes were driven: {driven:?}",
+        driven.len()
+    );
     // The thing a PUT made can be deleted, twice.
     for path in &driven {
-        let Some(del) = converted().into_iter().find(|r| r.method == "DELETE" && r.path == *path) else {
+        let Some(del) = converted()
+            .into_iter()
+            .find(|r| r.method == "DELETE" && r.path == *path)
+        else {
             continue;
         };
         for attempt in 1..=2 {
             let (status, v) = w.valid(&del, "zz", "").await;
-            assert_eq!(status, 204, "DELETE {path} after its PUT (attempt {attempt}): {v}");
+            assert_eq!(
+                status, 204,
+                "DELETE {path} after its PUT (attempt {attempt}): {v}"
+            );
         }
     }
 }
@@ -2368,10 +2403,19 @@ fn every_post_is_classified_as_a_create_or_an_action() {
     for t in route_table().iter().filter(|t| t.method.as_str() == "POST") {
         let create = POST_CREATES.iter().any(|(p, _)| *p == t.path);
         let action = POST_ACTIONS.contains(&t.path);
-        assert!(create ^ action, "POST {} must be listed once, as a create or as an action", t.path);
+        assert!(
+            create ^ action,
+            "POST {} must be listed once, as a create or as an action",
+            t.path
+        );
     }
     for (p, _) in POST_CREATES {
-        assert!(route_table().iter().any(|t| t.method.as_str() == "POST" && t.path == *p), "{p}");
+        assert!(
+            route_table()
+                .iter()
+                .any(|t| t.method.as_str() == "POST" && t.path == *p),
+            "{p}"
+        );
     }
 }
 
@@ -2380,11 +2424,23 @@ async fn every_post_create_answers_201_with_the_resource_and_the_runs_202() {
     let (w, _turns) = world().await;
     // Prerequisites the bodies name: a role, a shared secret, a capability.
     for (method, path, body) in [
-        ("PUT", "/admin/roles/zz", r#"{"permissions":[{"verb":"read","resource":"admin:users"}]}"#),
+        (
+            "PUT",
+            "/admin/roles/zz",
+            r#"{"permissions":[{"verb":"read","resource":"admin:users"}]}"#,
+        ),
         ("PUT", "/admin/registry/capabilities/zz", CAPABILITY_BODY),
     ] {
         let route = r(method, path, Who::Root, Kind::Item);
-        let (st, v) = w.send(&route, path, "", Some(serde_json::from_str(body).unwrap()), Some(&w.root)).await;
+        let (st, v) = w
+            .send(
+                &route,
+                path,
+                "",
+                Some(serde_json::from_str(body).unwrap()),
+                Some(&w.root),
+            )
+            .await;
         assert!(st == 200 || st == 201, "{method} {path}: {st} {v}");
     }
     let mut driven = 0;
@@ -2396,7 +2452,10 @@ async fn every_post_create_answers_201_with_the_resource_and_the_runs_202() {
         // asserted with one in admin_secrets.rs and admin_services.rs.
         // `POST /v1/session` needs a real credential (session_api.rs asserts its 201), a channel token a channel type with an allow-list
         // (admin_channel_tokens.rs asserts its 201).
-        if matches!(route.path, "/admin/secrets" | "/admin/services" | "/v1/session" | "/admin/channel-tokens") {
+        if matches!(
+            route.path,
+            "/admin/secrets" | "/admin/services" | "/v1/session" | "/admin/channel-tokens"
+        ) {
             continue;
         }
         let (status, v) = w.valid(route, SOME_ID, route.query).await;
@@ -2405,7 +2464,11 @@ async fn every_post_create_answers_201_with_the_resource_and_the_runs_202() {
             continue;
         }
         assert_eq!(status, *want, "POST {}: {v}", route.path);
-        assert!(v.is_object(), "POST {} answers the resource: {v}", route.path);
+        assert!(
+            v.is_object(),
+            "POST {} answers the resource: {v}",
+            route.path
+        );
         driven += 1;
     }
     assert!(driven >= 8, "only {driven} creates were driven");
@@ -2416,7 +2479,10 @@ fn key_set(v: &Value) -> std::collections::BTreeSet<String> {
 }
 
 fn keys_of_view(parts: &[&[&str]]) -> std::collections::BTreeSet<String> {
-    parts.iter().flat_map(|p| p.iter().map(|k| k.to_string())).collect()
+    parts
+        .iter()
+        .flat_map(|p| p.iter().map(|k| k.to_string()))
+        .collect()
 }
 
 /// The keys every run object carries, whatever the route.
@@ -2433,7 +2499,13 @@ const AGENT_COUNTERS: &[&str] = &[
 ];
 const AGENT_FULL_EXTRA: &[&str] = &["task", "pending_approval_id", "result", "result_source"];
 const TOOL_LIST_EXTRA: &[&str] = &["tool"];
-const TOOL_FULL_EXTRA: &[&str] = &["arguments", "pending_approval_id", "is_error", "result", "truncated"];
+const TOOL_FULL_EXTRA: &[&str] = &[
+    "arguments",
+    "pending_approval_id",
+    "is_error",
+    "result",
+    "truncated",
+];
 const OPERATOR_EXTRA: &[&str] = &[
     "mode",
     "conversation_id",
@@ -2466,14 +2538,34 @@ fn check_run_common(run: &Value, ctx: &str) {
     for k in COMMON {
         assert!(keys.contains(*k), "run object without `{k}`: {ctx}: {run}");
     }
-    assert!(matches!(run["kind"].as_str(), Some("agent_run" | "tool_call")), "{ctx}: {run}");
+    assert!(
+        matches!(run["kind"].as_str(), Some("agent_run" | "tool_call")),
+        "{ctx}: {run}"
+    );
     let final_status = matches!(
         run["status"].as_str(),
-        Some("completed" | "max_iterations" | "context_exhausted" | "timed_out" | "cancelled" | "failed")
+        Some(
+            "completed"
+                | "max_iterations"
+                | "context_exhausted"
+                | "timed_out"
+                | "cancelled"
+                | "failed"
+        )
     );
-    assert_eq!(run["terminal"], json!(final_status), "terminal agrees with status: {ctx}: {run}");
-    assert!(run["approvals"].is_boolean(), "`approvals` is a boolean on every run: {ctx}: {run}");
-    assert!(run["user"].is_object(), "a run names its owner: {ctx}: {run}");
+    assert_eq!(
+        run["terminal"],
+        json!(final_status),
+        "terminal agrees with status: {ctx}: {run}"
+    );
+    assert!(
+        run["approvals"].is_boolean(),
+        "`approvals` is a boolean on every run: {ctx}: {run}"
+    );
+    assert!(
+        run["user"].is_object(),
+        "a run names its owner: {ctx}: {run}"
+    );
 }
 
 /// Every run object of every route that renders runs carries `kind`, `terminal`, `status`, `id`, `user` and the same key set up to its
@@ -2484,8 +2576,19 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let get = |token: String, path: &'static str, query: &'static str| {
         let w = &w;
         async move {
-            let url = if query.is_empty() { format!("{}{path}", w.base) } else { format!("{}{path}?{query}", w.base) };
-            let resp = w.aw.w.http.get(url).bearer_auth(token).send().await.unwrap();
+            let url = if query.is_empty() {
+                format!("{}{path}", w.base)
+            } else {
+                format!("{}{path}?{query}", w.base)
+            };
+            let resp =
+                w.aw.w
+                    .http
+                    .get(url)
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
             assert_eq!(resp.status(), 200, "{path}");
             resp.json::<Value>().await.unwrap()
         }
@@ -2493,7 +2596,14 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let get_one = |token: String, path: String| {
         let w = &w;
         async move {
-            let resp = w.aw.w.http.get(format!("{}{path}", w.base)).bearer_auth(token).send().await.unwrap();
+            let resp =
+                w.aw.w
+                    .http
+                    .get(format!("{}{path}", w.base))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap();
             assert_eq!(resp.status(), 200, "{path}");
             resp.json::<Value>().await.unwrap()
         }
@@ -2508,29 +2618,56 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let tool_list = keys_of_view(&[COMMON, TOOL_LIST_EXTRA]);
     let tool_full = keys_of_view(&[COMMON, TOOL_LIST_EXTRA, TOOL_FULL_EXTRA]);
     let operator_list = keys_of_view(&[COMMON, AGENT_COUNTERS, OPERATOR_EXTRA]);
-    let operator_full = keys_of_view(&[COMMON, AGENT_COUNTERS, OPERATOR_EXTRA, OPERATOR_FULL_EXTRA]);
-    let delegated_agent_full: std::collections::BTreeSet<String> =
-        agent_full.iter().filter(|k| *k != "pending_approval_id").cloned().collect();
+    let operator_full =
+        keys_of_view(&[COMMON, AGENT_COUNTERS, OPERATOR_EXTRA, OPERATOR_FULL_EXTRA]);
+    let delegated_agent_full: std::collections::BTreeSet<String> = agent_full
+        .iter()
+        .filter(|k| *k != "pending_approval_id")
+        .cloned()
+        .collect();
     let (mut seen_agent, mut seen_tool, mut seen_terminal) = (0, 0, 0);
 
     // The owner.
     for (list_path, item_base, list_keys, full_keys, kind) in [
-        ("/v1/agent-runs", "/v1/agent-runs", &agent_list, &agent_full, "agent_run"),
-        ("/v1/tool-calls", "/v1/tool-calls", &tool_list, &tool_full, "tool_call"),
+        (
+            "/v1/agent-runs",
+            "/v1/agent-runs",
+            &agent_list,
+            &agent_full,
+            "agent_run",
+        ),
+        (
+            "/v1/tool-calls",
+            "/v1/tool-calls",
+            &tool_list,
+            &tool_full,
+            "tool_call",
+        ),
     ] {
         let list = get(alice.clone(), list_path, "limit=500").await;
         let items = list["items"].as_array().unwrap();
-        assert!(!items.is_empty(), "{list_path} has rows in the seeded world");
+        assert!(
+            !items.is_empty(),
+            "{list_path} has rows in the seeded world"
+        );
         for item in items {
             check_run_common(item, list_path);
             assert_eq!(item["kind"], kind, "{list_path}: {item}");
             assert_eq!(&key_set(item), list_keys, "{list_path} list item");
             seen_terminal += usize::from(item["terminal"] == true);
         }
-        let one = get_one(alice.clone(), format!("{item_base}/{}", items[0]["id"].as_str().unwrap())).await;
+        let one = get_one(
+            alice.clone(),
+            format!("{item_base}/{}", items[0]["id"].as_str().unwrap()),
+        )
+        .await;
         check_run_common(&one, item_base);
         assert_eq!(&key_set(&one), full_keys, "{item_base} full view");
-        if kind == "agent_run" { seen_agent += items.len() } else { seen_tool += items.len() }
+        if kind == "agent_run" {
+            seen_agent += items.len()
+        } else {
+            seen_tool += items.len()
+        }
     }
 
     // The operator: both kinds in one collection, one key set.
@@ -2540,8 +2677,16 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
         check_run_common(item, "/admin/agent-runs");
         assert_eq!(key_set(item), operator_list, "operator list item: {item}");
     }
-    assert!(items.iter().any(|i| i["kind"] == "tool_call") && items.iter().any(|i| i["kind"] == "agent_run"), "{list}");
-    let one = get_one(root.clone(), format!("/admin/agent-runs/{}", items[0]["id"].as_str().unwrap())).await;
+    assert!(
+        items.iter().any(|i| i["kind"] == "tool_call")
+            && items.iter().any(|i| i["kind"] == "agent_run"),
+        "{list}"
+    );
+    let one = get_one(
+        root.clone(),
+        format!("/admin/agent-runs/{}", items[0]["id"].as_str().unwrap()),
+    )
+    .await;
     check_run_common(&one, "/admin/agent-runs/:id");
     assert_eq!(key_set(&one), operator_full);
 
@@ -2550,12 +2695,27 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let items = list["items"].as_array().unwrap();
     for item in items {
         check_run_common(item, "/v1/delegated/runs");
-        let want = if item["kind"] == "tool_call" { &tool_list } else { &agent_list };
+        let want = if item["kind"] == "tool_call" {
+            &tool_list
+        } else {
+            &agent_list
+        };
         assert_eq!(&key_set(item), want, "delegated list item: {item}");
-        let one = get_one(bob.clone(), format!("/v1/delegated/runs/{}", item["id"].as_str().unwrap())).await;
+        let one = get_one(
+            bob.clone(),
+            format!("/v1/delegated/runs/{}", item["id"].as_str().unwrap()),
+        )
+        .await;
         check_run_common(&one, "/v1/delegated/runs/:id");
-        let want = if item["kind"] == "tool_call" { &tool_list } else { &delegated_agent_full };
+        let want = if item["kind"] == "tool_call" {
+            &tool_list
+        } else {
+            &delegated_agent_full
+        };
         assert_eq!(&key_set(&one), want, "delegated item view");
     }
-    assert!(seen_agent > 0 && seen_tool > 0 && seen_terminal > 0, "agent {seen_agent} tool {seen_tool} terminal {seen_terminal}");
+    assert!(
+        seen_agent > 0 && seen_tool > 0 && seen_terminal > 0,
+        "agent {seen_agent} tool {seen_tool} terminal {seen_terminal}"
+    );
 }
