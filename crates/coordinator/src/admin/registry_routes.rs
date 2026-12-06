@@ -73,15 +73,15 @@ fn log_mandatory_scope_set(principal: &PrincipalId, old: Option<&CapabilityManif
     }
 }
 
-/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, omitted
-/// when there are none.
+/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, `[]` when
+/// there are none (a key of a view is always present).
 fn put_response<T: serde::Serialize>(
     status: StatusCode,
     resource: &T,
     warnings: Vec<String>,
 ) -> Result<Response, AdminError> {
     let mut body = serde_json::to_value(resource).map_err(|_| AdminError::internal())?;
-    if let (false, Some(obj)) = (warnings.is_empty(), body.as_object_mut()) {
+    if let Some(obj) = body.as_object_mut() {
         obj.insert("warnings".to_string(), serde_json::json!(warnings));
     }
     Ok((status, Json(body)).into_response())
@@ -493,6 +493,8 @@ pub async fn delete_tool_route(
         .map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
+    } else {
+        super::strict::log_absent_delete("DELETE /admin/registry/tools/:name", &name);
     }
     // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
     Ok(StatusCode::NO_CONTENT)
@@ -993,6 +995,8 @@ pub async fn delete_capability_route(
     if deleted {
         state.health.forget(&name);
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
+    } else {
+        super::strict::log_absent_delete("DELETE /admin/registry/capabilities/:name", &name);
     }
     // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
     Ok(StatusCode::NO_CONTENT)
@@ -1291,7 +1295,10 @@ pub async fn delete_channel_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/registry/channels/:name", &name);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
             "in_use",
             "the channel is still used by a channel instance",

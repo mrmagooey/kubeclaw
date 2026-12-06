@@ -1240,7 +1240,7 @@ async fn re_creating_a_deleted_capability_name_inherits_no_grants_so_the_guard_h
 fn flat_put(status: u16, text: String) -> (u16, String) {
     if status < 300 {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if v.is_object() && v.get("warnings").is_none() {
+            if v.is_object() && v["warnings"] == serde_json::json!([]) {
                 return (status, String::new());
             }
         }

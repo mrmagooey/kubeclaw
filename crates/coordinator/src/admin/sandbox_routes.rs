@@ -566,6 +566,8 @@ pub async fn delete_sandbox_route(
     let deleted = sandbox::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "sandbox", name = %name, action = "delete", "admin sandbox delete");
+    } else {
+        super::strict::log_absent_delete("DELETE /admin/registry/sandboxes/:name", &name);
     }
     // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
     Ok(StatusCode::NO_CONTENT)

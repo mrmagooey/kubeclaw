@@ -743,7 +743,31 @@ const USER_REF_KEYS: &[&str] = &[
 
 /// Keys that never appear in a response object: the old spellings of a user (`user_id`, `principal`, `owner` as a string) and the old
 /// lifecycle key `state`.
-const REMOVED_KEYS: &[&str] = &["user_id", "principal", "owner", "state"];
+const REMOVED_KEYS: &[&str] = &["user_id", "principal", "owner", "state", "actor"];
+
+/// `*_by` keys that hold a plain string on purpose (every other `*_by` is a user reference or `null`, never a string).
+const STRING_BY_KEYS: &[(&str, &str)] = &[
+    (
+        "started_by",
+        "the origin of a run (`model`, `capability` or `api`), an enumeration and not a user",
+    ),
+    ("group_by", "the dimension of a usage report (`user`, `channel_instance`, ...), a name and not a user"),
+];
+
+/// What the operator's views withhold of a direct tool call (the arguments and the output, review fix D3-1) and what they add.
+fn operator_tool_call_keys(keys: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+    let mut k: std::collections::BTreeSet<String> = keys
+        .iter()
+        .filter(|k| !["task", "result_preview", "result", "attachments"].contains(&k.as_str()))
+        .cloned()
+        .collect();
+    k.insert("tool".to_string());
+    k
+}
+
+/// Routes whose own resource is a user: an object with `id` and `username` there is the user itself (`status`, `created_at`, ...), not a
+/// reference. Everything else holding both keys must be exactly `{id, username, integration}`.
+const USER_RESOURCE_ROUTES: &[&str] = &["/admin/users", "/v1/session"];
 
 /// Where a user-reference key legitimately holds something else, with the reason. A parent key and the key under it.
 const NOT_A_REFERENCE: &[(&str, &str, &str)] = &[(
@@ -762,6 +786,15 @@ fn walk_object_keys(v: &Value, parent: &str, ctx: &str) {
     match v {
         Value::Array(a) => a.iter().for_each(|x| walk_object_keys(x, parent, ctx)),
         Value::Object(m) => {
+            if m.contains_key("id") && m.contains_key("username") && !is_user_resource_route(ctx) {
+                let mut keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    ["id", "integration", "username"],
+                    "an object with `id` and `username` is a user reference, exactly {{id, username, integration}}: {ctx}"
+                );
+            }
             for (k, x) in m {
                 if OPEN_VALUES.contains(&k.as_str()) {
                     continue;
@@ -769,6 +802,16 @@ fn walk_object_keys(v: &Value, parent: &str, ctx: &str) {
                 assert!(
                     !REMOVED_KEYS.contains(&k.as_str()),
                     "a `{k}` key is gone from the API (convention 8): {ctx}"
+                );
+                assert!(
+                    !(k.ends_with("_by")
+                        && x.is_string()
+                        && !STRING_BY_KEYS.iter().any(|(s, _)| s == k)),
+                    "`{k}` is a string: a `*_by` key is a user reference or null (convention 8): {ctx}"
+                );
+                assert!(
+                    !(k.ends_with("_at") && (x.is_i64() || x.is_u64() || x.is_f64())),
+                    "`{k}` is a number: an instant is an RFC 3339 string (convention 9): {ctx}"
                 );
                 let excused = NOT_A_REFERENCE
                     .iter()
@@ -808,6 +851,14 @@ fn walk_object_keys(v: &Value, parent: &str, ctx: &str) {
 }
 
 /// Both shape checks, for a body of the converted routes.
+fn is_user_resource_route(ctx: &str) -> bool {
+    // ctx is "METHOD url -> status: body" (or a bare label such as a stream path).
+    let url = ctx.split_whitespace().nth(1).unwrap_or(ctx);
+    let path = url.split("://").last().unwrap_or(url);
+    let path = path.find('/').map_or("", |i| &path[i..]);
+    USER_RESOURCE_ROUTES.iter().any(|p| path.starts_with(p))
+}
+
 fn check_shapes(v: &Value, ctx: &str) {
     check_timestamps(v, ctx);
     check_object_keys(v, ctx);
@@ -2043,15 +2094,23 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
 
 /// The frames of an event stream read for a moment: `(event, data)` pairs.
 async fn sse_frames(w: &World, path: &str, token: &str) -> Vec<(String, Value)> {
-    let mut resp =
-        w.aw.w
-            .http
-            .get(format!("{}{path}", w.base))
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap();
+    drain_frames(sse_open(w, path, token, None).await).await
+}
+
+/// Opens an event stream (optionally with a `Last-Event-ID`); the response is read later by [`drain_frames`], so events published in
+/// between are buffered by the connection.
+async fn sse_open(w: &World, path: &str, token: &str, last_event_id: Option<&str>) -> reqwest::Response {
+    let mut req = w.aw.w.http.get(format!("{}{path}", w.base)).bearer_auth(token);
+    if let Some(id) = last_event_id {
+        req = req.header("Last-Event-ID", id);
+    }
+    let resp = req.send().await.unwrap();
     assert_eq!(resp.status(), 200, "{path}");
+    resp
+}
+
+/// Everything the stream sends within a quiet period of 1.5 s.
+async fn drain_frames(mut resp: reqwest::Response) -> Vec<(String, Value)> {
     let (mut text, mut frames) = (String::new(), Vec::new());
     while let Ok(Ok(Some(chunk))) =
         tokio::time::timeout(std::time::Duration::from_millis(1500), resp.chunk()).await
@@ -2343,12 +2402,27 @@ async fn every_put_create_is_201_then_a_replace_is_200_and_its_delete_is_204_twi
         else {
             continue;
         };
+        let audit_rows = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource LIKE '%zz%' AND verb = 'admin'")
+                .fetch_one(&w.aw.w.pool)
+                .await
+                .unwrap()
+        };
         for attempt in 1..=2 {
+            let before = audit_rows().await;
             let (status, v) = w.valid(&del, "zz", "").await;
             assert_eq!(
                 status, 204,
                 "DELETE {path} after its PUT (attempt {attempt}): {v}"
             );
+            if attempt == 2 {
+                assert_eq!(audit_rows().await, before, "DELETE {path} of an absent target wrote a detail audit row claiming a deletion");
+            }
+        }
+        // Gone: the same path read is 404 (a collection-only resource has no read route).
+        if let Some(get) = converted().into_iter().find(|r| r.method == "GET" && r.path == *path) {
+            let (status, v) = w.valid(&get, "zz", "").await;
+            assert_eq!(status, 404, "GET {path} after its DELETE: {v}");
         }
     }
 }
@@ -2675,7 +2749,8 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let items = list["items"].as_array().unwrap();
     for item in items {
         check_run_common(item, "/admin/agent-runs");
-        assert_eq!(key_set(item), operator_list, "operator list item: {item}");
+        let want = if item["kind"] == "tool_call" { operator_tool_call_keys(&operator_list) } else { operator_list.clone() };
+        assert_eq!(key_set(item), want, "operator list item: {item}");
     }
     assert!(
         items.iter().any(|i| i["kind"] == "tool_call")
@@ -2688,7 +2763,8 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     )
     .await;
     check_run_common(&one, "/admin/agent-runs/:id");
-    assert_eq!(key_set(&one), operator_full);
+    let want = if one["kind"] == "tool_call" { operator_tool_call_keys(&operator_full) } else { operator_full.clone() };
+    assert_eq!(key_set(&one), want);
 
     // The delegate: the owner's list view of each kind; the full agent run without the pending approval id; a tool call stays a list item.
     let list = get(bob.clone(), "/v1/delegated/runs", "user=alice&limit=500").await;
@@ -2718,4 +2794,164 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
         seen_agent > 0 && seen_tool > 0 && seen_terminal > 0,
         "agent {seen_agent} tool {seen_tool} terminal {seen_terminal}"
     );
+}
+
+/// An approval of `owner` written and announced the way the park path does (`approval.created` on the hub).
+async fn announce_approval(w: &World, owner: &str) -> Uuid {
+    use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalView};
+    let id = Uuid::new_v4();
+    let new = kubeclaw_store::approval_request::NewApproval {
+        id,
+        principal: dh::uid(&w.aw.w.pool, owner).await,
+        turn_id: "t".into(),
+        channel_instance: "chan".into(),
+        conversation_ref: "c".into(),
+        tool: "mail__send".into(),
+        source: json!({"kind": "capability"}),
+        reasons: json!([]),
+        rewritten_by: None,
+        arguments_sha256: "ab".repeat(32),
+        rationale: None,
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        required_resources: None,
+    };
+    kubeclaw_store::approval_request::insert(&w.aw.w.pool, &new).await.unwrap();
+    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id).await.unwrap().unwrap();
+    w.aw.w.deps.turn_control.approvals().emit(ApprovalEvent::Created(ApprovalView::from(&row)));
+    id
+}
+
+/// `approval.resolved` for `id`.
+async fn resolve_approval(w: &World, id: Uuid) {
+    use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalView};
+    assert!(kubeclaw_store::approval_request::resolve_row(&w.aw.w.pool, id, "denied", "channel").await.unwrap());
+    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id).await.unwrap().unwrap();
+    w.aw.w.deps.turn_control.approvals().emit(ApprovalEvent::Resolved(ApprovalView::from(&row)));
+}
+
+fn names(frames: &[(String, Value)]) -> Vec<&str> {
+    frames.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// Every frame passes the object and timestamp checks; the frame types asked for are all present, each with an instant where the
+/// frame has one (`at`).
+fn check_frames(path: &str, frames: &[(String, Value)], want: &[&str]) {
+    for kind in want {
+        let of: Vec<&Value> = frames.iter().filter(|(n, _)| n == kind).map(|(_, d)| d).collect();
+        assert!(!of.is_empty(), "{path}: no `{kind}` frame, got {:?}", names(frames));
+        for d in of {
+            check_object_keys(d, path);
+            check_timestamps(d, path);
+        }
+    }
+}
+
+/// Convention 9 on every frame TYPE of the approvals and activity streams, owner and delegated: each type is driven (not whichever
+/// frame arrives first) and its keys and instants checked. `reset` is driven where a client can cause one (a malformed
+/// `Last-Event-ID`); on the approvals streams it only follows a lagged receiver, which the stream tests cover.
+#[tokio::test]
+async fn every_frame_type_of_the_approval_and_activity_streams_is_driven_and_checked() {
+    let (w, mut turns) = world().await;
+    let (alice, bob) = (w.token(Who::Alice).to_string(), w.token(Who::Bob).to_string());
+    // Approvals: snapshot, created, resolved.
+    let approvals = [("/v1/approvals/events", &alice), ("/v1/delegated/approvals/events", &bob)];
+    let mut open = Vec::new();
+    for (path, token) in approvals {
+        open.push((path, sse_open(&w, path, token, None).await));
+    }
+    let id = announce_approval(&w, "alice").await;
+    resolve_approval(&w, id).await;
+    for (path, resp) in open {
+        let frames = drain_frames(resp).await;
+        check_frames(path, &frames, &["snapshot", "approval.created", "approval.resolved"]);
+        let created = frames.iter().find(|(n, _)| n == "approval.created").unwrap();
+        assert!(created.1["created_at"].is_string() && created.1["expires_at"].is_string(), "{path}: {created:?}");
+        let resolved = frames.iter().find(|(n, _)| n == "approval.resolved").unwrap();
+        assert!(resolved.1["decided_at"].is_string(), "{path}: {resolved:?}");
+    }
+    // Activity: snapshot, turn.started, tool.started, tool.finished, turn.ended.
+    let activity = [("/v1/activity/events", &alice), ("/v1/delegated/activity/events", &bob)];
+    let mut open = Vec::new();
+    for (path, token) in activity {
+        open.push((path, sse_open(&w, path, token, None).await));
+    }
+    let alice_id = dh::uid(&w.aw.w.pool, "alice").await;
+    let fresh = open_entry(&w.aw, "t-fresh", kubeclaw_store::PrincipalId(alice_id), Uuid::new_v4(), true, false);
+    activity_world::tool_pair(&fresh, "tc1", json!({"a": 1}));
+    fresh.end(kubeclaw_coordinator::activity::event::Outcome::Completed);
+    for (path, resp) in open {
+        let frames = drain_frames(resp).await;
+        check_frames(path, &frames, &["snapshot", "turn.started", "tool.started", "tool.finished", "turn.ended"]);
+    }
+    // Reset (then a snapshot) on a resume the server cannot honour.
+    for (path, token) in activity {
+        let frames = drain_frames(sse_open(&w, path, token, Some("garbage")).await).await;
+        check_frames(path, &frames, &["reset", "snapshot"]);
+        assert_eq!(frames[0].0, "reset", "{path}: reset comes first: {:?}", names(&frames));
+    }
+    turns.clear();
+}
+
+/// Collections whose items legitimately differ in keys, with the reason (a restricted view is a different projection, never a skipped key).
+const RAGGED_COLLECTIONS: &[(&str, &str)] = &[
+    ("/admin/registry/channels", "a registry manifest document is echoed as published: `image` and `features` are optional members (the system `api` type has neither)"),
+    ("/admin/agent-runs", "one collection of two kinds: a direct tool call is a restricted projection (it names `tool` and withholds the task and the result, review fix D3-1)"),
+    ("/v1/delegated/runs", "one collection of two kinds: the owner's list item of each (a tool call has `tool` and no agent counters)"),
+];
+
+/// Convention 8: every key of a view is always present, so all items of one collection have the same key set.
+#[tokio::test]
+async fn all_items_of_every_seeded_collection_have_the_same_keys() {
+    let (w, _held) = world_seeded().await;
+    let mut ragged = Vec::new();
+    let mut checked = 0;
+    for route in converted().iter().filter(|r| r.method == "GET" && r.shape == Shape::Collection) {
+        let (status, v) = w.valid(route, SOME_ID, route.query).await;
+        assert_eq!(status, 200, "{}: {v}", route.path);
+        let items = v["items"].as_array().unwrap();
+        let sets: std::collections::BTreeSet<_> = items.iter().filter(|i| i.is_object()).map(key_set).collect();
+        checked += usize::from(items.len() > 1);
+        if sets.len() > 1 && !RAGGED_COLLECTIONS.iter().any(|(p, _)| *p == route.path) {
+            let all: std::collections::BTreeSet<_> = sets.iter().flatten().cloned().collect();
+            let common: std::collections::BTreeSet<_> =
+                sets.iter().skip(1).fold(sets.iter().next().unwrap().clone(), |a, b| a.intersection(b).cloned().collect());
+            ragged.push(format!("{}: keys not on every item: {:?}", route.path, all.difference(&common).collect::<Vec<_>>()));
+        }
+    }
+    assert!(checked >= 15, "only {checked} collections had two or more items");
+    assert!(ragged.is_empty(), "{ragged:#?}");
+}
+
+/// Files whose response types serialize views. `skip_serializing_if` is never used there (convention 8: restricted views are other
+/// structs or projections, not skipped keys) except where listed with the reason.
+const SKIP_ALLOWED: &[(&str, &str)] = &[
+    ("error.rs", "the error envelope: `field`, `status`, `current`, ... are present only when they apply (convention 4)"),
+    ("quota_routes.rs", "`QuotaSubjectWire` is a selector document echoed back as the PUT takes it (exactly one of its members)"),
+    ("usage_routes.rs", "`SubjectWire` is a selector document echoed back as the PUT takes it (exactly one of its members)"),
+];
+
+#[test]
+fn no_response_type_skips_a_key() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("admin"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.push(root.join("turn/approval.rs"));
+    files.push(root.join("activity/event.rs"));
+    let mut offenders = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap().to_str().unwrap().to_string();
+        if SKIP_ALLOWED.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("skip_serializing_if") && !line.trim_start().starts_with("//") {
+                offenders.push(format!("{name}:{}", i + 1));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "a response type skips a key (emit null or [] instead): {offenders:?}");
 }

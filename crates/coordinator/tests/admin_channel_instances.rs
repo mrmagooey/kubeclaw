@@ -665,7 +665,7 @@ async fn put_warns_while_no_role_is_bound_to_the_instance_and_stops_once_one_is(
     .unwrap();
     let bound = put(json!({"x": 2})).await;
     assert!(
-        bound.get("warnings").is_none(),
+        bound["warnings"] == serde_json::json!([]),
         "bound instance must not warn: {bound}"
     );
 }

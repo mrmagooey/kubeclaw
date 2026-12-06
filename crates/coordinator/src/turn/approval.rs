@@ -496,8 +496,7 @@ pub struct AgentRunLabel {
     pub profile: String,
     /// `foreground` or `background`.
     pub mode: String,
-    /// The API key that started the run (an API run or a direct tool call started with a key); absent otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The API key that started the run (an API run or a direct tool call started with a key); `null` otherwise.
     pub api_key: Option<ApiKeyLabel>,
 }
 

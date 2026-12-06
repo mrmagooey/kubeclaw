@@ -1851,7 +1851,7 @@ async fn binding_create_response_carries_warnings_only_for_an_unverified_target(
     assert_eq!(verified_resp.status(), reqwest::StatusCode::CREATED);
     let verified_body: Value = verified_resp.json().await.unwrap();
     assert!(
-        verified_body.get("warnings").is_none(),
+        verified_body["warnings"] == serde_json::json!([]),
         "a verified target must carry no warnings field at all: {verified_body:?}"
     );
 }
@@ -1998,7 +1998,7 @@ async fn binding_create_response_warns_against_attested_ceiling_only_for_an_atte
     );
     let ver = bind("inst-ver-warn").await;
     assert!(
-        ver.get("warnings").is_none() && ver.get("ceiling").is_none(),
+        ver["warnings"] == serde_json::json!([]) && ver["ceiling"].is_null(),
         "verified target: no warnings: {ver}"
     );
 }

@@ -213,7 +213,7 @@ async fn a_tool_naming_a_model_credential_is_stored_and_warned_with_or_without_u
     .await;
     assert_eq!(s, 201, "{b}");
     assert!(
-        b.get("warnings").is_none(),
+        b["warnings"] == serde_json::json!([]),
         "an ordinary credential draws none: {b}"
     );
 
@@ -266,7 +266,7 @@ async fn a_capability_naming_a_model_credential_in_credentials_or_upstream_is_wa
     )
     .await;
     assert_eq!(s, 201, "{b}");
-    assert!(b.get("warnings").is_none(), "{b}");
+    assert!(b["warnings"] == serde_json::json!([]), "{b}");
 }
 
 #[tokio::test]
@@ -283,7 +283,7 @@ async fn with_no_configured_ids_nothing_is_warned() {
     )
     .await;
     assert_eq!(s, 201, "{b}");
-    assert!(b.get("warnings").is_none(), "{b}");
+    assert!(b["warnings"] == serde_json::json!([]), "{b}");
 }
 
 #[tokio::test]

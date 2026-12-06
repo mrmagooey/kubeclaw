@@ -304,7 +304,10 @@ pub async fn delete_quota_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting a bucket that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/quotas/:subject_kind/:subject/:kind", &body.kind.to_string());
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(_) => Err(AdminError::internal()),
     }
 }

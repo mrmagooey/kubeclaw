@@ -65,16 +65,13 @@ fn dominance_check(
 }
 
 /// U5: the response body `POST /admin/bindings` returns on success: the binding itself plus the advisory fields.
-/// `warnings` is omitted entirely when empty, so an existing caller that
-/// only checked the status code sees no change at all for the common case.
+/// `warnings` is `[]` and `ceiling` `null` when there is nothing to warn about (every key of a view is always present).
 #[derive(Serialize)]
 pub(crate) struct CreateBindingResponse {
     #[serde(flatten)]
     binding: BindingResponse,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-    /// The trust-cap role the warnings were computed against (`unverified-ceiling` / `attested-ceiling`); omitted with no warnings.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The trust-cap role the warnings were computed against (`unverified-ceiling` / `attested-ceiling`); `null` with no warnings.
     ceiling: Option<String>,
 }
 
@@ -326,7 +323,10 @@ pub async fn delete_binding_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting a binding that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/bindings/:role/:subject_kind/:subject", &body.role);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);

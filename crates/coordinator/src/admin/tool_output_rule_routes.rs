@@ -166,6 +166,7 @@ pub async fn delete_rule_route(
 ) -> Result<StatusCode, AdminError> {
     if !store::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())? {
         // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        super::strict::log_absent_delete("DELETE /admin/tool-output-rules/:name", &name);
         return Ok(StatusCode::NO_CONTENT);
     }
     reinstall(&state).await;

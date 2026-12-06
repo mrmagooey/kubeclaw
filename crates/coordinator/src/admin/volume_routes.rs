@@ -451,7 +451,10 @@ pub async fn delete_volume_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/volumes/:name", &name);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(ClassDeleteError::Referenced(by)) => Err(AdminError::conflict(
             "volume_in_use",
             format!("the class is named by {}; remove it from their volumes first", by.join(", ")),

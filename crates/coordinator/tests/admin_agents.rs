@@ -77,7 +77,7 @@ async fn put_creates_then_updates_with_201_then_200() {
     assert_eq!(v["modes"], "both");
     assert_eq!(v["model"], Value::Null);
     assert_eq!(v["max_output_tokens"], Value::Null);
-    assert!(v.get("warnings").is_none(), "no warnings key when empty: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "no warnings key when empty: {v}");
 
     let mut upd = profile();
     upd["description"] = json!("Looks things up, twice");
@@ -103,7 +103,7 @@ async fn put_accepts_the_run_agent_opt_in_and_refuses_start_agent() {
     body["tools"] = json!(["kubeclaw/run_agent"]);
     let (st, v) = put_profile(&a, "nester", &body).await;
     assert_eq!(st, 201, "{v}");
-    assert!(v.get("warnings").is_none(), "no unmatched-tool warning for run_agent: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "no unmatched-tool warning for run_agent: {v}");
     body["tools"] = json!(["kubeclaw/start_agent"]);
     let (st, v) = put_profile(&a, "starter", &body).await;
     assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
@@ -511,7 +511,7 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
     // Inherit: null in the view, no warning when the deployment budget fits.
     let (st, v) = put("p", profile()).await;
     assert_eq!(st, 201);
-    assert!(v["thinking_budget_tokens"].is_null() && v.get("warnings").is_none(), "{v}");
+    assert!(v["thinking_budget_tokens"].is_null() && v["warnings"] == serde_json::json!([]), "{v}");
     // A budget stored and viewed.
     let (st, v) = put("p", with(json!(2048), None)).await;
     assert_eq!((st, v["thinking_budget_tokens"].clone()), (200, json!(2048)), "{v}");
@@ -543,5 +543,5 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
         "{v}"
     );
     let (_, v) = put("small", with(json!(0), Some(4000))).await;
-    assert!(v.get("warnings").is_none(), "an explicit off never warns: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "an explicit off never warns: {v}");
 }

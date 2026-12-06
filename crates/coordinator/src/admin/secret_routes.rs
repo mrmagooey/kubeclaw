@@ -287,6 +287,7 @@ pub async fn delete_secret_route(
         .map_err(|e| db_err("reading secret metadata", &name, e))?
     else {
         // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        super::strict::log_absent_delete("DELETE /admin/secrets/:name", &name);
         return Ok(StatusCode::NO_CONTENT);
     };
     // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails

@@ -98,7 +98,7 @@ async fn upstream_round_trips_on_put_get_and_list_and_the_unrouted_control_has_n
     let a = admin().await;
     let (s, body) = put(&a, "mcpx", &manifest("mcpx", "https://mcp.example.com/v1/mcp", Some(json!({"credential": "mcp-static"})))).await;
     assert_eq!((s, &body["upstream"]), (201, &json!({"credential": "mcp-static"})), "{body}");
-    assert!(body.get("warnings").is_none(), "a routed https endpoint draws no warning (the member is omitted when empty): {body}");
+    assert!(body["warnings"] == serde_json::json!([]), "a routed https endpoint draws no warning (the member is omitted when empty): {body}");
     let got: Value = a.client.get(format!("http://{}/admin/registry/capabilities/mcpx", a.addr)).bearer_auth(&a.token).send().await.unwrap().json().await.unwrap();
     assert_eq!(got["upstream"], json!({"credential": "mcp-static"}));
     let list: Value = a.client.get(format!("http://{}/admin/registry/capabilities", a.addr)).bearer_auth(&a.token).send().await.unwrap().json().await.unwrap();
@@ -173,7 +173,7 @@ async fn a_non_cluster_endpoint_without_upstream_warns_and_the_cluster_shapes_do
     assert!(v["warnings"][0].as_str().unwrap().starts_with("endpoint host 10.0.0.5 is not a cluster service name"), "{v}");
     for (name, endpoint) in [("c1", "https://a.b.svc.cluster.local/mcp"), ("c2", "https://a.b.svc/mcp"), ("c3", "https://a.b/mcp"), ("c4", "https://echo/mcp")] {
         let (s, v) = put(&a, name, &manifest(name, endpoint, None)).await;
-        assert!(s == 201 && v.get("warnings").is_none(), "{endpoint}: {v}");
+        assert!(s == 201 && v["warnings"] == serde_json::json!([]), "{endpoint}: {v}");
     }
     // upstream, workload: no D8-style warning. The plain-http warning still applies for an http entry.
     let (_, v) = put(&a, "routed", &manifest("routed", "http://plain.example.com:8080/mcp", Some(json!({"credential": "mcp-plain"})))).await;

@@ -126,6 +126,7 @@ pub async fn delete_conversation_route(
         .await
         .map_err(internal)?
     else {
+        super::strict::log_absent_delete("DELETE /admin/conversations/:id", &id.to_string());
         return Ok(StatusCode::NO_CONTENT);
     };
     let key = SlotKey::new(&instance, &conv_ref);

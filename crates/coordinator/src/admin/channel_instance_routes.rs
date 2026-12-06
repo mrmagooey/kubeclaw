@@ -346,8 +346,10 @@ async fn stored_with_credential(
         .map_err(|_| AdminError::internal())?
         .ok_or_else(AdminError::internal)?;
     let mut body = serde_json::to_value(&instance).map_err(|_| AdminError::internal())?;
-    if let (Some(credential), Some(obj)) = (credential, body.as_object_mut()) {
+    // Every key of the view is always present: `credential` is `null` unless this call minted one, `warnings` is `[]` when none.
+    if let Some(obj) = body.as_object_mut() {
         obj.insert("credential".to_string(), serde_json::json!(credential));
+        obj.insert("warnings".to_string(), serde_json::json!(Vec::<&str>::new()));
     }
     // A channel instance with no role bound to it has an empty ceiling: every one of its users gets no tools.
     // Only the PUT asks for this; GET and rotate return the plain stored shape.
@@ -385,10 +387,8 @@ async fn stored_with_credential(
                 warnings.push(ACTIVITY_MEMBERS_UNUSED_WARNING);
             }
         }
-        if !warnings.is_empty() {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("warnings".to_string(), serde_json::json!(warnings));
-            }
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("warnings".to_string(), serde_json::json!(warnings));
         }
     }
     Ok(body)
@@ -656,7 +656,10 @@ pub async fn delete_channel_instance_route(
             Ok(StatusCode::NO_CONTENT)
         }
         // Repeating a delete (or deleting an id that never existed: the two cannot be told apart) is `204` too.
-        Ok(false) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/channel-instances/:id", &id);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(AdminError::conflict(
             "in_use",
             "the channel instance still has schedules; cancel them first",

@@ -3,7 +3,7 @@
 //! Exposure: `admin:agent_runs` shows every user's run, including task text, profile snapshot and result previews, just
 //! as `admin:tasks` shows other users' task descriptions and results; grant it as sensitively.
 //! Reads need `read`, mutations `admin`. A PUT is validated field by field (`validation::agent_profile_errors`) before any
-//! database write; its body answers with the stored profile plus `warnings` (only when there are some).
+//! database write; its body answers with the stored profile plus `warnings` (`[]` when there are none).
 
 use std::sync::Arc;
 
@@ -223,9 +223,7 @@ pub async fn put_agent_profile_route(
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
     state.usage.warn_profile_model(&state.pool, &name, stored.model.as_deref()).await;
     let mut out = profile_view(&stored);
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
-    }
+    out["warnings"] = json!(warnings);
     Ok((status, Json(out)).into_response())
 }
 
@@ -240,6 +238,8 @@ pub async fn delete_agent_profile_route(
     // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
     if removed {
         tracing::info!(admin = %principal.0, profile = %name, "admin agent profile deleted");
+    } else {
+        super::strict::log_absent_delete("DELETE /admin/agent-profiles/:name", &name);
     }
     Ok(StatusCode::NO_CONTENT)
 }
