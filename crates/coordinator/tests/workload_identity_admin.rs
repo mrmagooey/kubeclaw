@@ -591,7 +591,7 @@ async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_on
     let (s, text) = e
         .post("/admin/registry/capabilities/legacy/service-token")
         .await;
-    assert_eq!(s, 200, "{text}");
+    assert_eq!(s, 201, "{text}");
     assert!(serde_json::from_str::<Value>(&text).unwrap()["token"]
         .as_str()
         .is_some_and(|t| t.matches('.').count() == 2));
@@ -674,7 +674,7 @@ async fn adding_workload_revokes_a_manually_minted_token_and_changing_the_pair_b
     let (s, _) = e
         .post("/admin/registry/capabilities/rag/service-token")
         .await;
-    assert_eq!(s, 200);
+    assert_eq!(s, 201);
     assert_eq!(e.epoch("rag").await, Some(0));
     let with = |sa: &str| {
         manifest(

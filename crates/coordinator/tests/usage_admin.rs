@@ -679,14 +679,14 @@ async fn item_routes_validate_the_path_and_delete_removes() {
             );
         }
     }
-    // absent: 404 for GET and DELETE, also for an unknown subject
+    // absent: 404 for GET, 204 for DELETE (the repeat of a delete), also for an unknown subject
     for path in [
         "/admin/usage/budgets/user/alice/tokens/day",
         "/admin/usage/budgets/user/nobody/tokens/day",
         "/admin/usage/budgets/group/nogroup/tokens/day",
     ] {
         assert_eq!(get(&w, path).await.0, 404, "GET {path}");
-        assert_eq!(delete(&w, path).await.0, 404, "DELETE {path}");
+        assert_eq!(delete(&w, path).await.0, 204, "DELETE {path}");
     }
     let path = "/admin/usage/budgets/user/svc%3Adocs/tokens/day";
     assert_eq!(delete(&w, path).await.0, 204);
@@ -886,7 +886,7 @@ async fn calls_page_newest_first_with_a_cursor_and_filters() {
         "newest first: {stamps:?}"
     );
     let first = &seen[0];
-    assert_eq!(first["user"], "bob");
+    assert_eq!(first["user"]["username"], "bob");
     for k in [
         "id",
         "created_at",

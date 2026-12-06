@@ -341,8 +341,8 @@ async fn get_unknown_is_404_not_found_and_delete_204_then_404() {
     assert_eq!(f.put(&admin, "r1", &rule("r1")).await.status(), 201);
     assert_eq!(f.delete(&admin, "r1").await.status(), 204);
     let again = f.delete(&admin, "r1").await;
-    assert_eq!(again.status(), 404);
-    assert_eq!(common::admin_error(again).await["code"], "not_found");
+    // The repeat of a delete is 204.
+    assert_eq!(again.status(), 204);
     assert_eq!(f.get(&admin, "/r1").await.status(), 404);
 }
 
