@@ -780,7 +780,9 @@ async fn each_api_serves_only_its_own_kind() {
         (Method::DELETE, format!("/v1/tool-calls/{run_id}")),
     ] {
         let r = send(&w, Some(&tok), method.clone(), &path, None, &[]).await;
-        assert_eq!(r.status, 404, "{method} {path}: {}", r.body);
+        // A delete of an id that is not (any more) this API's is the repeat of a delete: 204, nothing is touched.
+        let want = if method == Method::DELETE { 204 } else { 404 };
+        assert_eq!(r.status, want, "{method} {path}: {}", r.body);
     }
     let ids = |r: &Resp| -> Vec<String> {
         r.body["items"]

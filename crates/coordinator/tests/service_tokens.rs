@@ -170,7 +170,7 @@ async fn mint_creates_the_principal_with_default_buckets_once_and_returns_a_veri
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 201);
     let tok = resp.json::<Value>().await.unwrap()["token"]
         .as_str()
         .unwrap()
@@ -419,7 +419,7 @@ async fn admin_routes_map_service_principal_refusals_to_400_and_quota_accepts_sv
         .send()
         .await
         .unwrap();
-    assert_eq!(minted.status(), 200);
+    assert_eq!(minted.status(), 201);
 
     // set-password
     let pw = |u: &str| {
@@ -506,7 +506,7 @@ async fn mint_and_rotate_repair_a_missing_default_bucket_and_never_overwrite_tun
     let (pool, _c) = test_pool().await;
     let (addr, _ring, token) = setup_admin_with_cap(&pool, "rag").await;
     let client = reqwest::Client::new();
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
         .fetch_one(&pool)
         .await
@@ -568,7 +568,7 @@ async fn mint_and_rotate_refuse_a_disabled_principal_until_it_is_enabled() {
     grant(&pool, &root, "admin", "admin:*").await;
     let client = reqwest::Client::new();
     let rtok = login(&client, addr, "root", "root password 1234").await;
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     let epoch = || {
         let pool = pool.clone();
         async move {
@@ -631,7 +631,7 @@ async fn capability_delete_retires_first_and_a_retire_failure_leaves_the_manifes
         .send().await.unwrap();
     assert_eq!(put.status(), 201);
     // The earlier delete found no principal, so mint now creates one (active).
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     let svc: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:rag'"#)
         .fetch_one(&pool)
         .await
