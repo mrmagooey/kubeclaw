@@ -230,6 +230,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `conversation_busy` | 409 | - | the conversation's turn slot could not be taken in time |
 | `delegate_unavailable` | 409 | - | the delegate is disabled, erased or pending |
 | `external_name` | 409 | - | the name is an external pointer |
+| `foreground_run` | 409 | - | the run belongs to its turn: cancel the turn instead |
 | `grant_exists` | 409 | - | an identical grant exists |
 | `group_bound_by_roles` | 409 | - | a role is still bound to the group |
 | `group_exists` | 409 | - | the group exists |
@@ -346,6 +347,7 @@ parentheses after the message.
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
 | `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
 | `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
+| `foreground_run` | `POST /admin/agent-runs/:id/cancel` | the run is a foreground run (it has no task); the body carries `turn_id`: `POST /admin/turns/:turn_id/cancel` |
 | `hold_changed` | `POST /admin/volumes/orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
@@ -388,6 +390,8 @@ seconds in a key ending `_secs` (`ttl_secs`, `deadline_secs`, `timeout_secs`, `a
 The registry manifests of tools, sandboxes, capabilities and channels are documents authored against the published schemas
 (`crates/proto/schemas/`) and keep their own key names (`timeout_seconds`, `background.deadline_seconds`).
 
+Exceptions to these units: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names. The model-facing `start_agent` argument is `deadline_seconds`; the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds: a client paging by time uses cursors, not displayed timestamps. Action routes answer a report, not the resource: `POST .../erase`, `POST /admin/volumes/orphans/release`, `POST /admin/identities/clear-relink`; `POST /admin/secrets` is a named upsert; a cancel of an ended turn is `404` (turns are live objects); `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously (list the instances with `status=erasing` for the count). Every key of a view is present: `warnings` is `[]` and `ceiling`, `credential`, `api_key` are `null` when empty (selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`, and the error envelope, are exempt). Body fields: `POST /admin/identities/clear-relink` takes `channel_instance` (CLI `--channel-instance`); a service view names `origin_channel_instance`.
+
 ### Filters, identifiers and mutations
 
 - One vocabulary on every route: `user=<username>`, `channel_instance=<id>`, `status=<lifecycle value>`, `since=`/`until=`
@@ -397,7 +401,7 @@ The registry manifests of tools, sandboxes, capabilities and channels are docume
 - Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`, on every route that takes one.
 - A user in any role of an object is one reference, `{"id", "username", "integration"}`, under a role key (`user`, `decided_by`, `granted_by`, `delegate`, `target`, `created_by`, `cancelled_by`, `updated_by`). No reference is `null`; a user whose row cannot be read is `{"id": <id>, "username": null, "integration": false}` (the same rule on every route). The user resource itself (`/admin/users*`) carries its own `id` and `username`. A resource's own id is `id`, its lifecycle is `status`, its creation time `created_at`. Write routes take the username.
 - Every resource has an item URL with `GET`. `DELETE` never takes a body.
-- Mutations return the resource they changed. **Verbs (convention 3):** `PUT /x/:name` is an idempotent full replace, `201` when it creates and `200` when it replaces; `POST /x` creates with a server id and answers `201` with the resource (a run start answers `202`: the run finishes later, see `Location`; a minted credential, `POST /admin/channel-tokens` and `POST .../service-token`, is `201`); `POST /x/:id/<action>` is a state transition and answers the resource, `200` (`202` when it completes later); cancel is always `POST .../cancel`. `DELETE` removes or revokes and answers `204`, and repeating it answers `204` again: a thing that is gone and a thing that never existed cannot be told apart where nothing is kept, so both are `204`. `404` stays only where the row is kept after the delete and an unknown id can be told (an API key, an access grant) and where the parent is missing (`DELETE /admin/volumes/:name/instances` of an unknown class). One stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone.
+- Mutations return the resource they changed. **Verbs (convention 3):** `PUT /x/:name` is an idempotent full replace, `201` when it creates and `200` when it replaces; `POST /x` creates with a server id and answers `201` with the resource (a run start answers `202`: the run finishes later, see `Location`; a minted credential, `POST /admin/channel-tokens` and `POST .../service-token`, is `201`); `POST /x/:id/<action>` is a state transition and answers the resource, `200` (`202` when it completes later); cancel is always `POST .../cancel`. `DELETE` removes or revokes and answers `204`, and repeating it answers `204` again: a thing that is gone and a thing that never existed cannot be told apart where nothing is kept, so both are `204`. A `DELETE` of something that does not exist is `204` as well (a hard-deleted row cannot be told from one that never existed) and is logged at `info` with the route template and the name or id, never audited, so a typo is visible to operators. `404` stays only where the row is kept after the delete and an unknown id can be told (an API key, an access grant: an id that never existed is `404`) and where the parent is missing (`DELETE /admin/volumes/:name/instances` of an unknown class). One stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone.
 
 ### No CORS: use a same-origin proxy
 
@@ -692,7 +696,7 @@ The decision is recorded as a delegate's: `authz_audit` row on `approval:<tool>`
 
 ### GET /v1/delegated/activity/turns
 
-Login session only; scope `activity`. The mirror of the owner's `GET /v1/activity/turns` (the delegated side has no single-turn read). The activity list of the visible targets (`?user=<username>` narrows; `conversation=<uuid>`; `limit` 1 to 500, default 100, and `cursor`), live entries first, then newest first, as `{"epoch", "items": [...], "next_cursor": ...}` with `user` on every entry; the list is a snapshot of the in-memory hub, so an entry that ends between two pages can repeat or be missed. (The owner's list answers `{epoch, items}` with `limit` 1 to 100 and no cursor until a later change.) Entries are ALWAYS at `level: "status"`: never detail, whatever the instance allows and even when the caller is also an operator (on these routes the caller acts as a delegate), and an entry carries no `approval_id`. The caller's own entries, roster membership and operator rights do not count here. One read audit row per target is written at the request (see "Every delegated read is audited" above); the status level itself carries no argument audit. `404 activity_disabled` while the activity hub is off.
+Login session only; scope `activity`. The mirror of the owner's `GET /v1/activity/turns` (the delegated side has no single-turn read). The activity list of the visible targets (`?user=<username>` narrows; `conversation=<uuid>`; `limit` 1 to 500, default 100, and `cursor`), live entries first, then newest first, as `{"epoch", "items": [...], "next_cursor": ...}` with `user` on every entry; the list is a snapshot of the in-memory hub, so an entry that ends between two pages can repeat or be missed. (The owner's list pages the same way.) Entries are ALWAYS at `level: "status"`: never detail, whatever the instance allows and even when the caller is also an operator (on these routes the caller acts as a delegate), and an entry carries no `approval_id`. The caller's own entries, roster membership and operator rights do not count here. One read audit row per target is written at the request (see "Every delegated read is audited" above); the status level itself carries no argument audit. `404 activity_disabled` while the activity hub is off.
 
 ### GET /v1/delegated/activity/events
 
@@ -886,7 +890,7 @@ clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one a
 
 Manifests are JSON documents validated against the manifest schemas; their fields are described in
 `docs/tool-author-guide.md`, `docs/capability-author-guide.md` and `docs/channel-adapter-guide.md`. `PUT` is an upsert: `201` when created, `200` when
-updated; the body may carry `warnings` (advisories that do not block the write). `DELETE` is `204`, or `404`; only a channel type answers `409 in_use` (while an instance of it exists), a tool or capability delete never conflicts. Reads need `read`, writes `admin`, on the grant shown.
+updated; the body may carry `warnings` (advisories that do not block the write). `DELETE` is `204` (also when the name does not exist); only a channel type answers `409 in_use` (while an instance of it exists), a tool or capability delete never conflicts. Reads need `read`, writes `admin`, on the grant shown.
 
 ### GET /admin/registry/tools
 
@@ -1570,13 +1574,14 @@ is the message store and `authz_audit`.
   Status-level reads by admins are not audited. Conversation roster members come from the rosters adapters report (channel adapter guide section 6d): a report is believed for `KUBECLAW_ROSTER_MAX_AGE_SECS`
   (default 1800 s) after it arrives, and only on an `adapter_attested` instance with `group_policy: members`; an error looking it up means no member access for that read (fail closed). A member sees the turns of the
   conversation that started before they joined (access is decided at read time, not at the turn's start), and sees the tool name of a pending approval in a turn they did not start (never its `approval_id`).
+  Roster members of a group conversation receive the owner's user reference `{id, username, integration}` on the entries they may see (before cycle D the username only): intended, the id is not a secret.
   The stream reloads membership on a roster change and at each keepalive, and sends a fresh `snapshot` when the viewer's set of visible turns changed. A member removed by an adapter report loses access at once;
   worst case, an adapter that stops reporting leaves its members in place for `KUBECLAW_ROSTER_MAX_AGE_SECS`.
 
 ### GET /v1/activity/turns
 
-`?conversation=<uuid>&limit=<1..100>` (default 50). Answers `{"epoch", "items": [summary...]}`: the caller's visible entries, live turns first, then by `started_at` descending. `conversation` filters by the
-conversation id. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..100), `400 unknown_parameter` (an unknown parameter) or `invalid_<name>` (a malformed one).
+`?conversation=<uuid>&limit=<1..500>&cursor=` (limit default 100). Answers `{"epoch", "items": [summary...], "next_cursor"}`: the caller's visible entries, live turns first, then newest first, then turn id. `conversation` filters by the
+conversation id. The keyset is a snapshot of the in-memory hub: an entry that ends between two pages can repeat or be missed (owner and delegated lists alike); follow `next_cursor` until it is `null`. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..500), `400 invalid_cursor`, `400 unknown_parameter` (an unknown parameter) or `invalid_<name>` (a malformed one).
 
 The summary: `id` (the turn id), `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
 `conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `user` (the owner as a user reference), `model`, `status` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
@@ -1769,7 +1774,7 @@ Grant `admin:agent_profiles`, admin. `204` (repeatable). A run already started k
 
 ### GET /admin/agent-runs
 
-Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does. Paginated, newest first. Query `user` (a username; an unknown one is `404` naming `user`),
+Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does, with one exception: **operators never see the arguments or the output of a direct tool call.** For an item of `kind: "tool_call"` (here, on `GET /admin/agent-runs/:id`, in the cancel's answer, and on the task of such a run under `/admin/tasks*`) the view carries `tool` (the name) and omits `task`, `result_preview`, `result`, `attachments` and, on the task, `description`, `result_preview` and `result_content`; only the owner (`/v1/tool-calls`) reads them. This is enforced in the operator projections (`admin/agent_routes.rs`, `admin/task_routes.rs`); the audit and usage rows are unaffected. Paginated, newest first. Query `user` (a username; an unknown one is `404` naming `user`),
 `conversation` (UUID), `status` (any value of the table below) and `profile`; a bad `status` (`400 invalid_status`) or `conversation` (`400 invalid_id`) is refused naming it. A run in a list is `{id, profile,
 kind, user, status, terminal, mode, conversation_id, channel_instance, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
 model, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_count, is_error, result_preview, created_at,
@@ -1834,7 +1839,7 @@ In full: `attachments` (the files the parent passed: `[{handle, sha256, mime, si
 
 ### POST /admin/agent-runs/:id/cancel
 
-Grant `admin:agent_runs`, admin. The operator's cancel of an agent run, with the semantics of the owner's [`POST /v1/agent-runs/:id/cancel`](#post-v1agent-runsidcancel): the run's task is cancelled and the answer is the run's operator object (as `GET /admin/agent-runs/:id`), `202` while the run settles (its `status` becomes `cancelled` within seconds), `200` and the unchanged object when the run already ended or has no task to cancel (a foreground run belongs to its turn: [`POST /admin/turns/:turn_id/cancel`](#post-adminturnsturn_idcancel)). `400` for a non-UUID id; `404` when absent. Audited: `authz_audit` rows under `task:<id>` and `agent_run:<id>` naming the operator, and `cancelled_by = admin:<operator id>` on the task. `kubeclaw-admin agent-run cancel <id>`.
+Grant `admin:agent_runs`, admin. The operator's cancel of an agent run, with the semantics of the owner's [`POST /v1/agent-runs/:id/cancel`](#post-v1agent-runsidcancel): the run's task is cancelled and the answer is the run's operator object (as `GET /admin/agent-runs/:id`), `202` while the run settles (its `status` becomes `cancelled` within seconds), `200` and the unchanged object when the run's task already ended. A foreground run has no task: it belongs to its turn, and the answer is `409 foreground_run` (the body carries the `turn_id`; cancel it with [`POST /admin/turns/:turn_id/cancel`](#post-adminturnsturn_idcancel)). `400` for a non-UUID id; `404` when absent. Audited only when a cancel was requested (`202`): `authz_audit` rows under `task:<id>` and `agent_run:<id>` naming the operator, and `cancelled_by = admin:<operator id>` on the task; a `200` or `409` writes none. `admin admin:agent_runs` can therefore cancel background runs (before this change only `admin:tasks` could cancel their tasks). A direct tool call is answered in the operator's restricted view (see [GET /admin/agent-runs](#get-adminagent-runs)). `kubeclaw-admin agent-run cancel <id>`.
 
 ## Audit
 
