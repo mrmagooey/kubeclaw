@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -12,11 +12,12 @@ use kubeclaw_proto::{validate, SchemaKind};
 use kubeclaw_store::sandbox::{self, SandboxManifest, SandboxPutOutcome};
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::manifest_error::{name_mismatch, schema_error_as};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::pagination::{Page};
 use super::validation;
 use super::access::Authed;
 use super::{AdminState};
-use super::AdminJson;
 
 
 /// Shells, interpreters and program runners: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's
@@ -191,12 +192,7 @@ pub fn precheck_sandbox(body: &serde_json::Value) -> Result<(), AdminError> {
             }
         }
     }
-    if let Err(e) = validate(SchemaKind::ManifestSandbox, body) {
-        let field = e.pointer.trim_start_matches('/').replace('/', ".");
-        let msg = e.to_string();
-        return Err(if field.is_empty() { AdminError::bad_request("invalid_sandbox", msg) } else { invalid(&field, msg) });
-    }
-    Ok(())
+    validate(SchemaKind::ManifestSandbox, body).map_err(|e| schema_error_as("invalid_sandbox", &e))
 }
 
 /// Everything registration checks, with the defaults applied. `Ok` carries the manifest as it will be stored.
@@ -481,8 +477,9 @@ pub fn sandbox_warnings(
 pub async fn put_sandbox_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     // Cheap body validation first; the services query is only needed to resolve credentials.
     precheck_sandbox(&body)?;
@@ -505,11 +502,7 @@ pub async fn put_sandbox_route(
         scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {
-        return Err(AdminError::bad_request(
-            "invalid_sandbox",
-            format!("URL name {name:?} does not match manifest name {:?}", manifest.name),
-        )
-        .with_field("name"));
+        return Err(name_mismatch(&name, "name", &manifest.name));
     }
 
     // V4: naming a volume class the stored sandbox did not needs `admin:volumes` too; compared with the pre-image inside the store's
@@ -545,7 +538,8 @@ pub async fn put_sandbox_route(
 pub async fn get_sandbox_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<SandboxManifest>, AdminError> {
     sandbox::get(&state.pool, &name)
         .await
@@ -557,9 +551,9 @@ pub async fn get_sandbox_route(
 pub async fn list_sandboxes_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<SandboxManifest>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let all = sandbox::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     Ok(Json(Page::from_all(all, &page, |s| vec![s.name.clone()])))
 }
@@ -567,7 +561,8 @@ pub async fn list_sandboxes_route(
 pub async fn delete_sandbox_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let deleted = sandbox::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if deleted {

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -16,8 +16,8 @@ use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
-use super::AdminJson;
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::pagination::{Page};
 use super::access::Authed;
 use super::{AdminState};
 use crate::output_rules::validate;
@@ -97,10 +97,14 @@ async fn reinstall(state: &AdminState) {
 pub async fn put_rule_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<Value>,
 ) -> Result<Response, AdminError> {
-    let invalid = |e: validate::FieldError| AdminError::bad_request("invalid_rule", e.message).with_field(e.field);
+    let invalid = |e: validate::FieldError| {
+        let code = if e.message == "unknown field" { "unknown_field" } else { "invalid_rule" };
+        AdminError::bad_request(code, e.message).with_field(e.field)
+    };
     let rule = validate::validate(&name, &body).map_err(invalid)?.0;
 
     // The combined compile check runs inside the store's locked transaction, over the stored rules with this one applied, so two
@@ -135,7 +139,8 @@ pub async fn put_rule_route(
 pub async fn get_rule_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let rule = store::get(&state.pool, &name).await.map_err(|_| AdminError::internal())?.ok_or_else(|| not_found(&name))?;
     Ok(Json(view_with_hits(&rule, &state.turns.output_rules().rule_hits())))
@@ -144,9 +149,9 @@ pub async fn get_rule_route(
 pub async fn list_rules_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let all = store::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     let hits = state.turns.output_rules().rule_hits();
     let views: Vec<Value> = all.iter().map(|r| view_with_hits(r, &hits)).collect();
@@ -156,7 +161,8 @@ pub async fn list_rules_route(
 pub async fn delete_rule_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     if !store::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())? {
         return Err(not_found(&name));

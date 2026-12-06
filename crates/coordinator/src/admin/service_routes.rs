@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -24,18 +24,28 @@ use crate::secrets::service_spec::{
 };
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 const UNKNOWN_SECRET: &str = "unknown shared secret";
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
+fn internal() -> AdminError {
+    AdminError::internal()
 }
 
-fn internal() -> AdminError {
-    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+/// The refusal of a service name: a malformed one is a 400, every collision a 409.
+fn name_refusal_error(r: NameRefusal) -> AdminError {
+    let (status, code) = match r {
+        NameRefusal::Invalid => (StatusCode::BAD_REQUEST, "invalid_name"),
+        _ => (StatusCode::CONFLICT, "service_name_taken"),
+    };
+    AdminError::new(status, code, r.message()).with_field("name")
+}
+
+fn unknown_secret() -> AdminError {
+    AdminError::bad_request("unknown_secret", UNKNOWN_SECRET).with_field("secret")
 }
 
 #[derive(Serialize)]
@@ -71,7 +81,7 @@ fn render_url(host: &str, port: i32, path_prefix: &str) -> String {
 }
 
 async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceView>, AdminError> {
-    let fail = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let fail = |_| AdminError::internal();
     let owners: Vec<Uuid> = rows.iter().filter_map(|r| r.owner_user_id).collect();
     let names: HashMap<Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(pool, &owners)
         .await
@@ -142,14 +152,12 @@ pub(crate) struct CreateServiceRequest {
 pub async fn create_service_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<CreateServiceRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<CreateServiceRequest>,
 ) -> Result<(StatusCode, Json<ServiceView>), AdminError> {
     if body.secret.is_some() == body.per_user {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "exactly one of secret or per_user is required".to_string(),
-        )
-            .into());
+        return Err(AdminError::bad_request("invalid_secret_mode", "exactly one of secret or per_user is required")
+            .with_field("secret"));
     }
     // Both shapes need a managed key (a template's per-user keys, a shared service's named secret); the file backend stores none.
     if state.secrets.backend == crate::secrets::BackendKind::File {
@@ -165,15 +173,16 @@ pub async fn create_service_route(
         .await
         .map_err(|_| internal())?
     {
-        return Err((refusal.status(), refusal.message().to_string()).into());
+        return Err(name_refusal_error(refusal));
     }
-    let target =
-        parse_service_url(&body.url).map_err(|m| (StatusCode::BAD_REQUEST, m.to_string()))?;
-    let position = parse_auth(&body.auth).map_err(|m| (StatusCode::BAD_REQUEST, m.to_string()))?;
+    let target = parse_service_url(&body.url)
+        .map_err(|m| AdminError::bad_request("invalid_url", m.to_string()).with_field("url"))?;
+    let position = parse_auth(&body.auth)
+        .map_err(|m| AdminError::bad_request("invalid_auth", m.to_string()).with_field("auth"))?;
     // The DB does not enforce the key shape; a name that is not a legal secret key can never have a secret_meta row.
     if let Some(secret) = &body.secret {
         if !kubeclaw_broker::secrets::is_valid_secret_key(secret) {
-            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()).into());
+            return Err(unknown_secret());
         }
     }
     let scope = if body.per_user {
@@ -197,16 +206,8 @@ pub async fn create_service_route(
     };
     let row = match service::insert_service_locking_secret(&state.pool, &new).await {
         Ok(row) => row,
-        Err(StoreError::UnknownSecret) => {
-            return Err((StatusCode::BAD_REQUEST, UNKNOWN_SECRET.to_string()).into())
-        }
-        Err(StoreError::Conflict) => {
-            return Err((
-                StatusCode::CONFLICT,
-                NameRefusal::Taken.message().to_string(),
-            )
-                .into())
-        }
+        Err(StoreError::UnknownSecret) => return Err(unknown_secret()),
+        Err(StoreError::Conflict) => return Err(name_refusal_error(NameRefusal::Taken)),
         Err(e) => {
             tracing::error!(error = %e, "inserting an operator service failed");
             return Err(internal());
@@ -229,35 +230,32 @@ pub async fn create_service_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListServicesQuery {
     user: Option<String>,
     #[serde(default)]
     operator: bool,
     status: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListServicesQuery);
 
 /// `GET /admin/services[?user=<username>|operator=true][&status=...]`. 400 for an unknown status or both owner filters; 404 for an
 /// unknown username.
 pub async fn list_services_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListServicesQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListServicesQuery>,
 ) -> Result<Json<Page<ServiceView>>, AdminError> {
     if q.operator && q.user.is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "user and operator are mutually exclusive".to_string(),
-        )
-            .into());
+        return Err(AdminError::bad_request("conflicting_parameters", "user and operator are mutually exclusive")
+            .with_field("operator"));
     }
     let status = match &q.status {
         None => None,
         Some(s) => Some(parse_status(s).ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("{s:?} is not a service status"),
-            )
+            AdminError::bad_request("invalid_status", format!("{s:?} is not a service status")).with_field("status")
         })?),
     };
     let owner_filter: Option<Option<Uuid>> = if q.operator {
@@ -272,7 +270,7 @@ pub async fn list_services_route(
     } else {
         None
     };
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let rows =
         service::list_services_page(&state.pool, owner_filter, status, page.limit + 1, after)
@@ -288,7 +286,8 @@ pub async fn list_services_route(
 pub async fn get_service_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<Uuid>,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ServiceView>, AdminError> {
     let row = service::get_service(&state.pool, id)
         .await
@@ -306,7 +305,8 @@ pub async fn get_service_route(
 pub async fn delete_service_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<Uuid>,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<axum::response::Response, AdminError> {
     let deps = LifecycleDeps {
         pool: state.pool.clone(),
@@ -381,14 +381,10 @@ async fn transition(
         }
     }
     if !changed {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "cannot {action}: the service is {}",
-                status_str(before.status)
-            ),
-        )
-            .into());
+        return Err(AdminError::conflict(
+            "invalid_service_state",
+            format!("cannot {action}: the service is {}", status_str(before.status)),
+        ));
     }
     let row = service::get_service(&state.pool, id)
         .await
@@ -430,7 +426,8 @@ async fn transition(
 pub async fn approve_service_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<Uuid>,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
@@ -447,7 +444,8 @@ pub async fn approve_service_route(
 pub async fn reject_service_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<Uuid>,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
@@ -464,7 +462,8 @@ pub async fn reject_service_route(
 pub async fn disable_service_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<Uuid>,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,

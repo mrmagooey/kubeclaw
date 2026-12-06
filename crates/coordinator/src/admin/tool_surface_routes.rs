@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::capability_health::ToolSurfaceRow;
 use kubeclaw_store::registry;
 
 use super::error::AdminError;
+use super::strict::{AdminPath, NoParams, StrictQuery};
 use super::access::Authed;
 use super::{AdminState};
 use crate::capability::tool_policy::ToolSurface;
@@ -42,7 +43,8 @@ pub(super) fn tool_surface_view(row: Option<ToolSurfaceRow>) -> serde_json::Valu
 pub async fn get_capability_tools_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     registry::get_capability(&state.pool, &name)
         .await

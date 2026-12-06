@@ -1300,7 +1300,7 @@ pub fn agent_profile_thinking_warnings(thinking_budget_tokens: Option<i32>, max_
     }
 }
 
-const AGENT_PROFILE_FIELDS: &[&str] = &[
+pub(crate) const AGENT_PROFILE_FIELDS: &[&str] = &[
     "name",
     "description",
     "system_prompt",

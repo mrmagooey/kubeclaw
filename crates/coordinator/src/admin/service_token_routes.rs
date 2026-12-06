@@ -3,11 +3,11 @@
 //! background (turn-less) gateway calls. Gated by `admin:capabilities`.
 
 use super::error::AdminError;
+use super::strict::{AdminPath, NoParams, OptionalStrictJson, StrictQuery};
 use super::service_principal::ensure_default_buckets;
 use super::access::Authed;
-use super::{AdminState, OptionalAdminJson};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use super::{AdminState};
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_store::registry::WorkloadDecl;
@@ -21,6 +21,7 @@ const DEFAULT_TTL_SECS: u64 = 2_592_000;
 const MAX_TTL_SECS: u64 = 7_776_000;
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ServiceTokenRequest {
     #[serde(default)]
     ttl_secs: Option<u64>,
@@ -30,18 +31,14 @@ pub(crate) struct ServiceTokenResponse {
     token: String,
 }
 
-fn no_body(s: StatusCode) -> AdminError {
-    AdminError::from(s)
-}
-
 fn ttl(req: &ServiceTokenRequest) -> Result<Duration, AdminError> {
     let secs = req.ttl_secs.unwrap_or(DEFAULT_TTL_SECS);
     if secs == 0 || secs > MAX_TTL_SECS {
-        return Err((
-            StatusCode::BAD_REQUEST,
+        return Err(AdminError::bad_request(
+            "invalid_ttl",
             format!("ttl_secs must be between 1 and {MAX_TTL_SECS}, got {secs}"),
         )
-            .into());
+        .with_field("ttl_secs"));
     }
     Ok(Duration::from_secs(secs))
 }
@@ -70,7 +67,7 @@ fn mint(
             },
             ttl,
         )
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     // (never log `token` -- a bearer credential.)
     Ok(Json(ServiceTokenResponse { token }))
 }
@@ -102,9 +99,9 @@ const DISABLED_MSG: &str =
 async fn refuse_if_disabled(state: &AdminState, capability: &str) -> Result<(), AdminError> {
     match identity::service_principal_status(&state.pool, capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
     {
-        Some(s) if s != "active" => Err((StatusCode::CONFLICT, DISABLED_MSG.to_string()).into()),
+        Some(s) if s != "active" => Err(AdminError::conflict("service_principal_disabled", DISABLED_MSG)),
         _ => Ok(()),
     }
 }
@@ -112,26 +109,23 @@ async fn refuse_if_disabled(state: &AdminState, capability: &str) -> Result<(), 
 pub async fn mint_service_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
-    Path(capability): Path<String>,
-    OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
+    AdminPath(capability): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    OptionalStrictJson(body): OptionalStrictJson<ServiceTokenRequest>,
 ) -> Result<Json<ServiceTokenResponse>, AdminError> {
     let ttl = ttl(&body)?;
     let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
     else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("capability {capability:?} is not registered"),
-        )
-            .into());
+        return Err(AdminError::not_found(format!("capability {capability:?} is not registered")).with_field("name"));
     };
     if let Some(msg) = workload_mint_refusal(&capability, manifest.workload.as_ref()) {
-        return Err((StatusCode::CONFLICT, msg).into());
+        return Err(AdminError::conflict("capability_has_workload", msg));
     }
     let svc = identity::create_service_principal(&state.pool, &capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     if !svc.created {
         refuse_if_disabled(&state, &capability).await?;
     }
@@ -142,17 +136,13 @@ pub async fn mint_service_token_route(
     // token minted below. Not deterministically testable without a hook between the reads.
     let Some(current) = registry::get_capability(&state.pool, &capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
     else {
         let _ = identity::retire_service_principal(&state.pool, &capability).await;
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("capability {capability:?} is not registered"),
-        )
-            .into());
+        return Err(AdminError::not_found(format!("capability {capability:?} is not registered")).with_field("name"));
     };
     if let Some(msg) = workload_mint_refusal(&capability, current.workload.as_ref()) {
-        return Err((StatusCode::CONFLICT, msg).into());
+        return Err(AdminError::conflict("capability_has_workload", msg));
     }
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, created = svc.created, "admin service-token minted");
@@ -162,15 +152,16 @@ pub async fn mint_service_token_route(
 pub async fn rotate_service_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
-    Path(capability): Path<String>,
-    OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
+    AdminPath(capability): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    OptionalStrictJson(body): OptionalStrictJson<ServiceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     refuse_if_disabled(&state, &capability).await?;
     // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
     // ignores it); the response shape below is decided from the POST-rotate manifest.
     let hinted_workload = registry::get_capability(&state.pool, &capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
         .is_some_and(|m| m.workload.is_some());
     let early_ttl = if hinted_workload {
         None
@@ -183,17 +174,13 @@ pub async fn rotate_service_token_route(
             if e.downcast_ref::<kubeclaw_store::rbac::InvalidUserInput>()
                 .is_some()
             {
-                AdminError::bad_request("invalid_input", e.to_string())
+                AdminError::bad_request("invalid_name", e.to_string()).with_field("name")
             } else {
-                no_body(StatusCode::INTERNAL_SERVER_ERROR)
+                AdminError::internal()
             }
         })?
     else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("no service principal for capability {capability:?}"),
-        )
-            .into());
+        return Err(AdminError::not_found(format!("no service principal for capability {capability:?}")).with_field("name"));
     };
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, epoch = svc.token_epoch, "admin service-token rotated");
@@ -202,7 +189,7 @@ pub async fn rotate_service_token_route(
     // without a hook between the rotate and this read.
     let workload = registry::get_capability(&state.pool, &capability)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
         .is_some_and(|m| m.workload.is_some());
     let token = if workload {
         None
@@ -262,9 +249,9 @@ mod tests {
             b = b.header("content-type", ct);
         }
         let req = b.body(axum::body::Body::from(body)).unwrap();
-        OptionalAdminJson::<ServiceTokenRequest>::from_request(req, &())
+        OptionalStrictJson::<ServiceTokenRequest>::from_request(req, &())
             .await
-            .map(|OptionalAdminJson(r)| r.ttl_secs)
+            .map(|OptionalStrictJson(r)| r.ttl_secs)
     }
 
     #[tokio::test]
@@ -288,7 +275,7 @@ mod tests {
             ("{\"ttl_secs\":60}", None),
         ] {
             let e = extract(body, ct).await.err().expect(body);
-            assert_eq!(e.status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         }
     }
 }

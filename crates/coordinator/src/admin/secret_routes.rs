@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::secret_meta::{self, SecretMetaRow, SecretMode};
@@ -19,9 +19,10 @@ use crate::secrets::check_external_ref;
 use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 /// The 1..=8192 byte bound of a secret value (spec 5.2 uses the same bound for pasted keys).
 pub const MAX_SECRET_VALUE_BYTES: usize = 8192;
@@ -30,12 +31,8 @@ pub const BACKEND_READ_ONLY: &str = "backend_read_only";
 pub const BACKEND_READ_ONLY_MSG: &str = "this deployment's secret backend is read-only (KUBECLAW_SECRET_BACKEND=file); set KUBECLAW_SECRET_BACKEND to kubernetes or vault to store secret values, or register an external reference instead";
 pub const SECRET_STORE_UNAVAILABLE: &str = "secret_store_unavailable";
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
-
 fn internal() -> AdminError {
-    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    AdminError::internal()
 }
 
 /// A store error becomes a bare 500 on the wire and an error line in the log (what failed and for which name; never a value).
@@ -133,8 +130,9 @@ pub(crate) struct PutSecretRequest {
 pub async fn put_secret_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<PutSecretRequest>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutSecretRequest>,
 ) -> Result<Json<SharedSecretView>, AdminError> {
     if let Some(msg) = secret_name_error(&name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
@@ -210,7 +208,8 @@ pub(crate) struct RegisterSecretRequest {
 pub async fn register_secret_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<RegisterSecretRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<RegisterSecretRequest>,
 ) -> Result<(StatusCode, Json<SharedSecretView>), AdminError> {
     if let Some(msg) = secret_name_error(&body.name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
@@ -273,7 +272,8 @@ fn referenced_conflict(ids: &[Uuid]) -> AdminError {
 pub async fn delete_secret_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
@@ -352,7 +352,8 @@ impl SecretEntry {
 pub async fn get_secret_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<SharedSecretView>, AdminError> {
     let row = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
@@ -378,9 +379,13 @@ fn shared_view(row: SecretMetaRow) -> SharedSecretView {
 
 /// The `kind` filter of `GET /admin/secrets`; `limit`/`cursor` arrive through a second extractor (`PageQuery`).
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListSecretsQuery {
     kind: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListSecretsQuery);
 
 /// Which entries `GET /admin/secrets` keeps; `All` (no `kind`) is the original mixed list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,16 +418,15 @@ impl KindFilter {
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(query): AdminQuery<ListSecretsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(query): StrictQuery<ListSecretsQuery>,
 ) -> Result<Json<Page<SecretEntry>>, AdminError> {
     let kind = KindFilter::parse(query.kind.as_deref())?;
-    let page = page.resolve()?;
+    let page = query.page().resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "admin secret list: reading secret metadata failed");
-            StatusCode::INTERNAL_SERVER_ERROR
+            AdminError::internal()
         })?;
     let mut shared = Vec::new();
     let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
@@ -440,7 +444,7 @@ pub async fn list_secrets_route(
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "admin secret list: reading user names failed");
-                StatusCode::INTERNAL_SERVER_ERROR
+                AdminError::internal()
             })?;
     let per_user = counts
         .into_iter()
