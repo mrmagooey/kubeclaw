@@ -218,6 +218,21 @@ pub async fn set_password_as(
     password: &str,
     actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
+    set_password_audited(pool, username, password, actor.map(|a| (a, "password set"))).await
+}
+
+/// `POST /v1/password`: the user changes their own password. The same rules and the same stamp as [`set_password_as`] (every session
+/// issued before it ends, the caller's included); the one audit row is the user's own, reason `changed own password`. Never the password.
+pub async fn change_own_password(pool: &PgPool, username: &str, new_password: &str, user: uuid::Uuid) -> anyhow::Result<bool> {
+    set_password_audited(pool, username, new_password, Some((user, "changed own password"))).await
+}
+
+async fn set_password_audited(
+    pool: &PgPool,
+    username: &str,
+    password: &str,
+    audit: Option<(uuid::Uuid, &str)>,
+) -> anyhow::Result<bool> {
     let hash = hash_password(password).map_err(invalid_password)?;
 
     let existing: Option<(uuid::Uuid, String)> =
@@ -246,8 +261,8 @@ pub async fn set_password_as(
     .execute(&mut *tx)
     .await?;
     let done = res.rows_affected() == 1;
-    if let (Some(actor), true) = (actor, done) {
-        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), "password set").await?;
+    if let (Some((actor, reason)), true) = (audit, done) {
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), reason).await?;
     }
     tx.commit().await?;
     Ok(done)
