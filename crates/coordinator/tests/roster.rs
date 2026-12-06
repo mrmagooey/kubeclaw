@@ -737,7 +737,7 @@ async fn member_sees_pending_approval_tool_name_but_no_id() {
         .unwrap();
     report_roster(&aw, "c1", &[BOB_NATIVE]).await;
     let (_, list) = get_as(&aw, &aw.bob_token, "/v1/activity/turns").await;
-    let turn_id = list["items"][0]["turn_id"].as_str().expect("bob sees the turn").to_string();
+    let turn_id = list["items"][0]["id"].as_str().expect("bob sees the turn").to_string();
     let (status, v) = get_as(&aw, &aw.bob_token, &format!("/v1/activity/turns/{turn_id}")).await;
     assert_eq!(status, 200);
     let pending = v["events"]
@@ -755,7 +755,7 @@ async fn member_sees_pending_approval_tool_name_but_no_id() {
 fn is_snapshot_with(frame: &common::activity_world::Frame, turn_ids: &[&str]) -> bool {
     let ids: Vec<&str> = frame.data["items"]
         .as_array()
-        .map(|a| a.iter().map(|i| i["turn_id"].as_str().unwrap()).collect())
+        .map(|a| a.iter().map(|i| i["id"].as_str().unwrap()).collect())
         .unwrap_or_default();
     frame.name == "snapshot" && ids == turn_ids
 }
