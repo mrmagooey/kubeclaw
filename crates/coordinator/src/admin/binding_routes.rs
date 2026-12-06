@@ -29,7 +29,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_policy::{channel_trust, first_uncovered, Grant, PermissionSet, ResourceRef};
@@ -41,15 +41,12 @@ use kubeclaw_store::rbac::{
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
+use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::escalation::{self, NotDominated};
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::pagination::{Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
-
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
 
 /// Builds the `check` closure both routes pass to `rbac::create_binding`/
 /// `rbac::delete_binding`: given the role's permissions (loaded under the
@@ -162,6 +159,7 @@ async fn user_id_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> O
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BindingRequest {
     role: String,
     subject_kind: String,
@@ -175,13 +173,14 @@ pub(crate) struct BindingRequest {
 pub async fn create_binding_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<BindingRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<BindingRequest>,
 ) -> Result<(StatusCode, Json<CreateBindingResponse>), AdminError> {
     let actor_grants = state
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
 
     let result = rbac::create_binding_as(
         &state.pool,
@@ -257,24 +256,24 @@ pub async fn create_binding_route(
             ))
         }
         Err(e) if e.downcast_ref::<UnknownRole>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()).into())
+            Err(AdminError::not_found(e.to_string()).with_field("role"))
         }
         Err(e) if e.downcast_ref::<UnknownSubject>().is_some() => {
-            Err((StatusCode::NOT_FOUND, e.to_string()).into())
+            Err(AdminError::not_found(e.to_string()).with_field("subject"))
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
+            Err(AdminError::bad_request("invalid_subject_kind", e.to_string()).with_field("subject_kind"))
         }
         Err(e) if e.downcast_ref::<AnonymousBindingRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("anonymous_binding_refused", e.to_string()).with_field("subject"))
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("group_superuser_refused", e.to_string()).with_field("role"))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("protected_role", e.to_string()).with_field("role"))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -289,7 +288,8 @@ pub async fn create_binding_route(
 pub async fn delete_binding_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path((role, subject_kind, subject)): Path<(String, String, String)>,
+    AdminPath((role, subject_kind, subject)): AdminPath<(String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let body = BindingRequest {
         role,
@@ -301,7 +301,7 @@ pub async fn delete_binding_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
 
     let result = rbac::delete_binding_as(
         &state.pool,
@@ -336,23 +336,27 @@ pub async fn delete_binding_route(
             ))
         }
         Err(e) if e.downcast_ref::<AdminLockout>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("last_admin_lockout", e.to_string()))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("protected_role", e.to_string()).with_field("role"))
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
+            Err(AdminError::bad_request("invalid_subject_kind", e.to_string()).with_field("subject_kind"))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListBindingsQuery {
     role: Option<String>,
     subject: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListBindingsQuery);
 
 #[derive(Serialize)]
 pub(crate) struct BindingResponse {
@@ -412,10 +416,9 @@ async fn render_bindings(
 pub async fn list_bindings_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListBindingsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListBindingsQuery>,
 ) -> Result<Json<Page<BindingResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     // The `subject` filter is in the write routes' vocabulary (a username for `user` bindings), so it applies after rendering.
     let bindings = rbac::list_bindings(&state.pool, q.role.as_deref(), None)
         .await
@@ -434,7 +437,8 @@ pub async fn list_bindings_route(
 pub async fn get_binding_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path((role, subject_kind, subject)): Path<(String, String, String)>,
+    AdminPath((role, subject_kind, subject)): AdminPath<(String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<BindingResponse>, AdminError> {
     let bindings = rbac::list_bindings(&state.pool, Some(&role), None)
         .await

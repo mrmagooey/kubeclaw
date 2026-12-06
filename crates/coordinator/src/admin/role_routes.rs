@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::rbac::{
@@ -16,22 +16,21 @@ use kubeclaw_store::rbac::{
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation::{self, NotDominated};
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::pagination::{Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
-
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PutRoleRequest {
     permissions: Vec<PermissionWire>,
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PermissionWire {
     verb: String,
     resource: String,
@@ -68,8 +67,9 @@ fn log_role_put(
 pub async fn put_role_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<PutRoleRequest>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutRoleRequest>,
 ) -> Result<(StatusCode, Json<RoleResponse>), AdminError> {
     if rbac::is_protected_role_name(&name) {
         return Err(AdminError::conflict(
@@ -133,7 +133,7 @@ pub async fn put_role_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let target = escalation::to_permission_set(&permissions);
     if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
         escalation::log_refusal(&state.pool, principal, "role", &name, "put", &err).await;
@@ -172,15 +172,15 @@ pub async fn put_role_route(
             format!("role {name:?} is protected"),
         )),
         Err(e) if e.downcast_ref::<InvalidPermission>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
+            Err(AdminError::bad_request("invalid_permission", e.to_string()).with_field("permissions"))
         }
         Err(e) if e.downcast_ref::<InvalidRoleName>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
+            Err(AdminError::bad_request("invalid_role_name", e.to_string()).with_field("name"))
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("group_superuser_refused", e.to_string()))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -209,7 +209,8 @@ impl From<Role> for RoleResponse {
 pub async fn get_role_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<RoleResponse>, AdminError> {
     rbac::get_role(&state.pool, &name)
         .await
@@ -221,9 +222,9 @@ pub async fn get_role_route(
 pub async fn list_roles_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<RoleResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let roles = rbac::list_roles(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?
@@ -258,7 +259,8 @@ pub async fn list_roles_route(
 pub async fn delete_role_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     if rbac::is_bind_or_delete_protected_role_name(&name) {
         return Err(AdminError::conflict(
@@ -271,7 +273,7 @@ pub async fn delete_role_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
 
     let check = move |permissions: &[Permission]| {
         let target = escalation::to_permission_set(permissions);
@@ -306,6 +308,6 @@ pub async fn delete_role_route(
             "protected_role",
             format!("role {name:?} is protected"),
         )),
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
