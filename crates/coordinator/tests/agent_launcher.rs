@@ -240,7 +240,7 @@ async fn admin_view_shows_the_starter() {
     let (st, v) = get_json(admin, &format!("/admin/agent-runs/{}", r.run_id)).await;
     assert_eq!(st, 200, "{v}");
     assert_eq!((v["started_by"].as_str(), v["started_via"].as_str(), v["status"].as_str()), (Some("capability"), Some(VIA), Some("completed")), "{v}");
-    assert_eq!(v["task_text"], "go");
+    assert_eq!(v["task"], "go");
     assert_eq!(v["result_preview"], "REPORT");
 }
 

@@ -133,12 +133,8 @@ async fn add_ls_approve_reject_disable_and_rm_round_trip() {
         &["--url", &url, "service", "rm", &crm_id, "--token", &token],
         None,
     );
-    assert!(!rm_again.status_ok);
-    assert!(
-        rm_again.stderr.contains("no such service"),
-        "{}",
-        rm_again.stderr
-    );
+    // The repeat of a delete is 204.
+    assert!(rm_again.status_ok, "{}", rm_again.stderr);
 
     let bad = run_cli(
         &[

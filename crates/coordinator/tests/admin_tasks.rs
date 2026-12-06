@@ -1,4 +1,4 @@
-//! `GET /admin/tasks`, `GET /admin/tasks/:id`, `DELETE /admin/tasks/:id` (G5b spec §11.2).
+//! `GET /admin/tasks`, `GET /admin/tasks/:id`, `POST /admin/tasks/:id/cancel` (G5b spec §11.2).
 mod common;
 
 use common::{create_task_row, http_login, spawn_admin_server};
@@ -77,7 +77,7 @@ async fn admin_tasks_require_their_own_grant() {
     }
     let wrong = http_login(addr, "quota-admin", "pw-quota-admin").await;
     assert_eq!(
-        c.delete(&urls[1])
+        c.post(format!("{}/cancel", urls[1]))
             .bearer_auth(&wrong)
             .send()
             .await
@@ -150,8 +150,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         "source",
         "capability",
         "external_id",
-        "user_id",
-        "username",
+        "user",
         "channel_instance",
         "conversation_ref",
         "origin_turn_id",
@@ -265,12 +264,12 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     assert!(v["result_content"].is_null());
     assert_eq!(v["result_preview"], "old result");
     assert!(v["result_pruned_at"].as_str().is_some(), "{v}");
-    // DELETE: running => cancelled; again => already_finished; finished => its actual status; unknown 404; malformed 400.
+    // POST cancel: running => cancelled; again => the same task unchanged; finished => its actual status; unknown 404; malformed 400.
     let del = |id: String| {
         let (c, tok) = (c.clone(), tok.clone());
         async move {
             let r = c
-                .delete(format!("http://{addr}/admin/tasks/{id}"))
+                .post(format!("http://{addr}/admin/tasks/{id}/cancel"))
                 .bearer_auth(&tok)
                 .send()
                 .await
@@ -282,10 +281,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         }
     };
     let (s, v) = del(a1.id.0.to_string()).await;
-    assert_eq!(
-        (s, v["status"].clone(), v["already_finished"].clone()),
-        (200, json!("cancelled"), json!(false))
-    );
+    assert_eq!((s, v["status"].clone(), v["id"].clone()), (200, json!("cancelled"), json!(a1.id.0.to_string())));
     let root: uuid::Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'root'"#)
         .fetch_one(&pool)
         .await
@@ -299,15 +295,10 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         Some(format!("admin:{root}"))
     );
     let (_, v) = del(a1.id.0.to_string()).await;
-    assert_eq!(
-        (v["status"].clone(), v["already_finished"].clone()),
-        (json!("cancelled"), json!(true))
-    );
+    assert_eq!(v["status"], json!("cancelled"));
+    assert_eq!(v["cancelled_by"]["id"], json!(root.to_string()));
     let (_, v) = del(a2.id.0.to_string()).await;
-    assert_eq!(
-        (v["status"].clone(), v["already_finished"].clone()),
-        (json!("completed"), json!(true))
-    );
+    assert_eq!(v["status"], json!("completed"));
     assert_eq!(del(uuid::Uuid::new_v4().to_string()).await.0, 404);
     assert_eq!(del("nope".into()).await.0, 400);
     // The admin cancel is audited under the task resource, naming the operator.

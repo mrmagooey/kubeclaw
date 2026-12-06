@@ -90,7 +90,7 @@ impl World {
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
+        assert_eq!(r.status(), 201);
     }
     async fn add(&self, body: Value) -> reqwest::Response {
         self.http
@@ -631,7 +631,8 @@ async fn delete_removes_a_template_and_all_its_user_keys_and_answers_202_while_t
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 404);
+    // The repeat of a delete is 204.
+    assert_eq!(r.status(), 204);
 }
 
 #[tokio::test]

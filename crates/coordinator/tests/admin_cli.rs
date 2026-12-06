@@ -2178,7 +2178,7 @@ async fn approval_list_get_and_deny_drive_the_admin_routes() {
     let deny = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
     assert!(deny.status_ok, "{}", deny.stderr);
     let v: serde_json::Value = serde_json::from_str(&deny.stdout).unwrap();
-    assert_eq!((v["state"].as_str(), v["resolution"].as_str()), (Some("denied"), Some("admin")));
+    assert_eq!((v["status"].as_str(), v["resolution"].as_str()), (Some("denied"), Some("admin")));
     finish(&w, turn).await;
     let again = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
     assert!(!again.status_ok);

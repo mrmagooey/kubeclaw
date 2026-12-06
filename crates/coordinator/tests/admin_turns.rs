@@ -1,4 +1,4 @@
-//! `GET /admin/turns` and `DELETE /admin/turns/:turn_id` (G5a spec §9).
+//! `GET /admin/turns` and `POST /admin/turns/:turn_id/cancel` (G5a spec §9).
 mod common;
 
 use std::sync::Arc;
@@ -69,7 +69,7 @@ async fn admin_turns_require_their_own_grant() {
         403
     );
     assert_eq!(
-        c.delete(format!("{url}/{one}"))
+        c.post(format!("{url}/{one}/cancel"))
             .bearer_auth(&t)
             .send()
             .await
@@ -117,19 +117,19 @@ async fn list_shows_running_then_queued_with_usernames_and_is_empty_when_idle() 
     let body = list().await;
     let rows = body["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["turn_id"], "t-run");
-    assert_eq!(rows[0]["state"], "running");
-    assert_eq!(rows[0]["username"], "alice");
-    assert_eq!(rows[0]["user_id"], alice.to_string());
+    assert_eq!(rows[0]["id"], "t-run");
+    assert_eq!(rows[0]["status"], "running");
+    assert_eq!(rows[0]["user"]["username"], "alice");
+    assert_eq!(rows[0]["user"]["id"], alice.to_string());
     assert_eq!(rows[0]["channel_instance"], "chan-a");
     assert_eq!(rows[0]["conversation_ref"], "conv-1");
     assert_eq!(rows[0]["cancelling"], false);
     assert!(rows[0]["started_at"].is_string());
-    assert_eq!(rows[1]["turn_id"], "t-wait");
-    assert_eq!(rows[1]["state"], "queued");
-    assert_eq!(rows[1]["username"], "bob");
+    assert_eq!(rows[1]["id"], "t-wait");
+    assert_eq!(rows[1]["status"], "queued");
+    assert_eq!(rows[1]["user"]["username"], "bob");
     assert!(rows[1]["started_at"].is_null());
-    assert!(rows[1]["enqueued_at"].is_string());
+    assert!(rows[1]["created_at"].is_string());
 }
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
     let c = reqwest::Client::new();
     let del = |id: String| {
         let req = c
-            .delete(format!("http://{addr}/admin/turns/{id}"))
+            .post(format!("http://{addr}/admin/turns/{id}/cancel"))
             .bearer_auth(&t);
         async move { req.send().await.unwrap() }
     };
@@ -159,19 +159,18 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
 
     // Running: the token fires; repeating reports `already_cancelling`.
     let first = del(run_id.clone()).await;
-    assert_eq!(first.status(), 200);
-    assert_eq!(
-        first.json::<Value>().await.unwrap(),
-        serde_json::json!({ "turn_id": run_id, "was": "running", "already_cancelling": false })
-    );
+    assert_eq!(first.status(), 202);
+    let first: Value = first.json().await.unwrap();
+    assert_eq!((first["id"].as_str(), first["status"].as_str(), first["cancelling"].as_bool()), (Some(run_id.as_str()), Some("running"), Some(true)));
     assert!(token.is_cancelled());
-    let again: Value = del(run_id.clone()).await.json().await.unwrap();
-    assert_eq!(again["already_cancelling"], true);
+    let again = del(run_id.clone()).await;
+    assert_eq!(again.status(), 200);
+    assert_eq!(again.json::<Value>().await.unwrap()["cancelling"], true);
 
     // Queued: removed, and its waiter is told it was cancelled by an ADMIN.
     let q = del(wait_id.clone()).await;
-    assert_eq!(q.status(), 200);
-    assert_eq!(q.json::<Value>().await.unwrap()["was"], "queued");
+    assert_eq!(q.status(), 202);
+    assert_eq!(q.json::<Value>().await.unwrap()["status"], "queued");
     match tokio::time::timeout(Duration::from_secs(5), wait.wait())
         .await
         .unwrap()
@@ -237,12 +236,12 @@ async fn deleting_a_running_turn_ends_it_turn_cancelled_with_an_admin_audit_row(
 
     let t = http_login(addr, "root", "pw-root-admin-1").await;
     let resp = reqwest::Client::new()
-        .delete(format!("http://{addr}/admin/turns/{turn_id}"))
+        .post(format!("http://{addr}/admin/turns/{turn_id}/cancel"))
         .bearer_auth(&t)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 202);
     tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("hang guard")
