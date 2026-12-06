@@ -45,8 +45,8 @@ fn the_trust_statements_of_r2_stay_worded_as_they_are() {
         "docs/INSTALL.md",
         &read_norm("docs/INSTALL.md"),
         &[
-            // Exposing the admin listener wholesale would expose `/authenticate` and `/admin/*` to the network.
-            "Never expose 9002 wholesale: it also serves `/authenticate` and `/admin/*`.",
+            // Exposing the admin listener wholesale would expose `/v1/session` (login) and `/admin/*` to the network.
+            "Never expose 9002 wholesale: it also serves `/v1/session` (login) and `/admin/*`.",
             // An operator with the rationale on needs to know the only bound for the rows no erase reaches.
             "set `KUBECLAW_RETENTION_AUDIT_DAYS` (`7..=3650`) to bound how long a rationale that no erase reached is kept",
             // The `/forget-me` prompt: the text the user is shown (also pinned against the code constant by the coordinator test).

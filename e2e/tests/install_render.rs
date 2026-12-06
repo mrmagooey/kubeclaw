@@ -3634,7 +3634,7 @@ fn quickstart_channel_follows_the_install_network_configmap() {
 }
 
 /// S6-2: the reference proxy for an outside client forwards only the two API prefixes to the coordinator's admin port and answers 404 to
-/// everything else (notably `/admin/*` and `/authenticate`), carries the admin-client label, and pins its image tag.
+/// everything else (notably `/admin/*` and `/v1/session`), carries the admin-client label, and pins its image tag.
 #[test]
 fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_admin_client() {
     let docs = yaml_docs(&kustomize("deploy/reference/agent-run-api-proxy"));
@@ -3710,7 +3710,7 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
         default_denies,
         "the `location /` block must be a default deny:\n{conf}"
     );
-    for denied in ["/admin", "/authenticate"] {
+    for denied in ["/admin", "/v1/session"] {
         assert!(
             !conf.contains(&format!("location ^~ {denied}"))
                 && !conf.contains(&format!("location {denied}")),

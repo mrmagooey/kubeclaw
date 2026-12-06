@@ -839,7 +839,7 @@ A channel adapter such as `channel-web` may hold users' ID and refresh tokens an
 
 ### Admin OIDC login and per-channel OIDC
 
-The admin surface (`POST /authenticate` with `{"type":"oidc",...}`) has its **own
+The admin surface (`POST /v1/session` with `{"type":"oidc",...}`) has its **own
 verifier**, separate from the one `oidc_jwt` channels use. Before this change one
 verifier served both, so an ID token handed to a channel adapter was also a valid
 admin login. Now:
@@ -1505,16 +1505,23 @@ Session lifetime, logout and brute-force protection:
   process's memory only, so a coordinator restart ends every session, and a second coordinator replica would not
   recognise tokens issued by the first (admin sessions assume a single replica). Expired tokens are swept from memory
   each time a new one is issued.
-* `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
+* `kubeclaw-admin logout --token ...` (`DELETE /v1/session` with the bearer token) revokes the token immediately
   (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
   `KUBECLAW_ADMIN_TOKEN`.
 * `kubeclaw-admin login-oidc` is `login` for an OIDC account (see "Admin OIDC login and per-channel OIDC"): it has no flags, reads the
   ID token from **stdin** (an ID token is a bearer credential and never goes in argv, so `kubeclaw-admin login-oidc <<<"$ID_TOKEN"`),
-  sends `{"type":"oidc","id_token":...}` to `POST /authenticate` and prints the session token on stdout. It is refused unless the
+  sends `{"type":"oidc","id_token":...}` to `POST /v1/session` and prints the session token on stdout. It is refused unless the
   coordinator has `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and the token carries that `aud`.
-* `kubeclaw-admin whoami` (`GET /admin/whoami`, any valid session token or API key, no grant) prints the caller as JSON,
-  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to.
-* `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
+* `kubeclaw-admin whoami` (`GET /v1/session`, any valid session token or API key, no grant) prints the caller as JSON,
+  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to. `kubeclaw-admin session show` prints the whole
+  `GET /v1/session` object: the user, the credential (session or key, with the key's name and scope), when it expires, the caller's
+  effective permissions and whether they are an operator, the server's feature switches (`agent_run_api`, `activity`, `oidc_login`, ...) and its version.
+* `kubeclaw-admin password change` changes **your own** password (`POST /v1/password`, a login session; the current and the new password are read
+  from stdin, one per line). It ends every session of yours, this one included (log in again), and keeps your API keys. A wrong current password
+  is counted by the login throttle below, so it cannot be used to guess the password. An account with no local password (an OIDC login) cannot use it
+  (`409 no_local_password`); an operator resets such a password with `user set-password`. `kubeclaw-admin audit mine` lists **your own**
+  `authz_audit` rows (`GET /v1/audit`), the password change among them; no grant is needed.
+* `POST /v1/session` is throttled per attempted **username** and per source **IP** (the TCP peer address;
   `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
   limit is the effective one). After **5 consecutive failures** the key is refused with `429`
   (`{"code":"login_throttled",...}`) and a `Retry-After` header for **1 s**, doubling with each further failure up to
@@ -1530,7 +1537,7 @@ Session lifetime, logout and brute-force protection:
 * Every failed login writes an `authz_audit` row (`resource` `admin:login`, verb `admin`, verdict `deny`,
   no principal) whose `reason` is `bad_credentials` or `throttled` (the latter at most once per key per backoff window) plus `username=<attempted> ip=<peer>` -- never the
   password. Read them with `kubeclaw-admin audit authz --resource admin:login`.
-  A failed credential check on `/authenticate` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
+  A failed credential check on `POST /v1/session` is a `401` with no body at all, so it cannot be used to tell unknown users from wrong passwords. (Every other admin route answers a bad token with a JSON `401`, `{"code":"unauthorized","message":"missing or invalid bearer token"}`; `type: oidc` when admin OIDC is not configured is `501 admin_oidc_disabled`, see "Upgrade notes".)
 
 ### Operator system prompt
 
@@ -1757,8 +1764,13 @@ revocable bearer credential that authenticates as that user, with exactly that u
 Migration `0042` adds the `admin_api_key` table.
 
 ```bash
-kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
-kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
+# Your own keys (a session token; no grant): POST/GET /v1/api-keys, GET/DELETE /v1/api-keys/:id
+kubeclaw-admin api-key create --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
+kubeclaw-admin api-key list                                                 # metadata only
+kubeclaw-admin api-key revoke --id <uuid>
+# An operator (admin:users) acting on another user: /admin/users/:username/api-keys*
+kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]
+kubeclaw-admin api-key list   --username ci-bot
 kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
 kubeclaw-admin api-key revoke-all --username ci-bot                                               # every key of the user (incident)
 
@@ -1769,11 +1781,12 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 * Format `kcak_` + 32 random bytes (base64url). Only the SHA-256 is stored; the plaintext is returned once at creation
   (`201 {id, name, prefix, key, created_at, expires_at}`) and is never logged or returned by list/get. Treat it like a
   password. `prefix` (the first 8 characters after `kcak_`) is shown to help you recognise a key.
-* Routes: `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
+* Routes: your own keys `POST/GET /v1/api-keys`, `GET/DELETE /v1/api-keys/:id`; an operator's `POST/GET /admin/users/:username/api-keys`, `GET/DELETE /admin/users/:username/api-keys/:id`. `DELETE`
   revokes (204, idempotent; the row is kept). `name` is a label, unique per user. `expires_in_secs` is optional
   (60 s to 10 years); omitted means the key never expires -- prefer an expiry.
-* Who may manage keys: the user themself (session or key), or a holder of `admin:users`. A key therefore cannot mint
-  a key for another user unless its owner holds `admin:users`; and minting a key for someone else is an impersonation
+* Who may manage keys: the user themself through `/v1/api-keys` (a session or a key may list and revoke; only a session creates), or a holder
+  of `admin:users` through `/admin/users/:username/api-keys*` (a user without that grant gets `403` on those routes, even for their own keys:
+  they use `/v1/api-keys`). A key never creates a key; and minting a key for someone else is an impersonation
   path, so the actor must already hold every grant the target holds (403 otherwise), as for `set-password`.
   Only human users can own keys.
 * A key is refused (401 `unauthorized`, the same body as any bad token) when unknown, revoked, expired, or when its owner is
@@ -1789,7 +1802,7 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 * A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
   including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;
   create keys with a session. Malformed `kcak_` tokens are refused with 401 before any database lookup.
-* An API key is not a session: `POST /admin/logout` with one is 400.
+* An API key is not a session: `DELETE /v1/session` with one is 400.
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
@@ -2400,7 +2413,7 @@ broker:8443, postgres:5432 and restricted-dns:53 not). The recorded run (2026-12
   line per verifier, so a missing one is visible without registering anything:
   `channel OIDC verification: configured` or `channel OIDC verification: not configured (set KUBECLAW_OIDC_ISSUER, ...)`, and the
   same for `matrix_event` and `signed_webhook`.
-- **Admin OIDC login that is off answers `501`.** `POST /authenticate` with `{"type":"oidc",...}` on a coordinator without
+- **Admin OIDC login that is off answers `501`.** `POST /v1/session` with `{"type":"oidc",...}` on a coordinator without
   `KUBECLAW_ADMIN_OIDC_AUDIENCE` returns `501` with code `admin_oidc_disabled`, instead of a bare `401`. The check runs before the
   login limiter, so it is neither counted as a failed login nor audited as one. The trade-off: anyone who can reach the admin
   port can learn that admin OIDC login is disabled. The coordinator also logs this once at startup.
@@ -3572,7 +3585,7 @@ described, with the grant it needs (`kubeclaw-admin <group> --help` lists the ve
 
 | Commands | Grant | Where |
 |---|---|---|
-| `login`, `login-oidc`, `logout`, `whoami`, `api-key` | none (`admin:users` for another user's keys) | step 12, "Admin API keys" |
+| `login`, `login-oidc`, `logout`, `whoami`, `session show`, `password change`, `audit mine`, `api-key` | none (`admin:users` for another user's keys) | step 12 (login, sessions) and "Admin API keys" |
 | `users`, `user`, `registration`, `link-identity`, `unlink-identity`, `identity` | `admin:users`, `admin:registration` | "First sign-in", "Controlling registration", step 10, step 11a |
 | `role`, `binding`, `group` | `admin:roles`, `admin:groups` | step 11, "Give a channel's users tool access" |
 | `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
@@ -5088,9 +5101,9 @@ Spec: `docs/specs/2026-12-02-v2-agent-run-api.md`; routes: `docs/ADMIN-API.md`, 
 **Enable it.** Set `KUBECLAW_AGENT_RUN_API=true` on the coordinator: in a kustomize overlay a `patches:` entry that sets the env entry on the `coordinator` Deployment (the shape under "Where the variables go" in "Multiple providers, routing and fallback"), on a Helm install the chart value
 `coordinator.extraEnv: [{ name: KUBECLAW_AGENT_RUN_API, value: "true" }]` (a `kubectl set env` is reverted by the next `helm upgrade`, and a START then silently answers 404 again). It is read once at startup and defaults to `false`: with it `false` only a START (`POST /v1/agent-runs`) answers `404 agent_run_api_disabled` after authentication, while get, list, cancel and delete keep working for the caller's own runs, so an owner can still stop and remove a run that the switch (or a lost Helm override) left behind. Runs already running when the flag goes `false` keep executing and spending until they end, are cancelled or reach their deadline (up to 24 hours): to stop the spend, have owners cancel them (`kubeclaw-admin run cancel`) or cancel them yourself with the admin task and agent-run commands before or after turning the flag off. At startup the coordinator creates the channel type `api` and the system channel instance `kubeclaw-api` if they are missing; an error there stops the start. Both names are reserved (`409 reserved_channel` for every attempt to write them by hand, except editing the existing instance with `"type": "api"`), and no credential or channel token can ever be issued for them: no adapter can attach to `kubeclaw-api`. The instance carries the anchor rows of every API run and is where the operator's levers sit.
 
-**Reaching it.** The routes live on the admin listener (9002), which admits only same-namespace pods labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS"): an in-cluster client carries that label. A client outside the cluster is served by a reverse proxy or Ingress that forwards only `/v1/agent-runs*` and `/v1/approvals*` and terminates listener TLS ("Network exposure and listener TLS"). **Never expose 9002 wholesale: it also serves `/authenticate` and `/admin/*`.** The API shares that listener by design (a separate listener is not built). The reference proxy is `deploy/reference/agent-run-api-proxy/` (`kubectl apply -k deploy/reference/agent-run-api-proxy -n kubeclaw` after setting `INGRESS_CONTROLLER_NS` in its `networkpolicy.yaml`): an nginx Deployment labelled `kubeclaw.io/admin-client: "true"`, a Service on port 80 and a NetworkPolicy, whose config forwards only `/v1/agent-runs` and `/v1/approvals` themselves and the paths below them (`/v1/agent-runs/...`, `/v1/approvals/...`; `/v1/agent-runsX` is a 404) to `coordinator:9002` and answers `404` to every other path, `/admin/*` and `/authenticate` included, and to any path with an encoded slash or dot or a dot segment. `e2e/tests/install_render.rs` renders it and asserts the label, the two forwarded locations and the default deny. It speaks plain HTTP to the coordinator (change the `proxy_pass` lines if you enabled listener TLS) and expects your own TLS-terminating Ingress or load balancer in front of its Service; it does not authenticate anyone, the coordinator does (risk 446 in `docs/PROJECT-STATE.md`). **`/v1/approvals` is forwarded on purpose**, so an external client holding an approvals key can decide parked runs; if you want only the run API outside the cluster, delete the two `/v1/approvals` locations from `nginx.conf`. The proxy appends the connecting address to `X-Forwarded-For` (the coordinator does not use it; it is for your logs, and an Ingress in front keeps the real client address), drops a client that takes more than 15 seconds to send its headers or body, and gives the coordinator 60 seconds per request (3600 seconds on `/v1/approvals`, whose event stream stays open).
+**Reaching it.** The routes live on the admin listener (9002), which admits only same-namespace pods labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS"): an in-cluster client carries that label. A client outside the cluster is served by a reverse proxy or Ingress that forwards only `/v1/agent-runs*` and `/v1/approvals*` and terminates listener TLS ("Network exposure and listener TLS"). **Never expose 9002 wholesale: it also serves `/v1/session` (login) and `/admin/*`.** The API shares that listener by design (a separate listener is not built). The reference proxy is `deploy/reference/agent-run-api-proxy/` (`kubectl apply -k deploy/reference/agent-run-api-proxy -n kubeclaw` after setting `INGRESS_CONTROLLER_NS` in its `networkpolicy.yaml`): an nginx Deployment labelled `kubeclaw.io/admin-client: "true"`, a Service on port 80 and a NetworkPolicy, whose config forwards only `/v1/agent-runs` and `/v1/approvals` themselves and the paths below them (`/v1/agent-runs/...`, `/v1/approvals/...`; `/v1/agent-runsX` is a 404) to `coordinator:9002` and answers `404` to every other path, `/admin/*` and `/v1/session` included, and to any path with an encoded slash or dot or a dot segment. `e2e/tests/install_render.rs` renders it and asserts the label, the two forwarded locations and the default deny. It speaks plain HTTP to the coordinator (change the `proxy_pass` lines if you enabled listener TLS) and expects your own TLS-terminating Ingress or load balancer in front of its Service; it does not authenticate anyone, the coordinator does (risk 446 in `docs/PROJECT-STATE.md`). **`/v1/approvals` is forwarded on purpose**, so an external client holding an approvals key can decide parked runs; if you want only the run API outside the cluster, delete the two `/v1/approvals` locations from `nginx.conf`. The proxy appends the connecting address to `X-Forwarded-For` (the coordinator does not use it; it is for your logs, and an Ingress in front keeps the real client address), drops a client that takes more than 15 seconds to send its headers or body, and gives the coordinator 60 seconds per request (3600 seconds on `/v1/approvals`, whose event stream stays open).
 
-**Getting a credential for an outside client.** The proxy cannot mint credentials, because it does not forward `/authenticate` or `/admin/*`, so a key is made inside the cluster, from a pod carrying the admin-client label (or `kubectl port-forward`; see "Network exposure and listener TLS"). The coordinator accepts exactly two bearer credentials on `/v1/*`: a session token from `POST /authenticate` (it lasts an hour and is held in the coordinator's memory) and a `kcak_` API key. **An OIDC token is not accepted on `/v1/*` directly**: it is only an input to `POST /authenticate`, which the proxy does not forward, so an outside client cannot use an identity provider's token as its credential. An outside automation therefore holds an API key. An operator holding `admin:users` Admin (and every grant the user holds) mints a regular key for the user in cluster: `kubeclaw-admin api-key create --username <name> --name <label> [--expires-in-secs N]`, and hands the plaintext over once (an API key cannot create keys, so it cannot make itself persistent). A key that must decide approvals (`--approvals`, for runs started with `approvals: true`) can only be created by its own user: the user opens a one-time in-cluster session (logs in with `kubeclaw-admin` from an admin-client pod or a port-forward, or through kc-approval-ui) and runs `kubeclaw-admin api-key create --username <self> --name <label> --approvals`; an operator cannot do it on their behalf (`403 approvals_key_self_only`). Without such a key an approvals run waits until its request expires (risk 436).
+**Getting a credential for an outside client.** The proxy cannot mint credentials, because it does not forward `/v1/session` or `/admin/*`, so a key is made inside the cluster, from a pod carrying the admin-client label (or `kubectl port-forward`; see "Network exposure and listener TLS"). The coordinator accepts exactly two bearer credentials on `/v1/*`: a session token from `POST /v1/session` (it lasts an hour and is held in the coordinator's memory) and a `kcak_` API key. **An OIDC token is not accepted on `/v1/*` directly**: it is only an input to `POST /v1/session`, which the proxy does not forward, so an outside client cannot use an identity provider's token as its credential. An outside automation therefore holds an API key. An operator holding `admin:users` Admin (and every grant the user holds) mints a regular key for the user in cluster: `kubeclaw-admin api-key create --username <name> --name <label> [--expires-in-secs N]`, and hands the plaintext over once (an API key cannot create keys, so it cannot make itself persistent). A key that must decide approvals (`--approvals`, for runs started with `approvals: true`) can only be created by its own user: the user opens a one-time in-cluster session (logs in with `kubeclaw-admin` from an admin-client pod or a port-forward, or through kc-approval-ui) and runs `kubeclaw-admin api-key create --name <label> --approvals` (no `--username`: the key is the caller's own, `POST /v1/api-keys`); an operator cannot do it on their behalf (`403 approvals_key_self_only`). Without such a key an approvals run waits until its request expires (risk 436).
 
 **Set it up: two operator steps, both required.** A start is authorized under the channel `kubeclaw-api`, so the channel's own permissions cap what the user holds. Without step 1 or step 2 every start is `403 api_not_permitted` (fail closed), and the authorization audit row (`kubeclaw-admin audit authz --resource api:agent_runs`, `via` `api`) says which cap denied. Do both once, as an operator holding every permission you grant (the escalation guard refuses a role the operator does not itself cover):
 
@@ -5128,7 +5141,7 @@ Step 1 gives the channel its permissions. Step 2 is needed because `kubeclaw-api
 
 **Approvals.** By default a run is started without approvals: a tool that needs approval (`requires_approval`, an `ask` from a guard) is not offered to it. With `--approvals` the run parks (`waiting`) on such a call and the owner decides it on `/v1/approvals` (and its SSE stream, or kc-approval-ui) with a session or an API key created with `--approvals`; an undecided request expires after `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`. A run started through the API stores no channel notice and no hook notice (no adapter could show them), and an automation holding a regular key cannot decide: its request waits until it expires and the run is given the expiry text (risk 436). Progress is polling only.
 
-The worked sequence: the start answers `202` with `approvals: true`; poll `GET /v1/agent-runs/<id>` until `status` is `waiting` and `pending_approval_id` is set; `GET /v1/approvals/<pending_approval_id>` returns the request and its `arguments_sha256`; `POST /v1/approvals/<pending_approval_id>/decision` with `{"decision":"approve","arguments_sha256":"<that value>"}` decides it (`409 arguments_mismatch` when the hash differs), with a session or an API key created with `kubeclaw-admin api-key create --username <u> --name <n> --approvals`; the run resumes and the next `GET` shows its progress. The routes are in `docs/ADMIN-API.md` ("Agent runs API", "User approvals").
+The worked sequence: the start answers `202` with `approvals: true`; poll `GET /v1/agent-runs/<id>` until `status` is `waiting` and `pending_approval_id` is set; `GET /v1/approvals/<pending_approval_id>` returns the request and its `arguments_sha256`; `POST /v1/approvals/<pending_approval_id>/decision` with `{"decision":"approve","arguments_sha256":"<that value>"}` decides it (`409 arguments_mismatch` when the hash differs), with a session or an API key created with `kubeclaw-admin api-key create --name <n> --approvals` (as that user); the run resumes and the next `GET` shows its progress. The routes are in `docs/ADMIN-API.md` ("Agent runs API", "User approvals").
 
 **Retention and growth.** Each API run keeps one conversation, one task row, one run row and its audit rows until something removes them: the owner's `run delete`, a user erase, or the retention settings, all of which default to keep. Set `conversation_retention_days` on `kubeclaw-api` (its conversations hold no messages and age from their creation; a run that has not ended is skipped as open work), `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS`, or the table grows with every run. Agent-run retention also deletes the `run:<id>` conversation of each pruned run that was started through the API (an unreferenced one only; a conversation a live run or running task still uses stays), so it no longer leaves conversations behind when the instance's own conversation retention is off. A result is text only (files and links are dropped), at most 16000 characters; after the task-result retention only the 2000-character preview remains (`result_source` is then `preview`). The tool output rules apply to the run's tool results.
 
@@ -5670,7 +5683,7 @@ Every failure from the admin REST API (port 9002) carries one JSON body, whateve
 
 `code` is a stable `snake_case` string for programs, `message` is for people (the `kubeclaw-admin` CLI prints it), `field` names the
 request field at fault when there is one (for a malformed body, the field serde reports; a value is never echoed back), and
-`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed credential check on `POST /authenticate`: a bare
+`required_permission` and `required_verb` (`read` or `admin`) appear on a 403 for a missing grant. The one deliberate exception is a failed credential check on `POST /v1/session`: a bare
 `401` with no body, so an unknown user and a wrong password cannot be told apart (an OIDC login on a coordinator without `KUBECLAW_ADMIN_OIDC_AUDIENCE` is the ordinary `501 admin_oidc_disabled`). `backend_read_only` (409) and
 `backend_cannot_store_keys` (409) messages name `KUBECLAW_SECRET_BACKEND`; a malformed external reference (400
 `invalid_external_ref`) carries the expected syntax (`k8s:<name>#<key>` or `vault:<mount>/<path>#<field>`).
@@ -5724,7 +5737,7 @@ also carries `user_id`), so a row's `subject` feeds straight back into the item 
 
 One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
 username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
-`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answers `user_id` and `username`.
+`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answered `user_id` and `username` (it is now `GET /v1/session`, which says more).
 
 Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
 the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
