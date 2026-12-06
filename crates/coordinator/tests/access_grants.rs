@@ -1770,12 +1770,7 @@ async fn without_read_admin_users_an_unavailable_user_looks_like_an_unknown_one_
             let (s, v) = w.grant_as(&op, delegate, target, &["usage_read"]).await;
             assert_eq!(
                 (s, code(&v), v["field"].as_str(), v["message"].clone()),
-                (
-                    404,
-                    "not_found",
-                    Some(slot),
-                    json!("no such user")
-                ),
+                (404, "not_found", Some(slot), json!("no such user")),
                 "{slot}={name} without read admin:users"
             );
             // The twin: a caller who can read the user directory is told what is wrong.

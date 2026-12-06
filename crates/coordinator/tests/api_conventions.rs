@@ -1551,3 +1551,69 @@ async fn an_api_key_is_403_session_required_before_any_input_check_on_every_dele
     }
     assert!(seen >= 10, "every delegated route was exercised: {seen}");
 }
+
+/// Every type under `src/admin/` that derives `Deserialize` (the request bodies and queries of the admin listener, and what they embed)
+/// refuses unknown members: a new request type that forgets `#[serde(deny_unknown_fields)]` fails here, listed.
+/// The allow-list is `(file, type)` with the reason.
+const MAY_ACCEPT_UNKNOWN: &[(&str, &str, &str)] = &[(
+    "pagination.rs",
+    "PageQuery",
+    "`#[serde(flatten)]` into the query types, which deny unknown members themselves; serde cannot combine the two attributes",
+)];
+
+#[test]
+fn every_deserialized_admin_type_denies_unknown_fields() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+    let mut missing = Vec::new();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).unwrap();
+        // Unit tests inside the file are not request types.
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        let (mut attrs, mut open) = (String::new(), 0i32);
+        for line in src.lines() {
+            let t = line.trim();
+            if open > 0 || t.starts_with("#[") {
+                attrs.push_str(t);
+                open += t.matches('[').count() as i32 - t.matches(']').count() as i32;
+                continue;
+            }
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            let item = t
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub(super) ")
+                .trim_start_matches("pub ");
+            if let Some(rest) = item
+                .strip_prefix("struct ")
+                .or_else(|| item.strip_prefix("enum "))
+            {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if attrs.contains("Deserialize") {
+                    seen += 1;
+                    let allowed = MAY_ACCEPT_UNKNOWN
+                        .iter()
+                        .any(|(f, n, _)| *f == file && *n == name);
+                    if !attrs.contains("deny_unknown_fields") && !allowed {
+                        missing.push(format!("{file}: {name}"));
+                    }
+                }
+            }
+            attrs.clear();
+        }
+    }
+    assert!(seen > 40, "the scan found only {seen} types");
+    assert!(
+        missing.is_empty(),
+        "Deserialize types of the admin listener without #[serde(deny_unknown_fields)]: {missing:?}"
+    );
+}

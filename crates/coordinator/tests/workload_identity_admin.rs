@@ -177,26 +177,76 @@ async fn a_workload_put_creates_the_principal_and_default_buckets_and_is_idempot
 async fn bad_endpoints_are_400_with_the_documented_messages_and_nothing_is_stored() {
     let e = env().await;
     for (endpoint, ns, want) in [
-        ("http://x.other.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly <service>.acme-docs.svc.cluster.local"),
-        ("http://x.acme-docs.svc/mcp", "acme-docs", "endpoint host must be exactly"),
+        (
+            "http://x.other.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly <service>.acme-docs.svc.cluster.local",
+        ),
+        (
+            "http://x.acme-docs.svc/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
         ("http://x/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://x.acme-docs.svc.cluster.local.attacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://x.acme-docs.svc.cluster.local%2eattacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://a.x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://u:p@x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint must not contain userinfo"),
-        ("http://10.0.0.5:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
-        ("http://[::1]:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
-        ("ftp://x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint scheme must be http or https"),
+        (
+            "http://x.acme-docs.svc.cluster.local.attacker.example/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://x.acme-docs.svc.cluster.local%2eattacker.example/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://a.x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://u:p@x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint must not contain userinfo",
+        ),
+        (
+            "http://10.0.0.5:8080/mcp",
+            "acme-docs",
+            "endpoint host must be the service's DNS name, not an IP address",
+        ),
+        (
+            "http://[::1]:8080/mcp",
+            "acme-docs",
+            "endpoint host must be the service's DNS name, not an IP address",
+        ),
+        (
+            "ftp://x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint scheme must be http or https",
+        ),
         // The schema's `format: uri` MAY already refuse this (jsonschema validates formats per draft), so only the
         // status is asserted; the `endpoint is not a valid URL` text is pinned by the `endpoint_errors` unit test.
         ("not a url", "acme-docs", ""),
     ] {
-        let (s, text) = e.put("probe", &manifest("probe", endpoint, Some((ns, "probe")))).await;
+        let (s, text) = e
+            .put("probe", &manifest("probe", endpoint, Some((ns, "probe"))))
+            .await;
         assert_eq!(s, 400, "{endpoint}: {text}");
         assert!(text.contains(want), "{endpoint}: want {want:?} in {text:?}");
-        assert_eq!(e.get("probe").await.0, 404, "{endpoint}: a refused put stores nothing");
-        assert_eq!(e.epoch("probe").await, None, "{endpoint}: and creates no principal");
+        assert_eq!(
+            e.get("probe").await.0,
+            404,
+            "{endpoint}: a refused put stores nothing"
+        );
+        assert_eq!(
+            e.epoch("probe").await,
+            None,
+            "{endpoint}: and creates no principal"
+        );
     }
     // Positive controls: the exact FQDN with and without a port or a path, https, and an uppercase host (the URL
     // parser lower-cases it) are all accepted.

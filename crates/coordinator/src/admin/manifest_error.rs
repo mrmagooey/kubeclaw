@@ -36,7 +36,10 @@ pub(crate) fn schema_error_as(code: &'static str, e: &SchemaError) -> AdminError
         )
         .with_field(field);
     }
-    let err = AdminError::bad_request(code, format!("the document does not satisfy its schema: {}", e.message));
+    let err = AdminError::bad_request(
+        code,
+        format!("the document does not satisfy its schema: {}", e.message),
+    );
     match at {
         Some(f) => err.with_field(f),
         None => err,
