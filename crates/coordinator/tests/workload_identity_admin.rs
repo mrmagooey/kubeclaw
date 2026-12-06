@@ -177,26 +177,76 @@ async fn a_workload_put_creates_the_principal_and_default_buckets_and_is_idempot
 async fn bad_endpoints_are_400_with_the_documented_messages_and_nothing_is_stored() {
     let e = env().await;
     for (endpoint, ns, want) in [
-        ("http://x.other.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly <service>.acme-docs.svc.cluster.local (got \"x.other.svc.cluster.local\")"),
-        ("http://x.acme-docs.svc/mcp", "acme-docs", "(got \"x.acme-docs.svc\")"),
-        ("http://x/mcp", "acme-docs", "(got \"x\")"),
-        ("http://x.acme-docs.svc.cluster.local.attacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://x.acme-docs.svc.cluster.local%2eattacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://a.x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly"),
-        ("http://u:p@x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint must not contain userinfo"),
-        ("http://10.0.0.5:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
-        ("http://[::1]:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
-        ("ftp://x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint scheme must be http or https, got \"ftp\""),
+        (
+            "http://x.other.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly <service>.acme-docs.svc.cluster.local",
+        ),
+        (
+            "http://x.acme-docs.svc/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        ("http://x/mcp", "acme-docs", "endpoint host must be exactly"),
+        (
+            "http://x.acme-docs.svc.cluster.local.attacker.example/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://x.acme-docs.svc.cluster.local%2eattacker.example/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://a.x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint host must be exactly",
+        ),
+        (
+            "http://u:p@x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint must not contain userinfo",
+        ),
+        (
+            "http://10.0.0.5:8080/mcp",
+            "acme-docs",
+            "endpoint host must be the service's DNS name, not an IP address",
+        ),
+        (
+            "http://[::1]:8080/mcp",
+            "acme-docs",
+            "endpoint host must be the service's DNS name, not an IP address",
+        ),
+        (
+            "ftp://x.acme-docs.svc.cluster.local/mcp",
+            "acme-docs",
+            "endpoint scheme must be http or https",
+        ),
         // The schema's `format: uri` MAY already refuse this (jsonschema validates formats per draft), so only the
         // status is asserted; the `endpoint is not a valid URL` text is pinned by the `endpoint_errors` unit test.
         ("not a url", "acme-docs", ""),
     ] {
-        let (s, text) = e.put("probe", &manifest("probe", endpoint, Some((ns, "probe")))).await;
+        let (s, text) = e
+            .put("probe", &manifest("probe", endpoint, Some((ns, "probe"))))
+            .await;
         assert_eq!(s, 400, "{endpoint}: {text}");
         assert!(text.contains(want), "{endpoint}: want {want:?} in {text:?}");
-        assert_eq!(e.get("probe").await.0, 404, "{endpoint}: a refused put stores nothing");
-        assert_eq!(e.epoch("probe").await, None, "{endpoint}: and creates no principal");
+        assert_eq!(
+            e.get("probe").await.0,
+            404,
+            "{endpoint}: a refused put stores nothing"
+        );
+        assert_eq!(
+            e.epoch("probe").await,
+            None,
+            "{endpoint}: and creates no principal"
+        );
     }
     // Positive controls: the exact FQDN with and without a port or a path, https, and an uppercase host (the URL
     // parser lower-cases it) are all accepted.
@@ -228,7 +278,7 @@ async fn the_scheme_rule_applies_to_every_put_but_a_legacy_host_is_never_restric
         .await;
     assert_eq!(s, 400);
     assert!(
-        text.contains("endpoint scheme must be http or https, got \"ftp\""),
+        text.contains("endpoint scheme must be http or https"),
         "{text}"
     );
     for endpoint in [
@@ -517,7 +567,7 @@ impl Env {
     }
 }
 
-const MINT_REFUSED: &str = "capability \"docs_index\" declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens";
+const MINT_REFUSED: &str = "the capability declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens";
 
 #[tokio::test]
 async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_one() {
@@ -814,10 +864,21 @@ async fn sixteen_credentials_are_accepted_and_seventeen_are_a_400_naming_the_bou
     m["credentials"] = json!(&all);
     let (s, text) = e.put("docs_index", &m).await;
     assert_eq!(s, 400, "{text}");
-    assert!(
-        text.contains("credentials") && text.contains("16"),
-        "the body names the field and the bound: {text}"
-    );
+    // The message names the bound; `field` (not flattened here) names the input.
+    assert!(text.contains("16"), "the message names the bound: {text}");
+    let r = e
+        .client
+        .put(format!(
+            "http://{}/admin/registry/capabilities/docs_index",
+            e.addr
+        ))
+        .bearer_auth(&e.token)
+        .json(&m)
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["field"], "credentials", "{v}");
     let (_, got) = e.get("docs_index").await;
     let stored: Value = serde_json::from_str(&got).unwrap();
     assert_eq!(

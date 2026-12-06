@@ -70,14 +70,10 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     let mut errs = Vec::new();
     for name in &uses.capabilities {
         if name == own_name {
-            errs.push(format!(
-                "uses.capabilities names the manifest's own name {name:?}"
-            ));
+            errs.push("uses.capabilities names the manifest's own name".to_string());
         }
         if is_reserved_name(name) {
-            errs.push(format!(
-                "uses.capabilities names {name:?}, which uses the reserved 'kubeclaw' namespace"
-            ));
+            errs.push("uses.capabilities names an entry which uses the reserved 'kubeclaw' namespace".to_string());
         }
     }
     if uses.agents.len() > kubeclaw_store::registry::MAX_USES_AGENTS {
@@ -90,10 +86,10 @@ pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     for name in &uses.agents {
         if !valid_agent_profile_name(name) {
-            errs.push(format!("uses.agents names {name:?}, which is not an agent profile name (lower-case letters, digits and single underscores, at most 61)"));
+            errs.push("uses.agents names an entry which is not an agent profile name (lower-case letters, digits and single underscores, at most 61)".to_string());
         }
         if !seen.insert(name.as_str()) {
-            errs.push(format!("uses.agents names {name:?} more than once"));
+            errs.push("uses.agents names an entry more than once".to_string());
         }
     }
     errs
@@ -735,10 +731,7 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
     };
     let mut errs = Vec::new();
     if !matches!(url.scheme(), "http" | "https") {
-        errs.push(format!(
-            "endpoint scheme must be http or https, got {:?}",
-            url.scheme()
-        ));
+        errs.push("endpoint scheme must be http or https".to_string());
     }
     let Some(w) = workload else {
         return errs;
@@ -755,7 +748,7 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
         .is_some_and(|(_service, namespace)| namespace == w.namespace);
     if !host_ok {
         errs.push(format!(
-            "endpoint host must be exactly <service>.{}.svc.cluster.local (got {host:?})",
+            "endpoint host must be exactly <service>.{}.svc.cluster.local",
             w.namespace
         ));
     }
@@ -768,14 +761,10 @@ pub fn endpoint_errors(endpoint: &str, workload: Option<&WorkloadDecl>) -> Vec<S
 pub fn capability_name_errors(name: &str) -> Vec<String> {
     let mut errs = Vec::new();
     if name.contains("__") {
-        errs.push(format!(
-            "capability name {name:?} must not contain \"__\" (it separates the name from the tool name)"
-        ));
+        errs.push("capability name must not contain \"__\" (it separates the name from the tool name)".to_string());
     }
     if name.starts_with('_') || name.ends_with('_') {
-        errs.push(format!(
-            "capability name {name:?} must not start or end with \"_\""
-        ));
+        errs.push("capability name must not start or end with \"_\"".to_string());
     }
     if name.len() > MAX_CAPABILITY_NAME_LEN {
         errs.push(format!(
@@ -977,10 +966,7 @@ pub fn user_credentials_errors(names: &[String]) -> Vec<String> {
     }
     for name in &distinct {
         if !valid_service_name(name) {
-            let shown: String = name.chars().take(64).collect();
-            errs.push(format!(
-                "user_credentials entry {shown:?} is not a valid service name (^[a-z0-9][a-z0-9-]{{0,62}}$)"
-            ));
+            errs.push("a user_credentials entry is not a valid service name (^[a-z0-9][a-z0-9-]{0,62}$)".to_string());
         }
     }
     errs
@@ -1005,9 +991,8 @@ pub fn hook_config_errors(
     let mut errs = Vec::new();
     let mut seen: Vec<HookKind> = Vec::new();
     for (key, c) in config {
-        let shown: String = key.chars().take(64).collect();
         let Some(kind) = canonical(key) else {
-            errs.push(format!("hook_config key {shown:?} is not a hook name"));
+            errs.push("a hook_config key is not a hook name".to_string());
             continue;
         };
         if seen.contains(&kind) {
@@ -1153,8 +1138,7 @@ pub fn hook_config_errors(
             } else {
                 for e in mime {
                     if let Some(why) = mime_entry_error(e) {
-                        let shown: String = e.chars().take(64).collect();
-                        errs.push(format!("hook_config mime entry {shown:?} {why}"));
+                        errs.push(format!("a hook_config mime entry {why}"));
                     }
                 }
             }
@@ -1300,7 +1284,7 @@ pub fn agent_profile_thinking_warnings(thinking_budget_tokens: Option<i32>, max_
     }
 }
 
-const AGENT_PROFILE_FIELDS: &[&str] = &[
+pub(crate) const AGENT_PROFILE_FIELDS: &[&str] = &[
     "name",
     "description",
     "system_prompt",
@@ -1329,7 +1313,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
     };
     for key in obj.keys() {
         if !AGENT_PROFILE_FIELDS.contains(&key.as_str()) {
-            errs.push(("body", format!("unknown field {key:?}")));
+            errs.push(("body", "the body has a field this route does not take".to_string()));
         }
     }
 
@@ -1342,7 +1326,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
     }
     if let Some(n) = obj.get("name") {
         if n.as_str() != Some(url_name) {
-            errs.push(("name", format!("body name {n} does not match URL name {url_name:?}")));
+            errs.push(("name", "the body name does not match the URL name".to_string()));
         }
     }
 
@@ -1380,7 +1364,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             if *m != limits.coordinator_model && !limits.allowed_models.contains(m) {
                 errs.push((
                     "model",
-                    format!("model {m:?} is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"),
+                    "model is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS".to_string(),
                 ));
             }
         }
@@ -1397,7 +1381,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                 match t.as_str() {
                     Some(s) if agent_tool_item_ok(s) => {
                         if !seen.insert(s) {
-                            errs.push(("tools", format!("tools item {s:?} is listed twice")));
+                            errs.push(("tools", "tools lists an item twice".to_string()));
                         }
                     }
                     _ => errs.push((
@@ -3784,9 +3768,8 @@ mod workload_tests {
     #[test]
     fn endpoint_errors_matrix() {
         let w = wl("ns");
-        let host_rule = |got: &str| {
-            format!("endpoint host must be exactly <service>.ns.svc.cluster.local (got \"{got}\")")
-        };
+        let host_rule =
+            |_got: &str| "endpoint host must be exactly <service>.ns.svc.cluster.local".to_string();
         // Accepted (workload): any port, any path, https, a missing port, an uppercase host.
         for ok in [
             "http://x.ns.svc.cluster.local:8080/mcp",
@@ -3845,11 +3828,11 @@ mod workload_tests {
             ),
             (
                 "ftp://x.ns.svc.cluster.local/mcp",
-                vec!["endpoint scheme must be http or https, got \"ftp\"".to_string()],
+                vec!["endpoint scheme must be http or https".to_string()],
             ),
             (
                 "ws://x.ns.svc.cluster.local/mcp",
-                vec!["endpoint scheme must be http or https, got \"ws\"".to_string()],
+                vec!["endpoint scheme must be http or https".to_string()],
             ),
             (
                 "http://:8080/mcp",
@@ -3925,7 +3908,7 @@ mod workload_tests {
         }
         assert_eq!(
             endpoint_errors("ftp://legacy/mcp", None),
-            vec!["endpoint scheme must be http or https, got \"ftp\"".to_string()]
+            vec!["endpoint scheme must be http or https".to_string()]
         );
         assert_eq!(
             endpoint_errors("nonsense", None),
@@ -4124,7 +4107,7 @@ mod agent_profile_tests {
         let errs = agent_profile_errors("p", &b, &l);
         assert_eq!(
             errs[0].1,
-            "model \"nope\" is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"
+            "model is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"
         );
     }
 

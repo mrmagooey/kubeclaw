@@ -171,8 +171,38 @@ pub fn validate(kind: SchemaKind, value: &Value) -> Result<(), SchemaError> {
         Ok(()) => Ok(()),
         Err(e) => Err(SchemaError {
             pointer: e.instance_path.to_string(),
-            message: e.to_string(),
+            message: safe_message(&e),
         }),
+    }
+}
+
+/// The text of a validation failure without the instance: jsonschema's own `Display` quotes the offending value of the document, which a
+/// message of the admin API must never carry. Only the schema's own words remain (limits, property names the schema defines, types).
+fn safe_message(e: &jsonschema::ValidationError<'_>) -> String {
+    use jsonschema::error::ValidationErrorKind as K;
+    match &e.kind {
+        // The names are the document's own keys: the caller bounds and places them (admin `manifest_error`).
+        K::AdditionalProperties { .. } => e.to_string(),
+        K::Required { property } => format!("{property} is a required property"),
+        K::MaxItems { limit } => format!("has more than {limit} items"),
+        K::MinItems { limit } => format!("has fewer than {limit} items"),
+        K::MaxLength { limit } => format!("is longer than {limit} characters"),
+        K::MinLength { limit } => format!("is shorter than {limit} characters"),
+        K::MaxProperties { limit } => format!("has more than {limit} properties"),
+        K::MinProperties { limit } => format!("has fewer than {limit} properties"),
+        K::Maximum { limit } => format!("is greater than the maximum of {limit}"),
+        K::Minimum { limit } => format!("is less than the minimum of {limit}"),
+        K::ExclusiveMaximum { limit } => format!("is not less than {limit}"),
+        K::ExclusiveMinimum { limit } => format!("is not greater than {limit}"),
+        K::MultipleOf { multiple_of } => format!("is not a multiple of {multiple_of}"),
+        K::Enum { options } => format!("is not one of {options}"),
+        K::Constant { expected_value } => format!("is not the constant {expected_value}"),
+        K::Type { kind } => format!("is not of type {kind:?}"),
+        K::Pattern { pattern } => format!("does not match the pattern {pattern:?}"),
+        K::Format { format } => format!("is not a valid {format:?}"),
+        K::UniqueItems => "has duplicate items".to_string(),
+        K::AnyOf | K::OneOfNotValid => "is not valid under any of the allowed shapes".to_string(),
+        _ => "does not satisfy the schema".to_string(),
     }
 }
 
@@ -207,8 +237,9 @@ pub fn validate(kind: SchemaKind, value: &Value) -> Result<(), SchemaError> {
 /// fetched; an internal `#/$defs/...`/`#/definitions/...` ref still
 /// resolves, since those never reach the retriever at all.
 pub fn validate_args_json_schema(schema: &Value) -> Result<(), String> {
-    if let Err(e) = build_validator(schema) {
-        return Err(format!("args_json_schema is not a valid JSON Schema: {e}"));
+    // The compiler's own text quotes the offending value of the caller's document; it is not forwarded.
+    if build_validator(schema).is_err() {
+        return Err("args_json_schema is not a valid JSON Schema".to_string());
     }
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err(

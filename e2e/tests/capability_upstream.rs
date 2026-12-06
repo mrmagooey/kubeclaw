@@ -76,7 +76,7 @@ impl Drop for Registered {
             match run_admin_cli(&self.binary, &self.addr, &args, None) {
                 Ok((true, _, _)) => {}
                 // A name that was never registered is "not found": the CLI exits non-zero; only a transport failure matters here.
-                Ok((false, _, err)) if err.contains("404") || err.contains("no capability named") => {}
+                Ok((false, _, err)) if err.contains("404") || err.contains("no such capability") => {}
                 other => {
                     eprintln!("deregistering {name} failed: {other:?}");
                     if !std::thread::panicking() {

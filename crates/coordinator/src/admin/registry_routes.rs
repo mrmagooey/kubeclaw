@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -23,20 +23,14 @@ use kubeclaw_store::PrincipalId;
 use crate::capability::health::HealthView;
 
 use super::error::AdminError;
+use super::manifest_error::{invalid_manifest, name_mismatch, schema_error};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::pagination::{Page};
 use super::validation;
 use super::access::Authed;
-use super::{require_admin_grant, AdminJson, AdminState};
+use super::{require_admin_grant, AdminState};
 use kubeclaw_policy::Verb;
-
-/// Shared tail of every PUT handler once a `(kind, name)` conflict or an
-/// unauthorized/DB-error `StatusCode` needs a body-less error -- mirrors
-/// `(StatusCode, String)`'s empty-body convention used throughout this file
-/// for anything that isn't a validation message.
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
 
 /// The grant that guards `POST|DELETE /admin/bindings` (`admin:roles`, as `binding_routes` guards it): whoever may bind a guard to every principal is who may
 /// make a guard apply to every principal (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2). No new admin resource.
@@ -253,7 +247,7 @@ async fn refuse_unregistered_uses(
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "uses.capabilities existence check failed");
-                no_body(StatusCode::INTERNAL_SERVER_ERROR)
+                AdminError::internal()
             })?;
     let missing: Vec<&String> = uses
         .capabilities
@@ -263,11 +257,7 @@ async fn refuse_unregistered_uses(
     if missing.is_empty() {
         Ok(())
     } else {
-        Err((
-            StatusCode::BAD_REQUEST,
-            format!("uses.capabilities names unregistered capabilities: {missing:?}"),
-        )
-            .into())
+        Err(invalid_manifest("uses.capabilities names a capability that is not registered").with_field("uses.capabilities"))
     }
 }
 
@@ -279,8 +269,13 @@ async fn operator_service_names(
     let names: Vec<String> =
         kubeclaw_store::service::operator_service_names(pool)
             .await
-            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|_| AdminError::internal())?;
     Ok(names.into_iter().collect())
+}
+
+/// The schema step of a manifest PUT, answered in the route's own shape (`unknown_field` for an unknown property).
+fn precheck(kind: SchemaKind, body: &serde_json::Value) -> Result<(), AdminError> {
+    validate(kind, body).map_err(|e| schema_error(&e))
 }
 
 fn validate_tool_manifest(
@@ -290,12 +285,9 @@ fn validate_tool_manifest(
 ) -> Result<ToolManifest, String> {
     validate(SchemaKind::ManifestTool, body).map_err(|e| e.to_string())?;
     let manifest: ToolManifest = serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())?;
     if validation::is_reserved_name(&manifest.name) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.name
-        ));
+        return Err("the name uses the reserved 'kubeclaw' namespace".to_string());
     }
     let unknown = validation::unknown_credential_ids_excluding_services(
         &manifest.credentials,
@@ -303,16 +295,12 @@ fn validate_tool_manifest(
         service_names,
     );
     if !unknown.is_empty() {
-        return Err(format!(
-            "credentials not present in the broker catalog: {unknown:?}"
-        ));
+        return Err("credentials names an entry that is not in the broker catalog".to_string());
     }
     let tunnel_or_verify_ids =
         validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
     if !tunnel_or_verify_ids.is_empty() {
-        return Err(format!(
-            "credentials naming a tunnel or verify-only catalog entry, which a tool manifest may never hold: {tunnel_or_verify_ids:?}"
-        ));
+        return Err("credentials names a tunnel or verify-only catalog entry, which a tool manifest may never hold".to_string());
     }
     let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
     if !name_errs.is_empty() {
@@ -403,12 +391,13 @@ fn log_tool_put(principal: &PrincipalId, m: &ToolManifest, outcome: &PutOutcome)
 pub async fn put_tool_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let service_names = operator_service_names(&state.pool).await?;
-    let mut manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    precheck(SchemaKind::ManifestTool, &body)?;
+    let mut manifest = validate_tool_manifest(&body, &state.catalog, &service_names).map_err(invalid_manifest)?;
     let mut scopes = Vec::new();
     if !manifest.volumes.is_empty() {
         // docs/specs/2026-11-26-v2-managed-volumes.md V4: a background tool refuses volumes this cycle (the lease would have to outlive the
@@ -423,14 +412,7 @@ pub async fn put_tool_route(
         scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "URL name {name:?} does not match manifest name {:?}",
-                manifest.name
-            ),
-        )
-            .into());
+        return Err(name_mismatch("name"));
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -478,21 +460,22 @@ pub async fn put_tool_route(
 pub async fn get_tool_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ToolManifest>, AdminError> {
     registry::get_tool(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no tool named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such tool"))
 }
 
 pub async fn list_tools_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<ToolManifest>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let tools = registry::list_tools(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -502,7 +485,8 @@ pub async fn list_tools_route(
 pub async fn delete_tool_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let deleted = registry::delete_tool(&state.pool, &name)
         .await
@@ -511,7 +495,7 @@ pub async fn delete_tool_route(
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AdminError::not_found(format!("no tool named `{name}`")))
+        Err(AdminError::not_found("no such tool"))
     }
 }
 
@@ -522,7 +506,7 @@ pub const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is a
 fn parse_capability_manifest(body: &serde_json::Value) -> Result<CapabilityManifest, String> {
     validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
     serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())
 }
 
 /// R3. `endpoint` is validated on PUT for the scheme (every manifest) and, for a manifest that declares `workload`
@@ -538,10 +522,7 @@ fn validate_parsed_capability(
     service_names: &std::collections::HashSet<String>,
 ) -> Result<CapabilityManifest, String> {
     if validation::is_reserved_name(&manifest.name) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.name
-        ));
+        return Err("the name uses the reserved 'kubeclaw' namespace".to_string());
     }
     let unknown_creds = validation::unknown_credential_ids_excluding_services(
         &manifest.credentials,
@@ -549,20 +530,16 @@ fn validate_parsed_capability(
         service_names,
     );
     if !unknown_creds.is_empty() {
-        return Err(format!(
-            "credentials not present in the broker catalog: {unknown_creds:?}"
-        ));
+        return Err("credentials names an entry that is not in the broker catalog".to_string());
     }
     let tunnel_or_verify_ids =
         validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
     if !tunnel_or_verify_ids.is_empty() {
-        return Err(format!(
-            "credentials naming a tunnel or verify-only catalog entry, which a capability manifest may never hold: {tunnel_or_verify_ids:?}"
-        ));
+        return Err("credentials names a tunnel or verify-only catalog entry, which a capability manifest may never hold".to_string());
     }
     let unknown_hooks = validation::unknown_hooks(&manifest.hooks);
     if !unknown_hooks.is_empty() {
-        return Err(format!("unknown hook name(s): {unknown_hooks:?}"));
+        return Err("hooks names an unknown hook".to_string());
     }
     let doubled = validation::doubly_declared_hooks(&manifest.hooks);
     if !doubled.is_empty() {
@@ -721,7 +698,7 @@ async fn guard_workload_change(
     };
     let internal = |e: anyhow::Error| {
         tracing::error!(error = ?e, capability = ?manifest.name, "workload-change escalation check failed");
-        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+        AdminError::internal()
     };
     let old = registry::get_capability(&state.pool, &manifest.name)
         .await
@@ -759,8 +736,9 @@ async fn guard_workload_change(
 pub async fn put_capability_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     // #133, before the schema so the error carries `field: name`. New puts only: stored manifests are never re-validated.
     if let Some(n) = body.get("name").and_then(|n| n.as_str()) {
@@ -770,7 +748,8 @@ pub async fn put_capability_route(
         }
     }
     let service_names = operator_service_names(&state.pool).await?;
-    let manifest = parse_capability_manifest(&body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    precheck(SchemaKind::ManifestCapability, &body)?;
+    let manifest = parse_capability_manifest(&body).map_err(invalid_manifest)?;
     if let Some(message) = validation::upstream_errors(&manifest, &state.catalog) {
         return Err(AdminError::bad_request("invalid_manifest", message).with_field("upstream"));
     }
@@ -780,16 +759,9 @@ pub async fn put_capability_route(
         return Err(AdminError::bad_request("invalid_manifest", message).with_field("tools"));
     }
     let manifest = validate_parsed_capability(manifest, &state.catalog, &state.kubeclaw_namespace, &service_names)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+        .map_err(invalid_manifest)?;
     if manifest.name != name {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "URL name {name:?} does not match manifest name {:?}",
-                manifest.name
-            ),
-        )
-            .into());
+        return Err(name_mismatch("name"));
     }
 
     // D6 (before any 403, so malformed input is a 400 and never a permission probe): a mandatory guard never receives user credentials.
@@ -810,7 +782,7 @@ pub async fn put_capability_route(
     // also supplies the old `hooks` for the on_tool_call warning and the old `hook_config` for the scope log.
     let stored_before = registry::get_capability(&state.pool, &manifest.name).await.map_err(|e| {
         tracing::error!(error = ?e, capability = ?manifest.name, "reading the stored manifest for the mandatory-scope check failed");
-        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+        AdminError::internal()
     })?;
     let old_mandatory = stored_before
         .as_ref()
@@ -837,11 +809,11 @@ pub async fn put_capability_route(
         match registry::put_capability_with_principal(&state.pool, &manifest).await {
             Ok(o) => o,
             Err(e) if e.downcast_ref::<registry::WorkloadTaken>().is_some() => {
-                return Err((StatusCode::CONFLICT, WORKLOAD_TAKEN_MSG.to_string()).into());
+                return Err(AdminError::conflict("workload_taken", WORKLOAD_TAKEN_MSG).with_field("workload"));
             }
             Err(e) => {
                 tracing::error!(error = ?e, capability = ?manifest.name, "capability put failed");
-                return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
+                return Err(AdminError::internal());
             }
         };
     let status = match outcome {
@@ -890,7 +862,7 @@ pub async fn put_capability_route(
                 .await
                 .map_err(|e| {
                     tracing::error!(error = ?e, capability = ?manifest.name, "workload principal status after put failed");
-                    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+                    AdminError::internal()
                 })?;
         warnings.extend(validation::workload_warnings(
             &manifest.name,
@@ -944,12 +916,13 @@ fn view_of(manifest: CapabilityManifest, row: Option<&HealthRow>) -> CapabilityV
 pub async fn get_capability_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<CapabilityView>, AdminError> {
     let manifest = registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no capability named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such capability"))?;
     let row = kubeclaw_store::capability_health::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -959,9 +932,9 @@ pub async fn get_capability_route(
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<CapabilityView>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -985,13 +958,14 @@ pub async fn list_capabilities_route(
 pub async fn delete_capability_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2: deleting a capability with a mandatory guard needs admin:roles too. Checked
     // before the retirement, which is a side effect that must not happen on a refused delete.
     let stored_before = registry::get_capability(&state.pool, &name).await.map_err(|e| {
         tracing::error!(error = ?e, capability = ?name, "reading the stored manifest for the mandatory-scope check failed");
-        no_body(StatusCode::INTERNAL_SERVER_ERROR)
+        AdminError::internal()
     })?;
     if stored_before
         .as_ref()
@@ -1011,7 +985,7 @@ pub async fn delete_capability_route(
                 .is_some() => {}
         Err(e) => {
             tracing::error!(error = ?e, capability = ?name, "retiring the service principal before capability delete failed");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR.into());
+            return Err(AdminError::internal());
         }
     }
     let deleted = registry::delete_capability(&state.pool, &name)
@@ -1022,9 +996,7 @@ pub async fn delete_capability_route(
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AdminError::not_found(format!(
-            "no capability named `{name}`"
-        )))
+        Err(AdminError::not_found("no such capability"))
     }
 }
 
@@ -1053,30 +1025,24 @@ fn validate_basestring_template(template: &str) -> Result<(), String> {
     let mut has_body = false;
     while let Some(open) = rest.find('{') {
         let Some(close) = rest[open..].find('}') else {
-            return Err(format!(
-                "basestring_template {template:?} has an unterminated '{{' with no matching '}}'"
-            ));
+            return Err("basestring_template has an unterminated '{' with no matching '}'".to_string());
         };
         let placeholder = &rest[open + 1..open + close];
         match placeholder {
             "timestamp" => has_timestamp = true,
             "body" => has_body = true,
-            other => {
-                return Err(format!(
-                    "basestring_template {template:?} names unknown placeholder {{{other}}}; \
-                     only {{timestamp}} and {{body}} are recognised"
-                ));
+            _ => {
+                return Err("basestring_template names an unknown placeholder; only {timestamp} and {body} are recognised".to_string());
             }
         }
         rest = &rest[open + close + 1..];
     }
     if !has_timestamp || !has_body {
-        return Err(format!(
-            "basestring_template {template:?} must contain both {{timestamp}} and {{body}} \
-             at least once -- without {{body}} the signature proves nothing about the request \
-             content, and without {{timestamp}} the timestamp header is unauthenticated, letting \
+        return Err("basestring_template must contain both {timestamp} and {body} \
+             at least once -- without {body} the signature proves nothing about the request \
+             content, and without {timestamp} the timestamp header is unauthenticated, letting \
              a forged header bypass the replay-window check"
-        ));
+            .to_string());
     }
     Ok(())
 }
@@ -1087,12 +1053,9 @@ fn validate_channel_manifest(
 ) -> Result<ChannelManifest, String> {
     validate(SchemaKind::ManifestChannel, body).map_err(|e| e.to_string())?;
     let manifest: ChannelManifest = serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())?;
     if validation::is_reserved_name(&manifest.type_) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.type_
-        ));
+        return Err("the type uses the reserved 'kubeclaw' namespace".to_string());
     }
     if manifest.verification == "signed_webhook" {
         // The schema already guarantees verification_config/basestring_template
@@ -1121,9 +1084,7 @@ fn validate_channel_manifest(
     // allowed_entries is checked instead, against the live catalog.
     let unknown = validation::unknown_allowed_entries(&manifest.allowed_entries, catalog);
     if !unknown.is_empty() {
-        return Err(format!(
-            "allowed_entries not present in the broker catalog: {unknown:?}"
-        ));
+        return Err("allowed_entries names an entry that is not in the broker catalog".to_string());
     }
     let mismatched = validation::mode_mismatched_allowed_entries(
         &manifest.allowed_entries,
@@ -1131,10 +1092,7 @@ fn validate_channel_manifest(
         catalog,
     );
     if !mismatched.is_empty() {
-        return Err(format!(
-            "allowed_entries naming an entry incompatible with credential_mode {:?}: {mismatched:?}",
-            manifest.credential_mode
-        ));
+        return Err("allowed_entries names an entry incompatible with credential_mode".to_string());
     }
     Ok(manifest)
 }
@@ -1188,28 +1146,22 @@ pub(super) fn reserved_channel(what: &str) -> AdminError {
 pub async fn put_channel_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     if name == registry::API_CHANNEL_TYPE {
         return Err(reserved_channel("the channel manifest cannot be replaced"));
     }
-    let manifest = validate_channel_manifest(&body, &state.catalog)
-        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    precheck(SchemaKind::ManifestChannel, &body)?;
+    let manifest = validate_channel_manifest(&body, &state.catalog).map_err(invalid_manifest)?;
     if manifest.type_ != name {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "URL name {name:?} does not match manifest type {:?}",
-                manifest.type_
-            ),
-        )
-            .into());
+        return Err(name_mismatch("type"));
     }
 
     let outcome = registry::put_channel(&state.pool, &manifest)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let status = match outcome {
         ChannelPutOutcome::Created => StatusCode::CREATED,
         ChannelPutOutcome::Updated { .. } => StatusCode::OK,
@@ -1247,7 +1199,7 @@ pub async fn put_channel_route(
         .await
         {
             tracing::error!(error = %e, "channel verification flip committed but its audit row failed");
-            return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR));
+            return Err(AdminError::internal());
         }
     }
     if manifest.verification == attested && old_verification.is_some() {
@@ -1298,21 +1250,22 @@ async fn attested_flip_warnings(pool: &sqlx::PgPool, type_: &str) -> Vec<String>
 pub async fn get_channel_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ChannelManifest>, AdminError> {
     registry::get_channel(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no channel named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such channel"))
 }
 
 pub async fn list_channels_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<ChannelManifest>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let channels = registry::list_channels(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -1328,7 +1281,8 @@ pub async fn list_channels_route(
 pub async fn delete_channel_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     if name == registry::API_CHANNEL_TYPE {
         return Err(reserved_channel("the channel manifest cannot be deleted"));
@@ -1338,12 +1292,12 @@ pub async fn delete_channel_route(
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no channel named `{name}`"))),
+        Ok(false) => Err(AdminError::not_found("no such channel")),
         Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
             "in_use",
-            format!("channel `{name}` is still used by a channel instance"),
+            "the channel is still used by a channel instance",
         )),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -1363,7 +1317,7 @@ mod validate_basestring_template_tests {
     #[test]
     fn a_template_naming_an_unrecognised_placeholder_is_rejected() {
         let err = validate_basestring_template("{secret}:{body}").unwrap_err();
-        assert!(err.contains("secret"));
+        assert!(err.contains("unknown placeholder") && !err.contains("secret"));
     }
 
     /// R-SW5: `{body}` is required, not merely permitted -- omitting it

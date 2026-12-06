@@ -18,7 +18,6 @@ crates/broker/src/bin/kubeclaw-broker.rs::main 244
 crates/broker/src/dynamic.rs::handle 217
 crates/broker/src/proxy.rs::proxy_inner 370
 crates/broker/src/websocket.rs::handle_inner 382
-crates/coordinator/src/admin/channel_instance_routes.rs::put_channel_instance_route 202
 crates/coordinator/src/channel/inbound_prep.rs::prepare 261
 crates/coordinator/src/channel/mod.rs::handle_connection_body 332
 crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
@@ -33,7 +32,7 @@ crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
 crates/coordinator/src/schedule/mod.rs::prepare_fire 246
 crates/coordinator/src/server/wiring.rs::build_wiring 233
 crates/coordinator/src/task/agent.rs::execute 208
-crates/coordinator/src/turn/agent/api.rs::TurnAgentLauncher::start_locked 221
+crates/coordinator/src/turn/agent/api.rs::TurnAgentLauncher::start_locked 220
 crates/coordinator/src/turn/agent/mod.rs::admit_core 212
 crates/coordinator/src/turn/agent/run.rs::drive 256
 crates/coordinator/src/turn/body.rs::run_turn_body 367

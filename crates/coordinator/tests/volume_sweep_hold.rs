@@ -443,18 +443,18 @@ async fn release_refuses_in_the_documented_order_and_never_releases_blind() {
     w.jobs.set_volume_available(true);
 
     hold(&w).await;
-    // The runner cannot touch PVCs: 409 volumes_unavailable on release and on the list; the hold stays.
+    // The runner cannot touch PVCs: 503 volumes_unavailable on release and on the list; the hold stays.
     w.jobs.set_volume_available(false);
     let (s, b) = release(&w, &w.admin, 1).await;
     assert_eq!(
         (s, b["code"].as_str()),
-        (409, Some("volumes_unavailable")),
+        (503, Some("volumes_unavailable")),
         "{b}"
     );
     let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
     assert_eq!(
         (s, b["code"].as_str()),
-        (409, Some("volumes_unavailable")),
+        (503, Some("volumes_unavailable")),
         "{b}"
     );
     w.jobs.set_volume_available(true);
@@ -552,12 +552,22 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     assert_eq!((s, b["held"].clone()), (200, json!(true)));
     let (s, b) = get(&w, "/admin/volumes/nothing-here", Some(&w.admin)).await;
     assert_eq!((s, b["code"].as_str()), (404, Some("not_found")));
-    // The class name is reserved on PUT (the static route and the body check both say 400 invalid_volume).
+    // The class name is reserved on PUT: the static route takes no body (a body is `400 unexpected_body`), and without one it says
+    // `400 invalid_volume`.
     let r = w
         .http
         .put(format!("http://{}/admin/volumes/orphans", w.addr))
         .bearer_auth(&w.admin)
         .json(&json!({"name": "orphans", "scope": "principal", "size_mib": 128}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "unexpected_body");
+    let r = w
+        .http
+        .put(format!("http://{}/admin/volumes/orphans", w.addr))
+        .bearer_auth(&w.admin)
         .send()
         .await
         .unwrap();

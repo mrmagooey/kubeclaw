@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::audit_routes::{parse_ts, resolve_user, AuditRowResponse};
 use super::error::AdminError;
-use super::pagination::AdminQuery;
+use super::strict::StrictQuery;
 use super::{validation, AdminState};
 
 /// Exports open at once in this process.
@@ -140,6 +140,7 @@ impl Drop for ExportPermit {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExportQuery {
     user: Option<String>,
     verdict: Option<String>,
@@ -163,10 +164,10 @@ fn dash(v: Option<&str>) -> String {
 async fn export_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminQuery(q): AdminQuery<ExportQuery>,
+    StrictQuery(q): StrictQuery<ExportQuery>,
 ) -> Result<Response, AdminError> {
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_verdict", msg).with_field("verdict"));
     }
     let since = parse_ts("since", q.since.as_deref())?;
     let until = parse_ts("until", q.until.as_deref())?;

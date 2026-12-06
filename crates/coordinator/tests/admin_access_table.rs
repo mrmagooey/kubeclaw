@@ -436,10 +436,10 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "the body extractor still runs before the handler's own check on this route");
-    // Plain Authenticated: no validation at all, a valid session is served whatever else is sent.
+    // Plain Authenticated: a valid session is served, and an unknown parameter is refused after authentication (never before it).
     let r = w
         .http
-        .get(format!("http://{}/admin/whoami?bogus=1", w.addr))
+        .get(format!("http://{}/admin/whoami", w.addr))
         .bearer_auth(&w.plain)
         .send()
         .await
@@ -447,10 +447,27 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
     assert_eq!(r.status(), 200);
     let r = w
         .http
+        .get(format!("http://{}/admin/whoami?bogus=1", w.addr))
+        .bearer_auth(&w.plain)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    // A route that takes no body refuses one (the session stays valid).
+    let r = w
+        .http
         .post(format!("http://{}/admin/logout", w.addr))
         .bearer_auth(&w.plain)
         .header("content-type", "application/json")
         .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = w
+        .http
+        .post(format!("http://{}/admin/logout", w.addr))
+        .bearer_auth(&w.plain)
         .send()
         .await
         .unwrap();

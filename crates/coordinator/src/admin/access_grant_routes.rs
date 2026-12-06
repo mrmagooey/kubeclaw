@@ -294,7 +294,7 @@ fn parse_scopes(names: &[String]) -> Result<Vec<Scope>, AdminError> {
             Scope::parse(n).ok_or_else(|| {
                 AdminError::bad_request(
                     "unknown_scope",
-                    format!("{n:?} is not a scope of delegated access"),
+                    "an entry of `scopes` is not a scope of delegated access",
                 )
                 .with_field("scopes")
             })
@@ -453,8 +453,8 @@ async fn refusal_for(
 }
 
 /// The one answer for a username the caller may not tell apart: no such user.
-fn not_found_user(name: &str, field: &str) -> AdminError {
-    AdminError::not_found(format!("no user named `{name}`")).with_field(field)
+fn not_found_user(_name: &str, field: &str) -> AdminError {
+    AdminError::not_found("no such user").with_field(field)
 }
 
 /// The error of a store refusal: its own code, one status per code, a message that says what to change, and the field at fault.
@@ -572,7 +572,11 @@ mod tests {
         assert_eq!(ok, vec![Scope::UsageRead, Scope::Activity]);
         let e = parse_scopes(&["usage_read".into(), "everything".into()]).unwrap_err();
         assert_eq!(e.code, "unknown_scope");
-        assert!(e.message.contains("everything"));
+        assert_eq!(e.field.as_deref(), Some("scopes"));
+        assert!(
+            !e.message.contains("everything"),
+            "a value never appears in a message"
+        );
         assert_eq!(parse_scopes(&[]).unwrap_err().code, "no_scopes");
     }
 }

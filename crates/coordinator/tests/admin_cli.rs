@@ -1945,7 +1945,7 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
     );
     assert!(!unknown.status_ok);
     assert!(
-        unknown.stderr.starts_with("not found: no schedule with id `"),
+        unknown.stderr.starts_with("not found: no such schedule"),
         "{}",
         unknown.stderr
     );
@@ -2499,7 +2499,7 @@ async fn a_failed_command_prints_the_servers_message() {
     assert!(!missing.status_ok);
     assert_eq!(
         missing.stderr,
-        "not found: no role named `ghost-role` (not_found)"
+        "not found: no such role (not_found)"
     );
 
     let path = std::env::temp_dir().join(format!("kc-errors-{}.json", std::process::id()));
@@ -2525,7 +2525,7 @@ async fn a_failed_command_prints_the_servers_message() {
     let _ = std::fs::remove_file(&path);
     assert!(!bad.status_ok);
     assert!(
-        bad.stderr.starts_with("rejected: ") && bad.stderr.contains("not a valid verb"),
+        bad.stderr.starts_with("rejected: ") && bad.stderr.contains("the verb is not valid"),
         "{}",
         bad.stderr
     );
@@ -2593,7 +2593,7 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
         None,
     );
     assert!(!again.status_ok);
-    assert!(again.stderr.contains("no conversation"), "{}", again.stderr);
+    assert!(again.stderr.contains("no such conversation"), "{}", again.stderr);
 }
 
 /// `kubeclaw-admin user erase` (S1.6/S1.7) through the real binary and route: refused on an active user, succeeds
@@ -2797,12 +2797,12 @@ async fn agent_profile_cli_roundtrip() {
     let del = run_cli(&["--url", &url, "agent-profile", "delete", "scout", "--token", &token], None);
     assert!(del.status_ok, "{}", del.stderr);
     let gone = run_cli(&["--url", &url, "agent-profile", "get", "scout", "--token", &token], None);
-    assert!(!gone.status_ok && gone.stderr.contains("no agent profile named `scout`"), "{} {}", gone.stdout, gone.stderr);
+    assert!(!gone.status_ok && gone.stderr.contains("no such agent profile"), "{} {}", gone.stdout, gone.stderr);
 
     let runs = run_cli(&["--url", &url, "agent-run", "list", "--status", "failed", "--token", &token], None);
     assert!(runs.status_ok, "{}", runs.stderr);
     let missing = run_cli(&["--url", &url, "agent-run", "get", &Uuid::new_v4().to_string(), "--token", &token], None);
-    assert!(!missing.status_ok && missing.stderr.contains("no agent run"), "{}", missing.stderr);
+    assert!(!missing.status_ok && missing.stderr.contains("no such agent run"), "{}", missing.stderr);
     std::fs::remove_dir_all(&dir).ok();
 }
 

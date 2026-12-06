@@ -118,7 +118,11 @@ async fn a_tool_may_name_an_operator_service_in_credentials_and_an_unknown_name_
         )
         .await;
     assert_eq!(bad.status(), 400);
-    assert!(bad.text().await.unwrap().contains("no-such-credential"));
+    let text = bad.text().await.unwrap();
+    assert!(
+        text.contains("not in the broker catalog") && !text.contains("no-such-credential"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

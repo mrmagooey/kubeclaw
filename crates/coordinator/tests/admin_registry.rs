@@ -1709,8 +1709,8 @@ async fn putting_a_signed_webhook_channel_with_an_unknown_placeholder_is_400_con
     );
     let body = bad.text().await.unwrap();
     assert!(
-        body.contains("secret"),
-        "the 400 body must name the offending placeholder, got: {body}"
+        body.contains("unknown placeholder") && !body.contains("secret"),
+        "the 400 body must say a placeholder is unknown and never quote it, got: {body}"
     );
 
     let good = client
@@ -1908,8 +1908,8 @@ async fn uses_refusals_each_with_a_positive_control() {
     let (s, text) = put_json(&client, cap_url("summarise"), &token, &body).await;
     assert_eq!(s, 400);
     assert!(
-        text.contains("ghost"),
-        "must name the missing capability: {text}"
+        text.contains("uses.capabilities") && !text.contains("ghost"),
+        "must name the field and never the value: {text}"
     );
     assert_eq!(
         put_json(
@@ -2103,7 +2103,7 @@ async fn tool_uses_refusals_each_with_a_positive_control() {
     );
     let (s, text) = put_json(&client, tool_url("t_uses"), &token, &body).await;
     assert_eq!(s, 400);
-    assert!(text.contains("ghost"), "must name the capability: {text}");
+    assert!(text.contains("uses.capabilities") && !text.contains("ghost"), "must name the field and never the value: {text}");
     assert_eq!(
         put_json(
             &client,
@@ -3490,7 +3490,12 @@ async fn capability_guard_hook_config_round_trips_and_each_violation_is_a_400() 
         assert_eq!(r.status(), 400);
         // the body is JSON, so quotes in the message arrive escaped: compare the decoded message
         let body = r.json::<serde_json::Value>().await.unwrap();
-        let msg = body["message"].as_str().unwrap_or_default();
+        // The message says what is wrong, `field` where (a value of the request is in neither).
+        let msg = format!(
+            "{} {}",
+            body["message"].as_str().unwrap_or_default(),
+            body["field"].as_str().unwrap_or_default()
+        );
         assert!(msg.contains(needle), "wanted {needle:?} in {body}");
     };
     refused(
@@ -4421,7 +4426,7 @@ async fn putting_an_exec_tool_validates_the_template_and_get_returns_it() {
     assert!(fetched.get("exec").is_none(), "{fetched}");
 
     for (exec, want) in [
-        (serde_json::json!({"argv": []}), "/exec/argv"),
+        (serde_json::json!({"argv": []}), "exec.argv"),
         (serde_json::json!({"argv": ["echo"]}), "absolute path"),
         (serde_json::json!({"argv": ["/bin/echo", "--q={q}"]}), "exec.argv[1]"),
         (serde_json::json!({"argv": ["/bin/echo", "{missing}"]}), "not a property"),

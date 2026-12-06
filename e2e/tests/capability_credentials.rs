@@ -241,7 +241,7 @@ fn capability_credentials_configured(env: &Env) -> Result<()> {
         ],
     )?;
     ensure!(
-        !ok && err.contains("credentials") && err.contains("16"),
+        !ok && err.contains("more than 16") && err.contains("invalid_manifest"),
         "PRECONDITION: the deployed coordinator does not cap credentials at 16 (ok={ok}, stderr: {err}): it predates G6b -- `cd e2e && ./cluster-up.sh`"
     );
     Ok(())
@@ -443,7 +443,7 @@ fn seventeen_declared_credentials_are_refused_at_put_naming_the_bound() -> Resul
         ],
     )?;
     ensure!(
-        !ok && err.contains("credentials") && err.contains("16"),
+        !ok && err.contains("more than 16") && err.contains("invalid_manifest"),
         "17 credentials: ok={ok} {err}"
     );
     // Positive control: the 2-credential manifest env() registered is still stored.

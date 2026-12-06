@@ -2,9 +2,9 @@
 //! service-token mint/rotate routes (spec §4.10) and, since G6a, the capability put route (a manifest with `workload`
 //! creates its principal at registration, so it must not be left unmetered).
 
+use super::error::AdminError;
 use super::AdminState;
 use crate::quota::{self, QuotaKind};
-use axum::http::StatusCode;
 
 /// Default buckets for a NEW service principal: 60 calls, refilling 60/hour.
 const DEFAULT_BUCKET_CAPACITY: f64 = 60.0;
@@ -15,7 +15,7 @@ const DEFAULT_BUCKET_REFILL_PER_SECOND: f64 = 60.0 / 3600.0;
 pub(crate) async fn ensure_default_buckets(
     state: &AdminState,
     id: uuid::Uuid,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), AdminError> {
     for kind in [
         QuotaKind::LlmCall,
         QuotaKind::ToolInvocation,
@@ -29,7 +29,7 @@ pub(crate) async fn ensure_default_buckets(
             DEFAULT_BUCKET_REFILL_PER_SECOND,
         )
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?;
+        .map_err(|_| AdminError::internal())?;
     }
     Ok(())
 }

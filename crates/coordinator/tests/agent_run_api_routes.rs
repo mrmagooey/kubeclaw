@@ -900,7 +900,11 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "invalid_status",
             Some("status"),
         ),
-        ("/v1/agent-runs?colour=red", "invalid_query", None),
+        (
+            "/v1/agent-runs?colour=red",
+            "unknown_parameter",
+            Some("colour"),
+        ),
         ("/v1/agent-runs?limit=0", "invalid_limit", Some("limit")),
         ("/v1/agent-runs?cursor=!!", "invalid_cursor", Some("cursor")),
     ] {
@@ -983,7 +987,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
                 (404, Some("not_found")),
                 "{method} {suffix}: another user's run"
             );
-            assert_eq!(m.body["message"], format!("no agent run {id}"));
+            assert_eq!(m.body["message"], "no such agent run");
             assert_eq!(
                 (n.status, c.status),
                 (404, 404),
@@ -1017,7 +1021,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
     )
     .await;
     assert_eq!(list.body["items"].as_array().unwrap().len(), 1);
-    // A bad id is a 400 for everyone.
+    // A bad id is the same 404 as a missing one, for everyone.
     let bad = send(
         &w,
         Some(&w.ann_token),
@@ -1027,10 +1031,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
         &[],
     )
     .await;
-    assert_eq!(
-        (bad.status, bad.code(), bad.body["field"].as_str()),
-        (400, Some("invalid_id"), Some("id"))
-    );
+    assert_eq!((bad.status, bad.code()), (404, Some("not_found")));
 }
 
 // ------------------------------------------------------------------------------------------------ the long-poll
@@ -1128,7 +1129,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
         .await;
         assert_eq!(
             (r.status, r.code(), r.body["field"].as_str()),
-            (400, Some("invalid_query"), Some("wait")),
+            (400, Some("invalid_wait"), Some("wait")),
             "wait={bad:?}: {}",
             r.body
         );
@@ -1144,7 +1145,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
     .await;
     assert_eq!(
         (unknown.status, unknown.code()),
-        (400, Some("invalid_query"))
+        (400, Some("unknown_parameter"))
     );
     // Twins: the bounds themselves.
     assert_eq!(
@@ -1313,6 +1314,11 @@ async fn the_process_cap_is_shared_between_users() {
     )
     .await;
     assert_eq!((r.status, r.code()), (429, Some("too_many_waiters")));
+    assert_eq!(
+        r.headers.get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "a refused long-poll says when to retry"
+    );
     // Release the holder by cancelling the run it waits on (a terminal run ends the poll at once).
     assert!(!holder.is_finished(), "the holder is still waiting");
     let cancel = send(
@@ -1937,11 +1943,84 @@ async fn a_disabled_api_refuses_only_the_start_and_owners_can_still_manage_stran
         (Method::GET, format!("/v1/agent-runs/{id}"), 404),
         (Method::POST, format!("/v1/agent-runs/{id}/cancel"), 404),
         (Method::DELETE, format!("/v1/agent-runs/{id}"), 404),
-        (Method::GET, "/v1/agent-runs/not-a-uuid".to_string(), 400),
+        // A malformed id is the same 404 as a missing one (the runs hide other users' runs behind it).
+        (Method::GET, "/v1/agent-runs/not-a-uuid".to_string(), 404),
+        (
+            Method::POST,
+            "/v1/agent-runs/not-a-uuid/cancel".to_string(),
+            404,
+        ),
+        (Method::DELETE, "/v1/agent-runs/not-a-uuid".to_string(), 404),
     ] {
         let r = send(&w, Some(&w.ann_token), method.clone(), &path, None, &[]).await;
         assert_eq!(r.status, status, "{method} {path}: {}", r.body);
         assert_ne!(r.code(), Some("agent_run_api_disabled"), "{method} {path}");
+    }
+    // The strict query is read after the gate, the caller and the id, in the handler (not by an extractor ahead of them): the start
+    // is still the disabled 404 with a stray parameter, and cancel and delete answer exactly as the reads do.
+    let r = send(
+        &w,
+        Some(&w.ann_token),
+        Method::POST,
+        "/v1/agent-runs?x=1",
+        Some(json!({"profile": "p", "task": "t"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (404, Some("agent_run_api_disabled")),
+        "{}",
+        r.body
+    );
+    for (method, path, status, code) in [
+        (
+            Method::POST,
+            format!("/v1/agent-runs/{id}/cancel?x=1"),
+            400,
+            "unknown_parameter",
+        ),
+        (
+            Method::DELETE,
+            format!("/v1/agent-runs/{id}?x=1"),
+            400,
+            "unknown_parameter",
+        ),
+        // The id is looked at first, as on the reads: a malformed one is the 404 whatever the query holds.
+        (
+            Method::POST,
+            "/v1/agent-runs/not-a-uuid/cancel?x=1".to_string(),
+            404,
+            "not_found",
+        ),
+        (
+            Method::DELETE,
+            "/v1/agent-runs/not-a-uuid?x=1".to_string(),
+            404,
+            "not_found",
+        ),
+    ] {
+        let r = send(&w, Some(&w.ann_token), method.clone(), &path, None, &[]).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (status, Some(code)),
+            "{method} {path}: {}",
+            r.body
+        );
+        assert_ne!(r.code(), Some("agent_run_api_disabled"), "{method} {path}");
+    }
+    // No credential is a 401 whatever the query holds.
+    for (method, path) in [
+        (Method::POST, format!("/v1/agent-runs/{id}/cancel?x=1")),
+        (Method::DELETE, format!("/v1/agent-runs/{id}?x=1")),
+    ] {
+        assert_eq!(
+            send(&w, None, method.clone(), &path, None, &[])
+                .await
+                .status,
+            401,
+            "{method} {path}"
+        );
     }
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task").await, 0);
 }
@@ -2070,11 +2149,23 @@ async fn start_refusals_come_in_the_documented_order() {
         (json!([1]), None, "arguments must be an object"),
     ] {
         let r = post_start(&w, &w.ann_token, body.clone(), Some("k")).await;
+        // An argument the call does not take is `unknown_field`; a refusal that names its field is `invalid_<field>`; the rest `invalid_body`.
+        let code = match field {
+            Some(_) if needle.starts_with("unexpected argument") => "unknown_field".to_string(),
+            Some(f) => format!("invalid_{f}"),
+            None => "invalid_body".to_string(),
+        };
         assert_eq!(
             (r.status, r.code(), r.body["field"].as_str()),
-            (400, Some("invalid_request"), field),
+            (400, Some(code.as_str()), field),
             "{body}"
         );
+        // An unknown argument is the strict extractors' own sentence, naming the field.
+        let needle = match code.as_str() {
+            "unknown_field" => "this route does not take",
+            "invalid_body" => "the request body must be a JSON object",
+            _ => needle,
+        };
         assert!(
             r.body["message"].as_str().unwrap().contains(needle),
             "{body}: {}",

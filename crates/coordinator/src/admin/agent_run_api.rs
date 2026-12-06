@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page, PageQuery};
+use super::strict::{self, parse_json_bytes, AdminPath, NoBody, NoParams};
 use super::AdminState;
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::agent::api::{
@@ -166,10 +167,10 @@ pub(crate) enum Kind {
     ToolCall,
 }
 
-fn not_found(id: Uuid, kind: Kind) -> AdminError {
+fn not_found(kind: Kind) -> AdminError {
     AdminError::not_found(match kind {
-        Kind::Run => format!("no agent run {id}"),
-        Kind::ToolCall => format!("no tool call {id}"),
+        Kind::Run => "no such agent run",
+        Kind::ToolCall => "no such tool call",
     })
 }
 
@@ -211,22 +212,15 @@ pub(crate) fn refuse_anonymous(principal: PrincipalId) -> Result<PrincipalId, Ad
     Ok(principal)
 }
 
-pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
-    Uuid::parse_str(id).map_err(|_| {
-        AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id")
-    })
+/// A malformed id is the same `404 not_found` as a missing one: these routes hide other users' runs behind 404, so (like
+/// `/v1/approvals/:id`) the shape of an id tells nothing (programme spec, convention 4).
+pub(crate) fn parse_id(id: &str, kind: Kind) -> Result<Uuid, AdminError> {
+    Uuid::parse_str(id).map_err(|_| not_found(kind))
 }
 
 /// A query string parsed inside the handler (after the gate), so a malformed query never beats the 404 of a disabled API.
 fn parse_query<T: DeserializeOwned>(uri: &Uri) -> Result<T, AdminError> {
-    axum::extract::Query::<T>::try_from_uri(uri)
-        .map(|q| q.0)
-        .map_err(|_| {
-            AdminError::bad_request(
-                "invalid_query",
-                "a query parameter is unknown, missing or invalid",
-            )
-        })
+    strict::parse_query_str(uri.query())
 }
 
 /// `Cache-Control: no-store` on every answer, success or error.
@@ -279,17 +273,40 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
         "deadline_seconds",
         "approvals",
         "attachments",
+        "tool",
+        "arguments",
     ]
     .iter()
     .find(|f| text.starts_with(**f))
     .map(|f| f.to_string())
 }
 
+/// The name an "unknown field" refusal of the shared validation is about: its text is `unexpected argument `x`` (a run) or
+/// `unknown field x` (a tool call).
+fn unknown_name(text: &str) -> Option<String> {
+    let name = match text.strip_prefix("unknown field ") {
+        Some(rest) => Some(rest.to_string()),
+        None => text
+            .strip_prefix("unexpected argument `")
+            .and_then(|r| r.split('`').next())
+            .map(str::to_string),
+    };
+    name.map(|n| super::strict::echoable(&n))
+}
+
+/// The 400 for a start body the shared validation refused: `unknown_field` for an argument it does not take, `invalid_<field>` when the
+/// text names the field it is about, else `invalid_body`.
 pub(crate) fn invalid_request(text: &str) -> AdminError {
-    let e = AdminError::bad_request("invalid_request", text);
+    if let Some(f) = unknown_name(text) {
+        return AdminError::bad_request(
+            "unknown_field",
+            "the request has a field this route does not take",
+        )
+        .with_field(f);
+    }
     match field_of(text) {
-        Some(f) => e.with_field(f),
-        None => e,
+        Some(f) => AdminError::bad_request(format!("invalid_{f}"), text).with_field(f),
+        None => AdminError::bad_request("invalid_body", text),
     }
 }
 
@@ -439,7 +456,7 @@ async fn load(
     agent_run::get_api_run_of(&state.pool, id, principal.0, Some(kind == Kind::ToolCall))
         .await
         .map_err(internal)?
-        .ok_or_else(|| not_found(id, kind))
+        .ok_or_else(|| not_found(kind))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -449,26 +466,35 @@ async fn start_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    finish(start(&state, &authed, &headers, &body).await)
+    finish(start(&state, &authed, &headers, &uri, &body).await)
 }
 
 async fn start(
     state: &AdminState,
     authed: &Authed,
     headers: &HeaderMap,
+    uri: &Uri,
     body: &[u8],
 ) -> Result<Response, AdminError> {
     let principal = start_caller(state, authed)?;
+    // Parsed after the gate: a malformed request never beats the 404 of a disabled API.
+    parse_query::<NoParams>(uri)?;
     // Past the gate every refusal is counted; a 400 here is `invalid`.
     let invalid = |e: AdminError| {
         run_metrics::record_api("invalid");
         e
     };
     let key = idempotency_key(headers).map_err(invalid)?;
-    let parsed: Value = serde_json::from_slice(body)
-        .map_err(|_| invalid(invalid_request("the request body must be a JSON object")))?;
+    let parsed: Value = parse_json_bytes(headers, body).map_err(invalid)?;
+    if !parsed.is_object() {
+        return Err(invalid(AdminError::bad_request(
+            "invalid_body",
+            "the request body must be a JSON object",
+        )));
+    }
     let start = validate_api_start(&parsed).map_err(|text| invalid(invalid_request(&text)))?;
     let starter = state.agent_run_api.as_ref().and_then(|w| w.upgrade());
     let Some(starter) = starter else {
@@ -524,11 +550,21 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
             "request_in_progress",
             crate::turn::agent::api::START_IN_PROGRESS_TEXT,
         ),
-        other => AdminError::new(
-            StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            other.code(),
-            other.text(),
-        ),
+        other => {
+            let e = AdminError::new(
+                StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                other.code(),
+                other.text(),
+            );
+            // A quota says when the bucket yields one token; the registry default applies when the text carries no time.
+            match other {
+                ApiRefusal::Quota(text) => match crate::quota::retry_after_hint(text) {
+                    Some(secs) => e.with_retry_after(secs),
+                    None => e,
+                },
+                _ => e,
+            }
+        }
     }
 }
 
@@ -573,11 +609,16 @@ pub(crate) async fn list(
     .resolve()?;
     let after = parse_ts_id(&page.after)?;
     // A tool call has no profile to filter by (its own is fixed), and the reserved profile is not a filter of the runs API.
-    if q.profile.is_some() && kind == Kind::ToolCall
-        || q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE)
-    {
+    if q.profile.is_some() && kind == Kind::ToolCall {
+        return Err(AdminError::bad_request(
+            "unknown_parameter",
+            "`profile` is not a parameter of this route",
+        )
+        .with_field("profile"));
+    }
+    if q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE) {
         return Err(
-            AdminError::bad_request("invalid_query", "profile is not a filter here")
+            AdminError::bad_request("invalid_profile", "profile is not a filter here")
                 .with_field("profile"),
         );
     }
@@ -633,7 +674,7 @@ struct GetQuery {
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     uri: Uri,
 ) -> Response {
     finish(get(&state, &authed, &id, &uri, Kind::Run).await)
@@ -647,7 +688,7 @@ pub(crate) async fn get(
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
     let q: GetQuery = parse_query(uri)?;
     let wait = match q.wait.as_deref() {
         None => 0,
@@ -656,7 +697,7 @@ pub(crate) async fn get(
             .ok()
             .filter(|n| *n <= MAX_WAIT_SECONDS && w.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(|| {
-                AdminError::bad_request("invalid_query", "wait must be an integer from 0 to 25")
+                AdminError::bad_request("invalid_wait", "wait must be an integer from 0 to 25")
                     .with_field("wait")
             })?,
     };
@@ -695,19 +736,23 @@ pub(crate) async fn get(
 async fn cancel_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    uri: Uri,
+    _: NoBody,
 ) -> Response {
-    finish(cancel(&state, &authed, &id, Kind::Run).await)
+    finish(cancel(&state, &authed, &id, &uri, Kind::Run).await)
 }
 
 pub(crate) async fn cancel(
     state: &AdminState,
     authed: &Authed,
     id: &str,
+    uri: &Uri,
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
+    parse_query::<NoParams>(uri)?;
     let run = load(state, id, principal, kind).await?;
     let outcome = match run.row.task_id {
         Some(task_id) => task::cancel_task_as(&state.pool, TaskId(task_id), principal, "api")
@@ -738,19 +783,22 @@ pub(crate) async fn cancel(
 async fn delete_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    uri: Uri,
 ) -> Response {
-    finish(delete(&state, &authed, &id, Kind::Run).await)
+    finish(delete(&state, &authed, &id, &uri, Kind::Run).await)
 }
 
 pub(crate) async fn delete(
     state: &AdminState,
     authed: &Authed,
     id: &str,
+    uri: &Uri,
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
+    parse_query::<NoParams>(uri)?;
     let run = load(state, id, principal, kind).await?;
     if !is_terminal(&run.row) {
         return Err(
@@ -762,7 +810,7 @@ pub(crate) async fn delete(
         .await
         .map_err(internal)?
     else {
-        return Err(not_found(id, kind));
+        return Err(not_found(kind));
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -802,7 +850,7 @@ pub(crate) async fn delete(
             tracing::info!(user = %principal.0, run = %id, "agent run deleted via api");
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        None => Err(not_found(id, kind)),
+        None => Err(not_found(kind)),
     }
 }
 
@@ -882,7 +930,11 @@ mod tests {
             field_of("unexpected argument `colour`").as_deref(),
             Some("colour")
         );
-        assert_eq!(field_of("arguments must be an object"), None);
+        // `arguments` is a field of the tool-call body; the runs API refuses a non-object body before this text is produced.
+        assert_eq!(
+            field_of("arguments must be an object").as_deref(),
+            Some("arguments")
+        );
     }
 
     #[test]

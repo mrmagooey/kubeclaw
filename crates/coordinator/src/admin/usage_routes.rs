@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
@@ -23,8 +23,11 @@ use serde::{Deserialize, Serialize};
 
 use super::access::Authed;
 use super::error::AdminError;
-use super::pagination::{encode_cursor, exactly, invalid_cursor, AdminQuery, Page, PageQuery};
-use super::{AdminJson, AdminState};
+use super::pagination::{encode_cursor, exactly, invalid_cursor, Page};
+use super::strict::{
+    strict_page, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery,
+};
+use super::AdminState;
 
 /// The longest `GET /admin/usage` date span, in days (the rollup default retention).
 const MAX_REPORT_DAYS: i64 = 400;
@@ -35,6 +38,7 @@ fn bad(code: &str, message: impl Into<String>, field: &str) -> AdminError {
 
 /// A subject on the wire: exactly one of `user` (a username or id), `group` (a name) or `channel_instance` (an id).
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SubjectWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
@@ -73,20 +77,14 @@ fn parse_metric(s: &str) -> Result<Metric, AdminError> {
     Metric::parse(s).ok_or_else(|| {
         bad(
             "invalid_metric",
-            format!("{s:?} is not a usage budget metric (tokens or cost_usd)"),
+            "`metric` must be tokens or cost_usd",
             "metric",
         )
     })
 }
 
 fn parse_period(s: &str) -> Result<Period, AdminError> {
-    Period::parse(s).ok_or_else(|| {
-        bad(
-            "invalid_period",
-            format!("{s:?} is not a usage budget period (day or month)"),
-            "period",
-        )
-    })
+    Period::parse(s).ok_or_else(|| bad("invalid_period", "`period` must be day or month", "period"))
 }
 
 fn path_subject(kind: &str, subject: String) -> Result<BudgetSubject, AdminError> {
@@ -96,9 +94,7 @@ fn path_subject(kind: &str, subject: String) -> Result<BudgetSubject, AdminError
         Some(SubjectKind::ChannelInstance) => Ok(BudgetSubject::ChannelInstance(subject)),
         None => Err(bad(
             "invalid_subject_kind",
-            format!(
-                "{kind:?} is not a usage budget subject kind (user, group or channel_instance)"
-            ),
+            "the subject kind must be user, group or channel_instance",
             "subject_kind",
         )),
     }
@@ -185,6 +181,7 @@ impl From<BudgetWithSpend> for BudgetResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PutBudgetRequest {
     subject: SubjectWire,
     metric: String,
@@ -196,7 +193,8 @@ pub(crate) struct PutBudgetRequest {
 pub async fn put_budget_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<PutBudgetRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutBudgetRequest>,
 ) -> Result<(StatusCode, Json<BudgetResponse>), AdminError> {
     let subject = body.subject.into_subject()?;
     let metric = parse_metric(&body.metric)?;
@@ -242,15 +240,10 @@ pub async fn put_budget_route(
 
 fn subject_not_found(s: &BudgetSubject) -> AdminError {
     match s {
-        BudgetSubject::User(n) => {
-            AdminError::not_found(format!("no user named `{n}`")).with_field("user")
-        }
-        BudgetSubject::Group(n) => {
-            AdminError::not_found(format!("no group named `{n}`")).with_field("group")
-        }
-        BudgetSubject::ChannelInstance(n) => {
-            AdminError::not_found(format!("no channel instance `{n}`"))
-                .with_field("channel_instance")
+        BudgetSubject::User(_) => AdminError::not_found("no such user").with_field("user"),
+        BudgetSubject::Group(_) => AdminError::not_found("no such group").with_field("group"),
+        BudgetSubject::ChannelInstance(_) => {
+            AdminError::not_found("no such channel instance").with_field("channel_instance")
         }
     }
 }
@@ -259,9 +252,9 @@ fn subject_not_found(s: &BudgetSubject) -> AdminError {
 pub async fn list_budgets_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<BudgetResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let all = store::budgets_with_spend(&state.pool, Utc::now())
         .await
         .map_err(|_| AdminError::internal())?;
@@ -292,7 +285,8 @@ pub async fn list_budgets_route(
 pub async fn get_budget_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path((kind, subject, metric, period)): Path<(String, String, String, String)>,
+    AdminPath((kind, subject, metric, period)): AdminPath<(String, String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<BudgetResponse>, AdminError> {
     let subject = path_subject(&kind, subject)?;
     let metric = parse_metric(&metric)?;
@@ -308,7 +302,8 @@ pub async fn get_budget_route(
 pub async fn delete_budget_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path((kind, subject, metric, period)): Path<(String, String, String, String)>,
+    AdminPath((kind, subject, metric, period)): AdminPath<(String, String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let subject = path_subject(&kind, subject)?;
     let metric = parse_metric(&metric)?;
@@ -327,6 +322,7 @@ pub async fn delete_budget_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReportQuery {
     from: Option<String>,
     to: Option<String>,
@@ -431,7 +427,7 @@ fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
     match s {
         Some(v) if Source::parse(v).is_none() => Err(bad(
             "invalid_source",
-            format!("{v:?} is not a usage source (turn, agent, compaction or gateway)"),
+            "`source` must be turn, agent, compaction or gateway",
             "source",
         )),
         _ => Ok(()),
@@ -442,7 +438,7 @@ fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
 pub async fn report_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ReportQuery>,
+    StrictQuery(q): StrictQuery<ReportQuery>,
 ) -> Result<Json<ReportResponse>, AdminError> {
     let (from, to) = report_range(q.from.as_deref(), q.to.as_deref())?;
     let group_by = match q.group_by.as_deref() {
@@ -450,9 +446,7 @@ pub async fn report_route(
         Some(s) => GroupBy::parse(s).ok_or_else(|| {
             bad(
                 "invalid_group_by",
-                format!(
-                    "{s:?} is not a group_by (user, group, channel_instance, model, day or source)"
-                ),
+                "`group_by` must be user, group, channel_instance, model, day or source",
                 "group_by",
             )
         })?,
@@ -485,6 +479,7 @@ pub async fn report_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CallsQuery {
     from: Option<String>,
     to: Option<String>,
@@ -492,7 +487,10 @@ pub(crate) struct CallsQuery {
     channel_instance: Option<String>,
     model: Option<String>,
     source: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(CallsQuery);
 
 #[derive(Serialize)]
 pub(crate) struct CallResponse {
@@ -529,10 +527,9 @@ fn parse_ts(field: &str, s: &str) -> Result<DateTime<Utc>, AdminError> {
 pub async fn calls_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<CallsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<CallsQuery>,
 ) -> Result<Json<Page<CallResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let cursor = exactly::<2>(&page.after)?
         .map(|[at, id]| {
             let at = DateTime::parse_from_rfc3339(at).map_err(|_| invalid_cursor())?;

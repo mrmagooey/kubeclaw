@@ -362,8 +362,8 @@ async fn set_password_on_an_unknown_username_is_404() {
     let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
     assert_eq!(body["code"], "not_found");
     assert_eq!(
-        body["message"], "no user named `does-not-exist`",
-        "a 404 for an unknown username says only what the caller already sent"
+        body["message"], "no such user",
+        "a 404 never repeats the username the caller sent"
     );
 }
 
@@ -1176,7 +1176,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .unwrap();
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
     let bad: Value = bad.json().await.unwrap();
-    assert_eq!(bad["code"], "invalid_query");
+    assert_eq!(bad["code"], "invalid_needs_relink");
     // per-identity clear, then bulk clear: counts, audit, fingerprints kept
     let c1: Value = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))

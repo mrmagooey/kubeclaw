@@ -918,7 +918,7 @@ async fn admit_core(
         QuotaDecision::Exceeded { retry_after_secs } => {
             return Ok(Err(quota_refusal(refusal(
                 metrics::RefusalKind::Platform,
-                &format!("quota exceeded for agent_run; retry after {retry_after_secs}s"),
+                &quota::exceeded_message("agent_run", retry_after_secs),
                 failure::FailureCode::QuotaExceeded,
             ))));
         }

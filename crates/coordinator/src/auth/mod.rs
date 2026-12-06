@@ -30,7 +30,7 @@ pub enum Principal {
 /// in-process argument to `Authenticator::authenticate` -- one type, not a
 /// DTO plus a domain type that could drift apart.
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Credentials {
     Local { username: String, password: String },
     Oidc { id_token: String },

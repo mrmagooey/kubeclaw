@@ -107,7 +107,7 @@ impl Table {
                 || e.blocked(now)
                 || now
                     .checked_duration_since(e.last_seen)
-                    .map_or(true, |idle| idle <= IDLE_PRUNE)
+                    .is_none_or(|idle| idle <= IDLE_PRUNE)
         });
         while self.0.len() >= MAX_ENTRIES {
             let victim = self

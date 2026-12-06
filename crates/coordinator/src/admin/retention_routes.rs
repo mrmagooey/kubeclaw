@@ -8,14 +8,13 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::conversation::{self, Scope};
 use serde::Deserialize;
 
 use super::access::Authed;
 use super::error::AdminError;
-use super::pagination::AdminQuery;
+use super::strict::StrictQuery;
 use super::AdminState;
 
 #[derive(Deserialize)]
@@ -28,16 +27,16 @@ pub(crate) struct PreviewQuery {
 pub async fn preview_conversations_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<PreviewQuery>,
+    StrictQuery(q): StrictQuery<PreviewQuery>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let internal = |e: &dyn std::fmt::Display| {
         tracing::error!(error = %format!("{e}"), "admin retention preview failed");
-        AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)
+        AdminError::internal()
     };
     if let Some(d) = q.days {
         if !(1..=3650).contains(&d) {
             return Err(AdminError::bad_request(
-                "invalid_query",
+                "invalid_days",
                 "days must be an integer between 1 and 3650",
             )
             .with_field("days"));
@@ -49,8 +48,7 @@ pub async fn preview_conversations_route(
             .map_err(|e| internal(&e))?;
         if !exists {
             return Err(
-                AdminError::not_found(format!("no channel instance `{instance}`"))
-                    .with_field("channel_instance"),
+                AdminError::not_found("no such channel instance").with_field("channel_instance")
             );
         }
     }

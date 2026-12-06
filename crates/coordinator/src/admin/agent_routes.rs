@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,10 +19,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::validation;
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 
 fn profile_view(p: &AgentProfile) -> Value {
@@ -98,9 +99,9 @@ fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
 pub async fn list_agent_profiles_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let rows = agent_profile::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     let page = Page::from_all(rows, &page, |p| vec![p.name.clone()]);
     Ok(Json(page.map(|p| profile_view(&p))))
@@ -110,12 +111,13 @@ pub async fn list_agent_profiles_route(
 pub async fn get_agent_profile_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let p = agent_profile::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no agent profile named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such agent profile"))?;
     Ok(Json(profile_view(&p)))
 }
 
@@ -124,9 +126,14 @@ pub async fn get_agent_profile_route(
 pub async fn put_agent_profile_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<Value>,
 ) -> Result<Response, AdminError> {
+    if let Some(key) = body.as_object().and_then(|o| o.keys().find(|k| !validation::AGENT_PROFILE_FIELDS.contains(&k.as_str()))) {
+        let key = super::strict::echoable(key);
+        return Err(AdminError::bad_request("unknown_field", "the request has a field this route does not take").with_field(key));
+    }
     if let Some((field, message)) = validation::agent_profile_errors(&name, &body, &state.agent_limits).into_iter().next() {
         return Err(AdminError::bad_request("invalid_agent_profile", message).with_field(field));
     }
@@ -200,37 +207,41 @@ pub async fn put_agent_profile_route(
 pub async fn delete_agent_profile_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let removed = agent_profile::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if !removed {
-        return Err(AdminError::not_found(format!("no agent profile named `{name}`")));
+        return Err(AdminError::not_found("no such agent profile"));
     }
     tracing::info!(admin = %principal.0, profile = %name, "admin agent profile deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListRunsQuery {
     principal: Option<String>,
     conversation: Option<String>,
     status: Option<String>,
     profile: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListRunsQuery);
 
 /// `GET /admin/agent-runs[?principal=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
 pub async fn list_agent_runs_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListRunsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListRunsQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(RunStatus::parse(s).ok_or_else(|| {
-            AdminError::bad_request("invalid_status", format!("{s:?} is not a run status")).with_field("status")
+            AdminError::bad_request("invalid_status", "`status` is not a run status").with_field("status")
         })?),
     };
     let conversation_id = match q.conversation.as_deref() {
@@ -246,7 +257,7 @@ pub async fn list_agent_runs_route(
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("principal")
+                AdminError::not_found("no such user").with_field("principal")
             })?)
         }
     };
@@ -262,14 +273,15 @@ pub async fn list_agent_runs_route(
 pub async fn get_agent_run_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id"))?;
     let run = agent_run::get(&state.pool, id)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no agent run `{id}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such agent run"))?;
     let pending = agent_run::pending_approval_id(&state.pool, id).await.map_err(|_| AdminError::internal())?;
     Ok(Json(run_full(&run, pending)))
 }

@@ -92,14 +92,22 @@ pub enum CreateUserOutcome {
 /// characters was supplied. Distinct from `CreateUserOutcome` so a caller
 /// (the admin route) can map it to 400, not 409.
 #[derive(Debug)]
-pub struct InvalidUserInput(pub String);
+pub struct InvalidUserInput {
+    pub message: String,
+    /// The input at fault: `"username"` or `"password"` (the admin route maps it to its code and `field`).
+    pub field: &'static str,
+}
 
 impl std::fmt::Display for InvalidUserInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.message)
     }
 }
 impl std::error::Error for InvalidUserInput {}
+
+fn invalid_password(e: anyhow::Error) -> InvalidUserInput {
+    InvalidUserInput { message: e.to_string(), field: "password" }
+}
 
 /// A `set_password` call named the built-in anonymous principal
 /// (`crate::ANONYMOUS_PRINCIPAL`). Distinct from `InvalidUserInput` so the
@@ -141,13 +149,16 @@ pub async fn create_user_as(
     actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<CreateUserOutcome> {
     if !valid_username(username) {
-        return Err(InvalidUserInput(format!(
-            "{username:?} is not a valid username (must be non-empty, lowercase alphanumeric, '_', '-', or '.' only)"
-        ))
+        return Err(InvalidUserInput {
+            message: format!(
+                "{username:?} is not a valid username (must be non-empty, lowercase alphanumeric, '_', '-', or '.' only)"
+            ),
+            field: "username",
+        }
         .into());
     }
     let password_hash = match password {
-        Some(p) => Some(hash_password(p).map_err(|e| InvalidUserInput(e.to_string()))?),
+        Some(p) => Some(hash_password(p).map_err(invalid_password)?),
         None => None,
     };
 
@@ -207,7 +218,7 @@ pub async fn set_password_as(
     password: &str,
     actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
-    let hash = hash_password(password).map_err(|e| InvalidUserInput(e.to_string()))?;
+    let hash = hash_password(password).map_err(invalid_password)?;
 
     let existing: Option<(uuid::Uuid, String)> =
         sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)

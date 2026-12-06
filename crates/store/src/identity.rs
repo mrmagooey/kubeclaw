@@ -1539,9 +1539,10 @@ pub struct ServicePrincipal {
 pub(crate) fn service_username(capability: &str) -> anyhow::Result<String> {
     let name = format!("svc:{capability}");
     if !crate::rbac::valid_service_principal_name(&name) {
-        return Err(crate::rbac::InvalidUserInput(format!(
-            "{name:?} is not a valid service principal name"
-        ))
+        return Err(crate::rbac::InvalidUserInput {
+            message: format!("{name:?} is not a valid service principal name"),
+            field: "username",
+        }
         .into());
     }
     Ok(name)

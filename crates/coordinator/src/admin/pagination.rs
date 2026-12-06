@@ -4,11 +4,8 @@
 //! position (the sort key of the last row returned), so the next page is "every row after that key" -- never
 //! an OFFSET. A malformed cursor is a 400 naming `cursor`; `limit` outside `1..=500` is a 400 naming `limit`.
 
-use axum::extract::FromRequestParts;
-use axum::http::request::Parts;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
@@ -150,26 +147,6 @@ pub fn parse_ts_id(
         _ => None,
     };
     parsed.map(Some).ok_or_else(invalid_cursor)
-}
-
-/// `Query` whose rejection is the admin JSON error instead of axum's plain text.
-pub struct AdminQuery<T>(pub T);
-
-#[axum::async_trait]
-impl<S, T> FromRequestParts<S> for AdminQuery<T>
-where
-    S: Send + Sync,
-    T: DeserializeOwned,
-{
-    type Rejection = AdminError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        axum::extract::Query::<T>::try_from_uri(&parts.uri)
-            .map(|q| AdminQuery(q.0))
-            .map_err(|_| {
-                AdminError::bad_request("invalid_query", "a query parameter is missing or invalid")
-            })
-    }
 }
 
 #[cfg(test)]

@@ -313,7 +313,7 @@ async fn command_rules() {
     let f = Fixture::new().await;
     for (commands, why, field, needle) in [
         (serde_json::json!({"mode": "allowlist", "allow": []}), "empty allowlist", "commands.allow", "at least one command"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path", "commands.allow", "must be an absolute path"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path", "commands.allow", "must be absolute paths"),
         (serde_json::json!({"mode": "allowlist", "allow": (0..257).map(|i| format!("/bin/c{i}")).collect::<Vec<_>>()}), "257 entries", "commands.allow", "at most 256"),
         (serde_json::json!({"mode": "allowlist"}), "no allow", "commands.allow", "requires an allow array"),
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/cat"]}), "duplicate", "commands.allow", "twice"),
@@ -329,7 +329,7 @@ async fn command_rules() {
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin//cat"]}), "empty segment", "commands.allow", "empty"),
         (serde_json::json!({"mode": "any", "allow": ["/bin/cat"]}), "any with allow", "commands.allow", "takes no allow list"),
         (serde_json::json!({"mode": "regex"}), "unknown mode", "commands.mode", "must be \"allowlist\" or \"any\""),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat"], "extra": 1}), "unknown key", "commands", "unknown field"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat"], "extra": 1}), "unknown key", "commands.extra", "takes only"),
         (serde_json::json!("any"), "not an object", "commands", ""),
     ] {
         let mut b = box_json("box");
@@ -421,7 +421,7 @@ async fn network_and_credential_rules() {
     let mut b = box_json("net2");
     b["network"] = "broker".into();
     b["credentials"] = serde_json::json!(["nope"]);
-    f.refused(b, "credentials", "not present in the broker catalog").await;
+    f.refused(b, "credentials", "not in the broker catalog").await;
 
     // broker without credentials and never approval is fine
     let mut b = box_json("net3");
@@ -472,7 +472,7 @@ async fn runtime_class_and_limit_rules() {
         (serde_json::json!({"timeout_seconds": 300.0}), "limits.timeout_seconds"),
         (serde_json::json!({"timeout_seconds": "300"}), "limits.timeout_seconds"),
         (serde_json::json!({"work_mib": 64.5}), "limits.work_mib"),
-        (serde_json::json!({"gpu": "1"}), "limits"),
+        (serde_json::json!({"gpu": "1"}), "limits.gpu"),
     ] {
         let mut b = box_json("bad");
         b["limits"] = limits.clone();
@@ -656,7 +656,9 @@ async fn warm_block_ranges_and_defaults() {
         b["warm"] = warm.clone();
         let (status, v) = f.put("wr", &b).await;
         assert_eq!(status, 400, "{warm}: {v}");
-        assert_eq!(v["code"].as_str().or(v["error"].as_str()), Some("invalid_sandbox"), "{v}");
+        // An unknown member is `unknown_field` like everywhere else; any other refusal is `invalid_sandbox`.
+        let want = if field == "warm" { "unknown_field" } else { "invalid_sandbox" };
+        assert_eq!(v["code"].as_str().or(v["error"].as_str()), Some(want), "{v}");
         assert!(v["field"].as_str().unwrap().starts_with(field), "{warm}: {v}");
     }
     let mut b = box_json("wr");

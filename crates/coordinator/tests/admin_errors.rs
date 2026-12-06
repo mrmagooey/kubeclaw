@@ -153,7 +153,7 @@ async fn malformed_json_names_the_field_serde_reports_and_never_echoes_values() 
         .unwrap();
     assert_eq!(r.status(), 400);
     let e = admin_error(r).await;
-    assert_eq!(e["code"], "invalid_body");
+    assert_eq!(e["code"], "missing_field");
     assert!(e["field"].is_string(), "a missing field is named: {e}");
 
     // Not JSON at all: a distinct code, no field.
@@ -190,7 +190,10 @@ async fn an_invalid_verb_is_a_400_json_naming_the_permission_index() {
     let e = admin_error(r).await;
     assert_eq!(e["code"], "invalid_verb");
     assert_eq!(e["field"], "permissions[1].verb");
-    assert!(e["message"].as_str().unwrap().contains("frobnicate"));
+    assert!(
+        !e["message"].as_str().unwrap().contains("frobnicate"),
+        "a message never echoes a request value"
+    );
 }
 
 #[tokio::test]
@@ -213,7 +216,12 @@ async fn not_found_and_conflict_answer_json_with_a_human_message() {
         assert_eq!(r.status(), 404, "{path}");
         let e = admin_error(r).await;
         assert_eq!(e["code"], "not_found", "{path}");
-        assert!(e["message"].as_str().unwrap().contains("ghost"), "{path}");
+        assert!(
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("no such") && !m.contains("ghost")),
+            "{path}"
+        );
     }
     // An unknown username in a filter is a 404 that names the filter field.
     let r = w
@@ -226,5 +234,5 @@ async fn not_found_and_conflict_answer_json_with_a_human_message() {
     assert_eq!(r.status(), 404);
     let e: Value = admin_error(r).await;
     assert_eq!(e["field"], "user");
-    assert!(e["message"].as_str().unwrap().contains("ghost"));
+    assert!(!e["message"].as_str().unwrap().contains("ghost"));
 }

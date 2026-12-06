@@ -91,7 +91,9 @@ fn with(name: &str, extra: Value) -> Value {
 async fn field_error(resp: reqwest::Response) -> (String, String) {
     assert_eq!(resp.status(), 400);
     let e = common::admin_error(resp).await;
-    assert_eq!(e["code"], "invalid_rule", "{e}");
+    // An unknown member is `unknown_field` like everywhere else; any other refusal is `invalid_rule`.
+    let want = if e["message"] == "unknown field" { "unknown_field" } else { "invalid_rule" };
+    assert_eq!(e["code"], want, "{e}");
     (e["field"].as_str().unwrap_or_default().to_string(), e["message"].as_str().unwrap().to_string())
 }
 

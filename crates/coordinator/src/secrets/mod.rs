@@ -160,10 +160,14 @@ impl SecretsConfig {
 
 /// Validates an external reference for registration: it parses, its kind is one the active backend can read, and (Vault) it does
 /// not address the managed subtree. The error strings are the 400 `message`s of `POST /admin/secrets`;
-/// a malformed reference carries the parser's own text, which names the expected syntax.
+/// a malformed reference names the expected syntax, never the reference.
 pub fn check_external_ref(cfg: &SecretsConfig, raw: &str) -> Result<ExternalRef, String> {
+    // The parser's text quotes the reference; only its "expected <syntax>" half (a fixed text) is the message.
     let parsed =
-        parse_external_ref(raw).map_err(|e| format!("malformed external reference: {e}"))?;
+        parse_external_ref(raw).map_err(|e| match e.to_string().split_once("expected ") {
+            Some((_, syntax)) => format!("malformed external reference: expected {syntax}"),
+            None => "malformed external reference".to_string(),
+        })?;
     match (&parsed, cfg.backend) {
         (ExternalRef::K8s { .. }, BackendKind::Kubernetes) => Ok(parsed),
         (ExternalRef::Vault { path, .. }, BackendKind::Vault) => {

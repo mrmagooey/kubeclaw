@@ -394,9 +394,8 @@ impl TurnAgentLauncher {
         {
             QuotaDecision::Allow => {}
             QuotaDecision::Exceeded { retry_after_secs } => {
-                return Ok(Refused(ApiRefusal::Quota(format!(
-                    "quota exceeded for task_create; retry after {retry_after_secs}s"
-                ))));
+                let text = quota::exceeded_message("task_create", retry_after_secs);
+                return Ok(Refused(ApiRefusal::Quota(text)));
             }
             QuotaDecision::AnonymousDenied => {
                 return Ok(Refused(ApiRefusal::Quota(

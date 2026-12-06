@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -18,10 +18,10 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::escalation;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
-use super::strict::{NoParams, StrictQuery};
-use super::{require_admin_grant, AdminJson, AdminState, Credential};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::{require_admin_grant, AdminState, Credential};
 
 const GRANT: &str = "admin:users";
 const MIN_EXPIRES_IN_SECS: u64 = 60;
@@ -65,7 +65,8 @@ async fn authorize(
         Some(_) => Err(AdminError::bad_request(
             "api_key_unsupported_user",
             "API keys can only be issued to human users",
-        )),
+        )
+        .with_field("username")),
         None => Err(AdminError::new(
             StatusCode::NOT_FOUND,
             "user_not_found",
@@ -149,6 +150,7 @@ impl From<ApiKeyRow> for KeyView {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateRequest {
     name: String,
     expires_in_secs: Option<u64>,
@@ -195,8 +197,9 @@ pub(crate) struct CreateResponse {
 pub async fn create_api_key_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, credential }: Authed,
-    Path(username): Path<String>,
-    AdminJson(body): AdminJson<CreateRequest>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
     let t = authorize(&state, caller, &username, Verb::Admin).await?;
     // A leaked key must not be able to make itself persistent by minting successors.
@@ -313,11 +316,11 @@ pub async fn create_api_key_route(
 pub async fn list_api_keys_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
-    Path(username): Path<String>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<KeyView>>, AdminError> {
     let t = authorize(&state, caller, &username, Verb::Read).await?;
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let rows = api_key::list_page(&state.pool, t.user_id, after, page.limit + 1)
         .await
@@ -338,7 +341,8 @@ fn key_not_found() -> AdminError {
 pub async fn get_api_key_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
-    Path((username, id)): Path<(String, Uuid)>,
+    AdminPath((username, id)): AdminPath<(String, Uuid)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<KeyView>, AdminError> {
     let t = authorize(&state, caller, &username, Verb::Read).await?;
     match api_key::get(&state.pool, t.user_id, id).await {
@@ -352,7 +356,8 @@ pub async fn get_api_key_route(
 pub async fn revoke_api_key_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
-    Path((username, id)): Path<(String, Uuid)>,
+    AdminPath((username, id)): AdminPath<(String, Uuid)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let t = authorize(&state, caller, &username, Verb::Admin).await?;
     match api_key::revoke(&state.pool, t.user_id, id).await {
@@ -377,14 +382,14 @@ pub async fn revoke_api_key_route(
 pub async fn revoke_all_api_keys_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let target = kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, &username)
         .await
         .map_err(|_| AdminError::internal())?;
     let Some((user_id, _)) = target else {
-        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+        return Err(AdminError::not_found("no such user").with_field("username"));
     };
     if user_id != caller.0 {
         escalation_guard(&state, caller, user_id, &username, "revoke_all_api_keys").await?;

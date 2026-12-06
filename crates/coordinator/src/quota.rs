@@ -92,6 +92,26 @@ pub enum QuotaDecision {
 pub const ANONYMOUS_DENIED_MESSAGE: &str =
     "not permitted: this identity has no access on this channel";
 
+/// The refusal text of an exhausted bucket of `kind`: the one wording every call site renders, and the one [`retry_after_hint`] reads
+/// back (the admin REST surface turns it into the `Retry-After` header).
+pub fn exceeded_message(kind: &str, retry_after_secs: u64) -> String {
+    format!("quota exceeded for {kind}; retry after {retry_after_secs}s")
+}
+
+/// The longest `Retry-After` the REST surface sends for a quota (a bucket that never refills reports `u64::MAX`).
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// The seconds of a text made by [`exceeded_message`], clamped to `1..=86400`; `None` for any other text.
+pub fn retry_after_hint(text: &str) -> Option<u32> {
+    let rest = text.split("; retry after ").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if !rest[digits.len()..].starts_with('s') {
+        return None;
+    }
+    let secs: u64 = digits.parse().ok()?;
+    Some(secs.clamp(1, MAX_RETRY_AFTER_SECS) as u32)
+}
+
 /// Pure token-bucket refill math, isolated from the DB round trip so it has
 /// its own fast unit test below. Capped at `capacity`: a bucket that has
 /// sat idle for a long time does not accumulate an unbounded credit.
@@ -281,6 +301,15 @@ pub async fn list_buckets(pool: &PgPool) -> anyhow::Result<Vec<QuotaBucketRow>> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_exceeded_message_round_trips_its_retry_after() {
+        assert_eq!(retry_after_hint(&exceeded_message("agent_run", 37)), Some(37));
+        assert_eq!(retry_after_hint(&exceeded_message("task_create", 0)), Some(1));
+        assert_eq!(retry_after_hint(&exceeded_message("agent_run", u64::MAX)), Some(86_400));
+        assert_eq!(retry_after_hint("not permitted: this identity has no access on this channel"), None);
+        assert_eq!(retry_after_hint("quota exceeded; retry after soon"), None);
+    }
+
     use super::*;
 
     #[test]

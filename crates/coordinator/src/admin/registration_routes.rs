@@ -8,8 +8,9 @@ use kubeclaw_store::registration_policy::{self, RegistrationPolicyRecord};
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
+use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 
 #[derive(Serialize)]
@@ -50,6 +51,7 @@ pub struct PutBody {
 pub async fn get_registration_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<RegistrationView>, AdminError> {
     let rec = registration_policy::get(&state.pool).await.map_err(|e| {
         tracing::error!(error = %e, "reading the registration policy failed");
@@ -61,7 +63,8 @@ pub async fn get_registration_route(
 pub async fn put_registration_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<PutBody>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutBody>,
 ) -> Result<Json<RegistrationView>, AdminError> {
     let policy = registration_policy::normalize(
         &body.mode,
