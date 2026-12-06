@@ -103,7 +103,7 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     assert_eq!(got.len(), 1);
     assert_eq!(got[0]["id"], id.to_string());
     assert_eq!(
-        (got[0]["tool"].as_str(), got[0]["state"].as_str()),
+        (got[0]["tool"].as_str(), got[0]["status"].as_str()),
         (Some("mail__send"), Some("pending"))
     );
     assert_eq!(got[0]["user"]["username"], "alice");
@@ -594,7 +594,7 @@ async fn the_stream_delivers_a_visible_owners_events_and_stops_after_a_revoke() 
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
     let resolved = sse.next().await;
     assert_eq!(
-        (resolved.name.as_str(), resolved.data["state"].as_str()),
+        (resolved.name.as_str(), resolved.data["status"].as_str()),
         ("approval.resolved", Some("denied"))
     );
     finish(&d.w, run).await;

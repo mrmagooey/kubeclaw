@@ -76,7 +76,7 @@ async fn a_delegate_sees_the_targets_entries_at_status_only_with_the_label() {
     let got = items(&v);
     assert_eq!(got.len(), 1);
     assert_eq!(
-        (got[0]["turn_id"].as_str(), got[0]["level"].as_str()),
+        (got[0]["id"].as_str(), got[0]["level"].as_str()),
         (Some("t1"), Some("status"))
     );
     assert_eq!(got[0]["user"]["username"], "alice");
@@ -231,7 +231,7 @@ async fn a_delegates_own_entries_are_not_a_delegated_view() {
     assert_eq!(
         items(&v)
             .iter()
-            .map(|i| i["turn_id"].as_str().unwrap().to_string())
+            .map(|i| i["id"].as_str().unwrap().to_string())
             .collect::<Vec<_>>(),
         ["alices"]
     );
@@ -430,7 +430,7 @@ async fn a_grant_created_while_the_stream_is_open_delivers_after_the_next_keepal
     assert_eq!(snap.name, "snapshot");
     let turns: Vec<_> = items(&snap.data)
         .iter()
-        .map(|i| i["turn_id"].as_str().unwrap().to_string())
+        .map(|i| i["id"].as_str().unwrap().to_string())
         .collect();
     assert!(turns.contains(&"ta".to_string()), "{turns:?}");
     ping(&alice, "live");
@@ -556,7 +556,7 @@ async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of
     );
     let order: Vec<String> = items(&all)
         .iter()
-        .map(|i| i["turn_id"].as_str().unwrap().to_string())
+        .map(|i| i["id"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(order.len(), 3);
     assert_eq!(
@@ -575,7 +575,7 @@ async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of
         seen.extend(
             items(&page)
                 .iter()
-                .map(|i| i["turn_id"].as_str().unwrap().to_string()),
+                .map(|i| i["id"].as_str().unwrap().to_string()),
         );
         match page["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
