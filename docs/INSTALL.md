@@ -1119,7 +1119,7 @@ kubeclaw-admin registration set --mode approval --allowed-group staff --allowed-
 
 `kubeclaw-admin registration set` sends the full document: any list you omit is cleared (including the gate), and `--pending-max`
 defaults to 1000. `get` first if you only mean to change one field. Reading needs the grant `admin:registration` (read), writing
-needs it with admin. `kubeclaw-admin users list --status pending --created-after 2026-10-27T00:00:00Z` filters the listing (`active`,
+needs it with admin. `kubeclaw-admin users list --status pending --since 2026-10-27T00:00:00Z` filters the listing (`active`,
 `disabled` or `pending`; an RFC 3339 time). As with every subcommand here, the credential goes after the subcommand
 (`users list --token T`).
 
@@ -1149,7 +1149,7 @@ Caveats:
 
 - The gate is not continuous authorisation. Removing someone from the IdP group does not disable their existing account; disable
   it, or use the lifecycle hooks.
-- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--created-after` excludes them. For OIDC
+- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--since` / `--until` exclude them. For OIDC
   users it is the first sign-in.
 - Before closing registration, create a local break-glass admin (`kubeclaw-admin` local accounts). The PUT caller keeps access
   through their existing identity, and closing never touches existing accounts, but a local account does not depend on the IdP.
@@ -1460,7 +1460,7 @@ independent: widening one never widens the other.
   --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success; like `link-identity` it is escalation-guarded: `403 escalation_refused` unless the caller dominates the linked user's
   grants). `unlink-identity` requires the `channel:<instance-id>` provider form, as `link-identity` does; `identity get` reads whatever provider it is given
   (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
-- **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
+- **Key changes:** `kubeclaw-admin identity list --needs-relink [--channel-instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
@@ -2527,9 +2527,9 @@ Finished outbox rows, orphaned blobs, notices, dedupe rows and decided approvals
 **Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
 conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
-`kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
+`kubeclaw-admin conversation ls --unowned` (add `--channel-instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>` (not together with `--unowned`), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--user <username>` (not together with `--unowned`; an unknown username is an error), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
 `admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with

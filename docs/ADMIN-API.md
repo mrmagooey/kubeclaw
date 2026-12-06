@@ -367,9 +367,34 @@ Every list answers `{"items": [...], "next_cursor": <string|null>}` and takes `l
 cursor is opaque (keyset position, never an offset). A `limit` outside 1..=500 is a `400` naming `limit`; a cursor the
 server did not issue is a `400` naming `cursor`.
 
+Not every `GET` is a collection. These answer one object or a computed report and never use `items`: `GET /v1/session`,
+`GET /admin/registration`, `GET /admin/users/:username`, `GET /admin/usage`, `GET /v1/usage`, `GET /v1/delegated/usage`,
+`GET /admin/volumes/orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
+`GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
+collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
+entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
+`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns the same way. A list computed in
+memory or from a small configuration table pages by its unique name or id exactly as the others do: nothing is cut off.
+
+### Time and durations
+
+Every timestamp of every admin-listener response is RFC 3339 in UTC with a `Z` suffix and exactly millisecond precision,
+`2026-12-06T09:30:00.123Z`: in JSON bodies, in the frames of the approvals and activity streams, and in the NDJSON audit
+export. A request that carries an instant (`since`, `until`, `expires_at`) accepts any RFC 3339 offset and any precision.
+Calendar days are not instants: they are `YYYY-MM-DD` (UTC). Timestamps inside values that belong to somebody else (a tool's
+arguments or result, a task's text, a manifest, a stored `config`) are never rewritten. A duration is an integer number of
+seconds in a key ending `_secs` (`ttl_secs`, `deadline_secs`, `timeout_secs`, `age_secs`, `expires_in_secs`); a size ends `_bytes`
+(`size_mib` of a volume class is the one operator-chosen exception).
+The registry manifests of tools, sandboxes, capabilities and channels are documents authored against the published schemas
+(`crates/proto/schemas/`) and keep their own key names (`timeout_seconds`, `background.deadline_seconds`).
+
 ### Filters, identifiers and mutations
 
-- Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`.
+- One vocabulary on every route: `user=<username>`, `channel_instance=<id>`, `status=<lifecycle value>`, `since=`/`until=`
+  (RFC 3339, half-open `[since, until)`) for instants and `from_date=`/`to_date=` (`YYYY-MM-DD`, both inclusive) for calendar
+  ranges. `principal`, `owner`, `instance`, `state`, `from`, `to` and `created_after` are not parameters of any route
+  (`400 unknown_parameter`).
+- Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`, on every route that takes one.
 - Rows about a user carry both `user_id` (UUID) and `username`. Write routes take the username.
 - Every resource has an item URL with `GET`. `DELETE` never takes a body.
 - Mutations return the resource they changed.
@@ -490,7 +515,7 @@ registration policy (migration 0056 does not backfill); `status_changed_at` is t
 Query filters (compose with `limit`/`cursor`):
 
 - `status=active|disabled|pending`: only users in that status. Anything else (including an empty or differently cased value) is `400 invalid_status` (field `status`), never an unfiltered list.
-- `created_after=<RFC 3339>`: only users created strictly after that instant. Users with a `null` `created_at` never match. An unparseable value is `400 invalid_created_after` (field `created_after`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
+- `since=<RFC 3339>` and `until=<RFC 3339>`: only users whose `created_at` is in `[since, until)` (inclusive start, exclusive end; any offset and precision is accepted). Users with a `null` `created_at` never match. An unparseable value is `400 invalid_since` / `invalid_until` (field `since` / `until`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
 
 The CLI's `kubeclaw-admin users` (and `users list [--status S] [--created-after T]`) prints this list as a bare JSON array of those
 items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). `kubeclaw-admin users approve <username>` calls `POST /admin/users/:username/approve` and prints the returned user as JSON. Every other `kubeclaw-admin` list command prints JSON too.
@@ -569,11 +594,11 @@ Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. A **grant** lets a named d
 
 A grant is **active** when it is not revoked, not expired, its delegate is enabled, not erased and not an integration user, and its target is enabled and not erased (a grant is inactive while its target is disabled and returns when the target is enabled). Every request reads the grants afresh. Scopes: `approvals_read`, `approvals_decide` (implies `approvals_read`), `activity`, `runs_read`, `usage_read`, `audit_read`; every scope has a delegated route (`audit_read`: [GET /v1/delegated/audit](#get-v1delegatedaudit)).
 
-**The conventions these routes follow** (docs/specs/2026-12-06-v2-api-consistency.md section 3; the other admin routes follow in later changes):
+**The conventions these routes follow** (docs/specs/2026-12-06-v2-api-consistency.md section 3; lists, time and filters hold on every route of the listener, the rest of the conventions on the routes converted so far):
 
 - *Strict input.* An unknown query parameter is `400 unknown_parameter` and an unknown JSON field `400 unknown_field`, each with `field` naming it; a repeated parameter is `400 duplicate_parameter`, a missing required one `400 missing_parameter` or `400 missing_field`, an unparsable one `400 invalid_<name>` (for example `invalid_limit`, `invalid_since`), a body that is not JSON `400 invalid_json`, a wrong type `400 invalid_body`, a missing or non-JSON content type (anything but `application/json` or a `+json` type) `400 invalid_content_type`, a body over the 2 MiB extractor limit `413 body_too_large`. A malformed id in the path is `400 invalid_<parameter>` naming that path parameter (operator routes) or the one `404 not_found` (delegated routes). Every error is `{"code", "message", "field"?}` as JSON; the code is specific (never `bad_request`) and `field` names the one input at fault.
 - *Lists.* Every collection answers `{"items": [...], "next_cursor": string|null}` and takes `limit` (1 to 500, default 100; anything else `400 invalid_limit`) and `cursor` (opaque; one that this server did not issue is `400 invalid_cursor`). Paging is by keyset, never by offset, and nothing is cut off silently: following `next_cursor` until it is `null` reaches every row. A page is full unless it is the last, whatever the filters. `GET /v1/usage` and `GET /v1/delegated/usage` are reports, not collections (`by_model`, `by_day`), and have no `items`.
-- *Filters.* `user=<username>` (`404 not_found`, field `user`, for an unknown or invisible name), `status=` for a lifecycle value, `since=` (inclusive) and `until=` (exclusive), RFC 3339, `from_date=` and `to_date=` (both inclusive) for calendar days (`YYYY-MM-DD`, UTC). The owner's `GET /v1/approvals` still spells its lifecycle filter `state` and `/admin/usage` and the owner's `/v1/activity/turns` keep their own parameter names until a later change; they are not accepted here.
+- *Filters.* `user=<username>` (`404 not_found`, field `user`, for an unknown or invisible name), `status=` for a lifecycle value, `since=` (inclusive) and `until=` (exclusive), RFC 3339, `from_date=` and `to_date=` (both inclusive) for calendar days (`YYYY-MM-DD`, UTC). The same vocabulary holds on every route of the listener, the owner's and the operator's included (see "Filters, identifiers and mutations").
 - *Objects.* A user is always `{"id", "username", "integration"}`, under `user`, `delegate`, `target`, `granted_by` or `decided_by`. A resource's own id is `id` and its creation time `created_at`. Every key of a view is always present (`null` or `[]` when empty); a restricted view omits the keys it withholds and never renames one. Timestamps are RFC 3339 in UTC with a `Z` and millisecond precision (`2026-12-06T09:30:00.123Z`), on every delegated-access route.
 - *Verbs.* `POST` creates (`201` with the resource); `DELETE` revokes and answers `204` also when it already happened; `404` only for an id that never existed; a path id that is not a UUID is `400 invalid_id` on the operator route and, on the `/v1/delegated/*` routes, the same `404 not_found` as a missing id (they never say whether an id exists).
 
@@ -729,11 +754,10 @@ visible to admins only.
 
 ### GET /admin/conversations
 
-Read. Query: `instance` (channel instance id), `owner` (a username, or the literal `none`), `ref` (exact `conversation_ref`), plus
+Read. Query: `channel_instance` (channel instance id), `user` (the owner's username; an unknown one is `404 not_found` naming `user`), `unowned=true`
+(conversations with **no** owner: legacy ones, and those created on schemes other than `oidc_jwt`; with `user` it is `400 conflicting_parameters`), `ref` (exact `conversation_ref`), plus
 the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at, retention_hold}`, where `owner` is a username or `null` and `retention_hold` is a boolean.
-`owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
-user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
-`kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
+`kubeclaw-admin conversation ls [--channel-instance ID] [--user USER | --unowned] [--ref REF]`.
 
 ### GET /admin/conversations/:id
 
@@ -835,8 +859,8 @@ Grant `admin:users`. An identity links a `(provider, subject)` pair, such as a c
 ### GET /admin/identities
 
 Read. List of identity rows (`provider`, `subject`, `user_id`, `username`, `needs_relink`, ...), ordered by
-`(provider, subject)`. Filters: `needs_relink=true|false`, `instance=<channel instance id>`. All rows are listed
-unless filtered.
+`(provider, subject)`. Filters: `needs_relink=true|false`, `channel_instance=<channel instance id>`. All rows are listed
+unless filtered. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### POST /admin/identities
 
@@ -866,7 +890,7 @@ updated; the body may carry `warnings` (advisories that do not block the write).
 
 ### GET /admin/registry/tools
 
-Grant `admin:tools`, read. List of tool manifests.
+Grant `admin:tools`, read. List of tool manifests. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/registry/tools/:name
 
@@ -882,7 +906,7 @@ Grant `admin:tools`, admin. `204`.
 
 ### GET /admin/registry/capabilities
 
-Grant `admin:capabilities`, read. List of capability manifests, each with a `health` view.
+Grant `admin:capabilities`, read. List of capability manifests, each with a `health` view. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/registry/capabilities/:name
 
@@ -929,7 +953,7 @@ policy's verdict for each. `404` `not_found` for an unknown capability; a known 
 `{"checked_at": null, "changed_at": null, "partial": false, "tools": []}`.
 
 ```json
-{"checked_at": "2026-11-09T10:00:30Z", "changed_at": "2026-11-09T09:12:00Z", "partial": false,
+{"checked_at": "2026-11-09T10:00:30.000Z", "changed_at": "2026-11-09T09:12:00.000Z", "partial": false,
  "tools": [{"name": "echo", "sha256": "<64 hex>", "status": "admitted", "reason": null, "description": "Echo the text back."},
            {"name": "sleep", "sha256": "<64 hex>", "status": "dropped", "reason": "not_allowed", "description": "..."}]}
 ```
@@ -951,7 +975,7 @@ Grant `admin:capabilities`, admin. `204`.
 
 ### GET /admin/registry/channels
 
-Grant `admin:channels`, read. List of channel type manifests.
+Grant `admin:channels`, read. List of channel type manifests. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/registry/channels/:name
 
@@ -1053,7 +1077,7 @@ Grant `admin:volumes`, admin. `204`, or `404`. `409` `volume_in_use` while a too
 
 ### GET /admin/volumes/:name/instances
 
-Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `principal`, `conversation_id`, `pvc_name`, `size_mib`, `state` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class.
+Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `principal`, `conversation_id`, `pvc_name`, `size_mib`, `state` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### DELETE /admin/volumes/:name/instances
 
@@ -1065,7 +1089,7 @@ Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (
 
 ### GET /admin/volumes/orphans
 
-Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_seconds"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_secs"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
 
 ### POST /admin/volumes/orphans/release
 
@@ -1088,7 +1112,7 @@ Grant `admin:channel_instances`.
 Read. A page of instances (by `id`), each the object `GET /admin/channel-instances/:id` returns: `id`, `type`, `config`,
 `group_policy` (`dm_only` or `members`) and `output` (every key filled in) are always present; `ceiling_role`,
 `verification_credential`, `verification_namespace`, `oidc`, `conversation_retention_days` and `system_prompt` are present when set and omitted when
-unset (operator configuration, not a secret). The adapter credential is never part of it.
+unset (operator configuration, not a secret). The adapter credential is never part of it. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/channel-instances/:id
 
@@ -1158,7 +1182,7 @@ at once, including for an adapter that is connected (it is disconnected and must
 
 ### GET /admin/roles
 
-Grant `admin:roles`, read. List of `{name, permissions: [{verb, resource}]}`.
+Grant `admin:roles`, read. List of `{name, permissions: [{verb, resource}]}`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/roles/:name
 
@@ -1183,7 +1207,7 @@ and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
 
 ### GET /admin/bindings
 
-Grant `admin:roles`, read. List of bindings. Filters: `role=`, `subject=`.
+Grant `admin:roles`, read. List of bindings. Filters: `role=`, `subject=`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/bindings/:role/:subject_kind/:subject
 
@@ -1196,7 +1220,7 @@ administrator binding.
 
 ### GET /admin/groups
 
-Grant `admin:groups`, read. List of groups with local and IdP member counts.
+Grant `admin:groups`, read. List of groups with local and IdP member counts. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### POST /admin/groups
 
@@ -1212,7 +1236,7 @@ Grant `admin:groups`, admin. `204`; `409` while a role is bound to it (the messa
 
 ### GET /admin/groups/:name/members
 
-Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer).
+Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/groups/:name/members/:username
 
@@ -1227,7 +1251,7 @@ membership is IdP-sourced (the message names the issuer); same dominance guard a
 ### GET /admin/quota
 
 Grant `admin:quota`, read. List of buckets `{subject: {user}|{channel_instance}, kind, capacity, refill_per_second,
-tokens}`.
+tokens}`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/quota
 
@@ -1262,7 +1286,7 @@ Grant `admin:channel_tokens`, admin. Mints a tunnel token (channel type `credent
 
 The maximum is `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (default 86400, minimum 60; an invalid value stops the
 coordinator at startup). A larger `ttl_secs` is refused, not clamped: `400`, `code: "invalid_ttl"`,
-`field: "ttl_secs"`. Response `{"token": "...", "expires_at": <unix seconds>}`. Entries unknown to the live catalog or
+`field: "ttl_secs"`. Response `{"token": "...", "expires_at": "<RFC 3339>"}` (the blob listener's renewal answer to an adapter keeps `expires_at` in unix seconds, the channel protocol's wire format). Entries unknown to the live catalog or
 of the wrong kind for the type's `credential_mode` are a `400`. The mint writes an `authz_audit` row
 (`resource = channel-token:<workload>`); the token itself is never logged or stored.
 
@@ -1321,7 +1345,7 @@ Grant `admin:secrets`, admin. `204`. `404` unknown; `409 secret_referenced` whil
 
 Grant `admin:services`, read. List of services. Filters: `user=<username>` or `operator=true` (not both),
 `status=pending|active|disabled|rejected`. Each row has `id`, `name`, `username`, `user_id`, `scope`, `url`,
-`status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`.
+`status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### POST /admin/services
 
@@ -1357,7 +1381,7 @@ Cancels are soft and idempotent, and are recorded in the audit log with the oper
 
 ### GET /admin/schedules
 
-Grant `admin:schedules`, read. A page of schedules, newest first, each `{id, user_id, username, channel_instance, conversation_ref, trigger, next_fire_at, payload, status, failed_reason, pending_delivery, created_at, cancelled_at, cancelled_by}`:
+Grant `admin:schedules`, read. A page of schedules, newest first, each `{id, user_id, username, channel_instance, conversation_ref, trigger, next_fire_at, payload, status, failed_reason, pending_delivery, created_at, cancelled_at, cancelled_by}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -1386,7 +1410,7 @@ Grant `admin:schedules`, admin. Cancels the schedule. `200 {"id", "status": "can
 
 ### GET /admin/tasks
 
-Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`), `result_pruned_at` (`null`, or the time the retention loop cleared the result of an `undeliverable` or `refused` task, see INSTALL "Retention") and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)).
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`), `result_pruned_at` (`null`, or the time the retention loop cleared the result of an `undeliverable` or `refused` task, see INSTALL "Retention") and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/tasks/:id
 
@@ -1398,7 +1422,7 @@ Grant `admin:tasks`, admin. Cancels a running task; any other status is reported
 
 ### GET /admin/turns
 
-Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user=<username>`.
+Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/turns/:turn_id
 
@@ -1436,7 +1460,7 @@ exactly the principal whose turn raised it.
   resolved approval.
 - **Code summary.** `401` credentials; `403 approvals_key_required`; `404 not_found` (identical for a missing id and
   another user's id); `409 not_pending` (body adds `state`); `409 arguments_mismatch`; `429 too_many_streams`;
-  `400 invalid_body` / `invalid_decision` (a `decision` other than `approve` or `deny`) / `invalid_state` (a `state` filter that is not one of the five states, on the user and the admin list alike) / `unknown_parameter` / `unknown_field` / `invalid_limit` / `invalid_cursor`.
+  `400 invalid_body` / `invalid_decision` (a `decision` other than `approve` or `deny`) / `invalid_status` (a `status` filter that is not one of the five lifecycle values, on the user and the admin list alike) / `unknown_parameter` / `unknown_field` / `invalid_limit` / `invalid_cursor`.
 
 Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timestamps are RFC 3339 UTC,
 `arguments_sha256` is 64 lowercase hex, the SHA-256 of the canonical argument string; `expires_at` is `created_at` plus
@@ -1452,7 +1476,7 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
  "rationale": "to remove the stale export you asked me to clean up",
  "turn_id": "0b5c7e9e-8f3a-4c1d-a2a4-5a9e8f1d7c33", "channel_instance": "web-1",
  "conversation_ref": "room-42",
- "created_at": "2026-11-20T10:00:00Z", "expires_at": "2026-11-20T10:02:00Z", "decided_at": null,
+ "created_at": "2026-11-20T10:00:00.000Z", "expires_at": "2026-11-20T10:02:00.000Z", "decided_at": null,
  "arguments": {"path": "/data/old.csv"}}
 ```
 
@@ -1470,8 +1494,8 @@ generically. Each `reasons[].kind` is `requires_approval` (the tool's registry f
 ### GET /v1/approvals
 
 Owner. The caller's approvals, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every
-list does). Filter with `state` (`pending`, `approved`, `denied`, `expired`, `cancelled`; anything else is `400 invalid_state`). `state=pending` reads the live
-approvals the coordinator is holding; any other state reads the stored rows (kept 30 days, pruned hourly). Items never
+list does). Filter with `status` (`pending`, `approved`, `denied`, `expired`, `cancelled`; anything else is `400 invalid_status`). `status=pending` reads the live
+approvals the coordinator is holding; any other status reads the stored rows (kept 30 days, pruned hourly). Items never
 include `arguments`.
 
 ### GET /v1/approvals/:id
@@ -1623,7 +1647,7 @@ approve: an operator can only refuse.
 ### GET /admin/approvals
 
 Read on `admin:approvals`. A page of approvals newest first (`limit`, `cursor`); filters `user` (a username; an unknown
-one is `404 not_found` naming `user`) and `state` (`400 invalid_state` for an unknown value). `kubeclaw-admin approval list [--user U] [--state S]`.
+one is `404 not_found` naming `user`) and `status` (`400 invalid_status` for an unknown value). `kubeclaw-admin approval list [--user U] [--status S]`.
 
 ### GET /admin/approvals/:id
 
@@ -1645,11 +1669,11 @@ Routes under `/v1/agent-runs` let a user start a background subagent run and fol
 - **One answer for foreign ids.** An id that does not exist, another user's run, a run started by chat or a capability, and a run of another channel are one `404 not_found`.
 - **Object.** `{id, profile, status, created_at, started_at, ended_at, deadline_at, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_reachable, pending_approval_id, task, is_error, api_key, result, result_source}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)): `pending`, `running` and `waiting` are not terminal. `approvals` is how many times the run parked. `approval_reachable` is `true` for a run started with `approvals: true`. `pending_approval_id` names the approval a `waiting` run is parked on (the id only, never the arguments; decide it on [`/v1/approvals`](#user-approvals)). `task` is the text the run was started with. `is_error` is `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed`. `result` is `null` until the run ends; then it is the report text (the text blocks of the run's task result, the framing header line removed, at most 16000 characters, already filtered by the tool output rules) with `result_source` `"task"`, or, when that text is gone (task-result retention cleared it) or was never written (a run cancelled, timed out or failed before it reported), the run's preview (at most 2000 characters) with `result_source` `"preview"`, or `null` and `null` when there is nothing. Files and links the run produced are not returned.
 - **Headers.** Every response carries `Cache-Control: no-store`.
-- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
 ### POST /v1/agent-runs
 
-Starts a background run as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters). Body, a strict JSON object (an unknown key is `400 unknown_field`; the body needs `Content-Type: application/json`): `profile` (string, an agent profile name that allows background mode), `task` (string, 1 to 16000 characters), `deadline_seconds` (optional integer `30..=86400`, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, the profile's default when absent) and `approvals` (optional boolean, default `false`: `false` leaves every approval-gated tool out of the run, `true` lets a gated call park the run for a decision on `/v1/approvals`). `attachments` is refused (`400 invalid_attachments`, field `attachments`: `attachments are not supported by this API`).
+Starts a background run as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters). Body, a strict JSON object (an unknown key is `400 unknown_field`; the body needs `Content-Type: application/json`): `profile` (string, an agent profile name that allows background mode), `task` (string, 1 to 16000 characters), `deadline_secs` (optional integer `30..=86400`, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, the profile's default when absent) and `approvals` (optional boolean, default `false`: `false` leaves every approval-gated tool out of the run, `true` lets a gated call park the run for a decision on `/v1/approvals`). `attachments` is refused (`400 invalid_attachments`, field `attachments`: `attachments are not supported by this API`).
 
 Success is `202` with the run object (status `pending`, `result` `null`) and `Location: /v1/agent-runs/<id>`. With an `Idempotency-Key` the run id is derived from the user, the key and the profile: a repeat answers `200` with the CURRENT object of that run (the repeated body is not compared, so the same key and profile with another task returns the first run). A key stays used for good: after the run was deleted, erased or removed by retention the same key is `409 idempotency_key_used`. Without the header a start is not idempotent.
 
@@ -1685,11 +1709,11 @@ Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments,
 - **Object.** `{id, tool, arguments, status, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `approvals` is whether the start asked for approvals. `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
 - **Limits.** `tool` and `arguments` together are at most 16000 characters. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, and it is listed under [GET /admin/agent-runs](#get-adminagent-runs) with profile `kubeclaw-tool-call`. It makes no model request and records no tokens, but a usage budget that is already spent refuses it like any run.
 - **Headers.** Every response carries `Cache-Control: no-store`.
-- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
 ### POST /v1/tool-calls
 
-Starts a call as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters; the id is derived from the user and the key, a repeat answers `200` with the current object, and a key stays used for good as on `/v1/agent-runs`). Body, a strict JSON object (an unknown key is `400 unknown_field`; the body needs `Content-Type: application/json`): `tool` (string, 1 to 128 characters, the registered name), `arguments` (optional object, default `{}`), `deadline_seconds` (optional integer `30..=86400`, default 300, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`) and `approvals` (optional boolean, default `false`: `true` lets an approval-gated tool park the call for a decision on `/v1/approvals`).
+Starts a call as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters; the id is derived from the user and the key, a repeat answers `200` with the current object, and a key stays used for good as on `/v1/agent-runs`). Body, a strict JSON object (an unknown key is `400 unknown_field`; the body needs `Content-Type: application/json`): `tool` (string, 1 to 128 characters, the registered name), `arguments` (optional object, default `{}`), `deadline_secs` (optional integer `30..=86400`, default 300, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`) and `approvals` (optional boolean, default `false`: `true` lets an approval-gated tool park the call for a decision on `/v1/approvals`).
 
 Success is `202` with the object (status `pending`) and `Location: /v1/tool-calls/<id>`. Refusals, in the order they are checked: `401`; `404 agent_run_api_disabled`; `400 invalid_idempotency_key`; `400 invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>`; `403 key_scope` (a tool-call key that does not name the tool); `503 agent_run_api_unavailable`; `403 api_not_permitted`; `409 idempotency_key_used`; `403 tool_not_available`; then the run refusals of [POST /v1/agent-runs](#post-v1agent-runs) (`429 too_many_runs`, `429 quota_exceeded`, `429 capacity_reached`, `409 request_in_progress`, `503 start_busy`). `kubeclaw-admin tool-call start --tool <name> [--arguments '<json>'] [--approvals] [--wait N]`.
 
@@ -1716,9 +1740,9 @@ Profiles and runs of coordinator-run subagent loops (`docs/specs/2026-11-21-v2-s
 ### GET /admin/agent-profiles
 
 Grant `admin:agent_profiles`, read. Paginated list of profiles ordered by name (at most 20 exist). A profile is
-`{name, description, system_prompt, model, tools, max_iterations, max_output_tokens, timeout_seconds,
-default_deadline_seconds, modes, thinking_budget_tokens, updated_at}`; `model`, `max_output_tokens` and
-`thinking_budget_tokens` are `null` when they follow the coordinator (the last: inherit the deployment thinking budget).
+`{name, description, system_prompt, model, tools, max_iterations, max_output_tokens, timeout_secs,
+default_deadline_secs, modes, thinking_budget_tokens, updated_at}`; `model`, `max_output_tokens` and
+`thinking_budget_tokens` are `null` when they follow the coordinator (the last: inherit the deployment thinking budget). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/agent-profiles/:name
 
@@ -1726,8 +1750,8 @@ Grant `admin:agent_profiles`, admin. Body: `description` (1 to 300 characters, n
 `system_prompt` (1 to 32000 characters) and `tools` (array of at most 128 strings: an exact tool name, `"*"`, or
 `"<capability>__*"`) are required. Optional: `model` (`null` or the coordinator model or one of
 `KUBECLAW_GATEWAY_ALLOWED_MODELS`), `max_iterations` (1 to 25, default 10), `max_output_tokens` (1 to
-`KUBECLAW_MAX_OUTPUT_TOKENS`, default `null` = that value), `timeout_seconds` (10 to 600, default 300),
-`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default),
+`KUBECLAW_MAX_OUTPUT_TOKENS`, default `null` = that value), `timeout_secs` (10 to 600, default 300),
+`default_deadline_secs` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default),
 `thinking_budget_tokens` (`null` or absent = inherit `KUBECLAW_THINKING_BUDGET_TOKENS`, `0` = off, or an integer from 1024 to
 below the profile's effective max output tokens, that is `max_output_tokens` capped by `KUBECLAW_MAX_OUTPUT_TOKENS`). Each `tools` item is `"*"` or 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-` (the model-visible tool-name charset), optionally ending in `__*`; duplicates are refused. `system_prompt` must not contain NUL.
 `name` in the body, if present, must equal the URL name (lower-case letters, digits and single underscores, at most 61
@@ -1746,11 +1770,11 @@ Grant `admin:agent_profiles`, admin. `204`; `404` when absent. A run already sta
 
 ### GET /admin/agent-runs
 
-Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does. Paginated, newest first. Query `principal` (username, `404` when unknown),
+Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does. Paginated, newest first. Query `user` (a username; an unknown one is `404` naming `user`),
 `conversation` (UUID), `status` (any value of the table below) and `profile`; a bad `status` (`400 invalid_status`) or `conversation` (`400 invalid_id`) is refused naming it. A run in a list is `{id, profile,
 mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
 status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at,
-ended_at, started_by, started_via, api_key}`:
+ended_at, started_by, started_via, api_key}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -1896,11 +1920,11 @@ Grant `admin:usage`, read. The usage report, aggregated from the daily rollup. Q
 
 | Parameter | Meaning |
 | --- | --- |
-| `from`, `to` | UTC dates `YYYY-MM-DD`, both inclusive; default: the first of the current month to today. `400` for a malformed date (`invalid_date`), `from` after `to` (`invalid_range`), or a span over 400 days (`range_too_long`) |
+| `from_date`, `to_date` | UTC dates `YYYY-MM-DD`, both inclusive; default: the first of the current month to today. `400` for a malformed date (`invalid_date`), `from_date` after `to_date` (`invalid_range`), or a span over 400 days (`range_too_long`) |
 | `group_by` | `user` (default), `group`, `channel_instance`, `model`, `day` or `source`; anything else is `400` `invalid_group_by` |
-| `user`, `group`, `channel_instance`, `model`, `source` | filters; `user` is a username or id, `group` keeps users currently in that group, `source` is `turn`, `agent`, `compaction` or `gateway` (`400` `invalid_source` otherwise) |
+| `user`, `group`, `channel_instance`, `model`, `source` | filters; `user` is a username (an unknown one is `404 not_found` naming `user`), `group` keeps users currently in that group, `source` is `turn`, `agent`, `compaction` or `gateway` (`400` `invalid_source` otherwise) |
 
-Response `{"from", "to", "group_by", "rows"}`. A row:
+Response `{"from_date", "to_date", "group_by", "rows"}` (a report, no `items`). A row:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -1916,7 +1940,7 @@ add no row. The rollup is kept `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` days.
 ### GET /admin/usage/calls
 
 Grant `admin:usage`, read. Individual recorded model calls from the ledger, newest first, in the list shape of "Conventions" (`items`, `next_cursor`; `limit` 1 to 500, default 100; the cursor is keyset on the
-creation time and id). Query filters: `from` (inclusive) and `to` (exclusive), RFC 3339 timestamps (`400` `invalid_timestamp`; `from` after `to` is `400` `invalid_range`); `user` (username or id), `channel_instance`, `model`, `source`. A row:
+creation time and id). Query filters: `since` (inclusive) and `until` (exclusive), RFC 3339 timestamps (`400` `invalid_since` / `invalid_until`; `since` after `until` is `400` `invalid_range`); `user` (a username; an unknown one is `404` naming `user`), `channel_instance`, `model`, `source`. A row:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
