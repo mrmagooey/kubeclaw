@@ -1,5 +1,7 @@
 # v2 structured tool-call approvals: approval objects, `Features.approvals`, `/v1/approvals` and admin deny
 
+> **Superseded in part (API programme, cycle E):** the event stream described here (`GET /v1/approvals/events`: no event ids, `reset {}` and a close after a lag, a silent end when the credential fails) is now `GET /v1/approval-events` on the one stream protocol of `docs/ADMIN-API.md` "Streams" (ids and `Last-Event-ID` resume, `reset {reason}` + `snapshot` without closing, `session_expired`). Event names `approval.created` and `approval.resolved` are unchanged. D17 stands: a key without the `approvals` flag never decides, and `docs/specs/2026-12-06-v2-api-consistency.md` O10 only lets the key that started a run READ its pending approval.
+
 Status: approved (auto-develop; design coherence review passed in round 2 after round-1 fixes to argument persistence, API
 key self-approval, the SSE list/subscribe race, row/audit ordering, the delivery/decision race, the object schema and
 feature scoping; round-2 state-machine rules folded into sections 4.3-4.6). Date 2026-11-20. Base: `main` @ `deb6bb07`.

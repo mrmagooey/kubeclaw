@@ -1,5 +1,7 @@
 # v2 external agent-run API (`/v1/agent-runs` on the admin listener)
 
+> **Extended (API programme, cycle E):** progress is no longer only `?wait=` polling: `GET /v1/agent-runs/:id/events` streams the run's statuses on the shared stream protocol, and `GET /v1/agent-runs/:id/approval` shows the key that started a parked run the approval it waits on, arguments included (`docs/specs/2026-12-06-v2-api-consistency.md` O10, `docs/ADMIN-API.md`). A key without the `approvals` flag still cannot decide.
+
 Status: approved r2 (auto-develop; coherent at round 2). Phase 3 scenario 6 ("external run-agent API") of the 2026-11-29 architectural-review
 programme (integration branch `programme/arch-review`). Branch `feat/agent-run-api`. Builds on `docs/specs/2026-11-21-v2-subagents.md`,
 `docs/specs/2026-11-23-v2-gateway-agent-runs.md` (cited as "GW"), `docs/specs/2026-11-24-v2-agent-run-approvals.md`,
