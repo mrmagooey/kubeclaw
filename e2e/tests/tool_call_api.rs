@@ -343,6 +343,10 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
 
     // 3. The key's scope: a tool it does not name is refused before anything is looked up, and the key works nowhere else.
     let jobs_before = job_names()?;
+    // The one exception (cycle C): a tool-scoped key may read its own restricted session view (`GET /v1/session`, what `whoami` calls).
+    let (ok, who, err) = cli(&narrow_key, &["whoami"])?;
+    ensure!(ok, "the narrow key reads its session view: {err}");
+    ensure!(!who.contains("kcak_"), "the view never carries a key: {who}");
     for tool in [GATED, UNGRANTED, "no_such_tool"] {
         let (ok, _, err) = cli(&narrow_key, &["tool-call", "start", "--tool", tool])?;
         ensure!(
@@ -352,8 +356,8 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     }
     for args in [
         vec!["run", "list"],
-        vec!["whoami"],
         vec!["api-key", "list", "--username", USER],
+        vec!["api-key", "list"],
     ] {
         let (ok, _, err) = cli(&narrow_key, &args)?;
         ensure!(
