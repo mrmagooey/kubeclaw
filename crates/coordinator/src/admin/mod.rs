@@ -26,11 +26,11 @@ use crate::channel::registry::ConnectionRegistry;
 
 pub mod access;
 pub use access::RouteSpec;
+mod access_grant_routes;
+pub mod activity_api;
 mod agent_routes;
 pub mod agent_run_api;
-pub mod tool_call_api;
 mod api_key_routes;
-pub mod activity_api;
 pub mod approval_api;
 mod approval_routes;
 pub mod audit_export;
@@ -44,6 +44,17 @@ pub(crate) use channel_token_routes::{
     audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
     mint_for_entries,
 };
+mod delegated_activity;
+mod delegated_api;
+mod delegated_approvals;
+mod delegated_audit;
+mod delegated_decision;
+/// Re-exported for the one test that parks a delegate decision before its grant re-check.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use delegated_decision::{set_test_pause_before_recheck, PauseHook};
+mod delegated_runs;
+mod delegated_stream;
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
@@ -52,6 +63,8 @@ mod group_routes;
 mod identity_routes;
 mod login_limiter;
 pub mod pagination;
+pub(crate) mod strict;
+pub(crate) mod timefmt;
 mod quota_routes;
 mod registration_routes;
 mod registry_routes;
@@ -61,6 +74,7 @@ mod retention_routes;
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 pub(crate) mod sandbox_routes;
+pub mod tool_call_api;
 pub(crate) mod tool_output_rule_routes;
 pub(crate) mod volume_routes;
 mod schedule_routes;
@@ -406,6 +420,8 @@ pub struct AdminState {
     pub usage: Arc<crate::usage::UsageSettings>,
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
+    /// Longest life of a delegated-access grant (`KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`); `None` = no maximum (D12).
+    pub access_grant_max_ttl_secs: Option<u64>,
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
     /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
@@ -478,6 +494,7 @@ impl AdminState {
             admin_oidc_audience: None,
             usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
+            access_grant_max_ttl_secs: None,
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
             activity_streams: activity_api::ActivityStreams::default(),
@@ -567,6 +584,12 @@ impl AdminState {
     /// The configured admin OIDC audience (see the field's doc).
     pub fn with_admin_oidc_audience(mut self, audience: Option<String>) -> Self {
         self.admin_oidc_audience = audience;
+        self
+    }
+
+    /// Sets the longest life of a delegated-access grant (`main` passes `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`).
+    pub fn with_access_grant_max_ttl_secs(mut self, secs: Option<u64>) -> Self {
+        self.access_grant_max_ttl_secs = secs;
         self
     }
 
@@ -677,6 +700,8 @@ impl AdminState {
 fn stream_routes() -> AdminRoutes {
     approval_api::stream_routes()
         .merge(activity_api::stream_routes())
+        .merge(delegated_approvals::stream_routes())
+        .merge(delegated_activity::stream_routes())
         .merge(audit_export::stream_routes())
 }
 
@@ -730,8 +755,10 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/users/:username/erase", user_routes::erase_user_route, Access::admin("admin:users"))
         .post("/admin/users/:username/enable", user_routes::enable_user_route, Access::admin("admin:users"))
         .post("/admin/users/:username/approve", user_routes::approve_user_route, Access::admin("admin:users"))
+        .put("/admin/users/:username/integration", user_routes::set_integration_route, Access::admin("admin:users"))
         .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, SELF_OR_ADMIN_KEYS)
         .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, SELF_OR_ADMIN_KEYS)
+        .delete("/admin/users/:username/api-keys", api_key_routes::revoke_all_api_keys_route, Access::admin("admin:users"))
         .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, SELF_OR_ADMIN_KEYS)
         .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, SELF_OR_ADMIN_KEYS)
         .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
@@ -740,6 +767,12 @@ fn router_routes() -> AdminRoutes {
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
         .merge(activity_api::routes())
+        .merge(access_grant_routes::routes())
+        .merge(delegated_api::routes())
+        .merge(delegated_approvals::routes())
+        .merge(delegated_activity::routes())
+        .merge(delegated_runs::routes())
+        .merge(delegated_audit::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
         .post("/admin/identities", link_identity_route, Access::admin("admin:users"))
@@ -1015,7 +1048,9 @@ pub(crate) async fn authenticated_principal_with_kind(
     // after it (a fresh login post-enable) is not. `Some((false, _))`
     // (disabled), `Some((true, changed_at))` with a stale `issued_at`, and
     // `None` (the row is gone) all refuse identically -- no distinguishing
-    // detail on the wire.
+    // detail on the wire. The second value is the later of
+    // `status_changed_at` and `password_changed_at`, so a password set ends
+    // earlier sessions the same way (docs/reviews/2026-12-06-rbac-review-triage.md F4).
     let row: Option<(bool, chrono::DateTime<chrono::Utc>)> =
         kubeclaw_store::rbac::user_session_state(&state.pool, principal.0)
             .await
@@ -1190,13 +1225,11 @@ async fn link_identity_route(
             .effective_grants(principal)
             .await
             .map_err(|_| AdminError::internal())?;
-        let target_grants = state
-            .policy
-            .effective_grants(PrincipalId(target_id))
+        let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
             .await
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-            escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
+            escalation::log_refusal(&state.pool, principal, "user", &req.username, "link_identity", &err).await;
             return Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -1204,12 +1237,13 @@ async fn link_identity_route(
         }
     }
 
-    match identity::link_identity_pinned(
+    match identity::link_identity_pinned_as(
         &state.pool,
         &req.provider,
         &req.subject,
         &req.username,
         req.fingerprint.as_deref(),
+        Some(principal.0),
     )
     .await
     {
@@ -1305,19 +1339,18 @@ async fn unlink_identity_route(
             .effective_grants(principal)
             .await
             .map_err(|_| AdminError::internal())?;
-        let target_grants = state
-            .policy
-            .effective_grants(target_id)
+        let target_grants = escalation::user_reach(&state, target_id)
             .await
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(
+                &state.pool,
                 principal,
                 "user",
                 &target_id.0.to_string(),
                 "unlink_identity",
                 &err,
-            );
+            ).await;
             return Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -1325,7 +1358,7 @@ async fn unlink_identity_route(
         }
     }
 
-    match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
+    match identity::unlink_identity_as(&state.pool, &req.provider, &req.subject, Some(principal.0)).await {
         Ok(true) => {
             // (fu-e1) same reasoning as `link_identity_route`'s log line.
             tracing::info!(

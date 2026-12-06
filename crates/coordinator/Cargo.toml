@@ -70,6 +70,10 @@ clap = { version = "4", features = ["derive", "env"] }
 # The admin REST surface (Task 2, architecture §8) -- same version
 # reference/channel-http already uses for its own axum router.
 axum = "0.7"
+# Strict query and body extractors (`admin/strict.rs`): the field path of a rejected parameter. Versions already in Cargo.lock via axum.
+serde_path_to_error = "0.1"
+serde_urlencoded = "0.7"
+form_urlencoded = "1"
 # F1 follow-up (att-f1-brief.md): src/net.rs's `serve_with_header_timeout`
 # bypasses `axum::serve` (which "doesn't support any configuration", per
 # its own doc comment) to reach hyper's HTTP/1 `header_read_timeout` --

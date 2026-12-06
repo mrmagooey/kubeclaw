@@ -1544,6 +1544,15 @@ async fn every_escalation_guarded_route_emits_exactly_one_refusal_warn_line_nami
                     0,
                     "{tag}: resetting one's own password must emit no refusal line"
                 );
+                // A password set ends the user's earlier sessions, the caller's own included
+                // (docs/reviews/2026-12-06-rbac-review-triage.md F4): log in again with the new password.
+                let token = login(
+                    &client,
+                    addr,
+                    &actor_username,
+                    "fu-e5-a-new-valid-password-1",
+                )
+                .await;
 
                 let refused_start = log_buf.lock().unwrap().len();
                 let refused = client

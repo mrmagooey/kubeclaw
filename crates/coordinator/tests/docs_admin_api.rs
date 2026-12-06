@@ -460,6 +460,7 @@ fn the_approval_object_documents_every_serialized_field() {
         agent_run: None,
         parked: false,
         announced: false,
+        decided_by: None,
     };
     let keys: Set<String> = serde_json::to_value(&view)
         .unwrap()

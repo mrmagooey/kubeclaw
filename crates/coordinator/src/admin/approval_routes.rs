@@ -173,6 +173,7 @@ mod tests {
         let now = chrono::Utc::now();
         ApprovalView {
             announced: false,
+            decided_by: None,
             id: Uuid::new_v4(),
             principal: PrincipalId(principal),
             state: ApprovalState::Denied,

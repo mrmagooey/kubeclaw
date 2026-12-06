@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::{authenticated_principal_with_kind, AdminState, Credential};
-use crate::activity::access::{level_for, Level, Reader};
+use crate::activity::access::{level_for, Level, Reader, Viewer};
 use crate::activity::event::{project, summary_json};
 use crate::activity::{EntryMeta, PublishedItem, Replay, StoredEvent};
 
@@ -31,8 +31,8 @@ pub const MAX_STREAMS: usize = 64;
 /// Event streams open at once for one principal.
 pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 /// The most entries one list answers with.
-const MAX_LIMIT: u32 = 100;
-const DEFAULT_LIMIT: u32 = 50;
+pub(crate) const MAX_LIMIT: u32 = 100;
+pub(crate) const DEFAULT_LIMIT: u32 = 50;
 
 /// A login session (never an API key); the handlers scope every answer to the caller's own activity.
 const ACTIVITY: Access = Access::Authenticated {
@@ -81,7 +81,7 @@ impl ActivityStreams {
     }
 
     /// A permit for one more stream, or `None` at either cap.
-    fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
+    pub(crate) fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
         let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
         let mine = open.1.get(&principal.0).copied().unwrap_or(0);
         if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
@@ -97,7 +97,7 @@ impl ActivityStreams {
 }
 
 /// Held by a stream for its whole life; dropping it frees the slot.
-struct StreamPermit {
+pub(crate) struct StreamPermit {
     inner: Arc<StreamsInner>,
     principal: Uuid,
 }
@@ -116,7 +116,8 @@ impl Drop for StreamPermit {
 }
 
 /// 404 `activity_disabled` while the hub is off, before any authentication.
-fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
+#[allow(clippy::result_large_err)]
+pub(crate) fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
     if state.turns.activity().enabled() {
         Ok(())
     } else {
@@ -229,7 +230,7 @@ async fn audit_detail(state: &AdminState, turn_id: &str, admin: PrincipalId) {
 }
 
 /// Parses the raw query string after the disabled and authentication checks, so those answer first (the codes of `AdminQuery`).
-fn parse_query<T: DeserializeOwned>(raw: Option<String>) -> Result<T, AdminError> {
+pub(crate) fn parse_query<T: DeserializeOwned>(raw: Option<String>) -> Result<T, AdminError> {
     let invalid = || AdminError::bad_request("invalid_query", "a query parameter is missing or invalid");
     let uri: axum::http::Uri = format!("http://activity/?{}", raw.unwrap_or_default())
         .parse()
@@ -332,13 +333,18 @@ fn event_frame(epoch: &str, ev: &StoredEvent, level: Level, is_owner: bool) -> E
 
 /// How a stream starts: replaying buffered events (with the seq the client has now seen up to), or a snapshot (after a `reset` with
 /// this reason when the client's `Last-Event-ID` could not be honoured).
-enum Start {
+pub(crate) enum Start {
     Replay(Vec<(Arc<EntryMeta>, Arc<StoredEvent>)>, u64),
     Snapshot(Option<&'static str>),
 }
 
 /// Reads a `Last-Event-ID` (`<epoch>-<seq>`) against the hub: replay iff it has the current epoch and a replayable seq.
-fn start_for(state: &AdminState, headers: &HeaderMap, reader: &Reader, turn: Option<&str>) -> Start {
+pub(crate) fn start_for(
+    state: &AdminState,
+    headers: &HeaderMap,
+    reader: &impl Viewer,
+    turn: Option<&str>,
+) -> Start {
     let Some(raw) = headers.get("last-event-id") else {
         return Start::Snapshot(None);
     };
@@ -391,13 +397,7 @@ async fn events_route(
     let mut roster_rx = state.turns.activity().subscribe_roster();
     let (principal, mut reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
-    let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
-        AdminError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_streams",
-            "too many activity event streams are open",
-        )
-    })?;
+    let permit = state.activity_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("activity"))?;
     let turn = q.turn;
     let start = start_for(&state, &headers, &reader, turn.as_deref());
     let keepalive = state.approval_keepalive;
@@ -522,7 +522,7 @@ mod gate_tests {
 
     #[test]
     fn every_activity_route_in_the_table_is_covered_by_the_gate_prefix() {
-        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity")).collect();
+        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity") && !s.path.starts_with("/v1/delegated/")).collect();
         assert_eq!(activity.len(), 3);
         for s in activity {
             assert!(s.path.starts_with("/v1/activity/"), "{}", s.path);

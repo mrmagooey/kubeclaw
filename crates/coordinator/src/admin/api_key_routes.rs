@@ -20,6 +20,7 @@ use super::error::AdminError;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::access::Authed;
+use super::strict::{NoParams, StrictQuery};
 use super::{require_admin_grant, AdminJson, AdminState, Credential};
 
 const GRANT: &str = "admin:users";
@@ -73,13 +74,14 @@ async fn authorize(
     }
 }
 
-/// One audit row per mutation (`verb = 'admin'`); never the key.
+/// One audit row per mutation (`verb = 'admin'`); never the key. Resource `admin:users`, the canonical resource behind these routes
+/// (N1, docs/reviews/2026-12-06-rbac-review-triage.md; it was the non-canonical label `admin:api_keys`).
 async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
     if let Err(e) = kubeclaw_store::audit::insert_audit(
         &state.pool,
         admin.0,
         "admin",
-        "admin:api_keys",
+        "admin:users",
         "allow",
         reason,
         Some("admin"),
@@ -88,6 +90,32 @@ async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
     {
         tracing::error!(error = %e, "writing an admin api-key audit row failed");
     }
+}
+
+/// The escalation guard of every route that acts on another user's keys: the actor must dominate the user's grants and delegated reach
+/// (`escalation::user_reach`); a refusal is logged and audited as `action`.
+#[allow(clippy::result_large_err)] // AdminError is the admin surface's one error type
+async fn escalation_guard(
+    state: &AdminState,
+    actor: PrincipalId,
+    user_id: Uuid,
+    username: &str,
+    action: &str,
+) -> Result<(), AdminError> {
+    let grants = async {
+        let held = state.policy.effective_grants(actor).await?;
+        let reach = escalation::user_reach(state, PrincipalId(user_id)).await?;
+        anyhow::Ok((held, reach))
+    }
+    .await;
+    let Ok((held, reach)) = grants else {
+        return Err(AdminError::internal());
+    };
+    if let Some(err) = escalation::not_dominated(&held, &reach) {
+        escalation::log_refusal(&state.pool, actor, "user", username, action, &err).await;
+        return Err(AdminError::forbidden_because("escalation_refused", err.to_string()));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -233,25 +261,7 @@ pub async fn create_api_key_route(
     // Issuing a key FOR someone else is an impersonation path like set-password: the actor must already dominate the
     // target's grants.
     if !t.is_self {
-        let grants = async {
-            let actor = state.policy.effective_grants(t.caller).await?;
-            let target = state
-                .policy
-                .effective_grants(PrincipalId(t.user_id))
-                .await?;
-            anyhow::Ok((actor, target))
-        }
-        .await;
-        let Ok((actor, target)) = grants else {
-            return Err(AdminError::internal());
-        };
-        if let Some(err) = escalation::not_dominated(&actor, &target) {
-            escalation::log_refusal(t.caller, "user", &username, "create_api_key", &err);
-            return Err(AdminError::forbidden_because(
-                "escalation_refused",
-                err.to_string(),
-            ));
-        }
+        escalation_guard(&state, t.caller, t.user_id, &username, "create_api_key").await?;
     }
     let created = match &scope {
         Some(scope) => api_key::create_scoped(&state.pool, t.user_id, name, body.expires_in_secs, scope).await,
@@ -358,4 +368,32 @@ pub async fn revoke_api_key_route(
         Ok(false) => Err(key_not_found()),
         Err(_) => Err(AdminError::internal()),
     }
+}
+
+/// `DELETE /admin/users/:username/api-keys` (O2): revokes every unrevoked key of the user in one transaction. `admin admin:users` (the
+/// route's access class) and, for another user, the same escalation guard as creating a key for them. `204`, also when there was
+/// nothing to revoke. One detail audit row (user and count) in the same transaction.
+#[allow(clippy::result_large_err)]
+pub async fn revoke_all_api_keys_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal: caller, .. }: Authed,
+    Path(username): Path<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<StatusCode, AdminError> {
+    let target = kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, &username)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    let Some((user_id, _)) = target else {
+        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+    };
+    if user_id != caller.0 {
+        escalation_guard(&state, caller, user_id, &username, "revoke_all_api_keys").await?;
+    }
+    api_key::revoke_all_as(&state.pool, user_id, &username, caller.0)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "revoking a user's API keys failed");
+            AdminError::internal()
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -1036,6 +1036,57 @@ pub async fn api_deadlines(pool: &PgPool, principal: Uuid, ids: &[Uuid]) -> anyh
     .await?)
 }
 
+/// One keyset page of API runs of BOTH kinds (model runs and direct tool calls) of a SET of principals, newest first, only on the
+/// `kubeclaw-api` channel instance: what each principal sees across `/v1/agent-runs` and `/v1/tool-calls`. An empty set matches nothing.
+pub async fn list_api_runs_for(
+    pool: &PgPool,
+    principals: &[Uuid],
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<RunRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run \
+         WHERE channel_instance_id = $1 AND principal = ANY($2) \
+           AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+         ORDER BY created_at DESC, id DESC LIMIT $5"
+    ))
+    .bind(API_INSTANCE)
+    .bind(principals)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// API run `id` (either kind, `kubeclaw-api` only) when its owner is one of `principals`; `None` otherwise, whatever the reason.
+pub async fn get_api_run_for(pool: &PgPool, id: Uuid, principals: &[Uuid]) -> anyhow::Result<Option<ApiRun>> {
+    let q = format!(
+        "SELECT {}, t.deadline_at AS api_deadline_at FROM agent_run r LEFT JOIN task t ON t.id = r.task_id \
+         WHERE r.id = $1 AND r.channel_instance_id = $2 AND r.principal = ANY($3)",
+        prefixed("r")
+    );
+    let Some(row) = sqlx::query(&q).bind(id).bind(API_INSTANCE).bind(principals).fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    let deadline_at: Option<DateTime<Utc>> = row.try_get("api_deadline_at")?;
+    Ok(Some(ApiRun { row: <RunRow as sqlx::FromRow<sqlx::postgres::PgRow>>::from_row(&row)?, deadline_at }))
+}
+
+/// [`api_deadlines`] for runs of a SET of principals.
+pub async fn api_deadlines_for(pool: &PgPool, principals: &[Uuid], ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT r.id, t.deadline_at FROM agent_run r JOIN task t ON t.id = r.task_id \
+         WHERE r.id = ANY($1) AND r.channel_instance_id = $2 AND r.principal = ANY($3)",
+    )
+    .bind(ids)
+    .bind(API_INSTANCE)
+    .bind(principals)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
 pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(

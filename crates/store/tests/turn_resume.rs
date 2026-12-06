@@ -659,6 +659,7 @@ async fn restart_cancelled_approvals_are_listed_by_turn() {
         arguments_sha256: format!("sha-{tool}"),
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        required_resources: None,
     };
     let (a, b, c) = (mk("t1", "tool_a"), mk("t1", "tool_b"), mk("t2", "tool_c"));
     for x in [&a, &b, &c] {

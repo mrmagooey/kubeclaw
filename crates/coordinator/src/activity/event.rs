@@ -106,6 +106,8 @@ pub struct TurnSummary {
     pub conversation_ref: String,
     pub conversation_kind: ConversationKind,
     pub owner: Option<String>,
+    /// The owner's principal, for the delegated routes' `user` label (not serialized by `summary_json`).
+    pub owner_id: Uuid,
     pub model: String,
     /// `true` once `turn.ended` was published.
     pub ended: bool,

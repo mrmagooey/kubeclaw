@@ -69,7 +69,7 @@ pub async fn create_group_route(
     Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<GroupResponse>), AdminError> {
-    match identity::create_group(&state.pool, &body.name).await {
+    match identity::create_group_as(&state.pool, &body.name, Some(principal.0)).await {
         Ok(CreateGroupOutcome::Created(_)) => {
             // `body.name` just passed `validate_group_name` (the same
             // charset `valid_username` enforces), so `%` (Display) is safe
@@ -156,7 +156,7 @@ pub async fn delete_group_route(
     Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    match identity::delete_group(&state.pool, &name).await {
+    match identity::delete_group_as(&state.pool, &name, Some(principal.0)).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
             Ok(StatusCode::NO_CONTENT)
@@ -230,7 +230,7 @@ pub async fn add_group_member_route(
         source: "local".to_string(),
     };
     let result =
-        identity::add_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
+        identity::add_member_as(&state.pool, &name, &username, dominance_check(actor_grants), Some(principal.0)).await;
 
     match result {
         Ok(AddMemberOutcome::Added) => {
@@ -251,7 +251,7 @@ pub async fn add_group_member_route(
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");
-            escalation::log_refusal(principal, "group_member", &target, "add", err);
+            escalation::log_refusal(&state.pool, principal, "group_member", &target, "add", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -300,7 +300,7 @@ pub async fn remove_group_member_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
     let result =
-        identity::remove_member(&state.pool, &name, &username, dominance_check(actor_grants)).await;
+        identity::remove_member_as(&state.pool, &name, &username, dominance_check(actor_grants), Some(principal.0)).await;
 
     match result {
         Ok(true) => {
@@ -316,7 +316,7 @@ pub async fn remove_group_member_route(
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");
-            escalation::log_refusal(principal, "group_member", &target, "remove", err);
+            escalation::log_refusal(&state.pool, principal, "group_member", &target, "remove", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),

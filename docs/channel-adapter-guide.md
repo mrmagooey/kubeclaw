@@ -1106,7 +1106,7 @@ not ignored.
     `prompt_text` the exact text prompt including the `/approve <code>` line (render it as a fallback, or not at all). When
     the outcome is known the coordinator sends `CoordinatorMsg.approval_resolved` (field 8):
     `ApprovalResolved { approval_id, state, resolution, conversation_ref }`, with `state` one of `approved`, `denied`,
-    `expired` or `cancelled` and `resolution` one of `channel`, `api`, `admin`, `timeout`, `turn_cancelled`,
+    `expired` or `cancelled` and `resolution` one of `channel`, `api`, `admin`, `delegate` (a delegated approver of the user decided), `timeout`, `turn_cancelled`,
     `record_failed` or `coordinator_restart`. Use it to retire the buttons; it also reports decisions made elsewhere
     (another session, the user API, an operator's deny). It can arrive for an approval whose request this adapter never
     rendered (after a reconnect, for one): ignore an `approval_id` you do not know.

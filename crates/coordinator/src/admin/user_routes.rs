@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation;
 use super::access::Authed;
+use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::{AdminJson, AdminState};
 
 fn no_body(status: StatusCode) -> AdminError {
@@ -32,18 +33,21 @@ pub(crate) struct UserSummary {
     /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
     pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Integration users are labelled in delegated views and can never be delegates (delegated-access D11).
+    pub(crate) integration: bool,
 }
 
 pub(crate) type UserRow = kubeclaw_store::rbac::UserRow;
 
 impl UserSummary {
-    pub(crate) fn from_row((id, username, status, created_at, changed): UserRow) -> Self {
+    pub(crate) fn from_row((id, username, status, created_at, changed, integration): UserRow) -> Self {
         Self {
             user_id: id.to_string(),
             username,
             status,
             created_at,
             status_changed_at: Some(changed),
+            integration,
         }
     }
 }
@@ -79,7 +83,7 @@ pub async fn create_user_route(
     Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserSummary>), AdminError> {
-    match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
+    match rbac::create_user_as(&state.pool, &body.username, body.password.as_deref(), Some(principal.0)).await {
         Ok(CreateUserOutcome::Created(_)) => {
             tracing::info!(admin = %principal.0, kind = "user", name = %body.username, action = "create", "admin rbac create");
             Ok((
@@ -136,20 +140,18 @@ pub async fn set_password_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target_id))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, "set_password", &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, "set_password", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::set_password(&state.pool, &username, &body.password).await {
+    match rbac::set_password_as(&state.pool, &username, &body.password, Some(principal.0)).await {
         Ok(true) => {
             // The credential value itself is never logged, only that the
             // action happened and to whom. (fu-e1, review follow-up) `name`
@@ -262,13 +264,11 @@ async fn set_user_status_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target_id))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, action_name, &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, action_name, &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
@@ -411,13 +411,11 @@ pub async fn erase_user_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, "erase", &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, "erase", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
@@ -476,7 +474,8 @@ pub async fn erase_user_route(
         native_identity_scrubbed = c.native_identity_scrubbed, schedules_removed = c.schedules_removed,
         tasks_scrubbed = c.tasks_scrubbed, role_bindings_removed = c.role_bindings_removed,
         task_groups_removed = c.task_groups_removed, conversation_members_removed = c.conversation_members_removed,
-        rationale_scrubbed = c.rationale_scrubbed,
+        rationale_scrubbed = c.rationale_scrubbed, access_grants_removed = c.access_grants_removed,
+        delegate_decisions_cleared = c.delegate_decisions_cleared,
         "admin user erase"
     );
     Ok(Json(serde_json::json!({
@@ -489,7 +488,77 @@ pub async fn erase_user_route(
         "role_bindings_removed": c.role_bindings_removed,
         "conversation_members_removed": c.conversation_members_removed,
         "rationale_scrubbed": c.rationale_scrubbed,
+        "access_grants_removed": c.access_grants_removed,
+        "delegate_decisions_cleared": c.delegate_decisions_cleared,
         // Managed volumes (V10): rows marked `erasing`, whose PVCs the sweep confirms gone; never counted as "erased something".
         "volumes_pending": c.volumes_pending.len(),
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IntegrationRequest {
+    integration: bool,
+}
+
+/// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): a field update of the user, shaped as a named
+/// sub-resource, answering `200` with the user resource; strict query and body. Flags or unflags an integration user. A flagged
+/// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
+/// 404 for an unknown or erased user. F7 (docs/reviews/2026-12-06-rbac-review-triage.md): the user-target escalation guard applies
+/// (`escalation::user_reach`), clearing the flag of a user who holds in-force grants as delegate (it revives them) also needs
+/// `admin admin:access_grants`, and the detail audit row is written in the transaction of the change.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
+pub async fn set_integration_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    Path(username): Path<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<IntegrationRequest>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let user = load_user(&state, &username).await?;
+    let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
+    integration_guard(&state, principal, id, &username, body.integration).await?;
+    let updated =
+        kubeclaw_store::access_grant::set_integration_as(&state.pool, id, body.integration, Some((principal.0, &username)))
+            .await
+            .map_err(|_| AdminError::internal())?;
+    if !updated {
+        // Erased since the lookup, or erased: nothing was written.
+        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+    }
+    // The user resource, its instants in the one timestamp format (the other user routes follow in a later cycle).
+    let mut v = serde_json::to_value(load_user(&state, &username).await?).map_err(|_| AdminError::internal())?;
+    super::timefmt::instants(&mut v, super::timefmt::USER_INSTANTS);
+    Ok(Json(v))
+}
+
+/// F7: the actor must dominate the user's reach, and clearing the flag of a user with in-force grants as delegate needs
+/// `admin admin:access_grants` (the grants become active again).
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
+async fn integration_guard(
+    state: &AdminState,
+    principal: PrincipalId,
+    target: uuid::Uuid,
+    username: &str,
+    integration: bool,
+) -> Result<(), AdminError> {
+    let internal = |_| AdminError::internal();
+    let actor_grants = state.policy.effective_grants(principal).await.map_err(internal)?;
+    let target_grants = escalation::user_reach(state, PrincipalId(target)).await.map_err(internal)?;
+    let mut refusal = escalation::not_dominated(&actor_grants, &target_grants);
+    if refusal.is_none() && !integration && !actor_grants.allows(kubeclaw_policy::Verb::Admin, "admin:access_grants") {
+        let dormant = kubeclaw_store::access_grant::in_force_scopes_as_delegate(&state.pool, target)
+            .await
+            .map_err(internal)?;
+        if !dormant.is_empty() {
+            refusal = Some(escalation::NotDominated { missing_grant: "admin admin:access_grants".to_string() });
+        }
+    }
+    match refusal {
+        None => Ok(()),
+        Some(err) => {
+            escalation::log_refusal(&state.pool, principal, "user", username, "set_integration", &err).await;
+            Err(AdminError::forbidden_because("escalation_refused", err.to_string()))
+        }
+    }
 }

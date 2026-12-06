@@ -2967,3 +2967,43 @@ async fn tool_output_rule_cli_round_trip() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// `api-key revoke-all --username U` revokes every key of the user through `DELETE /admin/users/:username/api-keys` (O2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_key_revoke_all_revokes_every_key_of_the_user() {
+    let (pool, _c) = test_pool().await;
+    let op = seed_local_user(&pool, "op", "op password 123").await;
+    grant(&pool, &op, "admin", "admin:users").await;
+    seed_local_user(&pool, "bob", "bob password 123").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = |user: &str, pw: &str| {
+        let out = run_cli(&["--url", &url, "login", "--username", user, "--password", pw], None);
+        assert!(out.status_ok, "{}", out.stderr);
+        out.stdout
+    };
+    let (op_token, bob_token) = (login("op", "op password 123"), login("bob", "bob password 123"));
+    let mint = |name: &str| {
+        let out = run_cli(
+            &["--url", &url, "api-key", "create", "--username", "bob", "--name", name, "--token", &bob_token],
+            None,
+        );
+        assert!(out.status_ok, "{}", out.stderr);
+        out.stdout
+    };
+    let keys = [mint("one"), mint("two")];
+    let client = reqwest::Client::new();
+    let whoami = |key: String| {
+        let (client, url) = (client.clone(), url.clone());
+        async move { client.get(format!("{url}/admin/whoami")).bearer_auth(key).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(whoami(keys[0].clone()).await, 200);
+    for _ in 0..2 {
+        let out = run_cli(&["--url", &url, "api-key", "revoke-all", "--username", "bob", "--token", &op_token], None);
+        assert!(out.status_ok, "{}", out.stderr);
+    }
+    assert_eq!((whoami(keys[0].clone()).await, whoami(keys[1].clone()).await), (401, 401));
+    let unknown = run_cli(&["--url", &url, "api-key", "revoke-all", "--username", "ghost", "--token", &op_token], None);
+    assert!(!unknown.status_ok);
+    assert!(unknown.stderr.starts_with("not found:"), "{}", unknown.stderr);
+}

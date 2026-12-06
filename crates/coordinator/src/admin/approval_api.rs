@@ -89,7 +89,7 @@ impl ApprovalStreams {
     }
 
     /// A permit for one more stream, or `None` at either cap.
-    fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
+    pub(crate) fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
         let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
         let mine = open.1.get(&principal.0).copied().unwrap_or(0);
         if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
@@ -105,7 +105,7 @@ impl ApprovalStreams {
 }
 
 /// Held by a stream for its whole life; dropping it frees the slot.
-struct StreamPermit {
+pub(crate) struct StreamPermit {
     inner: Arc<StreamsInner>,
     principal: Uuid,
 }
@@ -160,6 +160,12 @@ pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
 
 pub(crate) fn to_json(view: &ApprovalView) -> Value {
     serde_json::to_value(view).unwrap_or(Value::Null)
+}
+
+/// The `arguments` of an approval object: the canonical string is the digested JSON text; a value that somehow is not JSON is returned
+/// as the string. The owner's view and a deciding delegate's view share it.
+pub(crate) fn arguments_value(canonical: String) -> Value {
+    serde_json::from_str(&canonical).unwrap_or(Value::String(canonical))
 }
 
 /// P8: the caller's stored pending parked requests (unexpired), as approval objects, beside the registry's.
@@ -368,8 +374,7 @@ async fn get_route(
     if let Some((view, canonical)) = state.turns.approvals().get(id) {
         if view.principal == principal {
             let mut v = to_json(&view);
-            // The canonical string is the digested JSON text; a value that somehow is not JSON is returned as the string.
-            v["arguments"] = serde_json::from_str(&canonical).unwrap_or(Value::String(canonical));
+            v["arguments"] = arguments_value(canonical);
             return Ok(Json(v));
         }
     }
@@ -380,7 +385,7 @@ async fn get_route(
             // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
                 if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
-                    v["arguments"] = serde_json::from_str(&args).unwrap_or(Value::String(args));
+                    v["arguments"] = arguments_value(args);
                 }
             }
             Ok(Json(v))
@@ -391,12 +396,22 @@ async fn get_route(
 
 #[derive(Deserialize)]
 pub(crate) struct DecisionBody {
-    decision: String,
-    arguments_sha256: String,
+    pub(crate) decision: String,
+    pub(crate) arguments_sha256: String,
 }
 
 pub(crate) fn not_pending(state: ApprovalState) -> AdminError {
     AdminError::conflict("not_pending", "the approval is no longer pending").with_state(state.as_str())
+}
+
+/// The `decision` of a decision body: `approve` or `deny`, else `400 invalid_decision`.
+#[allow(clippy::result_large_err)]
+pub(crate) fn parse_decision(decision: &str) -> Result<Decision, AdminError> {
+    match decision {
+        "approve" => Ok(Decision::Approve),
+        "deny" => Ok(Decision::Deny),
+        _ => Err(AdminError::bad_request("invalid_decision", "decision must be \"approve\" or \"deny\"").with_field("decision")),
+    }
 }
 
 /// `POST /v1/approvals/:id/decision`: approve or deny a pending approval, bound to its arguments digest.
@@ -408,36 +423,42 @@ async fn decision_route(
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
-    let decision = match body.decision.as_str() {
-        "approve" => Decision::Approve,
-        "deny" => Decision::Deny,
-        _ => {
-            return Err(
-                AdminError::bad_request("invalid_decision", "decision must be \"approve\" or \"deny\"")
-                    .with_field("decision"),
-            )
-        }
-    };
+    let decision = parse_decision(&body.decision)?;
+    let decider = Decider::Owner(principal.0);
+    let (status, view) = decide_and_await(&state, id, principal, decision, &body.arguments_sha256, decider, Surface::Api).await?;
+    Ok((status, Json(to_json(&view))).into_response())
+}
+
+/// The shared tail of the owner's and the delegate's decision routes: hands the decision to the registry (`IdCheck::Api` as the stored
+/// `owner`: published, owned, digest), falls back to the parked path when the registry does not know the id (P8; `decider` and `surface`
+/// say who decided), and awaits the gate's acknowledgement. The first thing it does is `decide_by_id` (no await before it), so a check
+/// made just before calling it is the last thing before the in-memory hand-off.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn decide_and_await(
+    state: &AdminState,
+    id: Uuid,
+    owner: PrincipalId,
+    decision: Decision,
+    digest: &str,
+    decider: Decider,
+    surface: Surface,
+) -> Result<(StatusCode, ApprovalView), AdminError> {
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(
         id,
-        IdCheck::Api {
-            principal,
-            arguments_sha256: &body.arguments_sha256,
-        },
+        IdCheck::Api { principal: owner, arguments_sha256: digest },
         decision,
         false,
-        Surface::Api,
+        surface.clone(),
         Some(ack),
     );
     // P8: the registry did not know the id; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
     if matches!(decided, Err(DecideError::NotFound)) {
-        if let Some(view) = decide_parked_route(&state, id, decision, Decider::Owner(principal.0), &body.arguments_sha256, Surface::Api).await? {
-            return Ok((StatusCode::OK, Json(to_json(&view))).into_response());
+        if let Some(view) = decide_parked_route(state, id, decision, decider, digest, surface).await? {
+            return Ok((StatusCode::OK, view));
         }
     }
-    let (status, view) = await_decision(&state, id, Some(principal.0), decided, acked).await?;
-    Ok((status, Json(to_json(&view))).into_response())
+    await_decision(state, id, Some(owner.0), decided, acked).await
 }
 
 fn sse_event(name: &str, data: &Value) -> Event {
@@ -453,13 +474,7 @@ async fn events_route(
     Authed { principal, credential }: Authed,
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
-    let permit = state.approval_streams.acquire(principal).ok_or_else(|| {
-        AdminError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_streams",
-            "too many approval event streams are open",
-        )
-    })?;
+    let permit = state.approval_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("approval"))?;
     // Subscribe before reading the snapshot, so nothing created in between is missed.
     let mut events = state.turns.approvals().subscribe();
     // P8: the snapshot is the registry's entries plus the stored parked rows (the source of truth after a restart).

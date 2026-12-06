@@ -1,3 +1,4 @@
+use super::access::Reader;
 use super::*;
 use crate::turn::approval::{AgentRunLabel, ApprovalState, ApprovalView};
 use serde_json::json;
@@ -480,6 +481,7 @@ fn approval_view(turn_id: &str, run: Option<Uuid>) -> ApprovalView {
         }),
         parked: run.is_some(),
         announced: false,
+        decided_by: None,
     }
 }
 

@@ -112,6 +112,7 @@ fn req(w: &World, id: Uuid) -> NewParkedApproval {
         arguments_sha256: DIGEST.into(),
         rationale: None,
         expires_at: Utc::now() + Dur::minutes(30),
+        required_resources: None,
     }
 }
 

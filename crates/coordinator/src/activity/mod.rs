@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use self::access::{level_for, Level, Reader};
+use self::access::{Level, Viewer};
 pub use self::event::{
     summary_json, ConversationKind, EntryKind, EventBody, Outcome, RefusedBy, RunLabel,
     StoredEvent, ToolFinishedDetail, ToolStartedDetail, TurnSummary,
@@ -274,6 +274,7 @@ impl Entry {
             conversation_ref: m.conversation_ref.clone(),
             conversation_kind: m.conversation_kind,
             owner: m.owner_name.clone(),
+            owner_id: m.owner.0,
             model: m.model.clone(),
             ended: self.ended.is_some(),
             outcome: self.ended.as_ref().map(|e| e.outcome),
@@ -848,7 +849,7 @@ impl ActivityHub {
     /// The reader's visible entries: live first, then by `started_at` descending.
     pub fn visible_summaries(
         &self,
-        r: &Reader,
+        r: &impl Viewer,
         conversation: Option<Uuid>,
         turn: Option<&str>,
     ) -> Vec<TurnSummary> {
@@ -864,7 +865,7 @@ impl ActivityHub {
     /// sends the rest.
     pub fn snapshot(
         &self,
-        r: &Reader,
+        r: &impl Viewer,
         conversation: Option<Uuid>,
         turn: Option<&str>,
     ) -> (u64, Vec<(TurnSummary, bool)>) {
@@ -876,7 +877,7 @@ impl ActivityHub {
                     conversation.is_none_or(|c| e.meta.conversation_id == c)
                         && turn.is_none_or(|t| e.meta.turn_id == t)
                 })
-                .filter_map(|e| level_for(r, &e.meta).map(|l| (e.summary(l), r.is_owner(&e.meta))))
+                .filter_map(|e| r.level_of(&e.meta).map(|l| (e.summary(l), r.owns(&e.meta))))
                 .collect();
             v.sort_by(|(a, _), (b, _)| {
                 a.ended
@@ -889,13 +890,13 @@ impl ActivityHub {
     }
 
     /// `None` when the entry is unknown or not visible to the reader (the two are indistinguishable).
-    pub fn turn_view(&self, r: &Reader, turn_id: &str) -> Option<TurnView> {
+    pub fn turn_view(&self, r: &impl Viewer, turn_id: &str) -> Option<TurnView> {
         self.with_state(|st| {
             let e = st.entries.get(turn_id)?;
-            let level = level_for(r, &e.meta)?;
+            let level = r.level_of(&e.meta)?;
             Some(TurnView {
                 summary: e.summary(level),
-                is_owner: r.is_owner(&e.meta),
+                is_owner: r.owns(&e.meta),
                 events: e.events.iter().cloned().collect(),
                 dropped: e.dropped,
             })
@@ -903,7 +904,7 @@ impl ActivityHub {
     }
 
     /// Every visible buffered event with a seq above `after_seq`, in seq order; `turn` limits it to one entry.
-    pub fn replay_after(&self, r: &Reader, after_seq: u64, turn: Option<&str>) -> Replay {
+    pub fn replay_after(&self, r: &impl Viewer, after_seq: u64, turn: Option<&str>) -> Replay {
         self.with_state(|st| {
             if after_seq > st.last_seq {
                 return Replay::Future;
@@ -914,7 +915,7 @@ impl ActivityHub {
                 .values()
                 .filter(|e| turn.is_none_or(|t| e.meta.turn_id == t))
             {
-                if level_for(r, &e.meta).is_none() {
+                if r.level_of(&e.meta).is_none() {
                     continue;
                 }
                 if e.last_dropped_seq > after_seq {

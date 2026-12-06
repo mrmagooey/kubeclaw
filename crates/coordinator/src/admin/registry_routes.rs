@@ -55,7 +55,7 @@ async fn require_roles_for_mandatory_scope(
         Ok(()) => Ok(()),
         Err(e) if e.status == StatusCode::FORBIDDEN => {
             let missing = escalation::NotDominated { missing_grant: "admin admin:roles".to_string() };
-            escalation::log_refusal(actor, "capability", name, action, &missing);
+            escalation::log_refusal(&state.pool, actor, "capability", name, action, &missing).await;
             let mut err = AdminError::forbidden_because(
                 "escalation_refused",
                 "changing a capability with a mandatory (scope all) guard hook requires the `admin admin:roles` permission",
@@ -747,7 +747,7 @@ async fn guard_workload_change(
         .await
         .map_err(internal)?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(actor, "capability", &manifest.name, "set_workload", &err);
+        escalation::log_refusal(&state.pool, actor, "capability", &manifest.name, "set_workload", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),

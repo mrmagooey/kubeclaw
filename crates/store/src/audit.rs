@@ -96,6 +96,30 @@ pub fn build_list_authz_audit<'a>(
     q
 }
 
+/// The rows of a SET of principals (docs/specs/2026-12-05-v2-delegated-access.md D6, `GET /v1/delegated/audit`): the same filters,
+/// order and keyset as [`list_authz_audit`], with the restriction `a.principal = ANY(principals)` always applied (an empty set matches
+/// nothing; a NULL principal never matches). The set is never a caller-chosen filter.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_authz_audit_for(
+    pool: &PgPool,
+    principals: &[Uuid],
+    verdict: Option<&str>,
+    resource: Option<&str>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<Vec<AuditRow>> {
+    let mut q = sqlx::QueryBuilder::new(AUDIT_SELECT);
+    q.push(" AND a.principal = ANY(").push_bind(principals.to_vec()).push(")");
+    push_audit_filters(&mut q, None, verdict, resource, since, until);
+    if let Some(b) = before_id {
+        q.push(" AND a.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+    Ok(q.build_query_as().fetch_all(pool).await?)
+}
+
 const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a
@@ -225,6 +249,32 @@ pub async fn insert_audit_full(pool: impl sqlx::PgExecutor<'_>, a: &AuditInsert<
     Ok(())
 }
 
+/// The detail row of an admin RBAC mutation (docs/reviews/2026-12-06-rbac-review-triage.md F3): principal the operator, verb `admin`,
+/// verdict `allow`, via `admin`, `resource` naming the thing changed (`role:<name>`, `binding:<role>/<kind>/<subject>`, `group:<name>`,
+/// `user:<name>`, `identity:<provider>/<subject>`) and `reason` the change. Callers write it in the transaction of the change. Both texts
+/// are scrubbed and cut (`scrub_audit_text`): names can be OIDC-provisioned and a permission list is unbounded.
+pub async fn insert_admin_detail(
+    db: impl sqlx::PgExecutor<'_>,
+    actor: Uuid,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let (resource, reason) = (scrub_audit_text(resource, 512), scrub_audit_text(reason, 4000));
+    insert_audit(db, actor, "admin", &resource, "allow", &reason, Some("admin")).await
+}
+
+/// The deny row of a refused admin escalation attempt (F3): verb `admin`, verdict `deny`, via `admin`. Not transactional: the request
+/// is refused whether or not the row is written.
+pub async fn insert_admin_refusal(
+    db: impl sqlx::PgExecutor<'_>,
+    actor: Uuid,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let (resource, reason) = (scrub_audit_text(resource, 512), scrub_audit_text(reason, 4000));
+    insert_audit(db, actor, "admin", &resource, "deny", &reason, Some("admin")).await
+}
+
 /// `insert_audit_full` with no lineage; kept for the positional callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_audit_with_rationale(
@@ -242,6 +292,70 @@ pub async fn insert_audit_with_rationale(
         &AuditInsert { principal, verb, resource, verdict, reason, via, rationale, agent_run: None },
     )
     .await
+}
+
+/// D10 (docs/specs/2026-12-05-v2-delegated-access.md): the FIRST delivery of an approval's arguments to a delegate writes one
+/// `authz_audit` row (principal = the owner, verb `read`, resource `approval:<id>`, via `delegate:<uuid>`, reason naming the grant). Later
+/// calls for the same pair write nothing: the check and the insert run under one advisory lock keyed by the pair, so concurrent reads
+/// write one row, and the answer survives a restart. An error means the row may be missing, and the caller must not deliver.
+pub async fn insert_delegate_argument_read(
+    pool: &PgPool,
+    owner: Uuid,
+    delegate: Uuid,
+    approval_id: Uuid,
+    grant_id: Uuid,
+) -> anyhow::Result<bool> {
+    let (resource, via) = (format!("approval:{approval_id}"), format!("delegate:{delegate}"));
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("delegate_argument_read:{resource}:{via}"))
+        .execute(&mut *tx)
+        .await?;
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authz_audit WHERE resource = $1 AND verb = 'read' AND via = $2 AND principal = $3)",
+    )
+    .bind(&resource)
+    .bind(&via)
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if seen {
+        return Ok(false);
+    }
+    insert_audit(
+        &mut *tx,
+        owner,
+        "read",
+        &resource,
+        "allow",
+        &format!("delegate read the arguments of an approval (grant {grant_id})"),
+        Some(&via),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// O6: one row per `(target, grant)` for a delegate's read of `resource` (`delegated:<surface>`): principal the target, verb `read`,
+/// verdict `allow`, `via` `delegate:<uuid>`, reason naming the grant. One statement, so the rows of one request are written together
+/// or not at all. No rows for an empty `reads`.
+pub async fn insert_delegated_reads(pool: &PgPool, delegate: Uuid, resource: &str, reads: &[(Uuid, Uuid)]) -> anyhow::Result<()> {
+    if reads.is_empty() {
+        return Ok(());
+    }
+    let (targets, grants): (Vec<Uuid>, Vec<Uuid>) = reads.iter().copied().unzip();
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         SELECT t.target, 'read', $1, 'allow', 'delegated read (grant ' || t.grant_id::text || ')', $2, now() \
+         FROM unnest($3::uuid[], $4::uuid[]) AS t(target, grant_id)",
+    )
+    .bind(resource)
+    .bind(format!("delegate:{delegate}"))
+    .bind(&targets)
+    .bind(&grants)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// A failed or throttled `POST /authenticate` (forgejo #2). There is no

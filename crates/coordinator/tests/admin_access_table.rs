@@ -114,6 +114,21 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
         ("GET", "/v1/activity/turns"),
         ("GET", "/v1/activity/turns/:turn_id"),
         ("GET", "/v1/activity/events"),
+        ("GET", "/v1/access-grants"),
+        ("GET", "/v1/delegated/users"),
+        ("GET", "/v1/delegated/approvals"),
+        ("GET", "/v1/delegated/approvals/:id"),
+        ("GET", "/v1/delegated/approvals/events"),
+        ("POST", "/v1/delegated/approvals/:id/decision"),
+        ("GET", "/v1/delegated/activity/turns"),
+        ("GET", "/v1/delegated/activity/events"),
+        ("GET", "/v1/delegated/runs"),
+        ("GET", "/v1/delegated/runs/:id"),
+        ("GET", "/v1/delegated/audit"),
+        ("GET", "/admin/access-grants"),
+        ("POST", "/admin/access-grants"),
+        ("DELETE", "/admin/access-grants/:id"),
+        ("PUT", "/admin/users/:username/integration"),
     ] {
         assert!(seen.contains(&(m.to_string(), p)), "table lacks {m} {p}");
     }
@@ -262,6 +277,19 @@ const HANDLER_ENFORCED: &[Route] = &[
     ("GET", "/v1/activity/turns"),
     ("GET", "/v1/activity/turns/:turn_id"),
     ("GET", "/v1/activity/events"),
+    ("GET", "/v1/access-grants"),
+    ("GET", "/v1/usage"),
+    ("GET", "/v1/delegated/users"),
+    ("GET", "/v1/delegated/usage"),
+    ("GET", "/v1/delegated/approvals"),
+    ("GET", "/v1/delegated/approvals/:id"),
+    ("GET", "/v1/delegated/approvals/events"),
+    ("GET", "/v1/delegated/activity/turns"),
+    ("POST", "/v1/delegated/approvals/:id/decision"),
+    ("GET", "/v1/delegated/activity/events"),
+    ("GET", "/v1/delegated/runs"),
+    ("GET", "/v1/delegated/runs/:id"),
+    ("GET", "/v1/delegated/audit"),
 ];
 
 /// Any valid credential and nothing else.

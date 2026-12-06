@@ -150,6 +150,10 @@ async fn create_inner(
 ) -> anyhow::Result<CreateOutcome> {
     let key = generate();
     let secs = expires_in_secs.map(|s| s as f64);
+    // The user row is locked FOR SHARE first, which conflicts with `revoke_all_as`'s FOR UPDATE: a key is created before that revoke
+    // reads the user's keys (and is revoked by it) or after it committed.
+    let mut tx = pool.begin().await?;
+    sqlx::query(r#"SELECT 1 FROM "user" WHERE id = $1 FOR SHARE"#).bind(user_id).execute(&mut *tx).await?;
     let res: Result<ApiKeyRow, sqlx::Error> = sqlx::query_as(&format!(
         "INSERT INTO admin_api_key (user_id, name, key_hash, prefix, expires_at, approvals, tool_scope) \
          VALUES ($1, $2, $3, $4, CASE WHEN $5::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $5::float8) END, $6, $7) \
@@ -162,13 +166,16 @@ async fn create_inner(
     .bind(secs)
     .bind(approvals)
     .bind(tool_scope)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await;
     match res {
-        Ok(row) => Ok(CreateOutcome::Created {
-            row,
-            plaintext: key.plaintext,
-        }),
+        Ok(row) => {
+            tx.commit().await?;
+            Ok(CreateOutcome::Created {
+                row,
+                plaintext: key.plaintext,
+            })
+        }
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(CreateOutcome::NameTaken),
         Err(e) => Err(e.into()),
     }
@@ -225,6 +232,22 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<bo
     .execute(pool)
     .await?;
     Ok(r.rows_affected() > 0)
+}
+
+/// Revokes every unrevoked key of `user_id` in one transaction (O2) and writes the detail audit row (`user:<username>`, the number of
+/// keys revoked) in the same transaction. Returns the number revoked; revoking a user with none is `0`. The user row is locked FOR UPDATE
+/// first, so a key being created concurrently is either committed before the revoke reads the keys (and revoked) or created after it.
+pub async fn revoke_all_as(pool: &PgPool, user_id: Uuid, username: &str, actor: Uuid) -> anyhow::Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(r#"SELECT 1 FROM "user" WHERE id = $1 FOR UPDATE"#).bind(user_id).execute(&mut *tx).await?;
+    let n = sqlx::query("UPDATE admin_api_key SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), &format!("revoked {n} api keys of {username:?}")).await?;
+    tx.commit().await?;
+    Ok(n)
 }
 
 /// What a valid key authenticates as: its owning user and whether it carries the `approvals` flag.

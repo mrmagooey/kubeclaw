@@ -177,6 +177,7 @@ async fn a_pending_row_past_its_deadline_without_a_registry_entry_reads_expired(
             arguments_sha256: "0".repeat(64),
             rationale: None,
             expires_at: chrono::Utc::now() - chrono::Duration::seconds(2),
+            required_resources: None,
         },
     )
     .await
@@ -477,6 +478,7 @@ async fn anonymous_approvals_never_appear() {
             arguments_sha256: "0".repeat(64),
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+            required_resources: None,
         },
     )
     .await
@@ -509,6 +511,7 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
             arguments_sha256: "0".repeat(64),
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+            required_resources: None,
         },
     )
     .await
@@ -553,6 +556,7 @@ async fn list_pages_newest_first_with_a_cursor() {
                 arguments_sha256: "0".repeat(64),
                 rationale: None,
                 expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+                required_resources: None,
             },
         )
         .await

@@ -24,6 +24,7 @@ pub mod notice;
 pub mod presence;
 pub mod rationale;
 pub mod recovery;
+pub mod required;
 pub mod resume;
 pub mod resume_decide;
 pub mod read_message;
@@ -872,6 +873,30 @@ impl Drop for RunApprovalMetric {
     }
 }
 
+/// The row of a foreground approval, from the view the registry entry holds; `required` is the call's recorded `invoke` resources (O3).
+fn foreground_row(
+    ctx: &TurnContext,
+    view: &approval::ApprovalView,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    required: Option<Vec<String>>,
+) -> kubeclaw_store::approval_request::NewApproval {
+    kubeclaw_store::approval_request::NewApproval {
+        id: view.id,
+        principal: ctx.principal.0,
+        turn_id: ctx.turn_id.0.clone(),
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        tool: view.tool.clone(),
+        source: view.source.clone(),
+        reasons: view.reasons.clone(),
+        rewritten_by: view.rewritten_by.clone(),
+        arguments_sha256: view.arguments_sha256.clone(),
+        rationale: view.rationale.clone(),
+        expires_at,
+        required_resources: required,
+    }
+}
+
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `Proceed`, `Refused` (the
 /// model-visible refusal) or, for a background run's call, `Parked` (P6). Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
@@ -1015,6 +1040,7 @@ async fn approval_gate(
             rationale: rationale.map(str::to_string),
             // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
             expires_at: chrono::Utc::now(),
+            required_resources: required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty())),
         };
         // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
         metric.disarm();
@@ -1050,8 +1076,11 @@ async fn approval_gate(
     }
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    // O3: every resource this call needs, recorded on the registry entry and the row (never on the view, which clients see).
+    let required = required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty()));
     let mut view = approval::ApprovalView {
         announced: false,
+        decided_by: None,
         id: uuid::Uuid::new_v4(),
         principal: ctx.principal,
         state: approval::ApprovalState::Pending,
@@ -1077,7 +1106,7 @@ async fn approval_gate(
 
     // Spec 4.3 step 1: register an unpublished entry.
     let Ok(approval::Registered { code, mut rx, guard: _guard, expires_at, deadline }) =
-        registry.register(&slot, owner, view.clone(), canon.clone(), timeout)
+        registry.register_with(&slot, owner, view.clone(), canon.clone(), required.clone(), timeout)
     else {
         return refuse(Refusal::PromptFailed).await;
     };
@@ -1104,20 +1133,7 @@ async fn approval_gate(
 
     // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
     // resolves the row `cancelled` / `turn_cancelled`.
-    let row = kubeclaw_store::approval_request::NewApproval {
-        id,
-        principal: ctx.principal.0,
-        turn_id: ctx.turn_id.0.clone(),
-        channel_instance: ctx.channel_instance.clone(),
-        conversation_ref: ctx.conversation_ref.clone(),
-        tool: name.to_string(),
-        source: view.source.clone(),
-        reasons: view.reasons.clone(),
-        rewritten_by: view.rewritten_by.clone(),
-        arguments_sha256: view.arguments_sha256.clone(),
-        rationale: view.rationale.clone(),
-        expires_at,
-    };
+    let row = foreground_row(ctx, &view, expires_at, required);
     let approval_row::RowTask { inserted, resolve } =
         approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
     // A closed channel (the task died during the insert) is an insert failure too.
@@ -1168,20 +1184,17 @@ async fn approval_gate(
 
     // Step 6: send the resolution to the row task and await its result. The task announces `Resolved` and answers the ack
     // itself, so a turn dropped from here on cannot lose either.
+    let delegate = msg.as_ref().and_then(|m| m.surface.delegate().cloned());
     let (outcome, ack) = match msg {
         Some(mut m) => (outcome_of(Some(&m), &ctx.channel_instance), m.ack.take()),
         None => (outcome_of(None, &ctx.channel_instance), None),
     };
     let mut resolved_view = view;
-    metric.set(match outcome.state {
-        approval::ApprovalState::Approved => "approved",
-        approval::ApprovalState::Denied => "denied",
-        approval::ApprovalState::Expired => "expired",
-        _ => "cancelled",
-    });
+    metric.set(outcome_metric(outcome.state));
     resolved_view.state = outcome.state;
     resolved_view.resolution = Some(outcome.resolution);
     resolved_view.decided_at = Some(chrono::Utc::now());
+    resolved_view.decided_by = delegate.as_ref().map(approval::DelegateRef::label);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let sent = resolve
         .send(approval_row::RowResolution {
@@ -1189,6 +1202,7 @@ async fn approval_gate(
             resolution: outcome.resolution,
             audit_reason: outcome.audit_reason,
             via: outcome.via,
+            by: delegate.as_ref().map(approval::DelegateRef::decision),
             view: resolved_view.clone(),
             ack,
             done: done_tx,
@@ -1222,6 +1236,16 @@ async fn approval_gate(
     }
 }
 
+/// The `kubeclaw_tool_approvals` outcome label of a resolved gate.
+fn outcome_metric(state: approval::ApprovalState) -> &'static str {
+    match state {
+        approval::ApprovalState::Approved => "approved",
+        approval::ApprovalState::Denied => "denied",
+        approval::ApprovalState::Expired => "expired",
+        _ => "cancelled",
+    }
+}
+
 /// How a gate's wait ended, as the row task records it.
 #[derive(Debug, PartialEq, Eq)]
 struct Outcome {
@@ -1250,13 +1274,11 @@ fn outcome_of(msg: Option<&approval::DecisionMsg>, channel_instance: &str) -> Ou
         (Decision::Approve, _) => {
             Outcome { state: ApprovalState::Approved, resolution: m.surface.resolution(), audit_reason: "approved", via, refusal: None }
         }
-        (Decision::Deny, false) => Outcome {
-            state: ApprovalState::Denied,
-            resolution: m.surface.resolution(),
-            audit_reason: Refusal::Declined.reason(),
-            via,
-            refusal: Some(Refusal::Declined),
-        },
+        (Decision::Deny, false) => {
+            // D10: the owner's designated approver refused; the model is told so, without a name.
+            let r = if m.surface.delegate().is_some() { Refusal::DelegateDenied } else { Refusal::Declined };
+            Outcome { state: ApprovalState::Denied, resolution: m.surface.resolution(), audit_reason: r.reason(), via, refusal: Some(r) }
+        }
         (Decision::Deny, true) => Outcome {
             state: ApprovalState::Denied,
             resolution: Resolution::Admin,
@@ -2220,14 +2242,11 @@ async fn dispatch_sandbox(
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();
     if entry.network != crate::jobs::SandboxNetwork::None {
-        let mut declared: Vec<&String> = entry.credentials.iter().collect();
-        declared.sort();
-        declared.dedup();
         let mut denied: Vec<&str> = Vec::new();
-        for credential_id in declared {
+        for credential_id in required::declared_credentials(&entry.credentials) {
             match authorize_credential(deps.policy.as_ref(), ctx, credential_id).await {
                 Ok(true) => {}
-                Ok(false) => denied.push(credential_id.as_str()),
+                Ok(false) => denied.push(credential_id),
                 Err(e) => {
                     sandbox::record(&entry.name, "refused");
                     return Err(e);
@@ -2382,12 +2401,9 @@ async fn dispatch_external_tool_call(
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
             let mut denied_credentials: Vec<&str> = Vec::new();
-            let mut declared: Vec<&String> = manifest.credentials.iter().collect();
-            declared.sort();
-            declared.dedup(); // a duplicated id must not double-audit
-            for credential_id in declared {
+            for credential_id in required::declared_credentials(&manifest.credentials) {
                 if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
-                    denied_credentials.push(credential_id.as_str());
+                    denied_credentials.push(credential_id);
                 }
             }
             if !denied_credentials.is_empty() {
@@ -3534,10 +3550,8 @@ async fn capability_user_credentials_coded(
             )),
         )
     };
-    let mut declared: Vec<String> = capability.user_credentials.clone();
-    declared.sort();
-    declared.dedup(); // a duplicated name must not double-audit or double-resolve
-                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+    let declared: Vec<String> = required::declared_credentials(&capability.user_credentials).into_iter().map(str::to_string).collect();
+    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {
@@ -5874,6 +5888,7 @@ mod claims_site_tests {
                 arguments_sha256: "0".repeat(64),
                 rationale: None,
                 expires_at: chrono::Utc::now(),
+                required_resources: None,
             },
             tool_use_id: tool_use_id.into(),
             canonical_args: "{}".into(),
@@ -6831,6 +6846,20 @@ mod tests {
     }
 
     #[test]
+    fn a_delegates_decision_is_recorded_as_delegate_and_denies_as_the_designated_approver() {
+        use approval::{ApprovalState as S, Decision as D, DelegateRef, Refusal as R, Resolution as Res, Surface};
+        let by = DelegateRef { id: kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(3)), username: "bob".into(), grant_id: uuid::Uuid::from_u128(4) };
+        let via = format!("delegate:{}", uuid::Uuid::from_u128(3));
+        let ok = outcome_of(Some(&msg(D::Approve, false, Surface::Delegate(by.clone()))), "chan-1");
+        assert_eq!((ok.state, ok.resolution, ok.audit_reason, ok.refusal, ok.via.as_str()), (S::Approved, Res::Delegate, "approved", None, via.as_str()));
+        let no = outcome_of(Some(&msg(D::Deny, false, Surface::Delegate(by))), "chan-1");
+        assert_eq!(
+            (no.state, no.resolution, no.audit_reason, no.refusal, no.via.as_str()),
+            (S::Denied, Res::Delegate, "delegate_denied", Some(R::DelegateDenied), via.as_str())
+        );
+    }
+
+    #[test]
     fn outcome_of_maps_every_way_a_wait_ends() {
         use approval::{ApprovalState as S, Decision as D, Refusal as R, Resolution as Res, Surface};
         let o = |m: Option<approval::DecisionMsg>| outcome_of(m.as_ref(), "chan-1");
@@ -7006,6 +7035,7 @@ mod parked_call_debug_tests {
                 arguments_sha256: "ab".repeat(32),
                 rationale: None,
                 expires_at: chrono::Utc::now(),
+                required_resources: None,
             },
             tool_use_id: "tu".into(),
             canonical_args: "{\"to\":\"SECRET-ARG\"}".into(),

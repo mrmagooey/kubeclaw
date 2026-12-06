@@ -48,6 +48,9 @@ pub enum Surface {
     /// store never uses this; it exists so the template is complete for the renderer.
     Conversation,
     Operator,
+    /// A delegate of the owner decided (docs/specs/2026-12-05-v2-delegated-access.md D10); the stored text never names the delegate (the notice may sit in a shared conversation and outlives the
+    /// delegate's erasure); the owner learns who decided from `decided_by` on the approval object.
+    Delegate,
     Expiry,
     TaskEnded,
 }
@@ -58,6 +61,7 @@ impl Surface {
             Surface::ApprovalUi => "in the approval UI",
             Surface::Conversation => "in this conversation",
             Surface::Operator => "by an operator",
+            Surface::Delegate => "by an approver",
             Surface::Expiry => "on expiry",
             Surface::TaskEnded => "because the task ended",
         }
@@ -175,7 +179,8 @@ pub(crate) async fn settle_resolved(
     sqlx::query(
         "INSERT INTO approval_notice (approval_id, kind, principal, channel_instance, conversation_ref, text) \
          SELECT id, 'resolved', principal, channel_instance, conversation_ref, \
-                'kubeclaw: The request to call `' || tool || '` was ' || state || ' (' || $2 || ').' \
+                'kubeclaw: The request to call `' || tool || '` was ' || state || ' (' || \
+                $2 || ').' \
          FROM approval_request WHERE id = ANY($1) AND announced_at IS NOT NULL \
          ON CONFLICT (approval_id, kind) DO NOTHING",
     )
@@ -437,6 +442,10 @@ mod tests {
             "kubeclaw: The request to call `mail__send` was cancelled (because the task ended)."
         );
         assert!(n("approved", Surface::Conversation).ends_with("(in this conversation)."));
+        assert_eq!(
+            n("approved", Surface::Delegate),
+            "kubeclaw: The request to call `mail__send` was approved (by an approver)."
+        );
     }
 
     #[test]

@@ -364,7 +364,7 @@ pub fn list_item(run: &ApiRun) -> Value {
 }
 
 /// The full view `V`: a terminal run carries its result (the task's text, else the preview, else `null`/`null`).
-async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError> {
+pub(crate) async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError> {
     let r = &run.row;
     let mut v = base_view(run);
     v.insert("approvals".into(), json!(r.approvals));

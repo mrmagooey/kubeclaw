@@ -61,9 +61,10 @@ fn log_role_put(
 
 /// A9: the escalation guard. `permissions` is the DESIRED (post-write)
 /// permission set -- `dominates` is checked against what the role WOULD
-/// grant, not what it grants today, since a PUT can both widen and narrow
-/// in the same call. The guard runs (and can refuse with 403) before
-/// `rbac::put_role` is ever called, so a refused PUT never touches the row.
+/// grant. The guard runs (and can refuse with 403) before
+/// `rbac::put_role_as` is ever called, so a refused PUT never touches the row.
+/// F5: the role's CURRENT set must be dominated as well, checked inside
+/// `rbac::put_role_as` under the role lock before any write.
 pub async fn put_role_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
@@ -135,14 +136,20 @@ pub async fn put_role_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let target = escalation::to_permission_set(&permissions);
     if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
-        escalation::log_refusal(principal, "role", &name, "put", &err);
+        escalation::log_refusal(&state.pool, principal, "role", &name, "put", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::put_role(&state.pool, &name, &permissions).await {
+    // F5 (docs/reviews/2026-12-06-rbac-review-triage.md): the CURRENT set must be dominated too (checked by the store under the role
+    // lock), or a narrow roles admin could empty a role that outranks them.
+    let check_old = move |old: &[Permission]| match escalation::not_dominated(&actor_grants, &escalation::to_permission_set(old)) {
+        Some(err) => Err(err.into()),
+        None => Ok(()),
+    };
+    match rbac::put_role_as(&state.pool, &name, &permissions, check_old, Some(principal.0)).await {
         Ok(outcome) => {
             let status = match outcome {
                 RolePutOutcome::Created => StatusCode::CREATED,
@@ -154,6 +161,11 @@ pub async fn put_role_route(
                 .map_err(|_| AdminError::internal())?
                 .ok_or_else(AdminError::internal)?;
             Ok((status, Json(stored.into())))
+        }
+        Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
+            let err = e.downcast_ref::<NotDominated>().unwrap();
+            escalation::log_refusal(&state.pool, principal, "role", &name, "put", err).await;
+            Err(AdminError::forbidden_because("escalation_refused", err.to_string()))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
             "protected_role",
@@ -261,14 +273,14 @@ pub async fn delete_role_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    let result = rbac::delete_role(&state.pool, &name, move |permissions| {
+    let check = move |permissions: &[Permission]| {
         let target = escalation::to_permission_set(permissions);
         if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
             return Err(err.into());
         }
         Ok(())
-    })
-    .await;
+    };
+    let result = rbac::delete_role_as(&state.pool, &name, check, Some(principal.0)).await;
 
     match result {
         Ok(true) => {
@@ -278,7 +290,7 @@ pub async fn delete_role_route(
         Ok(false) => Err(AdminError::not_found(format!("no role named `{name}`"))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
-            escalation::log_refusal(principal, "role", &name, "delete", err);
+            escalation::log_refusal(&state.pool, principal, "role", &name, "delete", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),

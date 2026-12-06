@@ -449,7 +449,15 @@ mod tests {
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
+            ("mod.rs", ".merge(access_grant_routes::routes())", 1),
+            ("mod.rs", ".merge(delegated_api::routes())", 1),
+            ("mod.rs", ".merge(delegated_approvals::routes())", 1),
+            ("mod.rs", ".merge(delegated_activity::routes())", 1),
+            ("mod.rs", ".merge(delegated_runs::routes())", 1),
+            ("mod.rs", ".merge(delegated_audit::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
+            ("mod.rs", ".merge(delegated_approvals::stream_routes())", 1),
+            ("mod.rs", ".merge(delegated_activity::stream_routes())", 1),
             ("mod.rs", ".merge(audit_export::stream_routes())", 1),
             ("mod.rs", ".merge(streams)", 1),
             ("mod.rs", ".merge(crate::net::healthz_router(health))", 1),
@@ -584,6 +592,7 @@ mod tests {
                 ("mod.rs", "authenticated_principal_with_kind"),
                 ("approval_api.rs", "approver"),
                 ("activity_api.rs", "reader"),
+                ("delegated_stream.rs", "session_check"),
             ]),
             "update this list AND HANDLER_ENFORCED in tests/admin_access_table.rs"
         );

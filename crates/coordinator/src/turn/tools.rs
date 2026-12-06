@@ -345,6 +345,23 @@ pub async fn authorize_capability(
     authorize_capability_in_run(policy, ctx.principal, &ctx.channel_instance, capability_name, ctx.agent_run()).await
 }
 
+/// The resource strings every `authorize_*` check below decides, and `required::required_resources` lists (one place for each name).
+pub fn tool_resource(name: &str) -> String {
+    format!("tool:{name}")
+}
+pub fn agent_resource(profile: &str) -> String {
+    format!("agent:{profile}")
+}
+pub fn sandbox_resource(name: &str) -> String {
+    format!("sandbox:{name}")
+}
+pub fn credential_resource(id: &str) -> String {
+    format!("credential:{id}")
+}
+pub fn volume_resource(class: &str) -> String {
+    format!("volume:{class}")
+}
+
 /// `capability:<c>/<raw_tool>` when `raw_tool` matches `^[a-z0-9_-]+$` (`kubeclaw_store::rbac::safe_tool_name`, G5), else
 /// `capability:<c>` (G9). `raw_tool` is the name the capability lists, never the qualified `<c>__<tool>` (G10).
 pub fn capability_tool_resource(capability: &str, raw_tool: &str) -> String {
@@ -385,13 +402,13 @@ pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profi
 /// `sandbox:<name>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-sandbox-exec.md S3). The listing
 /// asks once per sandbox, a call asks again with the model's rationale; there is no `tool:` resource for `kubeclaw/sandbox_exec`.
 pub async fn authorize_sandbox(policy: &dyn PolicyEngine, ctx: &TurnContext, sandbox: &str, rationale: Option<&str>) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("sandbox:{sandbox}"), rationale, ctx.agent_run(), None).await
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, sandbox_resource(sandbox), rationale, ctx.agent_run(), None).await
 }
 
 /// `volume:<class>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-managed-volumes.md V5).
 /// `tool:*` and `sandbox:*` never match it (resources are `kind:name`, and `*` does not cross kinds).
 pub async fn authorize_volume(policy: &dyn PolicyEngine, ctx: &TurnContext, class: &str, rationale: Option<&str>) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("volume:{class}"), rationale, ctx.agent_run(), None).await
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, volume_resource(class), rationale, ctx.agent_run(), None).await
 }
 
 /// `authorize_tool` with an optional `via` (`capability:<name>`) for a call made by a capability on the turn's behalf: set on the request
@@ -403,12 +420,12 @@ pub async fn authorize_tool_via(
     rationale: Option<&str>,
     via: Option<&str>,
 ) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("tool:{tool_name}"), rationale, ctx.agent_run(), via).await
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, tool_resource(tool_name), rationale, ctx.agent_run(), via).await
 }
 
 /// `authorize_agent` with an optional `via` (see `authorize_tool_via`).
 pub async fn authorize_agent_via(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str, via: Option<&str>) -> anyhow::Result<bool> {
-    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("agent:{profile}"), None, ctx.agent_run(), via).await
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, agent_resource(profile), None, ctx.agent_run(), via).await
 }
 
 /// D0 (docs/specs/2026-10-02-v2-capability-composition.md §5, arch §5.4):
@@ -426,7 +443,7 @@ pub async fn authorize_credential(
         policy,
         ctx.principal,
         &ctx.channel_instance,
-        format!("credential:{credential_id}"),
+        credential_resource(credential_id),
         None,
         ctx.agent_run(),
     )
