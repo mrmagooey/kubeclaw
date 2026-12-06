@@ -603,14 +603,14 @@ async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_on
         )
         .await
         .0,
-        201
+        200
     );
     assert_eq!(e.epoch("docs_index").await, Some(1));
     assert_eq!(
         e.post("/admin/registry/capabilities/docs_index/service-token")
             .await
             .0,
-        200
+        201
     );
     // An unknown capability is still a 404 (not a 409).
     assert_eq!(
