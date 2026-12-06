@@ -20,6 +20,7 @@ use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
 use super::timefmt;
+use super::userref::{actor_user, UserRefs};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{Page};
 use super::access::Authed;
@@ -134,7 +135,7 @@ pub async fn put_secret_route(
     AdminPath(name): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<PutSecretRequest>,
-) -> Result<Json<SharedSecretView>, AdminError> {
+) -> Result<(StatusCode, Json<SharedSecretView>), AdminError> {
     if let Some(msg) = secret_name_error(&name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
@@ -186,15 +187,20 @@ pub async fn put_secret_route(
         &format!("put version={version_i}"),
     )
     .await;
-    Ok(Json(SharedSecretView {
-        kind: "shared",
-        name,
-        mode: "managed",
-        external_ref: None,
-        version: version_i,
-        updated_at: timefmt::rfc3339(updated_at),
-        updated_by: format!("admin:{}", principal.0),
-    }))
+    // `201` when the name is new, `200` when a managed value was replaced (a PUT is a create-or-replace).
+    let status = if existing.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((
+        status,
+        Json(SharedSecretView {
+            kind: "shared",
+            name,
+            mode: "managed",
+            external_ref: None,
+            version: version_i,
+            updated_at: timefmt::rfc3339(updated_at),
+            updated_by: UserRefs::load(&state.pool, vec![principal.0]).await?.get(principal.0),
+        }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -255,7 +261,7 @@ pub async fn register_secret_route(
             external_ref: Some(body.external_ref),
             version,
             updated_at: timefmt::rfc3339(chrono::Utc::now()),
-            updated_by: format!("admin:{}", principal.0),
+            updated_by: UserRefs::load(&state.pool, vec![principal.0]).await?.get(principal.0),
         }),
     ))
 }
@@ -321,14 +327,17 @@ pub(crate) struct SharedSecretView {
     external_ref: Option<String>,
     version: i64,
     updated_at: String,
-    updated_by: String,
+    /// The user reference of the operator who wrote it, or `null` when the writer is not a user.
+    updated_by: serde_json::Value,
 }
 
 #[derive(Serialize)]
 pub(crate) struct UserSecretCount {
     kind: &'static str,
-    user_id: Uuid,
-    username: Option<String>,
+    /// The user reference of the owner.
+    user: serde_json::Value,
+    #[serde(skip)]
+    owner: Uuid,
     count: usize,
 }
 
@@ -344,7 +353,7 @@ impl SecretEntry {
     fn key(&self) -> Vec<String> {
         match self {
             SecretEntry::Shared(s) => vec!["shared".into(), s.name.clone()],
-            SecretEntry::PerUser(u) => vec!["user".into(), u.user_id.to_string()],
+            SecretEntry::PerUser(u) => vec!["user".into(), u.owner.to_string()],
         }
     }
 }
@@ -361,10 +370,11 @@ pub async fn get_secret_route(
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
         .ok_or_else(|| AdminError::not_found("no such secret"))?;
-    Ok(Json(shared_view(row)))
+    let users = UserRefs::load(&state.pool, actor_user(&row.updated_by).into_iter().collect()).await?;
+    Ok(Json(shared_view(row, &users)))
 }
 
-fn shared_view(row: SecretMetaRow) -> SharedSecretView {
+fn shared_view(row: SecretMetaRow, users: &UserRefs) -> SharedSecretView {
     SharedSecretView {
         kind: "shared",
         name: row.key,
@@ -375,7 +385,7 @@ fn shared_view(row: SecretMetaRow) -> SharedSecretView {
         external_ref: row.external_ref,
         version: row.version,
         updated_at: timefmt::rfc3339(row.updated_at),
-        updated_by: row.updated_by,
+        updated_by: users.actor(Some(&row.updated_by)),
     }
 }
 
@@ -434,35 +444,27 @@ pub async fn list_secrets_route(
     let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
     for row in rows {
         match row.owner_user_id {
-            None if kind != KindFilter::PerUser => shared.push(shared_view(row)),
+            None if kind != KindFilter::PerUser => shared.push(row),
             None => {}
             Some(_) if kind == KindFilter::Shared => {}
             Some(owner) => *counts.entry(owner).or_default() += 1,
         }
     }
-    let owners: Vec<Uuid> = counts.keys().copied().collect();
-    let names: Vec<(Uuid, String)> =
-        kubeclaw_store::rbac::usernames_by_ids(&state.pool, &owners)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "admin secret list: reading user names failed");
-                AdminError::internal()
-            })?;
+    let mut ids: Vec<Uuid> = counts.keys().copied().collect();
+    ids.extend(shared.iter().filter_map(|r| actor_user(&r.updated_by)));
+    let users = UserRefs::load(&state.pool, ids).await?;
     let per_user = counts
         .into_iter()
         .map(|(owner, count)| UserSecretCount {
             kind: "per_user",
-            user_id: owner,
-            username: names
-                .iter()
-                .find(|(id, _)| *id == owner)
-                .map(|(_, u)| u.clone()),
+            user: users.get(owner),
+            owner,
             count,
         })
         .collect::<Vec<_>>();
     let entries: Vec<SecretEntry> = shared
         .into_iter()
-        .map(SecretEntry::Shared)
+        .map(|r| SecretEntry::Shared(shared_view(r, &users)))
         .chain(per_user.into_iter().map(SecretEntry::PerUser))
         .collect();
     Ok(Json(Page::from_all(entries, &page, SecretEntry::key)))

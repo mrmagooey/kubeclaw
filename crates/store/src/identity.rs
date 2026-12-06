@@ -1148,7 +1148,9 @@ pub async fn delete_group_as(pool: &PgPool, name: &str, actor: Option<uuid::Uuid
 /// (`SOURCE_LOCAL` or `oidc_source(issuer)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMemberRow {
+    pub user_id: uuid::Uuid,
     pub username: String,
+    pub integration: bool,
     pub source: String,
 }
 
@@ -1168,8 +1170,8 @@ pub async fn get_group_members(
         return Ok(None);
     };
 
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT u.username, gm.source FROM group_member gm
+    let rows: Vec<(uuid::Uuid, String, bool, String)> = sqlx::query_as(
+        r#"SELECT u.id, u.username, u.integration, gm.source FROM group_member gm
            JOIN "user" u ON u.id = gm.user_id
            WHERE gm.group_id = $1 ORDER BY u.username"#,
     )
@@ -1178,7 +1180,7 @@ pub async fn get_group_members(
     .await?;
     Ok(Some(
         rows.into_iter()
-            .map(|(username, source)| GroupMemberRow { username, source })
+            .map(|(user_id, username, integration, source)| GroupMemberRow { user_id, username, integration, source })
             .collect(),
     ))
 }
@@ -1200,8 +1202,8 @@ pub async fn get_group_members_page(
         return Ok(None);
     };
     let (username, source) = after.unzip();
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        r#"SELECT u.username, gm.source FROM group_member gm
+    let rows: Vec<(uuid::Uuid, String, bool, String)> = sqlx::query_as(
+        r#"SELECT u.id, u.username, u.integration, gm.source FROM group_member gm
            JOIN "user" u ON u.id = gm.user_id
            WHERE gm.group_id = $1
              AND ($2::text IS NULL OR (u.username, gm.source) > ($2, $3))
@@ -1215,7 +1217,7 @@ pub async fn get_group_members_page(
     .await?;
     Ok(Some(
         rows.into_iter()
-            .map(|(username, source)| GroupMemberRow { username, source })
+            .map(|(user_id, username, integration, source)| GroupMemberRow { user_id, username, integration, source })
             .collect(),
     ))
 }

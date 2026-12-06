@@ -342,6 +342,9 @@ pub struct ConversationAdminRow {
     pub instance: String,
     pub conversation_ref: String,
     pub owner_username: Option<String>,
+    /// The owner's id and `integration` flag (the user reference of the admin API); `None` for an unowned conversation.
+    pub owner_principal: Option<uuid::Uuid>,
+    pub owner_integration: Option<bool>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// `conversation.retention_hold` (migration 0094): conversation retention skips a held conversation.
     pub retention_hold: bool,
@@ -354,8 +357,8 @@ pub enum OwnerFilter {
     User(uuid::Uuid),
 }
 
-type AdminItemTuple = (String, String, Option<String>, chrono::DateTime<chrono::Utc>, bool);
-type AdminRowTuple = (uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>, bool);
+type AdminItemTuple = (String, String, Option<String>, Option<uuid::Uuid>, Option<bool>, chrono::DateTime<chrono::Utc>, bool);
+type AdminRowTuple = (uuid::Uuid, String, String, Option<String>, Option<uuid::Uuid>, Option<bool>, chrono::DateTime<chrono::Utc>, bool);
 
 /// Admin listing ordered `(created_at, id)` ascending; keyset-paged by `after`. Returns up to `limit` rows.
 pub async fn list_conversations(
@@ -372,7 +375,7 @@ pub async fn list_conversations(
         OwnerFilter::User(u) => (Some(false), Some(*u)),
     };
     let rows: Vec<AdminRowTuple> = sqlx::query_as(
-        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at, c.retention_hold
+        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.owner_principal, u.integration, c.created_at, c.retention_hold
            FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
            WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
              AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
@@ -392,11 +395,13 @@ pub async fn list_conversations(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, instance, conversation_ref, owner_username, created_at, retention_hold)| ConversationAdminRow {
+        .map(|(id, instance, conversation_ref, owner_username, owner_principal, owner_integration, created_at, retention_hold)| ConversationAdminRow {
             id,
             instance,
             conversation_ref,
             owner_username,
+            owner_principal,
+            owner_integration,
             created_at,
             retention_hold,
         })
@@ -409,7 +414,7 @@ pub async fn get_conversation_admin(
     id: uuid::Uuid,
 ) -> anyhow::Result<Option<ConversationAdminRow>> {
     let row: Option<AdminItemTuple> = sqlx::query_as(
-        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.created_at, c.retention_hold
+        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.owner_principal, u.integration, c.created_at, c.retention_hold
            FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
            WHERE c.id = $1"#,
     )
@@ -417,11 +422,13 @@ pub async fn get_conversation_admin(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(instance, conversation_ref, owner_username, created_at, retention_hold)| ConversationAdminRow {
+        |(instance, conversation_ref, owner_username, owner_principal, owner_integration, created_at, retention_hold)| ConversationAdminRow {
             id,
             instance,
             conversation_ref,
             owner_username,
+            owner_principal,
+            owner_integration,
             created_at,
             retention_hold,
         },

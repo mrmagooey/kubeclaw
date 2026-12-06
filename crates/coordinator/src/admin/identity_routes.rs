@@ -29,13 +29,30 @@ pub(crate) struct ListIdentitiesQuery {
 }
 strict_page!(ListIdentitiesQuery);
 
+/// One identity link as the admin API shows it: the store entry with its user as a reference (`user`), not `user_id` + `username`.
+pub(crate) fn identity_json(e: &RelinkEntry, users: &super::userref::UserRefs) -> serde_json::Value {
+    json!({
+        "user": users.get(e.user_id),
+        "provider": e.provider,
+        "subject": e.subject,
+        "fingerprint_pinned": e.fingerprint_pinned,
+        "needs_relink": e.needs_relink,
+    })
+}
+
+/// The identity of one entry, as [`identity_json`] renders it (one user lookup).
+pub(crate) async fn identity_view(state: &AdminState, e: &RelinkEntry) -> Result<serde_json::Value, AdminError> {
+    let users = super::userref::UserRefs::load(&state.pool, vec![e.user_id]).await?;
+    Ok(identity_json(e, &users))
+}
+
 /// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `channel_instance=<id>` are optional
 /// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
     StrictQuery(q): StrictQuery<ListIdentitiesQuery>,
-) -> Result<Json<Page<RelinkEntry>>, AdminError> {
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let page = q.page().resolve()?;
     let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
     let provider = q.channel_instance.map(|i| format!("channel:{i}"));
@@ -51,9 +68,9 @@ pub async fn list_identities_route(
         tracing::error!(error = %e, "listing identities failed");
         AdminError::internal()
     })?;
-    Ok(Json(Page::from_probe(rows, page.limit, |r| {
-        vec![r.provider.clone(), r.subject.clone()]
-    })))
+    let page = Page::from_probe(rows, page.limit, |r| vec![r.provider.clone(), r.subject.clone()]);
+    let users = super::userref::UserRefs::load(&state.pool, page.items.iter().map(|e| e.user_id).collect()).await?;
+    Ok(Json(page.map(|e| identity_json(&e, &users))))
 }
 
 /// `GET /admin/identities/:provider/:subject`: one identity link (both segments percent-encoded). 404 when unlinked.
@@ -62,12 +79,12 @@ pub async fn get_identity_route(
     _: Authed,
     AdminPath((provider, subject)): AdminPath<(String, String)>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<RelinkEntry>, AdminError> {
-    identity::get_identity(&state.pool, &provider, &subject)
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let entry = identity::get_identity(&state.pool, &provider, &subject)
         .await
         .map_err(|_| AdminError::internal())?
-        .map(Json)
-        .ok_or_else(|| AdminError::not_found("no such identity link"))
+        .ok_or_else(|| AdminError::not_found("no such identity link"))?;
+    Ok(Json(identity_view(&state, &entry).await?))
 }
 
 #[derive(Deserialize)]

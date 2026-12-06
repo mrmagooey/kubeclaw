@@ -968,7 +968,7 @@ async fn link_identity_route(
     Authed { principal, .. }: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(req): StrictJson<LinkIdentityRequest>,
-) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), AdminError> {
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
     // UnknownUsername -> 404 mapping below, unchanged) BEFORE linking:
@@ -1039,7 +1039,7 @@ async fn link_identity_route(
                         .await
                         .map_err(|_| AdminError::internal())?
                         .ok_or_else(AdminError::internal)?;
-                    Ok((StatusCode::CREATED, Json(entry)))
+                    Ok((StatusCode::CREATED, Json(identity_routes::identity_view(&state, &entry).await?)))
                 }
                 identity::LinkOutcome::AlreadyLinked => Err(AdminError::conflict(
                     "already_linked",

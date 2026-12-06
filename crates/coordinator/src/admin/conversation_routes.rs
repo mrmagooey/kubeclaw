@@ -94,12 +94,21 @@ pub async fn get_conversation_route(
     Ok(Json(conversation_json(&row)))
 }
 
+/// The conversation as it is now (the answer of the two `PUT`s that change one of its fields).
+async fn current(state: &AdminState, id: uuid::Uuid) -> Result<Json<serde_json::Value>, AdminError> {
+    let row = conversation::get_conversation_admin(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| AdminError::not_found("no such conversation").with_field("id"))?;
+    Ok(Json(conversation_json(&row)))
+}
+
 fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Value {
     serde_json::json!({
         "id": r.id.to_string(),
-        "instance": r.instance,
+        "channel_instance": r.instance,
         "ref": r.conversation_ref,
-        "owner": r.owner_username,
+        "user": super::userref::joined(r.owner_principal, r.owner_username.as_deref(), r.owner_integration),
         "created_at": super::timefmt::rfc3339(r.created_at),
         "retention_hold": r.retention_hold,
     })
@@ -177,7 +186,7 @@ pub async fn set_conversation_hold_route(
             if outcome == SetHold::Changed {
                 tracing::info!(admin = %principal.0, conversation_id = %id, hold = body.hold, "admin conversation retention hold changed");
             }
-            Ok(Json(serde_json::json!({ "id": id.to_string(), "retention_hold": body.hold })))
+            current(&state, id).await
         }
     }
 }
@@ -194,7 +203,7 @@ pub async fn set_conversation_owner_route(
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<SetOwnerBody>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<serde_json::Value>, AdminError> {
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =
         kubeclaw_store::rbac::user_id_kind_status_by_username(&state.pool, &body.username)
@@ -218,7 +227,7 @@ pub async fn set_conversation_owner_route(
         .await
         .map_err(internal)?
     {
-        SetOwner::Set => Ok(StatusCode::NO_CONTENT),
+        SetOwner::Set => current(&state, id).await,
         SetOwner::AlreadyOwned => Err(AdminError::conflict(
             "conversation_already_owned",
             "the conversation already has an owner",

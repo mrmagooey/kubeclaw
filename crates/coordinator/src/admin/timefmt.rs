@@ -63,9 +63,6 @@ pub(crate) mod ser {
     }
 }
 
-/// The instant keys of the run and tool-call views (shared with the owner routes, whose serialization keeps its old precision until
-/// cycle D).
-pub(crate) const RUN_INSTANTS: &[&str] = &["created_at", "started_at", "ended_at", "deadline_at"];
 /// The instant keys of an approval view.
 pub(crate) const APPROVAL_INSTANTS: &[&str] = &["created_at", "expires_at", "decided_at"];
 /// The instant keys of a user resource.

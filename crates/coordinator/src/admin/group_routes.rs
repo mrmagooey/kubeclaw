@@ -174,15 +174,20 @@ pub async fn delete_group_route(
 
 #[derive(Serialize)]
 pub(crate) struct GroupMemberResponse {
-    username: String,
+    /// The member, as a user reference.
+    user: serde_json::Value,
     source: String,
+    /// The paging key (`username`, `source`); not part of the object.
+    #[serde(skip)]
+    username: String,
 }
 
 impl From<identity::GroupMemberRow> for GroupMemberResponse {
     fn from(m: identity::GroupMemberRow) -> Self {
         GroupMemberResponse {
-            username: m.username,
+            user: super::userref::reference(m.user_id, &m.username, m.integration),
             source: m.source,
+            username: m.username,
         }
     }
 }
@@ -228,7 +233,14 @@ pub async fn add_group_member_route(
         .await
         .map_err(|_| AdminError::internal())?;
 
+    let target = kubeclaw_store::rbac::user_row_by_username(&state.pool, &username)
+        .await
+        .map_err(|_| AdminError::internal())?;
     let member = GroupMemberResponse {
+        user: match &target {
+            Some((id, name, _, _, _, integration)) => super::userref::reference(*id, name, *integration),
+            None => serde_json::Value::Null,
+        },
         username: username.clone(),
         source: "local".to_string(),
     };
