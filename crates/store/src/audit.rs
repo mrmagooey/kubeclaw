@@ -125,7 +125,7 @@ pub async fn list_authz_audit_for(
 const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, u.integration AS principal_integration, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a
-           LEFT JOIN "user" u ON u.id = a.principal
+           LEFT JOIN "user" u ON u.id = a.principal AND u.erased_at IS NULL
            WHERE TRUE"#;
 
 /// The filters shared by the list route and the export: `since` is `created_at >=`, `until` is `created_at <`.

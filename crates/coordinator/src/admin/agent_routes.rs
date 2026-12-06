@@ -67,15 +67,33 @@ fn run_summary(r: &RunRow, deadline_at: Option<chrono::DateTime<chrono::Utc>>, u
     ] {
         m.insert(k.to_string(), v);
     }
+    if super::run_view::kind(r) == "tool_call" {
+        restrict_tool_call(&mut m, r);
+    }
     Value::Object(m)
+}
+
+/// The operator's view of a direct tool call (programme spec, review fix D3-1): the tool's NAME only. The arguments (inside the task
+/// text) and the tool's output (the result preview, the result, attachments) are the owner's alone, as on the owner's and the delegate's
+/// views; a restricted view omits the keys it withholds. The same rule is applied to the task of such a run in `task_routes`.
+const TOOL_CALL_WITHHELD: &[&str] = &["task", "result_preview", "result", "attachments"];
+
+fn restrict_tool_call(m: &mut serde_json::Map<String, Value>, r: &RunRow) {
+    for k in TOOL_CALL_WITHHELD {
+        m.remove(*k);
+    }
+    let tool = crate::llm::direct::parse_direct_task(&r.task_text).map(|(t, _)| t);
+    m.insert("tool".to_string(), json!(tool));
 }
 
 fn run_full(r: &RunRow, deadline_at: Option<chrono::DateTime<chrono::Utc>>, user: &Value, pending_approval_id: Option<Uuid>) -> Value {
     let mut v = run_summary(r, deadline_at, user);
     v["profile_snapshot"] = r.profile_snapshot.clone();
     v["effective_tools"] = r.effective_tools.clone();
-    v["task"] = Value::String(r.task_text.clone());
-    v["attachments"] = r.attachments.clone();
+    if super::run_view::kind(r) != "tool_call" {
+        v["task"] = Value::String(r.task_text.clone());
+        v["attachments"] = r.attachments.clone();
+    }
     v["owner_instance"] = serde_json::json!(r.owner_instance);
     v["lease_until"] = timefmt::value(r.lease_until);
     // Counts only (T11): no transcript content is ever shown.
@@ -303,17 +321,28 @@ async fn full_view(state: &AdminState, run: &RunRow) -> Result<Value, AdminError
     Ok(run_full(run, deadlines.get(&run.id).copied(), &users.get(run.principal), pending))
 }
 
+/// [`full_view`] after a state change took effect: every lookup that fails falls back (unresolved user, no pending approval, no
+/// deadline) instead of turning the success into an error.
+async fn full_view_after_effect(state: &AdminState, run: &RunRow) -> Value {
+    let pending = agent_run::pending_approval_id(&state.pool, run.id).await.ok().flatten();
+    let users = UserRefs::load_after_effect(&state.pool, vec![run.principal]).await;
+    let deadlines = deadlines_of(state, std::slice::from_ref(run)).await.unwrap_or_default();
+    run_full(run, deadlines.get(&run.id).copied(), &users.get(run.principal), pending)
+}
+
 /// `POST /admin/agent-runs/:id/cancel`: the operator's cancel, with the semantics of the owner's `POST /v1/agent-runs/:id/cancel`: the
-/// run's task is cancelled (`202` and the run, whose status settles within seconds); a run that already ended, or has no task to cancel
-/// (a foreground run belongs to its turn: `POST /admin/turns/:id/cancel`), is answered unchanged with `200`. `404` for an unknown id.
-/// Audited: the task's own row, an `authz_audit` row under `agent_run:<id>` naming the operator, and `cancelled_by = 'admin:<operator>'`.
+/// run's task is cancelled (`202` and the run, whose status settles within seconds); a run whose task already ended is answered
+/// unchanged with `200`. A foreground run has no task: it belongs to its turn, and the answer is `409 foreground_run` naming the turn
+/// (`POST /admin/turns/:turn_id/cancel`). `404` for an unknown id.
+/// Audited only when a cancel was requested: the task's own row, an `authz_audit` row under `agent_run:<id>` naming the operator, and
+/// `cancelled_by = 'admin:<operator>'`.
 pub async fn cancel_agent_run_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     _: NoBody,
-) -> Result<(StatusCode, Json<Value>), AdminError> {
+) -> Result<Response, AdminError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id"))?;
     let internal = |e: anyhow::Error| {
@@ -321,28 +350,35 @@ pub async fn cancel_agent_run_route(
         AdminError::internal()
     };
     let run = agent_run::get(&state.pool, id).await.map_err(internal)?.ok_or_else(|| AdminError::not_found("no such agent run"))?;
-    let outcome = match run.task_id {
-        Some(task_id) => task::admin_cancel_task(&state.pool, TaskId(task_id), principal).await.map_err(internal)?,
-        None => CancelTaskOutcome::NotFound,
+    let Some(task_id) = run.task_id else {
+        return Ok(foreground_run_refusal(&run));
     };
+    let outcome = task::admin_cancel_task(&state.pool, TaskId(task_id), principal).await.map_err(internal)?;
     let status = match outcome {
         CancelTaskOutcome::Cancelled => {
-            if let Some(task_id) = run.task_id {
-                if let Ok(Some(row)) = task::get_task(&state.pool, TaskId(task_id)).await {
-                    crate::task::audit_task(&state.pool, &row, "allow", &format!("task cancelled by admin {}", principal.0)).await;
-                    crate::task::report_task_settled(state.turns.activity(), &row);
-                }
+            if let Ok(Some(row)) = task::get_task(&state.pool, TaskId(task_id)).await {
+                crate::task::audit_task(&state.pool, &row, "allow", &format!("task cancelled by admin {}", principal.0)).await;
+                crate::task::report_task_settled(state.turns.activity(), &row);
+            }
+            if let Err(e) = kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", &format!("agent_run:{id}"), "allow", "cancel outcome=cancelled", Some("admin")).await {
+                tracing::warn!(error = %e, run = %id, "the agent run cancel audit row could not be written");
             }
             StatusCode::ACCEPTED
         }
         CancelTaskOutcome::AlreadyFinished(_) | CancelTaskOutcome::NotFound => StatusCode::OK,
     };
-    let reason = format!("cancel outcome={}", if status == StatusCode::ACCEPTED { "cancelled" } else { "unchanged" });
-    if let Err(e) = kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", &format!("agent_run:{id}"), "allow", &reason, Some("admin")).await {
-        tracing::warn!(error = %e, run = %id, "the agent run cancel audit row could not be written");
-    }
     tracing::info!(admin = %principal.0, kind = "agent_run", name = %id, action = "cancel", outcome = %status, "admin agent run cancel");
-    // The row as it is now: the run's watcher or the agent pass ends it within seconds.
-    let run = agent_run::get(&state.pool, id).await.map_err(internal)?.ok_or_else(|| AdminError::not_found("no such agent run"))?;
-    Ok((status, Json(full_view(&state, &run).await?)))
+    // The row as it is now: the run's watcher or the agent pass ends it within seconds. The cancel has taken effect: a failed read
+    // below answers with what is known, never an error.
+    let run = agent_run::get(&state.pool, id).await.ok().flatten().unwrap_or(run);
+    Ok((status, Json(full_view_after_effect(&state, &run).await)).into_response())
+}
+
+/// `409 foreground_run` with the `turn_id` of the run's turn in the body.
+fn foreground_run_refusal(run: &RunRow) -> Response {
+    AdminError::conflict(
+        "foreground_run",
+        "a foreground run belongs to its turn: cancel it with POST /admin/turns/:turn_id/cancel",
+    )
+    .into_response_with_turn(&run.parent_turn_id)
 }

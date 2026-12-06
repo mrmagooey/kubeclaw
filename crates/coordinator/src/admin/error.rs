@@ -47,6 +47,9 @@ struct Body<'a> {
     state: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<u64>,
+    /// The turn a `409 foreground_run` points at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<&'a str>,
 }
 
 impl AdminError {
@@ -159,10 +162,15 @@ impl AdminError {
     /// The response with a `current` count added to the body (`409 orphans_changed`). A count is not a member of the error itself: the
     /// error is returned by value in every handler, and its size is ratcheted.
     pub fn into_response_with_current(self, current: u64) -> Response {
-        self.respond(Some(current))
+        self.respond(Some(current), None)
     }
 
-    fn respond(self, current: Option<u64>) -> Response {
+    /// The response with the `turn_id` the error is about added to the body (`409 foreground_run`); same reason as `current`.
+    pub fn into_response_with_turn(self, turn_id: &str) -> Response {
+        self.respond(None, Some(turn_id))
+    }
+
+    fn respond(self, current: Option<u64>, turn_id: Option<&str>) -> Response {
         // Registry enforcement in every build: a code that is unregistered or carries another status never reaches a client.
         if !super::codes::agrees(self.status.as_u16(), &self.code) {
             tracing::error!(
@@ -170,7 +178,7 @@ impl AdminError {
                 status = %self.status,
                 "an admin error disagrees with admin/codes.rs; answering 500 internal_error"
             );
-            return Self::internal().respond(None);
+            return Self::internal().respond(None, None);
         }
         let body = Body {
             code: &self.code,
@@ -180,6 +188,7 @@ impl AdminError {
             required_verb: self.required_verb.as_deref(),
             state: self.state.as_deref(),
             current,
+            turn_id,
         };
         let retry_after = self.retry_after_secs.or_else(|| {
             let d = super::codes::default_retry_after(&self.code);
@@ -199,7 +208,7 @@ impl AdminError {
 
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
-        self.respond(None)
+        self.respond(None, None)
     }
 }
 

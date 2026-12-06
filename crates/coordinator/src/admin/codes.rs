@@ -406,6 +406,11 @@ pub const CODES: &[CodeSpec] = &[
         "the target is disabled, erased or pending",
     ),
     c("external_name", 409, "the name is an external pointer"),
+    c(
+        "foreground_run",
+        409,
+        "the run belongs to its turn: cancel the turn instead",
+    ),
     c("grant_exists", 409, "an identical grant exists"),
     c(
         "hold_changed",

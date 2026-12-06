@@ -376,7 +376,7 @@ pub async fn list_conversations(
     };
     let rows: Vec<AdminRowTuple> = sqlx::query_as(
         r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.owner_principal, u.integration, c.created_at, c.retention_hold
-           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal AND u.erased_at IS NULL
            WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
              AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
              AND ($3::uuid IS NULL OR c.owner_principal = $3)
@@ -415,7 +415,7 @@ pub async fn get_conversation_admin(
 ) -> anyhow::Result<Option<ConversationAdminRow>> {
     let row: Option<AdminItemTuple> = sqlx::query_as(
         r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.owner_principal, u.integration, c.created_at, c.retention_hold
-           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
+           FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal AND u.erased_at IS NULL
            WHERE c.id = $1"#,
     )
     .bind(id)

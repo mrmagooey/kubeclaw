@@ -590,6 +590,7 @@ mod tests {
             decided_by: Some(DeciderLabel {
                 id: decided_by,
                 username: "dee".into(),
+                integration: false,
             }),
         }
     }

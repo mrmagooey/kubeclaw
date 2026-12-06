@@ -40,6 +40,24 @@ strict_page!(ListTasksQuery);
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained. `users` holds the owner
 /// and the cancelling user of every row of the page (one lookup).
 fn task_json(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
+    let mut v = task_object(row, users);
+    if is_tool_call_task(row) {
+        // A direct tool call's task describes its arguments and holds the tool's output: the owner's alone (a restricted view omits keys).
+        if let Some(m) = v.as_object_mut() {
+            for k in ["description", "result_preview"] {
+                m.remove(k);
+            }
+        }
+    }
+    v
+}
+
+/// The task of a direct tool call (`POST /v1/tool-calls`): a background run of the reserved profile.
+fn is_tool_call_task(row: &TaskRow) -> bool {
+    row.source == "agent" && row.capability == kubeclaw_store::agent_run::TOOL_CALL_PROFILE
+}
+
+fn task_object(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
     serde_json::json!({
         "id": row.id.0.to_string(),
         "source": row.source,
@@ -121,22 +139,38 @@ pub async fn get_task_route(
 /// The `GET :id` object: the list entry plus `result_content` while retained.
 async fn full_view(state: &AdminState, row: &TaskRow) -> Result<serde_json::Value, AdminError> {
     let users = users_of(state, std::slice::from_ref(row)).await?;
-    let mut v = task_json(row, &users);
-    v["result_content"] = row
-        .result_content
-        .clone()
-        .unwrap_or(serde_json::Value::Null);
-    Ok(v)
+    Ok(render_full(row, &users))
+}
+
+/// [`full_view`] after a cancel took effect: a failed user lookup falls back to unresolved references instead of an error answer.
+async fn full_view_after_effect(state: &AdminState, row: &TaskRow) -> serde_json::Value {
+    let users = UserRefs::load_after_effect(&state.pool, user_ids_of(std::slice::from_ref(row))).await;
+    render_full(row, &users)
+}
+
+fn render_full(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
+    let mut v = task_json(row, users);
+    if !is_tool_call_task(row) {
+        v["result_content"] = row
+            .result_content
+            .clone()
+            .unwrap_or(serde_json::Value::Null);
+    }
+    v
 }
 
 /// The owners and cancelling users of `rows`, in one lookup.
 async fn users_of(state: &AdminState, rows: &[TaskRow]) -> Result<UserRefs, AdminError> {
+    UserRefs::load(&state.pool, user_ids_of(rows)).await
+}
+
+fn user_ids_of(rows: &[TaskRow]) -> Vec<uuid::Uuid> {
     let mut ids = Vec::new();
     for r in rows {
         ids.push(r.principal.0);
         ids.extend(r.cancelled_by.as_deref().and_then(super::userref::actor_user));
     }
-    UserRefs::load(&state.pool, ids).await
+    ids
 }
 
 /// `POST /admin/tasks/:id/cancel`: cancel, idempotent. A running task becomes `cancelled` (`200`, the task object); any other status
@@ -180,5 +214,5 @@ pub async fn cancel_task_route(
         .await
         .map_err(internal)?
         .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
-    Ok(Json(full_view(&state, &row).await?))
+    Ok(Json(full_view_after_effect(&state, &row).await))
 }

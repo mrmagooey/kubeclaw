@@ -522,12 +522,13 @@ pub async fn username_and_integration(
 }
 
 /// `SELECT id, username, integration FROM "user" WHERE id = ANY($1)`: what the user references of one page need, in ONE query
-/// (unknown ids are absent).
+/// (unknown ids are absent). An erased user's tombstone row still holds the old username: it is not returned, so a reference to an
+/// erased user is the unresolved form.
 pub async fn user_refs_by_ids(
     db: impl sqlx::PgExecutor<'_>,
     ids: &[uuid::Uuid],
 ) -> Result<Vec<(uuid::Uuid, String, bool)>, sqlx::Error> {
-    sqlx::query_as(r#"SELECT id, username, integration FROM "user" WHERE id = ANY($1)"#)
+    sqlx::query_as(r#"SELECT id, username, integration FROM "user" WHERE id = ANY($1) AND erased_at IS NULL"#)
         .bind(ids)
         .fetch_all(db)
         .await

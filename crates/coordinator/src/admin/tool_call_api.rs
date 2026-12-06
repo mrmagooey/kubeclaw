@@ -208,7 +208,7 @@ async fn start(
         .await
     {
         ApiStartOutcome::Started(run) => {
-            let user = runs::owner_ref(state, principal).await?;
+            let user = runs::owner_ref(state, principal).await;
             let mut response = runs::json_response(StatusCode::ACCEPTED, fresh_view(&run, &user));
             if let Ok(location) = HeaderValue::from_str(&format!("{PATH_PREFIX}/{}", run.row.id)) {
                 response.headers_mut().insert(header::LOCATION, location);

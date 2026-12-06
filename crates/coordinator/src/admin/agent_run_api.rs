@@ -191,12 +191,13 @@ async fn view_of(
     }
 }
 
-/// The caller as the `user` of the runs they read: `{id, username, integration}`.
-pub(crate) async fn owner_ref(
-    state: &AdminState,
-    principal: PrincipalId,
-) -> Result<Value, AdminError> {
-    super::session_routes::user_reference(state, principal).await
+/// The caller as the `user` of the runs they read: `{id, username, integration}`. Never an error: it runs after a run was started or
+/// cancelled, and a failed lookup there must not turn the success into a 401/500 (the unresolved reference is the fallback).
+pub(crate) async fn owner_ref(state: &AdminState, principal: PrincipalId) -> Value {
+    super::userref::after_effect(
+        principal.0,
+        kubeclaw_store::rbac::username_and_integration(&state.pool, principal.0).await,
+    )
 }
 
 /// The caller: authenticated (the middleware did that) and not the anonymous principal (401). The enabled flag is NOT checked here: with
@@ -497,7 +498,7 @@ async fn start(
         .await
     {
         ApiStartOutcome::Started(run) => {
-            let user = owner_ref(state, principal).await?;
+            let user = owner_ref(state, principal).await;
             let mut response = json_response(StatusCode::ACCEPTED, fresh_view(&run, &user));
             if let Ok(location) = HeaderValue::from_str(&format!("/v1/agent-runs/{}", run.row.id)) {
                 response.headers_mut().insert(header::LOCATION, location);
@@ -506,7 +507,7 @@ async fn start(
         }
         // A replay is the CURRENT run (possibly finished), whose view reads the result and the pending approval: a failed read is a 500.
         ApiStartOutcome::Replayed(run) => {
-            let user = owner_ref(state, principal).await?;
+            let user = owner_ref(state, principal).await;
             Ok(json_response(
                 StatusCode::OK,
                 run_view(state, &run, &user).await?,
@@ -628,7 +629,7 @@ pub(crate) async fn list(
             .map_err(internal)?
             .into_iter()
             .collect();
-    let user = owner_ref(state, principal).await?;
+    let user = owner_ref(state, principal).await;
     let items = page
         .items
         .into_iter()
@@ -712,7 +713,7 @@ pub(crate) async fn get(
             }
         }
     }
-    let user = owner_ref(state, principal).await?;
+    let user = owner_ref(state, principal).await;
     Ok(json_response(
         StatusCode::OK,
         view_of(state, &run, kind, &user).await?,
@@ -763,7 +764,7 @@ pub(crate) async fn cancel(
     };
     // The row as it is now: the run's watcher or the agent pass ends it within seconds.
     let run = load(state, id, principal, kind).await?;
-    let user = owner_ref(state, principal).await?;
+    let user = owner_ref(state, principal).await;
     Ok(json_response(
         status,
         view_of(state, &run, kind, &user).await?,

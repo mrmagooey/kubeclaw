@@ -141,6 +141,6 @@ pub async fn cancel_turn_route(
         outcome = was, "admin turn cancel"
     );
     turn.cancelling = true;
-    let users = UserRefs::load(&state.pool, vec![turn.principal.0]).await?;
+    let users = UserRefs::load_after_effect(&state.pool, vec![turn.principal.0]).await;
     Ok((status, Json(turn_json(&turn, &users))))
 }

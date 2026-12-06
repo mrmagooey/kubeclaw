@@ -16,7 +16,7 @@ const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_insta
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, a.required_resources";
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -74,6 +74,8 @@ pub struct ApprovalRow {
     /// `None` once that user's erase cleared the column.
     pub decided_by_delegate: Option<Uuid>,
     pub decided_by_username: Option<String>,
+    /// Whether that delegate is an integration user (`None` with `decided_by_username`).
+    pub decided_by_integration: Option<bool>,
     /// See [`NewApproval::required_resources`]. Never sent to a client.
     pub required_resources: Option<Vec<String>>,
 }
@@ -718,7 +720,7 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, a.required_resources, NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      LEFT JOIN \"user\" dd ON dd.id = a.decided_by_delegate \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";

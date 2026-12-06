@@ -25,6 +25,22 @@ pub(crate) fn unresolved(id: Uuid) -> Value {
     json!({ "id": id, "username": Value::Null, "integration": false })
 }
 
+/// The reference of a user looked up by [`kubeclaw_store::rbac::username_and_integration`] AFTER a state change took effect: a failed
+/// lookup (or a vanished row) is the unresolved form, never an error answer.
+pub(crate) fn after_effect<E: std::fmt::Display>(
+    id: Uuid,
+    found: Result<Option<(String, bool)>, E>,
+) -> Value {
+    match found {
+        Ok(Some((username, integration))) => reference(id, &username, integration),
+        Ok(None) => unresolved(id),
+        Err(e) => {
+            tracing::error!(error = %e, "looking up a user reference after the effect failed");
+            unresolved(id)
+        }
+    }
+}
+
 /// The reference for an optional id with the row's own (left-joined) username and flag: no id is `null`, an id without a username is
 /// the unresolved form.
 pub(crate) fn joined(id: Option<Uuid>, username: Option<&str>, integration: Option<bool>) -> Value {
@@ -66,6 +82,15 @@ impl UserRefs {
         Ok(Self(
             rows.into_iter().map(|(i, u, g)| (i, (u, g))).collect(),
         ))
+    }
+
+    /// [`Self::load`] for a lookup AFTER a state change took effect (a start, a cancel): a failure must not turn the success into an
+    /// error answer, so it is logged and every reference falls back to the unresolved form.
+    pub(crate) async fn load_after_effect(pool: &PgPool, ids: Vec<Uuid>) -> Self {
+        match Self::load(pool, ids).await {
+            Ok(refs) => refs,
+            Err(_) => Self::default(),
+        }
     }
 
     /// The reference of `id`.
@@ -110,6 +135,23 @@ mod tests {
         );
         assert_eq!(UserRefs::default().get(id), unresolved(id));
         assert_eq!(UserRefs::default().opt(None), Value::Null);
+    }
+
+    #[test]
+    fn a_failed_lookup_after_the_effect_is_the_unresolved_reference() {
+        let id = Uuid::from_u128(7);
+        assert_eq!(
+            after_effect(id, Err::<Option<(String, bool)>, _>("db down")),
+            unresolved(id)
+        );
+        assert_eq!(
+            after_effect(id, Ok::<_, String>(None)),
+            unresolved(id)
+        );
+        assert_eq!(
+            after_effect(id, Ok::<_, String>(Some(("a".into(), true)))),
+            reference(id, "a", true)
+        );
     }
 
     #[test]

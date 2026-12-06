@@ -469,12 +469,13 @@ pub struct ApprovalView {
     pub decided_by: Option<DeciderLabel>,
 }
 
-/// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`. A delegate
-/// holding an active grant is never an integration user, so `integration` is always `false`.
+/// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`, with the
+/// delegate's real flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeciderLabel {
     pub id: Uuid,
     pub username: String,
+    pub integration: bool,
 }
 
 impl Serialize for DeciderLabel {
@@ -483,7 +484,7 @@ impl Serialize for DeciderLabel {
         let mut o = s.serialize_struct("DeciderLabel", 3)?;
         o.serialize_field("id", &self.id)?;
         o.serialize_field("username", &self.username)?;
-        o.serialize_field("integration", &false)?;
+        o.serialize_field("integration", &self.integration)?;
         o.end()
     }
 }
@@ -539,7 +540,7 @@ impl From<&ApprovalRow> for ApprovalView {
             },
             parked: r.parked,
             announced: r.announced,
-            decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username }),
+            decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username, integration: r.decided_by_integration.unwrap_or(false) }),
         }
     }
 }
@@ -668,13 +669,14 @@ pub enum Surface {
 pub struct DelegateRef {
     pub id: PrincipalId,
     pub username: String,
+    pub integration: bool,
     pub grant_id: Uuid,
 }
 
 impl DelegateRef {
     /// The label a resolved view carries.
     pub fn label(&self) -> DeciderLabel {
-        DeciderLabel { id: self.id.0, username: self.username.clone() }
+        DeciderLabel { id: self.id.0, username: self.username.clone(), integration: self.integration }
     }
 
     /// What the stored row records.
@@ -2249,13 +2251,13 @@ mod tests {
 
     #[test]
     fn a_delegate_surface_records_delegate_via_and_resolution() {
-        let d = DelegateRef { id: PrincipalId(Uuid::from_u128(7)), username: "bob".into(), grant_id: Uuid::from_u128(8) };
+        let d = DelegateRef { id: PrincipalId(Uuid::from_u128(7)), username: "bob".into(), integration: true, grant_id: Uuid::from_u128(8) };
         let s = Surface::Delegate(d.clone());
         assert_eq!(s.via("kc-web"), format!("delegate:{}", Uuid::from_u128(7)));
         assert_eq!(s.resolution(), Resolution::Delegate);
         assert_eq!(s.delegate(), Some(&d));
         assert_eq!(Surface::Api.delegate(), None);
-        assert_eq!(d.label(), DeciderLabel { id: Uuid::from_u128(7), username: "bob".into() });
+        assert_eq!(d.label(), DeciderLabel { id: Uuid::from_u128(7), username: "bob".into(), integration: true });
         assert_eq!(d.decision().grant_id, Uuid::from_u128(8));
     }
 
