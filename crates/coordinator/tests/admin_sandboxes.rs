@@ -313,7 +313,7 @@ async fn command_rules() {
     let f = Fixture::new().await;
     for (commands, why, field, needle) in [
         (serde_json::json!({"mode": "allowlist", "allow": []}), "empty allowlist", "commands.allow", "at least one command"),
-        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path", "commands.allow", "must be an absolute path"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["cat"]}), "relative path", "commands.allow", "must be absolute paths"),
         (serde_json::json!({"mode": "allowlist", "allow": (0..257).map(|i| format!("/bin/c{i}")).collect::<Vec<_>>()}), "257 entries", "commands.allow", "at most 256"),
         (serde_json::json!({"mode": "allowlist"}), "no allow", "commands.allow", "requires an allow array"),
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/cat"]}), "duplicate", "commands.allow", "twice"),
@@ -329,7 +329,7 @@ async fn command_rules() {
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin//cat"]}), "empty segment", "commands.allow", "empty"),
         (serde_json::json!({"mode": "any", "allow": ["/bin/cat"]}), "any with allow", "commands.allow", "takes no allow list"),
         (serde_json::json!({"mode": "regex"}), "unknown mode", "commands.mode", "must be \"allowlist\" or \"any\""),
-        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat"], "extra": 1}), "unknown key", "commands", "unknown field"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat"], "extra": 1}), "unknown key", "commands.extra", "takes only"),
         (serde_json::json!("any"), "not an object", "commands", ""),
     ] {
         let mut b = box_json("box");
@@ -421,7 +421,7 @@ async fn network_and_credential_rules() {
     let mut b = box_json("net2");
     b["network"] = "broker".into();
     b["credentials"] = serde_json::json!(["nope"]);
-    f.refused(b, "credentials", "not present in the broker catalog").await;
+    f.refused(b, "credentials", "not in the broker catalog").await;
 
     // broker without credentials and never approval is fine
     let mut b = box_json("net3");
