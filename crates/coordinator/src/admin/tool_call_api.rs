@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use kubeclaw_store::agent_run::{ApiRun, RunStatus};
@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind, RunResult};
 use super::error::AdminError;
+use super::strict::{self, AdminPath, NoParams, StrictQuery};
 use super::{AdminState, Credential};
 use crate::llm::direct::{parse_direct_task, DirectResult};
 use crate::turn::agent::api::{ApiRefusal, ApiStartOutcome, ApiStartRequest};
@@ -131,9 +132,10 @@ async fn start_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    runs::finish(start(&state, &authed, &headers, &body).await)
+    runs::finish(start(&state, &authed, &headers, &uri, &body).await)
 }
 
 /// The scope of the key that authenticated the request: `None` for a session or an ordinary key.
@@ -157,19 +159,20 @@ async fn start(
     state: &AdminState,
     authed: &Authed,
     headers: &HeaderMap,
+    uri: &Uri,
     body: &[u8],
 ) -> Result<Response, AdminError> {
     let principal = runs::start_caller(state, authed)?;
+    strict::parse_query_str::<NoParams>(uri.query())?;
     let invalid = |e: AdminError| {
         run_metrics::record_api("invalid");
         e
     };
     let key = runs::idempotency_key(headers).map_err(invalid)?;
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
-        invalid(runs::invalid_request(
-            "the request body must be a JSON object",
-        ))
-    })?;
+    let parsed: Value = strict::parse_json_bytes(headers, body).map_err(invalid)?;
+    if !parsed.is_object() {
+        return Err(invalid(AdminError::bad_request("invalid_body", "the request body must be a JSON object")));
+    }
     let start =
         validate_tool_call_start(&parsed).map_err(|text| invalid(runs::invalid_request(&text)))?;
     // The key's own limit comes before anything is authorized or spent: a tool outside the scope is not looked up at all.
@@ -235,7 +238,7 @@ async fn list_route(State(state): State<Arc<AdminState>>, authed: Authed, uri: U
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     uri: Uri,
 ) -> Response {
     runs::finish(runs::get(&state, &authed, &id, &uri, Kind::ToolCall).await)
@@ -244,7 +247,8 @@ async fn get_route(
 async fn cancel_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Response {
     runs::finish(runs::cancel(&state, &authed, &id, Kind::ToolCall).await)
 }
@@ -252,7 +256,8 @@ async fn cancel_route(
 async fn delete_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Response {
     runs::finish(runs::delete(&state, &authed, &id, Kind::ToolCall).await)
 }

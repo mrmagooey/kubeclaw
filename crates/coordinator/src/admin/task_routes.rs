@@ -6,34 +6,34 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
 
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
-
 /// A store failure becomes a bodiless 500; the cause is logged, never sent to the client.
 fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %e, "admin task route failed");
-    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    AdminError::internal()
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListTasksQuery {
     user: Option<String>,
     status: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListTasksQuery);
 
 /// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained.
 fn task_json(row: &TaskRow) -> serde_json::Value {
@@ -66,27 +66,20 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
     })
 }
 
-fn parse_id(id: &str) -> Result<TaskId, AdminError> {
-    uuid::Uuid::parse_str(id).map(TaskId).map_err(|_| {
-        AdminError::bad_request("invalid_id", "task id must be a UUID").with_field("id")
-    })
-}
-
 /// Order, as every admin route: auth, grant, input validation (400), `user` resolution (404 for an
 /// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListTasksQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListTasksQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(
             TaskStatus::parse(s)
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown status".to_string()))?,
+                .ok_or_else(|| AdminError::bad_request("invalid_status", "unknown status").with_field("status"))?,
         ),
     };
     let filter = match &q.user {
@@ -111,9 +104,10 @@ pub async fn list_tasks_route(
 pub async fn get_task_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let id = parse_id(&id)?;
+    let id = TaskId(id);
     let row = task::get_task(&state.pool, id)
         .await
         .map_err(internal)?
@@ -139,9 +133,10 @@ pub async fn get_task_route(
 pub async fn cancel_task_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let id = parse_id(&id)?;
+    let id = TaskId(id);
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await
         .map_err(internal)?;

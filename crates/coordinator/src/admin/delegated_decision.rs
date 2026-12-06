@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_store::access_grant;
@@ -33,7 +33,7 @@ use super::approval_api::{
     decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
-use super::strict::{NoParams, StrictJson, StrictQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
 use super::{AdminError, AdminState};
 use crate::delegation::{self, Access, Delegate, Session, Subject};
 use crate::turn::approval::{ApprovalState, ApprovalView, DelegateRef, Surface};
@@ -181,7 +181,7 @@ pub(crate) struct DecisionBody {
 pub(crate) async fn decision_route(
     State(state): State<Arc<AdminState>>,
     Session(caller): Session,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<DecisionBody>,
 ) -> Result<Response, AdminError> {

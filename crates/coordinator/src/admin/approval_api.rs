@@ -8,7 +8,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,9 +21,10 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::{Access, AdminRoutes, Authed};
-use super::{authenticated_principal_with_kind, AdminJson, AdminState, Credential};
+use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::turn::approval::{
     ApprovalEvent, ApprovalState, ApprovalView, DecideError, Decision, IdCheck, Recorded, Resolution, Surface,
 };
@@ -332,20 +333,23 @@ pub(crate) async fn await_decision(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     state: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListQuery);
 
 /// `GET /v1/approvals[?state=&limit=&cursor=]`: the caller's approvals, newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
-    AdminQuery(q): AdminQuery<ListQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let principal = approver_for(principal, credential)?;
     check_state(q.state.as_deref())?;
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     if q.state.as_deref() == Some("pending") {
         let views = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
@@ -367,7 +371,8 @@ async fn list_route(
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
@@ -395,6 +400,7 @@ async fn get_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DecisionBody {
     pub(crate) decision: String,
     pub(crate) arguments_sha256: String,
@@ -418,8 +424,9 @@ pub(crate) fn parse_decision(decision: &str) -> Result<Decision, AdminError> {
 async fn decision_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
-    Path(id): Path<String>,
-    AdminJson(body): AdminJson<DecisionBody>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<DecisionBody>,
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
@@ -472,6 +479,7 @@ async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Authed { principal, credential }: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
     let permit = state.approval_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("approval"))?;

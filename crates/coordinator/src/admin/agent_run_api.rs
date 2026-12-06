@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
+use super::strict::{self, parse_json_bytes, AdminPath, NoParams, StrictQuery};
 use super::pagination::{parse_ts_id, ts_id_key, Page, PageQuery};
 use super::AdminState;
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
@@ -219,14 +220,7 @@ pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
 
 /// A query string parsed inside the handler (after the gate), so a malformed query never beats the 404 of a disabled API.
 fn parse_query<T: DeserializeOwned>(uri: &Uri) -> Result<T, AdminError> {
-    axum::extract::Query::<T>::try_from_uri(uri)
-        .map(|q| q.0)
-        .map_err(|_| {
-            AdminError::bad_request(
-                "invalid_query",
-                "a query parameter is unknown, missing or invalid",
-            )
-        })
+    strict::parse_query_str(uri.query())
 }
 
 /// `Cache-Control: no-store` on every answer, success or error.
@@ -273,23 +267,19 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("unexpected argument `") {
         return rest.split('`').next().map(str::to_string);
     }
-    [
-        "profile",
-        "task",
-        "deadline_seconds",
-        "approvals",
-        "attachments",
-    ]
-    .iter()
-    .find(|f| text.starts_with(**f))
-    .map(|f| f.to_string())
+    ["profile", "task", "deadline_seconds", "approvals", "attachments", "tool", "arguments"]
+        .iter()
+        .find(|f| text.starts_with(**f))
+        .map(|f| f.to_string())
 }
 
+/// The 400 for a start body the shared validation refused: `unknown_field` for an argument it does not take, `invalid_<field>` when the
+/// text names the field it is about, else `invalid_body`.
 pub(crate) fn invalid_request(text: &str) -> AdminError {
-    let e = AdminError::bad_request("invalid_request", text);
-    match field_of(text) {
-        Some(f) => e.with_field(f),
-        None => e,
+    match (text.starts_with("unexpected argument `"), field_of(text)) {
+        (true, Some(f)) => AdminError::bad_request("unknown_field", format!("`{f}` is not a field of this request")).with_field(f),
+        (false, Some(f)) => AdminError::bad_request(format!("invalid_{f}"), text).with_field(f),
+        _ => AdminError::bad_request("invalid_body", text),
     }
 }
 
@@ -449,26 +439,32 @@ async fn start_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> Response {
-    finish(start(&state, &authed, &headers, &body).await)
+    finish(start(&state, &authed, &headers, &uri, &body).await)
 }
 
 async fn start(
     state: &AdminState,
     authed: &Authed,
     headers: &HeaderMap,
+    uri: &Uri,
     body: &[u8],
 ) -> Result<Response, AdminError> {
     let principal = start_caller(state, authed)?;
+    // Parsed after the gate: a malformed request never beats the 404 of a disabled API.
+    parse_query::<NoParams>(uri)?;
     // Past the gate every refusal is counted; a 400 here is `invalid`.
     let invalid = |e: AdminError| {
         run_metrics::record_api("invalid");
         e
     };
     let key = idempotency_key(headers).map_err(invalid)?;
-    let parsed: Value = serde_json::from_slice(body)
-        .map_err(|_| invalid(invalid_request("the request body must be a JSON object")))?;
+    let parsed: Value = parse_json_bytes(headers, body).map_err(invalid)?;
+    if !parsed.is_object() {
+        return Err(invalid(AdminError::bad_request("invalid_body", "the request body must be a JSON object")));
+    }
     let start = validate_api_start(&parsed).map_err(|text| invalid(invalid_request(&text)))?;
     let starter = state.agent_run_api.as_ref().and_then(|w| w.upgrade());
     let Some(starter) = starter else {
@@ -633,7 +629,7 @@ struct GetQuery {
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     uri: Uri,
 ) -> Response {
     finish(get(&state, &authed, &id, &uri, Kind::Run).await)
@@ -656,7 +652,7 @@ pub(crate) async fn get(
             .ok()
             .filter(|n| *n <= MAX_WAIT_SECONDS && w.bytes().all(|b| b.is_ascii_digit()))
             .ok_or_else(|| {
-                AdminError::bad_request("invalid_query", "wait must be an integer from 0 to 25")
+                AdminError::bad_request("invalid_wait", "wait must be an integer from 0 to 25")
                     .with_field("wait")
             })?,
     };
@@ -695,7 +691,8 @@ pub(crate) async fn get(
 async fn cancel_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Response {
     finish(cancel(&state, &authed, &id, Kind::Run).await)
 }
@@ -738,7 +735,8 @@ pub(crate) async fn cancel(
 async fn delete_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Response {
     finish(delete(&state, &authed, &id, Kind::Run).await)
 }
@@ -882,7 +880,8 @@ mod tests {
             field_of("unexpected argument `colour`").as_deref(),
             Some("colour")
         );
-        assert_eq!(field_of("arguments must be an object"), None);
+        // `arguments` is a field of the tool-call body; the runs API refuses a non-object body before this text is produced.
+        assert_eq!(field_of("arguments must be an object").as_deref(), Some("arguments"));
     }
 
     #[test]

@@ -8,20 +8,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::Json;
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::pagination::{Page};
 use super::access::Authed;
 use super::{AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnInfo, TurnState};
 
-
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
 
 fn turn_json(t: &TurnInfo, username: Option<&String>) -> serde_json::Value {
     serde_json::json!({
@@ -41,25 +37,28 @@ fn turn_json(t: &TurnInfo, username: Option<&String>) -> serde_json::Value {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListTurnsQuery {
     user: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListTurnsQuery);
 
 /// Order, as every admin route: auth, grant, input validation, work.
 pub async fn list_turns_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListTurnsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListTurnsQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
 
     let mut turns = state.turns.snapshot();
     if let Some(username) = &q.user {
         let id: Option<uuid::Uuid> =
             kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
-                .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+                .map_err(|_| AdminError::internal())?;
         let id = id.ok_or_else(|| {
             AdminError::not_found(format!("no user named `{username}`")).with_field("user")
         })?;
@@ -68,7 +67,7 @@ pub async fn list_turns_route(
     let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
     let names: HashMap<uuid::Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
         .into_iter()
         .collect();
     let rows: Vec<(Vec<String>, serde_json::Value)> = turns
@@ -95,15 +94,10 @@ pub async fn list_turns_route(
 pub async fn get_turn_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(turn_id): Path<String>,
+    AdminPath(turn_id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    if uuid::Uuid::parse_str(&turn_id).is_err() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "turn id must be a UUID".to_string(),
-        )
-            .into());
-    }
+    let turn_id = turn_id.to_string();
     let turn = state
         .turns
         .snapshot()
@@ -113,7 +107,7 @@ pub async fn get_turn_route(
     let username: Option<String> =
         kubeclaw_store::rbac::username_by_id(&state.pool, turn.principal.0)
             .await
-            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|_| AdminError::internal())?;
     Ok(Json(turn_json(&turn, username.as_ref())))
 }
 
@@ -123,17 +117,12 @@ pub async fn get_turn_route(
 pub async fn cancel_turn_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(turn_id): Path<String>,
+    AdminPath(turn_id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     // The coordinator mints turn ids as UUIDs; anything else is a client error and is never
     // looked up.
-    if uuid::Uuid::parse_str(&turn_id).is_err() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "turn id must be a UUID".to_string(),
-        )
-            .into());
-    }
+    let turn_id = turn_id.to_string();
     let (was, already_cancelling) = match state
         .turns
         .cancel_turn(&turn_id, Canceller::Admin(principal))

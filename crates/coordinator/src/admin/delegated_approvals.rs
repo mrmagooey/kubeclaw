@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -50,7 +50,7 @@ use super::delegated_decision;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
+use super::strict::{AdminPath, strict_page, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
 use crate::delegation::{self, Delegate, ReadSurface, Session, Subject, Target};
@@ -375,7 +375,7 @@ async fn visible_owner(
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     Session(caller): Session,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let id = parse_id(&id)?;

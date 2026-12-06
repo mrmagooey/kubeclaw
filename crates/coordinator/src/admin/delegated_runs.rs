@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::access_grant::Scope;
 use kubeclaw_store::agent_run::{self, ApiRun, TOOL_CALL_PROFILE};
@@ -35,7 +35,7 @@ use super::agent_run_api::{is_terminal, list_item as run_item, run_view};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
+use super::strict::{AdminPath, strict_page, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
@@ -128,7 +128,7 @@ async fn list_route(
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     Session(caller): Session,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let id = Uuid::parse_str(&id).map_err(|_| not_found())?;

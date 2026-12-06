@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
+use super::strict::{AdminPath, NoParams, StrictQuery};
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader, Viewer};
 use crate::activity::event::{project, summary_json};
@@ -229,13 +230,9 @@ async fn audit_detail(state: &AdminState, turn_id: &str, admin: PrincipalId) {
     }
 }
 
-/// Parses the raw query string after the disabled and authentication checks, so those answer first (the codes of `AdminQuery`).
+/// Parses the raw query string after the disabled and authentication checks, so those answer first.
 pub(crate) fn parse_query<T: DeserializeOwned>(raw: Option<String>) -> Result<T, AdminError> {
-    let invalid = || AdminError::bad_request("invalid_query", "a query parameter is missing or invalid");
-    let uri: axum::http::Uri = format!("http://activity/?{}", raw.unwrap_or_default())
-        .parse()
-        .map_err(|_| invalid())?;
-    axum::extract::Query::<T>::try_from_uri(&uri).map(|q| q.0).map_err(|_| invalid())
+    super::strict::parse_query_str(raw.as_deref())
 }
 
 #[derive(Deserialize)]
@@ -284,7 +281,8 @@ fn no_such_turn() -> AdminError {
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
-    Path(turn_id): Path<String>,
+    AdminPath(turn_id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;

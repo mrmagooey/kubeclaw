@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::approval_request::{self, Decider};
@@ -15,19 +15,24 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, parse_id, pending_page, row_view, to_json};
+use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
 use crate::turn::approval::{ApprovalView, Decision, IdCheck, Surface};
 
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListApprovalsQuery {
     user: Option<String>,
     state: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListApprovalsQuery);
 
 /// The object with its owner's username (`null` once the user is gone).
 fn admin_json(view: &ApprovalView, username: Option<&str>) -> Value {
@@ -50,11 +55,10 @@ async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap
 pub async fn list_approvals_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListApprovalsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListApprovalsQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     check_state(q.state.as_deref())?;
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
         Some(username) => {
@@ -94,9 +98,9 @@ pub async fn list_approvals_route(
 pub async fn get_approval_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
-    let id = parse_id(&id)?;
     if let Some((view, _arguments)) = state.turns.approvals().get(id) {
         let names = usernames(&state, std::slice::from_ref(&view)).await?;
         return Ok(Json(admin_json(&view, names.get(&view.principal.0).map(String::as_str))));
@@ -110,9 +114,9 @@ pub async fn get_approval_route(
 pub async fn deny_approval_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
-    let id = parse_id(&id)?;
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(
         id,

@@ -9,28 +9,28 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::schedule::{self, CancelOutcome, ScheduleId, ScheduleSummary, Trigger};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
 
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
-
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListSchedulesQuery {
     user: Option<String>,
     include_cancelled: Option<bool>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListSchedulesQuery);
 
 fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
     let trigger = match &row.trigger {
@@ -61,10 +61,9 @@ fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
 pub async fn list_schedules_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListSchedulesQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListSchedulesQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
 
     let filter = match &q.user {
@@ -72,7 +71,7 @@ pub async fn list_schedules_route(
             let id: Option<uuid::Uuid> =
                 kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                     .await
-                    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+                    .map_err(|_| AdminError::internal())?;
             Some(PrincipalId(id.ok_or_else(|| {
                 AdminError::not_found(format!("no user named `{username}`")).with_field("user")
             })?))
@@ -88,7 +87,7 @@ pub async fn list_schedules_route(
         after,
     )
     .await
-    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    .map_err(|_| AdminError::internal())?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
     Ok(Json(page.map(|r| schedule_json(&r))))
 }
@@ -97,17 +96,13 @@ pub async fn list_schedules_route(
 pub async fn get_schedule_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "schedule id must be a UUID".to_string(),
-        )
-    })?;
+    let id = ScheduleId(id);
     let row = schedule::get_schedule_admin(&state.pool, id)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .map_err(|_| AdminError::internal())?
         .ok_or_else(|| AdminError::not_found(format!("no schedule with id `{}`", id.0)))?;
     Ok(Json(schedule_json(&row)))
 }
@@ -119,18 +114,14 @@ pub async fn get_schedule_route(
 pub async fn cancel_schedule_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<uuid::Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "schedule id must be a UUID".to_string(),
-        )
-    })?;
+    let id = ScheduleId(id);
 
     let outcome = schedule::admin_cancel_schedule(&state.pool, id, principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let (already_cancelled, outcome_str) = match outcome {
         CancelOutcome::Cancelled => (false, "cancelled"),
         CancelOutcome::AlreadyCancelled => (true, "already_cancelled"),
