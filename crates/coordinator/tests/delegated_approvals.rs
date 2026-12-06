@@ -644,7 +644,7 @@ async fn the_stream_snapshot_lists_only_visible_pending_approvals_and_a_dead_ses
     );
     // A session that ended closes the stream at a keepalive.
     let r = reqwest::Client::new()
-        .post(format!("http://{}/admin/logout", d.w.addr))
+        .delete(format!("http://{}/v1/session", d.w.addr))
         .bearer_auth(&d.bob)
         .send()
         .await

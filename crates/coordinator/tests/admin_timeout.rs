@@ -91,7 +91,7 @@ async fn read_response(stream: TcpStream, within: Duration) -> (u16, serde_json:
     .expect("server did not respond within the bound -- looks hung, not just slow")
 }
 
-/// F2: a client that stalls mid-body against `/authenticate` (which
+/// F2: a client that stalls mid-body against `/v1/session` (which
 /// reads its full JSON body before responding) is terminated by
 /// `request_timeout` rather than left open. Positive control in the same
 /// test: a normal, complete request against the SAME short-timeout state
@@ -118,7 +118,7 @@ async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect to admin server");
-    let head = "POST /authenticate HTTP/1.1\r\n\
+    let head = "POST /v1/session HTTP/1.1\r\n\
          Host: 127.0.0.1\r\n\
          content-type: application/json\r\n\
          Content-Length: 1000000\r\n\
@@ -159,16 +159,16 @@ async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request
 
     // Positive control: the SAME short-timeout state still answers a
     // normal, complete request instead of cutting it off. A cheap route
-    // (no token -> 401 before any hashing or DB work), not /authenticate:
+    // (no token -> 401 before any hashing or DB work), not /v1/session:
     // argon2 in a debug build plus the login's DB round trips can exceed a
     // 300ms budget on a loaded host, which would make this control measure
     // host speed rather than the timeout layer.
     let client = reqwest::Client::new();
     let resp = client
-        .get(format!("http://{addr}/admin/whoami"))
+        .get(format!("http://{addr}/v1/session"))
         .send()
         .await
-        .expect("send /admin/whoami request");
+        .expect("send /v1/session request");
     assert_eq!(
         resp.status(),
         reqwest::StatusCode::UNAUTHORIZED,

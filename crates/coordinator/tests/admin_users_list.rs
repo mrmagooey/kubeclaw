@@ -14,7 +14,7 @@ async fn setup() -> (
     grant_role_verb(&pool, "user", &admin.to_string(), "admin", "admin:*").await;
     let addr = common::spawn_admin_server(pool.clone()).await;
     let c = reqwest::Client::new();
-    let t = c.post(format!("http://{addr}/authenticate")).json(&serde_json::json!({"type":"local","username":"root","password":"correct horse battery"}))
+    let t = c.post(format!("http://{addr}/v1/session")).json(&serde_json::json!({"type":"local","username":"root","password":"correct horse battery"}))
         .send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
     (pool, g, addr, c, t)
 }

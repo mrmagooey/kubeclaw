@@ -112,6 +112,8 @@ async fn spawn_admin_server_with_policy(
 /// untouched by delegating the whole call.
 struct FailingEffectiveGrants {
     inner: SqlPolicyEngine,
+    /// Off until the test has logged in: the login's session object (`POST /v1/session`) reads the effective grants too.
+    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -120,7 +122,10 @@ impl PolicyEngine for FailingEffectiveGrants {
         self.inner.authorize(req).await
     }
 
-    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+    async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.effective_grants(principal).await;
+        }
         anyhow::bail!("simulated effective_grants failure")
     }
 }
@@ -132,7 +137,7 @@ async fn login(
     password: &str,
 ) -> String {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await
@@ -398,7 +403,7 @@ async fn set_password_on_anonymous_is_409_even_for_a_superuser() {
 }
 
 /// (t5) A user created via `POST /admin/users` with a password can then log
-/// in through `/authenticate` with that same password; a user created
+/// in through `/v1/session` with that same password; a user created
 /// WITHOUT a password cannot log in at all (there is no hash to check
 /// against).
 #[tokio::test]
@@ -420,14 +425,14 @@ async fn a_created_user_can_authenticate_with_its_password_and_a_passwordless_us
     assert_eq!(create.status(), reqwest::StatusCode::CREATED);
 
     let auth = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "freshly-logged-in", "password": "log-in-with-this-1"}))
         .send()
         .await
         .unwrap();
     assert_eq!(
         auth.status(),
-        reqwest::StatusCode::OK,
+        reqwest::StatusCode::CREATED,
         "a created user must be able to log in with the password it was created with"
     );
 
@@ -441,7 +446,7 @@ async fn a_created_user_can_authenticate_with_its_password_and_a_passwordless_us
     assert_eq!(create_no_pw.status(), reqwest::StatusCode::CREATED);
 
     let auth_no_pw = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "channel-only-2", "password": "anything-at-all-1"}))
         .send()
         .await
@@ -740,8 +745,10 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_passwor
 
     let before_hash = password_hash_of(&pool, "broken-grants-target").await;
 
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
         inner: SqlPolicyEngine::new(pool.clone()),
+        armed: armed.clone(),
     });
     let addr =
         spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
@@ -754,6 +761,7 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_set_passwor
     )
     .await;
 
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let sp_resp = client
         .post(format!(
             "http://{addr}/admin/users/broken-grants-target/password"
@@ -839,7 +847,7 @@ async fn a_malformed_json_body_gets_a_generic_400_that_never_echoes_the_offendin
 
 /// (fu-7, review follow-up) A submitted password must never appear in any
 /// response body or captured log line, across user CREATE, set-password,
-/// and a failed `/authenticate`. Each of the three uses its own
+/// and a failed `/v1/session`. Each of the three uses its own
 /// never-reused password string, so a match against the log buffer or a
 /// response body can only be a true positive.
 #[tokio::test]
@@ -887,7 +895,7 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
     );
 
     let auth_fail = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "fu7-target", "password": AUTH_PW}))
         .send()
         .await
@@ -896,7 +904,7 @@ async fn a_submitted_password_never_appears_in_a_response_body_or_a_log_line() {
     let auth_body = auth_fail.text().await.unwrap();
     assert!(
         !auth_body.contains(AUTH_PW),
-        "a failed /authenticate response must never echo the password: {auth_body}"
+        "a failed /v1/session response must never echo the password: {auth_body}"
     );
 
     let log_text = {

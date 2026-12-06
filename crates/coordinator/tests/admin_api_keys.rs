@@ -52,6 +52,9 @@ async fn grant(pool: &PgPool, user: Uuid, resource: &str) {
 }
 
 struct Env {
+    /// Bearer -> username of every token this test logged in or minted: a call on `/admin/users/<owner>/api-keys...` with the owner's own
+    /// credential goes to the owner's route `/v1/api-keys...` (cycle C moved self-service there).
+    owners: std::sync::Mutex<std::collections::HashMap<String, String>>,
     pool: PgPool,
     addr: std::net::SocketAddr,
     client: reqwest::Client,
@@ -78,6 +81,7 @@ async fn env() -> Env {
         axum::serve(listener, app).await.unwrap();
     });
     Env {
+        owners: Default::default(),
         pool,
         addr,
         client: reqwest::Client::new(),
@@ -91,8 +95,9 @@ impl Env {
     }
 
     async fn login(&self, username: &str, password: &str) -> String {
-        self.client
-            .post(self.url("/authenticate"))
+        let token = self
+            .client
+            .post(self.url("/v1/session"))
             .json(&json!({ "type": "local", "username": username, "password": password }))
             .send()
             .await
@@ -102,7 +107,21 @@ impl Env {
             .unwrap()["token"]
             .as_str()
             .unwrap()
-            .to_string()
+            .to_string();
+        self.owners.lock().unwrap().insert(token.clone(), username.to_string());
+        token
+    }
+
+    /// The path a call really takes: the owner's own key routes are `/v1/api-keys`, the rest stays as given.
+    fn route(&self, method: &reqwest::Method, path: &str, bearer: &str) -> String {
+        let owner = self.owners.lock().unwrap().get(bearer).cloned();
+        let Some(owner) = owner else { return path.to_string() };
+        let Some(rest) = path.strip_prefix(&format!("/admin/users/{owner}/api-keys")) else { return path.to_string() };
+        // Revoke-all (`DELETE` with no id) has no own route.
+        if rest.is_empty() && method == reqwest::Method::DELETE {
+            return path.to_string();
+        }
+        format!("/v1/api-keys{rest}")
     }
 
     async fn call(
@@ -114,7 +133,7 @@ impl Env {
     ) -> reqwest::Response {
         let mut r = self
             .client
-            .request(method, self.url(path))
+            .request(method.clone(), self.url(&self.route(&method, path, bearer)))
             .bearer_auth(bearer);
         if let Some(b) = body {
             r = r.json(&b);
@@ -137,10 +156,12 @@ impl Env {
         let resp = self.create_key(bearer, user, name).await;
         assert_eq!(resp.status(), 201);
         let v: Value = resp.json().await.unwrap();
-        (
-            v["id"].as_str().unwrap().into(),
-            v["key"].as_str().unwrap().into(),
-        )
+        let key: String = v["key"].as_str().unwrap().into();
+        let owner = self.owners.lock().unwrap().get(bearer).cloned();
+        if let Some(owner) = owner.filter(|o| o == user) {
+            self.owners.lock().unwrap().insert(key.clone(), owner);
+        }
+        (v["id"].as_str().unwrap().into(), key)
     }
 
     async fn status(&self, method: reqwest::Method, path: &str, bearer: &str) -> u16 {
@@ -216,12 +237,12 @@ async fn key_authenticates_as_its_owner_with_exactly_the_owners_grants() {
     let (_, key) = e.mint(&session, "alice", "ci").await;
 
     let who: Value = e
-        .call(Method::GET, "/admin/whoami", &key, None)
+        .call(Method::GET, "/v1/session", &key, None)
         .await
         .json()
         .await
         .unwrap();
-    assert_eq!(who["username"], "alice");
+    assert_eq!(who["user"]["username"], "alice");
     assert_eq!(e.status(Method::GET, "/admin/users", &key).await, 200);
     // alice holds admin:users and nothing else.
     assert_eq!(e.status(Method::GET, "/admin/roles", &key).await, 403);
@@ -235,7 +256,7 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
 
     // Baseline: a good key works.
     let (id_ok, ok) = e.mint(&session, "alice", "ok").await;
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 200);
 
     // Revoked.
     let (id_rev, rev) = e.mint(&session, "alice", "rev").await;
@@ -248,7 +269,7 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .await,
         204
     );
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &rev).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &rev).await, 401);
 
     // Expired.
     let (id_exp, exp) = e.mint(&session, "alice", "exp").await;
@@ -257,18 +278,18 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &exp).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &exp).await, 401);
 
     // Malformed kcak_ tokens are refused before any lookup.
     for malformed in ["kcak_", "kcak_short", &format!("kcak_{}", "A".repeat(44))] {
-        assert_eq!(e.status(Method::GET, "/admin/whoami", malformed).await, 401);
+        assert_eq!(e.status(Method::GET, "/v1/session", malformed).await, 401);
     }
 
     // Unknown / malformed kcak_ keys: the same bare 401 as any other bad token.
     let bad = e
-        .call(Method::GET, "/admin/whoami", "kcak_nope", None)
+        .call(Method::GET, "/v1/session", "kcak_nope", None)
         .await;
-    let other = e.call(Method::GET, "/admin/whoami", "nope", None).await;
+    let other = e.call(Method::GET, "/v1/session", "nope", None).await;
     assert_eq!(bad.status(), 401);
     assert_eq!(bad.text().await.unwrap(), other.text().await.unwrap());
 
@@ -277,12 +298,12 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 401);
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE username = 'alice'"#)
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 200);
     let _ = id_ok;
 }
 
@@ -456,8 +477,8 @@ async fn create_validation_and_revoke_semantics() {
     );
     // A key is not a session: logout refuses it and leaves it working.
     let (_, key) = e.mint(&s, "alice", "lo").await;
-    assert_eq!(e.status(Method::POST, "/admin/logout", &key).await, 400);
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &key).await, 200);
+    assert_eq!(e.status(Method::DELETE, "/v1/session", &key).await, 400);
+    assert_eq!(e.status(Method::GET, "/v1/session", &key).await, 200);
 }
 
 #[tokio::test]
@@ -477,11 +498,11 @@ async fn last_used_is_recorded_at_most_once_a_minute() {
         .unwrap()
     };
     assert!(last().await.is_none());
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     let first = last().await.expect("first use recorded");
 
     // Within the minute: no further write.
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     assert_eq!(last().await, Some(first));
 
     // Older than a minute: refreshed.
@@ -493,7 +514,7 @@ async fn last_used_is_recorded_at_most_once_a_minute() {
     .await
     .unwrap();
     let stale = last().await.unwrap();
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     assert!(last().await.unwrap() > stale);
 }
 
@@ -665,7 +686,7 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
     .await;
     let whoami = |key: &str| {
         let (e, key) = (&e, key.to_string());
-        async move { e.status(Method::GET, "/admin/whoami", &key).await }
+        async move { e.status(Method::GET, "/v1/session", &key).await }
     };
     assert_eq!((whoami(&bob1).await, whoami(&carol1).await), (200, 200));
 
@@ -756,9 +777,9 @@ async fn revoke_all_by_an_api_key_of_an_admin_works_and_revoking_ones_own_keys_s
             .await,
         204
     );
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &k2).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &k2).await, 401);
     assert_eq!(
-        e.status(Method::GET, "/admin/whoami", &s).await,
+        e.status(Method::GET, "/v1/session", &s).await,
         200,
         "the session stays"
     );

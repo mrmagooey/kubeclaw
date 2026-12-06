@@ -1,4 +1,4 @@
-//! A user's own keys, `GET/POST /v1/api-keys` and `DELETE /v1/api-keys/:id`, and the operator routes for ANOTHER user's keys,
+//! A user's own keys, `GET/POST /v1/api-keys` and `GET/DELETE /v1/api-keys/:id`, and the operator routes for ANOTHER user's keys,
 //! `POST/GET /admin/users/:username/api-keys`, `GET/DELETE .../api-keys/:id` and `DELETE .../api-keys` (forgejo #1; API cycle C, C-01).
 //!
 //! An admin API key is a long-lived, revocable credential (`Authorization: Bearer kcak_...`) that authenticates as its
@@ -188,6 +188,7 @@ pub fn own_routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/api-keys", list_own_route, KEYS)
         .post("/v1/api-keys", create_own_route, KEYS)
+        .get("/v1/api-keys/:id", get_own_route, KEYS)
         .delete("/v1/api-keys/:id", revoke_own_route, KEYS)
 }
 
@@ -385,6 +386,21 @@ pub async fn get_api_key_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<KeyView>, AdminError> {
     let t = target_by_username(&state, caller, &username).await?;
+    match api_key::get(&state.pool, t.user_id, id).await {
+        Ok(Some(row)) => Ok(Json(KeyView::from(row))),
+        Ok(None) => Err(key_not_found()),
+        Err(_) => Err(AdminError::internal()),
+    }
+}
+
+/// `GET /v1/api-keys/:id`: one of the caller's own keys (a key of another user is `404 api_key_not_found`).
+pub async fn get_own_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal: caller, .. }: Authed,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<Json<KeyView>, AdminError> {
+    let (t, _) = own_target(&state, caller).await?;
     match api_key::get(&state.pool, t.user_id, id).await {
         Ok(Some(row)) => Ok(Json(KeyView::from(row))),
         Ok(None) => Err(key_not_found()),

@@ -148,7 +148,8 @@ impl W {
         .unwrap()
     }
 
-    async fn api_key(&self, token: &str, user: &str, extra: Value) -> String {
+    /// A key of the caller (`token` is the user's own session; `/v1/api-keys`).
+    async fn api_key(&self, token: &str, _user: &str, extra: Value) -> String {
         let mut body = json!({"name": Uuid::new_v4().to_string()});
         body.as_object_mut()
             .unwrap()
@@ -156,7 +157,7 @@ impl W {
         let (s, v) = self
             .call(
                 Method::POST,
-                &format!("/admin/users/{user}/api-keys"),
+                "/v1/api-keys",
                 token,
                 Some(body),
             )
@@ -1280,7 +1281,7 @@ async fn a_password_set_ends_the_users_earlier_sessions_only() {
     let w = world(None).await;
     let alice = w.login("alice").await;
     let bob = w.login("bob").await;
-    assert_eq!(w.get("/admin/whoami", &alice).await.0, 200);
+    assert_eq!(w.get("/v1/session", &alice).await.0, 200);
     let new_pw = "another-horse-battery-33";
     let (s, v) = w
         .call(
@@ -1292,22 +1293,22 @@ async fn a_password_set_ends_the_users_earlier_sessions_only() {
         .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(
-        w.get("/admin/whoami", &alice).await.0,
+        w.get("/v1/session", &alice).await.0,
         401,
         "the earlier session is over"
     );
     assert_eq!(
-        w.get("/admin/whoami", &bob).await.0,
+        w.get("/v1/session", &bob).await.0,
         200,
         "another user's session is untouched"
     );
     assert_eq!(
-        w.get("/admin/whoami", &w.root).await.0,
+        w.get("/v1/session", &w.root).await.0,
         200,
         "the operator's own session is untouched"
     );
     let fresh = http_login(w.addr, "alice", new_pw).await;
-    assert_eq!(w.get("/admin/whoami", &fresh).await.0, 200);
+    assert_eq!(w.get("/v1/session", &fresh).await.0, 200);
 }
 
 /// F7: the integration flag is guarded like a password reset, and clearing it on a user with in-force grants as delegate (which

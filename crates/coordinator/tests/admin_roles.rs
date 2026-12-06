@@ -117,6 +117,8 @@ async fn spawn_admin_server_with_policy(
 /// this wrapper leaves untouched by delegating the whole call.
 struct FailingEffectiveGrants {
     inner: SqlPolicyEngine,
+    /// Off until the test has logged in: the login's session object (`POST /v1/session`) reads the effective grants too.
+    armed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -125,7 +127,10 @@ impl PolicyEngine for FailingEffectiveGrants {
         self.inner.authorize(req).await
     }
 
-    async fn effective_grants(&self, _principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+    async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet> {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.effective_grants(principal).await;
+        }
         anyhow::bail!("simulated effective_grants failure")
     }
 }
@@ -137,7 +142,7 @@ async fn login(
     password: &str,
 ) -> String {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await
@@ -1098,8 +1103,10 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_put_and_del
 
     // A second server, sharing the same pool, whose PolicyEngine makes
     // `effective_grants` fail unconditionally.
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let policy: Arc<dyn PolicyEngine> = Arc::new(FailingEffectiveGrants {
         inner: SqlPolicyEngine::new(pool.clone()),
+        armed: armed.clone(),
     });
     let broken_addr =
         spawn_admin_server_with_policy(pool.clone(), Catalog { entries: vec![] }, policy).await;
@@ -1110,6 +1117,7 @@ async fn effective_grants_failing_returns_500_and_writes_nothing_for_put_and_del
         "correct-horse-battery-32",
     )
     .await;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let put_resp = client
         .put(format!(

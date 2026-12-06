@@ -137,7 +137,7 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
         .filter(|s| s.access == Access::Public)
         .collect();
     assert_eq!(public.len(), 1);
-    assert_eq!(public[0].path, "/authenticate");
+    assert_eq!(public[0].path, "/v1/session");
 }
 
 /// The audit export and the post-restore orphan routes (docs/specs/2026-12-01-v2-data-governance.md 7.1, 9.4) are in the table with their grants.
@@ -169,7 +169,7 @@ async fn every_route_is_served_for_a_superuser() {
     let w = world().await;
     // Logout revokes the session, so it goes last.
     let mut table = route_table();
-    table.sort_by_key(|s| s.path == "/admin/logout");
+    table.sort_by_key(|s| s.method == "DELETE" && s.path == "/v1/session");
     for spec in &table {
         let token = (spec.access != Access::Public).then_some(w.admin.as_str());
         let r = call(&w.http, w.addr, spec, token).await;
@@ -256,10 +256,11 @@ const SECOND_CHECK_ROUTES: &[Route] = &[
 
 /// Authenticated routes whose handler enforces a rule of its own.
 const HANDLER_ENFORCED: &[Route] = &[
-    ("GET", "/admin/users/:username/api-keys"),
-    ("POST", "/admin/users/:username/api-keys"),
-    ("GET", "/admin/users/:username/api-keys/:id"),
-    ("DELETE", "/admin/users/:username/api-keys/:id"),
+    ("GET", "/v1/api-keys"),
+    ("POST", "/v1/api-keys"),
+    ("GET", "/v1/api-keys/:id"),
+    ("DELETE", "/v1/api-keys/:id"),
+    ("POST", "/v1/password"),
     ("GET", "/v1/approvals"),
     ("GET", "/v1/approvals/:id"),
     ("POST", "/v1/approvals/:id/decision"),
@@ -293,7 +294,7 @@ const HANDLER_ENFORCED: &[Route] = &[
 ];
 
 /// Any valid credential and nothing else.
-const PLAIN_AUTHENTICATED: &[Route] = &[("POST", "/admin/logout"), ("GET", "/admin/whoami")];
+const PLAIN_AUTHENTICATED: &[Route] = &[("DELETE", "/v1/session"), ("GET", "/v1/session"), ("GET", "/v1/audit")];
 
 fn routes_where(f: impl Fn(&Access) -> bool) -> BTreeSet<Route> {
     let table: &'static [RouteSpec] = Box::leak(route_table().into_boxed_slice());
@@ -310,7 +311,7 @@ fn access_kinds_match_the_pinned_sets() {
     assert_eq!(handler_enforced, HANDLER_ENFORCED.iter().copied().collect::<BTreeSet<_>>());
     let plain = routes_where(|a| matches!(a, Access::Authenticated { handler_enforced: None }));
     assert_eq!(plain, PLAIN_AUTHENTICATED.iter().copied().collect::<BTreeSet<_>>());
-    assert_eq!(routes_where(|a| *a == Access::Public), BTreeSet::from([("POST", "/authenticate")]));
+    assert_eq!(routes_where(|a| *a == Access::Public), BTreeSet::from([("POST", "/v1/session")]));
     let grants = routes_where(|a| matches!(a, Access::Grant { .. }));
     for r in SECOND_CHECK_ROUTES {
         assert!(grants.contains(r), "{r:?} is not a Grant route");
@@ -424,8 +425,18 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "an invalid decision body is still a 400 for a valid session");
-    // Handler-enforced API-key routes: the body extractor runs inside the handler, before the handler's own self-or-admin check,
-    // so for an authenticated caller a malformed body is still a 400 here (the 403 for another user's keys needs a parsable body).
+    // The caller's own key route is handler-enforced: a valid session reaches the body extractor, so a malformed body is a 400.
+    let r = w
+        .http
+        .post(format!("http://{}/v1/api-keys", w.addr))
+        .bearer_auth(&w.plain)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "the body extractor runs on the own-keys route");
+    // The operator key route is a Grant route (`admin admin:users`): without the grant it is 403 before the body is read.
     let r = w
         .http
         .post(format!("http://{}/admin/users/root/api-keys", w.addr))
@@ -435,11 +446,11 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 400, "the body extractor still runs before the handler's own check on this route");
+    assert_eq!(r.status(), 403, "the grant comes before the body on the operator key route");
     // Plain Authenticated: a valid session is served, and an unknown parameter is refused after authentication (never before it).
     let r = w
         .http
-        .get(format!("http://{}/admin/whoami", w.addr))
+        .get(format!("http://{}/v1/session", w.addr))
         .bearer_auth(&w.plain)
         .send()
         .await
@@ -447,7 +458,7 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
     assert_eq!(r.status(), 200);
     let r = w
         .http
-        .get(format!("http://{}/admin/whoami?bogus=1", w.addr))
+        .get(format!("http://{}/v1/session?bogus=1", w.addr))
         .bearer_auth(&w.plain)
         .send()
         .await
@@ -456,7 +467,7 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
     // A route that takes no body refuses one (the session stays valid).
     let r = w
         .http
-        .post(format!("http://{}/admin/logout", w.addr))
+        .delete(format!("http://{}/v1/session", w.addr))
         .bearer_auth(&w.plain)
         .header("content-type", "application/json")
         .body("{not json")
@@ -466,7 +477,7 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
     assert_eq!(r.status(), 400);
     let r = w
         .http
-        .post(format!("http://{}/admin/logout", w.addr))
+        .delete(format!("http://{}/v1/session", w.addr))
         .bearer_auth(&w.plain)
         .send()
         .await
@@ -508,11 +519,46 @@ async fn an_unauthenticated_malformed_request_to_a_handler_enforced_route_is_401
     // A plain Authenticated route too.
     let r = w
         .http
-        .post(format!("http://{}/admin/logout", w.addr))
+        .delete(format!("http://{}/v1/session", w.addr))
         .header("content-type", "application/json")
         .body("{not json")
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+}
+
+/// Convention 1 (docs/specs/2026-12-06-v2-api-consistency.md, `docs/ADMIN-API.md` "Prefixes"): `/admin/*` needs an `admin:<resource>` grant;
+/// `/v1/*` serves the caller's own data, or data delegated to the caller, and never needs an `admin:*` grant; nothing user-facing lives
+/// outside `/v1`. Probes (`/healthz`, `/readyz`) are the only unprefixed routes and are not part of the route table.
+const PROBES: &[&str] = &[];
+/// Routes that break the rule on purpose, each with its reason. Empty: cycle C moved the last one.
+const PREFIX_EXCEPTIONS: &[(&str, &str, &str)] = &[];
+
+#[test]
+fn every_route_is_under_admin_or_v1_and_the_prefix_decides_the_access_class() {
+    let mut offences = Vec::new();
+    for s in route_table() {
+        let key = (s.method.as_str().to_string(), s.path.to_string());
+        if PREFIX_EXCEPTIONS.iter().any(|(m, p, _)| (*m, *p) == (key.0.as_str(), key.1.as_str())) {
+            continue;
+        }
+        let admin_grant = matches!(s.access, Access::Grant { resource, .. } if resource.starts_with("admin:"));
+        let any_grant = matches!(s.access, Access::Grant { .. });
+        if s.path.starts_with("/admin/") {
+            if !admin_grant {
+                offences.push(format!("{} {}: an /admin route without an admin:* grant ({:?})", s.method, s.path, s.access));
+            }
+        } else if s.path.starts_with("/v1/") {
+            if any_grant {
+                offences.push(format!("{} {}: a /v1 route that needs a grant ({:?})", s.method, s.path, s.access));
+            }
+        } else if !PROBES.contains(&s.path) {
+            offences.push(format!("{} {}: neither /admin nor /v1 nor a probe", s.method, s.path));
+        }
+    }
+    assert!(offences.is_empty(), "convention 1 is broken:\n{}", offences.join("\n"));
+    for (m, p, why) in PREFIX_EXCEPTIONS {
+        assert!(route_table().iter().any(|s| s.method.as_str() == *m && s.path == *p), "stale exception {m} {p}: {why}");
+    }
 }

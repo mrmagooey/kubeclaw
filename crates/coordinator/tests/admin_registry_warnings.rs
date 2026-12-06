@@ -103,7 +103,7 @@ async fn admin_token(
     .await
     .unwrap();
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&serde_json::json!({ "type": "local", "username": "admin", "password": "admin password 123" }))
         .send()
         .await

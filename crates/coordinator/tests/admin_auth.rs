@@ -121,7 +121,7 @@ async fn authenticate_http(
     password: &str,
 ) -> reqwest::Response {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&serde_json::json!({
             "type": "local",
             "username": username,
@@ -129,7 +129,7 @@ async fn authenticate_http(
         }))
         .send()
         .await
-        .expect("send /authenticate request")
+        .expect("send /v1/session request")
 }
 
 async fn get_admin_users(
@@ -951,11 +951,11 @@ async fn jwks_server(public: &rsa::RsaPublicKey) -> (wiremock::MockServer, Strin
 
 async fn oidc_authenticate(addr: std::net::SocketAddr, token: &str) -> reqwest::Response {
     reqwest::Client::new()
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&serde_json::json!({"type": "oidc", "id_token": token}))
         .send()
         .await
-        .expect("send /authenticate")
+        .expect("send /v1/session")
 }
 
 /// #12 regression: an ID token minted for the channel audience is NOT an
@@ -975,7 +975,7 @@ async fn a_channel_audience_id_token_is_refused_at_admin_login_but_the_admin_aud
 
     // Positive control: the admin-audience token logs in.
     let ok = oidc_authenticate(addr, &oidc_token(&private, ADMIN_AUDIENCE, "root")).await;
-    assert_eq!(ok.status(), 200, "an admin-audience token must log in");
+    assert_eq!(ok.status(), 201, "an admin-audience token must log in");
     assert!(ok.json::<serde_json::Value>().await.unwrap()["token"].is_string());
 
     // The bug: the same IdP's token for a channel adapter must be refused.
@@ -1034,7 +1034,7 @@ async fn sixth_bad_password_is_429_with_retry_after_audited_and_never_reaches_th
     // decay by time alone, so a valid account cannot launder a spraying IP.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let r = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     // One more failure is admitted (the IP's backoff has expired) and is the IP's 7th: it backs the IP off
     // again at once, where a reset IP counter would allow four more.
     assert_eq!(
@@ -1108,7 +1108,7 @@ async fn throttling_is_per_username_and_per_ip_independently() {
         authenticate_http(&b, addr, "y", "y-correct-password")
             .await
             .status(),
-        200
+        201
     );
     // The cap is the backoff window, not forever: after it elapses X can log in.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -1116,7 +1116,7 @@ async fn throttling_is_per_username_and_per_ip_independently() {
         authenticate_http(&b, addr, "x", "x-correct-password")
             .await
             .status(),
-        200
+        201
     );
 }
 
@@ -1129,7 +1129,7 @@ async fn logout_revokes_the_token_and_it_cannot_be_reused() {
     let logout = |token: Option<String>| {
         let client = client.clone();
         async move {
-            let mut rb = client.post(format!("http://{addr}/admin/logout"));
+            let mut rb = client.delete(format!("http://{addr}/v1/session"));
             if let Some(t) = token {
                 rb = rb.bearer_auth(t);
             }
@@ -1140,7 +1140,7 @@ async fn logout_revokes_the_token_and_it_cannot_be_reused() {
         let client = client.clone();
         async move {
             client
-                .get(format!("http://{addr}/admin/whoami"))
+                .get(format!("http://{addr}/v1/session"))
                 .bearer_auth(token)
                 .send()
                 .await
@@ -1217,11 +1217,11 @@ async fn parallel_bad_logins_for_one_username_reach_the_authenticator_at_most_fi
 
 async fn oidc_post(client: &reqwest::Client, addr: std::net::SocketAddr) -> reqwest::Response {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&serde_json::json!({"type": "oidc", "id_token": "anything"}))
         .send()
         .await
-        .expect("send /authenticate")
+        .expect("send /v1/session")
 }
 
 /// A server whose authenticator has no OIDC half (admin OIDC disabled).
@@ -1252,7 +1252,7 @@ async fn oidc_login_with_no_admin_verifier_is_501_admin_oidc_disabled_unaudited_
 
     // The IP's budget is untouched: a password login from the same IP succeeds.
     let ok = authenticate_http(&client, addr, "alice", "correct horse battery staple").await;
-    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.status(), 201);
 
     // A wrong password is still a bare 401 and still counted/audited.
     let bad = authenticate_http(&client, addr, "alice", "wrong-password-xyzzy").await;

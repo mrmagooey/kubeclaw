@@ -2191,7 +2191,7 @@ async fn approval_list_get_and_deny_drive_the_admin_routes() {
     // `api-key create --approvals`: the plaintext key is accepted by `/v1/approvals`; a plain key is not.
     let alice = login("alice");
     let create = |name: &str, flag: bool| {
-        let mut args = vec!["--url", url.as_str(), "api-key", "create", "--username", "alice", "--name", name, "--token", alice.as_str()];
+        let mut args = vec!["--url", url.as_str(), "api-key", "create", "--name", name, "--token", alice.as_str()];
         if flag {
             args.push("--approvals");
         }
@@ -2985,7 +2985,7 @@ async fn api_key_revoke_all_revokes_every_key_of_the_user() {
     let (op_token, bob_token) = (login("op", "op password 123"), login("bob", "bob password 123"));
     let mint = |name: &str| {
         let out = run_cli(
-            &["--url", &url, "api-key", "create", "--username", "bob", "--name", name, "--token", &bob_token],
+            &["--url", &url, "api-key", "create", "--name", name, "--token", &bob_token],
             None,
         );
         assert!(out.status_ok, "{}", out.stderr);
@@ -2995,7 +2995,7 @@ async fn api_key_revoke_all_revokes_every_key_of_the_user() {
     let client = reqwest::Client::new();
     let whoami = |key: String| {
         let (client, url) = (client.clone(), url.clone());
-        async move { client.get(format!("{url}/admin/whoami")).bearer_auth(key).send().await.unwrap().status().as_u16() }
+        async move { client.get(format!("{url}/v1/session")).bearer_auth(key).send().await.unwrap().status().as_u16() }
     };
     assert_eq!(whoami(keys[0].clone()).await, 200);
     for _ in 0..2 {
@@ -3006,4 +3006,55 @@ async fn api_key_revoke_all_revokes_every_key_of_the_user() {
     let unknown = run_cli(&["--url", &url, "api-key", "revoke-all", "--username", "ghost", "--token", &op_token], None);
     assert!(!unknown.status_ok);
     assert!(unknown.stderr.starts_with("not found:"), "{}", unknown.stderr);
+}
+
+/// Cycle C: `session show`, `password change`, `audit mine` and the own/operator split of `api-key`, through the real CLI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_show_password_change_audit_mine_and_own_keys_work_through_the_cli() {
+    let (pool, _c) = test_pool().await;
+    let op = seed_local_user(&pool, "op", "op password 123").await;
+    grant(&pool, &op, "admin", "admin:users").await;
+    seed_local_user(&pool, "bob", "bob password 123").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = |user: &str, pw: &str| {
+        let out = run_cli(&["--url", &url, "login", "--username", user, "--password", pw], None);
+        assert!(out.status_ok, "{}", out.stderr);
+        out.stdout
+    };
+    let (op_token, bob_token) = (login("op", "op password 123"), login("bob", "bob password 123"));
+
+    let show = run_cli(&["--url", &url, "session", "show", "--token", &bob_token], None);
+    assert!(show.status_ok, "{}", show.stderr);
+    let v: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+    assert_eq!((v["user"]["username"].as_str(), v["credential"]["kind"].as_str(), v["is_operator"].as_bool()), (Some("bob"), Some("session"), Some(false)));
+
+    // Own keys without --username; an operator reads another user's with it, and bob may not use the operator route.
+    let made = run_cli(&["--url", &url, "api-key", "create", "--name", "k1", "--token", &bob_token], None);
+    assert!(made.status_ok, "{}", made.stderr);
+    let own = run_cli(&["--url", &url, "api-key", "list", "--token", &bob_token], None);
+    assert!(own.status_ok && own.stdout.contains("\"k1\""), "{}", own.stderr);
+    let theirs = run_cli(&["--url", &url, "api-key", "list", "--username", "bob", "--token", &op_token], None);
+    assert!(theirs.status_ok && theirs.stdout.contains("\"k1\""), "{}", theirs.stderr);
+    let refused = run_cli(&["--url", &url, "api-key", "list", "--username", "bob", "--token", &bob_token], None);
+    assert!(!refused.status_ok && refused.stderr.starts_with("not authorized:"), "{}", refused.stderr);
+
+    // The server's `field` is printed beside the code.
+    let unknown = run_cli(&["--url", &url, "api-key", "list", "--username", "ghost", "--token", &op_token], None);
+    assert!(!unknown.status_ok && unknown.stderr.contains("(user_not_found)"), "{}", unknown.stderr);
+    let bad = run_cli(&["--url", &url, "audit", "mine", "--verdict", "maybe", "--token", &bob_token], None);
+    assert!(!bad.status_ok && bad.stderr.contains("(invalid_verdict, field: verdict)"), "{}", bad.stderr);
+
+    // Change the password: stdin carries current and new; every session ends, the new password logs in.
+    let wrong = run_cli(&["--url", &url, "password", "change", "--token", &bob_token], Some("not the password\nbrand new password 456\n"));
+    assert!(!wrong.status_ok && wrong.stderr.contains("(wrong_password)"), "{}", wrong.stderr);
+    let one_line = run_cli(&["--url", &url, "password", "change", "--token", &bob_token], Some("bob password 123\n"));
+    assert!(!one_line.status_ok && one_line.stderr.contains("two lines"), "{}", one_line.stderr);
+    let done = run_cli(&["--url", &url, "password", "change", "--token", &bob_token], Some("bob password 123\nbrand new password 456\n"));
+    assert!(done.status_ok, "{}", done.stderr);
+    assert!(!run_cli(&["--url", &url, "session", "show", "--token", &bob_token], None).status_ok);
+    let again = login("bob", "brand new password 456");
+    let mine = run_cli(&["--url", &url, "audit", "mine", "--token", &again], None);
+    assert!(mine.status_ok, "{}", mine.stderr);
+    assert!(mine.stdout.contains("changed own password"), "{}", mine.stdout);
 }

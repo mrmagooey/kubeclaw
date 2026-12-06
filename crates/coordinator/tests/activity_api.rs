@@ -721,7 +721,7 @@ async fn revoked_session_ends_with_session_expired_at_keepalive() {
     let r = aw
         .w
         .http
-        .post(url(&aw, "/admin/logout"))
+        .delete(url(&aw, "/v1/session"))
         .bearer_auth(&aw.w.token)
         .send()
         .await

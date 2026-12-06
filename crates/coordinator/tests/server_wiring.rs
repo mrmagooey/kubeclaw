@@ -632,7 +632,7 @@ async fn admin_login(w: &Wiring, token: &str) -> u16 {
     let app = kubeclaw_coordinator::admin_router(w.admin_state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     reqwest::Client::new()
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "oidc", "id_token": token}))
         .send()
         .await

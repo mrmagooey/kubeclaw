@@ -651,7 +651,7 @@ pub fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
 /// HTTP login against the admin server (the CLI path is `run_cli`'s `login`).
 pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &str) -> String {
     let resp = reqwest::Client::new()
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&serde_json::json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await

@@ -468,7 +468,7 @@ async fn ann_key(w: &W, body: Value) -> (String, String) {
         w,
         Some(&w.ann_token.clone()),
         Method::POST,
-        "/admin/users/ann/api-keys",
+        "/v1/api-keys",
         Some(body),
         &[],
     )
@@ -961,8 +961,12 @@ async fn a_tool_call_key_works_only_here_and_only_for_the_tools_it_names() {
             Some(start_body("t")),
         ),
         (Method::GET, "/v1/approvals".to_string(), None),
-        (Method::GET, "/admin/whoami".to_string(), None),
-        (Method::GET, "/admin/users/ann/api-keys".to_string(), None),
+        (Method::DELETE, "/v1/session".to_string(), None),
+        (Method::GET, "/v1/audit".to_string(), None),
+        (Method::GET, "/v1/api-keys".to_string(), None),
+        (Method::POST, "/v1/api-keys".to_string(), Some(json!({"name": "x"}))),
+        (Method::DELETE, format!("/v1/api-keys/{scoped_id}"), None),
+        (Method::POST, "/v1/password".to_string(), Some(json!({"current_password": "x", "new_password": "y"}))),
         (
             Method::DELETE,
             format!("/admin/users/ann/api-keys/{scoped_id}"),
@@ -977,6 +981,11 @@ async fn a_tool_call_key_works_only_here_and_only_for_the_tools_it_names() {
             r.body
         );
     }
+    // The one route besides `/v1/tool-calls*` a scoped key reaches: `GET /v1/session` (it describes the key).
+    let r = send(&w, Some(&scoped), Method::GET, "/v1/session", None, &[]).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["credential"]["kind"], "api_key");
+    assert_eq!(r.body["credential"]["tools"], json!(["plain"]), "{}", r.body);
     // Twin: the ordinary key is accepted on those routes.
     assert_eq!(
         send(
@@ -996,7 +1005,7 @@ async fn a_tool_call_key_works_only_here_and_only_for_the_tools_it_names() {
             &w,
             Some(&plain_key),
             Method::GET,
-            "/admin/whoami",
+            "/v1/session",
             None,
             &[]
         )
@@ -1020,7 +1029,7 @@ async fn a_tool_call_key_works_only_here_and_only_for_the_tools_it_names() {
         &w,
         Some(&w.ann_token.clone()),
         Method::GET,
-        "/admin/users/ann/api-keys",
+        "/v1/api-keys",
         None,
         &[],
     )
@@ -1077,7 +1086,7 @@ async fn a_scope_is_validated_and_never_combined_with_approvals() {
             &w,
             Some(&tok),
             Method::POST,
-            "/admin/users/ann/api-keys",
+            "/v1/api-keys",
             Some(body),
             &[],
         )
@@ -1099,7 +1108,7 @@ async fn a_scope_is_validated_and_never_combined_with_approvals() {
         &w,
         Some(&tok),
         Method::POST,
-        "/admin/users/ann/api-keys",
+        "/v1/api-keys",
         Some(json!({"name": "f", "tools": ok})),
         &[],
     )
