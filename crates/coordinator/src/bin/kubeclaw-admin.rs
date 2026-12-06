@@ -3960,11 +3960,10 @@ async fn run() -> anyhow::Result<()> {
                         .send()
                         .await?;
                     let status = resp.status();
-                    let response_body = resp.text().await.unwrap_or_default();
                     if !status.is_success() {
+                        let response_body = resp.text().await.unwrap_or_default();
                         anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
                     }
-                    println!("{}", response_body.trim());
                 } else {
                     let parsed = list_all(
                         &client,

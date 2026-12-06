@@ -101,11 +101,11 @@ async fn users_and_groups_have_item_urls_and_mutations_return_the_resource() {
     let created = json_of(created).await;
     assert_eq!(created["username"], "carol");
     assert_eq!(created["status"], "active");
-    let user_id = created["user_id"].as_str().unwrap();
-    assert!(uuid::Uuid::parse_str(user_id).is_ok(), "user_id is a UUID");
+    let user_id = created["id"].as_str().unwrap();
+    assert!(uuid::Uuid::parse_str(user_id).is_ok(), "id is a UUID");
     assert!(
-        created.get("id").is_none(),
-        "one vocabulary: user_id, not id"
+        created.get("user_id").is_none(),
+        "one vocabulary: the resource's own id is `id`"
     );
     assert!(!created.to_string().contains("a long enough password"));
     assert_eq!(json_of(a.get(&["users", "carol"]).await).await, created);
@@ -116,7 +116,7 @@ async fn users_and_groups_have_item_urls_and_mutations_return_the_resource() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|u| u["user_id"] == user_id && u["username"] == "carol"));
+        .any(|u| u["id"] == user_id && u["username"] == "carol"));
 
     // Unknown user: the JSON 404.
     let missing = a.get(&["users", "ghost"]).await;
@@ -152,7 +152,7 @@ async fn users_and_groups_have_item_urls_and_mutations_return_the_resource() {
     assert_eq!(member.status(), 201);
     assert_eq!(
         json_of(member).await,
-        json!({"username": "carol", "source": "local"})
+        json!({"user": {"id": user_id, "username": "carol", "integration": false}, "source": "local"})
     );
     assert_eq!(
         json_of(a.get(&["groups", "ops"]).await).await,
@@ -241,7 +241,8 @@ async fn bindings_have_a_body_less_item_path_and_the_old_body_delete_is_gone() {
     assert_eq!(b["role"], "viewer");
     assert_eq!(b["subject_kind"], "user");
     assert_eq!(b["subject"], "dave");
-    assert!(uuid::Uuid::parse_str(b["user_id"].as_str().unwrap()).is_ok());
+    assert!(uuid::Uuid::parse_str(b["user"]["id"].as_str().unwrap()).is_ok());
+    assert_eq!(b["user"]["username"], "dave");
 
     // GET on the item path returns the same row, and the list's `subject` feeds straight back into it.
     let got = a.get(&["bindings", "viewer", "user", "dave"]).await;
@@ -305,7 +306,7 @@ async fn bindings_have_a_body_less_item_path_and_the_old_body_delete_is_gone() {
         a.delete(&["bindings", "viewer", "user", "dave"])
             .await
             .status(),
-        404
+        204
     );
 }
 
@@ -327,8 +328,8 @@ async fn identities_have_a_body_less_item_path_with_encoded_subjects() {
         assert_eq!(linked.status(), 201, "{subject}");
         let linked = json_of(linked).await;
         assert_eq!(linked["subject"], subject);
-        assert_eq!(linked["username"], "erin");
-        assert!(uuid::Uuid::parse_str(linked["user_id"].as_str().unwrap()).is_ok());
+        assert_eq!(linked["user"]["username"], "erin");
+        assert!(uuid::Uuid::parse_str(linked["user"]["id"].as_str().unwrap()).is_ok());
 
         let got = a.get(&["identities", "channel:matrix", subject]).await;
         assert_eq!(got.status(), 200, "{subject}");
@@ -371,7 +372,7 @@ async fn identities_have_a_body_less_item_path_with_encoded_subjects() {
             a.delete(&["identities", "channel:matrix", subject])
                 .await
                 .status(),
-            404
+            204
         );
     }
 }
@@ -437,11 +438,12 @@ async fn quota_buckets_have_an_item_path_and_put_returns_the_bucket() {
             .status(),
         404
     );
+    // The repeat of a delete is 204.
     assert_eq!(
         a.delete(&["quota", "user", "frank", "llm_turn"])
             .await
             .status(),
-        404
+        204
     );
 }
 
@@ -477,8 +479,8 @@ async fn schedules_and_turns_have_item_gets_and_a_user_filter() {
     assert_eq!(one.status(), 200);
     let one = json_of(one).await;
     assert_eq!(one["id"], sa.0.to_string());
-    assert_eq!(one["username"], "alice");
-    assert_eq!(one["user_id"], alice.to_string());
+    assert_eq!(one["user"]["username"], "alice");
+    assert_eq!(one["user"]["id"], alice.to_string());
     assert!(one.get("principal").is_none());
     assert_eq!(
         a.get(&["schedules", &uuid::Uuid::new_v4().to_string()])
@@ -498,7 +500,7 @@ async fn schedules_and_turns_have_item_gets_and_a_user_filter() {
     .await;
     let items = by_user["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["username"], "bob");
+    assert_eq!(items[0]["user"]["username"], "bob");
 
     // Turns: GET :turn_id, the `user` filter, user_id + username on rows.
     let (t_a, t_b) = (
@@ -519,9 +521,9 @@ async fn schedules_and_turns_have_item_gets_and_a_user_filter() {
     let turn = a.get(&["turns", &t_a]).await;
     assert_eq!(turn.status(), 200);
     let turn = json_of(turn).await;
-    assert_eq!(turn["turn_id"], t_a);
-    assert_eq!(turn["username"], "alice");
-    assert_eq!(turn["user_id"], alice.to_string());
+    assert_eq!(turn["id"], t_a);
+    assert_eq!(turn["user"]["username"], "alice");
+    assert_eq!(turn["user"]["id"], alice.to_string());
     assert!(turn.get("principal").is_none());
     assert_eq!(
         a.get(&["turns", &uuid::Uuid::new_v4().to_string()])
@@ -541,7 +543,7 @@ async fn schedules_and_turns_have_item_gets_and_a_user_filter() {
     .await;
     let items = filtered["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["turn_id"], t_b);
+    assert_eq!(items[0]["id"], t_b);
     let ghost = a
         .http
         .get(format!("http://{}/admin/turns?user=ghost", a.addr))
@@ -577,8 +579,8 @@ async fn audit_rows_carry_user_id_and_username_and_filter_on_user() {
     let items = rows["items"].as_array().unwrap();
     assert!(!items.is_empty());
     for row in items {
-        assert_eq!(row["username"], "root");
-        assert_eq!(row["user_id"], root_id.to_string());
+        assert_eq!(row["user"]["username"], "root");
+        assert_eq!(row["user"]["id"], root_id.to_string());
     }
 }
 
@@ -603,7 +605,7 @@ async fn services_and_secrets_have_item_gets_and_one_vocabulary() {
     // Secrets: PUT returns the metadata, GET :name returns it, neither carries the value.
     const VALUE: &str = "sk-very-secret-value";
     let put = a.put(&["secrets", "acme"], json!({"value": VALUE})).await;
-    assert_eq!(put.status(), 200);
+    assert_eq!(put.status(), 201);
     let put = json_of(put).await;
     assert_eq!(put["name"], "acme");
     assert_eq!(put["mode"], "managed");
@@ -646,8 +648,8 @@ async fn services_and_secrets_have_item_gets_and_one_vocabulary() {
     assert_eq!(created.status(), 201);
     let created = json_of(created).await;
     let id = created["id"].as_str().unwrap().to_string();
-    assert!(created["username"].is_null() && created["user_id"].is_null());
-    assert!(created.get("owner").is_none() && created.get("owner_id").is_none());
+    assert!(created["user"].is_null());
+    assert!(created.get("owner").is_none() && created.get("owner_id").is_none() && created.get("user_id").is_none());
     let owned = uuid::Uuid::new_v4();
     common::seed_service(
         &pool,
@@ -662,8 +664,8 @@ async fn services_and_secrets_have_item_gets_and_one_vocabulary() {
     )
     .await;
     let one = json_of(a.get(&["services", &owned.to_string()]).await).await;
-    assert_eq!(one["username"], "alice");
-    assert_eq!(one["user_id"], alice.to_string());
+    assert_eq!(one["user"]["username"], "alice");
+    assert_eq!(one["user"]["id"], alice.to_string());
     assert_eq!(json_of(a.get(&["services", &id]).await).await, created);
     assert_eq!(
         a.get(&["services", &uuid::Uuid::new_v4().to_string()])

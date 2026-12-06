@@ -79,7 +79,7 @@ async fn list_and_get_need_admin_approvals_read_and_never_show_arguments() {
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
     finish(&w, r).await;
     let (_, list) = get_as(&w, &reader, "/admin/approvals").await;
-    assert_eq!(list["items"][0]["user"], "alice");
+    assert_eq!(list["items"][0]["user"]["username"], "alice");
     assert!(list["items"][0].get("arguments").is_none());
     let (status, got) = get_as(&w, &reader, &format!("/admin/approvals/{id}")).await;
     assert_eq!((status, got["status"].as_str(), got["user"]["username"].as_str()), (200, Some("approved"), Some("alice")));

@@ -1367,7 +1367,7 @@ async fn renewal_with_a_valid_credential_mints_a_token_for_that_instance_only() 
         None,
     )
     .await;
-    assert_eq!(r.status(), 201);
+    assert_eq!(r.status(), 200);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())
@@ -1390,7 +1390,7 @@ async fn renewal_with_a_valid_credential_mints_a_token_for_that_instance_only() 
         Some(serde_json::json!({"ttl_secs": 120})),
     )
     .await;
-    assert_eq!(r.status(), 201);
+    assert_eq!(r.status(), 200);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())
@@ -1499,7 +1499,7 @@ async fn renewal_refuses_ttl_over_max_and_junk_bodies_and_is_503_when_minting_is
         )
         .await
         .status(),
-        201
+        200
     );
 
     // A blob server built without keyring/catalog never mints.
@@ -1546,7 +1546,7 @@ async fn renewal_honours_an_entries_subset_and_refuses_anything_outside_the_allo
     };
 
     let r = go(serde_json::json!({"entries": ["tunnel-echo-2"]})).await;
-    assert_eq!(r.status(), 201);
+    assert_eq!(r.status(), 200);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())

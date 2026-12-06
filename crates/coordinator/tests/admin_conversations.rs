@@ -166,13 +166,13 @@ async fn list_filters_by_channel_instance_user_unowned_and_ref_and_pages() {
     };
     let none = get("unowned=true".into()).await;
     assert_eq!(none["items"].as_array().unwrap().len(), 1);
-    assert!(none["items"][0]["owner"].is_null());
+    assert!(none["items"][0]["user"].is_null());
     assert_eq!(none["items"][0]["ref"], "r-shared");
     let a = get("user=alice".into()).await;
     assert_eq!(
         (
             a["items"].as_array().unwrap().len(),
-            a["items"][0]["owner"].as_str()
+            a["items"][0]["user"]["username"].as_str()
         ),
         (1, Some("alice"))
     );
@@ -346,8 +346,8 @@ async fn delete_erases_through_erase_by_id_and_a_second_delete_is_404() {
         .bind(format!("conversation:{id}")).fetch_one(&pool).await.unwrap();
     assert_eq!(admin_audit, 1, "audited against the admin principal");
     let again = del().await.unwrap();
-    assert_eq!(again.status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(again.json::<Value>().await.unwrap()["field"], "id");
+    // The repeat of a delete (the conversation is gone) is 204.
+    assert_eq!(again.status(), reqwest::StatusCode::NO_CONTENT);
     let bad = client
         .delete(format!("http://{addr}/admin/conversations/not-a-uuid"))
         .bearer_auth(&token)
@@ -518,10 +518,11 @@ async fn set_owner_binds_a_null_conversation_once() {
         put(Uuid::new_v4().to_string(), "alice").await.status(),
         reqwest::StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        put(id.to_string(), "alice").await.status(),
-        reqwest::StatusCode::NO_CONTENT
-    );
+    // Setting the owner answers the conversation, with its new owner as a user reference.
+    let set = put(id.to_string(), "alice").await;
+    assert_eq!(set.status(), reqwest::StatusCode::OK);
+    let set: Value = set.json().await.unwrap();
+    assert_eq!((set["id"].as_str(), set["user"]["username"].as_str()), (Some(id.to_string().as_str()), Some("alice")));
     let owner: Option<Uuid> =
         sqlx::query_scalar("SELECT owner_principal FROM conversation WHERE id = $1")
             .bind(id)
@@ -629,15 +630,15 @@ async fn get_returns_the_list_row_and_404s_400s_and_403s() {
         .await
         .unwrap();
     assert_eq!(row, listed["items"][0], "the same row the list shows");
-    assert_eq!(row["owner"], "alice-get");
-    assert_eq!(row["instance"], "c1");
+    assert_eq!(row["user"]["username"], "alice-get");
+    assert_eq!(row["channel_instance"], "c1");
     assert_eq!(row["ref"], "r-owned");
     let row: Value = get(rt.clone(), shared.to_string())
         .await
         .json()
         .await
         .unwrap();
-    assert!(row["owner"].is_null());
+    assert!(row["user"].is_null());
 
     let r = get(rt.clone(), Uuid::new_v4().to_string()).await;
     assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);

@@ -223,7 +223,8 @@ async fn group_create_list_delete_round_trips_through_the_route() {
         .send()
         .await
         .unwrap();
-    assert_eq!(delete_again.status(), reqwest::StatusCode::NOT_FOUND);
+    // The repeat of a delete is 204.
+    assert_eq!(delete_again.status(), reqwest::StatusCode::NO_CONTENT);
 }
 
 /// An invalid group name (uppercase, matching the username charset's own
@@ -336,7 +337,7 @@ async fn group_member_add_remove_round_trips_and_add_is_idempotent() {
     let members: Value = members.json().await.unwrap();
     let members = members["items"].as_array().unwrap();
     assert_eq!(members.len(), 1);
-    assert_eq!(members[0]["username"], "member-1");
+    assert_eq!(members[0]["user"]["username"], "member-1");
     assert_eq!(members[0]["source"], "local");
 
     // Adding again is idempotent: 200, still exactly one row.
@@ -394,7 +395,8 @@ async fn group_member_add_remove_round_trips_and_add_is_idempotent() {
         .send()
         .await
         .unwrap();
-    assert_eq!(remove_again.status(), reqwest::StatusCode::NOT_FOUND);
+    // The repeat of a remove is 204.
+    assert_eq!(remove_again.status(), reqwest::StatusCode::NO_CONTENT);
 }
 
 /// The escalation guard, the security-critical property under test: an
