@@ -99,7 +99,7 @@ fn admin_api_documents_oidc_disabled_kind_filter_and_oidc_usernames() {
         "docs/ADMIN-API.md",
         &doc,
         &[
-            "| 501 | `admin_oidc_disabled` |",
+            "| `admin_oidc_disabled` | 501 |",
             "answered `501` with code `admin_oidc_disabled`, which is not a credentials failure",
             "Its username is `oidc:<issuer>:<sub>`",
             "`username` is `oidc:<issuer>:<sub>`",
