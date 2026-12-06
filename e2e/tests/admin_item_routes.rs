@@ -55,7 +55,7 @@ fn items_have_urls_deletes_are_bodyless_and_mutations_return_the_resource() -> R
         "POST /admin/users",
     )?;
     ensure!(
-        created["username"] == USER && created["user_id"].is_string(),
+        created["username"] == USER && created["id"].is_string(),
         "{created}"
     );
     let fetched = expect(
@@ -92,7 +92,7 @@ fn items_have_urls_deletes_are_bodyless_and_mutations_return_the_resource() -> R
         "POST binding",
     )?;
     ensure!(
-        bound["subject"] == USER && bound["user_id"] == created["user_id"],
+        bound["subject"] == USER && bound["user"]["id"] == created["id"],
         "{bound}"
     );
     let item = ["bindings", ROLE, "user", USER];

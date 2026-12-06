@@ -15,8 +15,6 @@ import { readFileSync } from "node:fs";
 import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
 import { Type } from "typebox";
 
-const TERMINAL = new Set(["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"]);
-
 function backend() {
   const url = process.env.KUBECLAW_URL;
   const file = process.env.KUBECLAW_API_KEY_FILE;
@@ -61,7 +59,8 @@ async function follow(id, { waitForApproval, signal }) {
   for (;;) {
     signal?.throwIfAborted();
     const run = await call("GET", `/v1/agent-runs/${id}?wait=20`, { signal });
-    if (TERMINAL.has(run.status)) return view(run);
+    // `terminal` is the server's word for "has ended": a new final status needs no change here.
+    if (run.terminal) return view(run);
     if (run.status === "waiting" && !waitForApproval) return view(run);
   }
 }

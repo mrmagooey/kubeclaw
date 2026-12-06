@@ -196,7 +196,7 @@ fn parked_item(owner: &Owner, run_id: &str, marker: &str) -> Result<Value> {
         .find(|i| i["agent_run"]["id"] == run_id)
         .cloned()
         .ok_or_else(|| anyhow!("the parked request is not listed: {items:?}"))?;
-    ensure!(item["parked"] == true && item["state"] == "pending", "parked flag/state: {item}");
+    ensure!(item["parked"] == true && item["status"] == "pending", "parked flag/state: {item}");
     ensure!(item["tool"] == "http_get", "tool: {item}");
     ensure!(item["agent_run"]["profile"] == "general" && item["agent_run"]["mode"] == "background", "agent_run label: {item}");
     ensure!(item.get("arguments").is_none_or(|a| a.is_null()), "a list view must not carry arguments: {item}");
@@ -244,13 +244,13 @@ fn a_background_run_parks_on_a_gated_tool_and_completes_when_approved() -> Resul
     ensure!(run_col(&task, "status")? == "waiting", "a refused decision leaves the run waiting");
 
     let (status, body) = owner.decide(&id, "approve", &sha)?;
-    ensure!(status == 200 && body["state"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
+    ensure!(status == 200 && body["status"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
     ensure!(run_col(&task, "parked_call IS NULL")? == "t", "the parked call was consumed");
     ensure!(env.text_prompts()?.is_empty(), "no approval prompt text was ever sent for a background request");
     ensure!(owner.pending()?.iter().all(|i| i["id"] != id.as_str()), "the decided request is no longer pending");
     let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
-    ensure!(status == 200 && closed["state"] == "approved", "closed object: HTTP {status} {closed}");
+    ensure!(status == 200 && closed["status"] == "approved", "closed object: HTTP {status} {closed}");
     let (status, body) = owner.decide(&id, "approve", &sha)?;
     ensure!(status == 409 && body["code"] == "not_pending", "a repeat decision: HTTP {status} {body}");
     Ok(())
@@ -280,13 +280,13 @@ fn a_parked_request_survives_a_coordinator_restart() -> Result<()> {
     let after = wait_for("the parked request to be listed after the restart", || "(not listed)".to_string(), || {
         Ok(owner_after.pending()?.into_iter().find(|i| i["id"] == id.as_str()))
     })?;
-    ensure!(after["parked"] == true && after["agent_run"]["id"] == run_id.as_str() && after["state"] == "pending", "listed object: {after}");
+    ensure!(after["parked"] == true && after["agent_run"]["id"] == run_id.as_str() && after["status"] == "pending", "listed object: {after}");
     ensure!(after["arguments_sha256"] == sha.as_str(), "the digest is unchanged: {after}");
     let (status, one) = owner_after.get(&format!("/v1/approvals/{id}"))?;
     ensure!(status == 200 && one.to_string().contains(&format!("/get?m={marker}")), "arguments after the restart: HTTP {status} {one}");
 
     let (status, body) = owner_after.decide(&id, "approve", &sha)?;
-    ensure!(status == 200 && body["state"] == "approved", "decision after the restart: HTTP {status} {body}");
+    ensure!(status == 200 && body["status"] == "approved", "decision after the restart: HTTP {status} {body}");
     await_completed_with(&task, marker)?;
     ensure!(env.text_prompts()?.is_empty(), "no approval prompt text was ever sent for a background request");
     Ok(())
@@ -304,7 +304,7 @@ fn a_denied_parked_request_never_runs_the_tool() -> Result<()> {
     let id = item["id"].as_str().unwrap_or_default().to_string();
     let sha = item["arguments_sha256"].as_str().unwrap_or_default().to_string();
     let (status, body) = owner.decide(&id, "deny", &sha)?;
-    ensure!(status == 200 && body["state"] == "denied" && body["resolution"] == "api", "deny: HTTP {status} {body}");
+    ensure!(status == 200 && body["status"] == "denied" && body["resolution"] == "api", "deny: HTTP {status} {body}");
     wait_for("the run to complete", || format!("{:?}", run_col(&task, "status")), || Ok((run_col(&task, "status")? == "completed").then_some(())))?;
     let text = wait_for("the task to complete with the run's result", || "(no result yet)".to_string(), || {
         let t = psql_scalar(&format!("SELECT COALESCE(result_content->0->>'text', '') FROM task WHERE id = '{task}' AND status = 'completed'"))?;

@@ -229,7 +229,7 @@ fn an_oidc_web_user_is_granted_a_tool_mid_conversation_and_the_operator_stays_in
     });
     let id = pending_approval(&admin, &dex_name)?;
     let decided: Value = serde_json::from_str(&op(&admin, &["approval", "deny", &id], None)?)?;
-    ensure!(decided["state"] == "denied", "approval deny: {decided}");
+    ensure!(decided["status"] == "denied", "approval deny: {decided}");
     let out = h
         .join()
         .map_err(|_| anyhow!("the web turn thread panicked"))??;
@@ -542,7 +542,7 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
     )?;
     ensure!(
         status == 200
-            && pending["state"] == "pending"
+            && pending["status"] == "pending"
             && pending["arguments"].to_string().contains("ja-approved-3"),
         "the parked request: HTTP {status} {pending}"
     );
@@ -557,7 +557,7 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
         Some(json!({"decision": "approve", "arguments_sha256": pending["arguments_sha256"]})),
     )?;
     ensure!(
-        status == 200 && decided["state"] == "approved",
+        status == 200 && decided["status"] == "approved",
         "decision: HTTP {status} {decided}"
     );
     let done = wait_status(&id, &["completed"])?;
@@ -597,7 +597,7 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
         Some(json!({"decision": "deny", "arguments_sha256": pending["arguments_sha256"]})),
     )?;
     ensure!(
-        status == 200 && decided["state"] == "denied",
+        status == 200 && decided["status"] == "denied",
         "decision: HTTP {status} {decided}"
     );
     let done = wait_status(&id, &["completed", "failed"])?;

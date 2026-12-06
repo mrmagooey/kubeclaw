@@ -594,7 +594,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
     );
     let (created, next) = approvals.wait_event("approval.created", 0, BUDGET)?;
     ensure!(
-        created["state"] == "pending" && created.get("arguments").is_none(),
+        created["status"] == "pending" && created.get("arguments").is_none(),
         "approval.created: {created}"
     );
     let (code, prompts_seen) = stage.wait_prompt(GATED, 0)?;
@@ -608,7 +608,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
     );
     let (resolved, next) = approvals.wait_event("approval.resolved", next, BUDGET)?;
     ensure!(
-        resolved["id"] == created["id"] && resolved["state"] == "approved",
+        resolved["id"] == created["id"] && resolved["status"] == "approved",
         "approval.resolved: {resolved}"
     );
 
@@ -634,7 +634,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
         Some(json!({"decision": "deny", "arguments_sha256": created["arguments_sha256"]})),
     )?;
     ensure!(
-        status == 200 && decided["state"] == "denied" && decided["resolution"] == "api",
+        status == 200 && decided["status"] == "denied" && decided["resolution"] == "api",
         "decision: HTTP {status} {decided}"
     );
     let out = join(h)?;
@@ -644,7 +644,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
     );
     let (resolved, _) = approvals.wait_event("approval.resolved", next, BUDGET)?;
     ensure!(
-        resolved["id"] == id.as_str() && resolved["state"] == "denied",
+        resolved["id"] == id.as_str() && resolved["status"] == "denied",
         "approval.resolved: {resolved}"
     );
     let new_jobs: Vec<_> = job_names()?
@@ -760,7 +760,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
     let listed = stage.op(&["approval", "list", "--user", stage.user])?;
     let mut states: Vec<&str> = items(&listed)?
         .iter()
-        .filter_map(|a| a["state"].as_str())
+        .filter_map(|a| a["status"].as_str())
         .collect();
     states.sort_unstable();
     ensure!(
@@ -1102,7 +1102,7 @@ fn the_operator_steps_in_between_the_messages_of_a_live_conversation() -> Result
     )?;
     let denied = stage.op(&["approval", "deny", &id])?;
     ensure!(
-        denied["state"] == "denied" && denied["resolution"] == "admin",
+        denied["status"] == "denied" && denied["resolution"] == "admin",
         "approval deny: {denied}"
     );
     let out = join(h)?;

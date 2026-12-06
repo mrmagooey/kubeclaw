@@ -292,7 +292,7 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
     let (created, next) = events.wait_event("approval.created", next, BUDGET)?;
     let id = created["id"].as_str().unwrap_or_default().to_string();
     let sha = created["arguments_sha256"].as_str().unwrap_or_default().to_string();
-    ensure!(!id.is_empty() && sha_is_hex(&sha) && created["state"] == "pending", "approval.created: {created}");
+    ensure!(!id.is_empty() && sha_is_hex(&sha) && created["status"] == "pending", "approval.created: {created}");
     ensure!(created.get("arguments").is_none(), "the stream must never carry arguments: {created}");
 
     let decide = |decision: &str, sha: &str| -> Result<(u16, Value)> {
@@ -315,16 +315,16 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
     ensure!(got.status().as_u16() == 200, "GET /v1/approvals/:id: HTTP {}", got.status());
     let pending: Value = got.json().context("GET /v1/approvals/:id body")?;
     let args = pending["arguments"].as_str().map(str::to_string).unwrap_or_else(|| pending["arguments"].to_string());
-    ensure!(pending["state"] == "pending" && args == "{\"path\":\"/get\"}", "pending object must carry the arguments: {pending}");
+    ensure!(pending["status"] == "pending" && args == "{\"path\":\"/get\"}", "pending object must carry the arguments: {pending}");
 
     let (status, body) = decide("approve", &"0".repeat(64))?;
     ensure!(status == 409 && body["code"] == "arguments_mismatch", "wrong digest: HTTP {status} {body}");
 
     let (status, body) = decide("approve", &sha)?;
     ensure!(status == 200, "decision: expected 200 with the recorded object, got HTTP {status}: {body}");
-    ensure!(body["id"] == id.as_str() && body["state"] == "approved" && body["resolution"] == "api", "recorded object: {body}");
+    ensure!(body["id"] == id.as_str() && body["status"] == "approved" && body["resolution"] == "api", "recorded object: {body}");
     let (resolved, _) = events.wait_event("approval.resolved", next, BUDGET)?;
-    ensure!(resolved["id"] == id.as_str() && resolved["state"] == "approved", "approval.resolved: {resolved}");
+    ensure!(resolved["id"] == id.as_str() && resolved["status"] == "approved", "approval.resolved: {resolved}");
 
     let out = h.join().map_err(|_| anyhow!("background turn thread panicked"))??;
     ensure!(out.contains("url"), "the approved tool's output is missing: {out:?}");
@@ -338,7 +338,7 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
         .send()
         .context("GET /v1/approvals/:id after resolution")?
         .json()?;
-    ensure!(closed["state"] == "approved" && closed.get("arguments").is_none_or(|a| a.is_null()), "resolved object: {closed}");
+    ensure!(closed["status"] == "approved" && closed.get("arguments").is_none_or(|a| a.is_null()), "resolved object: {closed}");
     // The decided approval is no longer decidable.
     let (status, body) = decide("approve", &sha)?;
     ensure!(status == 409 && body["code"] == "not_pending", "a repeat decision: HTTP {status} {body}");
@@ -362,7 +362,7 @@ fn admin_cli_deny_reaches_the_model_as_operator_declined() -> Result<()> {
     ensure!(!id.is_empty(), "approval id missing: {req}");
 
     let denied = admin.json(&["approval", "deny", &id])?;
-    ensure!(denied["state"] == "denied" && denied["resolution"] == "admin", "recorded object: {denied}");
+    ensure!(denied["status"] == "denied" && denied["resolution"] == "admin", "recorded object: {denied}");
     let (resolved, _) = sse.wait_event("approval_resolved", 0, BUDGET)?;
     ensure!(resolved["state"] == "denied" && resolved["resolution"] == "admin", "approval_resolved: {resolved}");
     let out = wait_done(&sse)?;
@@ -375,7 +375,7 @@ fn admin_cli_deny_reaches_the_model_as_operator_declined() -> Result<()> {
     ensure!(new_jobs.is_empty(), "a denied call created Job(s): {new_jobs:?}");
     // The operator surface lists the closed approval.
     let listed = admin.json(&["approval", "get", &id])?;
-    ensure!(listed["state"] == "denied", "approval get: {listed}");
+    ensure!(listed["status"] == "denied", "approval get: {listed}");
     Ok(())
 }
 
@@ -605,7 +605,7 @@ fn tool_call_rationale_reaches_the_api_prompt_and_audit_and_never_the_tool() -> 
     ensure!(prompt.lines().filter(|l| *l == format!("To allow it, reply: /approve {code}")).count() == 1, "{prompt:?}");
 
     let decided = decide_approve(&id, &sha)?;
-    ensure!(decided["rationale"] == RATIONALE && decided["state"] == "approved", "decision response: {decided}");
+    ensure!(decided["rationale"] == RATIONALE && decided["status"] == "approved", "decision response: {decided}");
     let out = h.join().map_err(|_| anyhow!("background turn thread panicked"))??;
     ensure!(out.contains("url"), "the approved tool must still run (httpbin /get echoes `url`): {out:?}");
     let closed = get(&format!("/v1/approvals/{id}"))?;

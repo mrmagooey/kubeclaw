@@ -83,7 +83,7 @@ fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration)
                 .as_array()
                 .map(|ts| {
                     ts.iter()
-                        .filter(|t| t["conversation_ref"] == conv && t["state"] == "queued")
+                        .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
                         .count()
                 })
                 .unwrap_or(0);
@@ -255,7 +255,7 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
         .with_context(|| {
             format!("the owner's turn disappeared after a stranger's cancel: {listed}")
         })?;
-    assert_eq!(row["state"], "running");
+    assert_eq!(row["status"], "running");
     assert_eq!(row["cancelling"], false);
 
     // Positive control: the OWNER's cancel of the same turn works.
@@ -286,7 +286,7 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| format!("the running turn is not listed: {listed}"))?;
-    assert_eq!(row["state"], "running");
+    assert_eq!(row["status"], "running");
     let id = row["turn_id"].as_str().context("turn_id")?.to_string();
 
     let audit_count = || {
@@ -298,7 +298,7 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
     assert_eq!(audit_count()?, "0");
 
     let cancelled = admin.json(&["turn", "cancel", &id])?;
-    assert_eq!(cancelled["was"], "running", "{cancelled}");
+    assert_eq!((cancelled["status"].as_str(), cancelled["cancelling"].as_bool()), (Some("running"), Some(true)), "{cancelled}");
     let text = join_text(turn)?;
     assert!(text.contains("turn_cancelled"), "{text}");
     // The turn's End is sent BEFORE its cancel audit row is written (cleanup order), so wait for the

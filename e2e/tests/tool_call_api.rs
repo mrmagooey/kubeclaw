@@ -456,7 +456,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     )?;
     ensure!(
         status == 200
-            && pending["state"] == "pending"
+            && pending["status"] == "pending"
             && pending["arguments"].to_string().contains("tc-approved-5"),
         "the parked request as its owner sees it: HTTP {status} {pending}"
     );
@@ -477,7 +477,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         Some(json!({"decision": "approve", "arguments_sha256": pending["arguments_sha256"]})),
     )?;
     ensure!(
-        status == 200 && decided["state"] == "approved",
+        status == 200 && decided["status"] == "approved",
         "decision: HTTP {status} {decided}"
     );
     let done = wait_status(&wide_key, &call_id, &["completed"])?;

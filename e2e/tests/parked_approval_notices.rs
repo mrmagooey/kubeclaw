@@ -310,7 +310,7 @@ fn a_parked_run_posts_a_notice_and_deny_code_denies_it() -> Result<()> {
     ensure!(body.contains("No pending approval matches that code."), "wrong code: {body}");
     let (_, body) = env.adapter.say_raw(NATIVE_USER, &conv, &format!("/approve {code}"), &unique("pan-cmd"))?;
     ensure!(body.contains("Approve this request in the approval UI."), "/approve in the default mode: {body}");
-    ensure!(run_col(&task, "status")? == "waiting" && pending_item(&owner, &run_id)?["state"] == "pending", "nothing was decided");
+    ensure!(run_col(&task, "status")? == "waiting" && pending_item(&owner, &run_id)?["status"] == "pending", "nothing was decided");
 
     let (status, body) = env.adapter.say_raw(NATIVE_USER, &conv, &format!("/deny {code}"), &unique("pan-cmd"))?;
     ensure!(status < 500 && body.contains("Denied."), "/deny: HTTP {status}: {body}");
@@ -321,7 +321,7 @@ fn a_parked_run_posts_a_notice_and_deny_code_denies_it() -> Result<()> {
     })?;
     ensure!(!result.contains(&format!("/get?m={marker}")), "a denied call must not run the tool: {result}");
     let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
-    ensure!(status == 200 && closed["state"] == "denied" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
+    ensure!(status == 200 && closed["status"] == "denied" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
     ensure!(!closed.to_string().contains(&code), "the code is never in the closed view: {closed}");
     // A channel decision writes no follow-up (the decider got the reply).
     env.wait_outbox_drained()?;
@@ -346,7 +346,7 @@ fn deciding_in_the_api_after_the_notice_posts_one_resolved_notice() -> Result<()
     wait_for("announced", || "(not announced)".to_string(), || Ok((pending_item(&owner, &run_id)?["announced"] == true).then_some(())))?;
 
     let (status, body) = owner.decide(&id, "approve", &sha)?;
-    ensure!(status == 200 && body["state"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
+    ensure!(status == 200 && body["status"] == "approved" && body["resolution"] == "api", "decision: HTTP {status} {body}");
     let resolved = wait_for("the resolved notice", || "(no resolved notice)".to_string(), || Ok(env.resolved_notices()?.into_iter().next()))?;
     ensure!(resolved == "kubeclaw: The request to call `http_get` was approved (in the approval UI).", "resolved text: {resolved:?}");
     await_completed_with(&task, marker)?;
@@ -392,6 +392,6 @@ fn z_arguments_mode_notice_shows_the_arguments_and_approve_code_approves() -> Re
     await_completed_with(&task, marker)?;
     let id = item["id"].as_str().unwrap_or_default();
     let (status, closed) = owner.get(&format!("/v1/approvals/{id}"))?;
-    ensure!(status == 200 && closed["state"] == "approved" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
+    ensure!(status == 200 && closed["status"] == "approved" && closed["resolution"] == "channel", "closed object: HTTP {status} {closed}");
     Ok(())
 }

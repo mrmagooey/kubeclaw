@@ -293,9 +293,9 @@ fn a_cancelled_schedule_never_fires_and_the_operator_can_list_and_cancel() -> Re
     );
 
     let first = admin.json(&["schedule", "cancel", &c])?;
-    assert_eq!(first["already_cancelled"], false);
+    assert_eq!(first["status"], "cancelled");
     let second = admin.json(&["schedule", "cancel", &c])?;
-    assert_eq!(second["already_cancelled"], true);
+    assert_eq!(second, first, "cancelling again answers the same schedule");
     assert_eq!(
         psql_scalar(&format!(
             "SELECT cancelled_by LIKE 'admin:%' FROM schedule WHERE id = '{c}'"
