@@ -247,7 +247,7 @@ impl EventBody {
             EventBody::ModelFinished { .. } => "model.finished",
             EventBody::ToolStarted { .. } => "tool.started",
             EventBody::ToolFinished { .. } => "tool.finished",
-            EventBody::ApprovalPending { .. } => "approval.pending",
+            EventBody::ApprovalPending { .. } => "approval.created",
             EventBody::ApprovalResolved { .. } => "approval.resolved",
             EventBody::RunStarted { .. } => "run.started",
             EventBody::RunEnded { .. } => "run.ended",

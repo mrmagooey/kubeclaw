@@ -1,5 +1,5 @@
 //! Delegated reads of approvals (docs/specs/2026-12-05-v2-delegated-access.md D4, D6, D13): `GET /v1/delegated/approvals`,
-//! `GET /v1/delegated/approvals/:id` and the `GET /v1/delegated/approvals/events` stream, scope `approvals_read` (a grant with
+//! `GET /v1/delegated/approvals/:id` and the `GET /v1/delegated/approval-events` stream, scope `approvals_read` (a grant with
 //! `approvals_decide` covers it).
 //!
 //! - Login session only; every answer comes through `crate::delegation`. An id whose STORED owner is not a target the caller can see for
@@ -25,11 +25,11 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::HeaderMap;
+use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -38,16 +38,14 @@ use kubeclaw_store::approval_request::{self, ParkedApproval};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use super::access::AdminRoutes;
-use super::approval_api::{
-    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view, StreamPermit,
-};
+use super::approval_api::{arguments_value, internal, merged, not_found, parse_id, pending_page, row_view};
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
-use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
+use super::delegated_stream::{session_check, Candidates};
+use super::sse::{self, Out, Sequenced, Start, Timing};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
@@ -71,7 +69,7 @@ pub(crate) fn routes() -> AdminRoutes {
 
 /// The event stream route, merged outside the request timeout.
 pub(crate) fn stream_routes() -> AdminRoutes {
-    AdminRoutes::new().get("/v1/delegated/approvals/events", events_route, DELEGATED)
+    AdminRoutes::new().get("/v1/delegated/approval-events", events_route, DELEGATED)
 }
 
 /// The delegated object: the operator view's fields named one by one (an allow-list, F12 docs/reviews/2026-12-06-rbac-review-triage.md),
@@ -409,15 +407,22 @@ async fn get_route(
 /// The state of one open stream: who is reading, which owners are worth a grant check, and what the snapshot already showed.
 struct Feed {
     state: Arc<AdminState>,
+    headers: HeaderMap,
     caller: PrincipalId,
+    epoch: String,
     candidates: Candidates,
     in_snapshot: HashSet<Uuid>,
+    /// Events at or below this seq were replayed or are reflected in the snapshot.
+    high_water: u64,
 }
 
+type Item = Arc<Sequenced<ApprovalEvent>>;
+
 impl Feed {
-    /// The frame for `ev` when its owner is still visible (the grant is read now), else nothing.
-    async fn on_event(&mut self, ev: ApprovalEvent) -> Option<Event> {
-        let (name, view) = match ev {
+    /// The frame for `ev` when its owner is still visible (the grant is read now), else nothing. A replayed event goes through here too,
+    /// so it is judged by the grants as they are at replay time.
+    async fn on_event(&mut self, ev: &Sequenced<ApprovalEvent>) -> Option<Event> {
+        let (name, view) = match &ev.item {
             ApprovalEvent::Created(v) => ("approval.created", v),
             ApprovalEvent::Resolved(v) => ("approval.resolved", v),
         };
@@ -429,134 +434,136 @@ impl Feed {
             return None;
         }
         // A failed lookup delivers nothing (fail closed).
-        let grant = delegation::can(&self.state.pool, self.caller, SCOPE, owner)
-            .await
-            .ok()
-            .flatten();
+        let grant = delegation::can(&self.state.pool, self.caller, SCOPE, owner).await.ok().flatten();
         let Some(grant) = grant else {
             self.candidates.labels.remove(&owner);
             return None;
         };
         // Fresh per event: the grant above and the caller's effective grants (a new `Delegate`) are read now, not at snapshot time.
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);
-        Some(sse_event(
-            name,
-            &project(
-                &self.state,
-                &who,
-                Some(&grant),
-                &view,
-                &Target::from_grant(&grant).label(),
-                None,
-            )
-            .await,
-        ))
+        let body = project(&self.state, &who, Some(&grant), view, &Target::from_grant(&grant).label(), None).await;
+        Some(sse::data(&sse::event_id(&self.epoch, ev.seq), name, &body))
     }
 
-    /// Re-checks the session and reloads the candidates; `false` ends the stream. Fails closed: when the session check errors
-    /// transiently or the reload fails, the stream stays open with NO candidates until a reload succeeds.
-    async fn on_keepalive(&mut self, headers: &HeaderMap) -> bool {
-        match session_check(&self.state, headers).await {
-            Ok(_) => {}
-            Err(e) if matches!(e.status.as_u16(), 401 | 403) => return false,
+    /// The `snapshot` of the visible pending approvals, read now. The id is the journal head read BEFORE the reads. Reloads the
+    /// candidates (every grant's target) and the visible targets; writes no audit row (O6 is one row at open).
+    async fn snapshot(&mut self) -> Result<Event, AdminError> {
+        let head = self.state.turns.approvals().journal().head();
+        let all = delegation::targets(&self.state.pool, self.caller).await.map_err(internal)?;
+        let visible = delegation::visible(&self.state.pool, self.caller, SCOPE).await.map_err(internal)?;
+        let items = self.items(&visible).await?;
+        self.candidates = Candidates::of(&all);
+        self.high_water = head;
+        Ok(sse::snapshot(&sse::event_id(&self.epoch, head), &json!({ "items": items })))
+    }
+
+    /// The opening snapshot over the targets already loaded for the open (the head was read at the subscription).
+    async fn snapshot_for(&mut self, visible: &[Target]) -> Result<Event, AdminError> {
+        let items = self.items(visible).await?;
+        Ok(sse::snapshot(&sse::event_id(&self.epoch, self.high_water), &json!({ "items": items })))
+    }
+
+    /// The snapshot items of `visible`, and the ids they hold (so a `created` event of the same approval is not sent twice).
+    async fn items(&mut self, visible: &[Target]) -> Result<Vec<Value>, AdminError> {
+        let principals: Vec<Uuid> = visible.iter().map(|t| t.id).collect();
+        let pending = if principals.is_empty() { Vec::new() } else { pending_views(&self.state, &principals).await? };
+        let labels = delegation::labels(visible);
+        let who = Delegate::new(self.state.policy.as_ref(), self.caller);
+        let grants = active_grants(&self.state, self.caller).await?;
+        let required = required_for(&self.state, &pending.iter().collect::<Vec<_>>()).await;
+        let mut items: Vec<Value> = Vec::with_capacity(pending.len());
+        for v in &pending {
+            let label = label_of(&labels, v.principal.0);
+            items.push(project(&self.state, &who, grants.get(&v.principal.0), v, label, Some(&required)).await);
+        }
+        self.in_snapshot = pending.iter().map(|v| v.id).collect();
+        Ok(items)
+    }
+}
+
+#[async_trait]
+impl sse::Feed<Item> for Feed {
+    async fn on_item(&mut self, ev: Item) -> Out {
+        if ev.seq <= self.high_water {
+            return Out::default();
+        }
+        Out::frames(self.on_event(&ev).await.into_iter().collect())
+    }
+
+    /// After a broadcast lag: a snapshot rebuilt from the database NOW (the in-memory candidates may hold a revoked grant). Fails closed:
+    /// when the rebuild fails the stream keeps no candidates until a keepalive reload succeeds, and sends an empty snapshot.
+    async fn resync(&mut self) -> Vec<Event> {
+        match self.snapshot().await {
+            Ok(frame) => vec![frame],
             Err(_) => {
                 self.candidates = Candidates::default();
-                return true;
+                self.in_snapshot.clear();
+                self.high_water = self.state.turns.approvals().journal().head();
+                vec![sse::snapshot(&sse::event_id(&self.epoch, self.high_water), &json!({ "items": [] }))]
+            }
+        }
+    }
+
+    /// Re-checks the session and reloads the candidates; `None` ends the stream. Fails closed: when the session check errors
+    /// transiently or the reload fails, the stream stays open with NO candidates until a reload succeeds.
+    async fn on_keepalive(&mut self) -> Option<Out> {
+        match session_check(&self.state, &self.headers).await {
+            Ok(_) => {}
+            Err(e) if matches!(e.status.as_u16(), 401 | 403) => return None,
+            Err(_) => {
+                self.candidates = Candidates::default();
+                return Some(Out::default());
             }
         }
         self.candidates = match delegation::targets(&self.state.pool, self.caller).await {
             Ok(targets) => Candidates::of(&targets),
             Err(_) => Candidates::default(),
         };
-        true
+        Some(Out::default())
     }
 }
 
-/// `GET /v1/delegated/approvals/events`: a `snapshot` of the visible pending approvals, then `approval.created` and `approval.resolved`
-/// of visible owners, with arguments only where `project` allows them (`can_decide`). Ends when the session fails, and on broadcast lag after a `reset`.
+/// `GET /v1/delegated/approval-events`: a `snapshot` of the visible pending approvals (or, with a usable `Last-Event-ID`, the approval events
+/// missed that the caller may see NOW), then `approval.created` and `approval.resolved` of visible owners, with arguments only where
+/// `project` allows them (`can_decide`). Ids are the approval journal's (`admin::sse`).
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Session(caller): Session,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
-    let permit = state
-        .approval_streams
-        .acquire(caller)
-        .ok_or_else(|| too_many_streams("approval"))?;
-    // Subscribe before reading the snapshot, so nothing created in between is missed.
-    let events = state.turns.approvals().subscribe();
-    let all = delegation::targets(&state.pool, caller)
-        .await
-        .map_err(internal)?;
-    let visible = delegation::visible(&state.pool, caller, SCOPE)
-        .await
-        .map_err(internal)?;
+    let permit = state.approval_streams.acquire(caller).ok_or_else(|| sse::too_many_streams("approval"))?;
+    // Subscribe before reading anything, so nothing emitted in between is missed.
+    let (rx, head) = state.turns.approvals().journal().subscribe();
+    let epoch = state.turns.approvals().journal().epoch().to_string();
+    let all = delegation::targets(&state.pool, caller).await.map_err(internal)?;
+    let visible = delegation::visible(&state.pool, caller, SCOPE).await.map_err(internal)?;
     // O6: opening the stream is one read; no row per event, keepalive or re-sent snapshot.
     delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, &visible).await?;
-    let principals: Vec<Uuid> = visible.iter().map(|t| t.id).collect();
-    let snapshot = if principals.is_empty() {
-        Vec::new()
-    } else {
-        pending_views(&state, &principals).await?
-    };
-    let labels = delegation::labels(&visible);
-    let who = Delegate::new(state.policy.as_ref(), caller);
-    let grants = active_grants(&state, caller).await?;
-    let required = required_for(&state, &snapshot.iter().collect::<Vec<_>>()).await;
-    let mut items: Vec<Value> = Vec::with_capacity(snapshot.len());
-    for v in &snapshot {
-        items.push(
-            project(
-                &state,
-                &who,
-                grants.get(&v.principal.0),
-                v,
-                label_of(&labels, v.principal.0),
-                Some(&required),
-            )
-            .await,
-        );
-    }
-    let feed = Feed {
-        in_snapshot: snapshot.iter().map(|v| v.id).collect(),
-        // Every grant's target is a candidate; the per-event `can(SCOPE)` narrows to the scope.
-        candidates: Candidates::of(&all),
+    // Every grant's target is a candidate; the per-event `can(SCOPE)` narrows to the scope.
+    let mut feed = Feed {
         state: state.clone(),
+        headers: headers.clone(),
         caller,
+        epoch: epoch.clone(),
+        candidates: Candidates::of(&all),
+        in_snapshot: HashSet::new(),
+        high_water: head,
     };
-    Ok(Sse::new(stream(feed, events, items, headers, permit)).into_response())
-}
-
-fn stream(
-    mut feed: Feed,
-    mut events: tokio::sync::broadcast::Receiver<ApprovalEvent>,
-    items: Vec<Value>,
-    headers: HeaderMap,
-    permit: StreamPermit,
-) -> impl futures::Stream<Item = Result<Event, Infallible>> {
-    let keepalive = feed.state.approval_keepalive;
-    async_stream::stream! {
-        let _permit = permit;
-        yield Ok(sse_event("snapshot", &json!({ "items": items })));
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
-        loop {
-            tokio::select! {
-                ev = events.recv() => match ev {
-                    Ok(ev) => if let Some(frame) = feed.on_event(ev).await { yield Ok(frame) },
-                    Err(RecvError::Lagged(_)) => {
-                        yield Ok(sse_event("reset", &json!({})));
-                        break;
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                _ = tick.tick() => {
-                    if !feed.on_keepalive(&headers).await { break; }
-                    yield Ok(Event::default().comment("keepalive"));
-                }
+    let start = sse::decide(&headers, &epoch, |after| state.turns.approvals().journal().replay_after(after));
+    let first = match start {
+        Start::Replay(events, after) => {
+            feed.high_water = events.last().map_or(after, |e| e.seq);
+            let mut frames = Vec::new();
+            for e in &events {
+                frames.extend(feed.on_event(e).await);
             }
+            frames
         }
-    }
+        Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot_for(&visible).await?],
+        Start::Fresh => vec![feed.snapshot_for(&visible).await?],
+    };
+    Ok(Sse::new(sse::drive(rx, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
 
 #[cfg(test)]

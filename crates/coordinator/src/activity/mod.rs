@@ -158,6 +158,9 @@ pub enum PublishedItem {
 #[derive(Debug, Clone)]
 pub struct Published {
     pub meta: Arc<EntryMeta>,
+    /// The stream position of the item: an event's own seq; for `Dropped` and `Evicted` (which are not stored events) the seq of the newest
+    /// stored event at that moment. It is the `id:` of the frame (`admin::sse`).
+    pub seq: u64,
     pub item: PublishedItem,
 }
 
@@ -347,6 +350,7 @@ impl State {
         }
         out.push(Published {
             meta: e.meta,
+            seq: self.last_seq,
             item: PublishedItem::Evicted,
         });
     }
@@ -567,6 +571,7 @@ impl ActivityHub {
         entry.events.push_back(ev.clone());
         out.push(Published {
             meta: entry.meta.clone(),
+            seq: ev.seq,
             item: PublishedItem::Event(ev),
         });
         if entry.events.len() > self.limits.events {
@@ -576,6 +581,7 @@ impl ActivityHub {
                 entry.last_dropped_seq = old.seq;
                 out.push(Published {
                     meta: entry.meta.clone(),
+                    seq: st.last_seq,
                     item: PublishedItem::Dropped {
                         count: entry.dropped,
                     },

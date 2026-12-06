@@ -1,26 +1,26 @@
 //! The user approvals API on the admin listener (docs/specs/2026-11-20-v2-structured-approvals.md sections 4.5 and 4.7):
-//! `GET /v1/approvals`, `GET /v1/approvals/:id`, `POST /v1/approvals/:id/decision` and the `GET /v1/approvals/events`
-//! stream. Owner-only by principal; the credential is a session token or a `kcak_` key created with `approvals: true`.
+//! `GET /v1/approvals`, `GET /v1/approvals/:id`, `POST /v1/approvals/:id/decision` and the `GET /v1/approval-events`
+//! stream (the one SSE protocol of `admin::sse`). Owner-only by principal; the credential is a session token or a `kcak_` key created with `approvals: true`.
 //! Arguments appear only in `GET /v1/approvals/:id` while the approval is pending.
 
-use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_store::approval_request::{self, ApprovalRow, DecideOutcome, Decider, ParkedApproval, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
-use serde_json::Value;
-use tokio::sync::broadcast::error::RecvError;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::error::AdminError;
+use super::sse::{self, Feed, Out, Sequenced, Start, Timing};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::{Access, AdminRoutes, Authed};
@@ -31,12 +31,6 @@ use crate::turn::approval::{
 
 /// How long a decision waits for the gate's acknowledgement before answering 202.
 pub const ACK_WAIT: Duration = Duration::from_secs(5);
-/// The keepalive comment interval, which is also how often a stream re-checks its credential.
-pub const KEEPALIVE: Duration = Duration::from_secs(15);
-/// Event streams open at once in this process.
-pub const MAX_STREAMS: usize = 64;
-/// Event streams open at once for one principal.
-pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 /// A stored `pending` row with no registry entry is stale only once its `expires_at` is this far past. The gate resolves an
 /// approval within seconds of its deadline (and a decision's row write follows its entry's removal within moments), and the
 /// coordinator is a single replica, so nothing else can still be about to resolve a row that old.
@@ -57,71 +51,7 @@ pub(crate) fn routes() -> AdminRoutes {
 
 /// The event stream route, merged outside the request timeout.
 pub(crate) fn stream_routes() -> AdminRoutes {
-    AdminRoutes::new().get("/v1/approvals/events", events_route, APPROVALS)
-}
-
-/// Counts open event streams, in total and per principal.
-#[derive(Clone)]
-pub struct ApprovalStreams {
-    inner: Arc<StreamsInner>,
-}
-
-struct StreamsInner {
-    global_cap: usize,
-    per_principal_cap: usize,
-    open: Mutex<(usize, HashMap<Uuid, usize>)>,
-}
-
-impl Default for ApprovalStreams {
-    fn default() -> Self {
-        Self::with_caps(MAX_STREAMS, MAX_STREAMS_PER_PRINCIPAL)
-    }
-}
-
-impl ApprovalStreams {
-    pub fn with_caps(global: usize, per_principal: usize) -> Self {
-        Self {
-            inner: Arc::new(StreamsInner {
-                global_cap: global,
-                per_principal_cap: per_principal,
-                open: Mutex::new((0, HashMap::new())),
-            }),
-        }
-    }
-
-    /// A permit for one more stream, or `None` at either cap.
-    pub(crate) fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
-        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = open.1.get(&principal.0).copied().unwrap_or(0);
-        if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
-            return None;
-        }
-        open.0 += 1;
-        open.1.insert(principal.0, mine + 1);
-        Some(StreamPermit {
-            inner: self.inner.clone(),
-            principal: principal.0,
-        })
-    }
-}
-
-/// Held by a stream for its whole life; dropping it frees the slot.
-pub(crate) struct StreamPermit {
-    inner: Arc<StreamsInner>,
-    principal: Uuid,
-}
-
-impl Drop for StreamPermit {
-    fn drop(&mut self) {
-        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.0 = open.0.saturating_sub(1);
-        if let Some(n) = open.1.get_mut(&self.principal) {
-            *n -= 1;
-            if *n == 0 {
-                open.1.remove(&self.principal);
-            }
-        }
-    }
+    AdminRoutes::new().get("/v1/approval-events", events_route, APPROVALS)
 }
 
 /// Authenticates the caller for the approvals API: a session, or a key carrying the `approvals` flag. Approvals owned by
@@ -468,13 +398,68 @@ pub(crate) async fn decide_and_await(
     await_decision(state, id, Some(owner.0), decided, acked).await
 }
 
-fn sse_event(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
+/// The state of one owner stream: who reads, what the snapshot showed, and the journal position it reflects.
+struct OwnerFeed {
+    state: Arc<AdminState>,
+    headers: HeaderMap,
+    principal: PrincipalId,
+    epoch: String,
+    in_snapshot: HashSet<Uuid>,
+    /// Events at or below this seq were replayed or are reflected in the snapshot.
+    high_water: u64,
 }
 
-/// `GET /v1/approvals/events`: a snapshot of the caller's pending approvals, then `approval.created` and
-/// `approval.resolved`, none carrying arguments. The credential is re-checked at every keepalive; the stream ends when it
-/// fails, and on broadcast lag after a `reset` event.
+type Item = Arc<Sequenced<ApprovalEvent>>;
+
+impl OwnerFeed {
+    /// The `snapshot` frame: the registry's entries plus the stored parked rows, read now. The id is the journal head read BEFORE the read,
+    /// so every event at or below it is reflected in the snapshot.
+    async fn snapshot(&mut self) -> Result<Event, AdminError> {
+        let head = self.state.turns.approvals().journal().head();
+        let views = merged(self.state.turns.approvals().pending_for(self.principal), parked_views(&self.state, self.principal).await?);
+        self.in_snapshot = views.iter().map(|v| v.id).collect();
+        self.high_water = head;
+        let items: Vec<Value> = views.iter().map(to_json).collect();
+        Ok(sse::snapshot(&sse::event_id(&self.epoch, head), &json!({ "items": items })))
+    }
+
+    fn frame(&self, ev: &Sequenced<ApprovalEvent>) -> Option<Event> {
+        let (name, v) = match &ev.item {
+            ApprovalEvent::Created(v) => ("approval.created", v),
+            ApprovalEvent::Resolved(v) => ("approval.resolved", v),
+        };
+        (v.principal == self.principal).then(|| sse::data(&sse::event_id(&self.epoch, ev.seq), name, &to_json(v)))
+    }
+}
+
+#[async_trait]
+impl Feed<Item> for OwnerFeed {
+    async fn on_item(&mut self, ev: Item) -> Out {
+        if ev.seq <= self.high_water {
+            return Out::default();
+        }
+        // Already in the snapshot: it was created between the subscription and the read.
+        if matches!(&ev.item, ApprovalEvent::Created(v) if self.in_snapshot.contains(&v.id)) {
+            return Out::default();
+        }
+        Out::frames(self.frame(&ev).into_iter().collect())
+    }
+
+    async fn resync(&mut self) -> Vec<Event> {
+        self.snapshot().await.into_iter().collect()
+    }
+
+    async fn on_keepalive(&mut self) -> Option<Out> {
+        match approver(&self.state, &self.headers).await {
+            Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => None,
+            _ => Some(Out::default()),
+        }
+    }
+}
+
+/// `GET /v1/approval-events`: a snapshot of the caller's pending approvals (or, with a usable `Last-Event-ID`, the approval events missed),
+/// then `approval.created` and `approval.resolved`, none carrying arguments. The ids are the process's approval journal: `<epoch>-<seq>`,
+/// replay bounded by the journal's ring (`sse::JOURNAL_CAP` events).
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -482,45 +467,19 @@ async fn events_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
-    let permit = state.approval_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("approval"))?;
-    // Subscribe before reading the snapshot, so nothing created in between is missed.
-    let mut events = state.turns.approvals().subscribe();
-    // P8: the snapshot is the registry's entries plus the stored parked rows (the source of truth after a restart).
-    let snapshot = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
-    let in_snapshot: HashSet<Uuid> = snapshot.iter().map(|v| v.id).collect();
-    let keepalive = state.approval_keepalive;
-    let stream = async_stream::stream! {
-        let _permit = permit;
-        let items: Vec<Value> = snapshot.iter().map(to_json).collect();
-        yield Ok::<_, Infallible>(sse_event("snapshot", &serde_json::json!({ "items": items })));
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
-        loop {
-            tokio::select! {
-                ev = events.recv() => match ev {
-                    Ok(ApprovalEvent::Created(v)) if v.principal == principal => {
-                        // Already in the snapshot: it was created between the subscription and the read.
-                        if !in_snapshot.contains(&v.id) {
-                            yield Ok(sse_event("approval.created", &to_json(&v)));
-                        }
-                    }
-                    Ok(ApprovalEvent::Resolved(v)) if v.principal == principal => {
-                        yield Ok(sse_event("approval.resolved", &to_json(&v)));
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => {
-                        yield Ok(sse_event("reset", &serde_json::json!({})));
-                        break;
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                _ = tick.tick() => {
-                    if approver(&state, &headers).await.is_err() {
-                        break;
-                    }
-                    yield Ok(Event::default().comment("keepalive"));
-                }
-            }
+    let permit = state.approval_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("approval"))?;
+    // Subscribe before reading anything, so nothing emitted in between is missed.
+    let (rx, head) = state.turns.approvals().journal().subscribe();
+    let epoch = state.turns.approvals().journal().epoch().to_string();
+    let mut feed = OwnerFeed { state: state.clone(), headers: headers.clone(), principal, epoch: epoch.clone(), in_snapshot: HashSet::new(), high_water: head };
+    let start = sse::decide(&headers, &epoch, |after| state.turns.approvals().journal().replay_after(after));
+    let first = match start {
+        Start::Replay(events, after) => {
+            feed.high_water = events.last().map_or(after, |e| e.seq);
+            events.iter().filter_map(|e| feed.frame(e)).collect()
         }
+        Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot().await?],
+        Start::Fresh => vec![feed.snapshot().await?],
     };
-    Ok(Sse::new(stream).into_response())
+    Ok(Sse::new(sse::drive(rx, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }

@@ -60,6 +60,8 @@ mod delegated_decision;
 pub use delegated_decision::{set_test_pause_before_recheck, PauseHook};
 mod delegated_runs;
 mod delegated_stream;
+pub(crate) mod sse;
+mod run_events;
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
@@ -314,9 +316,13 @@ pub struct AdminState {
     /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
     /// Open `GET /v1/approvals/events` streams, capped per process and per principal.
-    pub approval_streams: approval_api::ApprovalStreams,
+    pub approval_streams: sse::Streams,
     /// Open `GET /v1/activity/events` streams, capped per process and per principal (counted apart from the approvals streams).
-    pub activity_streams: activity_api::ActivityStreams,
+    pub activity_streams: sse::Streams,
+    /// Open `GET /v1/agent-runs/:id/events` and `GET /v1/tool-calls/:id/events` streams (counted apart from the other families).
+    pub run_streams: sse::Streams,
+    /// How often a run event stream re-reads its run row (the run's status is observed by polling; docs/specs/2026-12-06-v2-api-consistency.md O10).
+    pub run_event_poll: Duration,
     /// Open `GET /admin/audit/authz/export` streams (8 in total, 2 per principal; counted apart from the event streams).
     pub audit_export_streams: audit_export::AuditExportStreams,
     /// The conversations a principal is a roster member of, for the activity API's member level (spec 6.1).
@@ -384,11 +390,13 @@ impl AdminState {
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             access_grant_max_ttl_secs: None,
             channel_verifiers,
-            approval_streams: approval_api::ApprovalStreams::default(),
-            activity_streams: activity_api::ActivityStreams::default(),
+            approval_streams: sse::Streams::default(),
+            activity_streams: sse::Streams::default(),
+            run_streams: sse::Streams::default(),
+            run_event_poll: run_events::POLL,
             audit_export_streams: audit_export::AuditExportStreams::default(),
             member_source: Arc::new(crate::activity::access::NoMembers),
-            approval_keepalive: approval_api::KEEPALIVE,
+            approval_keepalive: sse::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
             agent_limits,
             agent_run_api_enabled: false,
@@ -429,13 +437,25 @@ impl AdminState {
 
     /// Test-only: replaces the approvals stream caps (production: 64 per process, 4 per principal).
     pub fn with_approval_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
-        self.approval_streams = approval_api::ApprovalStreams::with_caps(global, per_principal);
+        self.approval_streams = sse::Streams::with_caps(global, per_principal);
         self
     }
 
     /// Test-only: replaces the activity stream caps (production: 64 per process, 4 per principal).
     pub fn with_activity_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
-        self.activity_streams = activity_api::ActivityStreams::with_caps(global, per_principal);
+        self.activity_streams = sse::Streams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: replaces the run event stream caps (production: 64 per process, 4 per principal).
+    pub fn with_run_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.run_streams = sse::Streams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: the interval at which a run event stream re-reads its run (production: 500 ms).
+    pub fn with_run_event_poll(mut self, d: Duration) -> Self {
+        self.run_event_poll = d;
         self
     }
 
@@ -590,6 +610,7 @@ fn stream_routes() -> AdminRoutes {
         .merge(activity_api::stream_routes())
         .merge(delegated_approvals::stream_routes())
         .merge(delegated_activity::stream_routes())
+        .merge(run_events::stream_routes())
         .merge(audit_export::stream_routes())
 }
 
@@ -650,6 +671,7 @@ fn router_routes() -> AdminRoutes {
         .merge(approval_api::routes())
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
+        .merge(run_events::routes())
         .merge(activity_api::routes())
         .merge(access_grant_routes::routes())
         .merge(delegated_api::routes())
