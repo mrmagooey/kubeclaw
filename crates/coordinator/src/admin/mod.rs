@@ -8,15 +8,14 @@
 // `AdminError` is the admin surface's one error type, returned by value in every handler; its size is ratcheted, not boxed.
 #![allow(clippy::result_large_err)]
 
-use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,8 +23,8 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use self::access::{Access, AdminRoutes, Authed};
-use self::strict::{strict_page, NoBody, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
-use crate::auth::{Authenticator, Credentials, Principal};
+use self::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
+use crate::auth::Authenticator;
 use crate::channel::registry::ConnectionRegistry;
 
 pub mod access;
@@ -94,6 +93,7 @@ pub use secret_routes::{RACED_BODY, STRANDED_BODY};
 mod service_principal;
 mod service_routes;
 mod service_token_routes;
+pub(crate) mod session_routes;
 mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;
@@ -102,7 +102,7 @@ mod user_routes;
 pub(crate) mod validation;
 pub use validation::AgentLimits;
 
-/// How long a bearer token issued by `POST /authenticate` stays valid.
+/// How long a bearer token issued by `POST /v1/session` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 
 struct Session {
@@ -129,13 +129,22 @@ struct Session {
     /// values from the SAME clock removes the skew entirely rather than
     /// merely bounding it with a margin.
     issued_at: chrono::DateTime<chrono::Utc>,
+    /// `issued_at` + the TTL: the expiry `GET /v1/session` reports (the check itself uses the monotonic `expires_at`).
+    expires_at_utc: chrono::DateTime<chrono::Utc>,
+}
+
+/// A session just issued: the bearer token and its lifetime.
+struct Issued {
+    token: String,
+    issued_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// In-memory bearer-token store.
 ///
 /// ponytail: tokens live only in this process's memory (lost on restart,
 /// invisible to a second coordinator replica). Expired entries are swept on
-/// every `issue` (and skipped on lookup); `revoke` backs `POST /admin/logout`.
+/// every `issue` (and skipped on lookup); `revoke` backs `DELETE /v1/session`.
 /// Fine for a single-process install with a read-mostly, low-traffic admin
 /// surface; upgrade path if
 /// the coordinator ever runs more than one replica or needs sessions to
@@ -157,17 +166,17 @@ struct SessionStore {
 impl SessionStore {
     /// (fix round 3) Takes `issued_at` from Postgres's own `now()` rather
     /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
-    /// comment for why. One extra query per login only: `/authenticate` is
+    /// comment for why. One extra query per login only: `POST /v1/session` is
     /// a rare, human-driven operation, never the hot per-request lookup
     /// path (`authenticated_principal_with_kind`, which does its own separate query
     /// already and does not go through this function at all). Fails
     /// closed on a DB error -- `?` propagates before any session is
     /// created, so a DB outage refuses login rather than issuing a session
     /// with no verifiable `issued_at`.
-    async fn issue(&self, pool: &sqlx::PgPool, principal: PrincipalId) -> anyhow::Result<String> {
+    async fn issue(&self, pool: &sqlx::PgPool, principal: PrincipalId) -> anyhow::Result<Issued> {
         let issued_at: chrono::DateTime<chrono::Utc> = kubeclaw_store::db::now(pool).await?;
-
-        Ok(self.insert(principal, issued_at, SESSION_TTL).await)
+        let token = self.insert(principal, issued_at, SESSION_TTL).await;
+        Ok(Issued { token, issued_at, expires_at: issued_at + SESSION_TTL })
     }
 
     /// Mints the token and stores the session, sweeping expired entries first.
@@ -189,6 +198,7 @@ impl SessionStore {
                 principal,
                 expires_at: now + ttl,
                 issued_at,
+                expires_at_utc: issued_at + ttl,
             },
         );
         token
@@ -197,6 +207,13 @@ impl SessionStore {
     /// Forgets `token` (logout). Returns whether it was present.
     async fn revoke(&self, token: &str) -> bool {
         self.sessions.write().await.remove(token).is_some()
+    }
+
+    /// `(issued_at, expires_at)` of a live token.
+    async fn times(&self, token: &str) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
+        let sessions = self.sessions.read().await;
+        let session = sessions.get(token).filter(|s| s.expires_at >= Instant::now())?;
+        Some((session.issued_at, session.expires_at_utc))
     }
 
     async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
@@ -237,7 +254,7 @@ pub struct AdminState {
     /// process): `GET/DELETE /admin/turns` read and cancel through it.
     pub turns: Arc<crate::turn::control::TurnControl>,
     sessions: SessionStore,
-    /// Brute-force limiter for `/authenticate` (per username and per source IP).
+    /// Brute-force limiter for `POST /v1/session` and the current-password check of `POST /v1/password` (per username and per source IP).
     login_limiter: login_limiter::LoginLimiter,
     /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
     /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a
@@ -604,20 +621,13 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .layer(axum::middleware::from_fn(envelope::seal))
 }
 
-/// Any valid credential and nothing else (`logout`, `whoami`).
+/// Any valid credential and nothing else (`DELETE`/`GET /v1/session`, `GET /v1/audit`).
 const AUTHED: Access = Access::Authenticated { handler_enforced: None };
-
-/// The self-service API-key routes: the caller is the key's owner, or holds `admin:users` with the route's verb (the handler checks
-/// this after loading the target user).
-const SELF_OR_ADMIN_KEYS: Access = Access::Authenticated {
-    handler_enforced: Some("self, or admin:users with the route's verb"),
-};
 
 /// The main (request-timeout-bounded) routes: the admin REST surface plus the approvals and activity list/get routes.
 fn router_routes() -> AdminRoutes {
     AdminRoutes::new()
-        .post("/authenticate", authenticate, Access::Public)
-        .post("/admin/logout", logout, AUTHED)
+        .merge(session_routes::routes())
         .get("/admin/users", list_users, Access::read("admin:users"))
         .post("/admin/users", user_routes::create_user_route, Access::admin("admin:users"))
         .get("/admin/users/:username", user_routes::get_user_route, Access::read("admin:users"))
@@ -627,11 +637,12 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/users/:username/enable", user_routes::enable_user_route, Access::admin("admin:users"))
         .post("/admin/users/:username/approve", user_routes::approve_user_route, Access::admin("admin:users"))
         .put("/admin/users/:username/integration", user_routes::set_integration_route, Access::admin("admin:users"))
-        .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, SELF_OR_ADMIN_KEYS)
-        .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, SELF_OR_ADMIN_KEYS)
+        .merge(api_key_routes::own_routes())
+        .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, Access::read("admin:users"))
+        .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, Access::admin("admin:users"))
         .delete("/admin/users/:username/api-keys", api_key_routes::revoke_all_api_keys_route, Access::admin("admin:users"))
-        .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, SELF_OR_ADMIN_KEYS)
-        .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, SELF_OR_ADMIN_KEYS)
+        .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, Access::read("admin:users"))
+        .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, Access::admin("admin:users"))
         .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
         .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
@@ -644,7 +655,6 @@ fn router_routes() -> AdminRoutes {
         .merge(delegated_activity::routes())
         .merge(delegated_runs::routes())
         .merge(delegated_audit::routes())
-        .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
         .post("/admin/identities", link_identity_route, Access::admin("admin:users"))
         .get("/admin/identities/:provider/:subject", identity_routes::get_identity_route, Access::read("admin:users"))
@@ -752,110 +762,6 @@ fn router_routes() -> AdminRoutes {
         .put("/admin/groups/:name/members/:username", group_routes::add_group_member_route, Access::admin("admin:groups"))
         .delete("/admin/groups/:name/members/:username", group_routes::remove_group_member_route, Access::admin("admin:groups"))
         .get("/admin/audit/authz", audit_routes::list_authz_audit_route, Access::read("admin:audit"))
-}
-
-#[derive(Serialize)]
-struct AuthenticateResponse {
-    token: String,
-}
-
-/// No auth required (this IS the login endpoint). On failure, returns a
-/// bare 401 with no body at all -- not even a generic error string -- so
-/// there is nothing in the response for "unknown username" and "wrong
-/// password" to differ on, and no `anyhow::Error`'s `Display` (which
-/// stringifies whatever the failing check said) ever reaches the wire.
-///
-/// Throttled (`login_limiter`): while the attempted username or the TCP peer
-/// IP is backed off, the request is refused with 429 + `Retry-After` BEFORE
-/// the authenticator runs. `X-Forwarded-For` is deliberately not consulted:
-/// it is client-controlled. Every refusal and every failure writes an audit
-/// row (never the password).
-async fn authenticate(
-    State(state): State<Arc<AdminState>>,
-    peer: Option<ConnectInfo<std::net::SocketAddr>>,
-    StrictQuery(_): StrictQuery<NoParams>,
-    StrictJson(creds): StrictJson<Credentials>,
-) -> Response {
-    let ip = peer
-        .map(|ConnectInfo(a)| a.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let username = match &creds {
-        Credentials::Local { username, .. } => username.as_str(),
-        Credentials::Oidc { .. } => "",
-    };
-    // #89: decided before the limiter, so a feature that is off is neither counted as a failed login nor audited as one.
-    if matches!(creds, Credentials::Oidc { .. }) && !state.authenticator.supports_oidc() {
-        return AdminError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "admin_oidc_disabled",
-            "admin OIDC login is not enabled on this coordinator (KUBECLAW_ADMIN_OIDC_AUDIENCE is not set)",
-        )
-        .into_response();
-    }
-    let reservation = match state.login_limiter.reserve(username, &ip) {
-        Ok(r) => r,
-        Err(refused) => {
-            // One audit row per key per backoff window, not one per request.
-            if refused.audit {
-                audit_login_failure(&state, "throttled", username, &ip).await;
-            }
-            let mut resp = AdminError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "login_throttled",
-                "too many failed login attempts; retry later",
-            )
-            .into_response();
-            // Whole seconds, rounded up.
-            let secs = refused.wait.as_millis().div_ceil(1000).max(1);
-            if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-                resp.headers_mut()
-                    .insert(axum::http::header::RETRY_AFTER, v);
-            }
-            return resp;
-        }
-    };
-    let Ok(Principal::User(id)) = state.authenticator.authenticate(&creds).await else {
-        reservation.failure();
-        audit_login_failure(&state, "bad_credentials", username, &ip).await;
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    reservation.success();
-    // (fix round 3) Fails closed: a DB error here means no session is
-    // created at all, never a session with an unverifiable `issued_at`.
-    match state.sessions.issue(&state.pool, id).await {
-        Ok(token) => Json(AuthenticateResponse { token }).into_response(),
-        Err(_) => AdminError::internal().into_response(),
-    }
-}
-
-/// Best effort: an audit-store outage must not turn a 401/429 into a 500
-/// (the refusal itself is already decided), but is logged.
-async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip: &str) {
-    if let Err(e) =
-        kubeclaw_store::audit::insert_login_failure_audit(&state.pool, class, username, ip).await
-    {
-        tracing::warn!(error = %e, class, "writing the login-failure audit row failed");
-    }
-}
-
-/// `POST /admin/logout`: revokes the bearer session token (204). A missing,
-/// unknown or already-revoked token is 401, like every authenticated route.
-async fn logout(
-    State(state): State<Arc<AdminState>>,
-    _: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-    headers: HeaderMap,
-    _: NoBody,
-) -> Result<StatusCode, AdminError> {
-    let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
-    if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
-        return Err(AdminError::bad_request(
-            "not_a_session",
-            "an API key is not a session; revoke it with DELETE /admin/users/:username/api-keys/:id",
-        ));
-    }
-    state.sessions.revoke(token).await;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -1025,31 +931,6 @@ async fn list_users(
     Ok(Json(pagination::Page::from_probe(rows, page.limit, |u| {
         vec![u.username.clone()]
     })))
-}
-
-#[derive(Serialize)]
-struct WhoamiResponse {
-    user_id: String,
-    username: String,
-}
-
-/// Requires a valid bearer token but no additional grant -- "who am I"
-/// answers with the caller's own identity, which needs no `admin:*`
-/// permission beyond having authenticated at all.
-async fn whoami(
-    State(state): State<Arc<AdminState>>,
-    Authed { principal, .. }: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<WhoamiResponse>, AdminError> {
-    let username: String = kubeclaw_store::rbac::username_by_id(&state.pool, principal.0)
-        .await
-        .and_then(|name| name.ok_or(sqlx::Error::RowNotFound))
-        .map_err(|_| AdminError::internal())?;
-
-    Ok(Json(WhoamiResponse {
-        user_id: principal.0.to_string(),
-        username,
-    }))
 }
 
 #[derive(Deserialize)]
@@ -1304,7 +1185,8 @@ mod tests {
         assert!(
             result.is_err(),
             "issuance must fail closed when the database is unreachable, not silently \
-             succeed with a locally-computed timestamp: {result:?}"
+             succeed with a locally-computed timestamp: {:?}",
+            result.as_ref().map(|i| i.expires_at)
         );
         assert!(
             store.sessions.read().await.is_empty(),

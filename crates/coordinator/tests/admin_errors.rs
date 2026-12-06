@@ -1,6 +1,6 @@
 //! Forgejo #22: every admin handler answers failures with one JSON body,
 //! `{"code","message","field"?,"required_permission"?}` -- except the
-//! deliberate bare 401 on `POST /authenticate`.
+//! deliberate bare 401 on `POST /v1/session`.
 
 mod common;
 
@@ -115,7 +115,7 @@ async fn a_missing_or_bad_token_is_a_json_401_but_login_stays_bare() {
     // The deliberate exception: a failed login has no body at all.
     let r = w
         .http
-        .post(w.url("/authenticate"))
+        .post(w.url("/v1/session"))
         .json(&json!({ "type": "local", "username": "root", "password": "wrong" }))
         .send()
         .await

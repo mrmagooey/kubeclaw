@@ -72,13 +72,13 @@ impl Drop for Cleanup {
 
 fn authenticate(addr: &str, user: &str, pw: &str) -> Result<String> {
     let resp = reqwest::blocking::Client::new()
-        .post(format!("{addr}/authenticate"))
+        .post(format!("{addr}/v1/session"))
         .json(&json!({"type": "local", "username": user, "password": pw}))
         .timeout(Duration::from_secs(30))
         .send()
-        .context("POST /authenticate")?;
+        .context("POST /v1/session")?;
     ensure!(resp.status().is_success(), "login as {user}: HTTP {}", resp.status());
-    Ok(resp.json::<Value>()?["token"].as_str().context("no token in /authenticate")?.to_string())
+    Ok(resp.json::<Value>()?["token"].as_str().context("no token in /v1/session")?.to_string())
 }
 
 fn open_stream(addr: &str, token: &str) -> SseCollector {

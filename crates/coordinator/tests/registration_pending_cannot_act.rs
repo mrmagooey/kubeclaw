@@ -221,7 +221,7 @@ async fn a_pending_user_cannot_log_in_locally_or_keep_an_admin_session() {
     let client = reqwest::Client::new();
     let login = || async {
         client
-            .post(format!("http://{addr}/authenticate"))
+            .post(format!("http://{addr}/v1/session"))
             .json(&serde_json::json!({"type": "local", "username": "p-login", "password": "correct horse battery"}))
             .send()
             .await
@@ -231,7 +231,7 @@ async fn a_pending_user_cannot_log_in_locally_or_keep_an_admin_session() {
     let whoami = |t: String| {
         let client = client.clone();
         async move {
-            client.get(format!("http://{addr}/admin/whoami")).bearer_auth(t).send().await.unwrap().status()
+            client.get(format!("http://{addr}/v1/session")).bearer_auth(t).send().await.unwrap().status()
         }
     };
     assert_eq!(whoami(token.clone()).await, 200, "control: the session works while active");

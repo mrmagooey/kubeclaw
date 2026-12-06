@@ -632,7 +632,7 @@ async fn admin_login(w: &Wiring, token: &str) -> u16 {
     let app = kubeclaw_coordinator::admin_router(w.admin_state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     reqwest::Client::new()
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "oidc", "id_token": token}))
         .send()
         .await
@@ -684,7 +684,7 @@ async fn row14_oidc_verifiers_come_from_the_config_and_the_admin_one_only_from_t
     );
     assert_eq!(
         admin_login(&w, &admin_token).await,
-        200,
+        201,
         "the admin audience logs in to the admin surface"
     );
     assert_eq!(

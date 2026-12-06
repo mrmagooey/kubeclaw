@@ -255,11 +255,11 @@ async fn approvals_key_is_accepted() {
     assert_eq!((status, v["state"].as_str()), (200, Some("approved")));
     finish(&w, r).await;
     // The key listing and get show the flag.
-    let (_, keys) = get(&w, "/admin/users/alice/api-keys").await;
+    let (_, keys) = get(&w, "/v1/api-keys").await;
     let flags: HashMap<String, bool> =
         keys["items"].as_array().unwrap().iter().map(|k| (k["name"].as_str().unwrap().into(), k["approvals"].as_bool().unwrap())).collect();
     assert_eq!(flags, HashMap::from([("ci".to_string(), true), ("plain".to_string(), false)]));
-    let (_, one) = get(&w, &format!("/admin/users/alice/api-keys/{key_id}")).await;
+    let (_, one) = get(&w, &format!("/v1/api-keys/{key_id}")).await;
     assert_eq!(one["approvals"], true);
 }
 
@@ -269,7 +269,7 @@ async fn api_key_cannot_mint_an_approvals_key() {
     let (_, approvals_key) = mint_key(&w, "ci", true).await;
     let r = w
         .http
-        .post(url(&w, "/admin/users/alice/api-keys"))
+        .post(url(&w, "/v1/api-keys"))
         .bearer_auth(&approvals_key)
         .json(&json!({"name": "successor", "approvals": true}))
         .send()
@@ -280,7 +280,7 @@ async fn api_key_cannot_mint_an_approvals_key() {
     let (_, ordinary) = mint_key(&w, "plain", false).await;
     let r = w
         .http
-        .post(url(&w, "/admin/users/alice/api-keys"))
+        .post(url(&w, "/v1/api-keys"))
         .bearer_auth(&ordinary)
         .json(&json!({"name": "successor", "approvals": true}))
         .send()
@@ -448,7 +448,7 @@ async fn stream_closes_when_the_credential_is_revoked() {
     assert_eq!(sse.event().await.0, "snapshot");
     let ka = sse.frame().await.expect("a keepalive arrives");
     assert!(ka.starts_with(": keepalive") || ka.starts_with(":keepalive"), "{ka:?}");
-    let r = w.http.delete(url(&w, &format!("/admin/users/alice/api-keys/{key_id}"))).bearer_auth(&w.token).send().await.unwrap();
+    let r = w.http.delete(url(&w, &format!("/v1/api-keys/{key_id}"))).bearer_auth(&w.token).send().await.unwrap();
     assert_eq!(r.status(), 204);
     // The next re-check fails and the stream ends.
     tokio::time::timeout(Duration::from_secs(10), async {

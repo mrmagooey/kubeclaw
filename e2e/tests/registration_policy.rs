@@ -242,7 +242,7 @@ fn closed_approval_and_group_gate_drive_real_dex_sign_ins() -> Result<()> {
         ADMIN_OIDC_REDIRECT_URI,
     )?;
     let login_status = reqwest::blocking::Client::new()
-        .post(format!("{}/authenticate", admin.addr))
+        .post(format!("{}/v1/session", admin.addr))
         .json(&serde_json::json!({"type": "oidc", "id_token": admin_id_token}))
         .send()?
         .status();

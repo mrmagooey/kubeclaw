@@ -1545,7 +1545,7 @@ async fn ann_key(w: &W, name: &str, approvals: bool) -> String {
         w,
         Some(&w.ann_token),
         Method::POST,
-        "/admin/users/ann/api-keys",
+        "/v1/api-keys",
         Some(json!({"name": name, "approvals": approvals})),
         &[],
     )
@@ -1822,7 +1822,7 @@ async fn auth_matrix_session_keys_no_credential_and_a_disabled_api() {
             &w,
             Some(&w.ann_token),
             Method::POST,
-            "/admin/users/ann/api-keys",
+            "/v1/api-keys",
             Some(json!({"name": format!("k-{approvals}"), "approvals": approvals})),
             &[],
         )

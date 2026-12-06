@@ -528,7 +528,7 @@ async fn the_stream_never_projects_the_approval_id_and_a_dead_session_closes_it(
         (1, Some("status"))
     );
     let r = reqwest::Client::new()
-        .post(format!("http://{}/admin/logout", d.aw.w.addr))
+        .delete(format!("http://{}/v1/session", d.aw.w.addr))
         .bearer_auth(&d.aw.bob_token)
         .send()
         .await

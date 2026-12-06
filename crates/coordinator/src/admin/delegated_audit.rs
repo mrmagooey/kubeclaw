@@ -56,7 +56,7 @@ struct ListQuery {
 strict_page!(ListQuery);
 
 /// `verdict` is `allow` or `deny`.
-fn check_verdict(verdict: Option<&str>) -> Result<(), AdminError> {
+pub(super) fn check_verdict(verdict: Option<&str>) -> Result<(), AdminError> {
     match verdict {
         None | Some("allow") | Some("deny") => Ok(()),
         Some(_) => Err(AdminError::bad_request(
@@ -68,7 +68,7 @@ fn check_verdict(verdict: Option<&str>) -> Result<(), AdminError> {
 }
 
 /// An RFC 3339 instant of `since` or `until`; `invalid_<name>` naming it.
-fn instant(
+pub(super) fn instant(
     name: &str,
     raw: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {

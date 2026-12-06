@@ -23,7 +23,7 @@ use super::{
 /// What a route requires of the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// No credential (`POST /authenticate` only).
+    /// No credential (`POST /v1/session` only).
     Public,
     /// Any valid credential. The string names the rule the handler enforces itself, if any.
     Authenticated {
@@ -223,6 +223,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
     }
 }
 
+/// The routes a tool-call key may reach: `/v1/tool-calls*` and `GET /v1/session` (so a client can learn what it holds). Nothing else:
+/// the test `a_tool_key_reaches_only_its_routes` walks the whole route table.
+pub(crate) fn tool_key_may_reach(method: &Method, template: &str) -> bool {
+    template.starts_with(super::tool_call_api::PATH_PREFIX) || (method == Method::GET && template == "/v1/session")
+}
+
 /// Fail-closed access middleware; apply with `.route_layer` so unmatched paths stay 404. An unlisted method on a listed path is
 /// answered 405 with `Allow` here, before authentication.
 pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, next: Next) -> Response {
@@ -259,7 +265,7 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
     // A tool-call key (a key with a tool scope) authenticates the tool-call routes and nothing else: not the user's other reads, not
     // the runs API (a run would use tools the scope does not name), not key management.
     if matches!(credential, Credential::ApiKey { scope_of: Some(_), .. })
-        && !template.starts_with(super::tool_call_api::PATH_PREFIX)
+        && !tool_key_may_reach(req.method(), template)
     {
         return super::tool_call_api::key_scope_refusal().into_response();
     }
@@ -450,6 +456,8 @@ mod tests {
     fn no_raw_route_registration_outside_the_builder() {
         // The router constructors in mod.rs: each snippet may appear exactly this many times.
         const ALLOWED: Allowed = &[
+            ("mod.rs", ".merge(session_routes::routes())", 1),
+            ("mod.rs", ".merge(api_key_routes::own_routes())", 1),
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
@@ -586,7 +594,6 @@ mod tests {
             call_sites("require_admin_grant("),
             set(&[
                 ("mod.rs", "require_admin_grant"),
-                ("api_key_routes.rs", "authorize"),
                 ("registry_routes.rs", "require_roles_for_mandatory_scope"),
                 ("volume_routes.rs", "may_add_classes"),
             ]),

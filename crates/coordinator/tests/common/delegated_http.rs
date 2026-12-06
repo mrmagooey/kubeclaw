@@ -67,9 +67,9 @@ pub async fn get(addr: std::net::SocketAddr, token: &str, path: &str) -> (u16, V
 }
 
 /// A `kcak_` key of `username`, created through that user's own session.
-pub async fn api_key(addr: std::net::SocketAddr, session: &str, username: &str) -> String {
+pub async fn api_key(addr: std::net::SocketAddr, session: &str, _username: &str) -> String {
     let r = reqwest::Client::new()
-        .post(format!("http://{addr}/admin/users/{username}/api-keys"))
+        .post(format!("http://{addr}/v1/api-keys"))
         .bearer_auth(session)
         .json(&json!({"name": "k", "approvals": true}))
         .send()

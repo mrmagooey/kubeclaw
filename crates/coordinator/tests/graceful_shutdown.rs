@@ -148,10 +148,10 @@ async fn sigterm_makes_an_idle_coordinator_exit_zero_promptly() {
 async fn sigterm_lets_an_in_flight_admin_request_finish_before_exit() {
     let mut c = start().await;
     let mut s = TcpStream::connect(&c.admin).unwrap();
-    // `/authenticate` extracts its JSON body first: genuinely in flight
+    // `/v1/session` extracts its JSON body first: genuinely in flight
     // until the body completes.
     s.write_all(
-        b"POST /authenticate HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+        b"POST /v1/session HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
           Content-Length: 2\r\nConnection: close\r\n\r\n{",
     )
     .unwrap();

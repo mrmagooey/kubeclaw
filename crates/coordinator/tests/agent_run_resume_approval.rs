@@ -1019,7 +1019,7 @@ async fn another_users_approvals_key_cannot_decide_and_nothing_moves() {
     let r = w
         .a
         .http
-        .post(format!("http://{}/admin/users/bob/api-keys", w.a.addr))
+        .post(format!("http://{}/v1/api-keys", w.a.addr))
         .bearer_auth(&w.a.bob)
         .json(&json!({"name": "bobs", "approvals": true}))
         .send()

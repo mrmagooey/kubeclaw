@@ -71,7 +71,7 @@ async fn admin() -> Admin {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
     let token = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "admin", "password": "admin password 123"}))
         .send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
     Admin { addr, client, token, _g: g }

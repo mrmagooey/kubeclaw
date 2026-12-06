@@ -91,12 +91,12 @@ fn conversation_get_returns_the_row_and_a_coded_404() -> Result<()> {
     let missing = "00000000-0000-4000-8000-000000000000";
     let (ok, _o, err) = run_admin_cli(&admin.binary, &admin.addr, &["conversation", "get", missing, "--token", &admin.token], None)?;
     ensure!(
-        !ok && err.starts_with("not found: ") && err.contains("(not_found)"),
+        !ok && err.starts_with("not found: ") && err.contains("(not_found"),
         "an unknown id is a coded 404 with the CLI prefix: {err}"
     );
     // A malformed id is a 400 with its code.
     let (ok, _o, err) = run_admin_cli(&admin.binary, &admin.addr, &["conversation", "get", "not-a-uuid", "--token", &admin.token], None)?;
-    ensure!(!ok && err.contains("(invalid_id)"), "a malformed id is a coded 400: {err}");
+    ensure!(!ok && err.contains("(invalid_id"), "a malformed id is a coded 400: {err}");
     Ok(())
 }
 

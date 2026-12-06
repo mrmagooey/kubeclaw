@@ -8,7 +8,7 @@
 //!
 //! Deliberately does not import `kubeclaw_coordinator::auth::Credentials`:
 //! that type is the server's internal wire format, `Deserialize`-only, and
-//! a client has no business coupling to it. The `/authenticate` request
+//! a client has no business coupling to it. The `POST /v1/session` request
 //! body is built here with a `serde_json::json!` literal instead -- if the
 //! two ever need to differ, one literal breaking is cheaper than a shared
 //! type forcing both sides to agree forever.
@@ -56,13 +56,17 @@ enum Command {
     /// No flags: an ID token is a bearer credential and must never land in
     /// argv, so this command's only input is stdin.
     LoginOidc,
-    /// Revoke the given session token server-side (`POST /admin/logout`).
+    /// Revoke the given session token server-side (`DELETE /v1/session`).
     ///
     /// The CLI stores no session itself (`login` only prints the token), so
     /// there is no local file to delete: unset your own KUBECLAW_ADMIN_TOKEN.
     Logout(TokenArg),
-    /// Print the identity of the caller the given session token belongs to.
+    /// Print the identity of the caller the given session token belongs to (`user_id`, `username`; `session show` has the rest).
     Whoami(TokenArg),
+    /// The caller's own session: `session show` prints `GET /v1/session` (user, credential, expiry, permissions, features, version).
+    Session(SessionArgs),
+    /// The caller's own password: `password change` reads the current and the new password from stdin (two lines).
+    Password(PasswordArgs),
     /// List local accounts (`users`, `users list [--status S] [--created-after T]`) or approve a pending one
     /// (`users approve <username>`). Requires the `admin:users` grant.
     Users(UsersArgs),
@@ -1575,6 +1579,37 @@ enum GroupAction {
 }
 
 #[derive(Args)]
+struct SessionArgs {
+    #[command(subcommand)]
+    action: SessionAction,
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Print `GET /v1/session`: who the credential is, until when, its effective permissions, the server's features and version.
+    Show {
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct PasswordArgs {
+    #[command(subcommand)]
+    action: PasswordAction,
+}
+
+#[derive(Subcommand)]
+enum PasswordAction {
+    /// Change your own password (`POST /v1/password`, session token only). Stdin carries two lines: the current password, then the
+    /// new one. On success every session of yours ends, this one included: log in again.
+    Change {
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct ApiKeyArgs {
     #[command(subcommand)]
     action: ApiKeyAction,
@@ -1584,9 +1619,9 @@ struct ApiKeyArgs {
 enum ApiKeyAction {
     /// Create a key. The plaintext is printed ONCE, on stdout; it cannot be retrieved later.
     Create {
-        /// The owning user.
+        /// Create the key for this user (an operator acting on ANOTHER user: `admin:users`). Without it the key is your own.
         #[arg(long)]
-        username: String,
+        username: Option<String>,
         /// Operator label, unique per user.
         #[arg(long)]
         name: String,
@@ -1603,17 +1638,19 @@ enum ApiKeyAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List a user's keys (never the plaintext).
+    /// List a user's keys (never the plaintext). Without `--username` they are your own.
     List {
+        /// An operator listing ANOTHER user's keys (`admin:users`).
         #[arg(long)]
-        username: String,
+        username: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Revoke a key by id (idempotent).
+    /// Revoke a key by id (idempotent). Without `--username` it is one of your own.
     Revoke {
+        /// An operator revoking a key of ANOTHER user (`admin:users`).
         #[arg(long)]
-        username: String,
+        username: Option<String>,
         #[arg(long)]
         id: uuid::Uuid,
         #[command(flatten)]
@@ -1961,6 +1998,23 @@ enum AuditAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// List YOUR OWN authorization audit rows (`GET /v1/audit`), newest first, with the same filters. No grant is needed.
+    Mine {
+        /// "allow" or "deny".
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Exact resource string match.
+        #[arg(long)]
+        resource: Option<String>,
+        /// RFC3339 timestamp; only rows at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Stream the authorization audit log as NDJSON on stdout, oldest first (docs/specs/2026-12-01-v2-data-governance.md 7). Rows younger
     /// than five seconds are left for the next pull: resume with `--after-id <last id>`. Prints `exported <n> rows, last id <id>` on
     /// stderr when the stream ended cleanly; a broken stream exits non-zero without that line.
@@ -2135,7 +2189,7 @@ impl Args for TokenArg {
 }
 
 /// Joins `base` and `path`, collapsing exactly one trailing slash on `base`
-/// so `.../` + `/authenticate` never produces a double slash.
+/// so `.../` + `/v1/session` never produces a double slash.
 fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.strip_suffix('/').unwrap_or(base), path)
 }
@@ -2446,7 +2500,7 @@ fn quota_item_segments(subject: &QuotaSubjectArg, kind: &str) -> [String; 3] {
     }
 }
 
-/// The `POST /admin/users/:username/api-keys` body.
+/// The `POST /v1/api-keys` and `POST /admin/users/:username/api-keys` body.
 fn api_key_create_body(name: &str, expires_in_secs: Option<u64>, approvals: bool) -> serde_json::Value {
     let mut body = serde_json::json!({ "name": name });
     if let Some(s) = expires_in_secs {
@@ -2466,7 +2520,7 @@ fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
 
-/// The `POST /authenticate` body for a local account. A function, not an
+/// The `POST /v1/session` body for a local account. A function, not an
 /// inline `json!` in `main`, so the exact wire shape is pinned by a test --
 /// this literal has to agree with `crates/coordinator/src/auth/mod.rs`'s
 /// `Credentials` enum (`#[serde(tag = "type", rename_all = "snake_case")]`)
@@ -2479,7 +2533,7 @@ fn local_credentials(username: &str, password: &str) -> serde_json::Value {
     })
 }
 
-/// The `POST /authenticate` body for an OIDC ID token. Same reasoning as
+/// The `POST /v1/session` body for an OIDC ID token. Same reasoning as
 /// `local_credentials` above.
 fn oidc_credentials(id_token: &str) -> serde_json::Value {
     serde_json::json!({
@@ -2872,16 +2926,27 @@ fn server_error(status: reqwest::StatusCode, body: &str) -> Option<String> {
         .take(64)
         .collect();
     let code = code.trim();
+    // The input at fault (`field`): messages carry no request values, so this is what tells an operator which input was wrong.
+    let field: String = v
+        .get("field")
+        .and_then(|f| f.as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let field = field.trim();
     // Every formatter goes through here, so a 404 reads the same everywhere.
     let clean = if status == reqwest::StatusCode::NOT_FOUND {
         format!("not found: {clean}")
     } else {
         clean.to_string()
     };
-    Some(if code.is_empty() {
-        clean
-    } else {
-        format!("{clean} ({code})")
+    Some(match (code.is_empty(), field.is_empty()) {
+        (true, true) => clean,
+        (false, true) => format!("{clean} ({code})"),
+        (false, false) => format!("{clean} ({code}, field: {field})"),
+        (true, false) => format!("{clean} (field: {field})"),
     })
 }
 
@@ -2916,7 +2981,7 @@ fn service_add_request(
     body
 }
 
-/// Maps `/authenticate`'s response status to an exit message that reveals
+/// Maps the login (`POST /v1/session`) response status to an exit message that reveals
 /// nothing the server didn't. Deliberately takes no username/password
 /// parameter -- there is nothing here to interpolate even by mistake.
 fn login_error_message(status: reqwest::StatusCode, body: &str) -> String {
@@ -3306,6 +3371,49 @@ fn read_password_stdin() -> anyhow::Result<String> {
     Ok(trim_trailing_newline(&buf).to_string())
 }
 
+/// Two secrets on stdin, one per line: the current and the new password (no trailing newline kept; neither may be empty).
+fn read_two_passwords_stdin() -> anyhow::Result<(String, String)> {
+    let mut buf = String::new();
+    std::io::stdin().read_to_string(&mut buf)?;
+    split_two_passwords(&buf)
+}
+
+fn split_two_passwords(input: &str) -> anyhow::Result<(String, String)> {
+    let mut lines = input.lines().map(|l| l.trim_end_matches('\r'));
+    match (lines.next(), lines.next()) {
+        (Some(current), Some(new)) if !current.is_empty() && !new.is_empty() => Ok((current.to_string(), new.to_string())),
+        _ => anyhow::bail!("stdin must carry two lines: the current password, then the new password"),
+    }
+}
+
+/// `GET /v1/session`: the session object of the credential, or the mapped error.
+async fn get_session(client: &reqwest::Client, base: &str, token: &str) -> anyhow::Result<serde_json::Value> {
+    let resp = client.get(join_url(base, "/v1/session")).bearer_auth(token).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(authenticated_error_message(status, &body));
+    }
+    Ok(resp.json().await?)
+}
+
+/// The key routes of a command: the caller's own (`/v1/api-keys`) without `--username`, an operator's (`/admin/users/<u>/api-keys`) with it.
+/// `tail` is the path after `api-keys` (a key id).
+fn api_key_url(base: &str, username: Option<&str>, tail: &[&str]) -> anyhow::Result<reqwest::Url> {
+    match username {
+        Some(u) => {
+            let mut segs = vec!["users", u, "api-keys"];
+            segs.extend_from_slice(tail);
+            admin_url(base, &segs)
+        }
+        None => {
+            let mut segs = vec!["api-keys"];
+            segs.extend_from_slice(tail);
+            v1_url(base, &segs)
+        }
+    }
+}
+
 fn read_id_token_stdin() -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
@@ -3515,7 +3623,7 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Logout(TokenArg { token }) => {
             let resp = client
-                .post(join_url(&cli.url, "/admin/logout"))
+                .delete(join_url(&cli.url, "/v1/session"))
                 .bearer_auth(&token)
                 .send()
                 .await?;
@@ -3527,19 +3635,29 @@ async fn run() -> anyhow::Result<()> {
             println!("logged out");
         }
         Command::Whoami(TokenArg { token }) => {
+            let session = get_session(&client, &cli.url, &token).await?;
+            // The short form `{"user_id","username"}` of the session's `user`; `session show` prints the whole object.
+            let who = serde_json::json!({"user_id": session["user"]["id"], "username": session["user"]["username"]});
+            println!("{}", render_manifest_json(&who));
+        }
+        Command::Session(SessionArgs { action: SessionAction::Show { token: TokenArg { token } } }) => {
+            let session = get_session(&client, &cli.url, &token).await?;
+            println!("{}", render_manifest_json(&session));
+        }
+        Command::Password(PasswordArgs { action: PasswordAction::Change { token: TokenArg { token } } }) => {
+            let (current, new) = read_two_passwords_stdin()?;
             let resp = client
-                .get(join_url(&cli.url, "/admin/whoami"))
+                .post(join_url(&cli.url, "/v1/password"))
                 .bearer_auth(&token)
+                .json(&serde_json::json!({"current_password": current, "new_password": new}))
                 .send()
                 .await?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                anyhow::bail!(authenticated_error_message(status, &body));
+                anyhow::bail!(rbac_error_message(status, &body));
             }
-            // The API body is exactly `{"user_id","username"}`; print it as is.
-            let who: serde_json::Value = resp.json().await?;
-            println!("{}", render_manifest_json(&who));
+            println!("password changed; every session of yours has ended, log in again");
         }
         Command::Users(UsersArgs {
             action,
@@ -5143,6 +5261,19 @@ async fn run() -> anyhow::Result<()> {
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
+            AuditAction::Mine { verdict, resource, since, until, token: TokenArg { token } } => {
+                let mut url = v1_url(&cli.url, &["audit"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
             AuditAction::Export { user, verdict, resource, since, until, after_id, token: TokenArg { token } } => {
                 let mut url = admin_url(&cli.url, &["audit", "authz", "export"])?;
                 {
@@ -5198,7 +5329,7 @@ async fn run() -> anyhow::Result<()> {
                     body["tools"] = serde_json::json!(tool);
                 }
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .post(api_key_url(&cli.url, username.as_deref(), &[])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -5223,7 +5354,7 @@ async fn run() -> anyhow::Result<()> {
                 username,
                 token: TokenArg { token },
             } => {
-                let url = admin_url(&cli.url, &["users", &username, "api-keys"])?;
+                let url = api_key_url(&cli.url, username.as_deref(), &[])?;
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
@@ -5233,10 +5364,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(
-                        &cli.url,
-                        &["users", &username, "api-keys", &id.to_string()],
-                    )?)
+                    .delete(api_key_url(&cli.url, username.as_deref(), &[&id.to_string()])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5701,7 +5829,7 @@ async fn login(
     body: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let resp = client
-        .post(join_url(url, "/authenticate"))
+        .post(join_url(url, "/v1/session"))
         .json(body)
         .send()
         .await?;
@@ -5713,7 +5841,7 @@ async fn login(
     let parsed: serde_json::Value = resp.json().await?;
     let token = parsed["token"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("no 'token' field in /authenticate response"))?;
+        .ok_or_else(|| anyhow::anyhow!("no 'token' field in the /v1/session response"))?;
     println!("{token}");
     Ok(())
 }
@@ -6661,6 +6789,41 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "approval", "get", "nope", "--token", "t"]).is_err());
         assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "approval", "approve", &id, "--token", "t"]).is_err());
+    }
+
+    #[test]
+    fn the_key_routes_are_the_own_ones_without_a_username_and_the_operators_with_one() {
+        assert_eq!(api_key_url("http://h:1", None, &[]).unwrap().as_str(), "http://h:1/v1/api-keys");
+        assert_eq!(api_key_url("http://h:1", None, &["i"]).unwrap().as_str(), "http://h:1/v1/api-keys/i");
+        assert_eq!(api_key_url("http://h:1", Some("alice"), &[]).unwrap().as_str(), "http://h:1/admin/users/alice/api-keys");
+        assert_eq!(api_key_url("http://h:1", Some("a"), &["i"]).unwrap().as_str(), "http://h:1/admin/users/a/api-keys/i");
+    }
+
+    #[test]
+    fn two_passwords_come_from_two_lines_and_nothing_else_is_accepted() {
+        assert_eq!(split_two_passwords("old pass\nnew pass\n").unwrap(), ("old pass".to_string(), "new pass".to_string()));
+        assert_eq!(split_two_passwords("a\r\nb").unwrap(), ("a".to_string(), "b".to_string()));
+        for bad in ["", "only one\n", "\nnew\n", "old\n\n"] {
+            assert!(split_two_passwords(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn server_error_names_the_field_when_the_answer_has_one() {
+        use reqwest::StatusCode as S;
+        let body = r#"{"code":"invalid_manifest","message":"has more than 16 items","field":"credentials"}"#;
+        assert_eq!(
+            server_error(S::BAD_REQUEST, body).unwrap(),
+            "has more than 16 items (invalid_manifest, field: credentials)"
+        );
+        assert_eq!(
+            server_error(S::NOT_FOUND, r#"{"code":"not_found","message":"no such user","field":"user"}"#).unwrap(),
+            "not found: no such user (not_found, field: user)"
+        );
+        assert_eq!(
+            server_error(S::BAD_REQUEST, "{\"message\":\"m\",\"field\":\"a\\u001bb\"}").unwrap(),
+            "m (field: ab)"
+        );
     }
 
     #[test]

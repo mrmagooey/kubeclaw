@@ -68,11 +68,11 @@ pub async fn get_user_route(
 }
 
 /// The 400 for a username or password the store refused: the typed error names which one. Fixed text, never the value.
-fn invalid_user_input(e: &anyhow::Error) -> AdminError {
+pub(super) fn invalid_user_input(e: &anyhow::Error) -> AdminError {
     match e.downcast_ref::<InvalidUserInput>().map(|i| i.field) {
         Some("password") => AdminError::bad_request(
             "invalid_password",
-            "the password must be at least 12 characters",
+            "the password must be at least 12 characters and at most 1024 bytes",
         )
         .with_field("password"),
         _ => AdminError::bad_request(

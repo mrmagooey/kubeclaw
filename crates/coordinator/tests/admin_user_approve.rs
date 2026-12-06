@@ -6,7 +6,7 @@ use sqlx::PgPool;
 async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) { kubeclaw_test_support::fresh_db().await }
 
 async fn token(c: &reqwest::Client, addr: std::net::SocketAddr, user: &str, pw: &str) -> String {
-    c.post(format!("http://{addr}/authenticate")).json(&serde_json::json!({"type":"local","username":user,"password":pw}))
+    c.post(format!("http://{addr}/v1/session")).json(&serde_json::json!({"type":"local","username":user,"password":pw}))
         .send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
 }
 async fn post(c: &reqwest::Client, addr: std::net::SocketAddr, t: &str, path: &str, body: Option<Value>) -> (u16, Value) {

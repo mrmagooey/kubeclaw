@@ -454,14 +454,11 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
     // ---- keys: the program's tool-call key, and the owner's approvals key (to read the owner's own view at the end) ----
     let mint = |extra: &[&str], token: &str| -> Result<String> {
         let name = unique("delegdec-key");
-        let mut args = vec![
-            "api-key",
-            "create",
-            "--username",
-            OWNER,
-            "--name",
-            name.as_str(),
-        ];
+        let mut args = vec!["api-key", "create", "--name", name.as_str()];
+        // An approvals key is its own user's act (`/v1/api-keys`, no `--username`); the operator mints any other for the user.
+        if !extra.contains(&"--approvals") {
+            args.extend(["--username", OWNER]);
+        }
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;

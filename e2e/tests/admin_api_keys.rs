@@ -46,8 +46,6 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
         &[
             "api-key",
             "create",
-            "--username",
-            &username,
             "--name",
             "e2e",
             "--token",
@@ -69,11 +67,11 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
     let r = roles()?;
     assert_eq!(r.status().as_u16(), 200, "the key lists roles");
     let who: serde_json::Value = client
-        .get(format!("{addr}/admin/whoami"))
+        .get(format!("{addr}/v1/session"))
         .bearer_auth(&key)
         .send()?
         .json()?;
-    assert_eq!(who["username"], username.as_str());
+    assert_eq!(who["user"]["username"], username.as_str());
 
     // The CLI itself can authenticate with the key; list shows metadata but never the plaintext.
     let (ok, listing, stderr) = run_admin_cli(
@@ -82,8 +80,6 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
         &[
             "api-key",
             "list",
-            "--username",
-            &username,
             "--api-key",
             &key,
         ],
@@ -104,8 +100,6 @@ fn cli_created_api_key_lists_roles_over_raw_http_and_revoke_makes_it_401() -> Re
         &[
             "api-key",
             "revoke",
-            "--username",
-            &username,
             "--id",
             &id,
             "--token",

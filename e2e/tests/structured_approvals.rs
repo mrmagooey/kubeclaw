@@ -269,13 +269,13 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
     ensure!(ok, "user set-password for {user}: {err}");
     let http = reqwest::blocking::Client::new();
     let resp = http
-        .post(format!("{}/authenticate", admin.addr))
+        .post(format!("{}/v1/session", admin.addr))
         .json(&json!({"type": "local", "username": user, "password": USER_PW}))
         .timeout(Duration::from_secs(30))
         .send()
-        .context("POST /authenticate")?;
+        .context("POST /v1/session")?;
     ensure!(resp.status().is_success(), "login as {user}: HTTP {}", resp.status());
-    let token = resp.json::<Value>()?["token"].as_str().context("no token in /authenticate")?.to_string();
+    let token = resp.json::<Value>()?["token"].as_str().context("no token in /v1/session")?.to_string();
 
     let events = SseCollector::start(
         http.get(format!("{}/v1/approvals/events", admin.addr))
@@ -484,13 +484,13 @@ fn tool_call_rationale_reaches_the_api_prompt_and_audit_and_never_the_tool() -> 
     ensure!(ok, "user set-password for {user}: {err}");
     let http = reqwest::blocking::Client::new();
     let resp = http
-        .post(format!("{}/authenticate", admin.addr))
+        .post(format!("{}/v1/session", admin.addr))
         .json(&json!({"type": "local", "username": user, "password": USER_PW}))
         .timeout(Duration::from_secs(30))
         .send()
-        .context("POST /authenticate")?;
+        .context("POST /v1/session")?;
     ensure!(resp.status().is_success(), "login as {user}: HTTP {}", resp.status());
-    let token = resp.json::<Value>()?["token"].as_str().context("no token in /authenticate")?.to_string();
+    let token = resp.json::<Value>()?["token"].as_str().context("no token in /v1/session")?.to_string();
     // Declared after `env` and `admin`, so it drops first and denies what a failed assertion left pending.
     let leftovers = DenyLeftovers { addr: admin.addr.clone(), token: token.clone(), convs: Mutex::new(Vec::new()) };
     let get = |path: &str| -> Result<Value> {

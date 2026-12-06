@@ -121,7 +121,7 @@ async fn login(
     password: &str,
 ) -> String {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await
@@ -182,12 +182,12 @@ async fn local_login_is_refused_for_a_disabled_account_identically_to_a_wrong_pa
 
     // Positive control: logs in fine while active.
     let auth_before = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "disable-login-target", "password": "correct-horse-battery-101"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(auth_before.status(), reqwest::StatusCode::OK);
+    assert_eq!(auth_before.status(), reqwest::StatusCode::CREATED);
 
     let admin_token = login(
         &client,
@@ -200,13 +200,13 @@ async fn local_login_is_refused_for_a_disabled_account_identically_to_a_wrong_pa
     assert_eq!(disabled.status(), reqwest::StatusCode::OK);
 
     let auth_after = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "disable-login-target", "password": "correct-horse-battery-101"}))
         .send()
         .await
         .unwrap();
     let wrong_password = client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({"type": "local", "username": "disable-login-target", "password": "totally-wrong-password"}))
         .send()
         .await
@@ -240,7 +240,7 @@ async fn an_existing_admin_session_is_rejected_the_instant_its_principal_is_disa
 
     // Positive control: the session works before the disable.
     let before = client
-        .get(format!("http://{addr}/admin/whoami"))
+        .get(format!("http://{addr}/v1/session"))
         .bearer_auth(&victim_token)
         .send()
         .await
@@ -252,7 +252,7 @@ async fn an_existing_admin_session_is_rejected_the_instant_its_principal_is_disa
     assert_eq!(disabled.status(), reqwest::StatusCode::OK);
 
     let after = client
-        .get(format!("http://{addr}/admin/whoami"))
+        .get(format!("http://{addr}/v1/session"))
         .bearer_auth(&victim_token)
         .send()
         .await
@@ -304,7 +304,7 @@ async fn reenabling_a_principal_does_not_resurrect_a_session_issued_before_the_d
         let client = client.clone();
         async move {
             client
-                .get(format!("http://{addr}/admin/whoami"))
+                .get(format!("http://{addr}/v1/session"))
                 .bearer_auth(&token)
                 .send()
                 .await

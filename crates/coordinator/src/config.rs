@@ -20,8 +20,8 @@ pub struct CoordinatorConfig {
     /// struct never drift, matching the coordinator.yaml comment's own
     /// "staked out, not built yet" note for the other four vars below.
     pub blob_bind: SocketAddr,
-    /// Bind address for the admin REST API (architecture §8: authenticate,
-    /// `GET /admin/users`, `GET /admin/whoami`) -- a second axum listener
+    /// Bind address for the admin REST API (architecture §8: login,
+    /// `GET /admin/users`, `GET /v1/session`) -- a second axum listener
     /// alongside the gRPC `ChannelService` server, following the same
     /// `KUBECLAW_*` env-var pattern as every other bind address here.
     pub admin_bind: SocketAddr,

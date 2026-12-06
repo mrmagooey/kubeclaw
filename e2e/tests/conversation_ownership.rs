@@ -261,7 +261,7 @@ fn the_operator_can_find_bind_and_erase_a_legacy_conversation() -> Result<()> {
     assert!(!ok, "a second rm is a 404: {e}");
     let (ok, _o, e) = admin.run(&["conversation", "get", &id])?;
     assert!(
-        !ok && e.starts_with("not found: ") && e.contains("(not_found)"),
+        !ok && e.starts_with("not found: ") && e.contains("(not_found"),
         "get of an erased conversation is a coded 404: {e}"
     );
     Ok(())

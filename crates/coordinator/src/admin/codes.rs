@@ -166,6 +166,11 @@ pub const CODES: &[CodeSpec] = &[
         "the route needs an interactive login, not an API key",
     ),
     c(
+        "wrong_password",
+        403,
+        "the current password given to `POST /v1/password` is not correct (counted by the login throttle)",
+    ),
+    c(
         "key_scope",
         403,
         "a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name",
@@ -222,11 +227,6 @@ pub const CODES: &[CodeSpec] = &[
         "admin OIDC login is not enabled",
     ),
     // Per-route validation (400).
-    c(
-        "not_a_session",
-        400,
-        "an API key is not a session and cannot be logged out",
-    ),
     c(
         "api_key_unsupported_user",
         400,
@@ -468,6 +468,16 @@ pub const CODES: &[CodeSpec] = &[
     c("user_not_disabled", 409, "the user is not disabled"),
     c("user_not_pending", 409, "the user is not pending"),
     c("user_pending", 409, "the user is pending approval"),
+    c(
+        "no_local_password",
+        409,
+        "the account has no local password to change (OIDC, service or anonymous principal)",
+    ),
+    c(
+        "password_changed",
+        409,
+        "the password was changed while `POST /v1/password` was verifying the current one",
+    ),
     c("volume_has_instances", 409, "instance rows still exist"),
     c(
         "volume_immutable",
@@ -667,7 +677,12 @@ pub const CODES: &[CodeSpec] = &[
     c(
         "invalid_password",
         400,
-        "the password is shorter than 12 characters",
+        "the password is shorter than 12 characters or longer than 1024 bytes",
+    ),
+    c(
+        "password_unchanged",
+        400,
+        "the new password equals the current one",
     ),
     // 429 and 503.
     r(

@@ -117,7 +117,7 @@ async fn login(
     password: &str,
 ) -> String {
     client
-        .post(format!("http://{addr}/authenticate"))
+        .post(format!("http://{addr}/v1/session"))
         .json(&json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await

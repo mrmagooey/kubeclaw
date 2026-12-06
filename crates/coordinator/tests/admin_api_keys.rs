@@ -92,7 +92,7 @@ impl Env {
 
     async fn login(&self, username: &str, password: &str) -> String {
         self.client
-            .post(self.url("/authenticate"))
+            .post(self.url("/v1/session"))
             .json(&json!({ "type": "local", "username": username, "password": password }))
             .send()
             .await
@@ -132,7 +132,28 @@ impl Env {
         .await
     }
 
-    /// Creates a key via `bearer` and returns (id, plaintext).
+    /// A key of the caller's OWN through `POST /v1/api-keys` (the self-service route set, not the operator one).
+    async fn create_own(&self, bearer: &str, name: &str) -> reqwest::Response {
+        self.call(
+            reqwest::Method::POST,
+            "/v1/api-keys",
+            bearer,
+            Some(json!({ "name": name })),
+        )
+        .await
+    }
+
+    async fn mint_own(&self, bearer: &str, name: &str) -> (String, String) {
+        let resp = self.create_own(bearer, name).await;
+        assert_eq!(resp.status(), 201);
+        let v: Value = resp.json().await.unwrap();
+        (
+            v["id"].as_str().unwrap().into(),
+            v["key"].as_str().unwrap().into(),
+        )
+    }
+
+    /// Creates a key via `bearer` on the OPERATOR route (`/admin/users/:user/api-keys`) and returns (id, plaintext).
     async fn mint(&self, bearer: &str, user: &str, name: &str) -> (String, String) {
         let resp = self.create_key(bearer, user, name).await;
         assert_eq!(resp.status(), 201);
@@ -157,6 +178,9 @@ use reqwest::Method;
 async fn create_returns_plaintext_once_and_list_and_get_never_do() {
     let e = env().await;
     let alice = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let session = e.login("alice", "pw").await;
 
     let resp = e.create_key(&session, "alice", "ci").await;
@@ -216,12 +240,12 @@ async fn key_authenticates_as_its_owner_with_exactly_the_owners_grants() {
     let (_, key) = e.mint(&session, "alice", "ci").await;
 
     let who: Value = e
-        .call(Method::GET, "/admin/whoami", &key, None)
+        .call(Method::GET, "/v1/session", &key, None)
         .await
         .json()
         .await
         .unwrap();
-    assert_eq!(who["username"], "alice");
+    assert_eq!(who["user"]["username"], "alice");
     assert_eq!(e.status(Method::GET, "/admin/users", &key).await, 200);
     // alice holds admin:users and nothing else.
     assert_eq!(e.status(Method::GET, "/admin/roles", &key).await, 403);
@@ -230,12 +254,15 @@ async fn key_authenticates_as_its_owner_with_exactly_the_owners_grants() {
 #[tokio::test]
 async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
     let e = env().await;
-    seed_user(&e.pool, "alice", "pw").await;
+    let alice_id = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice_id, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let session = e.login("alice", "pw").await;
 
     // Baseline: a good key works.
     let (id_ok, ok) = e.mint(&session, "alice", "ok").await;
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 200);
 
     // Revoked.
     let (id_rev, rev) = e.mint(&session, "alice", "rev").await;
@@ -248,7 +275,7 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .await,
         204
     );
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &rev).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &rev).await, 401);
 
     // Expired.
     let (id_exp, exp) = e.mint(&session, "alice", "exp").await;
@@ -257,18 +284,16 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &exp).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &exp).await, 401);
 
     // Malformed kcak_ tokens are refused before any lookup.
     for malformed in ["kcak_", "kcak_short", &format!("kcak_{}", "A".repeat(44))] {
-        assert_eq!(e.status(Method::GET, "/admin/whoami", malformed).await, 401);
+        assert_eq!(e.status(Method::GET, "/v1/session", malformed).await, 401);
     }
 
     // Unknown / malformed kcak_ keys: the same bare 401 as any other bad token.
-    let bad = e
-        .call(Method::GET, "/admin/whoami", "kcak_nope", None)
-        .await;
-    let other = e.call(Method::GET, "/admin/whoami", "nope", None).await;
+    let bad = e.call(Method::GET, "/v1/session", "kcak_nope", None).await;
+    let other = e.call(Method::GET, "/v1/session", "nope", None).await;
     assert_eq!(bad.status(), 401);
     assert_eq!(bad.text().await.unwrap(), other.text().await.unwrap());
 
@@ -277,12 +302,12 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 401);
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE username = 'alice'"#)
         .execute(&e.pool)
         .await
         .unwrap();
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &ok).await, 200);
+    assert_eq!(e.status(Method::GET, "/v1/session", &ok).await, 200);
     let _ = id_ok;
 }
 
@@ -299,20 +324,19 @@ async fn cross_user_authorization_matrix() {
     let bob_s = e.login("bob", "pw").await;
     let (alice_key_id, _) = e.mint(&alice_s, "alice", "a1").await;
 
-    // bob (no grants): own keys yes, via session or via his own key.
-    let (_, bob_key) = e.mint(&bob_s, "bob", "b1").await;
-    assert_eq!(
-        e.status(Method::GET, "/admin/users/bob/api-keys", &bob_s)
-            .await,
-        200
-    );
-    assert_eq!(
-        e.status(Method::GET, "/admin/users/bob/api-keys", &bob_key)
-            .await,
-        200
-    );
+    // bob (no grants): his own keys on the OWN routes (`/v1/api-keys`), via session or via his own key; the operator route is 403 even for
+    // himself.
+    let (_, bob_key) = e.mint_own(&bob_s, "b1").await;
+    for bearer in [&bob_s, &bob_key] {
+        assert_eq!(e.status(Method::GET, "/v1/api-keys", bearer).await, 200);
+        assert_eq!(
+            e.status(Method::GET, "/admin/users/bob/api-keys", bearer)
+                .await,
+            403
+        );
+    }
     // A key cannot mint keys, even for its own owner; list and revoke remain allowed.
-    let denied = e.create_key(&bob_key, "bob", "b2").await;
+    let denied = e.create_own(&bob_key, "b2").await;
     assert_eq!(denied.status(), 403);
     assert_eq!(
         denied.json::<Value>().await.unwrap()["code"],
@@ -386,7 +410,7 @@ async fn cross_user_authorization_matrix() {
     );
 
     // A key id under the wrong user is 404.
-    let (bob_id, _) = e.mint(&bob_s, "bob", "b3").await;
+    let (bob_id, _) = e.mint_own(&bob_s, "b3").await;
     assert_eq!(
         e.status(
             Method::GET,
@@ -401,7 +425,10 @@ async fn cross_user_authorization_matrix() {
 #[tokio::test]
 async fn create_validation_and_revoke_semantics() {
     let e = env().await;
-    seed_user(&e.pool, "alice", "pw").await;
+    let alice_id = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice_id, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let s = e.login("alice", "pw").await;
     let path = "/admin/users/alice/api-keys";
     let post = |body: Value| e.call(Method::POST, path, &s, Some(body));
@@ -456,14 +483,17 @@ async fn create_validation_and_revoke_semantics() {
     );
     // A key is not a session: logout refuses it and leaves it working.
     let (_, key) = e.mint(&s, "alice", "lo").await;
-    assert_eq!(e.status(Method::POST, "/admin/logout", &key).await, 400);
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &key).await, 200);
+    assert_eq!(e.status(Method::DELETE, "/v1/session", &key).await, 403);
+    assert_eq!(e.status(Method::GET, "/v1/session", &key).await, 200);
 }
 
 #[tokio::test]
 async fn last_used_is_recorded_at_most_once_a_minute() {
     let e = env().await;
-    seed_user(&e.pool, "alice", "pw").await;
+    let alice_id = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice_id, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let s = e.login("alice", "pw").await;
     let (id, key) = e.mint(&s, "alice", "lu").await;
     let id = Uuid::parse_str(&id).unwrap();
@@ -477,11 +507,11 @@ async fn last_used_is_recorded_at_most_once_a_minute() {
         .unwrap()
     };
     assert!(last().await.is_none());
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     let first = last().await.expect("first use recorded");
 
     // Within the minute: no further write.
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     assert_eq!(last().await, Some(first));
 
     // Older than a minute: refreshed.
@@ -493,7 +523,7 @@ async fn last_used_is_recorded_at_most_once_a_minute() {
     .await
     .unwrap();
     let stale = last().await.unwrap();
-    e.status(Method::GET, "/admin/whoami", &key).await;
+    e.status(Method::GET, "/v1/session", &key).await;
     assert!(last().await.unwrap() > stale);
 }
 
@@ -501,6 +531,9 @@ async fn last_used_is_recorded_at_most_once_a_minute() {
 async fn create_and_revoke_are_audited_without_the_key() {
     let e = env().await;
     let alice = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let s = e.login("alice", "pw").await;
     let (id, key) = e.mint(&s, "alice", "aud").await;
     e.status(
@@ -554,7 +587,7 @@ async fn a_read_only_users_grant_can_list_and_get_but_not_create_or_revoke() {
     grant_read(&e.pool, ro, "admin:users").await;
     let bob_s = e.login("bob", "pw").await;
     let ro_s = e.login("ro", "pw").await;
-    let (id, _) = e.mint(&bob_s, "bob", "b1").await;
+    let (id, _) = e.mint_own(&bob_s, "b1").await;
 
     assert_eq!(
         e.status(Method::GET, "/admin/users/bob/api-keys", &ro_s)
@@ -587,7 +620,10 @@ async fn a_read_only_users_grant_can_list_and_get_but_not_create_or_revoke() {
 #[tokio::test]
 async fn the_key_list_is_keyset_paginated_and_rejects_bad_limit_and_cursor() {
     let e = env().await;
-    seed_user(&e.pool, "alice", "pw").await;
+    let alice_id = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice_id, "admin:users").await;
+    // These tests cover the OPERATOR routes (`/admin/users/:username/api-keys*`): alice is an operator acting on herself. The own routes
+    // (`/v1/api-keys*`) are covered by `session_api.rs`.
     let s = e.login("alice", "pw").await;
     let mut want = Vec::new();
     for n in 0..5 {
@@ -652,20 +688,24 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
         e.login("carol", "pw").await,
         e.login("erin", "pw").await,
     );
-    let (_, bob1) = e.mint(&bob_s, "bob", "b1").await;
-    let (revoked_id, bob2) = e.mint(&bob_s, "bob", "b2").await;
-    let (_, carol1) = e.mint(&carol_s, "carol", "c1").await;
-    let (_, erin1) = e.mint(&erin_s, "erin", "e1").await;
-    // One key already revoked: it is not counted again.
-    e.status(
-        Method::DELETE,
-        &format!("/admin/users/bob/api-keys/{revoked_id}"),
-        &bob_s,
-    )
-    .await;
+    // The users' own keys (the own route set; none of them holds `admin:users`).
+    let (_, bob1) = e.mint_own(&bob_s, "b1").await;
+    let (revoked_id, bob2) = e.mint_own(&bob_s, "b2").await;
+    let (_, carol1) = e.mint_own(&carol_s, "c1").await;
+    let (_, erin1) = e.mint_own(&erin_s, "e1").await;
+    // One key already revoked (by bob, on the own route): it is not counted again.
+    assert_eq!(
+        e.status(
+            Method::DELETE,
+            &format!("/v1/api-keys/{revoked_id}"),
+            &bob_s
+        )
+        .await,
+        204
+    );
     let whoami = |key: &str| {
         let (e, key) = (&e, key.to_string());
-        async move { e.status(Method::GET, "/admin/whoami", &key).await }
+        async move { e.status(Method::GET, "/v1/session", &key).await }
     };
     assert_eq!((whoami(&bob1).await, whoami(&carol1).await), (200, 200));
 
@@ -756,10 +796,129 @@ async fn revoke_all_by_an_api_key_of_an_admin_works_and_revoking_ones_own_keys_s
             .await,
         204
     );
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &k2).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &k2).await, 401);
     assert_eq!(
-        e.status(Method::GET, "/admin/whoami", &s).await,
+        e.status(Method::GET, "/v1/session", &s).await,
         200,
         "the session stays"
     );
+}
+
+// ---------- the OPERATOR route for ANOTHER user: scopes, approvals, tool names; a disabled user ----------
+
+#[tokio::test]
+async fn an_operator_creates_a_tool_scoped_key_for_another_user_but_never_an_approvals_key() {
+    let e = env().await;
+    let alice = seed_user(&e.pool, "alice", "pw").await;
+    grant(&e.pool, alice, "admin:users").await;
+    seed_user(&e.pool, "bob", "pw").await;
+    let s = e.login("alice", "pw").await;
+    let path = "/admin/users/bob/api-keys";
+    let post = |body: Value| e.call(Method::POST, path, &s, Some(body));
+    let code = |v: &Value| v["code"].as_str().unwrap_or_default().to_string();
+
+    // A tool scope for another user: allowed, stored and shown.
+    let ok = post(json!({"name": "scoped", "tools": ["echo", "search"]})).await;
+    assert_eq!(ok.status(), 201);
+    let ok: Value = ok.json().await.unwrap();
+    assert_eq!(ok["tools"], json!(["echo", "search"]));
+    assert_eq!(ok["approvals"], json!(false));
+    let stored: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT tool_scope FROM admin_api_key WHERE id = $1")
+            .bind(Uuid::parse_str(ok["id"].as_str().unwrap()).unwrap())
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(vec!["echo".to_string(), "search".to_string()]));
+    let got: Value = e
+        .call(
+            Method::GET,
+            &format!("{path}/{}", ok["id"].as_str().unwrap()),
+            &s,
+            None,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["tools"], json!(["echo", "search"]));
+
+    // An approvals key is its own user's act: refused for another user, with or without tools (the refusal comes first).
+    for body in [
+        json!({"name": "appr", "approvals": true}),
+        json!({"name": "both", "approvals": true, "tools": ["echo"]}),
+    ] {
+        let r = post(body).await;
+        assert_eq!(r.status(), 403);
+        assert_eq!(code(&r.json().await.unwrap()), "approvals_key_self_only");
+    }
+    // ...and for the operator's own account approvals + tools is the `invalid_tools` 400 (a gated tool must not approve itself).
+    let r = e
+        .call(
+            Method::POST,
+            "/admin/users/alice/api-keys",
+            &s,
+            Some(json!({"name": "both", "approvals": true, "tools": ["echo"]})),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(
+        (code(&v), v["field"].clone()),
+        ("invalid_tools".into(), json!("tools"))
+    );
+
+    // Invalid tool lists.
+    let long = "t".repeat(129);
+    let many: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+    for tools in [
+        json!([]),
+        json!(many),
+        json!(["echo", "echo"]),
+        json!([""]),
+        json!([long]),
+        json!(["bad\nname"]),
+    ] {
+        let r = post(json!({"name": "bad", "tools": tools.clone()})).await;
+        assert_eq!(r.status(), 400, "{tools}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(
+            (code(&v), v["field"].clone()),
+            ("invalid_tools".into(), json!("tools")),
+            "{tools}"
+        );
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_api_key")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "only the valid scoped key exists");
+}
+
+#[tokio::test]
+async fn disabling_a_user_ends_their_login_session_and_keys() {
+    let e = env().await;
+    seed_user(&e.pool, "bob", "pw").await;
+    let session = e.login("bob", "pw").await;
+    let (_, key) = e.mint_own(&session, "k").await;
+    assert_eq!(e.status(Method::GET, "/v1/session", &session).await, 200);
+    assert_eq!(e.status(Method::GET, "/v1/session", &key).await, 200);
+
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled', status_changed_at = clock_timestamp() WHERE username = 'bob'"#)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    // The existing session and key die, `GET /v1/session` is a 401 for both.
+    assert_eq!(e.status(Method::GET, "/v1/session", &session).await, 401);
+    assert_eq!(e.status(Method::GET, "/v1/session", &key).await, 401);
+    // A new login is refused with the bodiless 401.
+    let r = e
+        .client
+        .post(e.url("/v1/session"))
+        .json(&json!({"type": "local", "username": "bob", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(r.bytes().await.unwrap().is_empty());
 }

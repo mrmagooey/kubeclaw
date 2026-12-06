@@ -9,7 +9,7 @@ async fn setup(grant_verb: Option<(&str, &str)>) -> (sqlx::PgPool, kubeclaw_test
     grant_role_verb(&pool, "user", &u.to_string(), verb, res).await;
     let addr = common::spawn_admin_server(pool.clone()).await;
     let c = reqwest::Client::new();
-    let t = c.post(format!("http://{addr}/authenticate")).json(&json!({"type":"local","username":"ops","password":"correct horse battery"}))
+    let t = c.post(format!("http://{addr}/v1/session")).json(&json!({"type":"local","username":"ops","password":"correct horse battery"}))
         .send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
     (pool, g, addr, c, t)
 }

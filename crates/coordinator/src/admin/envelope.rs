@@ -5,7 +5,7 @@
 //!   a `413` from the body limit, a layer's `408`, a route's own ad-hoc JSON) is replaced by the envelope for its status (the status
 //!   is kept; `Allow` and `Retry-After` are kept) and logged at warn with the method and matched route;
 //! - a panic in a handler is `500 internal_error`, logged with the method and route, the payload never sent;
-//! - the one exception is the bodiless `401` of a failed `POST /authenticate` (it must not distinguish causes).
+//! - the one exception is the bodiless `401` of a failed `POST /v1/session` (it must not distinguish causes).
 //!
 //! Handlers still answer their own specific codes; this is the net below them, so a route added later cannot escape it.
 
@@ -21,7 +21,7 @@ use futures::FutureExt;
 use super::error::AdminError;
 
 /// The path of the login route: its bodiless `401` is the one answer left as it is.
-const LOGIN_PATH: &str = "/authenticate";
+const LOGIN_PATH: &str = "/v1/session";
 
 /// The whole-request timeout of the bounded routes: `408 request_timeout` as JSON.
 pub(crate) async fn timeout_layer(
@@ -204,7 +204,7 @@ mod tests {
                 "/enveloped",
                 get(|| async { AdminError::bad_request("invalid_limit", "m") }),
             )
-            .route("/authenticate", post(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/v1/session", post(|| async { StatusCode::UNAUTHORIZED }))
             .route("/other401", post(|| async { StatusCode::UNAUTHORIZED }))
             .layer(axum::middleware::from_fn(seal))
     }
@@ -325,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_login_401_stays_bodiless() {
-        let (s, _, b) = call("POST", "/authenticate").await;
+        let (s, _, b) = call("POST", "/v1/session").await;
         assert_eq!((s, b.len()), (StatusCode::UNAUTHORIZED, 0));
         let (s, _, b) = call("POST", "/other401").await;
         assert_eq!(

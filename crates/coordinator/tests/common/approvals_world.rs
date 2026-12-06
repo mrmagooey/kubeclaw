@@ -360,7 +360,7 @@ pub async fn settled_rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
 pub async fn mint_key(w: &W, name: &str, approvals: bool) -> (String, String) {
     let r = w
         .http
-        .post(url(w, "/admin/users/alice/api-keys"))
+        .post(url(w, "/v1/api-keys"))
         .bearer_auth(&w.token)
         .json(&json!({"name": name, "approvals": approvals}))
         .send()

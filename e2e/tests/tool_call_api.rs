@@ -176,16 +176,13 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // ---- keys ----
     // The program gets a tool-call key for `http_get` only. A second key names the gated tool too. The owner keeps an approvals key
     // (only the user can mint one), so the program cannot approve its own calls.
-    let mint = |extra: &[&str], token: &str| -> Result<String> {
+    // `own`: the user mints with their own session (`/v1/api-keys`); otherwise an operator names the user (`/admin/users/<u>/api-keys`).
+    let mint = |extra: &[&str], token: &str, own: bool| -> Result<String> {
         let name = unique("toolcall-key");
-        let mut args = vec![
-            "api-key",
-            "create",
-            "--username",
-            USER,
-            "--name",
-            name.as_str(),
-        ];
+        let mut args = vec!["api-key", "create", "--name", name.as_str()];
+        if !own {
+            args.extend(["--username", USER]);
+        }
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
@@ -195,10 +192,11 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         );
         Ok(out.trim().to_string())
     };
-    let narrow_key = mint(&["--tool", "http_get"], &admin.token)?;
+    let narrow_key = mint(&["--tool", "http_get"], &admin.token, false)?;
     let wide_key = mint(
         &["--tool", "http_get", "--tool", GATED, "--tool", UNGRANTED],
         &admin.token,
+        false,
     )?;
     op(
         admin,
@@ -206,7 +204,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         Some(&format!("{USER_PW}\n")),
     )?;
     let owner_token = admin_login_waiting_out_throttle(&admin.binary, &admin.addr, USER, USER_PW)?;
-    let owner_key = mint(&["--approvals"], &owner_token)?;
+    let owner_key = mint(&["--approvals"], &owner_token, true)?;
 
     // `kubeclaw-admin <args> --api-key <key>`: `(succeeded, stdout, stderr)`.
     let cli = |key: &str, args: &[&str]| -> Result<(bool, String, String)> {
@@ -345,6 +343,10 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
 
     // 3. The key's scope: a tool it does not name is refused before anything is looked up, and the key works nowhere else.
     let jobs_before = job_names()?;
+    // The one exception (cycle C): a tool-scoped key may read its own restricted session view (`GET /v1/session`, what `whoami` calls).
+    let (ok, who, err) = cli(&narrow_key, &["whoami"])?;
+    ensure!(ok, "the narrow key reads its session view: {err}");
+    ensure!(!who.contains("kcak_"), "the view never carries a key: {who}");
     for tool in [GATED, UNGRANTED, "no_such_tool"] {
         let (ok, _, err) = cli(&narrow_key, &["tool-call", "start", "--tool", tool])?;
         ensure!(
@@ -354,8 +356,8 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     }
     for args in [
         vec!["run", "list"],
-        vec!["whoami"],
         vec!["api-key", "list", "--username", USER],
+        vec!["api-key", "list"],
     ] {
         let (ok, _, err) = cli(&narrow_key, &args)?;
         ensure!(

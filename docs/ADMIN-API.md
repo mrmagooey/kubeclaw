@@ -13,16 +13,29 @@ Paths use the router's own `:param` spelling. Percent-encode every path segment;
 
 ### Authentication
 
-Log in with `POST /authenticate`, then send the returned token on every request as `Authorization: Bearer <token>`.
+Log in with `POST /v1/session`, then send the returned token on every request as `Authorization: Bearer <token>`. `GET /v1/session` says who the
+token (or key) is, until when it lives, what it may do and what this server supports.
 
-- **Session bearer token.** Obtained from `/authenticate` with a local username and password, or an OIDC `id_token`.
+### Prefixes: `/admin` and `/v1`
+
+- **`/admin/*` is the operator surface.** Every `/admin/*` route needs an `admin:<resource>` grant. It may change between minor versions (changes are
+  listed under "API" in the CHANGELOG).
+- **`/v1/*` is the caller's own surface.** It serves the caller's own data, or data delegated to the caller, and never needs an `admin:*` grant
+  (login, logout, `GET /v1/session`, the caller's own keys, password and audit, approvals, activity, runs, tool calls, usage, access grants, delegated
+  reads). Only `/v1` is promised stable.
+- Nothing user-facing lives outside `/v1`. The only unprefixed routes are the probes (`/healthz`, which sits outside the access table).
+
+`tests/admin_access_table.rs` pins the rule over the route table: every route is under `/admin/` or `/v1/` or is a listed probe, every `/admin/*`
+route's access class is a grant on an `admin:*` resource, and no `/v1/*` route's access class is a grant. There is no exception today.
+
+- **Session bearer token.** Obtained from `POST /v1/session` with a local username and password, or an OIDC `id_token`.
   A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions live in the coordinator's
   memory: a coordinator restart ends them all, and an expired or unknown token is a `401`. Log in again.
 - **API keys.** Non-interactive clients use a long-lived, revocable API key instead of a session: send
   `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
   working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created
-  and managed with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
-  once, at creation. A key cannot create keys, and `POST /admin/logout` does not apply to it. A key created with `"approvals": true` can also read and decide the owner's own tool-call approvals (see [User approvals](#user-approvals)). `kubeclaw-admin` takes a
+  and managed by their user with the `/v1/api-keys` routes, and by an operator for any user with the `/admin/users/:username/api-keys` routes (see [API keys](#api-keys)); the plaintext is shown
+  once, at creation. A key cannot create keys, and `DELETE /v1/session` does not apply to it. A key created with `"approvals": true` can also read and decide the owner's own tool-call approvals (see [User approvals](#user-approvals)). `kubeclaw-admin` takes a
   key with `--api-key` or `KUBECLAW_ADMIN_API_KEY`.
 - A disabled user's sessions stop working at once, and re-enabling the user does not revive a session issued before.
 
@@ -30,8 +43,8 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 
 Each admin route has one of three access kinds (Public, Authenticated, Grant), declared in the access table and enforced before the handler runs:
 
-- **Public**: `POST /authenticate` only (and `GET /healthz`, which sits outside the admin checks). No credential.
-- **Authenticated**: any valid credential, no grant. `POST /admin/logout` and `GET /admin/whoami` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. The API-key routes under `/admin/users/:username/api-keys` allow the key's owner, or a caller holding `admin:users` (`read` for `GET`, `admin` otherwise); the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity; `GET /v1/access-grants` and `GET /v1/usage` (see [Delegated access](#delegated-access)) show a user only their own data, and the `/v1/delegated/*` routes need a login session and show only what the caller's active grants cover.
+- **Public**: `POST /v1/session` (login) only (and `GET /healthz`, which sits outside the admin checks). No credential.
+- **Authenticated**: any valid credential, no grant. `DELETE /v1/session`, `GET /v1/session` and `GET /v1/audit` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. `/v1/api-keys*` is the caller's own keys (creating needs a session); `POST /v1/password` needs a login session; the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity; `GET /v1/access-grants` and `GET /v1/usage` (see [Delegated access](#delegated-access)) show a user only their own data, and the `/v1/delegated/*` routes need a login session and show only what the caller's active grants cover.
 - **Grant**: every other route needs one `admin:<resource>` grant, stated in its section or in the intro of its group. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:access_grants`, `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
@@ -46,9 +59,9 @@ who would gain or confer more than they hold: `403` with code `escalation_refuse
 
 The admin listener checks a request in this order: authentication (`401`), then, on a grant-gated route, the route's grant (`403`), then the request itself (path, query and body validation and size and media-type limits: `400`, `413`, `415`, `422`; then `404`, `409` from the handler). Consequences:
 
-- On every route except `POST /authenticate` an unauthenticated request gets `401` even when its path parameter, query or body is malformed, too large or of an unsupported media type. This includes `/v1/approvals*`, the API-key routes (`/admin/users/:username/api-keys*`), `POST /admin/logout` and `GET /admin/whoami`. The one exception is `/v1/activity/*`, which answers `404 activity_disabled` before authentication while the activity feature is off (last bullet).
+- On every route except `POST /v1/session` an unauthenticated request gets `401` even when its path parameter, query or body is malformed, too large or of an unsupported media type. This includes `/v1/approvals*`, the API-key routes (`/v1/api-keys*`, `/admin/users/:username/api-keys*`), `DELETE /v1/session`, `GET /v1/session`, `POST /v1/password` and `GET /v1/audit`. The one exception is `/v1/activity/*`, which answers `404 activity_disabled` before authentication while the activity feature is off (last bullet).
 - On a grant-gated route an unauthorized caller gets `403` for the same malformed requests, and the refused request still writes its one `authz_audit` deny row.
-- For an authenticated caller the order on `/v1/approvals*`, the API-key routes, `/v1/activity/*`, `logout` and `whoami` is unchanged: the request's own validation, then the route's own rule.
+- For an authenticated caller the order on `/v1/approvals*`, `/v1/api-keys*`, `/v1/activity/*` and the session routes is unchanged: the request's own validation, then the route's own rule.
 - An API key's `last_used_at` is updated when the key authenticates, so also for a request then refused with `403`.
 - `/v1/activity*` answers `404 activity_disabled` before any authentication while the feature is off.
 - Because authentication and the grant check run before the request body is read (before this change they ran after it), a request whose body arrives slowly can complete after its sender's session was revoked, the user was disabled or the grant was removed. The window is bounded by the admin listener's request timeout (30 s, not configurable).
@@ -64,7 +77,7 @@ Every non-2xx answer of the admin listener is one JSON body, whichever route, la
 
 `code` is a stable `snake_case` string for programs, with ONE HTTP status across the whole API (the table below is the registry); `message` is for people and never carries a value of the request. `field` names the request field, query parameter or path parameter the error is about, when one input is at fault. A `403` for a missing grant adds `required_permission` (`admin:<x>`) and `required_verb` (`read` or `admin`); `409 not_pending` adds `state`; `409 orphans_changed` adds `current`. `kubeclaw-admin` prints the `message` followed by the `code` in parentheses, and starts a `404` with `not found: `.
 
-The envelope is guaranteed at the router, below the handlers, so a route cannot escape it: an unmatched path is `404 not_found`, a method the path does not take is `405 method_not_allowed` with an `Allow` header (answered before authentication), the 30 second whole-request timeout is `408 request_timeout`, a body over the 2 MiB limit is `413 body_too_large`, a panic or any other server failure is `500 internal_error` (the panic is logged with the method and route, its payload never sent), and every extractor rejection (a malformed path parameter, query or body) is a specific `400` below. A route that builds an error body of its own is replaced too: the status is kept and the code is the net-level one for it (`403 forbidden`, `409 unexpected_conflict`, `429 rate_limited`, `502 bad_gateway`, `503 service_unavailable`, `504 gateway_timeout`; any other `4xx` keeps its status with `invalid_request`), with `Allow` and `Retry-After` kept, and the route is logged at warn; no route produces these today. `/healthz` is `text/plain` `ok` on success, the envelope on a wrong method, and on `503` the envelope plus its own keys (below). Not covered: the blob listener's plain-text `408` for a stalled upload and the gateway listener's own `/healthz` and `/readyz` answers (see the programme spec, "Not built"). **The one exception is the `401` of a failed `POST /authenticate`: it has no body at all, so that "unknown user" and "wrong password" cannot be told apart** (a login the server cannot complete, or a malformed login body, is an ordinary envelope). Every other `401` is `{"code": "unauthorized", ...}`.
+The envelope is guaranteed at the router, below the handlers, so a route cannot escape it: an unmatched path is `404 not_found`, a method the path does not take is `405 method_not_allowed` with an `Allow` header (answered before authentication), the 30 second whole-request timeout is `408 request_timeout`, a body over the 2 MiB limit is `413 body_too_large`, a panic or any other server failure is `500 internal_error` (the panic is logged with the method and route, its payload never sent), and every extractor rejection (a malformed path parameter, query or body) is a specific `400` below. A route that builds an error body of its own is replaced too: the status is kept and the code is the net-level one for it (`403 forbidden`, `409 unexpected_conflict`, `429 rate_limited`, `502 bad_gateway`, `503 service_unavailable`, `504 gateway_timeout`; any other `4xx` keeps its status with `invalid_request`), with `Allow` and `Retry-After` kept, and the route is logged at warn; no route produces these today. `/healthz` is `text/plain` `ok` on success, the envelope on a wrong method, and on `503` the envelope plus its own keys (below). Not covered: the blob listener's plain-text `408` for a stalled upload and the gateway listener's own `/healthz` and `/readyz` answers (see the programme spec, "Not built"). **The one exception is the `401` of a failed `POST /v1/session`: it has no body at all, so that "unknown user" and "wrong password" cannot be told apart** (a login the server cannot complete, or a malformed login body, is an ordinary envelope). Every other `401` is `{"code": "unauthorized", ...}`.
 
 **Strict input.** On every route an unknown query parameter is `400 unknown_parameter` and an unknown JSON field `400 unknown_field`, each with `field` naming it (`limits.zzz` for a nested one); a repeated parameter is `400 duplicate_parameter`, a missing required one `400 missing_parameter` or `400 missing_field`, an unparsable one `400 invalid_<name>` (for example `invalid_limit`, `invalid_since`), a body that is not JSON `400 invalid_json`, a wrong type `400 invalid_body`, a missing or non-JSON content type `400 invalid_content_type`. A route that takes no query takes no parameter at all: a typo such as `?staus=pending` is an error, never an unfiltered list. A route that takes no body refuses one: `400 unexpected_body`. **Malformed ids.** A malformed id on an operator route, or on a route whose ids the caller owns outright, is `400 invalid_<parameter>` naming that parameter (`invalid_id`, `invalid_turn_id`); on a route where the existence of another user's object must not be revealed (`/v1/approvals/:id*`, `/v1/delegated/**/:id`, `/v1/agent-runs/:id*`, `/v1/tool-calls/:id*`) it is the same `404 not_found` as a missing id. Authentication and the route's grant come first: an unauthenticated request is `401` and an unauthorized one `403` whatever its input.
 
@@ -126,7 +139,8 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_needs_relink` | 400 | - | the `needs_relink` filter is not a boolean |
 | `invalid_oidc` | 400 | - | the `oidc` override does not validate |
 | `invalid_operator` | 400 | - | the `operator` filter is not a boolean |
-| `invalid_password` | 400 | - | the password is shorter than 12 characters |
+| `invalid_password` | 400 | - | the password is shorter than 12 characters or longer than 1024 bytes |
+| `password_unchanged` | 400 | - | the new password equals the current one |
 | `invalid_period` | 400 | - | an unknown budget period |
 | `invalid_permission` | 400 | - | a permission of the role does not validate |
 | `invalid_principal` | 400 | - | the principal is not valid |
@@ -166,7 +180,6 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `name_mismatch` | 400 | - | the URL name differs from the name in the body |
 | `no_allowed_entries` | 400 | - | the channel token has no allowed entries |
 | `no_scopes` | 400 | - | a grant needs at least one scope |
-| `not_a_session` | 400 | - | an API key is not a session and cannot be logged out |
 | `range_too_long` | 400 | - | the date range is longer than 400 days |
 | `same_user` | 400 | - | the delegate and the target are the same user |
 | `service_principal_refused` | 400 | - | a service principal cannot be used here |
@@ -192,6 +205,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `key_scope` | 403 | - | a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name |
 | `scope_not_held` | 403 | - | the grantor does not hold a scope it grants |
 | `session_required` | 403 | - | the route needs an interactive login, not an API key |
+| `wrong_password` | 403 | - | the current password given to `POST /v1/password` is not correct (counted by the login throttle) |
 | `tool_grant_required` | 403 | - | the delegate lacks a grant the approval needs |
 | `tool_not_available` | 403 | - | the tool is not available to the caller |
 | `activity_disabled` | 404 | - | the activity feature is off |
@@ -249,6 +263,8 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `user_erased` | 409 | - | an erased user stays a disabled tombstone |
 | `user_not_disabled` | 409 | - | the user is not disabled |
 | `user_not_pending` | 409 | - | the user is not pending |
+| `no_local_password` | 409 | - | the account has no local password to change (OIDC, service or anonymous principal) |
+| `password_changed` | 409 | - | the password was changed while `POST /v1/password` was verifying the current one |
 | `user_pending` | 409 | - | the user is pending approval |
 | `username_taken` | 409 | - | the username exists (an erased user's tombstone keeps its name taken) |
 | `verification_credential_in_use` | 409 | - | the verification credential is bound to another instance |
@@ -310,12 +326,14 @@ parentheses after the message.
 | `verification_credential_in_use` | `PUT /admin/channel-instances/:id` | `verification_credential` is already bound to another instance |
 | `cannot_approve_self`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | `POST /admin/users/:username/approve`, `/disable`, `/enable`, `/erase` | the caller is the target |
 | `user_not_pending` | `POST /admin/users/:username/approve` | the user is not pending |
-| `user_pending` | `POST /admin/users/:username/enable`, `POST /admin/users/:username/api-keys` | the user is pending approval (approve or reject it first) |
+| `no_local_password` | `POST /v1/password` | the account has no local password to change |
+| `password_changed` | `POST /v1/password` | the password was changed (by the user in another request, or by an operator reset) after this request read it; nothing was written, log in again and retry |
+| `user_pending` | `POST /admin/users/:username/enable`, `POST /admin/users/:username/api-keys`, `POST /v1/api-keys` | the user is pending approval (approve or reject it first) |
 | `user_erased` | `POST /admin/users/:username/enable` | an erased user stays a disabled tombstone |
 | `user_not_disabled` | `POST /admin/users/:username/erase` | the user is not disabled (also when it was re-enabled during the erase) |
 | `conversation_busy` | `DELETE /admin/conversations/:id`, `DELETE /v1/agent-runs/:id`, `DELETE /v1/tool-calls/:id`, `POST /admin/users/:username/erase` | the conversation's turn slot could not be taken in time; retry |
 | `conversation_already_owned` | `PUT /admin/conversations/:id/owner` | the conversation already has an owner |
-| `api_key_name_taken` | `POST /admin/users/:username/api-keys` | the user already has a key with that name |
+| `api_key_name_taken` | `POST /admin/users/:username/api-keys`, `POST /v1/api-keys` | the user already has a key with that name |
 | `already_linked` | `POST /admin/identities` | the identity is already linked |
 | `binding_exists` | `POST /admin/bindings` | the binding exists |
 | `protected_role` | `PUT /admin/roles/:name`, `DELETE /admin/roles/:name` | the role is `admin` or `schedule-invoke-*`; `DELETE` also refuses `unverified-ceiling` and `attested-ceiling` (binding or unbinding a protected role is `protected_role` too) |
@@ -362,7 +380,7 @@ server did not issue is a `400` naming `cursor`.
 
 The admin listener sets no CORS headers, on purpose: a browser page on another origin cannot call it. A browser
 admin UI must be served from, or reverse-proxied through, the same origin as the API (a same-origin proxy that
-forwards `/admin/*` and `/authenticate` to port 9002). Never open the API to other origins with a permissive proxy
+forwards `/admin/*` and `/v1/*` to port 9002). Never open the API to other origins with a permissive proxy
 rule: the bearer token is all that protects it. The listener is plaintext HTTP unless listener TLS is configured; see
 INSTALL.md.
 
@@ -379,12 +397,14 @@ The `file` backend cannot hold managed secrets or services. A malformed value is
 
 ## Session
 
-### POST /authenticate
+### POST /v1/session
 
 No grant. Body, local user: `{"type": "local", "username": "...", "password": "..."}`; OIDC (needs the admin OIDC
-verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `200 {"token": "<bearer>"}`. Any credentials
+verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `201 {"token": "<bearer>", "session": {...}}`, where `session` is the object of [`GET /v1/session`](#get-v1session) for the new session. Any credentials
 failure (unknown user, wrong password, a rejected `id_token`) is a `401` with no body at all, so an unknown user and a
-wrong password cannot be told apart.
+wrong password cannot be told apart. A password longer than 1024 bytes is simply a failed login (the same bodiless `401`, counted by the limiter; the password check still runs against a dummy hash, so the timing does not change).
+
+If the credentials are valid but the `session` object cannot be built (the user's grants or user row cannot be read), the login still succeeds: `201 {"token": "...", "session": null}`, and the coordinator logs the error. The client then calls `GET /v1/session`, which answers `500 internal_error` while the cause lasts. An operator must still be able to log in to repair a broken grant row.
 
 When admin OIDC login is not enabled on the coordinator (`KUBECLAW_ADMIN_OIDC_AUDIENCE` is not set), a `type: oidc`
 body is answered `501` with code `admin_oidc_disabled`, which is not a credentials failure:
@@ -408,11 +428,48 @@ capped at 15 minutes. A successful login clears the username's counter; the peer
 {"code": "login_throttled", "message": "too many failed login attempts; retry later"}
 ```
 
-### POST /admin/logout
+### DELETE /v1/session
 
 No grant (any valid session token). No body. Revokes the bearer session token at once: `204`, and the same token is
-then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`. An API key is not a session:
-`400 not_a_session` (revoke a key with `DELETE /admin/users/:username/api-keys/:id`).
+then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`, so logging out is not repeatable with the same token. This is the stated exception to the rule that a repeated `DELETE` is `204`: the credential that would authenticate the repeat is gone. An API key is not a session:
+`403 session_required` (revoke a key with `DELETE /v1/api-keys/:id`). `kubeclaw-admin logout`.
+
+### GET /v1/session
+
+No grant. Any session or API key, including a tool-call key (the one route besides `/v1/tool-calls*` such a key reaches). No body, no query. Describes the caller:
+
+```json
+{
+  "user": {"id": "<uuid>", "username": "alice", "integration": false},
+  "credential": {"kind": "session", "id": null, "name": null, "approvals": null, "tools": null, "created_at": "2026-12-06T09:30:00.123Z"},
+  "expires_at": "2026-12-06T10:30:00.123Z",
+  "permissions": [{"resource": "tool:echo", "verb": "invoke"}],
+  "is_operator": false,
+  "features": {"agent_run_api": false, "tool_call_api": true, "activity": true, "delegated_access": true, "local_login": true, "oidc_login": false},
+  "version": "0.1.0"
+}
+```
+
+- `credential` always has the same keys. `kind` is `session` or `api_key`; `created_at` is the session's issue time or the key's creation time; `id`, `name`, `approvals` (boolean) and `tools` (the tool scope of a tool-call key, `null` for an ordinary key) are the key's own and `null` for a session.
+- A tool-scoped key gets a restricted view: `permissions` and `is_operator` are omitted (the key reaches only `/v1/tool-calls*` and this route). Every other credential, sessions and plain and approvals keys included, gets the full object.
+- `expires_at` is the instant the credential stops working: the fixed end of the session (one hour after login), or the key's expiry, `null` for a key that never expires.
+- `permissions` are the caller's EFFECTIVE grants as the policy engine computes them for the admin listener: the user's own and their groups', with no channel ceiling (an admin call has no channel). Sorted by resource, then verb, each once: the user's grants BEFORE any channel ceiling, and resources may be wildcards (`tool:*`). A key calling `/v1/agent-runs` or `/v1/tool-calls` is further limited by the API channel's ceiling role and by the key's own `approvals` and `tools`, so the list is what the user holds, not what every route will allow that key. An API key authenticates with exactly its user's grants. `is_operator` is true when the caller holds any grant on an `admin:*` resource.
+- `features` are the optional subsystems a client would otherwise find out by a `404` or `403`: `agent_run_api` (`KUBECLAW_AGENT_RUN_API`; while false a run start is `404 agent_run_api_disabled`), `tool_call_api` (always on), `activity` (`KUBECLAW_ACTIVITY`; while false `/v1/activity/*` is `404 activity_disabled`), `delegated_access` (always on), `local_login` (always on) and `oidc_login` (admin OIDC is configured: `KUBECLAW_ADMIN_OIDC_AUDIENCE`). A client ignores keys it does not know. Reading it is not an authorization decision and writes no audit row.
+- `version` is the coordinator's version.
+
+`kubeclaw-admin session show` prints it; `kubeclaw-admin whoami` prints its `user` as `{"user_id", "username"}`.
+
+### POST /v1/password
+
+Changes the caller's own password (O11). Login session only: an API key is `403 session_required` (checked before the body). Body `{"current_password": "...", "new_password": "..."}` (an unknown field is `400 unknown_field`). Checks, in order: `409 no_local_password` for an account that has no local password (it signs in with OIDC, a service principal, the anonymous principal); the current password, under the same throttle as failed logins for that user and address (a wrong one is `403 wrong_password` and counts as a failed login, so the route cannot be used to guess the password; after five in a row the answer is `429 login_throttled` with `Retry-After`, before any password check, and a login is throttled too); the operator's password rules (`400 invalid_password`, field `new_password`: at least 12 characters), and a new password equal to the current one is `400 password_unchanged` (field `new_password`); then the change. Either password longer than 1024 bytes is `400 invalid_password` with its field (`current_password` or `new_password`) before any hashing. The change is a compare-and-swap on the stored hash the current password was verified against: if the password was changed meanwhile (another request of the user, or an operator reset) nothing is written and the answer is `409 password_changed`; log in again and retry. `204`.
+
+A wrong current password counts as a failed login for that username and source address, so a stolen session can lock the user out of login for the limiter's window (as an unauthenticated attacker already can by guessing); a correct one resets the counter.
+
+**Every session of the user ends, the caller's own included** (the password change stamps the user: a token issued before it is refused), so the client logs in again with the new password. API keys are kept. One audit row: principal the user, verb `admin`, resource `user:<username>`, reason `changed own password`; a wrong current password writes a deny row with reason `wrong current password`. Never a password. `kubeclaw-admin password change` reads the current password and the new one from stdin, one per line.
+
+### GET /v1/audit
+
+No grant. Session or API key (a tool-call key is `403 key_scope`). The caller's own `authz_audit` rows (principal = the caller), newest first: `{"items": [...], "next_cursor": ...}` with the item shape of [`GET /v1/delegated/audit`](#get-v1delegatedaudit) (`user` is the caller's reference). Query: `verdict` (`allow`|`deny`), `resource` (exact), `since` (inclusive) and `until` (exclusive) as RFC 3339, `limit`, `cursor`; an unknown parameter is `400 unknown_parameter` (so there is no `user` filter). Rows of other users and rows with no principal never appear. Rows written ABOUT the caller by others are shown: a delegate's decision or read (`via: delegate:<uuid>`) and an operator's action on the account; that is intended. Reading one's own audit writes no row. `kubeclaw-admin audit mine`.
 
 ### GET /healthz
 
@@ -420,11 +477,6 @@ No grant, no authentication, no body requirement. `200 ok` while the process ser
 loops has ended unexpectedly; once one has, `503` with the JSON body `{"status":"loop_ended","loops":["retention"]}` (the loop names, sorted) extended with the error envelope keys, so a client reads it like any other error: `{"code":"not_healthy","message":"a background loop of the coordinator has ended","status":"loop_ended","loops":["retention"]}`. `not_healthy` carries no `Retry-After`: a dead loop does not heal, and the body is what the kubelet's liveness probe turns into a restart. Answered on the admin listener (and on the blob listener) outside the request
 timeout and concurrency limits, so a busy server still answers probes. It does not report Postgres (that is `/readyz` on the blob listener).
 The gateway listener's own `/healthz` stays a constant `200 ok`. Use it for liveness checks.
-
-### GET /admin/whoami
-
-No grant (any valid session). Response `{"user_id": "<uuid>", "username": "..."}`. `kubeclaw-admin whoami` prints
-exactly that JSON body.
 
 ## Users
 
@@ -725,40 +777,58 @@ and an upper bound (the pass also skips busy conversations, open approvals, runn
 
 ## API keys
 
-Admin API keys (`kcak_` followed by 43 base64url characters). Authorization is per target user: the user themself may
-manage their own keys (session or key), anyone else needs `admin:users` (`read` for the `GET` routes, `admin` to create
-or revoke). The caller's right is decided before the target's existence is revealed, so a caller without it gets `403`
-for a user that does not exist too. Only human users have keys (`400 api_key_unsupported_user` otherwise).
+Admin API keys (`kcak_` followed by 43 base64url characters). Two sets of routes, one set of rules:
+
+- **The caller's own keys, `/v1/api-keys`** (no grant): [`GET /v1/api-keys`](#get-v1api-keys), [`POST /v1/api-keys`](#post-v1api-keys), [`GET /v1/api-keys/:id`](#get-v1api-keysid) and [`DELETE /v1/api-keys/:id`](#delete-v1api-keysid). A session or a key may list, read and revoke; only a session may create. A key of another user is `404 api_key_not_found`, as a missing one.
+- **An operator acting on a user, `/admin/users/:username/api-keys*`**: needs `admin:users` (`read` for the `GET` routes, `admin` to create or revoke), **even for the operator's own keys**: a caller without the grant gets `403 forbidden` there (before the user's existence is revealed, so also for a user that does not exist), and uses `/v1/api-keys` instead. Creating a key for another user passes the escalation guard; revoking all keys of a user is only here.
+
+Only human users have keys (`400 api_key_unsupported_user` otherwise). The key objects have the same keys on both sets of routes.
 
 A key row is `{id, name, prefix, approvals, tools, created_at, expires_at, last_used_at, revoked_at}` (`tools` is the scope of a tool-call key, `null` for an ordinary key): `prefix` is the first 8
 characters of the random part, for recognising a key; the plaintext and its hash are never returned again.
 `last_used_at` is recorded at most once a minute.
 
+### POST /v1/api-keys
+
+No grant; a login session (a key is `403 api_key_cannot_mint`). Body, rules, response and errors as [`POST /admin/users/:username/api-keys`](#post-adminusersusernameapi-keys) for the caller as the key's user (an approvals key is always allowed here: it is the user's own act). `kubeclaw-admin api-key create` without `--username`.
+
+### GET /v1/api-keys
+
+No grant; a session or a key. The caller's keys as a page ordered by `(created_at, id)`; `limit`, `cursor`. `kubeclaw-admin api-key list`.
+
+### GET /v1/api-keys/:id
+
+No grant; a session or a key. One of the caller's keys, or `404 api_key_not_found`; a malformed id is `400 invalid_id`.
+
+### DELETE /v1/api-keys/:id
+
+No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an existing key; `404 api_key_not_found` otherwise. Audited without the key. `kubeclaw-admin api-key revoke --id` without `--username`.
+
 ### POST /admin/users/:username/api-keys
 
-Admin. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
+Admin on `admin:users`. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
 per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
-expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
+expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes and `GET /v1/session` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
 `400 invalid_name` / `invalid_expiry` / `invalid_tools` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
 the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
 
 ### GET /admin/users/:username/api-keys
 
-Read. A page of key rows ordered by `(created_at, id)`; takes `limit` and `cursor` as every list does.
+Read on `admin:users`. A page of key rows ordered by `(created_at, id)`; takes `limit` and `cursor` as every list does.
 
 ### GET /admin/users/:username/api-keys/:id
 
-Read. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
+Read on `admin:users`. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
 
 ### DELETE /admin/users/:username/api-keys/:id
 
-Admin (or the owner). Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
+Admin on `admin:users`. Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
 existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
 
 ### DELETE /admin/users/:username/api-keys
 
-Admin on `admin:users` (not available to the key's owner as self-service; the owner revokes keys one by one). Revokes every unrevoked API key of the user in one transaction: `204`, also when the user has no live key, so repeating it is `204`. `404 not_found` with field `username` for an unknown user. The escalation guard of creating a key for another user applies (the caller must hold every grant the user holds and the operator right of every scope of the user's delegated grants, else `403 escalation_refused`); revoking one's own keys skips it. Writes one detail `authz_audit` row in the same transaction (verb `admin`, resource `user:<username>`, reason `revoked <n> api keys of "<username>"`), next to the access check's own row. Login sessions are not touched (a password reset ends them).
+Admin on `admin:users` (a user revokes their own keys one by one with `DELETE /v1/api-keys/:id`). Revokes every unrevoked API key of the user in one transaction: `204`, also when the user has no live key, so repeating it is `204`. `404 not_found` with field `username` for an unknown user. The escalation guard of creating a key for another user applies (the caller must hold every grant the user holds and the operator right of every scope of the user's delegated grants, else `403 escalation_refused`); revoking one's own keys skips it. Writes one detail `authz_audit` row in the same transaction (verb `admin`, resource `user:<username>`, reason `revoked <n> api keys of "<username>"`), next to the access check's own row. Login sessions are not touched (a password reset ends them).
 
 ## Identities
 
@@ -1347,7 +1417,7 @@ user's own turns (`docs/specs/2026-11-20-v2-structured-approvals.md` sections 4.
 listener (port 9002), need **no** `admin:*` grant, and are owner-only: an approval is visible to, and decidable by,
 exactly the principal whose turn raised it.
 
-- **Credentials.** The user's own session token (from `POST /authenticate`, local or OIDC) or a `kcak_` API key created
+- **Credentials.** The user's own session token (from `POST /v1/session`, local or OIDC) or a `kcak_` API key created
   with `"approvals": true`. Any other API key is refused `403 approvals_key_required`; a missing or unknown credential
   is `401`. The principal that runs a turn's tool calls (a tool Job, a workload gateway token) can never decide them:
   the admin listener accepts only sessions and API keys.
@@ -1460,7 +1530,7 @@ Routes under `/v1/activity` let a signed-in user watch what an agent is doing: w
 in memory by an activity hub inside the coordinator process: it is per process (one replica) and a restart loses every buffer (PROJECT-STATE risk 390). It is not an audit log; the durable record
 is the message store and `authz_audit`.
 
-- **Credentials.** The user's own session token (from `POST /authenticate`, local or OIDC). An API key is refused `403 session_required`; a missing, unknown or anonymous credential is `401`.
+- **Credentials.** The user's own session token (from `POST /v1/session`, local or OIDC). An API key is refused `403 session_required`; a missing, unknown or anonymous credential is `401`.
 - **Disabled.** With `KUBECLAW_ACTIVITY=off` every route answers `404 {"code":"activity_disabled"}`, before authentication.
 - **What a caller sees** is decided on every read (a list, a get, a replay and each live event), never when the event is published. For a reader R and a turn entry E:
 
@@ -1611,7 +1681,7 @@ Deletes a run that has ended, with its conversation and stored data; `204`. A ru
 
 Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments, with no model in between, and follow it (`docs/specs/2026-12-05-v2-tool-call-api.md`). A tool call is an API run of the reserved profile `kubeclaw-tool-call`, so it takes the same path as a tool call a model makes in a run: the user's grants and the API channel's ceiling, the argument schema, the `tool_invocation` quota, the argument guards, the approval gate, the Job behind the broker, the output rules and the audit. The routes are served on the admin listener, need **no** `admin:*` grant, are owner-only, and share the switch of the agent runs API: unless the coordinator runs with `KUBECLAW_AGENT_RUN_API=true`, a START answers `404 agent_run_api_disabled`; get, list, cancel and delete keep working for the caller's own calls.
 
-- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
+- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes and `GET /v1/session`, and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
 - **Authorization.** Only a start is authorized: `invoke api:tool_calls` under the channel instance `kubeclaw-api` (the user's own grant AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role`, as for `api:agent_runs`; neither permission includes the other), else `403 api_not_permitted` with an audit row (`via` `api`). The tool itself must be one the user could be offered in an API run: granted to the user and inside the ceiling, a **foreground registry tool** (not a built-in, a capability tool, the sandbox tool or a background tool), and not approval-gated unless the start said `approvals: true`. Anything else is one answer, `403 tool_not_available` (`tool not available`), which writes and spends nothing.
 - **One answer for foreign ids.** An id that does not exist, another user's call and an agent run's id are one `404 not_found` (and a tool call's id is a `404` on `/v1/agent-runs`).
 - **Object.** `{id, tool, arguments, status, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `approvals` is whether the start asked for approvals. `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
@@ -1747,7 +1817,7 @@ the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always pres
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | integer | the row id (the cursor is keyset on it, so paging stays correct while new rows arrive) |
-| `user_id`, `username` | string or `null` | the acting principal; both `null` for a row with no principal (a failed `POST /authenticate`, a system event); `username` is also `null` once the user is gone |
+| `user_id`, `username` | string or `null` | the acting principal; both `null` for a row with no principal (a failed `POST /v1/session`, a system event); `username` is also `null` once the user is gone |
 | `resource`, `verb`, `verdict`, `reason` | string | what was asked (`verb` is `invoke`, `read` or `admin`), `allow` or `deny`, and why |
 | `turn_id` | string or `null` | the turn the row belongs to; set only on the rows written inside a turn's own flow: approval decisions (`approval:<tool>`), sandbox first-use pre-approvals, guard outcomes (`guard:<capability>`), hook notices (`notice:<capability>`) and turn cancels (`turn:<id>`). `null` on every other row, the ordinary authorization rows included |
 | `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`), `retention` (a conversation erased by the conversation retention policy), `self` (a user's own `/forget-me` flow: the request, the refusal, the confirmation and the erase it runs), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event, a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |

@@ -3634,7 +3634,7 @@ fn quickstart_channel_follows_the_install_network_configmap() {
 }
 
 /// S6-2: the reference proxy for an outside client forwards only the two API prefixes to the coordinator's admin port and answers 404 to
-/// everything else (notably `/admin/*` and `/authenticate`), carries the admin-client label, and pins its image tag.
+/// everything else (notably `/admin/*` and `/v1/session`), carries the admin-client label, and pins its image tag.
 #[test]
 fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_admin_client() {
     let docs = yaml_docs(&kustomize("deploy/reference/agent-run-api-proxy"));
@@ -3702,7 +3702,8 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
             "= /v1/agent-runs",
             "^~ /v1/agent-runs/",
             "= /v1/approvals",
-            "^~ /v1/approvals/"
+            "^~ /v1/approvals/",
+            "= /v1/session"
         ],
         "exact and slash-prefix locations only, so /v1/agent-runsX is a 404: {conf}"
     );
@@ -3710,13 +3711,15 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
         default_denies,
         "the `location /` block must be a default deny:\n{conf}"
     );
-    for denied in ["/admin", "/authenticate"] {
-        assert!(
-            !conf.contains(&format!("location ^~ {denied}"))
-                && !conf.contains(&format!("location {denied}")),
-            "{denied} must not be routed"
-        );
-    }
+    // `/v1/session` is forwarded for GET only (discovery); login and logout stay a 404.
+    assert!(
+        conf.contains("location = /v1/session {\n            if ($request_method != GET) {\n                return 404;"),
+        "`/v1/session` is GET only:\n{conf}"
+    );
+    assert!(
+        !conf.contains("location ^~ /admin") && !conf.contains("location /admin"),
+        "/admin must not be routed"
+    );
     assert!(
         conf.contains("%2e") && conf.contains("return 404;"),
         "encoded and dot-segment paths are refused"
