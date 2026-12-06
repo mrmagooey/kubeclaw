@@ -446,8 +446,11 @@ pub struct ApprovalView {
     pub turn_id: String,
     pub channel_instance: String,
     pub conversation_ref: String,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::dt")]
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::dt")]
     pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::opt")]
     pub decided_at: Option<DateTime<Utc>>,
     /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
     pub rationale: Option<String>,

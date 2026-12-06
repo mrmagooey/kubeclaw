@@ -56,7 +56,8 @@ pub(crate) struct MintChannelTokenRequest {
 #[derive(Serialize)]
 pub(crate) struct MintChannelTokenResponse {
     token: String,
-    expires_at: i64,
+    /// RFC 3339 (the blob listener's renewal answer to an adapter keeps unix seconds: the channel protocol's wire format).
+    expires_at: String,
 }
 
 /// A TTL is valid when it is between 1 and `max` seconds. The refusal names `ttl_secs`.
@@ -300,6 +301,8 @@ pub async fn mint_channel_token_route(
     .await;
     Ok(Json(MintChannelTokenResponse {
         token,
-        expires_at: expires_at(ttl),
+        expires_at: super::timefmt::rfc3339(
+            chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX / 2)),
+        ),
     }))
 }

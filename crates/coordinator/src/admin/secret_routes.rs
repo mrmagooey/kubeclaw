@@ -19,6 +19,7 @@ use crate::secrets::check_external_ref;
 use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{Page};
 use super::access::Authed;
@@ -191,7 +192,7 @@ pub async fn put_secret_route(
         mode: "managed",
         external_ref: None,
         version: version_i,
-        updated_at: updated_at.to_rfc3339(),
+        updated_at: timefmt::rfc3339(updated_at),
         updated_by: format!("admin:{}", principal.0),
     }))
 }
@@ -253,7 +254,7 @@ pub async fn register_secret_route(
             mode: "external",
             external_ref: Some(body.external_ref),
             version,
-            updated_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: timefmt::rfc3339(chrono::Utc::now()),
             updated_by: format!("admin:{}", principal.0),
         }),
     ))
@@ -372,7 +373,7 @@ fn shared_view(row: SecretMetaRow) -> SharedSecretView {
         },
         external_ref: row.external_ref,
         version: row.version,
-        updated_at: row.updated_at.to_rfc3339(),
+        updated_at: timefmt::rfc3339(row.updated_at),
         updated_by: row.updated_by,
     }
 }

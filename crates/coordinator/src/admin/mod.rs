@@ -880,7 +880,8 @@ struct ListUsersQuery {
     limit: Option<u32>,
     cursor: Option<String>,
     status: Option<String>,
-    created_after: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
 }
 strict_page!(ListUsersQuery);
 
@@ -903,24 +904,12 @@ async fn list_users(
             .with_field("status"))
         }
     };
-    let created_after = match q.created_after.as_deref() {
-        None => None,
-        Some(s) => Some(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|_| {
-                    AdminError::bad_request(
-                        "invalid_created_after",
-                        "created_after must be an RFC 3339 timestamp (encode a '+' offset as %2B, or use Z)",
-                    )
-                    .with_field("created_after")
-                })?
-                .with_timezone(&chrono::Utc),
-        ),
-    };
+    let since = timefmt::instant_param("since", q.since.as_deref())?;
+    let until = timefmt::instant_param("until", q.until.as_deref())?;
 
-    // `created_at > $4` is NULL for pre-upgrade rows (created_at NULL), which excludes them.
+    // `created_at` is NULL for pre-upgrade rows, which a `since`/`until` window excludes.
     let rows: Vec<user_routes::UserRow> =
-        kubeclaw_store::rbac::list_users_page(&state.pool, after, page.limit + 1, status, created_after)
+        kubeclaw_store::rbac::list_users_page(&state.pool, after, page.limit + 1, status, since, until)
             .await
     .map_err(|_| AdminError::internal())?;
 

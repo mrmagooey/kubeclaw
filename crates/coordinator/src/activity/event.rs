@@ -1,7 +1,7 @@
 //! Activity event types and their projections (docs/specs/2026-11-27-v2-activity.md section 5). Every event is stored once with
 //! its detail fields; `project` applies the reader's level on read.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -343,7 +343,7 @@ impl StoredEvent {
 }
 
 fn ts(t: &DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+    crate::admin::timefmt::rfc3339(*t)
 }
 
 /// The summary object of spec 5.2.

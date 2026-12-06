@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use super::access::Authed;
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::StrictQuery;
 use super::AdminState;
 
@@ -67,8 +68,8 @@ pub async fn preview_conversations_route(
         "total": c.total,
         "held": c.held,
         "would_delete": c.total - c.held,
-        "oldest_last_activity": c.oldest.map(|t| t.to_rfc3339()),
-        "newest_last_activity": c.newest.map(|t| t.to_rfc3339()),
+        "oldest_last_activity": timefmt::value(c.oldest),
+        "newest_last_activity": timefmt::value(c.newest),
         "upper_bound": true,
     })))
 }

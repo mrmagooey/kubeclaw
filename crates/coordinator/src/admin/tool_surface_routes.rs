@@ -14,10 +14,6 @@ use super::access::Authed;
 use super::{AdminState};
 use crate::capability::tool_policy::ToolSurface;
 
-fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-}
-
 /// The response body. No row or no surface is the empty shape; a stored value that no longer parses is logged and served empty
 /// (an advisory view must not 500). `checked_at` is the health row's `last_ok_at`: advisory, and it may be set while the surface is
 /// null or older.
@@ -33,8 +29,8 @@ pub(super) fn tool_surface_view(row: Option<ToolSurfaceRow>) -> serde_json::Valu
         }),
     };
     serde_json::json!({
-        "checked_at": row.last_ok_at.map(rfc3339),
-        "changed_at": row.changed_at.map(rfc3339),
+        "checked_at": super::timefmt::value(row.last_ok_at),
+        "changed_at": super::timefmt::value(row.changed_at),
         "partial": surface.partial,
         "tools": surface.tools,
     })

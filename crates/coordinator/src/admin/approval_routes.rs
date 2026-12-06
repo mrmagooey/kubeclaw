@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
+use super::approval_api::{await_decision, check_status, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
 use super::error::AdminError;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
@@ -28,7 +28,7 @@ use crate::turn::approval::{ApprovalView, Decision, IdCheck, Surface};
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListApprovalsQuery {
     user: Option<String>,
-    state: Option<String>,
+    status: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
@@ -50,14 +50,14 @@ async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap
     Ok(rows.into_iter().collect())
 }
 
-/// `GET /admin/approvals[?user=&state=&limit=&cursor=]`: newest first. `state=pending` reads the registry; anything else
+/// `GET /admin/approvals[?user=&status=&limit=&cursor=]`: newest first. `status=pending` reads the registry; anything else
 /// reads the table, with the stale-row rule of the user API.
 pub async fn list_approvals_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
     StrictQuery(q): StrictQuery<ListApprovalsQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    check_state(q.state.as_deref())?;
+    check_status(q.status.as_deref())?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
@@ -71,7 +71,7 @@ pub async fn list_approvals_route(
         }
         None => None,
     };
-    if q.state.as_deref() == Some("pending") {
+    if q.status.as_deref() == Some("pending") {
         let mut views = state.turns.approvals().pending_all();
         if let Some(o) = owner {
             views.retain(|v| v.principal == o);
@@ -83,7 +83,7 @@ pub async fn list_approvals_route(
         let names = usernames(&state, &page.items).await?;
         return Ok(Json(page.map(|v| admin_json(&v, names.get(&v.principal.0).map(String::as_str)))));
     }
-    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.state.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));

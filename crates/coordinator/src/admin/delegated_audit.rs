@@ -72,16 +72,7 @@ pub(super) fn instant(
     name: &str,
     raw: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
-    raw.map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
-        .map_err(|_| {
-            AdminError::bad_request(
-                format!("invalid_{name}"),
-                format!("`{name}` must be an RFC 3339 timestamp"),
-            )
-            .with_field(name)
-        })
+    super::timefmt::instant_param(name, raw)
 }
 
 /// `GET /v1/delegated/audit[?user=&verdict=&resource=&since=&until=&limit=&cursor=]`.

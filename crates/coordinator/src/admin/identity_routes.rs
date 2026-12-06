@@ -1,4 +1,4 @@
-//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&instance=<id>]` and
+//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&channel_instance=<id>]` and
 //! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
@@ -23,13 +23,13 @@ use super::{AdminState};
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListIdentitiesQuery {
     needs_relink: Option<bool>,
-    instance: Option<String>,
+    channel_instance: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 strict_page!(ListIdentitiesQuery);
 
-/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `instance=<id>` are optional
+/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `channel_instance=<id>` are optional
 /// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
@@ -38,7 +38,7 @@ pub async fn list_identities_route(
 ) -> Result<Json<Page<RelinkEntry>>, AdminError> {
     let page = q.page().resolve()?;
     let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
-    let provider = q.instance.map(|i| format!("channel:{i}"));
+    let provider = q.channel_instance.map(|i| format!("channel:{i}"));
     let rows = identity::list_identities(
         &state.pool,
         provider.as_deref(),

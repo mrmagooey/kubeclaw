@@ -828,6 +828,27 @@ pub async fn instances(pool: &PgPool, class: &str) -> anyhow::Result<Vec<VolumeR
     .await?)
 }
 
+/// One keyset page of [`instances`]: rows strictly after `after` in `(created_at, id)` order, at most `limit`. The `id` breaks ties of
+/// equal creation times, so every row is returned exactly once across pages.
+pub async fn instances_page(
+    pool: &PgPool,
+    class: &str,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<VolumeRow>> {
+    let (at, id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE class = $1 \
+         AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3)) ORDER BY created_at, id LIMIT $4"
+    ))
+    .bind(class)
+    .bind(at)
+    .bind(id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// How many rows are not `erasing` (the `kubeclaw_volume_active` gauge).
 pub async fn count_live(pool: &PgPool) -> anyhow::Result<i64> {
     Ok(

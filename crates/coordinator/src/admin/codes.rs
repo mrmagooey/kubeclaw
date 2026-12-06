@@ -250,7 +250,7 @@ pub const CODES: &[CodeSpec] = &[
         "a name does not match the naming rules",
     ),
     c("invalid_status", 400, "an unknown status"),
-    c("invalid_state", 400, "an unknown approval state"),
+    c("conflicting_parameters", 400, "two parameters that exclude each other were both given"),
     c(
         "invalid_decision",
         400,
@@ -352,7 +352,7 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_arguments", 400, "`arguments` does not validate for the tool"),
     c("invalid_attachments", 400, "`attachments` is not valid"),
     c("invalid_days", 400, "`days` is outside its range"),
-    c("invalid_deadline_seconds", 400, "`deadline_seconds` is outside its range"),
+    c("invalid_deadline_secs", 400, "`deadline_secs` is outside its range"),
     c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),
     c("invalid_include_cancelled", 400, "`include_cancelled` is not a boolean"),
     c("invalid_needs_relink", 400, "the `needs_relink` filter is not a boolean"),

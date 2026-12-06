@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::timefmt;
 use super::validation;
 use super::access::Authed;
 use super::{AdminState};
@@ -35,11 +36,11 @@ fn profile_view(p: &AgentProfile) -> Value {
         "tools": p.tools,
         "max_iterations": p.max_iterations,
         "max_output_tokens": p.max_output_tokens,
-        "timeout_seconds": p.timeout_seconds,
-        "default_deadline_seconds": p.default_deadline_seconds,
+        "timeout_secs": p.timeout_seconds,
+        "default_deadline_secs": p.default_deadline_seconds,
         "modes": p.modes.as_str(),
         "thinking_budget_tokens": p.thinking_budget_tokens,
-        "updated_at": p.updated_at,
+        "updated_at": timefmt::rfc3339(p.updated_at),
     })
 }
 
@@ -64,9 +65,9 @@ fn run_summary(r: &RunRow) -> Value {
         "input_tokens": r.input_tokens,
         "output_tokens": r.output_tokens,
         "result_preview": r.result_preview,
-        "created_at": r.created_at,
-        "started_at": r.started_at,
-        "ended_at": r.ended_at,
+        "created_at": timefmt::rfc3339(r.created_at),
+        "started_at": timefmt::value(r.started_at),
+        "ended_at": timefmt::value(r.ended_at),
         "started_by": r.started_by,
         "started_via": r.started_via,
         "api_key": r.api_key_id.zip(r.api_key_name.as_ref()).map(|(id, name)| json!({"id": id, "name": name})),
@@ -80,7 +81,7 @@ fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
     v["task_text"] = Value::String(r.task_text.clone());
     v["attachments"] = r.attachments.clone();
     v["owner_instance"] = serde_json::json!(r.owner_instance);
-    v["lease_until"] = serde_json::json!(r.lease_until);
+    v["lease_until"] = timefmt::value(r.lease_until);
     // Counts only (T11): no transcript content is ever shown.
     v["resume_count"] = serde_json::json!(r.resume_count);
     v["compactions"] = serde_json::json!(r.compactions);
@@ -149,8 +150,8 @@ pub async fn put_agent_profile_route(
         }),
         max_iterations: int("max_iterations", 10),
         max_output_tokens: body.get("max_output_tokens").and_then(Value::as_i64).map(|n| n as i32),
-        timeout_seconds: int("timeout_seconds", 300),
-        default_deadline_seconds: int("default_deadline_seconds", 3600),
+        timeout_seconds: int("timeout_secs", 300),
+        default_deadline_seconds: int("default_deadline_secs", 3600),
         modes: body.get("modes").and_then(Value::as_str).and_then(AgentMode::parse).unwrap_or(AgentMode::Both),
         thinking_budget_tokens: body
             .get("thinking_budget_tokens")
@@ -221,7 +222,7 @@ pub async fn delete_agent_profile_route(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListRunsQuery {
-    principal: Option<String>,
+    user: Option<String>,
     conversation: Option<String>,
     status: Option<String>,
     profile: Option<String>,
@@ -230,7 +231,7 @@ pub(crate) struct ListRunsQuery {
 }
 strict_page!(ListRunsQuery);
 
-/// `GET /admin/agent-runs[?principal=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
+/// `GET /admin/agent-runs[?user=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
 pub async fn list_agent_runs_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -250,14 +251,14 @@ pub async fn list_agent_runs_route(
             AdminError::bad_request("invalid_id", "conversation must be a UUID").with_field("conversation")
         })?),
     };
-    let owner = match &q.principal {
+    let owner = match &q.user {
         None => None,
         Some(username) => {
             let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {
-                AdminError::not_found("no such user").with_field("principal")
+                AdminError::not_found("no such user").with_field("user")
             })?)
         }
     };

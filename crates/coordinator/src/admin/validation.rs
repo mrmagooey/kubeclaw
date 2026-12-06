@@ -1292,8 +1292,8 @@ pub(crate) const AGENT_PROFILE_FIELDS: &[&str] = &[
     "tools",
     "max_iterations",
     "max_output_tokens",
-    "timeout_seconds",
-    "default_deadline_seconds",
+    "timeout_secs",
+    "default_deadline_secs",
     "modes",
     "thinking_budget_tokens",
 ];
@@ -1402,8 +1402,8 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
         },
     };
     int_field("max_iterations", 1, 25, &mut errs);
-    int_field("timeout_seconds", 10, 600, &mut errs);
-    int_field("default_deadline_seconds", 30, 86400, &mut errs);
+    int_field("timeout_secs", 10, 600, &mut errs);
+    int_field("default_deadline_secs", 30, 86400, &mut errs);
     match obj.get("max_output_tokens") {
         None | Some(Value::Null) => {}
         Some(v) => match v.as_i64() {
@@ -4091,7 +4091,7 @@ mod agent_profile_tests {
     fn a_minimal_and_a_full_profile_are_valid() {
         assert!(fields("p", good()).is_empty());
         let full = json!({"name": "p", "description": "d", "system_prompt": "s", "model": "ok", "tools": ["a__*", "t"],
-            "max_iterations": 25, "max_output_tokens": 100, "timeout_seconds": 10, "default_deadline_seconds": 86400, "modes": "both"});
+            "max_iterations": 25, "max_output_tokens": 100, "timeout_secs": 10, "default_deadline_secs": 86400, "modes": "both"});
         assert!(fields("p", full).is_empty());
         assert!(fields("a_b1", good()).is_empty());
     }

@@ -24,6 +24,7 @@ use crate::secrets::service_spec::{
 };
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{NoBody, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
@@ -103,7 +104,7 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
             url: render_url(&r.host, r.port, &r.path_prefix),
             keys: keys.get(&r.id.to_string()).copied().unwrap_or(0),
             status: status_str(r.status),
-            created_at: r.created_at.to_rfc3339(),
+            created_at: timefmt::rfc3339(r.created_at),
             id: r.id,
             name: r.name,
             host: r.host,

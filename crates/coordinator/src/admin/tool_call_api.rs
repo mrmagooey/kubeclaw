@@ -27,6 +27,7 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind, RunResult};
 use super::error::AdminError;
 use super::strict::{self, AdminPath, NoBody, NoParams};
+use super::timefmt;
 use super::{AdminState, Credential};
 use crate::llm::direct::{parse_direct_task, DirectResult};
 use crate::turn::agent::api::{ApiRefusal, ApiStartOutcome, ApiStartRequest};
@@ -82,10 +83,10 @@ pub fn list_item(run: &ApiRun) -> Value {
         "id": r.id,
         "tool": tool_and_arguments(run).0,
         "status": r.status,
-        "created_at": r.created_at,
-        "started_at": r.started_at,
-        "ended_at": r.ended_at,
-        "deadline_at": run.deadline_at,
+        "created_at": timefmt::rfc3339(r.created_at),
+        "started_at": timefmt::value(r.started_at),
+        "ended_at": timefmt::value(r.ended_at),
+        "deadline_at": timefmt::value(run.deadline_at),
         "approvals": r.approval_reachable,
         "api_key": runs::api_key_of(run),
     })

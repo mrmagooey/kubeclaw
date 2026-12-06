@@ -27,7 +27,9 @@ pub(crate) struct UserSummary {
     pub(crate) username: String,
     pub(crate) status: String,
     /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
+    #[serde(serialize_with = "super::timefmt::ser::opt")]
     pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(serialize_with = "super::timefmt::ser::opt")]
     pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Integration users are labelled in delegated views and can never be delegates (delegated-access D11).
     pub(crate) integration: bool,

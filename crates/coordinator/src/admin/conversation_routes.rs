@@ -31,8 +31,9 @@ fn parse_id(id: &str) -> Result<uuid::Uuid, AdminError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
-    instance: Option<String>,
-    owner: Option<String>,
+    channel_instance: Option<String>,
+    user: Option<String>,
+    unowned: Option<bool>,
     #[serde(rename = "ref")]
     conversation_ref: Option<String>,
     limit: Option<u32>,
@@ -47,26 +48,27 @@ pub async fn list_conversations_route(
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
-    let owner = match q.owner.as_deref() {
-        None => OwnerFilter::Any,
-        Some("none") => OwnerFilter::None,
-        Some(name) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
+    let owner = match (q.user.as_deref(), q.unowned) {
+        (Some(_), Some(true)) => {
+            return Err(AdminError::bad_request(
+                "conflicting_parameters",
+                "`user` and `unowned=true` cannot be combined",
+            )
+            .with_field("unowned"))
+        }
+        (Some(name), _) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
             .await
             .map_err(internal)?
         {
             Some(u) => OwnerFilter::User(u),
-            // An unknown owner matches nothing: an empty page, not an error.
-            None => {
-                return Ok(Json(Page {
-                    items: vec![],
-                    next_cursor: None,
-                }))
-            }
+            None => return Err(AdminError::not_found("no such user").with_field("user")),
         },
+        (None, Some(true)) => OwnerFilter::None,
+        (None, _) => OwnerFilter::Any,
     };
     let rows = conversation::list_conversations(
         &state.pool,
-        q.instance.as_deref(),
+        q.channel_instance.as_deref(),
         &owner,
         q.conversation_ref.as_deref(),
         after,
@@ -98,7 +100,7 @@ fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Valu
         "instance": r.instance,
         "ref": r.conversation_ref,
         "owner": r.owner_username,
-        "created_at": r.created_at.to_rfc3339(),
+        "created_at": super::timefmt::rfc3339(r.created_at),
         "retention_hold": r.retention_hold,
     })
 }

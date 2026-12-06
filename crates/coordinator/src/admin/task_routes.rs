@@ -13,6 +13,7 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
@@ -52,16 +53,16 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "delivery": row.delivery.as_str(),
         "delivery_attempts": row.delivery_attempts,
         "delivery_reason": row.delivery_reason,
-        "created_at": row.created_at.to_rfc3339(),
-        "deadline_at": row.deadline_at.to_rfc3339(),
-        "ended_at": row.ended_at.map(|t| t.to_rfc3339()),
-        "delivered_at": row.delivered_at.map(|t| t.to_rfc3339()),
+        "created_at": timefmt::rfc3339(row.created_at),
+        "deadline_at": timefmt::rfc3339(row.deadline_at),
+        "ended_at": timefmt::value(row.ended_at),
+        "delivered_at": timefmt::value(row.delivered_at),
         "group": row.group_id.map(|g| g.to_string()),
         "cancelled_by": row.cancelled_by,
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,
         "result_filtered": row.result_filtered.as_str(),
-        "result_pruned_at": row.result_pruned_at.map(|t| t.to_rfc3339()),
+        "result_pruned_at": timefmt::value(row.result_pruned_at),
         "nested_calls": row.nested_calls,
     })
 }

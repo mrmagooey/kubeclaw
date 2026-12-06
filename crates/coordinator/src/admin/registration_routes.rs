@@ -19,6 +19,7 @@ pub struct RegistrationView {
     allowed_groups: Vec<String>,
     allowed_email_domains: Vec<String>,
     pending_max: i32,
+    #[serde(serialize_with = "super::timefmt::ser::dt")]
     updated_at: chrono::DateTime<chrono::Utc>,
     updated_by: Option<String>,
 }

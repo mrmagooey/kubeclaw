@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::manifest_error::name_mismatch;
 use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
-use super::pagination::{ts_id_key, Page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{require_admin_grant, AdminState};
 
@@ -542,14 +542,14 @@ pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed,
                 "volume_id": p.volume_id,
                 "class": p.class,
                 "size": p.size,
-                "created_at": p.created,
-                "age_seconds": (now - p.created).num_seconds().max(0),
+                "created_at": super::timefmt::rfc3339(p.created),
+                "age_secs": (now - p.created).num_seconds().max(0),
             })
         })
         .collect();
     Ok(Json(json!({
         "held": hold.is_some(),
-        "restored_at": hold.as_ref().map(|h| h.restored_at),
+        "restored_at": super::timefmt::value(hold.as_ref().map(|h| h.restored_at)),
         "dump": hold.as_ref().and_then(|h| h.dump.clone()),
         "orphans": items,
         "names_sha256": names_sha256(&names),
@@ -637,7 +637,9 @@ pub struct InstanceView {
     size_mib: i32,
     state: String,
     stop_reason: Option<String>,
+    #[serde(serialize_with = "super::timefmt::ser::dt")]
     created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(serialize_with = "super::timefmt::ser::dt")]
     last_used_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -674,13 +676,12 @@ pub async fn list_instances_route(
 ) -> Result<Json<Page<InstanceView>>, AdminError> {
     let page = q.page().resolve()?;
     require_class(&state, &name).await?;
-    let rows = volume::instances(&state.pool, &name)
+    let after = parse_ts_id(&page.after)?;
+    let rows = volume::instances_page(&state.pool, &name, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?;
     let items: Vec<InstanceView> = rows.into_iter().map(InstanceView::from).collect();
-    Ok(Json(Page::from_all(items, &page, |v| {
-        ts_id_key(v.created_at, v.id)
-    })))
+    Ok(Json(Page::from_probe(items, page.limit, |v| ts_id_key(v.created_at, v.id))))
 }
 
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.

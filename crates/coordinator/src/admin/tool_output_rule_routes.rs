@@ -10,12 +10,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::SecondsFormat;
 use kubeclaw_store::tool_output_rule::{self as store, PutResult, ToolOutputRule};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::pagination::{Page};
 use super::access::Authed;
@@ -32,8 +32,8 @@ fn view(r: &ToolOutputRule) -> Value {
         "label": r.label,
         "rich": r.rich,
         "enabled": r.enabled,
-        "created_at": r.created_at.to_rfc3339_opts(SecondsFormat::Micros, true),
-        "updated_at": r.updated_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+        "created_at": timefmt::rfc3339(r.created_at),
+        "updated_at": timefmt::rfc3339(r.updated_at),
     })
 }
 

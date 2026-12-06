@@ -32,8 +32,6 @@ pub const MAX_STREAMS: usize = 64;
 /// Event streams open at once for one principal.
 pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 /// The most entries one list answers with.
-pub(crate) const MAX_LIMIT: u32 = 100;
-pub(crate) const DEFAULT_LIMIT: u32 = 50;
 
 /// A login session (never an API key); the handlers scope every answer to the caller's own activity.
 const ACTIVITY: Access = Access::Authenticated {
@@ -239,23 +237,25 @@ pub(crate) fn parse_query<T: DeserializeOwned>(raw: Option<String>) -> Result<T,
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     limit: Option<u32>,
+    cursor: Option<String>,
     conversation: Option<String>,
 }
+super::strict::strict_page!(ListQuery);
 
-/// `GET /v1/activity/turns`: the caller's visible entries, live first, then newest first.
+/// `GET /v1/activity/turns[?conversation=&limit=&cursor=]`: the caller's visible entries, live first, then newest first. Pages over a
+/// snapshot of the hub (the entries live in memory) with the keyset of [`super::delegated_activity::order_key`]; the `epoch` of the
+/// hub sits next to `items` and `next_cursor`.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, AdminError> {
+    use super::strict::StrictPage;
     // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     let (_, reader) = reader_for(&state, principal, credential).await?;
     let q: ListQuery = parse_query(raw)?;
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(AdminError::bad_request("invalid_limit", "limit must be between 1 and 100").with_field("limit"));
-    }
+    let page = q.page().resolve()?;
     let conversation = match q.conversation.as_deref() {
         None => None,
         Some(c) => Some(Uuid::parse_str(c).map_err(|_| {
@@ -263,13 +263,10 @@ async fn list_route(
         })?),
     };
     let hub = state.turns.activity();
-    let items: Vec<Value> = hub
-        .visible_summaries(&reader, conversation, None)
-        .iter()
-        .take(limit as usize)
-        .map(summary_json)
-        .collect();
-    Ok(Json(json!({ "epoch": hub.epoch(), "items": items })))
+    let all = hub.visible_summaries(&reader, conversation, None);
+    let page = super::pagination::Page::from_all(all, &page, super::delegated_activity::order_key);
+    let items: Vec<Value> = page.items.iter().map(summary_json).collect();
+    Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
 }
 
 /// The one answer for an unknown entry and an entry the caller cannot see.

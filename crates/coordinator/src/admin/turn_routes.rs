@@ -12,6 +12,7 @@ use axum::extract::State;
 use axum::Json;
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{Page};
 use super::access::Authed;
@@ -30,8 +31,8 @@ fn turn_json(t: &TurnInfo, username: Option<&String>) -> serde_json::Value {
             TurnState::Running => "running",
             TurnState::Queued => "queued",
         },
-        "enqueued_at": t.enqueued_at.to_rfc3339(),
-        "started_at": t.started_at.map(|s| s.to_rfc3339()),
+        "enqueued_at": timefmt::rfc3339(t.enqueued_at),
+        "started_at": timefmt::value(t.started_at),
         "cancelling": t.cancelling,
     })
 }

@@ -27,6 +27,7 @@ use super::pagination::{encode_cursor, exactly, invalid_cursor, Page};
 use super::strict::{
     strict_page, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery,
 };
+use super::timefmt;
 use super::AdminState;
 
 /// The longest `GET /admin/usage` date span, in days (the rollup default retention).
@@ -175,7 +176,7 @@ impl From<BudgetWithSpend> for BudgetResponse {
             metric: b.metric.as_str(),
             period: b.period.as_str(),
             unpriced_calls: b.unpriced_calls,
-            resets_at: b.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            resets_at: timefmt::rfc3339(b.resets_at),
         }
     }
 }
@@ -324,8 +325,8 @@ pub async fn delete_budget_route(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReportQuery {
-    from: Option<String>,
-    to: Option<String>,
+    from_date: Option<String>,
+    to_date: Option<String>,
     group_by: Option<String>,
     user: Option<String>,
     group: Option<String>,
@@ -349,8 +350,8 @@ pub(crate) struct ReportRowResponse {
 
 #[derive(Serialize)]
 pub(crate) struct ReportResponse {
-    from: String,
-    to: String,
+    from_date: String,
+    to_date: String,
     group_by: &'static str,
     rows: Vec<ReportRowResponse>,
 }
@@ -370,7 +371,7 @@ pub(crate) fn report_range(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(NaiveDate, NaiveDate), AdminError> {
-    report_range_named(from, to, ("from", "to"))
+    report_range_named(from, to, ("from_date", "to_date"))
 }
 
 /// [`report_range`] with the parameter names the route uses in its errors (`from_date`/`to_date` on the routes converted to the API
@@ -434,13 +435,13 @@ fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
     }
 }
 
-/// `GET /admin/usage[?from=&to=&group_by=&user=&group=&channel_instance=&model=&source=]`: the report from the daily rollup.
+/// `GET /admin/usage[?from_date=&to_date=&group_by=&user=&group=&channel_instance=&model=&source=]`: the report from the daily rollup.
 pub async fn report_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
     StrictQuery(q): StrictQuery<ReportQuery>,
 ) -> Result<Json<ReportResponse>, AdminError> {
-    let (from, to) = report_range(q.from.as_deref(), q.to.as_deref())?;
+    let (from, to) = report_range(q.from_date.as_deref(), q.to_date.as_deref())?;
     let group_by = match q.group_by.as_deref() {
         None => GroupBy::User,
         Some(s) => GroupBy::parse(s).ok_or_else(|| {
@@ -452,20 +453,21 @@ pub async fn report_route(
         })?,
     };
     parse_source_filter(q.source.as_deref())?;
+    let principal = super::audit_routes::resolve_user(&state, q.user.as_deref()).await?;
     let filters = ReportFilters {
-        user: q.user,
+        user: None,
         group: q.group,
         channel_instance: q.channel_instance,
         model: q.model,
         source: q.source,
-        principal: None,
+        principal,
     };
     let rows = store::report(&state.pool, from, to, group_by, &filters)
         .await
         .map_err(|_| AdminError::internal())?;
     Ok(Json(ReportResponse {
-        from: from.to_string(),
-        to: to.to_string(),
+        from_date: from.to_string(),
+        to_date: to.to_string(),
         group_by: match group_by {
             GroupBy::User => "user",
             GroupBy::Group => "group",
@@ -481,8 +483,8 @@ pub async fn report_route(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CallsQuery {
-    from: Option<String>,
-    to: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
     user: Option<String>,
     channel_instance: Option<String>,
     model: Option<String>,
@@ -511,19 +513,7 @@ pub(crate) struct CallResponse {
     cost_usd: Option<String>,
 }
 
-fn parse_ts(field: &str, s: &str) -> Result<DateTime<Utc>, AdminError> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .map_err(|_| {
-            bad(
-                "invalid_timestamp",
-                format!("`{field}` must be an RFC 3339 timestamp"),
-                field,
-            )
-        })
-}
-
-/// `GET /admin/usage/calls[?from=&to=&user=&channel_instance=&model=&source=&limit=&cursor=]`: ledger rows, newest first.
+/// `GET /admin/usage/calls[?since=&until=&user=&channel_instance=&model=&source=&limit=&cursor=]`: ledger rows, newest first.
 pub async fn calls_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -537,18 +527,19 @@ pub async fn calls_route(
             Ok::<_, AdminError>((at.with_timezone(&Utc), id))
         })
         .transpose()?;
-    let from = q.from.as_deref().map(|s| parse_ts("from", s)).transpose()?;
-    let to = q.to.as_deref().map(|s| parse_ts("to", s)).transpose()?;
+    let from = timefmt::instant_param("since", q.since.as_deref())?;
+    let to = timefmt::instant_param("until", q.until.as_deref())?;
     if let (Some(f), Some(t)) = (from, to) {
         if f > t {
-            return Err(bad("invalid_range", "`from` is after `to`", "from"));
+            return Err(bad("invalid_range", "`since` is after `until`", "since"));
         }
     }
     parse_source_filter(q.source.as_deref())?;
+    let user = super::audit_routes::resolve_user(&state, q.user.as_deref()).await?;
     let filters = store::CallsFilters {
         from,
         to,
-        user: q.user,
+        user: user.map(|u| u.to_string()),
         channel_instance: q.channel_instance,
         model: q.model,
         source: q.source,
@@ -568,7 +559,7 @@ pub async fn calls_route(
             .into_iter()
             .map(|r| CallResponse {
                 id: r.id,
-                created_at: r.created_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+                created_at: timefmt::rfc3339(r.created_at),
                 user: r.username.unwrap_or_else(|| r.principal.to_string()),
                 channel_instance: r.channel_instance_id,
                 conversation_id: r.conversation_id.map(|v| v.to_string()),

@@ -265,23 +265,29 @@ async fn the_user_list_pages_by_username_and_filters() {
             .filter(|n| n.starts_with("u-"))
             .collect()
     };
-    let all = rbac::list_users_page(&pool, None, 100, None, None)
+    let all = rbac::list_users_page(&pool, None, 100, None, None, None)
         .await
         .unwrap();
     assert_eq!(names(all), ["u-a", "u-b", "u-c"]);
-    let after = rbac::list_users_page(&pool, Some("u-a".into()), 1, None, None)
+    let after = rbac::list_users_page(&pool, Some("u-a".into()), 1, None, None, None)
         .await
         .unwrap();
     assert_eq!(names(after), ["u-b"], "keyset after u-a, limit 1");
-    let active = rbac::list_users_page(&pool, None, 100, Some("active".into()), None)
+    let active = rbac::list_users_page(&pool, None, 100, Some("active".into()), None, None)
         .await
         .unwrap();
     assert_eq!(names(active), ["u-a", "u-c"]);
     let future = chrono::Utc::now() + chrono::Duration::hours(1);
-    let none = rbac::list_users_page(&pool, None, 100, None, Some(future))
+    let none = rbac::list_users_page(&pool, None, 100, None, Some(future), None)
         .await
         .unwrap();
-    assert!(names(none).is_empty(), "created_after in the future");
+    assert!(names(none).is_empty(), "since in the future");
+    // `until` is exclusive: a window ending in the past excludes everyone created now.
+    let past = chrono::Utc::now() - chrono::Duration::hours(1);
+    let none = rbac::list_users_page(&pool, None, 100, None, None, Some(past))
+        .await
+        .unwrap();
+    assert!(names(none).is_empty(), "until in the past");
 }
 
 #[tokio::test]

@@ -545,13 +545,13 @@ pub fn tool_call_profile(tool: &str) -> AgentProfile {
 }
 
 /// The body of `POST /v1/tool-calls`: a strict object with `tool` (1 to 128 characters), `arguments` (an object, default `{}`),
-/// `deadline_seconds` (optional, as a run's) and `approvals` (optional boolean, default false). The task it becomes goes through the
+/// `deadline_secs` (optional, as a run's) and `approvals` (optional boolean, default false). The task it becomes goes through the
 /// same `parse_args` as a run's, so the size limit is the task's ([`MAX_TASK_CHARS`] for tool and arguments together).
 pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
     let Some(map) = body.as_object() else {
         return Err("the request body must be a JSON object".to_string());
     };
-    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_seconds", "approvals"].contains(&k.as_str())) {
+    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_secs", "approvals"].contains(&k.as_str())) {
         return Err(format!("unknown field {unknown}"));
     }
     let tool = match map.get("tool") {
@@ -564,7 +564,7 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
         Some(_) => return Err("arguments must be an object".to_string()),
     };
     let mut run = json!({"profile": TOOL_CALL_PROFILE, "task": crate::llm::direct::direct_task(&tool, &arguments)});
-    for key in ["deadline_seconds", "approvals"] {
+    for key in ["deadline_secs", "approvals"] {
         if let Some(v) = map.get(key) {
             run[key] = v.clone();
         }
@@ -580,7 +580,7 @@ pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
     Ok(start)
 }
 
-/// The external API's body validation: a strict object with `profile`, `task`, `deadline_seconds` (optional) and `approvals` (optional boolean,
+/// The external API's body validation: a strict object with `profile`, `task`, `deadline_secs` (optional) and `approvals` (optional boolean,
 /// default false), checked by the SAME `parse_args` the model's `start_agent` goes through (so the limits are identical). `attachments` is
 /// refused with its own text (the API has no upload route). Returns the refusal's text on failure.
 pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
@@ -590,15 +590,26 @@ pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
     if map.contains_key("attachments") {
         return Err("attachments are not supported by this API".to_string());
     }
+    // The model's `start_agent` argument is `deadline_seconds`; the API's body field is `deadline_secs` (the same limits, one parser).
+    if map.contains_key("deadline_seconds") {
+        return Err("unexpected argument `deadline_seconds`".to_string());
+    }
     let approvals = match map.get("approvals") {
         None => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("approvals must be a boolean".to_string()),
     };
-    let rest: serde_json::Map<String, Value> = map.iter().filter(|(k, _)| k.as_str() != "approvals").map(|(k, v)| (k.clone(), v.clone())).collect();
+    let rest: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(k, _)| k.as_str() != "approvals")
+        .map(|(k, v)| (if k == "deadline_secs" { "deadline_seconds".to_string() } else { k.clone() }, v.clone()))
+        .collect();
     match parse_args(AgentToolMode::Background, &Value::Object(rest)) {
         Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None }),
-        Err((_, result, _, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
+        Err((_, result, _, _)) => Err(result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("invalid arguments")
+            .replace("deadline_seconds must be", "deadline_secs must be")),
     }
 }
 

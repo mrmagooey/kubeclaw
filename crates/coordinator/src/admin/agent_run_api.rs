@@ -36,6 +36,7 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page, PageQuery};
 use super::strict::{self, parse_json_bytes, AdminPath, NoBody, NoParams};
+use super::timefmt;
 use super::AdminState;
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::agent::api::{
@@ -270,7 +271,7 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
     [
         "profile",
         "task",
-        "deadline_seconds",
+        "deadline_secs",
         "approvals",
         "attachments",
         "tool",
@@ -357,10 +358,10 @@ fn base_view(run: &ApiRun) -> serde_json::Map<String, Value> {
         "id": r.id,
         "profile": r.profile,
         "status": r.status,
-        "created_at": r.created_at,
-        "started_at": r.started_at,
-        "ended_at": r.ended_at,
-        "deadline_at": run.deadline_at,
+        "created_at": timefmt::rfc3339(r.created_at),
+        "started_at": timefmt::value(r.started_at),
+        "ended_at": timefmt::value(r.ended_at),
+        "deadline_at": timefmt::value(run.deadline_at),
         "iterations": r.iterations,
         "tool_calls": r.tool_calls,
         "model_calls": r.model_calls,
@@ -915,8 +916,8 @@ mod tests {
             Some("task")
         );
         assert_eq!(
-            field_of("deadline_seconds must be an integer from 30 to 86400").as_deref(),
-            Some("deadline_seconds")
+            field_of("deadline_secs must be an integer from 30 to 86400").as_deref(),
+            Some("deadline_secs")
         );
         assert_eq!(
             field_of("approvals must be a boolean").as_deref(),

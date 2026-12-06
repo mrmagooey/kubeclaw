@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation::{self, NotDominated};
-use super::pagination::{Page};
+use super::pagination::{exactly, Page};
 use super::access::Authed;
 use super::{AdminState};
 
@@ -195,15 +195,14 @@ pub async fn list_group_members_route(
     StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<GroupMemberResponse>>, AdminError> {
     let page = q.page().resolve()?;
-    identity::get_group_members(&state.pool, &name)
+    let after = exactly::<2>(&page.after)?.map(|[u, s]| (u.clone(), s.clone()));
+    identity::get_group_members_page(&state.pool, &name, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?
         .map(|members| {
-            let members = members.into_iter().map(GroupMemberResponse::from).collect();
+            let members: Vec<GroupMemberResponse> = members.into_iter().map(GroupMemberResponse::from).collect();
             // (username, source): a username can appear once per source.
-            Json(Page::from_all(members, &page, |m| {
-                vec![m.username.clone(), m.source.clone()]
-            }))
+            Json(Page::from_probe(members, page.limit, |m| vec![m.username.clone(), m.source.clone()]))
         })
         .ok_or_else(|| AdminError::not_found("no such group").with_field("name"))
 }

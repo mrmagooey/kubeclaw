@@ -1183,6 +1183,43 @@ pub async fn get_group_members(
     ))
 }
 
+/// One keyset page of [`get_group_members`]: rows strictly after `after` in `(username, source)` order, at most `limit`. `Ok(None)` for an
+/// unknown group.
+pub async fn get_group_members_page(
+    pool: &PgPool,
+    name: &str,
+    after: Option<(String, String)>,
+    limit: i64,
+) -> anyhow::Result<Option<Vec<GroupMemberRow>>> {
+    let group_id: Option<uuid::Uuid> =
+        sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = $1"#)
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    let Some(group_id) = group_id else {
+        return Ok(None);
+    };
+    let (username, source) = after.unzip();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT u.username, gm.source FROM group_member gm
+           JOIN "user" u ON u.id = gm.user_id
+           WHERE gm.group_id = $1
+             AND ($2::text IS NULL OR (u.username, gm.source) > ($2, $3))
+           ORDER BY u.username, gm.source LIMIT $4"#,
+    )
+    .bind(group_id)
+    .bind(username)
+    .bind(source)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(
+        rows.into_iter()
+            .map(|(username, source)| GroupMemberRow { username, source })
+            .collect(),
+    ))
+}
+
 /// The outcome of `add_member`'s create-only insert: 201, or `AlreadyMember`
 /// (200, no row change) -- the S3-T2 brief's idempotency requirement,
 /// mirroring `identity::LinkOutcome`'s exact shape.

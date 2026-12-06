@@ -75,7 +75,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
             via: row.via,
             rationale: row.rationale,
             agent_run_id: row.agent_run_id.map(|r| r.to_string()),
-            created_at: row.created_at.to_rfc3339(),
+            created_at: super::timefmt::rfc3339(row.created_at),
         }
     }
 }
@@ -99,12 +99,7 @@ pub(super) fn parse_ts(
     name: &str,
     raw: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
-    raw.map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
-        .map_err(|_| {
-            AdminError::bad_request(format!("invalid_{name}"), format!("`{name}` must be an RFC 3339 timestamp")).with_field(name.to_string())
-        })
+    super::timefmt::instant_param(name, raw)
 }
 
 /// The `user` filter: a username resolved to its id (404 naming `user` when unknown).

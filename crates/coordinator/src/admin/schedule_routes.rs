@@ -16,6 +16,7 @@ use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 
 use super::error::AdminError;
+use super::timefmt;
 use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
@@ -35,7 +36,7 @@ strict_page!(ListSchedulesQuery);
 fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
     let trigger = match &row.trigger {
         Trigger::Cron(expr) => serde_json::json!({ "cron": expr }),
-        Trigger::OneShot(at) => serde_json::json!({ "at": at.to_rfc3339() }),
+        Trigger::OneShot(at) => serde_json::json!({ "at": timefmt::rfc3339(*at) }),
     };
     serde_json::json!({
         "id": row.id.0.to_string(),
@@ -44,13 +45,13 @@ fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
         "channel_instance": row.channel_instance,
         "conversation_ref": row.conversation_ref,
         "trigger": trigger,
-        "next_fire_at": row.next_fire_at.map(|t| t.to_rfc3339()),
+        "next_fire_at": timefmt::value(row.next_fire_at),
         "payload": row.payload,
         "status": row.status().as_str(),
         "failed_reason": row.failed_reason,
         "pending_delivery": row.pending_delivery,
-        "created_at": row.created_at.to_rfc3339(),
-        "cancelled_at": row.cancelled_at.map(|t| t.to_rfc3339()),
+        "created_at": timefmt::rfc3339(row.created_at),
+        "cancelled_at": timefmt::value(row.cancelled_at),
         "cancelled_by": row.cancelled_by,
     })
 }
