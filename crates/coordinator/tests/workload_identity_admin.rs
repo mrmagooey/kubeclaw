@@ -864,10 +864,21 @@ async fn sixteen_credentials_are_accepted_and_seventeen_are_a_400_naming_the_bou
     m["credentials"] = json!(&all);
     let (s, text) = e.put("docs_index", &m).await;
     assert_eq!(s, 400, "{text}");
-    assert!(
-        text.contains("credentials") && text.contains("16"),
-        "the body names the field and the bound: {text}"
-    );
+    // The message names the bound; `field` (not flattened here) names the input.
+    assert!(text.contains("16"), "the message names the bound: {text}");
+    let r = e
+        .client
+        .put(format!(
+            "http://{}/admin/registry/capabilities/docs_index",
+            e.addr
+        ))
+        .bearer_auth(&e.token)
+        .json(&m)
+        .send()
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["field"], "credentials", "{v}");
     let (_, got) = e.get("docs_index").await;
     let stored: Value = serde_json::from_str(&got).unwrap();
     assert_eq!(

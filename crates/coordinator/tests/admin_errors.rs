@@ -190,7 +190,10 @@ async fn an_invalid_verb_is_a_400_json_naming_the_permission_index() {
     let e = admin_error(r).await;
     assert_eq!(e["code"], "invalid_verb");
     assert_eq!(e["field"], "permissions[1].verb");
-    assert!(!e["message"].as_str().unwrap().contains("frobnicate"), "a message never echoes a request value");
+    assert!(
+        !e["message"].as_str().unwrap().contains("frobnicate"),
+        "a message never echoes a request value"
+    );
 }
 
 #[tokio::test]
@@ -213,7 +216,12 @@ async fn not_found_and_conflict_answer_json_with_a_human_message() {
         assert_eq!(r.status(), 404, "{path}");
         let e = admin_error(r).await;
         assert_eq!(e["code"], "not_found", "{path}");
-        assert!(e["message"].as_str().is_some_and(|m| m.starts_with("no such") && !m.contains("ghost")), "{path}");
+        assert!(
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("no such") && !m.contains("ghost")),
+            "{path}"
+        );
     }
     // An unknown username in a filter is a 404 that names the filter field.
     let r = w
