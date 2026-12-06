@@ -87,7 +87,7 @@ fn pending_approval(admin: &AdminSession, user: &str) -> Result<String> {
         || {
             let listed: Value = serde_json::from_str(&op(
                 admin,
-                &["approval", "list", "--user", user, "--state", "pending"],
+                &["approval", "list", "--user", user, "--status", "pending"],
                 None,
             )?)?;
             Ok(items(&listed)?
@@ -919,7 +919,7 @@ fn a_slack_shaped_channel_onboarded_with_the_cli_runs_a_tool_from_a_signed_event
         &[
             "conversation",
             "ls",
-            "--instance",
+            "--channel-instance",
             SLACK_INSTANCE,
             "--ref",
             &conv_ok,

@@ -348,7 +348,7 @@ async fn put_creates_updates_and_logs_and_names_the_subject() {
             (json!(5000), json!(0), json!(0))
         );
         assert!(
-            v["resets_at"].as_str().unwrap().ends_with("-01T00:00:00Z"),
+            v["resets_at"].as_str().unwrap().ends_with("-01T00:00:00.000Z"),
             "{v}"
         );
         let (s, v) = put(&w, tokens_put(subject.clone(), "month", 7000)).await;

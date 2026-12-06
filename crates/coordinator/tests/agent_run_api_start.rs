@@ -1777,7 +1777,7 @@ async fn admission_never_reads_the_conversation_of_its_context() {
 #[test]
 fn validate_api_start_is_strict_and_shares_the_model_path_limits() {
     let ok = validate_api_start(
-        &json!({"profile": "general", "task": "t", "deadline_seconds": 60, "approvals": true}),
+        &json!({"profile": "general", "task": "t", "deadline_secs": 60, "approvals": true}),
     )
     .unwrap();
     assert_eq!(
@@ -1815,12 +1815,12 @@ fn validate_api_start_is_strict_and_shares_the_model_path_limits() {
         ),
         (json!({"task": "t"}), "profile must be a string"),
         (
-            json!({"profile": "general", "task": "t", "deadline_seconds": 29}),
-            "deadline_seconds must be an integer from 30 to 86400",
+            json!({"profile": "general", "task": "t", "deadline_secs": 29}),
+            "deadline_secs must be an integer from 30 to 86400",
         ),
         (
-            json!({"profile": "general", "task": "t", "deadline_seconds": 86401}),
-            "deadline_seconds must be an integer from 30 to 86400",
+            json!({"profile": "general", "task": "t", "deadline_secs": 86401}),
+            "deadline_secs must be an integer from 30 to 86400",
         ),
     ] {
         let e = validate_api_start(&body).expect_err(&body.to_string());

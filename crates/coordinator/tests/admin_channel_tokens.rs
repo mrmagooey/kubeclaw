@@ -360,6 +360,12 @@ async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
     assert_eq!(claims.typ, kubeclaw_broker::TYP_TUNNEL);
     assert_eq!(claims.workload, "channel-local-1");
     assert_eq!(claims.sub, "channel:signal-1");
+    // Convention 9: the admin answer's expiry is an RFC 3339 instant (the blob listener's renewal answer to an adapter keeps unix
+    // seconds, the channel protocol's wire format), and it is the token's own expiry to the second.
+    let at = body["expires_at"].as_str().expect("expires_at is a string");
+    assert!(at.len() == 24 && at.ends_with('Z') && at.as_bytes()[19] == b'.', "{at}");
+    let at = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp();
+    assert!((at - claims.exp).abs() <= 2, "{at} vs {}", claims.exp);
 }
 
 /// REPLACES (inverts) the old `mint_refuses_a_brokered_channel_type`: B5
@@ -1206,7 +1212,10 @@ async fn mint_ttl_above_the_configured_max_is_400_naming_ttl_secs_and_the_max_it
         .unwrap()
         .exp;
     assert!((exp - (now_secs() + 3600)).abs() <= 5);
-    assert_eq!(body["expires_at"].as_i64().unwrap(), exp, "{body}");
+    let at = chrono::DateTime::parse_from_rfc3339(body["expires_at"].as_str().expect("RFC 3339 string"))
+        .unwrap()
+        .timestamp();
+    assert!((at - exp).abs() <= 2, "{body}");
 
     // Omitting ttl_secs means the configured max, not a hard-coded day.
     let default = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;

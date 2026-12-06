@@ -350,6 +350,7 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),
     c("invalid_include_cancelled", 400, "`include_cancelled` is not a boolean"),
     c("invalid_needs_relink", 400, "the `needs_relink` filter is not a boolean"),
+    c("invalid_unowned", 400, "the `unowned` filter is not a boolean"),
     c("invalid_operator", 400, "the `operator` filter is not a boolean"),
     c("invalid_profile", 400, "`profile` is not valid"),
     c("invalid_task", 400, "`task` is not valid"),

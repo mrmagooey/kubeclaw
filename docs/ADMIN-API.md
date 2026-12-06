@@ -163,6 +163,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_tools` | 400 | - | the tool scope is not valid |
 | `invalid_ttl` | 400 | - | the TTL is outside its range |
 | `invalid_turn_id` | 400 | - | the turn id is not a UUID |
+| `invalid_unowned` | 400 | - | the `unowned` filter is not a boolean |
 | `invalid_until` | 400 | - | `until` is not an RFC 3339 timestamp |
 | `invalid_url` | 400 | - | the service URL is not valid |
 | `invalid_username` | 400 | - | the username does not match the naming rules |

@@ -2163,7 +2163,7 @@ async fn approval_list_get_and_deny_drive_the_admin_routes() {
         out.stdout
     };
     let token = login("root");
-    let list = run_cli(&["--url", &url, "approval", "list", "--user", "alice", "--state", "pending", "--token", &token], None);
+    let list = run_cli(&["--url", &url, "approval", "list", "--user", "alice", "--status", "pending", "--token", &token], None);
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
     assert_eq!((v[0]["id"].as_str(), v[0]["user"].as_str()), (Some(id.as_str()), Some("alice")));
@@ -2357,7 +2357,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             "identity",
             "list",
             "--needs-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,
@@ -2410,7 +2410,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             "identity",
             "list",
             "--needs-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,
@@ -2579,7 +2579,7 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
     );
     assert!(ls2.status_ok && !ls2.stdout.contains(&id), "{}", ls2.stdout);
     let owned = run_cli(
-        &["--url", &url, "conversation", "ls", "--owner", "alice", "--token", &token],
+        &["--url", &url, "conversation", "ls", "--user", "alice", "--token", &token],
         None,
     );
     assert!(owned.stdout.contains(&id) && owned.stdout.contains("alice"), "{}", owned.stdout);

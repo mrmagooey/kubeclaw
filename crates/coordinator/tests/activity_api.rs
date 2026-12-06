@@ -183,7 +183,7 @@ async fn admin_sees_others_at_detail_only_when_cap_on() {
 async fn query_validation() {
     let aw = world().await;
     let _t = open_entry(&aw, "t1", aw.w.alice, Uuid::new_v4(), false, false);
-    for q in ["limit=0", "limit=101", "limit=abc", "limit=-1", "bogus=1"] {
+    for q in ["limit=0", "limit=501", "limit=abc", "limit=-1", "bogus=1", "cursor=garbage"] {
         let (status, _) = get_as(&aw, &aw.w.token, &format!("/v1/activity/turns?{q}")).await;
         assert_eq!(status, 400, "{q}");
     }
@@ -214,6 +214,22 @@ async fn list_limit_and_conversation_filter() {
     assert_eq!(v["items"].as_array().unwrap().len(), 2);
     let (_, v) = get_as(&aw, &aw.w.token, "/v1/activity/turns?limit=2").await;
     assert_eq!(v["items"].as_array().unwrap().len(), 2);
+    // Paged by cursor over the hub's snapshot (the epoch sits next to `items` and `next_cursor`): every entry once.
+    let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+    loop {
+        let q = cursor.as_ref().map_or("limit=1".to_string(), |c| format!("limit=1&cursor={c}"));
+        let (status, v) = get_as(&aw, &aw.w.token, &format!("/v1/activity/turns?{q}")).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["epoch"], aw.hub.epoch());
+        seen.extend(v["items"].as_array().unwrap().iter().map(|i| i["turn_id"].as_str().unwrap().to_string()));
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+        assert!(seen.len() < 10, "the walk does not end");
+    }
+    seen.sort();
+    assert_eq!(seen, ["a", "b", "c"]);
 }
 
 #[tokio::test]

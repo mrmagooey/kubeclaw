@@ -135,7 +135,7 @@ async fn login(
 }
 
 #[tokio::test]
-async fn list_filters_by_instance_owner_none_and_ref_and_pages() {
+async fn list_filters_by_channel_instance_user_unowned_and_ref_and_pages() {
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "c1").await;
     let alice = seed_local_user(&pool, "alice", "correct-horse-battery-301").await;
@@ -164,11 +164,11 @@ async fn list_filters_by_instance_owner_none_and_ref_and_pages() {
             r.json::<Value>().await.unwrap()
         }
     };
-    let none = get("owner=none".into()).await;
+    let none = get("unowned=true".into()).await;
     assert_eq!(none["items"].as_array().unwrap().len(), 1);
     assert!(none["items"][0]["owner"].is_null());
     assert_eq!(none["items"][0]["ref"], "r-shared");
-    let a = get("owner=alice".into()).await;
+    let a = get("user=alice".into()).await;
     assert_eq!(
         (
             a["items"].as_array().unwrap().len(),
@@ -176,13 +176,23 @@ async fn list_filters_by_instance_owner_none_and_ref_and_pages() {
         ),
         (1, Some("alice"))
     );
-    assert!(
-        get("owner=nobody".into()).await["items"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "unknown owner: empty page"
-    );
+    // An unknown user is a 404 naming `user` (the same on every route that takes one), and `user` with `unowned=true` is refused.
+    for (q, status, code, field) in [
+        ("user=nobody", 404, "not_found", "user"),
+        ("user=alice&unowned=true", 400, "conflicting_parameters", "unowned"),
+        ("owner=alice", 400, "unknown_parameter", "owner"),
+        ("instance=c1", 400, "unknown_parameter", "instance"),
+    ] {
+        let r = client
+            .get(format!("http://{addr}/admin/conversations?{q}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), status, "{q}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((v["code"].as_str(), v["field"].as_str()), (Some(code), Some(field)), "{q}: {v}");
+    }
     assert_eq!(
         get("ref=r-bob".into()).await["items"]
             .as_array()
@@ -191,13 +201,13 @@ async fn list_filters_by_instance_owner_none_and_ref_and_pages() {
         1
     );
     assert_eq!(
-        get("instance=c1".into()).await["items"]
+        get("channel_instance=c1".into()).await["items"]
             .as_array()
             .unwrap()
             .len(),
         3
     );
-    assert!(get("instance=other".into()).await["items"]
+    assert!(get("channel_instance=other".into()).await["items"]
         .as_array()
         .unwrap()
         .is_empty());

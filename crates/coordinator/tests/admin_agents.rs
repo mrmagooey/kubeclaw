@@ -72,8 +72,8 @@ async fn put_creates_then_updates_with_201_then_200() {
     assert_eq!(st, 201, "{v}");
     assert_eq!(v["name"], "researcher");
     assert_eq!(v["max_iterations"], 10);
-    assert_eq!(v["timeout_seconds"], 300);
-    assert_eq!(v["default_deadline_seconds"], 3600);
+    assert_eq!(v["timeout_secs"], 300);
+    assert_eq!(v["default_deadline_secs"], 3600);
     assert_eq!(v["modes"], "both");
     assert_eq!(v["model"], Value::Null);
     assert_eq!(v["max_output_tokens"], Value::Null);
@@ -178,10 +178,10 @@ async fn put_refuses_bad_fields_by_name() {
         ("p", "max_iterations", with("max_iterations", json!("3"))),
         ("p", "max_output_tokens", with("max_output_tokens", json!(0))),
         ("p", "max_output_tokens", with("max_output_tokens", json!(4097))),
-        ("p", "timeout_seconds", with("timeout_seconds", json!(9))),
-        ("p", "timeout_seconds", with("timeout_seconds", json!(601))),
-        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(29))),
-        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(86401))),
+        ("p", "timeout_secs", with("timeout_secs", json!(9))),
+        ("p", "timeout_secs", with("timeout_secs", json!(601))),
+        ("p", "default_deadline_secs", with("default_deadline_secs", json!(29))),
+        ("p", "default_deadline_secs", with("default_deadline_secs", json!(86401))),
         ("p", "modes", with("modes", json!("sometimes"))),
         ("p", "model", with("model", json!(5))),
         ("p", "name", with("name", json!("other"))),
@@ -207,12 +207,12 @@ async fn put_refuses_bad_fields_by_name() {
     assert_eq!(put_profile(&a, "mixed", &mixed).await.0, 201, "model-visible names are [A-Za-z0-9_-]");
     let edge = json!({
         "description": long(300), "system_prompt": long(32000), "tools": (0..127).map(|i| format!("t{i}")).chain([long(128)]).collect::<Vec<_>>(),
-        "max_iterations": 25, "max_output_tokens": 4096, "timeout_seconds": 600, "default_deadline_seconds": 86400, "modes": "background",
+        "max_iterations": 25, "max_output_tokens": 4096, "timeout_secs": 600, "default_deadline_secs": 86400, "modes": "background",
     });
     assert_eq!(put_profile(&a, "edge", &edge).await.0, 201);
     assert_eq!(put_profile(&a, &"n".repeat(61), &profile()).await.0, 201);
     let lows = json!({"description": "d", "system_prompt": "s", "tools": [], "max_iterations": 1, "max_output_tokens": 1,
-        "timeout_seconds": 10, "default_deadline_seconds": 30});
+        "timeout_secs": 10, "default_deadline_secs": 30});
     assert_eq!(put_profile(&a, "lows", &lows).await.0, 201);
     let (_, list) = get_json(&a, "/admin/agent-profiles").await;
     assert_eq!(list["items"].as_array().unwrap().len(), 5, "general + the four accepted: {list}");

@@ -779,7 +779,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
         &[
             "conversation",
             "ls",
-            "--instance",
+            "--channel-instance",
             stage.instance,
             "--ref",
             &conv,
@@ -1093,7 +1093,7 @@ fn the_operator_steps_in_between_the_messages_of_a_live_conversation() -> Result
         BUDGET,
         Duration::from_millis(500),
         || {
-            let listed = stage.op(&["approval", "list", "--user", user, "--state", "pending"])?;
+            let listed = stage.op(&["approval", "list", "--user", user, "--status", "pending"])?;
             Ok(items(&listed)?
                 .first()
                 .and_then(|a| a["id"].as_str().map(str::to_string)))

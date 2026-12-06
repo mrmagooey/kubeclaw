@@ -104,7 +104,7 @@ export default defineToolPlugin({
         const signal = context?.signal;
         const body = { profile: profile ?? "general", task };
         if (approvals) body.approvals = true;
-        if (deadline_seconds) body.deadline_seconds = deadline_seconds;
+        if (deadline_seconds) body.deadline_secs = deadline_seconds; // the tool parameter keeps its name; the API body field is `deadline_secs`
         const started = await call("POST", "/v1/agent-runs", { body, idempotencyKey: crypto.randomUUID(), signal });
         return follow(started.id, { waitForApproval: wait_for_approval !== false, signal });
       },

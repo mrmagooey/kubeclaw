@@ -2127,9 +2127,9 @@ async fn start_refusals_come_in_the_documented_order() {
             "task must be 1 to 16000 characters",
         ),
         (
-            json!({"profile": "general", "task": "t", "deadline_seconds": 5}),
-            Some("deadline_seconds"),
-            "deadline_seconds must be an integer from 30 to 86400",
+            json!({"profile": "general", "task": "t", "deadline_secs": 5}),
+            Some("deadline_secs"),
+            "deadline_secs must be an integer from 30 to 86400",
         ),
         (
             json!({"profile": "general", "task": "t", "approvals": "yes"}),
