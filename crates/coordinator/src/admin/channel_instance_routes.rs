@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -22,9 +22,11 @@ use kubeclaw_store::registry::{
 use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::manifest_error::{name_mismatch, schema_error_as};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::pagination::{Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 use crate::turn::system_prompt::system_prompt_problem;
 
 
@@ -136,10 +138,6 @@ fn check_verifier_configured(
     ))
 }
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
-
 /// Validates the PUT body against the rewritten schema (Task 11, A2) and
 /// checks the URL id matches the body's own `id`. Returns the six fields
 /// `put_channel_instance` needs -- as of risk 97 gap-closure that includes
@@ -165,7 +163,11 @@ type PutBody = (
     Option<i32>,
 );
 
-fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
+fn missing(field: &'static str) -> AdminError {
+    AdminError::bad_request("missing_field", format!("the field `{field}` is required")).with_field(field)
+}
+
+fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, AdminError> {
     // `"output": null` and `"conversation_retention_days": null` mean absent.
     let stripped;
     let is_null = |k: &str| body.get(k).is_some_and(serde_json::Value::is_null);
@@ -179,19 +181,12 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     } else {
         body
     };
-    validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
-    let body_id = body["id"]
-        .as_str()
-        .ok_or_else(|| "missing id".to_string())?;
+    validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| schema_error_as("invalid_channel_instance", &e))?;
+    let body_id = body["id"].as_str().ok_or_else(|| missing("id"))?;
     if body_id != url_id {
-        return Err(format!(
-            "URL id {url_id:?} does not match body id {body_id:?}"
-        ));
+        return Err(name_mismatch(url_id, "id", body_id));
     }
-    let type_ = body["type"]
-        .as_str()
-        .ok_or_else(|| "missing type".to_string())?
-        .to_string();
+    let type_ = body["type"].as_str().ok_or_else(|| missing("type"))?.to_string();
     // `config` is optional (migration-free: stored as `{}` when absent).
     let config = body
         .get("config")
@@ -203,7 +198,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     let oidc = body.get("oidc").cloned();
     let system_prompt = body["system_prompt"].as_str().map(str::to_string);
     if let Some(problem) = system_prompt.as_deref().and_then(system_prompt_problem) {
-        return Err(problem.to_string());
+        return Err(AdminError::bad_request("invalid_channel_instance", problem).with_field("system_prompt"));
     }
     // The schema enum guarantees one of the two known values when present.
     let group_policy = body["group_policy"]
@@ -213,7 +208,8 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     // checked here.
     let output = match body.get("output") {
         None => OutputSettings::default(),
-        Some(v) => OutputSettings::from_request(v).map_err(|e| format!("output: {e}"))?,
+        Some(v) => OutputSettings::from_request(v)
+            .map_err(|e| AdminError::bad_request("invalid_channel_instance", format!("output: {e}")).with_field("output"))?,
     };
     // Schema-checked integer in `0..=3650`; absent = NULL = the deployment default (a PUT replaces the whole instance, as for every other field).
     let conversation_retention_days = body["conversation_retention_days"].as_i64().and_then(|n| i32::try_from(n).ok());
@@ -401,8 +397,9 @@ async fn stored_with_credential(
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let (
         type_,
@@ -415,7 +412,7 @@ pub async fn put_channel_instance_route(
         group_policy,
         output,
         conversation_retention_days,
-    ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    ) = validate_put_body(&id, &body)?;
     // The system channel of the agent-run API: only an edit of the EXISTING `kubeclaw-api` with type `api` is allowed. Creating it, or
     // another instance of type `api`, is refused; a type change of the existing one is the generic 409 below.
     let reserved = if id == registry::API_CHANNEL_INSTANCE {
@@ -431,7 +428,7 @@ pub async fn put_channel_instance_route(
     }
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
-            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+            .map_err(|msg| AdminError::bad_request("invalid_oidc", msg).with_field("oidc"))?;
     }
 
     // The override must name an existing role. Checked here (not left to
@@ -441,13 +438,13 @@ pub async fn put_channel_instance_route(
         match rbac::get_role(&state.pool, role).await {
             Ok(Some(_)) => {}
             Ok(None) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
+                return Err(AdminError::bad_request(
+                    "unknown_role",
                     format!("unknown ceiling_role {role:?}: no such role"),
                 )
-                    .into())
+                .with_field("ceiling_role"))
             }
-            Err(_) => return Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+            Err(_) => return Err(AdminError::internal()),
         }
     }
 
@@ -459,7 +456,7 @@ pub async fn put_channel_instance_route(
     // (manifest is None) and is instead caught below by `is_unknown_type`.
     let manifest = registry::get_channel(&state.pool, &type_)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     if let Some(manifest) = &manifest {
         check_verifier_configured(
             &manifest.verification,
@@ -491,13 +488,11 @@ pub async fn put_channel_instance_route(
                 "admin registry put refused: channel type uses signed_webhook verification; \
                  both verification_credential and verification_namespace are required"
             );
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "channel type uses signed_webhook verification; both verification_credential \
-                 and verification_namespace are required"
-                    .to_string(),
+            return Err(AdminError::bad_request(
+                "verification_required",
+                "channel type uses signed_webhook verification; both verification_credential and verification_namespace are required",
             )
-                .into());
+            .with_field("verification_credential"));
         }
     }
 
@@ -573,16 +568,16 @@ pub async fn put_channel_instance_route(
             )
                 .into_response())
         }
-        Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err((
-            StatusCode::CONFLICT,
-            "cannot change an existing channel instance's type".to_string(),
+        Err(e) if e.downcast_ref::<TypeChanged>().is_some() => Err(AdminError::conflict(
+            "type_immutable",
+            "cannot change an existing channel instance's type",
         )
-            .into()),
-        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::UnknownChannelType) => Err((
-            StatusCode::BAD_REQUEST,
+        .with_field("type")),
+        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::UnknownChannelType) => Err(AdminError::bad_request(
+            "unknown_channel_type",
             format!("unknown channel type {type_:?}: no channel_manifest row"),
         )
-            .into()),
+        .with_field("type")),
         Err(e) if put_conflict(&e) == Some(PutInstanceConflict::VerificationCredentialInUse) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
@@ -590,21 +585,21 @@ pub async fn put_channel_instance_route(
                 "admin registry put refused: verification_credential is already bound to a \
                  different channel instance"
             );
-            Err((
-                StatusCode::CONFLICT,
-                "verification_credential is already bound to a different channel instance"
-                    .to_string(),
+            Err(AdminError::conflict(
+                "verification_credential_in_use",
+                "verification_credential is already bound to a different channel instance",
             )
-                .into())
+            .with_field("verification_credential"))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
 pub async fn get_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<ChannelInstance>, AdminError> {
     registry::get_channel_instance(&state.pool, &id)
         .await
@@ -616,9 +611,9 @@ pub async fn get_channel_instance_route(
 pub async fn list_channel_instances_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<ChannelInstance>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let instances = registry::list_channel_instances(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -635,7 +630,8 @@ pub async fn list_channel_instances_route(
 pub async fn delete_channel_instance_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
@@ -664,7 +660,7 @@ pub async fn delete_channel_instance_route(
             "in_use",
             format!("channel instance `{id}` still has schedules; cancel them first"),
         )),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into()),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -679,7 +675,8 @@ pub async fn delete_channel_instance_route(
 pub async fn rotate_channel_instance_credential_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     if id == registry::API_CHANNEL_INSTANCE {
         return Err(super::registry_routes::reserved_channel("no credential can be issued"));

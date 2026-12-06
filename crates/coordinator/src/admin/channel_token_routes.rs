@@ -19,16 +19,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::CredentialId;
 use kubeclaw_store::registry;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
+use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::validation;
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 /// ponytail: fixed ceiling, not configurable per install.
 const MAX_CHANNEL_TOKEN_ENTRIES: usize = 64;
@@ -37,6 +37,7 @@ const MAX_CHANNEL_TOKEN_ENTRIES: usize = 64;
 const MAX_PRINCIPAL_LEN: usize = 128;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MintChannelTokenRequest {
     channel_type: String,
     /// B8: omitted means "every entry in allowed_entries"; given means
@@ -97,11 +98,7 @@ pub(crate) fn mint_for_entries(
             channel_type = ?manifest.type_, unknown = ?unknown,
             "channel-token mint refused: entries unknown to the current catalog"
         );
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("entries unknown to the current catalog: {unknown:?}"),
-        )
-            .into());
+        return Err(AdminError::bad_request("invalid_entries", format!("entries unknown to the current catalog: {unknown:?}")).with_field("entries"));
     }
     let mismatched =
         validation::mode_mismatched_allowed_entries(requested, &manifest.credential_mode, catalog);
@@ -110,13 +107,9 @@ pub(crate) fn mint_for_entries(
             channel_type = ?manifest.type_, mismatched = ?mismatched,
             "channel-token mint refused: entries mismatched against credential_mode in the current catalog"
         );
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
+        return Err(AdminError::bad_request("invalid_entries", format!(
                 "entries mismatched against credential_mode in the current catalog: {mismatched:?}"
-            ),
-        )
-            .into());
+            )).with_field("entries"));
     }
     let creds: Vec<CredentialId> = requested
         .iter()
@@ -164,7 +157,8 @@ pub(crate) async fn audit_mint(
 pub async fn mint_channel_token_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: admin, .. }: Authed,
-    AdminJson(body): AdminJson<MintChannelTokenRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<MintChannelTokenRequest>,
 ) -> Result<Json<MintChannelTokenResponse>, AdminError> {
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
@@ -215,24 +209,17 @@ pub async fn mint_channel_token_route(
                 admin = %admin.0, channel_type = ?body.channel_type,
                 "admin channel-token mint refused: entries was an empty list"
             );
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "entries must not be an empty list -- omit the field entirely to mint the whole allow-list".to_string(),
-            ).into());
+            return Err(AdminError::bad_request("invalid_entries", "entries must not be an empty list -- omit the field entirely to mint the whole allow-list".to_string()).with_field("entries"));
         }
         if entries.len() > MAX_CHANNEL_TOKEN_ENTRIES {
             tracing::info!(
                 admin = %admin.0, channel_type = ?body.channel_type, entries_len = ?entries.len(),
                 "admin channel-token mint refused: entries exceeded the cap"
             );
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
+            return Err(AdminError::bad_request("invalid_entries", format!(
                     "entries: at most {MAX_CHANNEL_TOKEN_ENTRIES} allowed, got {}",
                     entries.len()
-                ),
-            )
-                .into());
+                )).with_field("entries"));
         }
         // Duplicates are rejected, not silently deduped: an operator naming
         // the same entry id twice almost certainly made a mistake, and a
@@ -245,27 +232,21 @@ pub async fn mint_channel_token_route(
                     admin = %admin.0, channel_type = ?body.channel_type, duplicate_id = ?id,
                     "admin channel-token mint refused: entries contained a duplicate id"
                 );
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("entries must not contain a duplicate id: {id:?}"),
-                )
-                    .into());
+                return Err(AdminError::bad_request("invalid_entries", format!("entries must not contain a duplicate id: {id:?}")).with_field("entries"));
             }
         }
     }
 
     let manifest = registry::get_channel(&state.pool, &body.channel_type)
         .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?
+        .map_err(|_| AdminError::internal())?
         .ok_or_else(|| {
             tracing::info!(
                 admin = %admin.0, channel_type = ?body.channel_type,
                 "admin channel-token mint refused: no such channel type"
             );
-            (
-                StatusCode::BAD_REQUEST,
-                format!("no such channel type: {:?}", body.channel_type),
-            )
+            AdminError::bad_request("unknown_channel_type", format!("no such channel type: {:?}", body.channel_type))
+                .with_field("channel_type")
         })?;
 
     // B8: entries given -> must be a non-empty subset of allowed_entries;
@@ -283,14 +264,10 @@ pub async fn mint_channel_token_route(
                     admin = %admin.0, channel_type = ?body.channel_type, outside = ?outside,
                     "admin channel-token mint refused: entries named an id outside allowed_entries"
                 );
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!(
+                return Err(AdminError::bad_request("invalid_entries", format!(
                         "entries naming an id outside {:?}'s allowed_entries: {outside:?}",
                         body.channel_type
-                    ),
-                )
-                    .into());
+                    )).with_field("entries"));
             }
             entries
         }
@@ -301,13 +278,10 @@ pub async fn mint_channel_token_route(
             admin = %admin.0, channel_type = ?body.channel_type,
             "admin channel-token mint refused: channel type has an empty allowed_entries, nothing to mint"
         );
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
+        return Err(AdminError::bad_request("no_allowed_entries", format!(
                 "channel type {:?} has an empty allowed_entries -- nothing to mint (re-PUT it with a real allow-list first)",
                 body.channel_type
-            ),
-        ).into());
+            )).with_field("channel_type"));
     }
 
     // B9: re-check the effective entry list against the CURRENT catalog -- it may have drifted since this manifest
