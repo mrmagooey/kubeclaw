@@ -25,7 +25,7 @@ pub enum Principal {
     User(PrincipalId),
 }
 
-/// The credential a caller presents to `POST /authenticate`. Doubles as the
+/// The credential a caller presents to `POST /v1/session`. Doubles as the
 /// wire type (deserialized straight from the request body) and the
 /// in-process argument to `Authenticator::authenticate` -- one type, not a
 /// DTO plus a domain type that could drift apart.
@@ -70,7 +70,7 @@ pub trait Authenticator: Send + Sync {
     async fn authenticate(&self, creds: &Credentials) -> anyhow::Result<Principal>;
 
     /// Whether this authenticator can verify an `Oidc` credential at all. `false` only when the
-    /// install has no admin OIDC verifier, which `POST /authenticate` answers with a distinct
+    /// install has no admin OIDC verifier, which `POST /v1/session` answers with a distinct
     /// `admin_oidc_disabled` (#89) instead of the bare 401. Defaults to `true` so a fake keeps its behaviour.
     fn supports_oidc(&self) -> bool {
         true

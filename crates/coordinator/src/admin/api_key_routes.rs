@@ -1,8 +1,10 @@
-//! `POST/GET /admin/users/:username/api-keys`, `GET/DELETE .../api-keys/:id` (forgejo #1).
+//! A user's own keys, `GET/POST /v1/api-keys` and `DELETE /v1/api-keys/:id`, and the operator routes for ANOTHER user's keys,
+//! `POST/GET /admin/users/:username/api-keys`, `GET/DELETE .../api-keys/:id` and `DELETE .../api-keys` (forgejo #1; API cycle C, C-01).
 //!
 //! An admin API key is a long-lived, revocable credential (`Authorization: Bearer kcak_...`) that authenticates as its
-//! owning user with exactly that user's grants. Managed by the user themself (session or key) or an `admin:users`
-//! holder. The plaintext is returned once, by create; nothing else ever returns or logs it.
+//! owning user with exactly that user's grants. The caller manages their own through `/v1/api-keys`; an `admin:users` holder manages
+//! any user's (themself included) through `/admin/users/...`, and a caller without that grant is `403` there. The plaintext is
+//! returned once, by create; nothing else ever returns or logs it.
 
 use std::sync::Arc;
 
@@ -10,7 +12,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use kubeclaw_policy::Verb;
 use kubeclaw_store::api_key::{self, ApiKeyRow, CreateOutcome};
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
@@ -19,11 +20,10 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::access::Authed;
+use super::access::{Access, AdminRoutes, Authed};
 use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
-use super::{require_admin_grant, AdminState, Credential};
+use super::{AdminState, Credential};
 
-const GRANT: &str = "admin:users";
 const MIN_EXPIRES_IN_SECS: u64 = 60;
 /// Ten years.
 const MAX_EXPIRES_IN_SECS: u64 = 10 * 365 * 24 * 3600;
@@ -35,44 +35,34 @@ struct Target {
     is_self: bool,
 }
 
-/// Authorizes the (already authenticated, by the access middleware) caller for `username`'s keys: the user themself, or an `admin:users`
-/// holder with `verb` (`Verb::Read` for the GET routes, `Verb::Admin` for create/revoke). The caller's right is
-/// decided BEFORE the target's existence is revealed (403 vs 404).
-async fn authorize(
-    state: &AdminState,
-    caller: PrincipalId,
-    username: &str,
-    verb: Verb,
-) -> Result<Target, AdminError> {
-    let target: Option<(Uuid, String)> =
-        kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, username)
-            .await
-            .map_err(|_| AdminError::internal())?;
-    let is_self = target.as_ref().is_some_and(|(id, _)| *id == caller.0);
-    if !is_self {
-        require_admin_grant(state.policy.as_ref(), caller, GRANT, verb).await?;
-    }
+/// Resolves `username` to the user whose keys a route acts on. The caller's right is already decided: the access middleware requires
+/// `admin:users` with the route's verb for every `/admin/users/:username/api-keys*` route (an operator acting on themselves included), so
+/// this runs after the grant and reveals no existence to a caller without it (403 before 404).
+async fn target_by_username(state: &AdminState, caller: PrincipalId, username: &str) -> Result<Target, AdminError> {
+    let target: Option<(Uuid, String)> = kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, username)
+        .await
+        .map_err(|_| AdminError::internal())?;
     match target {
-        Some((user_id, kind))
-            if kind == "human" && user_id != kubeclaw_store::ANONYMOUS_PRINCIPAL =>
-        {
-            Ok(Target {
-                caller,
-                user_id,
-                is_self,
-            })
+        Some((user_id, kind)) if kind == "human" && user_id != kubeclaw_store::ANONYMOUS_PRINCIPAL => {
+            Ok(Target { caller, user_id, is_self: user_id == caller.0 })
         }
         Some(_) => Err(AdminError::bad_request(
             "api_key_unsupported_user",
             "API keys can only be issued to human users",
         )
         .with_field("username")),
-        None => Err(AdminError::new(
-            StatusCode::NOT_FOUND,
-            "user_not_found",
-            "no such user",
-        )),
+        None => Err(AdminError::new(StatusCode::NOT_FOUND, "user_not_found", "no such user")),
     }
+}
+
+/// The caller as the target of their own `/v1/api-keys` routes, with their username (for the audit rows).
+async fn own_target(state: &AdminState, caller: PrincipalId) -> Result<(Target, String), AdminError> {
+    let username = kubeclaw_store::rbac::username_by_id(&state.pool, caller.0)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::unauthorized)?;
+    let t = target_by_username(state, caller, &username).await?;
+    Ok((t, username))
 }
 
 /// One audit row per mutation (`verb = 'admin'`); never the key. Resource `admin:users`, the canonical resource behind these routes
@@ -194,6 +184,19 @@ pub(crate) struct CreateResponse {
     tools: Option<Vec<String>>,
 }
 
+pub fn own_routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .get("/v1/api-keys", list_own_route, KEYS)
+        .post("/v1/api-keys", create_own_route, KEYS)
+        .delete("/v1/api-keys/:id", revoke_own_route, KEYS)
+}
+
+/// The caller's own keys: any session or non-scoped key; the handler adds the creation rules (a key cannot mint a key).
+const KEYS: Access = Access::Authenticated {
+    handler_enforced: Some("the caller's own keys only; creating needs a session"),
+};
+
+/// `POST /admin/users/:username/api-keys` (operators: `admin admin:users`; the grant is the route's access class).
 pub async fn create_api_key_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, credential }: Authed,
@@ -201,7 +204,30 @@ pub async fn create_api_key_route(
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
-    let t = authorize(&state, caller, &username, Verb::Admin).await?;
+    let t = target_by_username(&state, caller, &username).await?;
+    create_for(&state, credential, t, &username, body).await
+}
+
+/// `POST /v1/api-keys`: a key for the caller. The same rules as the operator route, with the caller as the key's user.
+pub async fn create_own_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal: caller, credential }: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<CreateRequest>,
+) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
+    let (t, username) = own_target(&state, caller).await?;
+    create_for(&state, credential, t, &username, body).await
+}
+
+/// The creation rules, shared by both routes: a session creates (a key never mints a key), an approvals key is its own user's act and
+/// never carries a tool scope, a name and expiry in range, a pending user gets none, and a key for ANOTHER user passes the escalation guard.
+async fn create_for(
+    state: &AdminState,
+    credential: Credential,
+    t: Target,
+    username: &str,
+    body: CreateRequest,
+) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
     // A leaked key must not be able to make itself persistent by minting successors.
     if matches!(credential, Credential::ApiKey { .. }) {
         return Err(AdminError::forbidden_because(
@@ -264,7 +290,7 @@ pub async fn create_api_key_route(
     // Issuing a key FOR someone else is an impersonation path like set-password: the actor must already dominate the
     // target's grants.
     if !t.is_self {
-        escalation_guard(&state, t.caller, t.user_id, &username, "create_api_key").await?;
+        escalation_guard(state, t.caller, t.user_id, username, "create_api_key").await?;
     }
     let created = match &scope {
         Some(scope) => api_key::create_scoped(&state.pool, t.user_id, name, body.expires_in_secs, scope).await,
@@ -273,7 +299,7 @@ pub async fn create_api_key_route(
     match created {
         Ok(CreateOutcome::Created { row, plaintext }) => {
             audit(
-                &state,
+                state,
                 t.caller,
                 &format!(
                     "create api key id={} user={:?} name={:?}{}",
@@ -319,7 +345,21 @@ pub async fn list_api_keys_route(
     AdminPath(username): AdminPath<String>,
     StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<KeyView>>, AdminError> {
-    let t = authorize(&state, caller, &username, Verb::Read).await?;
+    let t = target_by_username(&state, caller, &username).await?;
+    list_for(&state, t, q).await
+}
+
+/// `GET /v1/api-keys[?limit=&cursor=]`: the caller's own keys, the same page and key objects as the operator route.
+pub async fn list_own_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal: caller, .. }: Authed,
+    StrictQuery(q): StrictQuery<PageParams>,
+) -> Result<Json<Page<KeyView>>, AdminError> {
+    let (t, _) = own_target(&state, caller).await?;
+    list_for(&state, t, q).await
+}
+
+async fn list_for(state: &AdminState, t: Target, q: PageParams) -> Result<Json<Page<KeyView>>, AdminError> {
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let rows = api_key::list_page(&state.pool, t.user_id, after, page.limit + 1)
@@ -344,7 +384,7 @@ pub async fn get_api_key_route(
     AdminPath((username, id)): AdminPath<(String, Uuid)>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<KeyView>, AdminError> {
-    let t = authorize(&state, caller, &username, Verb::Read).await?;
+    let t = target_by_username(&state, caller, &username).await?;
     match api_key::get(&state.pool, t.user_id, id).await {
         Ok(Some(row)) => Ok(Json(KeyView::from(row))),
         Ok(None) => Err(key_not_found()),
@@ -359,15 +399,25 @@ pub async fn revoke_api_key_route(
     AdminPath((username, id)): AdminPath<(String, Uuid)>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
-    let t = authorize(&state, caller, &username, Verb::Admin).await?;
+    let t = target_by_username(&state, caller, &username).await?;
+    revoke_for(&state, t, &username, id).await
+}
+
+/// `DELETE /v1/api-keys/:id`: revokes one of the caller's own keys (a key of another user is `404 api_key_not_found`).
+pub async fn revoke_own_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal: caller, .. }: Authed,
+    AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<StatusCode, AdminError> {
+    let (t, username) = own_target(&state, caller).await?;
+    revoke_for(&state, t, &username, id).await
+}
+
+async fn revoke_for(state: &AdminState, t: Target, username: &str, id: Uuid) -> Result<StatusCode, AdminError> {
     match api_key::revoke(&state.pool, t.user_id, id).await {
         Ok(true) => {
-            audit(
-                &state,
-                t.caller,
-                &format!("revoke api key id={id} user={username:?}"),
-            )
-            .await;
+            audit(state, t.caller, &format!("revoke api key id={id} user={username:?}")).await;
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(key_not_found()),

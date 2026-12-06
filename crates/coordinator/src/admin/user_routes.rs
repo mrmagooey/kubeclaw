@@ -68,7 +68,7 @@ pub async fn get_user_route(
 }
 
 /// The 400 for a username or password the store refused: the typed error names which one. Fixed text, never the value.
-fn invalid_user_input(e: &anyhow::Error) -> AdminError {
+pub(super) fn invalid_user_input(e: &anyhow::Error) -> AdminError {
     match e.downcast_ref::<InvalidUserInput>().map(|i| i.field) {
         Some("password") => AdminError::bad_request(
             "invalid_password",

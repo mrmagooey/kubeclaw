@@ -1,7 +1,7 @@
 //! The one JSON error body of the admin REST surface (forgejo #22):
 //! `{"code": "<snake_case>", "message": "...", "field"?: "...",
 //! "required_permission"?: "admin:<x>", "required_verb"?: "read"|"admin"}`. Every admin handler returns an
-//! [`AdminError`] -- except `POST /authenticate`, whose failure is a
+//! [`AdminError`] -- except `POST /v1/session`, whose failure is a
 //! deliberate bare 401 (no body at all, so "unknown user" and "wrong
 //! password" cannot be told apart).
 //!

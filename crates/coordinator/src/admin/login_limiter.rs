@@ -1,4 +1,4 @@
-//! In-memory brute-force limiter for `POST /authenticate` (forgejo #2).
+//! In-memory brute-force limiter for `POST /v1/session` (forgejo #2).
 //!
 //! Two independent counters: one per attempted username, one per source IP.
 //! Each counts CONSECUTIVE failures; after `FREE_FAILURES` (5) the key is

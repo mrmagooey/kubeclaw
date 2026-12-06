@@ -192,6 +192,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `key_scope` | 403 | - | a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name |
 | `scope_not_held` | 403 | - | the grantor does not hold a scope it grants |
 | `session_required` | 403 | - | the route needs an interactive login, not an API key |
+| `wrong_password` | 403 | - | the current password given to `POST /v1/password` is not correct (counted by the login throttle) |
 | `tool_grant_required` | 403 | - | the delegate lacks a grant the approval needs |
 | `tool_not_available` | 403 | - | the tool is not available to the caller |
 | `activity_disabled` | 404 | - | the activity feature is off |
@@ -249,6 +250,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `user_erased` | 409 | - | an erased user stays a disabled tombstone |
 | `user_not_disabled` | 409 | - | the user is not disabled |
 | `user_not_pending` | 409 | - | the user is not pending |
+| `no_local_password` | 409 | - | the account has no local password to change (OIDC, service or anonymous principal) |
 | `user_pending` | 409 | - | the user is pending approval |
 | `username_taken` | 409 | - | the username exists (an erased user's tombstone keeps its name taken) |
 | `verification_credential_in_use` | 409 | - | the verification credential is bound to another instance |

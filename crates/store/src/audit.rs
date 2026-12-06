@@ -358,7 +358,7 @@ pub async fn insert_delegated_reads(pool: &PgPool, delegate: Uuid, resource: &st
     Ok(())
 }
 
-/// A failed or throttled `POST /authenticate` (forgejo #2). There is no
+/// A failed or throttled `POST /v1/session` (forgejo #2). There is no
 /// verified principal, so `principal` is NULL and the attempted username goes
 /// in `reason` (control characters replaced, cut to 64 chars) beside the
 /// source IP; `class` is `bad_credentials` or `throttled`. Never the password.
