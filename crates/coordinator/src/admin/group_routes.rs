@@ -162,7 +162,8 @@ pub async fn delete_group_route(
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such group").with_field("name")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if e.downcast_ref::<identity::GroupBoundByRoles>().is_some() => {
             let err = e.downcast_ref::<identity::GroupBoundByRoles>().unwrap();
             Err(AdminError::conflict("group_bound_by_roles", err.to_string()))
@@ -313,7 +314,8 @@ pub async fn remove_group_member_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("the user is not a member of the group")),
+        // Not a member (any more): the repeat of a remove is `204`.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");

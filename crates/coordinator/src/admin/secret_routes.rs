@@ -280,7 +280,8 @@ pub async fn delete_secret_route(
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
     else {
-        return Err(AdminError::not_found("no such secret"));
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        return Ok(StatusCode::NO_CONTENT);
     };
     // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails
     // with "unknown shared secret"; one short single-connection transaction, nothing held across the backend call below.

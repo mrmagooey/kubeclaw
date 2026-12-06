@@ -655,7 +655,8 @@ pub async fn delete_channel_instance_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such channel instance")),
+        // Repeating a delete (or deleting an id that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(AdminError::conflict(
             "in_use",
             "the channel instance still has schedules; cancel them first",

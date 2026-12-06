@@ -165,7 +165,8 @@ pub async fn delete_rule_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     if !store::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())? {
-        return Err(not_found(&name));
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        return Ok(StatusCode::NO_CONTENT);
     }
     reinstall(&state).await;
     audit(&state, principal, &name, "deleted").await;

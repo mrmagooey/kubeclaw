@@ -319,9 +319,8 @@ pub async fn delete_service_route(
             audit(&state, principal, id, "delete").await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        Err(LifecycleError::NotFound) => {
-            Err(AdminError::not_found("no such service"))
-        }
+        // Repeating a delete (the row is gone) or deleting an id that never existed: `204`.
+        Err(LifecycleError::NotFound) => Ok(StatusCode::NO_CONTENT.into_response()),
         Err(e @ LifecycleError::Backend(_)) | Err(e @ LifecycleError::Incomplete(_)) => {
             // The row is `deleting` (never minted); the reaper keeps retrying, and calling again retries too.
             tracing::warn!(admin = %principal.0, service = %id, error = %e, "admin service delete incomplete; the reaper will retry");

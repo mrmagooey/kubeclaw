@@ -112,12 +112,12 @@ pub async fn delete_conversation_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
-    let not_found = || AdminError::not_found("no such conversation").with_field("id");
+    // Repeating a delete (the conversation is gone) or deleting an id that never existed: `204`.
     let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
         .await
         .map_err(internal)?
     else {
-        return Err(not_found());
+        return Ok(StatusCode::NO_CONTENT);
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -150,7 +150,7 @@ pub async fn delete_conversation_route(
             tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, rationale_scrubbed = c.rationale_scrubbed, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }
-        None => Err(not_found()),
+        None => Ok(StatusCode::NO_CONTENT),
     }
 }
 

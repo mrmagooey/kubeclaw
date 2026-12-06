@@ -325,7 +325,8 @@ pub async fn delete_binding_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such binding")),
+        // Repeating a delete (or deleting a binding that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);

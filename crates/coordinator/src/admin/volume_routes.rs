@@ -450,7 +450,8 @@ pub async fn delete_volume_route(
             tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such volume class")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(ClassDeleteError::Referenced(by)) => Err(AdminError::conflict(
             "volume_in_use",
             format!("the class is named by {}; remove it from their volumes first", by.join(", ")),
@@ -690,13 +691,13 @@ pub async fn delete_instances_route(
     Authed { principal, .. }: Authed,
     AdminPath(name): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<serde_json::Value>, AdminError> {
+) -> Result<StatusCode, AdminError> {
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
         .map_err(|_| AdminError::internal())?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete_instances", marked = rows.len(), "admin volume instances erase");
-    Ok(Json(json!({ "erasing": rows.len() })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /admin/volumes/:name/instances/:id`: one instance -> `erasing` (`operator`); idempotent (an already erasing row is 204).
@@ -710,7 +711,8 @@ pub async fn delete_instance_route(
         .await
         .map_err(|_| AdminError::internal())?;
     let Some(row) = row.filter(|r| r.class == name) else {
-        return Err(AdminError::not_found("no such instance"));
+        // An instance that is gone (erased by the sweep) or never was: `204`, the repeat of a delete.
+        return Ok(StatusCode::NO_CONTENT);
     };
     volume::mark_erasing(&state.pool, row.id, "operator")
         .await

@@ -303,7 +303,8 @@ pub async fn delete_quota_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such quota bucket")),
+        // Repeating a delete (or deleting a bucket that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(_) => Err(AdminError::internal()),
     }
 }

@@ -72,6 +72,8 @@ pub mod pagination;
 pub(crate) mod strict;
 pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
+pub mod run_view;
+pub(crate) mod userref;
 mod quota_routes;
 mod registration_routes;
 mod registry_routes;
@@ -732,7 +734,7 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/services/:id/disable", service_routes::disable_service_route, Access::admin("admin:services"))
         .get("/admin/schedules", schedule_routes::list_schedules_route, Access::read("admin:schedules"))
         .get("/admin/schedules/:id", schedule_routes::get_schedule_route, Access::read("admin:schedules"))
-        .delete("/admin/schedules/:id", schedule_routes::cancel_schedule_route, Access::admin("admin:schedules"))
+        .post("/admin/schedules/:id/cancel", schedule_routes::cancel_schedule_route, Access::admin("admin:schedules"))
         .get("/admin/conversations", conversation_routes::list_conversations_route, Access::read("admin:conversations"))
         .get("/admin/conversations/:id", conversation_routes::get_conversation_route, Access::read("admin:conversations"))
         .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, Access::admin("admin:conversations"))
@@ -745,15 +747,16 @@ fn router_routes() -> AdminRoutes {
         .delete("/admin/agent-profiles/:name", agent_routes::delete_agent_profile_route, Access::admin("admin:agent_profiles"))
         .get("/admin/agent-runs", agent_routes::list_agent_runs_route, Access::read("admin:agent_runs"))
         .get("/admin/agent-runs/:id", agent_routes::get_agent_run_route, Access::read("admin:agent_runs"))
+        .post("/admin/agent-runs/:id/cancel", agent_routes::cancel_agent_run_route, Access::admin("admin:agent_runs"))
         .get("/admin/approvals", approval_routes::list_approvals_route, Access::read("admin:approvals"))
         .get("/admin/approvals/:id", approval_routes::get_approval_route, Access::read("admin:approvals"))
         .post("/admin/approvals/:id/deny", approval_routes::deny_approval_route, Access::admin("admin:approvals"))
         .get("/admin/tasks", task_routes::list_tasks_route, Access::read("admin:tasks"))
         .get("/admin/tasks/:id", task_routes::get_task_route, Access::read("admin:tasks"))
-        .delete("/admin/tasks/:id", task_routes::cancel_task_route, Access::admin("admin:tasks"))
+        .post("/admin/tasks/:id/cancel", task_routes::cancel_task_route, Access::admin("admin:tasks"))
         .get("/admin/turns", turn_routes::list_turns_route, Access::read("admin:turns"))
         .get("/admin/turns/:turn_id", turn_routes::get_turn_route, Access::read("admin:turns"))
-        .delete("/admin/turns/:turn_id", turn_routes::cancel_turn_route, Access::admin("admin:turns"))
+        .post("/admin/turns/:turn_id/cancel", turn_routes::cancel_turn_route, Access::admin("admin:turns"))
         .get("/admin/groups", group_routes::list_groups_route, Access::read("admin:groups"))
         .post("/admin/groups", group_routes::create_group_route, Access::admin("admin:groups"))
         .get("/admin/groups/:name", group_routes::get_group_route, Access::read("admin:groups"))
@@ -1128,7 +1131,8 @@ async fn unlink_identity_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such identity link")),
+        // Repeating an unlink (or unlinking a link that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if is_bad_request(&e) => {
             Err(invalid_identity(&e))
         }

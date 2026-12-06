@@ -1,4 +1,4 @@
-//! `GET /admin/tasks`, `GET /admin/tasks/:id` and `DELETE /admin/tasks/:id` (G5b,
+//! `GET /admin/tasks`, `GET /admin/tasks/:id` and `POST /admin/tasks/:id/cancel` (G5b,
 //! docs/specs/2026-10-06-v2-background-tasks.md §11.2). Grant kind `admin:tasks`; the bootstrap admin's
 //! `admin:*` covers it through the same generic matcher every `admin:<kind>` grant uses -- no seed code.
 //! No escalation guard: a cancel grants nothing. The list exposes OTHER principals' task descriptions and
@@ -14,7 +14,8 @@ use serde::Deserialize;
 
 use super::error::AdminError;
 use super::timefmt;
-use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::userref::UserRefs;
+use super::strict::{AdminPath, NoBody, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
@@ -36,15 +37,15 @@ pub(crate) struct ListTasksQuery {
 }
 strict_page!(ListTasksQuery);
 
-/// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained.
-fn task_json(row: &TaskRow) -> serde_json::Value {
+/// One entry of the admin views. The list never carries `result_content`; `GET :id` adds it while retained. `users` holds the owner
+/// and the cancelling user of every row of the page (one lookup).
+fn task_json(row: &TaskRow, users: &UserRefs) -> serde_json::Value {
     serde_json::json!({
         "id": row.id.0.to_string(),
         "source": row.source,
         "capability": row.capability,
         "external_id": row.external_id,
-        "user_id": row.principal.0.to_string(),
-        "username": row.username,
+        "user": users.get(row.principal.0),
         "channel_instance": row.channel_instance,
         "conversation_ref": row.conversation_ref,
         "origin_turn_id": row.origin_turn_id,
@@ -58,7 +59,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "ended_at": timefmt::value(row.ended_at),
         "delivered_at": timefmt::value(row.delivered_at),
         "group": row.group_id.map(|g| g.to_string()),
-        "cancelled_by": row.cancelled_by,
+        "cancelled_by": users.actor(row.cancelled_by.as_deref()),
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,
         "result_filtered": row.result_filtered.as_str(),
@@ -99,7 +100,8 @@ pub async fn list_tasks_route(
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id.0));
-    Ok(Json(page.map(|r| task_json(&r))))
+    let users = users_of(&state, &page.items).await?;
+    Ok(Json(page.map(|r| task_json(&r, &users))))
 }
 
 pub async fn get_task_route(
@@ -113,35 +115,45 @@ pub async fn get_task_route(
         .await
         .map_err(internal)?
         .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
-    let username: Option<String> =
-        kubeclaw_store::rbac::username_by_id(&state.pool, row.principal.0)
-            .await
-            .map_err(internal)?;
-    let mut v = task_json(&TaskRow {
-        username,
-        ..row.clone()
-    });
+    Ok(Json(full_view(&state, &row).await?))
+}
+
+/// The `GET :id` object: the list entry plus `result_content` while retained.
+async fn full_view(state: &AdminState, row: &TaskRow) -> Result<serde_json::Value, AdminError> {
+    let users = users_of(state, std::slice::from_ref(row)).await?;
+    let mut v = task_json(row, &users);
     v["result_content"] = row
         .result_content
         .clone()
         .unwrap_or(serde_json::Value::Null);
-    Ok(Json(v))
+    Ok(v)
 }
 
-/// Cancel, idempotent: a running task becomes `cancelled`; any other status is reported as it is and left
-/// alone (a pending delivery included). The audit trail is the `info` line naming the operator, the
-/// `authz_audit` row under `task:<id>` and the durable `cancelled_by = 'admin:<operator>'`.
+/// The owners and cancelling users of `rows`, in one lookup.
+async fn users_of(state: &AdminState, rows: &[TaskRow]) -> Result<UserRefs, AdminError> {
+    let mut ids = Vec::new();
+    for r in rows {
+        ids.push(r.principal.0);
+        ids.extend(r.cancelled_by.as_deref().and_then(super::userref::actor_user));
+    }
+    UserRefs::load(&state.pool, ids).await
+}
+
+/// `POST /admin/tasks/:id/cancel`: cancel, idempotent. A running task becomes `cancelled` (`200`, the task object); any other status
+/// is answered as it is and left alone (a pending delivery included). `404` for an unknown id. The audit trail is the `info` line
+/// naming the operator, the `authz_audit` row under `task:<id>` and the durable `cancelled_by = 'admin:<operator>'`.
 pub async fn cancel_task_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<uuid::Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let id = TaskId(id);
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await
         .map_err(internal)?;
-    let (status, already_finished) = match outcome {
+    let outcome_str = match outcome {
         CancelTaskOutcome::Cancelled => {
             if let Ok(Some(row)) = task::get_task(&state.pool, id).await {
                 crate::task::audit_task(
@@ -153,18 +165,20 @@ pub async fn cancel_task_route(
                 .await;
                 crate::task::report_task_settled(state.turns.activity(), &row);
             }
-            ("cancelled", false)
+            "cancelled"
         }
-        CancelTaskOutcome::AlreadyFinished(s) => (s.as_str(), true),
+        CancelTaskOutcome::AlreadyFinished(s) => s.as_str(),
         CancelTaskOutcome::NotFound => {
             return Err(AdminError::not_found(format!("no task with id `{}`", id.0)))
         }
     };
     tracing::info!(
         admin = %principal.0, kind = "task", name = %id.0, action = "cancel",
-        outcome = status, "admin task cancel"
+        outcome = outcome_str, "admin task cancel"
     );
-    Ok(Json(serde_json::json!({
-        "id": id.0.to_string(), "status": status, "already_finished": already_finished,
-    })))
+    let row = task::get_task(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
+    Ok(Json(full_view(&state, &row).await?))
 }

@@ -493,10 +493,9 @@ pub async fn delete_tool_route(
         .map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(AdminError::not_found("no such tool"))
     }
+    // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- capabilities ----------
@@ -994,10 +993,9 @@ pub async fn delete_capability_route(
     if deleted {
         state.health.forget(&name);
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(AdminError::not_found("no such capability"))
     }
+    // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- channels ----------
@@ -1292,7 +1290,8 @@ pub async fn delete_channel_route(
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such channel")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
             "in_use",
             "the channel is still used by a channel instance",

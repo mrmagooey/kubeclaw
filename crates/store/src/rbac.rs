@@ -521,6 +521,18 @@ pub async fn username_and_integration(
         .await
 }
 
+/// `SELECT id, username, integration FROM "user" WHERE id = ANY($1)`: what the user references of one page need, in ONE query
+/// (unknown ids are absent).
+pub async fn user_refs_by_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, String, bool)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, username, integration FROM "user" WHERE id = ANY($1)"#)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
 /// The admin user list: keyset on `username` (`after`, exclusive), optional exact `status`, optional half-open `created_at` window
 /// `[since, until)` (NULL for pre-upgrade rows, which a window excludes), at most `limit` rows.
 pub async fn list_users_page(

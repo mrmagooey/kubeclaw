@@ -27,7 +27,6 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind, RunResult};
 use super::error::AdminError;
 use super::strict::{self, AdminPath, NoBody, NoParams};
-use super::timefmt;
 use super::{AdminState, Credential};
 use crate::llm::direct::{parse_direct_task, DirectResult};
 use crate::turn::agent::api::{ApiRefusal, ApiStartOutcome, ApiStartRequest};
@@ -77,23 +76,14 @@ fn is_terminal(run: &ApiRun) -> bool {
 
 /// An item of the list (pub: the docs test derives the documented keys from it): the call without `arguments`, `result`, `is_error`,
 /// `truncated` and `pending_approval_id`.
-pub fn list_item(run: &ApiRun) -> Value {
-    let r = &run.row;
-    json!({
-        "id": r.id,
-        "tool": tool_and_arguments(run).0,
-        "status": r.status,
-        "created_at": timefmt::rfc3339(r.created_at),
-        "started_at": timefmt::value(r.started_at),
-        "ended_at": timefmt::value(r.ended_at),
-        "deadline_at": timefmt::value(run.deadline_at),
-        "approvals": r.approval_reachable,
-        "api_key": runs::api_key_of(run),
-    })
+pub fn list_item(run: &ApiRun, user: &Value) -> Value {
+    let mut v = super::run_view::base(run, user);
+    v.insert("tool".into(), tool_and_arguments(run).0);
+    Value::Object(v)
 }
 
-fn view(run: &ApiRun, result: Value, is_error: Value, truncated: bool, pending: Value) -> Value {
-    let mut v = list_item(run);
+fn view(run: &ApiRun, user: &Value, result: Value, is_error: Value, truncated: bool, pending: Value) -> Value {
+    let mut v = list_item(run, user);
     v["arguments"] = tool_and_arguments(run).1;
     v["pending_approval_id"] = pending;
     v["is_error"] = is_error;
@@ -103,16 +93,16 @@ fn view(run: &ApiRun, result: Value, is_error: Value, truncated: bool, pending: 
 }
 
 /// The view of a call this very request started (pub: the docs test derives the documented keys from it): `pending`, no result.
-pub fn fresh_view(run: &ApiRun) -> Value {
-    view(run, Value::Null, Value::Null, false, Value::Null)
+pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
+    view(run, user, Value::Null, Value::Null, false, Value::Null)
 }
 
 /// The full view. A call that completed carries the tool's own result and error flag; a call that ended any other way (timed out,
 /// cancelled, failed) carries the run's report as `result` with `is_error` true; a call that has not ended carries neither.
-pub(crate) fn full_view(run: &ApiRun, read: &RunResult) -> Value {
+pub(crate) fn full_view(run: &ApiRun, read: &RunResult, user: &Value) -> Value {
     let pending = json!(read.pending);
     if !is_terminal(run) {
-        return view(run, Value::Null, Value::Null, false, pending);
+        return view(run, user, Value::Null, Value::Null, false, pending);
     }
     let completed = run.row.status() == Some(RunStatus::Completed);
     match read
@@ -121,8 +111,8 @@ pub(crate) fn full_view(run: &ApiRun, read: &RunResult) -> Value {
         .and_then(DirectResult::parse)
         .filter(|_| completed)
     {
-        Some(r) => view(run, json!(r.text), json!(r.is_error), r.truncated, pending),
-        None => view(run, json!(read.text), json!(true), false, pending),
+        Some(r) => view(run, user, json!(r.text), json!(r.is_error), r.truncated, pending),
+        None => view(run, user, json!(read.text), json!(true), false, pending),
     }
 }
 
@@ -204,7 +194,8 @@ async fn start(
         .await
     {
         ApiStartOutcome::Started(run) => {
-            let mut response = runs::json_response(StatusCode::ACCEPTED, fresh_view(&run));
+            let user = runs::owner_ref(state, principal).await?;
+            let mut response = runs::json_response(StatusCode::ACCEPTED, fresh_view(&run, &user));
             if let Ok(location) = HeaderValue::from_str(&format!("{PATH_PREFIX}/{}", run.row.id)) {
                 response.headers_mut().insert(header::LOCATION, location);
             }

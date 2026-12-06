@@ -313,7 +313,8 @@ pub async fn delete_budget_route(
         .await
         .map_err(|_| AdminError::internal())?;
     if !removed {
-        return Err(AdminError::not_found("no such usage budget"));
+        // Repeating a delete (or deleting a budget that never existed: the two cannot be told apart) is `204` too.
+        return Ok(StatusCode::NO_CONTENT);
     }
     tracing::info!(
         admin = %principal.0, kind = "usage_budget", subject = ?subject, metric = metric.as_str(),
