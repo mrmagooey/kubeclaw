@@ -443,7 +443,7 @@ fn a_run_started_with_an_api_key_completes_replays_by_key_and_is_deleted() -> Re
 
     // Delete a terminal run: gone, and its key is burned.
     let deleted = env.view(&["delete", &id])?;
-    ensure!(deleted["deleted"] == true, "{deleted}");
+    ensure!(deleted["exists"] == false, "{deleted}");
     let (ok, _, err) = env.run(&env.key, &["get", &id])?;
     ensure!(
         !ok && err.contains("not found"),
@@ -514,7 +514,7 @@ fn a_slow_run_is_cancelled_and_then_deleted() -> Result<()> {
     );
 
     ensure!(
-        env.view(&["delete", &id])?["deleted"] == true,
+        env.view(&["delete", &id])?["exists"] == false,
         "delete of the cancelled run"
     );
     let (ok, _, err) = env.run(&env.key, &["get", &id])?;

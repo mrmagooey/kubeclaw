@@ -1028,7 +1028,7 @@ enum RunAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Delete a finished run and its stored data (`DELETE /v1/agent-runs/:id`); a run that has not ended is refused (cancel it first).
+    /// Delete a finished run and its stored data (`DELETE /v1/agent-runs/:id`); a run that has not ended is refused (cancel it first). Repeating it, or an id that never existed, also succeeds: the output `{"id", "exists": false}` says the run is not there now, not that this call removed it.
     Delete {
         id: uuid::Uuid,
         #[command(flatten)]
@@ -1089,7 +1089,7 @@ enum ToolCallAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Delete a finished call and its stored data (`DELETE /v1/tool-calls/:id`).
+    /// Delete a finished call and its stored data (`DELETE /v1/tool-calls/:id`). Repeating it, or an id that never existed, also succeeds: the output `{"id", "exists": false}` says the call is not there now.
     Delete {
         id: uuid::Uuid,
         #[command(flatten)]
@@ -2284,9 +2284,13 @@ fn run_get_url(base: &str, id: &uuid::Uuid, wait: u64) -> anyhow::Result<reqwest
 }
 
 /// Whether a run object says it has ended: the server's `terminal` flag (one function there decides, so a new final status needs no change
-/// here). An object without the flag is never taken for ended.
+/// here). An object without the flag falls back to its status: anything other than `pending`, `running` and `waiting` is final, so a
+/// wait can never poll forever.
 fn run_is_terminal(view: &serde_json::Value) -> bool {
-    view["terminal"].as_bool().unwrap_or(false)
+    match view["terminal"].as_bool() {
+        Some(flag) => flag,
+        None => !matches!(view["status"].as_str(), Some("pending" | "running" | "waiting")),
+    }
 }
 
 /// The next long-poll step of `run wait`: 25 seconds at most, and no more than `remaining` when a timeout applies. `None`: out of time.
@@ -3537,7 +3541,7 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
         RunAction::Delete { id, token: TokenArg { token } } => {
             let url = v1_url(base, &["agent-runs", &id.to_string()])?;
             run_request(client, reqwest::Method::DELETE, url, &token, None, None).await?;
-            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
+            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "exists": false})));
         }
     }
     Ok(())
@@ -3580,7 +3584,7 @@ async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u
         ToolCallAction::Delete { id, token: TokenArg { token } } => {
             let url = v1_url(base, &["tool-calls", &id.to_string()])?;
             run_request(client, reqwest::Method::DELETE, url, &token, None, None).await?;
-            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
+            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "exists": false})));
         }
     }
     Ok(())
@@ -8179,7 +8183,12 @@ mod tests {
         for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed", "a_future_status"] {
             assert!(run_is_terminal(&serde_json::json!({"status": s, "terminal": true})), "{s}");
         }
-        assert!(!run_is_terminal(&serde_json::json!({"status": "completed"})), "no flag, no end");
+        // Without the flag every status but the three live ones is final, so a wait never polls forever.
+        assert!(run_is_terminal(&serde_json::json!({"status": "completed"})));
+        assert!(run_is_terminal(&serde_json::json!({"status": "a_future_status"})));
+        for s in ["pending", "running", "waiting"] {
+            assert!(!run_is_terminal(&serde_json::json!({"status": s})), "{s}");
+        }
     }
 
     #[test]
