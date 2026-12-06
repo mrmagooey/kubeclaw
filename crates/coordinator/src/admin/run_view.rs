@@ -26,6 +26,18 @@ pub const COMMON_KEYS: &[&str] = &[
     "api_key",
 ];
 
+/// The keys [`agent_counters`] adds for an agent run (the tests pin the key sets of every view against these).
+pub const AGENT_KEYS: &[&str] = &[
+    "profile",
+    "iterations",
+    "tool_calls",
+    "model_calls",
+    "input_tokens",
+    "output_tokens",
+    "approval_count",
+    "is_error",
+];
+
 /// `tool_call` for a direct tool call (a run of the reserved profile), else `agent_run`.
 pub(crate) fn kind(row: &RunRow) -> &'static str {
     if row.profile == TOOL_CALL_PROFILE {

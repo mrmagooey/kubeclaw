@@ -75,7 +75,7 @@ Every non-2xx answer of the admin listener is one JSON body, whichever route, la
  "field": "ttl_secs"}
 ```
 
-`code` is a stable `snake_case` string for programs, with ONE HTTP status across the whole API (the table below is the registry); `message` is for people and never carries a value of the request. `field` names the request field, query parameter or path parameter the error is about, when one input is at fault. A `403` for a missing grant adds `required_permission` (`admin:<x>`) and `required_verb` (`read` or `admin`); `409 not_pending` adds `state`; `409 orphans_changed` adds `current`. `kubeclaw-admin` prints the `message` followed by the `code` in parentheses, and starts a `404` with `not found: `.
+`code` is a stable `snake_case` string for programs, with ONE HTTP status across the whole API (the table below is the registry); `message` is for people and never carries a value of the request. `field` names the request field, query parameter or path parameter the error is about, when one input is at fault. A `403` for a missing grant adds `required_permission` (`admin:<x>`) and `required_verb` (`read` or `admin`); `409 not_pending` adds `status`; `409 orphans_changed` adds `current`. `kubeclaw-admin` prints the `message` followed by the `code` in parentheses, and starts a `404` with `not found: `.
 
 The envelope is guaranteed at the router, below the handlers, so a route cannot escape it: an unmatched path is `404 not_found`, a method the path does not take is `405 method_not_allowed` with an `Allow` header (answered before authentication), the 30 second whole-request timeout is `408 request_timeout`, a body over the 2 MiB limit is `413 body_too_large`, a panic or any other server failure is `500 internal_error` (the panic is logged with the method and route, its payload never sent), and every extractor rejection (a malformed path parameter, query or body) is a specific `400` below. A route that builds an error body of its own is replaced too: the status is kept and the code is the net-level one for it (`403 forbidden`, `409 unexpected_conflict`, `429 rate_limited`, `502 bad_gateway`, `503 service_unavailable`, `504 gateway_timeout`; any other `4xx` keeps its status with `invalid_request`), with `Allow` and `Retry-After` kept, and the route is logged at warn; no route produces these today. `/healthz` is `text/plain` `ok` on success, the envelope on a wrong method, and on `503` the envelope plus its own keys (below). Not covered: the blob listener's plain-text `408` for a stalled upload and the gateway listener's own `/healthz` and `/readyz` answers (see the programme spec, "Not built"). **The one exception is the `401` of a failed `POST /v1/session`: it has no body at all, so that "unknown user" and "wrong password" cannot be told apart** (a login the server cannot complete, or a malformed login body, is an ordinary envelope). Every other `401` is `{"code": "unauthorized", ...}`.
 
@@ -337,7 +337,7 @@ parentheses after the message.
 | `protected_role` | `PUT /admin/roles/:name`, `DELETE /admin/roles/:name` | the role is `admin` or `schedule-invoke-*`; `DELETE` also refuses `unverified-ceiling` and `attested-ceiling` (binding or unbinding a protected role is `protected_role` too) |
 | `role_in_use` | `DELETE /admin/roles/:name` | a channel instance names the role as its `ceiling_role` |
 | `in_use` | `DELETE /admin/registry/channels/:name`, `DELETE /admin/channel-instances/:id` | an instance of the type exists; a schedule still targets the instance |
-| `not_pending` | `POST /v1/approvals/:id/decision`, `POST /admin/approvals/:id/deny` | the approval is no longer pending (body adds `state`) |
+| `not_pending` | `POST /v1/approvals/:id/decision`, `POST /admin/approvals/:id/deny` | the approval is no longer pending (body adds `status`) |
 | `arguments_mismatch` | `POST /v1/approvals/:id/decision` | `arguments_sha256` does not match (`field` `arguments_sha256`) |
 | `limit_reached` | `PUT /admin/agent-profiles/:name` | a 21st profile |
 | `too_many_rules` | `PUT /admin/tool-output-rules/:name` | the rule set is full (disabled rules count) |
@@ -395,9 +395,9 @@ The registry manifests of tools, sandboxes, capabilities and channels are docume
   ranges. `principal`, `owner`, `instance`, `state`, `from`, `to` and `created_after` are not parameters of any route
   (`400 unknown_parameter`).
 - Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`, on every route that takes one.
-- Rows about a user carry both `user_id` (UUID) and `username`. Write routes take the username.
+- A user in any role of an object is one reference, `{"id", "username", "integration"}`, under a role key (`user`, `decided_by`, `granted_by`, `delegate`, `target`, `created_by`, `cancelled_by`, `updated_by`). No reference is `null`; a user whose row cannot be read is `{"id": <id>, "username": null, "integration": false}` (the same rule on every route). The user resource itself (`/admin/users*`) carries its own `id` and `username`. A resource's own id is `id`, its lifecycle is `status`, its creation time `created_at`. Write routes take the username.
 - Every resource has an item URL with `GET`. `DELETE` never takes a body.
-- Mutations return the resource they changed.
+- Mutations return the resource they changed. **Verbs (convention 3):** `PUT /x/:name` is an idempotent full replace, `201` when it creates and `200` when it replaces; `POST /x` creates with a server id and answers `201` with the resource (a run start answers `202`: the run finishes later, see `Location`; a minted credential, `POST /admin/channel-tokens` and `POST .../service-token`, is `201`); `POST /x/:id/<action>` is a state transition and answers the resource, `200` (`202` when it completes later); cancel is always `POST .../cancel`. `DELETE` removes or revokes and answers `204`, and repeating it answers `204` again: a thing that is gone and a thing that never existed cannot be told apart where nothing is kept, so both are `204`. `404` stays only where the row is kept after the delete and an unknown id can be told (an API key, an access grant) and where the parent is missing (`DELETE /admin/volumes/:name/instances` of an unknown class). One stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone.
 
 ### No CORS: use a same-origin proxy
 
@@ -480,7 +480,7 @@ No grant. Any session or API key, including a tool-call key (the one route besid
 - `features` are the optional subsystems a client would otherwise find out by a `404` or `403`: `agent_run_api` (`KUBECLAW_AGENT_RUN_API`; while false a run start is `404 agent_run_api_disabled`), `tool_call_api` (always on), `activity` (`KUBECLAW_ACTIVITY`; while false `/v1/activity/*` is `404 activity_disabled`), `delegated_access` (always on), `local_login` (always on) and `oidc_login` (admin OIDC is configured: `KUBECLAW_ADMIN_OIDC_AUDIENCE`). A client ignores keys it does not know. Reading it is not an authorization decision and writes no audit row.
 - `version` is the coordinator's version.
 
-`kubeclaw-admin session show` prints it; `kubeclaw-admin whoami` prints its `user` as `{"user_id", "username"}`.
+`kubeclaw-admin session show` prints it; `kubeclaw-admin whoami` prints its `user` as `{"id", "username"}`.
 
 ### POST /v1/password
 
@@ -507,7 +507,7 @@ Grant `admin:users`.
 
 ### GET /admin/users
 
-Read. List of `{user_id, username, status, created_at, status_changed_at}`, ordered by username. `status` is `active`,
+Read. List of `{id, username, status, created_at, status_changed_at, integration}`, ordered by username. `status` is `active`,
 `disabled` or `pending` (an older CLI prints `pending` verbatim). `created_at` is `null` for users that pre-date
 registration policy (migration 0056 does not backfill); `status_changed_at` is the last status change. An OIDC user's
 `username` is `oidc:<issuer>:<sub>`.
@@ -674,7 +674,7 @@ Login session only; scope `usage_read`. `?user=<username>` is required (`400 mis
 
 ### GET /v1/delegated/approvals
 
-Login session only; scope `approvals_read` (a grant with `approvals_decide` covers it). `?user=<username>` narrows to one visible target, else every visible target's approvals; `?status=pending|approved|denied|expired|cancelled` (`400 invalid_status`) and `limit`/`cursor`. The owner's `GET /v1/approvals` still calls this filter `state` and the owner's objects still use the key `state` for it; the delegated list filters by `status` while its items keep the key `state` until the owner routes are renamed in a later change. Newest first; `status=pending` lists the live (registry) and the parked (stored) pending approvals, any other query reads the stored rows, both exactly as the owner route does. Each item is the approval view of the operator route (`GET /admin/approvals`) in the delegated projection: `id`, `state`, `resolution`, `tool`, `source`, `reasons`, `rewritten_by`, `turn_id`, `channel_instance`, `conversation_ref`, `created_at`, `expires_at`, `decided_at`, `rationale`, `agent_run` with its API key, `parked`, `announced`, plus `user` (a user reference: on the operator route `user` is the username string, here it is the object), `can_decide`, and `decided_by` once a delegate decided it, a user reference shown only to that delegate themself (`null` to every other delegate; the owner's and the operator's views always carry it). The item has NO `arguments_sha256` and no `arguments`, except where `can_decide` is `true`: then, and only then, it carries `arguments` and `arguments_sha256` exactly as the owner's `GET /v1/approvals/:id` shows them. `can_decide` is `true` only for a PENDING approval whose owner the caller holds `approvals_decide` on AND whose call the caller's own effective grants (user and groups, no channel ceiling) cover with `invoke` on EVERY resource the owner's call needed, as the gate recorded them on the approval: the tool (`tool:<name>`; `capability:<c>/<tool>` for a capability tool; `sandbox:<name>` for `kubeclaw/sandbox_exec`), for an agent start (`kubeclaw/run_agent`, `kubeclaw/start_agent`) also `agent:<profile>` and, when it passes attachments, `tool:kubeclaw/read_attachment`, and for any of them every declared credential (`credential:<id>`; a `network: none` sandbox has none) and every volume class (`volume:<class>`). An approval that records nothing (written before the record existed, or an agent start whose profile is not stored) is never decidable. Wildcards and the capability hierarchy are included; `can_decide` is computed on every delivery. The FIRST delivery of an approval's arguments to a given delegate writes one `authz_audit` row (principal the OWNER, verb `read`, resource `approval:<approval id>`, verdict `allow`, `via` `delegate:<delegate uuid>`, reason naming the grant id); if that row cannot be written the arguments are not delivered and `can_decide` is `false` in that answer. A caller's own approvals are not on this route (no self view). `404 not_found` (field `user`) for a username that is unknown or not visible with this scope.
+Login session only; scope `approvals_read` (a grant with `approvals_decide` covers it). `?user=<username>` narrows to one visible target, else every visible target's approvals; `?status=pending|approved|denied|expired|cancelled` (`400 invalid_status`) and `limit`/`cursor`. The filter is `status` here and on the owner's `GET /v1/approvals` and the operator's `GET /admin/approvals`, and `status` is the lifecycle key of every approval object. Newest first; `status=pending` lists the live (registry) and the parked (stored) pending approvals, any other query reads the stored rows, both exactly as the owner route does. Each item is the approval view of the operator route (`GET /admin/approvals`) in the delegated projection: `id`, `status`, `resolution`, `tool`, `source`, `reasons`, `rewritten_by`, `turn_id`, `channel_instance`, `conversation_ref`, `created_at`, `expires_at`, `decided_at`, `rationale`, `agent_run` with its API key, `parked`, `announced`, plus `user` (a user reference, as on the operator route), `can_decide`, and `decided_by` once a delegate decided it, a user reference shown only to that delegate themself (`null` to every other delegate; the owner's and the operator's views always carry it). The item has NO `arguments_sha256` and no `arguments`, except where `can_decide` is `true`: then, and only then, it carries `arguments` and `arguments_sha256` exactly as the owner's `GET /v1/approvals/:id` shows them. `can_decide` is `true` only for a PENDING approval whose owner the caller holds `approvals_decide` on AND whose call the caller's own effective grants (user and groups, no channel ceiling) cover with `invoke` on EVERY resource the owner's call needed, as the gate recorded them on the approval: the tool (`tool:<name>`; `capability:<c>/<tool>` for a capability tool; `sandbox:<name>` for `kubeclaw/sandbox_exec`), for an agent start (`kubeclaw/run_agent`, `kubeclaw/start_agent`) also `agent:<profile>` and, when it passes attachments, `tool:kubeclaw/read_attachment`, and for any of them every declared credential (`credential:<id>`; a `network: none` sandbox has none) and every volume class (`volume:<class>`). An approval that records nothing (written before the record existed, or an agent start whose profile is not stored) is never decidable. Wildcards and the capability hierarchy are included; `can_decide` is computed on every delivery. The FIRST delivery of an approval's arguments to a given delegate writes one `authz_audit` row (principal the OWNER, verb `read`, resource `approval:<approval id>`, verdict `allow`, `via` `delegate:<delegate uuid>`, reason naming the grant id); if that row cannot be written the arguments are not delivered and `can_decide` is `false` in that answer. A caller's own approvals are not on this route (no self view). `404 not_found` (field `user`) for a username that is unknown or not visible with this scope.
 
 ### GET /v1/delegated/approvals/:id
 
@@ -686,7 +686,7 @@ Login session only; scope `approvals_read`; no query parameters (any is `400 unk
 
 ### POST /v1/delegated/approvals/:id/decision
 
-Login session only; scope `approvals_decide`. Body as the owner's route: `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}` (an unknown field is `400 unknown_field`), the digest taken from the object of a delegate with `can_decide` (the decision is bound to the arguments exactly as an owner's: `409 arguments_mismatch`). Foreground and parked approvals both. Checks, in this order: `403 session_required` (before any input check: an API key that also sends an unknown parameter is `403`, not `400`); the strict input (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`, `missing_field`, `invalid_body`); the approval is loaded by id; the caller needs an active grant with `approvals_decide` on the approval's STORED owner, and an unknown id, no grant, a grant without the scope, an expired or revoked grant, a delegate turned integration user and the caller being the owner all answer the one `404 not_found` of a missing id; the caller's own effective grants must cover `invoke` on every resource the owner's call needed, as the gate recorded them on the approval (tool, capability tool or sandbox; agent profile; every credential; every volume class; an approval without the record is never delegate-decidable; see [GET /v1/delegated/approvals](#get-v1delegatedapprovals)) or the answer is `403 tool_grant_required`, for approve and deny alike (the approval is read-only to that delegate); `400 invalid_decision`; an approval that is no longer pending (also a `pending` row whose gate is gone and that is not parked, and a parked request past its deadline: `state` `expired`) is `409 not_pending` with `{"state": ...}`; the argument-delivery audit row of the (delegate, approval) pair is written before deciding (once per pair), and a decision whose row cannot be written is `500` and decides nothing; the first decider wins, the owner and the delegate included. `200` is the recorded object (as the list's, `can_decide` `false`, `resolution` `delegate`, `decided_by`), `202` as on the owner route when the gate has not acknowledged within the ack wait. **Residual windows.** A parked decision re-reads the grant inside its own UPDATE (atomic with the write). A foreground decision re-checks the grant with one query as the last step before the in-memory hand-off to the gate; a revoke landing after that check and before the hand-off (less than one database round trip) is not seen. The delegate's own tool grant is a policy lookup and is not atomic with the write on either path.
+Login session only; scope `approvals_decide`. Body as the owner's route: `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}` (an unknown field is `400 unknown_field`), the digest taken from the object of a delegate with `can_decide` (the decision is bound to the arguments exactly as an owner's: `409 arguments_mismatch`). Foreground and parked approvals both. Checks, in this order: `403 session_required` (before any input check: an API key that also sends an unknown parameter is `403`, not `400`); the strict input (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`, `missing_field`, `invalid_body`); the approval is loaded by id; the caller needs an active grant with `approvals_decide` on the approval's STORED owner, and an unknown id, no grant, a grant without the scope, an expired or revoked grant, a delegate turned integration user and the caller being the owner all answer the one `404 not_found` of a missing id; the caller's own effective grants must cover `invoke` on every resource the owner's call needed, as the gate recorded them on the approval (tool, capability tool or sandbox; agent profile; every credential; every volume class; an approval without the record is never delegate-decidable; see [GET /v1/delegated/approvals](#get-v1delegatedapprovals)) or the answer is `403 tool_grant_required`, for approve and deny alike (the approval is read-only to that delegate); `400 invalid_decision`; an approval that is no longer pending (also a `pending` row whose gate is gone and that is not parked, and a parked request past its deadline: `status` `expired`) is `409 not_pending` with `{"status": ...}`; the argument-delivery audit row of the (delegate, approval) pair is written before deciding (once per pair), and a decision whose row cannot be written is `500` and decides nothing; the first decider wins, the owner and the delegate included. `200` is the recorded object (as the list's, `can_decide` `false`, `resolution` `delegate`, `decided_by`), `202` as on the owner route when the gate has not acknowledged within the ack wait. **Residual windows.** A parked decision re-reads the grant inside its own UPDATE (atomic with the write). A foreground decision re-checks the grant with one query as the last step before the in-memory hand-off to the gate; a revoke landing after that check and before the hand-off (less than one database round trip) is not seen. The delegate's own tool grant is a policy lookup and is not atomic with the write on either path.
 
 The decision is recorded as a delegate's: `authz_audit` row on `approval:<tool>` with the OWNER as principal and `via` `delegate:<delegate uuid>`; `approval_request.resolution` `delegate` with the delegate and the grant id stored on the row; the turn or run then proceeds exactly as after an owner decision. The owner's `ApprovalResolved` frame carries `resolution` `delegate`, a parked request's resolved notice says only `... was approved (by an approver).` (no name: it may sit in a shared conversation; the owner reads `decided_by` on the approval object), and the model is told only `The user's designated approver declined this tool call.` for a deny (audit reason `delegate_denied` for a foreground deny); it is never given a name. An operator's `POST /admin/approvals/:id/deny` is unchanged and still the only thing an operator who is not a delegate can do.
 
@@ -756,7 +756,7 @@ visible to admins only.
 
 Read. Query: `channel_instance` (channel instance id), `user` (the owner's username; an unknown one is `404 not_found` naming `user`), `unowned=true`
 (conversations with **no** owner: legacy ones, and those created on schemes other than `oidc_jwt`; with `user` it is `400 conflicting_parameters`), `ref` (exact `conversation_ref`), plus
-the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at, retention_hold}`, where `owner` is a username or `null` and `retention_hold` is a boolean.
+the usual `limit` and `cursor`. Returns a page of `{id, channel_instance, ref, user, created_at, retention_hold}`, where `user` is the owner as a user reference or `null` (unowned) and `retention_hold` is a boolean.
 `kubeclaw-admin conversation ls [--channel-instance ID] [--user USER | --unowned] [--ref REF]`.
 
 ### GET /admin/conversations/:id
@@ -768,12 +768,12 @@ not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get 
 
 Admin. `204` once the conversation is erased (the same erase as `ChannelService.DeleteConversation`: messages, summaries, attachment
 links, unreferenced blobs, conversation-derived task and schedule text), after cancelling its running and queued turns.
-`400 invalid_id` (field `id`) if the id is not a UUID; `404 not_found` for an unknown id; `409 conversation_busy` if the turn slot
+`400 invalid_id` (field `id`) if the id is not a UUID; `204` again for an id that is gone or never existed; `409 conversation_busy` if the turn slot
 cannot be taken in 10 seconds (retry). `kubeclaw-admin conversation rm <id>`.
 
 ### PUT /admin/conversations/:id/owner
 
-Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** to that user; `204`. It is never a transfer:
+Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** to that user; `200` with the conversation object (`user` is the new owner). It is never a transfer:
 `409 conversation_already_owned` if the conversation already has an owner. `404 not_found` for an unknown conversation or username.
 `422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
 an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversation's channel instance does not verify with
@@ -781,7 +781,7 @@ an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversati
 
 ### PUT /admin/conversations/:id/hold
 
-Admin (`admin:conversations`). Body `{"hold": true}` or `{"hold": false}` (any other key is refused); `200` `{"id", "retention_hold"}`. A held
+Admin (`admin:conversations`). Body `{"hold": true}` or `{"hold": false}` (any other key is refused); `200` with the conversation object (as `GET /admin/conversations/:id`). A held
 conversation is never erased by conversation retention; manual erase, `DeleteConversation` and user erase ignore the hold. Idempotent: only a
 change writes an audit row (resource `conversation:<id>`, verb `admin`, `via` `admin`, reason `retention_hold false -> true`).
 `400 invalid_id` (field `id`) for an id that is not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation hold <id>` and
@@ -858,7 +858,7 @@ Grant `admin:users`. An identity links a `(provider, subject)` pair, such as a c
 
 ### GET /admin/identities
 
-Read. List of identity rows (`provider`, `subject`, `user_id`, `username`, `needs_relink`, ...), ordered by
+Read. List of identity rows (`user` (a user reference), `provider`, `subject`, `fingerprint_pinned`, `needs_relink`), ordered by
 `(provider, subject)`. Filters: `needs_relink=true|false`, `channel_instance=<channel instance id>`. All rows are listed
 unless filtered. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
@@ -875,7 +875,7 @@ Read. One identity row, or `404`.
 
 ### DELETE /admin/identities/:provider/:subject
 
-Admin. Unlinks. `204`; `404` when not linked; `403 escalation_refused` as for linking.
+Admin. Unlinks. `204`, and `204` again when it is not linked; `403 escalation_refused` as for linking.
 
 ### POST /admin/identities/clear-relink
 
@@ -902,7 +902,7 @@ Grant `admin:tools`, read. The manifest, or `404`. `requires_approval` and `para
 
 ### DELETE /admin/registry/tools/:name
 
-Grant `admin:tools`, admin. `204`.
+Grant `admin:tools`, admin. `204`. Repeating it, or deleting a name that never existed, is `204` too.
 
 ### GET /admin/registry/capabilities
 
@@ -971,7 +971,7 @@ The workload gateway's `/mcp` `tools/call` adds two refusals (both `403`, `permi
 
 ### DELETE /admin/registry/capabilities/:name
 
-Grant `admin:capabilities`, admin. `204`.
+Grant `admin:capabilities`, admin. `204`. Repeating it, or deleting a name that never existed, is `204` too. The service principal is retired first, so a repeat still retires.
 
 ### GET /admin/registry/channels
 
@@ -990,7 +990,7 @@ Grant `admin:channels`, read. The manifest, or `404`.
 
 ### DELETE /admin/registry/channels/:name
 
-Grant `admin:channels`, admin. `204`; `409 in_use` while an instance of the type exists.
+Grant `admin:channels`, admin. `204` (repeatable); `409 in_use` while an instance of the type exists.
 
 ## Sandboxes
 
@@ -1016,7 +1016,7 @@ Grant `admin:sandboxes`, read. The sandbox, or `404`.
 
 ### DELETE /admin/sandboxes/:name
 
-Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox before the delete has its next call refused (`no such sandbox`).
+Grant `admin:sandboxes`, admin. `204`. Repeating it, or deleting a name that never existed, is `204` too. A turn that listed the sandbox before the delete has its next call refused (`no such sandbox`).
 
 An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
 
@@ -1041,7 +1041,7 @@ Body fields and limits, as the server enforces them: `name` 1 to 64 characters f
 
 ### DELETE /admin/tool-output-rules/:name
 
-Grant `admin:tool_output_rules`, admin. `204`, or `404` `not_found`. DELETE always works: it is the way back when the stored set cannot be edited (see "Rule set size" below).
+Grant `admin:tool_output_rules`, admin. `204`. Repeating it, or deleting a name that never existed, is `204` too. DELETE always works: it is the way back when the stored set cannot be edited (see "Rule set size" below).
 
 ### What a rule does
 
@@ -1073,19 +1073,19 @@ Grant `admin:volumes`, read. The class, or `404`.
 
 ### DELETE /admin/volumes/:name
 
-Grant `admin:volumes`, admin. `204`, or `404`. `409` `volume_in_use` while a tool or sandbox manifest names the class, and `409` `volume_has_instances` while any instance row exists (erase them first; a row stays until its PVC is gone).
+Grant `admin:volumes`, admin. `204`. Repeating it, or deleting a name that never existed, is `204` too. `409` `volume_in_use` while a tool or sandbox manifest names the class, and `409` `volume_has_instances` while any instance row exists (erase them first; a row stays until its PVC is gone).
 
 ### GET /admin/volumes/:name/instances
 
-Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `principal`, `conversation_id`, `pvc_name`, `size_mib`, `state` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `user` (a user reference), `conversation_id`, `pvc_name`, `size_mib`, `status` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### DELETE /admin/volumes/:name/instances
 
-Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`); the coordinator deletes the PVCs. `200` with `{"erasing": <n>}`, or `404`.
+Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`); the coordinator deletes the PVCs. `204` (repeatable), or `404` for an unknown class.
 
 ### DELETE /admin/volumes/:name/instances/:id
 
-Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing), `404` when the class or instance does not exist, `400` for an id that is not a UUID.
+Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing, gone, or never existed under that class), `400` for an id that is not a UUID.
 
 ### GET /admin/volumes/orphans
 
@@ -1169,7 +1169,7 @@ Read. The instance, or `404`.
 
 ### DELETE /admin/channel-instances/:id
 
-Admin. `204`; `409 in_use` while a schedule still targets it (cancel the schedules first); `404` when absent. A live session of the instance is ended.
+Admin. `204` (repeatable); `409 in_use` while a schedule still targets it (cancel the schedules first). A live session of the instance is ended.
 
 ### POST /admin/channel-instances/:id/credential
 
@@ -1196,13 +1196,13 @@ Grant `admin:roles`, read. The role, or `404`.
 
 ### DELETE /admin/roles/:name
 
-Grant `admin:roles`, admin. `204`; same dominance guard as `PUT`; protected roles are refused.
+Grant `admin:roles`, admin. `204` (repeatable); same dominance guard as `PUT`; protected roles are refused.
 
 ### POST /admin/bindings
 
 Grant `admin:roles`, admin. Body `{"role": "...", "subject_kind": "user|group|channel_instance", "subject": "..."}`
 where `subject` is a username, a group name or a channel instance id. `201` with the binding
-`{role, subject_kind, subject, user_id?}` and, for a channel instance whose trust cap narrows the role, `warnings`
+`{role, subject_kind, subject, user}` (`user` is the bound user as a reference, `null` unless `subject_kind` is `user`) and, for a channel instance whose trust cap narrows the role, `warnings`
 and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
 
 ### GET /admin/bindings
@@ -1232,7 +1232,7 @@ Grant `admin:groups`, read. The group, or `404`.
 
 ### DELETE /admin/groups/:name
 
-Grant `admin:groups`, admin. `204`; `409` while a role is bound to it (the message names the roles).
+Grant `admin:groups`, admin. `204` (repeatable); `409` while a role is bound to it (the message names the roles).
 
 ### GET /admin/groups/:name/members
 
@@ -1245,7 +1245,7 @@ an unknown group or user; `403 escalation_refused` unless the caller dominates e
 
 ### DELETE /admin/groups/:name/members/:username
 
-Grant `admin:groups`, admin. Removes the local membership. `204`; `404` when not a member; `409` when the only
+Grant `admin:groups`, admin. Removes the local membership. `204`, and `204` again when not a member; `409` when the only
 membership is IdP-sourced (the message names the issuer); same dominance guard as `PUT`.
 
 ### GET /admin/quota
@@ -1311,7 +1311,7 @@ token. A legacy capability gets `{"token": "..."}`; a `workload` capability gets
 
 Grant `admin:secrets`, read. Metadata only, never a value: shared secrets (`kind: "shared"`, with `name`,
 `updated_at`, `updated_by`, and the external pointer if any) first, then one entry per user who holds per-user keys
-(`kind: "per_user"`, `user_id`, `username`, `count`).
+(`kind: "per_user"`, `user` (a user reference), `count`).
 
 The two kinds have different fields (a per-user entry has no `name`), so **branch on `kind`** rather than on which
 fields are present. The optional query parameter `kind=shared` or `kind=per_user` keeps only that kind (no `kind`
@@ -1339,12 +1339,12 @@ secret_store_unavailable` when the store is unreachable. The value is never retu
 
 ### DELETE /admin/secrets/:name
 
-Grant `admin:secrets`, admin. `204`. `404` unknown; `409 secret_referenced` while a service references the secret; `409 backend_read_only`; `409 raced_with_service` (see [409 conflict codes](#409-conflict-codes)).
+Grant `admin:secrets`, admin. `204`, repeatable (a name that is gone is `204`); `409 secret_referenced` while a service references the secret; `409 backend_read_only`; `409 raced_with_service` (see [409 conflict codes](#409-conflict-codes)).
 
 ### GET /admin/services
 
 Grant `admin:services`, read. List of services. Filters: `user=<username>` or `operator=true` (not both),
-`status=pending|active|disabled|rejected`. Each row has `id`, `name`, `username`, `user_id`, `scope`, `url`,
+`status=pending|active|disabled|rejected`. Each row has `id`, `name`, `user` (the owner as a user reference, `null` for an operator service), `scope`, `url`,
 `status`, `shared_secret`, `keys` (count of user keys), `created_by`, `created_at`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### POST /admin/services
@@ -1360,7 +1360,7 @@ Grant `admin:services`, read. The service, or `404`.
 
 ### DELETE /admin/services/:id
 
-Grant `admin:services`, admin. `204` when deleted; `202 {"status": "deleting"}` when a backend failure left it for
+Grant `admin:services`, admin. `204` when deleted (and again when it is gone); `202 {"status": "deleting"}` when a backend failure left it for
 the reaper to retry (calling again also retries); `404` unknown.
 
 ### POST /admin/services/:id/approve
@@ -1381,12 +1381,12 @@ Cancels are soft and idempotent, and are recorded in the audit log with the oper
 
 ### GET /admin/schedules
 
-Grant `admin:schedules`, read. A page of schedules, newest first, each `{id, user_id, username, channel_instance, conversation_ref, trigger, next_fire_at, payload, status, failed_reason, pending_delivery, created_at, cancelled_at, cancelled_by}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:schedules`, read. A page of schedules, newest first, each `{id, user, channel_instance, conversation_ref, trigger, next_fire_at, payload, status, failed_reason, pending_delivery, created_at, cancelled_at, cancelled_by}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | UUID | the schedule |
-| `user_id`, `username` | UUID, string | the owner |
+| `user` | user reference | the owner |
 | `channel_instance`, `conversation_ref` | string | where the schedule's turns are delivered |
 | `trigger` | object | `{"cron": "<expression>"}` or `{"at": "<RFC 3339>"}` (a one-shot) |
 | `next_fire_at` | RFC 3339 or `null` | the next firing; `null` for a one-shot that has fired |
@@ -1395,7 +1395,7 @@ Grant `admin:schedules`, read. A page of schedules, newest first, each `{id, use
 | `failed_reason` | string or `null` | why a firing was refused (for example a revoked grant); the schedule never fires again |
 | `pending_delivery` | boolean | a firing's result is waiting to be delivered (at most one per schedule) |
 | `created_at`, `cancelled_at` | RFC 3339, the latter `null` unless cancelled | |
-| `cancelled_by` | string or `null` | who cancelled it: `admin:<operator id>` for an operator, `tool:<user id>` for the owner's model, `system:conversation_deleted` when the conversation the schedule belonged to was deleted or erased (only a schedule not already cancelled takes it). These are the only writers |
+| `cancelled_by` | user reference or `null` | the user who cancelled it: the operator, or the owner through their model; `null` when it is not cancelled or the system did it (`system:conversation_deleted` when its conversation was deleted or erased: only a schedule not already cancelled takes it) |
 
 Filters: `user=<username>` (`404` when unknown), `include_cancelled=true`.
 
@@ -1403,10 +1403,9 @@ Filters: `user=<username>` (`404` when unknown), `include_cancelled=true`.
 
 Grant `admin:schedules`, read. One schedule (cancelled ones included). `400` for a non-UUID id; `404`.
 
-### DELETE /admin/schedules/:id
+### POST /admin/schedules/:id/cancel
 
-Grant `admin:schedules`, admin. Cancels the schedule. `200 {"id", "status": "cancelled", "already_cancelled": <bool>}`
-(`already_cancelled` is `true` when it was cancelled before; the call is idempotent); `400` for a non-UUID id; `404`.
+Grant `admin:schedules`, admin. Cancels the schedule (a soft cancel: the row stays, there is no hard delete) and answers `200` with the schedule object (as `GET /admin/schedules/:id`). Cancelling a schedule that is already cancelled answers the same object, unchanged, `200`. `400` for a non-UUID id; `404`. Replaces `DELETE /admin/schedules/:id`, which meant "cancel" and is gone.
 
 ### GET /admin/tasks
 
@@ -1416,9 +1415,9 @@ Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filte
 
 Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key and `result_pruned_at`: once `KUBECLAW_RETENTION_TASK_RESULT_DAYS` has cleared a result, `result_content` is absent and `result_pruned_at` is set, while `result_preview` and the rest of the row remain. Both views carry `result_filtered` (`none`, `redacted` or `withheld`): whether a [tool output rule](#tool-output-rules) changed the result when it was stored. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
-### DELETE /admin/tasks/:id
+### POST /admin/tasks/:id/cancel
 
-Grant `admin:tasks`, admin. Cancels a running task; any other status is reported unchanged.
+Grant `admin:tasks`, admin. Cancels a running task and answers `200` with the task object (as `GET /admin/tasks/:id`). A task in any other status is answered as it is, unchanged, `200`. `400` for a non-UUID id; `404`. Replaces `DELETE /admin/tasks/:id`, which meant "cancel" and is gone.
 
 ### GET /admin/turns
 
@@ -1426,11 +1425,11 @@ Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user
 
 ### GET /admin/turns/:turn_id
 
-Grant `admin:turns`, read. One live turn; `404` when unknown or already ended.
+Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_ref, user, status, created_at, started_at, cancelling}`: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued; `404` when unknown or already ended.
 
-### DELETE /admin/turns/:turn_id
+### POST /admin/turns/:turn_id/cancel
 
-Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `404` for an unknown or ending turn.
+Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `202` with the turn object (`cancelling: true`): the turn ends within moments; `200` with the object when a cancellation is already under way. `404` for an unknown or ending turn (turns are live objects: an ended turn is no longer readable). Replaces `DELETE /admin/turns/:turn_id`, which meant "cancel" and is gone.
 
 ## User approvals
 
@@ -1446,9 +1445,9 @@ exactly the principal whose turn raised it.
 - **Audit.** A decision made here writes an `authz_audit` row (resource `approval:<tool>`) with `via` `api`.
 - **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
   these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
-- **Object.** `{id, state, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by}` (`decided_by` is the delegate field) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner is never part of the user object; the operator views add `user`.
+- **Object.** `{id, status, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by}` (`decided_by` is the delegate that decided it, as a user reference) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner's own view carries no `user`; the operator and delegated views add `user`, the owner as a user reference. `status` is the lifecycle key (it was `state`); the channel protocol's `Approval.state` is unchanged.
   `agent_run` is `null` for a call of the turn itself, else `{id, profile, mode}` of the subagent run the request was raised inside (`mode` is `foreground` or `background`; `null` again once the run row is erased). When that run is an API run or a direct tool call that was started with an API key, the object also carries `api_key`: `{id, name}` of that key (the name as it was at the start; never the key), so the person deciding sees which key asked; the member is absent otherwise. `parked` is `true` for a request that a background run parked (set when the run parks and never cleared: while the run is `waiting` on it the request is durable, survives a coordinator restart and is decided from the stored row, and after the run resumes it stays `true` on the decided or expired row), `false` for every foreground request. `announced` is `true` once the request's notice (carrying the code for `/deny`) was delivered in the run's conversation (`KUBECLAW_PARKED_APPROVAL_NOTICES`); it is always `false` for a foreground request, and the code is never part of any view. `decided_by` is `{id, username}` of the delegate who decided the request when `resolution` is `delegate` (see [Delegated access](#delegated-access)), else `null`; it is `null` too once that user's erase cleared it, and the resolution then stays `delegate`.
-  `state` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`, `delegate`,
+  `status` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`, `delegate`,
   `timeout`, `turn_cancelled`, `record_failed` or `coordinator_restart`. For a command-template (exec) tool `arguments` is the object `{args, command, stdin_sha256}` (see the registry tool manifest). `arguments` appear only on
   the single-approval route and only while the approval is pending.
 - **`rationale`.** Always present: a string, or `null` when the model gave none (or the call has no model behind it). It is
@@ -1459,7 +1458,7 @@ exactly the principal whose turn raised it.
   the list, the detail, the decision response, the `snapshot`, `approval.created` and `approval.resolved` events, and stays on a
   resolved approval.
 - **Code summary.** `401` credentials; `403 approvals_key_required`; `404 not_found` (identical for a missing id and
-  another user's id); `409 not_pending` (body adds `state`); `409 arguments_mismatch`; `429 too_many_streams`;
+  another user's id); `409 not_pending` (body adds `status`); `409 arguments_mismatch`; `429 too_many_streams`;
   `400 invalid_body` / `invalid_decision` (a `decision` other than `approve` or `deny`) / `invalid_status` (a `status` filter that is not one of the five lifecycle values, on the user and the admin list alike) / `unknown_parameter` / `unknown_field` / `invalid_limit` / `invalid_cursor`.
 
 Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timestamps are RFC 3339 UTC,
@@ -1467,7 +1466,7 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
 `KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, default 120 s):
 
 ```json
-{"id": "6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11", "state": "pending", "resolution": null,
+{"id": "6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11", "status": "pending", "resolution": null,
  "tool": "files__delete", "source": {"kind": "capability", "capability": "files"},
  "reasons": [{"kind": "approval_tools"},
              {"kind": "guard_ask", "guard": "policy-guard", "message": "deletes data"}],
@@ -1513,8 +1512,8 @@ to the arguments the user saw; fetch it with the object. Answers:
 - `202` the still-pending object, when no outcome is recorded within 5 seconds. The decision is not lost: read the
   approval again or watch the event stream. This 5 second ack wait is separate from, and shorter than, the 30 second
   whole-request timeout every admin route has.
-- `409 not_pending` with `{"state": ...}`: the approval has expired or resolved, a decision on it is already in progress
-  (`state` `pending`), or its turn was cancelled (`state` `cancelled`).
+- `409 not_pending` with `{"status": ...}`: the approval has expired or resolved, a decision on it is already in progress
+  (`status` `pending`), or its turn was cancelled (`status` `cancelled`).
 - `409 arguments_mismatch`: the digest does not match; the approval stays pending.
 - `404 not_found`; `400 invalid_decision` for a decision other than `approve` or `deny`, `400 invalid_body` for an unparseable body.
 
@@ -1537,12 +1536,12 @@ A stream looks like this on the wire (`data` is one line of JSON):
 
 ```
 event: snapshot
-data: {"items":[{"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"pending", ...}]}
+data: {"items":[{"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","status":"pending", ...}]}
 
 : keepalive
 
 event: approval.resolved
-data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"approved","resolution":"api", ...}
+data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","status":"approved","resolution":"api", ...}
 ```
 
 ## Activity
@@ -1579,8 +1578,8 @@ is the message store and `authz_audit`.
 `?conversation=<uuid>&limit=<1..100>` (default 50). Answers `{"epoch", "items": [summary...]}`: the caller's visible entries, live turns first, then by `started_at` descending. `conversation` filters by the
 conversation id. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..100), `400 unknown_parameter` (an unknown parameter) or `invalid_<name>` (a malformed one).
 
-The summary: `turn_id`, `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
-`conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `owner` (username or null), `model`, `state` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
+The summary: `id` (the turn id), `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
+`conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `user` (the owner as a user reference), `model`, `status` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
 `model_calls`, `input_tokens`, `output_tokens`, `context_window_tokens`, `last_input_tokens`, `open_tools` (started, not finished), `pending_approvals`, `dropped` and `level` (the reader's level, `status` or
 `detail`). It is recomputed from the entry on every read.
 
@@ -1607,7 +1606,7 @@ apart from the approvals streams).
    authentication failure (a revoked or expired session, `401` or `403`) ends the stream, with `session_expired {}`; any other error (a database or grant lookup failure) is logged and the stream keeps the
    previous levels.
 
-An event is a JSON object: `id`, `turn_id`, `at` (RFC 3339, milliseconds, UTC), `kind`, `run_id` (the subagent run it belongs to, else absent) and the kind's fields. `[detail]` marks fields present only at
+An event is a JSON object: `id`, `turn_id` (the turn it belongs to), `at` (RFC 3339, milliseconds, UTC), `kind`, `run_id` (the subagent run it belongs to, else absent) and the kind's fields. `[detail]` marks fields present only at
 `detail`.
 
 | kind | fields |
@@ -1619,7 +1618,7 @@ An event is a JSON object: `id`, `turn_id`, `at` (RFC 3339, milliseconds, UTC), 
 | `tool.started` | `call_id`, `call_index` (null inside a run), `tool`; [detail] `rationale`, `arguments_json`, `arguments_truncated` |
 | `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null), `refused_by` (`guard`, `policy`, `approval` or null), `filtered` (`none`, `redacted` or `withheld`), whether a [tool output rule](#tool-output-rules) changed the result (a status field, shown at both levels, with no rule name, count or content); [detail] `result_text`, `result_truncated` |
 | `approval.pending` | `tool`, `expires_at`, `parked`; `approval_id` for the owner only |
-| `approval.resolved` | `tool`, `state`, `resolution`; `approval_id` for the owner only |
+| `approval.resolved` | `tool`, `status`, `resolution`; `approval_id` for the owner only |
 | `run.started` | `run` (`id`, `profile`, `mode`), `parent_run_id` |
 | `run.ended` | `status` (`completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled`, `failed`, `waiting`), `model_calls`, `tool_calls`, `input_tokens`, `output_tokens` |
 | `task.started` | `task_id`, `source` (`capability`, `job`, `agent`), `tool` |
@@ -1658,7 +1657,7 @@ Read on `admin:approvals`. One approval view, or `404 not_found`. `kubeclaw-admi
 Admin on `admin:approvals`. Declines a pending approval. The model sees `An operator declined this tool call.` (failure
 code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
 `operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (or `202` if no outcome is recorded
-within 5 seconds), `409 not_pending` with `state`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
+within 5 seconds), `409 not_pending` with `status`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
 
 ## Agent runs API
 
@@ -1667,7 +1666,7 @@ Routes under `/v1/agent-runs` let a user start a background subagent run and fol
 - **Credentials.** The user's own session token or any API key of that user (an `approvals: true` key is a full key, so it works here too). A missing or unknown credential and the anonymous principal are `401`; there is no admin variant.
 - **Authorization.** Only a start is authorized: `invoke api:agent_runs` and `invoke agent:<profile>`, both under the channel instance `kubeclaw-api`, so a start needs the user's own grants AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role` (see INSTALL, "The agent runs API"). A start without any of the three is `403 api_not_permitted` and writes an audit row with `via` `api`. Reading, cancelling and deleting need only authentication and ownership.
 - **One answer for foreign ids.** An id that does not exist, another user's run, a run started by chat or a capability, and a run of another channel are one `404 not_found`.
-- **Object.** `{id, profile, status, created_at, started_at, ended_at, deadline_at, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_reachable, pending_approval_id, task, is_error, api_key, result, result_source}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)): `pending`, `running` and `waiting` are not terminal. `approvals` is how many times the run parked. `approval_reachable` is `true` for a run started with `approvals: true`. `pending_approval_id` names the approval a `waiting` run is parked on (the id only, never the arguments; decide it on [`/v1/approvals`](#user-approvals)). `task` is the text the run was started with. `is_error` is `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed`. `result` is `null` until the run ends; then it is the report text (the text blocks of the run's task result, the framing header line removed, at most 16000 characters, already filtered by the tool output rules) with `result_source` `"task"`, or, when that text is gone (task-result retention cleared it) or was never written (a run cancelled, timed out or failed before it reported), the run's preview (at most 2000 characters) with `result_source` `"preview"`, or `null` and `null` when there is nothing. Files and links the run produced are not returned.
+- **Object.** `{id, kind, user, profile, status, terminal, created_at, started_at, ended_at, deadline_at, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_count, pending_approval_id, task, is_error, api_key, result, result_source}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)): `pending`, `running` and `waiting` are not terminal. `kind` is `agent_run`; `user` is the caller as a user reference; `terminal` is `true` for every final status (a client waits on it, not on a list of statuses). `approvals` is `true` for a run started with `approvals: true` (it may park on approvals); `approval_count` is how many times it parked. `pending_approval_id` names the approval a `waiting` run is parked on (the id only, never the arguments; decide it on [`/v1/approvals`](#user-approvals)). `task` is the text the run was started with. `is_error` is `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed`. `result` is `null` until the run ends; then it is the report text (the text blocks of the run's task result, the framing header line removed, at most 16000 characters, already filtered by the tool output rules) with `result_source` `"task"`, or, when that text is gone (task-result retention cleared it) or was never written (a run cancelled, timed out or failed before it reported), the run's preview (at most 2000 characters) with `result_source` `"preview"`, or `null` and `null` when there is nothing. Files and links the run produced are not returned.
 - **Headers.** Every response carries `Cache-Control: no-store`.
 - **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
@@ -1685,7 +1684,7 @@ The same path on the workload gateway is a different route on a different listen
 
 ### GET /v1/agent-runs
 
-The caller's API runs, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every list). Filters: `status` (a run status, else `400 invalid_status`) and `profile`; an unknown parameter is `400 unknown_parameter`. An item is the run object without `task`, `result`, `result_source`, `pending_approval_id` and `approvals`.
+The caller's API runs, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every list). Filters: `status` (a run status, else `400 invalid_status`) and `profile`; an unknown parameter is `400 unknown_parameter`. An item is the run object without `task`, `result`, `result_source` and `pending_approval_id`.
 
 ### GET /v1/agent-runs/:id
 
@@ -1693,11 +1692,11 @@ The run object. `404 not_found` for an id that is not a UUID, as for any id that
 
 ### POST /v1/agent-runs/:id/cancel
 
-Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `task:<id>`, `task cancelled via api`). `202` with the object when this call cancelled it (the status may still read `running` or `waiting`: the run ends within seconds, poll or `wait`); `200` with the object when the task had already ended (idempotent); `404` as above.
+Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `task:<id>`, `task cancelled via api`). `202` with the object when this call cancelled it (the status may still read `running` or `waiting`: the run ends within seconds, poll or `wait`); `200` with the object when the task had already ended (idempotent); `204` for an id that is gone, as above.
 
 ### DELETE /v1/agent-runs/:id
 
-Deletes a run that has ended, with its conversation and stored data; `204`. A run that has not ended is `409 run_not_terminal` (`cancel the run first`); `409 conversation_busy` when the run's turn slot could not be taken in time (retry). The deletion writes one audit row (`conversation:<uuid>`, `via` `api`). The run's `Idempotency-Key` is burned. `404` as above, and for a run deleted meanwhile.
+Deletes a run that has ended, with its conversation and stored data; `204`, and `204` again once it is gone (an id that is not the caller's answers the same, so it tells nothing). A run that has not ended is `409 run_not_terminal` (`cancel the run first`); `409 conversation_busy` when the run's turn slot could not be taken in time (retry). The deletion writes one audit row (`conversation:<uuid>`, `via` `api`). The run's `Idempotency-Key` is burned. `404` as above, and for a run deleted meanwhile.
 
 ## Tool calls API
 
@@ -1706,7 +1705,7 @@ Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments,
 - **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes and `GET /v1/session`, and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
 - **Authorization.** Only a start is authorized: `invoke api:tool_calls` under the channel instance `kubeclaw-api` (the user's own grant AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role`, as for `api:agent_runs`; neither permission includes the other), else `403 api_not_permitted` with an audit row (`via` `api`). The tool itself must be one the user could be offered in an API run: granted to the user and inside the ceiling, a **foreground registry tool** (not a built-in, a capability tool, the sandbox tool or a background tool), and not approval-gated unless the start said `approvals: true`. Anything else is one answer, `403 tool_not_available` (`tool not available`), which writes and spends nothing.
 - **One answer for foreign ids.** An id that does not exist, another user's call and an agent run's id are one `404 not_found` (and a tool call's id is a `404` on `/v1/agent-runs`).
-- **Object.** `{id, tool, arguments, status, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `approvals` is whether the start asked for approvals. `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
+- **Object.** `{id, kind, user, tool, arguments, status, terminal, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `kind` is `tool_call`; `terminal` is as on a run; `approvals` is whether the start asked for approvals (a call parks at most once, so there is no count). `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
 - **Limits.** `tool` and `arguments` together are at most 16000 characters. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, and it is listed under [GET /admin/agent-runs](#get-adminagent-runs) with profile `kubeclaw-tool-call`. It makes no model request and records no tokens, but a usage budget that is already spent refuses it like any run.
 - **Headers.** Every response carries `Cache-Control: no-store`.
 - **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
@@ -1766,23 +1765,29 @@ Grant `admin:agent_profiles`, read. One profile; `404` when absent.
 
 ### DELETE /admin/agent-profiles/:name
 
-Grant `admin:agent_profiles`, admin. `204`; `404` when absent. A run already started keeps its snapshot.
+Grant `admin:agent_profiles`, admin. `204` (repeatable). A run already started keeps its snapshot.
 
 ### GET /admin/agent-runs
 
 Grant `admin:agent_runs`, read. Note that this grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does. Paginated, newest first. Query `user` (a username; an unknown one is `404` naming `user`),
 `conversation` (UUID), `status` (any value of the table below) and `profile`; a bad `status` (`400 invalid_status`) or `conversation` (`400 invalid_id`) is refused naming it. A run in a list is `{id, profile,
-mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
-status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, created_at, started_at,
-ended_at, started_by, started_via, api_key}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+kind, user, status, terminal, mode, conversation_id, channel_instance, conversation_ref, parent_turn_id, parent_tool_use_id, task_id,
+model, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_count, is_error, result_preview, created_at,
+started_at, ended_at, deadline_at, started_by, started_via, api_key}`: A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | UUID | the run |
 | `profile` | string | the profile name the run was admitted with (its full snapshot is on the detail) |
 | `mode` | string | `foreground` (inside the parent turn) or `background` (a task of its own) |
-| `principal` | UUID | the owning user's id (not the username) |
-| `conversation_id`, `channel_instance_id`, `conversation_ref` | UUID, string, string | the conversation the run belongs to |
+| `kind` | string | `agent_run`, or `tool_call` for a direct tool call (a run of the reserved profile `kubeclaw-tool-call`) |
+| `user` | user reference | the owning user |
+| `terminal` | boolean | `true` for every final status (the six terminal ones below), `false` for `pending`, `running` and `waiting` |
+| `approvals` | boolean | whether the run may park on approvals (decided at admission and never recomputed: `true` when the parent turn has a user present who could be asked; otherwise the run's tools exclude every approval-gated tool) |
+| `approval_count` | integer | how many times the run has parked on an approval |
+| `is_error` | boolean or `null` | `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed` |
+| `deadline_at` | RFC 3339 or `null` | the deadline of an API run's task; `null` for any other run |
+| `conversation_id`, `channel_instance`, `conversation_ref` | UUID, string, string | the conversation the run belongs to |
 | `parent_turn_id`, `parent_tool_use_id` | string | the turn and the model tool call that started it; `parent_tool_use_id` is `""` for a capability-started run |
 | `task_id` | UUID or `null` | the background task row of a `background` run; `null` for a foreground run |
 | `status` | string | see the status table below |
@@ -1807,39 +1812,41 @@ ended_at, started_by, started_via, api_key}`: A page: `limit` and `cursor` as on
 
 ### GET /admin/agent-runs/:id
 
-Grant `admin:agent_runs`, read. The run as above plus:
+Grant `admin:agent_runs`, read. The run as above plus the keys below (`GET /admin/agent-runs/:id` is the full object; the list item is the same without them):
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `profile_snapshot` | object | the profile as it was at admission (a later `PUT` or `DELETE` of the profile does not change it) |
 | `effective_tools` | array of strings | the tool names the run may call |
 | `attachments` | array | the files the parent passed: `[{handle, sha256, mime, size, name}]`, `[]` when none; summaries only, no bytes |
-| `task_text` | string | a foreground run's is stored only after the `on_tool_call` guards pass; a background run's is stored when the run is admitted, after those guards |
+| `task` | string | a foreground run's is stored only after the `on_tool_call` guards pass; a background run's is stored when the run is admitted, after those guards |
 | `owner_instance` | UUID or `null` | the coordinator process instance that owns a `running` row; `null` for pending, waiting, recovered and older rows |
 | `lease_until` | RFC 3339 or `null` | when that owner's lease lapses (database clock); a lapsed lease lets recovery re-queue the run |
 | `resume_count` | integer | how many times recovery re-queued the run after a restart or lost lease |
 | `compactions` | integer | how many times the run's transcript was compacted; counts only, no transcript content is ever shown |
 | `run_depth` | integer | `0` for a top-level run, the calling run's depth plus 1 for a nested child |
 | `parent_run_id` | UUID or `null` | the calling run of a nested child; `null` for a top-level run or once the parent was erased |
-| `approvals` | integer | how many times the run has parked on an approval |
-| `approval_reachable` | boolean | decided at admission and never recomputed: `true` when the parent turn has a user present who could be asked; otherwise (a capability-started run, a run under a scheduled or task-result parent) the run's tools exclude every approval-gated tool |
 | `pending_approval_id` | UUID or `null` | the approval a `waiting` run is parked on, else `null`. The id only: the parked call and its arguments are never shown here |
 
-In full: `attachments` (the files the parent passed: `[{handle, sha256, mime, size, name}]`, `[]` when none; summaries only, no bytes) and `task_text` are as the table says.
+In full: `attachments` (the files the parent passed: `[{handle, sha256, mime, size, name}]`, `[]` when none; summaries only, no bytes) and `task` are as the table says.
 
 `400` for a non-UUID id, `404` when absent.
+
+### POST /admin/agent-runs/:id/cancel
+
+Grant `admin:agent_runs`, admin. The operator's cancel of an agent run, with the semantics of the owner's [`POST /v1/agent-runs/:id/cancel`](#post-v1agent-runsidcancel): the run's task is cancelled and the answer is the run's operator object (as `GET /admin/agent-runs/:id`), `202` while the run settles (its `status` becomes `cancelled` within seconds), `200` and the unchanged object when the run already ended or has no task to cancel (a foreground run belongs to its turn: [`POST /admin/turns/:turn_id/cancel`](#post-adminturnsturn_idcancel)). `400` for a non-UUID id; `404` when absent. Audited: `authz_audit` rows under `task:<id>` and `agent_run:<id>` naming the operator, and `cancelled_by = admin:<operator id>` on the task. `kubeclaw-admin agent-run cancel <id>`.
 
 ## Audit
 
 ### GET /admin/audit/authz
 
-Grant `admin:audit`, read. The authorization audit log, newest first. A row carries `id`, `user_id`, `username`, `resource`, `verb`, `verdict`, `reason`, `rationale`, `created_at`, and
+Grant `admin:audit`, read. The authorization audit log, newest first. A row carries `id`, `user`, `resource`, `verb`, `verdict`, `reason`, `rationale`, `created_at`, and
 the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always present:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | integer | the row id (the cursor is keyset on it, so paging stays correct while new rows arrive) |
-| `user_id`, `username` | string or `null` | the acting principal; both `null` for a row with no principal (a failed `POST /v1/session`, a system event); `username` is also `null` once the user is gone |
+| `user` | user reference or `null` | the acting principal; `null` for a row with no principal (a failed `POST /v1/session`, a system event); `username` inside it is `null` once the user is gone |
 | `resource`, `verb`, `verdict`, `reason` | string | what was asked (`verb` is `invoke`, `read` or `admin`), `allow` or `deny`, and why |
 | `turn_id` | string or `null` | the turn the row belongs to; set only on the rows written inside a turn's own flow: approval decisions (`approval:<tool>`), sandbox first-use pre-approvals, guard outcomes (`guard:<capability>`), hook notices (`notice:<capability>`) and turn cancels (`turn:<id>`). `null` on every other row, the ordinary authorization rows included |
 | `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`), `retention` (a conversation erased by the conversation retention policy), `self` (a user's own `/forget-me` flow: the request, the refusal, the confirmation and the erase it runs), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event, a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |
@@ -1912,7 +1919,7 @@ Grant `admin:usage`, read. One budget, in the shape above. `400` for an unknown 
 
 ### DELETE /admin/usage/budgets/:subject_kind/:subject/:metric/:period
 
-Grant `admin:usage`, admin. No body. `204`; the budget stops applying from the next model call (recorded usage is kept). `400` as for `GET`; `404` when there is no such budget. Logged by tracing (`admin usage budget removed`).
+Grant `admin:usage`, admin. No body. `204`; the budget stops applying from the next model call (recorded usage is kept). `400` as for `GET`; `204` also when there is no such budget. Logged by tracing (`admin usage budget removed`).
 
 ### GET /admin/usage
 

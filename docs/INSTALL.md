@@ -4170,20 +4170,20 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 ```bash
 kubeclaw-admin turn list                  # running and queued turns, oldest first
 kubeclaw-admin turn get <turn-id>         # one turn (GET /admin/turns/:turn_id)
-kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
+kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admin/turns/:turn_id/cancel)
 ```
 
-- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
-  (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `id` (the turn id), channel instance, conversation, `user` (a user reference), `status`
+  (`running` or `queued`), `created_at` (when it was enqueued), `started_at` and `cancelling`.
 - `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
-  conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
-  turn that is already stopping answers `already_cancelling: true`; an unknown id is `not found`. It
+  conversation history is closed so the next turn works) or removes a queued one. The answer is the turn with `cancelling: true` (`202`; `200`
+  when a cancel is already under way); an unknown id is `not found`. It
   writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
   **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
   verification scheme does not cover the CANCEL control (`matrix_event`, `signed_webhook`; `oidc_jwt` honours CANCEL after full verification, owner-scoped).
-  The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
+  The route is `POST /admin/turns/<turn-id>/cancel` (it replaced a `DELETE` that meant cancel): a turn that is already past the point a cancel can win
   (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
-  answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
+  answers `200` with `cancelling: true`, not 404); an id that is not a UUID answers `400`.
 - **Turn logging (#71).** At the default level the coordinator logs two `info` lines per turn: `turn started`
   (`turn_id`, `instance_id`, `principal_id`) and `turn finished` (the same fields plus `outcome` =
   `completed`, `failed`, `cancelled` or `refused`, and `duration_ms`). `principal_id` is the user's UUID; the
@@ -4372,7 +4372,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
 ```bash
 kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
-kubeclaw-admin task cancel <task-id>   # idempotent
+kubeclaw-admin task cancel <task-id>   # idempotent: POST /admin/tasks/:id/cancel answers the task
 ```
 
   `list` shows, per task, the capability, the user, the conversation, `status`, `delivery` (`none`, `pending`,
@@ -5004,7 +5004,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 **Agent runs API commands.** A user (not an operator) starts and follows runs through the external API with their own session token or API key: `kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin run list [--status <s>] [--profile <p>] [--cursor <c>]`, `kubeclaw-admin run get <id> [--wait <0-25>]`, `kubeclaw-admin run wait <id> [--timeout <seconds>]` (exit 0 for `completed`, 1 for any other end or the timeout), `kubeclaw-admin run cancel <id>` and `kubeclaw-admin run delete <id>`. Each prints the JSON view of the run (`ADMIN-API.md` "Agent runs API"). The existing `agent-run` commands below are the operator's view and are unchanged.
 
-**Observing runs.** `kubeclaw-admin agent-run list [--principal <name>] [--conversation <id>] [--status <s>] [--profile <p>]` and `agent-run get <id>` (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. No API or admin route reads a run's transcript: a background run stores it while it runs (see "Run transcripts, resume and compaction") and deletes it when the run ends, and `agent-run get` shows only the counts `resume_count` and `compactions`. Erasing a user deletes the user's runs and their transcripts, and deleting a conversation deletes its runs and transcripts.
+**Observing runs.** `kubeclaw-admin agent-run list [--user <name>] [--conversation <id>] [--status <s>] [--profile <p>]` `agent-run get <id>` and `kubeclaw-admin agent-run cancel <id>` (`POST /admin/agent-runs/:id/cancel`, the operator's cancel of a run; idempotent; grant `admin admin:agent_runs`) (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. No API or admin route reads a run's transcript: a background run stores it while it runs (see "Run transcripts, resume and compaction") and deletes it when the run ends, and `agent-run get` shows only the counts `resume_count` and `compactions`. Erasing a user deletes the user's runs and their transcripts, and deleting a conversation deletes its runs and transcripts.
 
 **Metrics.** The `kubeclaw_agent_*` counters are served by the opt-in metrics listener; see "Metrics" above for the families, enabling the component and the scrape trust boundary. A background run stopped from outside by its watcher (`cancel_task`, its deadline, conversation deletion, the principal disabled) records the usage it had accumulated, on its row and in these metrics.
 
@@ -5043,7 +5043,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **Expiry and the cap.** `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (default 3600, `60..=86400`) is how long a parked request stays pending; it never outlives the task's deadline. An expired request gives the run the expiry text and requeues it. A BACKGROUND run may park at most 10 times (`approvals` on the row counts parks); the next is refused ("This run has asked for approval too many times."). The cap does not apply to a foreground run, whose waits are bounded by its deadline. A waiting run still counts as a running task for the per-user task limit.
 - **Restart.** Parked requests are durable and are excluded from the startup sweep (`parked = true` rows only; a foreground in-run request is registry-backed and is swept as before). A waiting run is never leased, claimed or recovered. After a restart the request is listed again (the snapshot is the stored rows) and a decision resumes the run.
 - **Still ONE coordinator replica (D7).** SSE `created` and `resolved` for parked rows are emitted by the process that parks or decides, so with a second replica a watcher could miss them (risk 331). Listing and deciding read the stored rows.
-- **Content at rest.** The arguments of a parked call are stored on the run (`parked_call`) until it is decided, expired or the run ends, then deleted; they are served only to the owner while pending (risk 328). The admin run view (`GET /admin/agent-runs/:id`, `kubeclaw-admin agent-run get`) shows `status`, the `approvals` count (parks), `approval_reachable` and `pending_approval_id` (the approval a `waiting` run is parked on, else null), never the call or its arguments.
+- **Content at rest.** The arguments of a parked call are stored on the run (`parked_call`) until it is decided, expired or the run ends, then deleted; they are served only to the owner while pending (risk 328). The admin run view (`GET /admin/agent-runs/:id`, `kubeclaw-admin agent-run get`) shows `status`, `approvals` (whether the run may park on approvals), `approval_count` (how many times it parked), `kind`, `terminal` and `pending_approval_id` (the approval a `waiting` run is parked on, else null), never the call or its arguments.
 - **Files before a park are not delivered.** A run that parks and later ends keeps no files or rich links it produced before the park: a run's files and links are delivered only when it ends `completed`, and the run outcome of a park (and of any non-completed end) drops them (risk 332). Ask for them again after the approval, or have the run produce them in its final step.
 - **Audit.** A parked request's decision writes an `authz_audit` row (`via` `api` for the owner, `admin:<operator id>` for an operator deny, `agent_run_id` set); its expiry, an orphan cancel, the end of its task and an erase write a `deny` row with reason `expired` or `cancelled`, `via` `channel:<instance>`, in the same transaction.
 - **Metric.** `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` (`approved`, `denied`, `expired`, `cancelled`, `refused`).
@@ -5716,7 +5716,7 @@ Every admin resource has an item URL that answers `GET` (the same body a list ro
 
 | Resource | Key (the field a row carries) | Item URL |
 |---|---|---|
-| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| user | `username` (`id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
 | group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
 | role | `name` | `/admin/roles/:name` |
 | binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
@@ -5732,12 +5732,12 @@ Every admin resource has an item URL that answers `GET` (the same body a list ro
 | channel instance | `id` | `/admin/channel-instances/:id` |
 
 Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
-`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
-also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+`GET /admin/secrets` (`"kind": "per_user"`, with `user`, a user reference). A user binding's `subject` is the **username** (a list row
+also carries `user`, the bound user as a reference), so a row's `subject` feeds straight back into the item path.
 
 One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
-username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
-`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answered `user_id` and `username` (it is now `GET /v1/session`, which says more).
+username is a 404 with `"field": "user"`), and every object that names a person carries a user reference `{id, username, integration}` under a role key (`user`, `decided_by`, `cancelled_by`, ...; `null` when there is none, `{id, username: null, integration: false}` when the user row is gone). The older
+`user_id`, `principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answered `user_id` and `username` (it is now `GET /v1/session`, which says more).
 
 Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
 the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`
