@@ -50,9 +50,14 @@ struct Body<'a> {
 
 impl AdminError {
     pub fn new(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        debug_assert!(
+            super::codes::agrees(status.as_u16(), &code),
+            "error code `{code}` with status {status} is not in admin/codes.rs"
+        );
         Self {
             status,
-            code: code.into(),
+            code,
             message: message.into(),
             field: None,
             required_permission: None,
@@ -141,54 +146,6 @@ impl AdminError {
             "internal error",
         )
     }
-
-    /// A status and a (possibly empty) human message, with the generic code
-    /// for that status. The bridge for handlers that still build
-    /// `(StatusCode, String)`.
-    pub fn from_status_message(status: StatusCode, message: impl Into<String>) -> Self {
-        let message = message.into();
-        let (code, generic) = generic_for(status);
-        let message = if message.is_empty() {
-            generic.to_string()
-        } else {
-            message
-        };
-        Self::new(status, code, message)
-    }
-}
-
-fn generic_for(status: StatusCode) -> (&'static str, &'static str) {
-    match status {
-        StatusCode::BAD_REQUEST => ("bad_request", "the request is invalid"),
-        StatusCode::UNAUTHORIZED => ("unauthorized", "missing or invalid bearer token"),
-        StatusCode::FORBIDDEN => ("forbidden", "permission denied"),
-        StatusCode::NOT_FOUND => ("not_found", "not found"),
-        StatusCode::CONFLICT => ("conflict", "the request conflicts with current state"),
-        StatusCode::UNPROCESSABLE_ENTITY => ("unprocessable", "the request cannot be processed"),
-        StatusCode::SERVICE_UNAVAILABLE => ("unavailable", "service unavailable"),
-        StatusCode::BAD_GATEWAY => ("bad_gateway", "upstream failure"),
-        StatusCode::GATEWAY_TIMEOUT => ("timeout", "upstream timeout"),
-        s if s.is_server_error() => ("internal_error", "internal error"),
-        _ => ("error", "request failed"),
-    }
-}
-
-impl From<StatusCode> for AdminError {
-    fn from(status: StatusCode) -> Self {
-        Self::from_status_message(status, String::new())
-    }
-}
-
-impl From<(StatusCode, String)> for AdminError {
-    fn from((status, message): (StatusCode, String)) -> Self {
-        Self::from_status_message(status, message)
-    }
-}
-
-impl From<(StatusCode, &str)> for AdminError {
-    fn from((status, message): (StatusCode, &str)) -> Self {
-        Self::from_status_message(status, message)
-    }
 }
 
 impl std::fmt::Display for AdminError {
@@ -214,7 +171,10 @@ impl AdminError {
             state: self.state.as_deref(),
             current,
         };
-        let retry_after = self.retry_after_secs;
+        let retry_after = self.retry_after_secs.or_else(|| {
+            let d = super::codes::default_retry_after(&self.code);
+            (d > 0).then_some(d)
+        });
         let mut resp = (self.status, Json(body)).into_response();
         if let Some(secs) = retry_after {
             resp.headers_mut().insert(
@@ -293,21 +253,5 @@ mod tests {
             v,
             serde_json::json!({"code": "invalid_verb", "message": "bad verb", "field": "verb"})
         );
-    }
-
-    #[tokio::test]
-    async fn bare_status_conversion_gets_a_generic_code_and_message() {
-        let (status, v) = body_of(StatusCode::INTERNAL_SERVER_ERROR.into()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(v["code"], "internal_error");
-        assert!(!v["message"].as_str().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn status_message_pair_keeps_the_message() {
-        let (_, v) =
-            body_of((StatusCode::CONFLICT, "binding already exists".to_string()).into()).await;
-        assert_eq!(v["code"], "conflict");
-        assert_eq!(v["message"], "binding already exists");
     }
 }

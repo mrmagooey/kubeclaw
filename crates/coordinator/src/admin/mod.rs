@@ -5,7 +5,7 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
-use axum::extract::{ConnectInfo, FromRequest, Request, State};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -21,10 +21,13 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use self::access::{Access, AdminRoutes, Authed};
+use self::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
 pub mod access;
+pub mod codes;
+mod envelope;
 pub use access::RouteSpec;
 mod access_grant_routes;
 pub mod activity_api;
@@ -62,6 +65,7 @@ pub mod grants;
 mod group_routes;
 mod identity_routes;
 mod login_limiter;
+mod manifest_error;
 pub mod pagination;
 pub(crate) mod strict;
 pub(crate) mod timefmt;
@@ -93,145 +97,6 @@ mod usage_routes;
 mod user_routes;
 pub(crate) mod validation;
 pub use validation::AgentLimits;
-
-/// (fu-4, review follow-up) A drop-in replacement for `axum::Json<T>` on
-/// every admin route: axum's own `JsonRejection` renders a 400 whose body
-/// echoes the specific offending token verbatim (e.g. `{"password":
-/// 12345678901234}` -- a number where a string was expected -- produces a
-/// body containing `12345678901234`). Fine for a debugging tool, not fine
-/// for a surface whose bodies can carry a password. This maps ANY
-/// `JsonRejection` to a 400 `AdminError` with fixed message text instead (naming
-/// the offending field when serde reports one, never its value), and is used
-/// in place of `Json<T>` in every admin route that takes one.
-pub(crate) struct AdminJson<T>(pub(crate) T);
-
-#[async_trait::async_trait]
-impl<T, S> FromRequest<S> for AdminJson<T>
-where
-    T: serde::de::DeserializeOwned,
-    S: Send + Sync,
-{
-    type Rejection = AdminError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => {
-                // (fu-e4, review follow-up) Debug-level, and naming only
-                // the rejection KIND (its axum variant) -- never the
-                // rejection's own `Display`/`Debug` text, which for
-                // `JsonDataError`/`JsonSyntaxError` wraps `serde_json`'s
-                // message and can echo back fragments of the offending
-                // request body (this struct's own doc comment describes
-                // exactly that leak for the *response* body; the same
-                // value must not leak into the log either).
-                let kind = match &rejection {
-                    axum::extract::rejection::JsonRejection::JsonDataError(_) => "json_data_error",
-                    axum::extract::rejection::JsonRejection::JsonSyntaxError(_) => {
-                        "json_syntax_error"
-                    }
-                    axum::extract::rejection::JsonRejection::MissingJsonContentType(_) => {
-                        "missing_json_content_type"
-                    }
-                    axum::extract::rejection::JsonRejection::BytesRejection(_) => "bytes_rejection",
-                    _ => "unknown",
-                };
-                tracing::debug!(kind, "admin json body rejected");
-                Err(json_rejection_error(&rejection))
-            }
-        }
-    }
-}
-
-/// [`AdminJson`] for a body that is optional: an absent or empty body (with or without a content type) yields
-/// `T::default()`; a present body is parsed exactly as `AdminJson` would, so a malformed one is still a 400.
-pub(crate) struct OptionalAdminJson<T>(pub(crate) T);
-
-#[async_trait::async_trait]
-impl<T, S> FromRequest<S> for OptionalAdminJson<T>
-where
-    T: serde::de::DeserializeOwned + Default,
-    S: Send + Sync,
-{
-    type Rejection = AdminError;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let (parts, body) = req.into_parts();
-        let bytes =
-            axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state)
-                .await
-                .map_err(|_| {
-                    AdminError::bad_request("invalid_body", "the request body could not be read")
-                })?;
-        if bytes.is_empty() {
-            return Ok(Self(T::default()));
-        }
-        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
-        AdminJson::<T>::from_request(req, state)
-            .await
-            .map(|AdminJson(v)| Self(v))
-    }
-}
-
-/// Maps a body rejection to the admin error shape. The message is fixed text
-/// (never serde's, which can echo a rejected value); only the NAME of the
-/// offending field is surfaced, and only when serde reports one: a
-/// `serde_path_to_error` path prefix (`name: invalid type ...`), or a
-/// `missing field `x`` / `unknown field `x``.
-fn json_rejection_error(rejection: &axum::extract::rejection::JsonRejection) -> AdminError {
-    use axum::extract::rejection::JsonRejection as R;
-    match rejection {
-        R::JsonDataError(_) => {
-            let field = field_from_serde_text(&rejection.body_text());
-            match field {
-                Some(f) => AdminError::bad_request(
-                    "invalid_body",
-                    format!("the request body has a missing or invalid `{f}` field"),
-                )
-                .with_field(f),
-                None => AdminError::bad_request(
-                    "invalid_body",
-                    "the request body does not match the expected shape",
-                ),
-            }
-        }
-        R::JsonSyntaxError(_) => {
-            AdminError::bad_request("invalid_json", "the request body is not valid JSON")
-        }
-        R::MissingJsonContentType(_) => AdminError::bad_request(
-            "invalid_content_type",
-            "the request needs a `Content-Type: application/json` header",
-        ),
-        _ => AdminError::bad_request("invalid_body", "the request body could not be read"),
-    }
-}
-
-/// Extracts a field NAME from axum's `JsonDataError` text, which looks like
-/// `Failed to deserialize the JSON body into the target type: <path>: <serde msg>` or, with
-/// an empty path, `...: missing field `x` at line 1 column 2`.
-fn field_from_serde_text(text: &str) -> Option<String> {
-    let rest = text.split_once("target type: ").map(|(_, r)| r)?;
-    let ident = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'))
-    };
-    for marker in ["missing field `", "unknown field `"] {
-        if let Some((_, after)) = rest.split_once(marker) {
-            if let Some((name, _)) = after.split_once('`') {
-                if ident(name) {
-                    return Some(name.to_string());
-                }
-            }
-        }
-    }
-    if let Some((path, _)) = rest.split_once(": ") {
-        if ident(path) && path != "." {
-            return Some(path.to_string());
-        }
-    }
-    None
-}
 
 /// How long a bearer token issued by `POST /authenticate` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
@@ -726,11 +591,13 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .route_layer(layer())
         .layer(axum::middleware::from_fn_with_state(
             request_timeout,
-            crate::net::request_timeout_layer,
+            envelope::timeout_layer,
         ))
         .with_state(state)
         .merge(streams)
         .merge(crate::net::healthz_router(health))
+        // The net under every handler: no non-2xx answer leaves the listener without the JSON envelope (`envelope.rs`).
+        .layer(axum::middleware::from_fn(envelope::seal))
 }
 
 /// Any valid credential and nothing else (`logout`, `whoami`).
@@ -902,7 +769,8 @@ struct AuthenticateResponse {
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
     peer: Option<ConnectInfo<std::net::SocketAddr>>,
-    AdminJson(creds): AdminJson<Credentials>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(creds): StrictJson<Credentials>,
 ) -> Response {
     let ip = peer
         .map(|ConnectInfo(a)| a.ip().to_string())
@@ -952,7 +820,7 @@ async fn authenticate(
     // created at all, never a session with an unverifiable `issued_at`.
     match state.sessions.issue(&state.pool, id).await {
         Ok(token) => Json(AuthenticateResponse { token }).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) => AdminError::internal().into_response(),
     }
 }
 
@@ -971,6 +839,7 @@ async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip
 async fn logout(
     State(state): State<Arc<AdminState>>,
     _: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
     headers: HeaderMap,
 ) -> Result<StatusCode, AdminError> {
     let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
@@ -1102,17 +971,14 @@ struct ListUsersQuery {
     status: Option<String>,
     created_after: Option<String>,
 }
+strict_page!(ListUsersQuery);
 
 async fn list_users(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    pagination::AdminQuery(q): pagination::AdminQuery<ListUsersQuery>,
+    StrictQuery(q): StrictQuery<ListUsersQuery>,
 ) -> Result<Json<pagination::Page<user_routes::UserSummary>>, AdminError> {
-    let page = pagination::PageQuery {
-        limit: q.limit,
-        cursor: q.cursor.clone(),
-    }
-    .resolve()?;
+    let page = q.page().resolve()?;
     let after = pagination::exactly::<1>(&page.after)?.map(|a| a[0].clone());
     // A filter that cannot be understood is a 400, never an unfiltered list.
     let status = match q.status.as_deref() {
@@ -1168,6 +1034,7 @@ struct WhoamiResponse {
 async fn whoami(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<WhoamiResponse>, AdminError> {
     let username: String = kubeclaw_store::rbac::username_by_id(&state.pool, principal.0)
         .await
@@ -1181,6 +1048,7 @@ async fn whoami(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LinkIdentityRequest {
     provider: String,
     subject: String,
@@ -1208,7 +1076,8 @@ fn is_bad_request(e: &anyhow::Error) -> bool {
 async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(req): AdminJson<LinkIdentityRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(req): StrictJson<LinkIdentityRequest>,
 ) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
@@ -1318,7 +1187,8 @@ struct UnlinkIdentityRequest {
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    axum::extract::Path((provider, subject)): axum::extract::Path<(String, String)>,
+    AdminPath((provider, subject)): AdminPath<(String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let req = UnlinkIdentityRequest { provider, subject };
 

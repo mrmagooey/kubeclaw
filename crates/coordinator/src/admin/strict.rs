@@ -23,7 +23,7 @@ use super::error::AdminError;
 use super::pagination::PageQuery;
 
 /// A name fit to echo in an error: the parameter or field name the caller sent, never a value.
-fn echoable(name: &str) -> String {
+pub(crate) fn echoable(name: &str) -> String {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name
@@ -158,18 +158,29 @@ where
     type Rejection = AdminError;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let raw = parts.uri.query().unwrap_or("");
-        let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.as_bytes()));
-        serde_path_to_error::deserialize(de)
-            .map(StrictQuery)
-            .map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
+        parse_query_str(parts.uri.query()).map(StrictQuery)
     }
+}
+
+/// A raw query string parsed strictly into `T`, for the handlers that must run their own gate (a disabled feature, a refused
+/// principal) before a malformed query is reported.
+pub(crate) fn parse_query_str<T: DeserializeOwned>(raw: Option<&str>) -> Result<T, AdminError> {
+    let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.unwrap_or("").as_bytes()));
+    serde_path_to_error::deserialize(de).map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
 }
 
 /// The query of a route that takes no parameters: any parameter is `400 unknown_parameter`.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NoParams {}
+
+/// The whole query of a list that takes only `limit` and `cursor`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageParams {
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
 
 /// A route's own query struct that carries `limit` and `cursor`.
 pub(crate) trait StrictPage {
@@ -190,6 +201,7 @@ macro_rules! strict_page {
     };
 }
 pub(crate) use strict_page;
+strict_page!(PageParams);
 
 /// Whether the headers announce a JSON body (`application/json` or any `+json` type).
 fn is_json(headers: &HeaderMap) -> bool {
@@ -213,47 +225,106 @@ where
     type Rejection = AdminError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if !is_json(req.headers()) {
-            return Err(AdminError::bad_request(
-                "invalid_content_type",
-                "the request needs a `Content-Type: application/json` header",
-            ));
+        let headers = req.headers().clone();
+        if !is_json(&headers) {
+            return Err(content_type_error());
         }
-        let bytes = axum::body::Bytes::from_request(req, state)
+        let bytes = axum::body::Bytes::from_request(req, state).await.map_err(|e| {
+            if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                too_large()
+            } else {
+                AdminError::bad_request("invalid_body", "the request body could not be read")
+            }
+        })?;
+        parse_json_slice(&bytes).map(StrictJson)
+    }
+}
+
+fn content_type_error() -> AdminError {
+    AdminError::bad_request("invalid_content_type", "the request needs a `Content-Type: application/json` header")
+}
+
+/// A JSON document parsed strictly into `T` (the body of [`StrictJson`]).
+fn parse_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AdminError> {
+    let de = &mut serde_json::Deserializer::from_slice(bytes);
+    serde_path_to_error::deserialize(de).map_err(|e| {
+        if e.inner().is_syntax() || e.inner().is_eof() {
+            AdminError::bad_request("invalid_json", "the request body is not valid JSON")
+        } else {
+            body_error(&e.path().to_string(), &e.inner().to_string())
+        }
+    })
+}
+
+/// A body already read (a handler that gates before it parses) checked and parsed as [`StrictJson`] would.
+pub(crate) fn parse_json_bytes<T: DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T, AdminError> {
+    if !is_json(headers) {
+        return Err(content_type_error());
+    }
+    parse_json_slice(bytes)
+}
+
+/// [`StrictJson`] for a body that is optional: an absent or empty body (with or without a content type) yields `T::default()`; a
+/// present body is parsed exactly as `StrictJson` would, so a malformed one is still a 400.
+pub(crate) struct OptionalStrictJson<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for OptionalStrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Default,
+{
+    type Rejection = AdminError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state)
             .await
             .map_err(|e| {
                 if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
-                    AdminError::new(
-                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                        "body_too_large",
-                        "the request body is larger than this route accepts",
-                    )
+                    too_large()
                 } else {
                     AdminError::bad_request("invalid_body", "the request body could not be read")
                 }
             })?;
-        let de = &mut serde_json::Deserializer::from_slice(&bytes);
-        serde_path_to_error::deserialize(de)
-            .map(StrictJson)
-            .map_err(|e| {
-                if e.inner().is_syntax() || e.inner().is_eof() {
-                    AdminError::bad_request("invalid_json", "the request body is not valid JSON")
-                } else {
-                    body_error(&e.path().to_string(), &e.inner().to_string())
-                }
-            })
+        if bytes.is_empty() {
+            return Ok(Self(T::default()));
+        }
+        let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+        StrictJson::<T>::from_request(req, state).await.map(|StrictJson(v)| Self(v))
     }
 }
 
-/// The name of the route's first path parameter (the only one, for the routes that take a scalar).
-async fn first_param_name<S: Send + Sync>(parts: &mut Parts, state: &S) -> String {
+fn too_large() -> AdminError {
+    AdminError::new(
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+        "body_too_large",
+        "the request body is larger than this route accepts",
+    )
+}
+
+/// The name of the route's `index`-th path parameter ("id" when it cannot be told).
+async fn param_name<S: Send + Sync>(parts: &mut Parts, state: &S, index: usize) -> String {
     match axum::extract::RawPathParams::from_request_parts(parts, state).await {
-        Ok(raw) => raw
-            .iter()
-            .next()
-            .map_or_else(|| "id".to_string(), |(k, _)| k.to_string()),
+        Ok(raw) => raw.iter().nth(index).map_or_else(|| "id".to_string(), |(k, _)| k.to_string()),
         Err(_) => "id".to_string(),
     }
+}
+
+/// A JSON value (a body that is validated as a document) parsed strictly into `T`: an unknown or a missing field is
+/// `unknown_field` / `missing_field`, any other mismatch is `400 code` with `field` the path of the value at fault.
+pub(crate) fn from_value_as<T: DeserializeOwned>(code: &'static str, v: &serde_json::Value) -> Result<T, AdminError> {
+    serde_path_to_error::deserialize(v).map_err(|e| {
+        let (path, msg) = (e.path().to_string(), e.inner().to_string());
+        match classify(&msg) {
+            Fault::Invalid if path != "." && !path.is_empty() => {
+                let f = echoable(&path);
+                AdminError::bad_request(code, format!("the field `{f}` has an invalid value")).with_field(f)
+            }
+            Fault::Invalid => AdminError::bad_request(code, "the document does not match the expected shape"),
+            _ => body_error(&path, &msg),
+        }
+    })
 }
 
 /// A path parameter parsed into `T` (a UUID, usually); a value that does not parse is `400 invalid_<name>` as JSON.
@@ -273,15 +344,11 @@ where
         match axum::extract::Path::<T>::from_request_parts(parts, state).await {
             Ok(axum::extract::Path(v)) => Ok(AdminPath(v)),
             Err(PathRejection::FailedToDeserializePathParams(e)) => {
-                let named = match e.kind() {
-                    ErrorKind::ParseErrorAtKey { key, .. }
-                    | ErrorKind::InvalidUtf8InPathParam { key } => Some(key.clone()),
-                    _ => None,
-                };
-                // A single scalar parameter fails without its key: the route's own parameter name is the one at fault.
-                let key = match named {
-                    Some(k) => k,
-                    None => first_param_name(parts, state).await,
+                // A scalar or a tuple fails without its key: the route's own name of the parameter at that position is at fault.
+                let key = match e.kind() {
+                    ErrorKind::ParseErrorAtKey { key, .. } | ErrorKind::InvalidUtf8InPathParam { key } => key.clone(),
+                    ErrorKind::ParseErrorAtIndex { index, .. } => param_name(parts, state, *index).await,
+                    _ => param_name(parts, state, 0).await,
                 };
                 let f = echoable(&key);
                 Err(AdminError::bad_request(

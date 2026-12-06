@@ -231,7 +231,12 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
     };
     let decision = decide(&st.table, req.method(), template);
     if decision == Decision::Miss {
-        let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        let mut resp = AdminError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "this route does not take that method",
+        )
+        .into_response();
         if let Ok(v) = HeaderValue::from_str(&st.table.allow(template)) {
             resp.headers_mut().insert(header::ALLOW, v);
         }
@@ -463,6 +468,7 @@ mod tests {
             ("mod.rs", ".merge(crate::net::healthz_router(health))", 1),
             ("mod.rs", ".route_layer(layer())", 2),
             ("mod.rs", ".layer(axum::middleware::from_fn_with_state(", 1),
+            ("mod.rs", ".layer(axum::middleware::from_fn(envelope::seal))", 1),
         ];
         let mut offences = Vec::new();
         for (name, src) in admin_sources() {
