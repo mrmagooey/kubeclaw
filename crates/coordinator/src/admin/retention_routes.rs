@@ -8,14 +8,13 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::conversation::{self, Scope};
 use serde::Deserialize;
 
 use super::access::Authed;
 use super::error::AdminError;
-use super::pagination::AdminQuery;
+use super::strict::StrictQuery;
 use super::AdminState;
 
 #[derive(Deserialize)]
@@ -28,11 +27,11 @@ pub(crate) struct PreviewQuery {
 pub async fn preview_conversations_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<PreviewQuery>,
+    StrictQuery(q): StrictQuery<PreviewQuery>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let internal = |e: &dyn std::fmt::Display| {
         tracing::error!(error = %format!("{e}"), "admin retention preview failed");
-        AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)
+        AdminError::internal()
     };
     if let Some(d) = q.days {
         if !(1..=3650).contains(&d) {

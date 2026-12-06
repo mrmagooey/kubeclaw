@@ -3,22 +3,23 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::conversation::{self, OwnerFilter, SetHold, SetOwner};
 use serde::Deserialize;
 
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::control::{Canceller, SlotKey};
 
 fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
-    AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)
+    AdminError::internal()
 }
 
 fn parse_id(id: &str) -> Result<uuid::Uuid, AdminError> {
@@ -28,20 +29,23 @@ fn parse_id(id: &str) -> Result<uuid::Uuid, AdminError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     instance: Option<String>,
     owner: Option<String>,
     #[serde(rename = "ref")]
     conversation_ref: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListQuery);
 
 pub async fn list_conversations_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match q.owner.as_deref() {
         None => OwnerFilter::Any,
@@ -77,7 +81,8 @@ pub async fn list_conversations_route(
 pub async fn get_conversation_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let id = parse_id(&id)?;
     let row = conversation::get_conversation_admin(&state.pool, id)
@@ -101,7 +106,8 @@ fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Valu
 pub async fn delete_conversation_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
     let not_found = || AdminError::not_found(format!("no conversation `{id}`")).with_field("id");
@@ -158,8 +164,9 @@ pub struct SetHoldBody {
 pub async fn set_conversation_hold_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
-    AdminJson(body): AdminJson<SetHoldBody>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<SetHoldBody>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let id = parse_id(&id)?;
     match conversation::set_hold(&state.pool, id, body.hold, principal).await.map_err(internal)? {
@@ -174,6 +181,7 @@ pub async fn set_conversation_hold_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetOwnerBody {
     username: String,
 }
@@ -181,8 +189,9 @@ pub struct SetOwnerBody {
 pub async fn set_conversation_owner_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
-    AdminJson(body): AdminJson<SetOwnerBody>,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<SetOwnerBody>,
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =

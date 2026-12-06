@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -17,9 +17,11 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::error::AdminError;
-use super::pagination::{ts_id_key, AdminQuery, Page, PageQuery};
+use super::manifest_error::name_mismatch;
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
+use super::pagination::{ts_id_key, Page};
 use super::access::Authed;
-use super::{require_admin_grant, AdminJson, AdminState};
+use super::{require_admin_grant, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
 
@@ -259,12 +261,7 @@ pub async fn may_add_classes(
 // ---------- class routes ----------
 
 fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass, AdminError> {
-    let mut c: VolumeClass = serde_json::from_value(body.clone()).map_err(|e| {
-        AdminError::bad_request(
-            "invalid_volume",
-            format!("the volume class does not parse: {e}"),
-        )
-    })?;
+    let mut c: VolumeClass = from_value_as("invalid_volume", body)?;
     if !is_class_name(&c.name) {
         return Err(invalid("name", format!("name {:?} must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit", c.name)));
     }
@@ -388,18 +385,13 @@ async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> 
 pub async fn put_volume_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
-    AdminJson(body): AdminJson<serde_json::Value>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
     let class = validate_class(&body, state.volume_max_mib)?;
     if class.name != name {
-        return Err(invalid(
-            "name",
-            format!(
-                "URL name {name:?} does not match class name {:?}",
-                class.name
-            ),
-        ));
+        return Err(name_mismatch(&name, "name", &class.name));
     }
     if let Some(claim) = &class.claim {
         check_claim(&state, claim).await?;
@@ -437,7 +429,8 @@ pub async fn put_volume_route(
 pub async fn get_volume_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<VolumeClass>, AdminError> {
     volume::get_class(&state.pool, &name)
         .await
@@ -449,9 +442,9 @@ pub async fn get_volume_route(
 pub async fn list_volumes_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<VolumeClass>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let all = volume::list_classes(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -461,7 +454,8 @@ pub async fn list_volumes_route(
 pub async fn delete_volume_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     match volume::delete_class(&state.pool, &name).await {
         Ok(true) => {
@@ -489,7 +483,9 @@ pub async fn delete_volume_route(
 /// `PUT /admin/volumes/orphans`: the static orphan route shadows `/admin/volumes/:name`, so a PUT of the reserved name lands here
 /// and is answered with the same 400 a body naming it gets.
 #[allow(clippy::result_large_err)]
-pub async fn put_reserved_name_route(_: Authed) -> Result<Response, AdminError> {
+pub async fn put_reserved_name_route(_: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<Response, AdminError> {
     Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
 }
 
@@ -498,12 +494,14 @@ pub async fn put_reserved_name_route(_: Authed) -> Result<Response, AdminError> 
 pub async fn delete_reserved_name_route(
     state: State<Arc<AdminState>>,
     authed: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
-    delete_volume_route(state, authed, Path(RESERVED_NAME.to_string())).await
+    delete_volume_route(state, authed, AdminPath(RESERVED_NAME.to_string()), StrictQuery(NoParams {})).await
 }
 
 fn volumes_unavailable() -> AdminError {
-    AdminError::conflict(
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
         "volumes_unavailable",
         "this coordinator cannot list or delete PVCs (managed volumes are not available here); the hold is unchanged",
     )
@@ -540,7 +538,9 @@ async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, 
 
 /// `GET /admin/volumes/orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
 #[allow(clippy::result_large_err)]
-pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed) -> Result<Json<serde_json::Value>, AdminError> {
+pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
+) -> Result<Json<serde_json::Value>, AdminError> {
     let hold = read_hold(&state).await?;
     let orphans = current_orphans(&state).await?;
     let names: Vec<String> = orphans.iter().map(|p| p.name.clone()).collect();
@@ -584,7 +584,7 @@ pub struct ReleaseBody {
     expected_names_sha256: Option<String>,
 }
 
-/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `409 volumes_unavailable`,
+/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `503 volumes_unavailable`,
 /// the listing (`503`: never released blind), `409 orphans_changed` (the count, and the names hash when one was given), then the release
 /// of the marker read at the start only (`409 hold_changed` when a newer restore marker replaced it meanwhile, `409 no_hold` when it was
 /// released meanwhile), one audit row and the gauge.
@@ -592,7 +592,8 @@ pub struct ReleaseBody {
 pub async fn release_orphans_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<ReleaseBody>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<ReleaseBody>,
 ) -> Result<Response, AdminError> {
     let no_hold = || AdminError::conflict("no_hold", "no restore hold is on");
     let marker = read_hold(&state).await?.ok_or_else(no_hold)?;
@@ -679,10 +680,10 @@ async fn require_class(state: &AdminState, name: &str) -> Result<VolumeClass, Ad
 pub async fn list_instances_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(name): Path<String>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<InstanceView>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     require_class(&state, &name).await?;
     let rows = volume::instances(&state.pool, &name)
         .await
@@ -697,7 +698,8 @@ pub async fn list_instances_route(
 pub async fn delete_instances_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(name): Path<String>,
+    AdminPath(name): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
@@ -711,11 +713,9 @@ pub async fn delete_instances_route(
 pub async fn delete_instance_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path((name, id)): Path<(String, String)>,
+    AdminPath((name, id)): AdminPath<(String, Uuid)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
-    let id = Uuid::parse_str(&id).map_err(|_| {
-        AdminError::bad_request("invalid_id", "the instance id must be a UUID").with_field("id")
-    })?;
     let row = volume::get_instance(&state.pool, id)
         .await
         .map_err(|_| AdminError::internal())?;

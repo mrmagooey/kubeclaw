@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use super::access::Authed;
 use super::error::AdminError;
-use super::pagination::{encode_cursor, exactly, invalid_cursor, AdminQuery, Page, PageQuery};
-use super::{AdminJson, AdminState};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::pagination::{encode_cursor, exactly, invalid_cursor, Page};
+use super::{AdminState};
 
 /// The longest `GET /admin/usage` date span, in days (the rollup default retention).
 const MAX_REPORT_DAYS: i64 = 400;
@@ -185,6 +186,7 @@ impl From<BudgetWithSpend> for BudgetResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PutBudgetRequest {
     subject: SubjectWire,
     metric: String,
@@ -196,7 +198,8 @@ pub(crate) struct PutBudgetRequest {
 pub async fn put_budget_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<PutBudgetRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutBudgetRequest>,
 ) -> Result<(StatusCode, Json<BudgetResponse>), AdminError> {
     let subject = body.subject.into_subject()?;
     let metric = parse_metric(&body.metric)?;
@@ -259,9 +262,9 @@ fn subject_not_found(s: &BudgetSubject) -> AdminError {
 pub async fn list_budgets_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<BudgetResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let all = store::budgets_with_spend(&state.pool, Utc::now())
         .await
         .map_err(|_| AdminError::internal())?;
@@ -292,7 +295,8 @@ pub async fn list_budgets_route(
 pub async fn get_budget_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path((kind, subject, metric, period)): Path<(String, String, String, String)>,
+    AdminPath((kind, subject, metric, period)): AdminPath<(String, String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<BudgetResponse>, AdminError> {
     let subject = path_subject(&kind, subject)?;
     let metric = parse_metric(&metric)?;
@@ -308,7 +312,8 @@ pub async fn get_budget_route(
 pub async fn delete_budget_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path((kind, subject, metric, period)): Path<(String, String, String, String)>,
+    AdminPath((kind, subject, metric, period)): AdminPath<(String, String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let subject = path_subject(&kind, subject)?;
     let metric = parse_metric(&metric)?;
@@ -327,6 +332,7 @@ pub async fn delete_budget_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReportQuery {
     from: Option<String>,
     to: Option<String>,
@@ -442,7 +448,7 @@ fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
 pub async fn report_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ReportQuery>,
+    StrictQuery(q): StrictQuery<ReportQuery>,
 ) -> Result<Json<ReportResponse>, AdminError> {
     let (from, to) = report_range(q.from.as_deref(), q.to.as_deref())?;
     let group_by = match q.group_by.as_deref() {
@@ -485,6 +491,7 @@ pub async fn report_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CallsQuery {
     from: Option<String>,
     to: Option<String>,
@@ -492,7 +499,10 @@ pub(crate) struct CallsQuery {
     channel_instance: Option<String>,
     model: Option<String>,
     source: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(CallsQuery);
 
 #[derive(Serialize)]
 pub(crate) struct CallResponse {
@@ -529,10 +539,9 @@ fn parse_ts(field: &str, s: &str) -> Result<DateTime<Utc>, AdminError> {
 pub async fn calls_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<CallsQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<CallsQuery>,
 ) -> Result<Json<Page<CallResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let cursor = exactly::<2>(&page.after)?
         .map(|[at, id]| {
             let at = DateTime::parse_from_rfc3339(at).map_err(|_| invalid_cursor())?;

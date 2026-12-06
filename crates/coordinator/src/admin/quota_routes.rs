@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::registry;
@@ -34,15 +34,12 @@ use sqlx::PgPool;
 use crate::quota::{self, BucketSubject, PutBucketOutcome, QuotaKind};
 
 use super::error::AdminError;
-use super::pagination::{AdminQuery, Page, PageQuery};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::pagination::{Page};
 use super::validation;
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
-
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
 
 /// The wire shape of a quota bucket's subject: exactly one of `user`
 /// (a username, including `"anonymous"`) or `channel_instance` (an id).
@@ -50,11 +47,19 @@ fn no_body(status: StatusCode) -> AdminError {
 /// both `Deserialize` and `Serialize`; `skip_serializing_if` keeps a
 /// response from ever emitting the unused half as an explicit `null`.
 #[derive(Debug, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct QuotaSubjectWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     channel_instance: Option<String>,
+}
+
+/// The quota kind named by `value`, or the 400 naming `field`.
+fn parse_kind(value: &str, field: &'static str) -> Result<QuotaKind, AdminError> {
+    QuotaKind::parse(value).ok_or_else(|| {
+        AdminError::bad_request("invalid_kind", format!("{value:?} is not a valid quota kind")).with_field(field)
+    })
 }
 
 /// Resolves a wire subject to a `quota::BucketSubject`, 404 if the named
@@ -92,6 +97,7 @@ async fn resolve_subject(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PutQuotaRequest {
     subject: QuotaSubjectWire,
     kind: String,
@@ -108,25 +114,21 @@ pub(crate) struct PutQuotaRequest {
 pub async fn put_quota_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<PutQuotaRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<PutQuotaRequest>,
 ) -> Result<(StatusCode, Json<QuotaBucketResponse>), AdminError> {
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
         body.subject.channel_instance.as_deref(),
     ) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_subject", msg).with_field("subject"));
     }
-    let kind = QuotaKind::parse(&body.kind).ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("{:?} is not a valid quota kind", body.kind),
-        )
-    })?;
+    let kind = parse_kind(&body.kind, "kind")?;
     if let Some(msg) = validation::quota_capacity_error(body.capacity) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_capacity", msg).with_field("capacity"));
     }
     if let Some(msg) = validation::quota_refill_error(body.refill_per_second) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_refill", msg).with_field("refill_per_second"));
     }
 
     let subject = resolve_subject(&state.pool, &body.subject).await?;
@@ -155,7 +157,7 @@ pub async fn put_quota_route(
                 Json(load_bucket(&state.pool, &body.subject, kind).await?),
             ))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -226,15 +228,11 @@ fn path_subject(subject_kind: &str, subject: String) -> Result<QuotaSubjectWire,
 pub async fn get_quota_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path((subject_kind, subject, kind)): Path<(String, String, String)>,
+    AdminPath((subject_kind, subject, kind)): AdminPath<(String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<QuotaBucketResponse>, AdminError> {
     let wire = path_subject(&subject_kind, subject)?;
-    let kind = QuotaKind::parse(&kind).ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("{kind:?} is not a valid quota kind"),
-        )
-    })?;
+    let kind = parse_kind(&kind, "kind")?;
     Ok(Json(load_bucket(&state.pool, &wire, kind).await?))
 }
 
@@ -243,9 +241,9 @@ pub async fn get_quota_route(
 pub async fn list_quota_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<QuotaBucketResponse>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let buckets = quota::list_buckets(&state.pool)
         .await
         .map_err(|_| AdminError::internal())?
@@ -279,7 +277,8 @@ struct DeleteQuota {
 pub async fn delete_quota_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path((subject_kind, subject, kind)): Path<(String, String, String)>,
+    AdminPath((subject_kind, subject, kind)): AdminPath<(String, String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let body = DeleteQuota {
         subject: path_subject(&subject_kind, subject)?,
@@ -290,14 +289,9 @@ pub async fn delete_quota_route(
         body.subject.user.as_deref(),
         body.subject.channel_instance.as_deref(),
     ) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_subject", msg).with_field("subject"));
     }
-    let kind = QuotaKind::parse(&body.kind).ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("{:?} is not a valid quota kind", body.kind),
-        )
-    })?;
+    let kind = parse_kind(&body.kind, "kind")?;
 
     let subject = resolve_subject(&state.pool, &body.subject).await?;
 
@@ -310,7 +304,7 @@ pub async fn delete_quota_route(
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(AdminError::not_found("no such quota bucket")),
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 

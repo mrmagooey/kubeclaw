@@ -18,30 +18,30 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
-use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
+use super::strict::{StrictPage, StrictQuery, strict_page};
+use super::pagination::{exactly, invalid_cursor, Page};
 use super::validation;
 use super::access::Authed;
 use super::{AdminState};
 
 
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
-
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListAuditQuery {
     user: Option<String>,
     verdict: Option<String>,
     resource: Option<String>,
     since: Option<String>,
     until: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListAuditQuery);
 
 #[derive(Serialize)]
 pub(crate) struct AuditRowResponse {
@@ -102,7 +102,9 @@ pub(super) fn parse_ts(
     raw.map(chrono::DateTime::parse_from_rfc3339)
         .transpose()
         .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid `{name}`: {e}")).into())
+        .map_err(|e| {
+            AdminError::bad_request(format!("invalid_{name}"), format!("invalid `{name}`: {e}")).with_field(name.to_string())
+        })
 }
 
 /// The `user` filter: a username resolved to its id (404 naming `user` when unknown).
@@ -114,7 +116,7 @@ pub(super) async fn resolve_user(
     let Some(username) = username else { return Ok(None) };
     let id = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     id.map(Some).ok_or_else(|| {
         AdminError::not_found(format!("no user named `{username}`")).with_field("user")
     })
@@ -130,13 +132,12 @@ pub(super) async fn resolve_user(
 pub async fn list_authz_audit_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListAuditQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListAuditQuery>,
 ) -> Result<Json<Page<AuditRowResponse>>, AdminError> {
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
-        return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
+        return Err(AdminError::bad_request("invalid_verdict", msg).with_field("verdict"));
     }
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let before_id = exactly::<1>(&page.after)?
         .map(|[id]| id.parse::<i64>().map_err(|_| invalid_cursor()))
         .transpose()?;
@@ -155,7 +156,7 @@ pub async fn list_authz_audit_route(
         page.limit + 1,
     )
     .await
-    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    .map_err(|_| AdminError::internal())?;
 
     let rows: Vec<AuditRowResponse> = rows.into_iter().map(AuditRowResponse::from).collect();
     Ok(Json(Page::from_probe(rows, page.limit, |r| {
