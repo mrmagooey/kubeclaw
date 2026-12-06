@@ -37,7 +37,12 @@ impl RunKind {
 }
 
 /// A `pending` run of `owner`, started by API key `key` (its id and name) when given. The run id.
-pub async fn insert_run(pool: &PgPool, owner: &str, kind: RunKind, key: Option<(Uuid, &str)>) -> Uuid {
+pub async fn insert_run(
+    pool: &PgPool,
+    owner: &str,
+    kind: RunKind,
+    key: Option<(Uuid, &str)>,
+) -> Uuid {
     registry::ensure_api_channel(pool).await.unwrap();
     let principal = uid(pool, owner).await;
     let conv: Uuid = sqlx::query_scalar(
@@ -87,7 +92,9 @@ pub async fn insert_run(pool: &PgPool, owner: &str, kind: RunKind, key: Option<(
         run_depth: 0,
         parent_run_id: None,
     };
-    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60)).await.unwrap();
+    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
+        .await
+        .unwrap();
     if let Some((id, name)) = key {
         sqlx::query("UPDATE agent_run SET api_key_id = $2, api_key_name = $3 WHERE id = $1")
             .bind(run)
@@ -146,12 +153,18 @@ pub async fn park(pool: &PgPool, run: Uuid, owner: &str, tool: &str, marker: &st
         required_resources: None,
     };
     let mut conn = pool.acquire().await.unwrap();
-    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true).await.unwrap();
+    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true)
+        .await
+        .unwrap();
     approval
 }
 
 /// Resolves the parked approval as `denied` and sends the run back to `running`.
 pub async fn unpark(pool: &PgPool, run: Uuid, approval: Uuid) {
-    assert!(kubeclaw_store::approval_request::resolve_row(pool, approval, "denied", "api").await.unwrap());
+    assert!(
+        kubeclaw_store::approval_request::resolve_row(pool, approval, "denied", "api")
+            .await
+            .unwrap()
+    );
     set_status(pool, run, "running").await;
 }

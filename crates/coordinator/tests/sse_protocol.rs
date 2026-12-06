@@ -33,9 +33,21 @@ enum S {
 
 use S::*;
 
-const ALL: [S; 6] = [OwnerApprovals, DelegatedApprovals, OwnerActivity, DelegatedActivity, AgentRun, ToolCall];
+const ALL: [S; 6] = [
+    OwnerApprovals,
+    DelegatedApprovals,
+    OwnerActivity,
+    DelegatedActivity,
+    AgentRun,
+    ToolCall,
+];
 /// The streams that hold events for replay (the run streams keep nothing: every `Last-Event-ID` is a reset).
-const RESUMABLE: [S; 4] = [OwnerApprovals, DelegatedApprovals, OwnerActivity, DelegatedActivity];
+const RESUMABLE: [S; 4] = [
+    OwnerApprovals,
+    DelegatedApprovals,
+    OwnerActivity,
+    DelegatedActivity,
+];
 
 const KEEPALIVE: Duration = Duration::from_millis(150);
 
@@ -49,16 +61,37 @@ struct Ctx {
     n: std::cell::Cell<u32>,
 }
 
-async fn ctx_with(tune: impl FnOnce(kubeclaw_coordinator::admin::AdminState) -> kubeclaw_coordinator::admin::AdminState) -> Ctx {
+async fn ctx_with(
+    tune: impl FnOnce(
+        kubeclaw_coordinator::admin::AdminState,
+    ) -> kubeclaw_coordinator::admin::AdminState,
+) -> Ctx {
     let aw = world_with(None, vec![], |s| {
-        tune(s.with_agent_run_api_enabled(true).with_run_event_poll(Duration::from_millis(40)).with_approval_keepalive(KEEPALIVE))
+        tune(
+            s.with_agent_run_api_enabled(true)
+                .with_run_event_poll(Duration::from_millis(40))
+                .with_approval_keepalive(KEEPALIVE),
+        )
     })
     .await;
-    dh::grant(&aw.w.pool, "bob", "alice", &[Scope::ApprovalsRead, Scope::Activity], "alice").await;
+    dh::grant(
+        &aw.w.pool,
+        "bob",
+        "alice",
+        &[Scope::ApprovalsRead, Scope::Activity],
+        "alice",
+    )
+    .await;
     let run = insert_run(&aw.w.pool, "alice", RunKind::Agent, None).await;
     let call = insert_run(&aw.w.pool, "alice", RunKind::ToolCall, None).await;
     let entry = open_entry(&aw, "t-main", aw.w.alice, Uuid::new_v4(), true, false);
-    Ctx { aw, run, call, entry, n: Default::default() }
+    Ctx {
+        aw,
+        run,
+        call,
+        entry,
+        n: Default::default(),
+    }
 }
 
 async fn ctx() -> Ctx {
@@ -90,7 +123,9 @@ impl Ctx {
     }
 
     async fn open_with(&self, s: S, token: &str, last_event_id: Option<&str>) -> Sse {
-        Sse::open_from(self.aw.w.addr, token, &self.path(s), last_event_id).await.unwrap_or_else(|e| panic!("{s:?} refused: {e:?}"))
+        Sse::open_from(self.aw.w.addr, token, &self.path(s), last_event_id)
+            .await
+            .unwrap_or_else(|e| panic!("{s:?} refused: {e:?}"))
     }
 
     /// The name of the data event [`Ctx::emit`] produces on `s`.
@@ -103,7 +138,12 @@ impl Ctx {
     }
 
     fn approval_event(&self, row: &kubeclaw_store::approval_request::ApprovalRow) {
-        self.aw.w.deps.turn_control.approvals().emit(ApprovalEvent::Created(ApprovalView::from(row)));
+        self.aw
+            .w
+            .deps
+            .turn_control
+            .approvals()
+            .emit(ApprovalEvent::Created(ApprovalView::from(row)));
     }
 
     async fn approval_row(&self) -> kubeclaw_store::approval_request::ApprovalRow {
@@ -127,8 +167,13 @@ impl Ctx {
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
         };
-        kubeclaw_store::approval_request::insert(&self.aw.w.pool, &new).await.unwrap();
-        kubeclaw_store::approval_request::get(&self.aw.w.pool, id).await.unwrap().unwrap()
+        kubeclaw_store::approval_request::insert(&self.aw.w.pool, &new)
+            .await
+            .unwrap();
+        kubeclaw_store::approval_request::get(&self.aw.w.pool, id)
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     /// Produces exactly one data event on stream `s`.
@@ -141,13 +186,28 @@ impl Ctx {
                 self.approval_event(&row);
             }
             OwnerActivity | DelegatedActivity => {
-                self.entry.tap().tool_started(&format!("c{n}"), None, "echo__a", None, &json!({}));
+                self.entry
+                    .tap()
+                    .tool_started(&format!("c{n}"), None, "echo__a", None, &json!({}));
             }
             AgentRun | ToolCall => {
                 let run = if s == AgentRun { self.run } else { self.call };
                 // A status change is the event: flip between `pending` and `running`.
-                let now: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1").bind(run).fetch_one(&self.aw.w.pool).await.unwrap();
-                set_status(&self.aw.w.pool, run, if now == "running" { "pending" } else { "running" }).await;
+                let now: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1")
+                    .bind(run)
+                    .fetch_one(&self.aw.w.pool)
+                    .await
+                    .unwrap();
+                set_status(
+                    &self.aw.w.pool,
+                    run,
+                    if now == "running" {
+                        "pending"
+                    } else {
+                        "running"
+                    },
+                )
+                .await;
             }
         }
     }
@@ -156,9 +216,18 @@ impl Ctx {
     async fn flood(&self, s: S) {
         match s {
             OwnerActivity | DelegatedActivity => {
-                let flood = open_entry(&self.aw, &format!("t-flood-{}", Uuid::new_v4()), self.aw.w.alice, Uuid::new_v4(), true, false);
+                let flood = open_entry(
+                    &self.aw,
+                    &format!("t-flood-{}", Uuid::new_v4()),
+                    self.aw.w.alice,
+                    Uuid::new_v4(),
+                    true,
+                    false,
+                );
                 for n in 0..1700 {
-                    flood.tap().tool_started(&format!("f{n}"), None, "echo__a", None, &json!({}));
+                    flood
+                        .tap()
+                        .tool_started(&format!("f{n}"), None, "echo__a", None, &json!({}));
                 }
             }
             _ => {
@@ -172,19 +241,31 @@ impl Ctx {
 }
 
 fn seq_of(f: &Frame) -> u64 {
-    let id = f.id.as_deref().unwrap_or_else(|| panic!("{} has no id", f.name));
-    id.rsplit_once('-').and_then(|(_, s)| s.parse().ok()).unwrap_or_else(|| panic!("{} id {id} is not <epoch>-<seq>", f.name))
+    let id =
+        f.id.as_deref()
+            .unwrap_or_else(|| panic!("{} has no id", f.name));
+    id.rsplit_once('-')
+        .and_then(|(_, s)| s.parse().ok())
+        .unwrap_or_else(|| panic!("{} id {id} is not <epoch>-<seq>", f.name))
 }
 
 fn epoch_of(f: &Frame) -> String {
-    f.id.as_deref().and_then(|i| i.rsplit_once('-')).map(|(e, _)| e.to_string()).expect("an id")
+    f.id.as_deref()
+        .and_then(|i| i.rsplit_once('-'))
+        .map(|(e, _)| e.to_string())
+        .expect("an id")
 }
 
 /// The frame must be a data frame of `name`: an id, an object body.
 fn assert_data(s: S, f: &Frame, name: &str) {
     assert_eq!(f.name, name, "{s:?}");
     assert!(f.id.is_some(), "{s:?}: {} carries no id", f.name);
-    assert!(f.data.is_object(), "{s:?}: {} payload is not an object: {}", f.name, f.data);
+    assert!(
+        f.data.is_object(),
+        "{s:?}: {} payload is not an object: {}",
+        f.name,
+        f.data
+    );
 }
 
 #[tokio::test]
@@ -199,9 +280,17 @@ async fn a_fresh_stream_starts_with_a_snapshot_and_every_data_frame_has_an_incre
             c.emit(s).await;
             let f = sse.next().await;
             assert_data(s, &f, Ctx::event(s));
-            assert!(seq_of(&f) > last, "{s:?}: ids count up ({last} then {})", seq_of(&f));
+            assert!(
+                seq_of(&f) > last,
+                "{s:?}: ids count up ({last} then {})",
+                seq_of(&f)
+            );
             last = seq_of(&f);
-            assert_eq!(epoch_of(&f), epoch_of(&snap), "{s:?}: one epoch per stream source");
+            assert_eq!(
+                epoch_of(&f),
+                epoch_of(&snap),
+                "{s:?}: one epoch per stream source"
+            );
         }
     }
 }
@@ -234,12 +323,18 @@ async fn resume_delivers_exactly_the_events_missed_and_no_snapshot() {
         for m in [&m1, &m2] {
             assert_data(s, m, Ctx::event(s));
         }
-        assert!(seq_of(&a) < seq_of(&b) && seq_of(&b) < seq_of(&m1) && seq_of(&m1) < seq_of(&m2), "{s:?}: the replay continues the ids");
+        assert!(
+            seq_of(&a) < seq_of(&b) && seq_of(&b) < seq_of(&m1) && seq_of(&m1) < seq_of(&m2),
+            "{s:?}: the replay continues the ids"
+        );
         // The sentinel is the next frame: nothing was replayed twice.
         c.emit(s).await;
         let sentinel = second.next().await;
         assert_data(s, &sentinel, Ctx::event(s));
-        assert!(seq_of(&sentinel) > seq_of(&m2), "{s:?}: the frame after the replay is new, not a repeat");
+        assert!(
+            seq_of(&sentinel) > seq_of(&m2),
+            "{s:?}: the frame after the replay is new, not a repeat"
+        );
     }
 }
 
@@ -263,7 +358,11 @@ async fn resuming_from_the_newest_id_replays_nothing() {
 /// `reset {reason}` first (a control frame: no id), then a `snapshot` with an id, and the stream is still open and delivering.
 async fn assert_reset_then_snapshot(c: &Ctx, s: S, sse: &mut Sse, reason: &str) {
     let reset = sse.next().await;
-    assert_eq!((reset.name.as_str(), reset.data["reason"].as_str()), ("reset", Some(reason)), "{s:?}");
+    assert_eq!(
+        (reset.name.as_str(), reset.data["reason"].as_str()),
+        ("reset", Some(reason)),
+        "{s:?}"
+    );
     assert!(reset.id.is_none(), "{s:?}: a reset carries no id");
     assert_eq!(reset.data.as_object().unwrap().len(), 1);
     let snap = sse.next().await;
@@ -271,7 +370,10 @@ async fn assert_reset_then_snapshot(c: &Ctx, s: S, sse: &mut Sse, reason: &str) 
     c.emit(s).await;
     let sentinel = sse.next().await;
     assert_data(s, &sentinel, Ctx::event(s));
-    assert!(seq_of(&sentinel) > seq_of(&snap), "{s:?}: the event after the snapshot is newer than it");
+    assert!(
+        seq_of(&sentinel) > seq_of(&snap),
+        "{s:?}: the event after the snapshot is newer than it"
+    );
 }
 
 #[tokio::test]
@@ -285,7 +387,14 @@ async fn an_id_the_server_cannot_honour_is_a_reset_then_a_snapshot_and_the_strea
             ("deadbeefdeadbeef-1".to_string(), "restart"),
         ];
         // An id the server never issued: in the future where it keeps events, simply gone where it keeps none.
-        cases.push((format!("{epoch}-999999999"), if RESUMABLE.contains(&s) { "unknown_id" } else { "expired" }));
+        cases.push((
+            format!("{epoch}-999999999"),
+            if RESUMABLE.contains(&s) {
+                "unknown_id"
+            } else {
+                "expired"
+            },
+        ));
         if !RESUMABLE.contains(&s) {
             cases.push((format!("{epoch}-1"), "expired"));
         }
@@ -317,7 +426,16 @@ enum End {
 }
 
 async fn post(c: &Ctx, token: &str, path: &str, body: Value) -> u16 {
-    c.aw.w.http.post(format!("http://{}{path}", c.aw.w.addr)).bearer_auth(token).json(&body).send().await.unwrap().status().as_u16()
+    c.aw.w
+        .http
+        .post(format!("http://{}{path}", c.aw.w.addr))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
 }
 
 /// A user of its own (so ending its credential disturbs nobody), owning a run of each kind and delegating to nobody; a delegate stream
@@ -325,15 +443,33 @@ async fn post(c: &Ctx, token: &str, path: &str, body: Value) -> u16 {
 async fn throwaway(c: &Ctx, name: &str) -> (PrincipalId, String) {
     let user = insert_user(&c.aw.w.pool, name).await;
     seed_password(&c.aw.w.pool, user).await;
-    dh::grant(&c.aw.w.pool, name, "alice", &[Scope::ApprovalsRead, Scope::Activity], "alice").await;
+    dh::grant(
+        &c.aw.w.pool,
+        name,
+        "alice",
+        &[Scope::ApprovalsRead, Scope::Activity],
+        "alice",
+    )
+    .await;
     (user, http_login(c.aw.w.addr, name, PASSWORD).await)
 }
 
 async fn mint_key_for(c: &Ctx, session: &str, body: Value) -> (String, String) {
-    let r = c.aw.w.http.post(format!("http://{}/v1/api-keys", c.aw.w.addr)).bearer_auth(session).json(&body).send().await.unwrap();
+    let r =
+        c.aw.w
+            .http
+            .post(format!("http://{}/v1/api-keys", c.aw.w.addr))
+            .bearer_auth(session)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
     assert_eq!(r.status(), 201);
     let v: Value = r.json().await.unwrap();
-    (v["id"].as_str().unwrap().to_string(), v["key"].as_str().unwrap().to_string())
+    (
+        v["id"].as_str().unwrap().to_string(),
+        v["key"].as_str().unwrap().to_string(),
+    )
 }
 
 fn path_for(s: S, run: Uuid, call: Uuid) -> String {
@@ -355,7 +491,10 @@ async fn assert_expires(sse: &mut Sse, what: &str) {
             break;
         }
     }
-    assert!(sse.closed_within(Duration::from_secs(30)).await, "{what}: the stream closes after session_expired");
+    assert!(
+        sse.closed_within(Duration::from_secs(30)).await,
+        "{what}: the stream closes after session_expired"
+    );
 }
 
 #[tokio::test]
@@ -363,7 +502,12 @@ async fn a_credential_that_ends_sends_session_expired_and_then_closes_the_stream
     let c = ctx().await;
     let mut n = 0;
     for s in ALL {
-        for end in [End::Logout, End::PasswordChange, End::Disabled, End::KeyRevoked] {
+        for end in [
+            End::Logout,
+            End::PasswordChange,
+            End::Disabled,
+            End::KeyRevoked,
+        ] {
             // A key opens the owner approvals stream (an approvals key) and the run streams (a plain key); the others take sessions.
             let key_body = match s {
                 OwnerApprovals => Some(json!({"name": "k", "approvals": true})),
@@ -386,11 +530,20 @@ async fn a_credential_that_ends_sends_session_expired_and_then_closes_the_stream
                 }
                 _ => (session.clone(), None),
             };
-            let mut sse = Sse::open(c.aw.w.addr, &credential, &path_for(s, run, call)).await.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let mut sse = Sse::open(c.aw.w.addr, &credential, &path_for(s, run, call))
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert_eq!(sse.next().await.name, "snapshot", "{what}");
             match end {
                 End::Logout => {
-                    let r = c.aw.w.http.delete(format!("http://{}/v1/session", c.aw.w.addr)).bearer_auth(&session).send().await.unwrap();
+                    let r =
+                        c.aw.w
+                            .http
+                            .delete(format!("http://{}/v1/session", c.aw.w.addr))
+                            .bearer_auth(&session)
+                            .send()
+                            .await
+                            .unwrap();
                     assert_eq!(r.status(), 204, "{what}");
                 }
                 End::PasswordChange => {
@@ -399,10 +552,25 @@ async fn a_credential_that_ends_sends_session_expired_and_then_closes_the_stream
                     assert!(status == 200 || status == 204, "{what}: {status}");
                 }
                 End::Disabled => {
-                    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(user.0).execute(&c.aw.w.pool).await.unwrap();
+                    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+                        .bind(user.0)
+                        .execute(&c.aw.w.pool)
+                        .await
+                        .unwrap();
                 }
                 End::KeyRevoked => {
-                    let r = c.aw.w.http.delete(format!("http://{}/v1/api-keys/{}", c.aw.w.addr, key_id.unwrap())).bearer_auth(&session).send().await.unwrap();
+                    let r =
+                        c.aw.w
+                            .http
+                            .delete(format!(
+                                "http://{}/v1/api-keys/{}",
+                                c.aw.w.addr,
+                                key_id.unwrap()
+                            ))
+                            .bearer_auth(&session)
+                            .send()
+                            .await
+                            .unwrap();
                     assert_eq!(r.status(), 204, "{what}");
                 }
             }
@@ -413,27 +581,37 @@ async fn a_credential_that_ends_sends_session_expired_and_then_closes_the_stream
 
 #[tokio::test]
 async fn a_caller_at_its_cap_gets_429_with_retry_after_and_a_slot_frees_when_a_stream_closes() {
-    let c = ctx_with(|s| s.with_approval_stream_caps(10, 1).with_activity_stream_caps(10, 1).with_run_stream_caps(10, 1)).await;
+    let c = ctx_with(|s| {
+        s.with_approval_stream_caps(10, 1)
+            .with_activity_stream_caps(10, 1)
+            .with_run_stream_caps(10, 1)
+    })
+    .await;
     for s in ALL {
         let held = c.open(s).await;
-        let refused = c
-            .aw
-            .w
-            .http
-            .get(format!("http://{}{}", c.aw.w.addr, c.path(s)))
-            .bearer_auth(c.token(s))
-            .send()
-            .await
-            .unwrap();
+        let refused =
+            c.aw.w
+                .http
+                .get(format!("http://{}{}", c.aw.w.addr, c.path(s)))
+                .bearer_auth(c.token(s))
+                .send()
+                .await
+                .unwrap();
         assert_eq!(refused.status(), 429, "{s:?}");
-        assert!(refused.headers().get("retry-after").is_some(), "{s:?}: Retry-After");
+        assert!(
+            refused.headers().get("retry-after").is_some(),
+            "{s:?}: Retry-After"
+        );
         let v: Value = refused.json().await.unwrap();
         assert_eq!(v["code"], "too_many_streams", "{s:?}");
         drop(held);
         // The slot frees when the server notices the client is gone (at its next frame or keepalive).
         let mut freed = false;
         for _ in 0..100 {
-            if Sse::open(c.aw.w.addr, &c.token(s), &c.path(s)).await.is_ok() {
+            if Sse::open(c.aw.w.addr, &c.token(s), &c.path(s))
+                .await
+                .is_ok()
+            {
                 freed = true;
                 break;
             }
@@ -472,8 +650,22 @@ fn is_alices(f: &Frame) -> bool {
 async fn a_replay_applies_the_grants_as_they_are_now() {
     let c = ctx().await;
     add_user(&c, "carol").await;
-    let carol_entry = open_entry(&c.aw, "t-carol", PrincipalId(dh::uid(&c.aw.w.pool, "carol").await), Uuid::new_v4(), true, false);
-    dh::grant(&c.aw.w.pool, "bob", "carol", &[Scope::ApprovalsRead, Scope::Activity], "carol").await;
+    let carol_entry = open_entry(
+        &c.aw,
+        "t-carol",
+        PrincipalId(dh::uid(&c.aw.w.pool, "carol").await),
+        Uuid::new_v4(),
+        true,
+        false,
+    );
+    dh::grant(
+        &c.aw.w.pool,
+        "bob",
+        "carol",
+        &[Scope::ApprovalsRead, Scope::Activity],
+        "carol",
+    )
+    .await;
     for s in [DelegatedApprovals, DelegatedActivity] {
         let mut first = c.open(s).await;
         first.next().await;
@@ -487,7 +679,9 @@ async fn a_replay_applies_the_grants_as_they_are_now() {
         c.emit(s).await;
         c.emit(s).await;
         if s == DelegatedActivity {
-            carol_entry.tap().tool_started("carol-call", None, "echo__a", None, &json!({}));
+            carol_entry
+                .tap()
+                .tool_started("carol-call", None, "echo__a", None, &json!({}));
         } else {
             let row = c.approval_row_of("carol").await;
             c.approval_event(&row);
@@ -497,22 +691,40 @@ async fn a_replay_applies_the_grants_as_they_are_now() {
         assert!(!is_alices(&f) && f.name == Ctx::event(s), "{s:?}: the first replayed frame is carol's, alice's revoked events are not replayed: {} {}", f.name, f.data);
         assert_eq!(f.data["user"]["username"], "carol", "{s:?}");
         // Restore alice's grant for the next stream; carol's stays.
-        dh::grant(&c.aw.w.pool, "bob", "alice", &[Scope::ApprovalsRead, Scope::Activity], "alice").await;
+        dh::grant(
+            &c.aw.w.pool,
+            "bob",
+            "alice",
+            &[Scope::ApprovalsRead, Scope::Activity],
+            "alice",
+        )
+        .await;
     }
 }
 
 async fn audit_rows(c: &Ctx, resource: &str) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1").bind(resource).fetch_one(&c.aw.w.pool).await.unwrap()
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1")
+        .bind(resource)
+        .fetch_one(&c.aw.w.pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapshot_or_replay_none() {
     let c = ctx().await;
-    for (s, resource) in [(DelegatedApprovals, "delegated:approvals"), (DelegatedActivity, "delegated:activity")] {
+    for (s, resource) in [
+        (DelegatedApprovals, "delegated:approvals"),
+        (DelegatedActivity, "delegated:activity"),
+    ] {
         let before = audit_rows(&c, resource).await;
         let mut sse = c.open(s).await;
         let snap = sse.next().await;
-        assert_eq!(audit_rows(&c, resource).await, before + 1, "{s:?}: one row at open");
+        assert_eq!(
+            audit_rows(&c, resource).await,
+            before + 1,
+            "{s:?}: one row at open"
+        );
         // A lag, its reset and snapshot, and an event: no row.
         c.flood(s).await;
         let reset = sse.next().await;
@@ -520,7 +732,11 @@ async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapsho
         assert_eq!(sse.next().await.name, "snapshot");
         c.emit(s).await;
         assert_eq!(sse.next().await.name, Ctx::event(s));
-        assert_eq!(audit_rows(&c, resource).await, before + 1, "{s:?}: the resync and the events write none");
+        assert_eq!(
+            audit_rows(&c, resource).await,
+            before + 1,
+            "{s:?}: the resync and the events write none"
+        );
         drop(sse);
         // A resumed open is one read again; a reset-and-snapshot open too.
         let mut resumed = c.open_with(s, &c.token(s), snap.id.as_deref()).await;

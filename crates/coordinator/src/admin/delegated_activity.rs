@@ -21,9 +21,9 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -34,12 +34,14 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::access::AdminRoutes;
-use super::activity_api::{ensure_enabled, notice_frame, replay_high_water, start_for, ActivitySource, ActivityStart, Wake};
+use super::activity_api::{
+    ensure_enabled, notice_frame, replay_high_water, start_for, ActivitySource, ActivityStart, Wake,
+};
 use super::delegated_api::DELEGATED;
 use super::delegated_stream::{session_check, Candidates};
-use super::sse::{self, Out, Start, Timing};
 use super::error::AdminError;
 use super::pagination::Page;
+use super::sse::{self, Out, Start, Timing};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
@@ -174,7 +176,11 @@ impl Feed {
     /// A stored event as its frame, projected at the status level for a non-owner, with the owner's label.
     fn frame(&self, ev: &StoredEvent, owner: Uuid) -> Event {
         let epoch = self.state.turns.activity().epoch();
-        let body = with_user(project(ev, epoch, Level::Status, false), &self.labels, owner);
+        let body = with_user(
+            project(ev, epoch, Level::Status, false),
+            &self.labels,
+            owner,
+        );
         sse::data(&sse::event_id(epoch, ev.seq), ev.body.kind(), &body)
     }
 
@@ -183,8 +189,14 @@ impl Feed {
         let hub = self.state.turns.activity();
         let (hw, entries) = hub.snapshot(&self.reader, None, self.turn.as_deref());
         self.high_water = hw;
-        let items: Vec<Value> = entries.iter().map(|(s, _)| with_user(summary_json(s), &self.labels, s.owner_id)).collect();
-        sse::snapshot(&sse::event_id(hub.epoch(), hw), &json!({ "epoch": hub.epoch(), "items": items }))
+        let items: Vec<Value> = entries
+            .iter()
+            .map(|(s, _)| with_user(summary_json(s), &self.labels, s.owner_id))
+            .collect();
+        sse::snapshot(
+            &sse::event_id(hub.epoch(), hw),
+            &json!({ "epoch": hub.epoch(), "items": items }),
+        )
     }
 
     /// The frames a stream starts with: replayed events (the CURRENT reader decides what a replay may carry: a revoked grant's owner
@@ -193,7 +205,9 @@ impl Feed {
         match start {
             Start::Replay(events, after) => {
                 self.high_water = replay_high_water(&events, after);
-                let visible = events.iter().filter(|(m, _)| self.reader.level_of(m).is_some());
+                let visible = events
+                    .iter()
+                    .filter(|(m, _)| self.reader.level_of(m).is_some());
                 visible.map(|(m, ev)| self.frame(ev, m.owner.0)).collect()
             }
             Start::Reset(reason) => vec![sse::reset(reason), self.snapshot()],
@@ -203,7 +217,10 @@ impl Feed {
 
     /// Whether the grant on `owner` still covers `activity` (read now); an owner that fails is dropped from the reader.
     async fn still_visible(&mut self, owner: Uuid) -> bool {
-        let grant = delegation::can(&self.state.pool, self.reader.principal, SCOPE, owner).await.ok().flatten();
+        let grant = delegation::can(&self.state.pool, self.reader.principal, SCOPE, owner)
+            .await
+            .ok()
+            .flatten();
         if grant.is_none() {
             self.reader.owners.remove(&owner);
             self.labels.labels.remove(&owner);
@@ -220,17 +237,24 @@ impl Feed {
             return None;
         }
         match &p.item {
-            PublishedItem::Event(ev) if ev.seq > self.high_water => Some(self.frame(ev, p.meta.owner.0)),
+            PublishedItem::Event(ev) if ev.seq > self.high_water => {
+                Some(self.frame(ev, p.meta.owner.0))
+            }
             PublishedItem::Event(_) => None,
             // See `activity_api::OwnerFeed::frames_for`: a notice at or below the snapshot's position is reflected in it.
-            _ => (p.seq > self.high_water).then(|| notice_frame(self.state.turns.activity().epoch(), &p)).flatten(),
+            _ => (p.seq > self.high_water)
+                .then(|| notice_frame(self.state.turns.activity().epoch(), &p))
+                .flatten(),
         }
     }
 
     /// Installs a freshly loaded reader (`None`: the load failed, so nothing is visible); whether the visible owners changed.
     fn replace(&mut self, fresh: Option<(DelegatedReader, Candidates)>) -> bool {
         let (reader, labels) = fresh.unwrap_or_else(|| {
-            let none = DelegatedReader { principal: self.reader.principal, owners: Default::default() };
+            let none = DelegatedReader {
+                principal: self.reader.principal,
+                owners: Default::default(),
+            };
             (none, Candidates::default())
         });
         let changed = reader.owners != self.reader.owners;
@@ -268,7 +292,11 @@ impl sse::Feed<Wake> for Feed {
             Err(e) if matches!(e.status.as_u16(), 401 | 403) => return None,
             Err(_) => self.replace(None),
         };
-        Some(if changed { Out::one(self.snapshot()) } else { Out::default() })
+        Some(if changed {
+            Out::one(self.snapshot())
+        } else {
+            Out::default()
+        })
     }
 }
 
@@ -285,13 +313,34 @@ async fn events_route(
     let rx = state.turns.activity().subscribe();
     let targets = targets_for(&state, caller, q.user.as_deref()).await?;
     // A refused stream (429) is not a read: the permit comes first and the audit row after it.
-    let permit = state.activity_streams.acquire(caller).ok_or_else(|| sse::too_many_streams("activity"))?;
+    let permit = state
+        .activity_streams
+        .acquire(caller)
+        .ok_or_else(|| sse::too_many_streams("activity"))?;
     // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
     delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
     let (reader, labels) = reader_from(caller, &targets);
     let start = start_for(&state, &headers, &reader, q.turn.as_deref());
-    let mut feed = Feed { state: state.clone(), headers, reader, labels, user: q.user, turn: q.turn, high_water: 0 };
+    let mut feed = Feed {
+        state: state.clone(),
+        headers,
+        reader,
+        labels,
+        user: q.user,
+        turn: q.turn,
+        high_water: 0,
+    };
     let first = feed.start(start);
-    let source = ActivitySource { rx, roster_rx: None };
-    Ok(Sse::new(sse::drive(source, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
+    let source = ActivitySource {
+        rx,
+        roster_rx: None,
+    };
+    Ok(Sse::new(sse::drive(
+        source,
+        feed,
+        first,
+        permit,
+        Timing::keepalive(state.approval_keepalive),
+    ))
+    .into_response())
 }

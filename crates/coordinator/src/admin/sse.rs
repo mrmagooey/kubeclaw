@@ -56,7 +56,12 @@ pub enum ResetReason {
 
 impl ResetReason {
     #[cfg(test)]
-    pub const ALL: [ResetReason; 4] = [ResetReason::Lagged, ResetReason::UnknownId, ResetReason::Expired, ResetReason::Restart];
+    pub const ALL: [ResetReason; 4] = [
+        ResetReason::Lagged,
+        ResetReason::UnknownId,
+        ResetReason::Expired,
+        ResetReason::Restart,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -103,8 +108,12 @@ pub fn keepalive() -> Event {
 
 /// 429 for a caller at its stream cap, with `Retry-After`. The one constructor for every stream.
 pub(crate) fn too_many_streams(what: &str) -> AdminError {
-    AdminError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_streams", format!("too many {what} event streams are open"))
-        .with_retry_after(STREAM_RETRY_AFTER_SECS)
+    AdminError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_streams",
+        format!("too many {what} event streams are open"),
+    )
+    .with_retry_after(STREAM_RETRY_AFTER_SECS)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -122,10 +131,17 @@ pub fn last_event_id(headers: &HeaderMap) -> LastId {
     let Some(raw) = headers.get("last-event-id") else {
         return LastId::Absent;
     };
-    let parsed = raw.to_str().ok().and_then(|v| v.rsplit_once('-')).and_then(|(epoch, seq)| {
-        let seq: u64 = seq.parse().ok()?;
-        (!epoch.is_empty()).then(|| LastId::At { epoch: epoch.to_string(), seq })
-    });
+    let parsed = raw
+        .to_str()
+        .ok()
+        .and_then(|v| v.rsplit_once('-'))
+        .and_then(|(epoch, seq)| {
+            let seq: u64 = seq.parse().ok()?;
+            (!epoch.is_empty()).then(|| LastId::At {
+                epoch: epoch.to_string(),
+                seq,
+            })
+        });
     parsed.unwrap_or(LastId::Malformed)
 }
 
@@ -148,7 +164,11 @@ pub enum Start<R> {
 }
 
 /// Decides how a stream starts from the request's `Last-Event-ID`, the server's `epoch` and the store's `replay` of the events after a seq.
-pub fn decide<R>(headers: &HeaderMap, epoch: &str, replay: impl FnOnce(u64) -> Result<R, ReplayErr>) -> Start<R> {
+pub fn decide<R>(
+    headers: &HeaderMap,
+    epoch: &str,
+    replay: impl FnOnce(u64) -> Result<R, ReplayErr>,
+) -> Start<R> {
     match last_event_id(headers) {
         LastId::Absent => Start::Fresh,
         LastId::Malformed => Start::Reset(ResetReason::UnknownId),
@@ -201,7 +221,10 @@ impl<T> Journal<T> {
         Journal {
             epoch: format!("{:016x}", rand::random::<u64>()),
             cap: held.max(1),
-            inner: Mutex::new(JournalInner { seq: 0, held: VecDeque::new() }),
+            inner: Mutex::new(JournalInner {
+                seq: 0,
+                held: VecDeque::new(),
+            }),
             tx: broadcast::channel(broadcast.max(1)).0,
         }
     }
@@ -218,7 +241,10 @@ impl<T> Journal<T> {
     pub fn publish(&self, item: T) -> u64 {
         let mut inner = self.lock();
         inner.seq += 1;
-        let entry = Arc::new(Sequenced { seq: inner.seq, item });
+        let entry = Arc::new(Sequenced {
+            seq: inner.seq,
+            item,
+        });
         if inner.held.len() >= self.cap {
             inner.held.pop_front();
         }
@@ -248,7 +274,12 @@ impl<T> Journal<T> {
         if after + 1 < first_held {
             return Err(ReplayErr::TooOld);
         }
-        Ok(inner.held.iter().filter(|e| e.seq > after).cloned().collect())
+        Ok(inner
+            .held
+            .iter()
+            .filter(|e| e.seq > after)
+            .cloned()
+            .collect())
     }
 }
 
@@ -275,7 +306,13 @@ impl Default for Streams {
 
 impl Streams {
     pub fn with_caps(global: usize, per_principal: usize) -> Self {
-        Self { inner: Arc::new(StreamsInner { global_cap: global, per_principal_cap: per_principal, open: Mutex::new((0, HashMap::new())) }) }
+        Self {
+            inner: Arc::new(StreamsInner {
+                global_cap: global,
+                per_principal_cap: per_principal,
+                open: Mutex::new((0, HashMap::new())),
+            }),
+        }
     }
 
     /// A permit for one more stream, or `None` at either cap.
@@ -287,7 +324,10 @@ impl Streams {
         }
         open.0 += 1;
         open.1.insert(principal.0, mine + 1);
-        Some(StreamPermit { inner: self.inner.clone(), principal: principal.0 })
+        Some(StreamPermit {
+            inner: self.inner.clone(),
+            principal: principal.0,
+        })
     }
 
     /// Streams open now (tests).
@@ -394,7 +434,10 @@ pub struct Timing {
 
 impl Timing {
     pub fn keepalive(keepalive: Duration) -> Timing {
-        Timing { keepalive, poll: None }
+        Timing {
+            keepalive,
+            poll: None,
+        }
     }
 }
 
@@ -468,11 +511,23 @@ mod tests {
     fn a_journal_numbers_events_from_one_and_replays_after_an_id() {
         let j = Journal::<&str>::default();
         assert_eq!(j.head(), 0);
-        assert_eq!(j.replay_after(0).unwrap().len(), 0, "nothing held, nothing missed");
+        assert_eq!(
+            j.replay_after(0).unwrap().len(),
+            0,
+            "nothing held, nothing missed"
+        );
         assert_eq!([j.publish("a"), j.publish("b"), j.publish("c")], [1, 2, 3]);
-        let after1: Vec<_> = j.replay_after(1).unwrap().iter().map(|e| (e.seq, e.item)).collect();
+        let after1: Vec<_> = j
+            .replay_after(1)
+            .unwrap()
+            .iter()
+            .map(|e| (e.seq, e.item))
+            .collect();
         assert_eq!(after1, [(2, "b"), (3, "c")]);
-        assert!(j.replay_after(3).unwrap().is_empty(), "the newest id misses nothing");
+        assert!(
+            j.replay_after(3).unwrap().is_empty(),
+            "the newest id misses nothing"
+        );
         assert_eq!(j.replay_after(4).unwrap_err(), ReplayErr::Future);
     }
 
@@ -483,7 +538,11 @@ mod tests {
             j.publish(n);
         }
         // Held: seq 3, 4, 5.
-        assert_eq!(j.replay_after(2).unwrap().len(), 3, "after 2 is exactly what is held");
+        assert_eq!(
+            j.replay_after(2).unwrap().len(),
+            3,
+            "after 2 is exactly what is held"
+        );
         assert_eq!(j.replay_after(1).unwrap_err(), ReplayErr::TooOld);
         assert_eq!(j.replay_after(0).unwrap_err(), ReplayErr::TooOld);
     }
@@ -502,23 +561,49 @@ mod tests {
     fn the_start_is_fresh_a_replay_or_a_reset_with_a_reason() {
         let ok = |_: u64| -> Result<&str, ReplayErr> { Ok("events") };
         assert!(matches!(decide(&headers(None), "e1", ok), Start::Fresh));
-        assert!(matches!(decide(&headers(Some("e1-5")), "e1", ok), Start::Replay("events", 5)));
-        for (id, reason) in [("garbage", ResetReason::UnknownId), ("e1-x", ResetReason::UnknownId), ("-5", ResetReason::UnknownId), ("e2-5", ResetReason::Restart)] {
-            assert!(matches!(decide(&headers(Some(id)), "e1", ok), Start::Reset(r) if r == reason), "{id}");
+        assert!(matches!(
+            decide(&headers(Some("e1-5")), "e1", ok),
+            Start::Replay("events", 5)
+        ));
+        for (id, reason) in [
+            ("garbage", ResetReason::UnknownId),
+            ("e1-x", ResetReason::UnknownId),
+            ("-5", ResetReason::UnknownId),
+            ("e2-5", ResetReason::Restart),
+        ] {
+            assert!(
+                matches!(decide(&headers(Some(id)), "e1", ok), Start::Reset(r) if r == reason),
+                "{id}"
+            );
         }
         let old = |_: u64| -> Result<&str, ReplayErr> { Err(ReplayErr::TooOld) };
-        assert!(matches!(decide(&headers(Some("e1-1")), "e1", old), Start::Reset(ResetReason::Expired)));
+        assert!(matches!(
+            decide(&headers(Some("e1-1")), "e1", old),
+            Start::Reset(ResetReason::Expired)
+        ));
         let future = |_: u64| -> Result<&str, ReplayErr> { Err(ReplayErr::Future) };
-        assert!(matches!(decide(&headers(Some("e1-99")), "e1", future), Start::Reset(ResetReason::UnknownId)));
+        assert!(matches!(
+            decide(&headers(Some("e1-99")), "e1", future),
+            Start::Reset(ResetReason::UnknownId)
+        ));
         // An epoch that itself contains a dash still parses on its last one.
-        assert_eq!(last_event_id(&headers(Some("a-b-7"))), LastId::At { epoch: "a-b".into(), seq: 7 });
+        assert_eq!(
+            last_event_id(&headers(Some("a-b-7"))),
+            LastId::At {
+                epoch: "a-b".into(),
+                seq: 7
+            }
+        );
     }
 
     #[test]
     fn data_frames_carry_an_id_and_control_frames_do_not() {
         let rendered = |e: Event| format!("{e:?}");
         assert!(rendered(data("e-1", "approval.created", &json!({}))).contains("e-1"));
-        assert!(!rendered(reset(ResetReason::Lagged)).contains("id"), "reset has no id");
+        assert!(
+            !rendered(reset(ResetReason::Lagged)).contains("id"),
+            "reset has no id"
+        );
         assert!(!rendered(session_expired()).contains("id"));
         let reasons: Vec<_> = ResetReason::ALL.iter().map(|r| r.as_str()).collect();
         assert_eq!(reasons, ["lagged", "unknown_id", "expired", "restart"]);
@@ -547,10 +632,15 @@ mod tests {
     }
 
     fn permit() -> StreamPermit {
-        Streams::default().acquire(PrincipalId(Uuid::new_v4())).unwrap()
+        Streams::default()
+            .acquire(PrincipalId(Uuid::new_v4()))
+            .unwrap()
     }
 
-    async fn names(stream: impl futures::Stream<Item = Result<Event, Infallible>>, n: usize) -> Vec<String> {
+    async fn names(
+        stream: impl futures::Stream<Item = Result<Event, Infallible>>,
+        n: usize,
+    ) -> Vec<String> {
         futures::pin_mut!(stream);
         let mut out = Vec::new();
         while let Some(Ok(e)) = stream.next().await {
@@ -569,18 +659,42 @@ mod tests {
         for n in 0..10 {
             tx.send(n).unwrap();
         }
-        let s = drive(rx, Probe { keepalives: 0, expire_after: 99 }, vec![], permit(), Timing::keepalive(Duration::from_secs(60)));
+        let s = drive(
+            rx,
+            Probe {
+                keepalives: 0,
+                expire_after: 99,
+            },
+            vec![],
+            permit(),
+            Timing::keepalive(Duration::from_secs(60)),
+        );
         let frames = names(s, 4).await;
-        assert!(frames[0].contains("reset") && frames[0].contains("lagged"), "{frames:?}");
+        assert!(
+            frames[0].contains("reset") && frames[0].contains("lagged"),
+            "{frames:?}"
+        );
         assert!(frames[1].contains("snapshot"), "{frames:?}");
-        assert!(frames[2].contains("n.seen"), "it keeps delivering after the snapshot: {frames:?}");
+        assert!(
+            frames[2].contains("n.seen"),
+            "it keeps delivering after the snapshot: {frames:?}"
+        );
         drop(tx);
     }
 
     #[tokio::test]
     async fn an_ended_credential_sends_session_expired_and_then_closes_after_a_keepalive() {
         let (tx, rx) = broadcast::channel::<u32>(2);
-        let s = drive(rx, Probe { keepalives: 0, expire_after: 2 }, vec![], permit(), Timing::keepalive(Duration::from_millis(20)));
+        let s = drive(
+            rx,
+            Probe {
+                keepalives: 0,
+                expire_after: 2,
+            },
+            vec![],
+            permit(),
+            Timing::keepalive(Duration::from_millis(20)),
+        );
         futures::pin_mut!(s);
         let mut seen = Vec::new();
         while let Some(Ok(e)) = s.next().await {
@@ -609,11 +723,18 @@ mod tests {
             async fn on_poll(&mut self) -> Out {
                 self.0 += 1;
                 let frame = data(&format!("p-{}", self.0), "run.updated", &json!({}));
-                if self.0 == 3 { Out::ended(vec![frame]) } else { Out::one(frame) }
+                if self.0 == 3 {
+                    Out::ended(vec![frame])
+                } else {
+                    Out::one(frame)
+                }
             }
         }
         let (tx, rx) = broadcast::channel::<u32>(2);
-        let timing = Timing { keepalive: Duration::from_secs(60), poll: Some(Duration::from_millis(10)) };
+        let timing = Timing {
+            keepalive: Duration::from_secs(60),
+            poll: Some(Duration::from_millis(10)),
+        };
         let s = drive(rx, Poller(0), vec![], permit(), timing);
         futures::pin_mut!(s);
         let mut n = 0;
@@ -627,7 +748,10 @@ mod tests {
     #[test]
     fn stream_permits_cap_per_principal_and_per_process_and_free_on_drop() {
         let streams = Streams::with_caps(3, 2);
-        let (a, b) = (PrincipalId(Uuid::from_u128(1)), PrincipalId(Uuid::from_u128(2)));
+        let (a, b) = (
+            PrincipalId(Uuid::from_u128(1)),
+            PrincipalId(Uuid::from_u128(2)),
+        );
         let p1 = streams.acquire(a).unwrap();
         let _p2 = streams.acquire(a).unwrap();
         assert!(streams.acquire(a).is_none(), "per principal");
@@ -641,7 +765,10 @@ mod tests {
     #[test]
     fn a_cap_answers_429_with_retry_after() {
         let e = too_many_streams("approval");
-        assert_eq!((e.status.as_u16(), e.code.as_str()), (429, "too_many_streams"));
+        assert_eq!(
+            (e.status.as_u16(), e.code.as_str()),
+            (429, "too_many_streams")
+        );
         assert_eq!(e.retry_after_secs, Some(STREAM_RETRY_AFTER_SECS));
     }
 }

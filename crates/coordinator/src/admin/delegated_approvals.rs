@@ -27,9 +27,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -41,13 +41,15 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::access::AdminRoutes;
-use super::approval_api::{arguments_value, internal, merged, not_found, parse_id, pending_page, row_view};
+use super::approval_api::{
+    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view,
+};
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
 use super::delegated_stream::{session_check, Candidates};
-use super::sse::{self, Out, Sequenced, Start, Timing};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::sse::{self, Out, Sequenced, Start, Timing};
 use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
@@ -434,14 +436,25 @@ impl Feed {
             return None;
         }
         // A failed lookup delivers nothing (fail closed).
-        let grant = delegation::can(&self.state.pool, self.caller, SCOPE, owner).await.ok().flatten();
+        let grant = delegation::can(&self.state.pool, self.caller, SCOPE, owner)
+            .await
+            .ok()
+            .flatten();
         let Some(grant) = grant else {
             self.candidates.labels.remove(&owner);
             return None;
         };
         // Fresh per event: the grant above and the caller's effective grants (a new `Delegate`) are read now, not at snapshot time.
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);
-        let body = project(&self.state, &who, Some(&grant), view, &Target::from_grant(&grant).label(), None).await;
+        let body = project(
+            &self.state,
+            &who,
+            Some(&grant),
+            view,
+            &Target::from_grant(&grant).label(),
+            None,
+        )
+        .await;
         Some(sse::data(&sse::event_id(&self.epoch, ev.seq), name, &body))
     }
 
@@ -449,24 +462,38 @@ impl Feed {
     /// candidates (every grant's target) and the visible targets; writes no audit row (O6 is one row at open).
     async fn snapshot(&mut self) -> Result<Event, AdminError> {
         let head = self.state.turns.approvals().journal().head();
-        let all = delegation::targets(&self.state.pool, self.caller).await.map_err(internal)?;
-        let visible = delegation::visible(&self.state.pool, self.caller, SCOPE).await.map_err(internal)?;
+        let all = delegation::targets(&self.state.pool, self.caller)
+            .await
+            .map_err(internal)?;
+        let visible = delegation::visible(&self.state.pool, self.caller, SCOPE)
+            .await
+            .map_err(internal)?;
         let items = self.items(&visible).await?;
         self.candidates = Candidates::of(&all);
         self.high_water = head;
-        Ok(sse::snapshot(&sse::event_id(&self.epoch, head), &json!({ "items": items })))
+        Ok(sse::snapshot(
+            &sse::event_id(&self.epoch, head),
+            &json!({ "items": items }),
+        ))
     }
 
     /// The opening snapshot over the targets already loaded for the open (the head was read at the subscription).
     async fn snapshot_for(&mut self, visible: &[Target]) -> Result<Event, AdminError> {
         let items = self.items(visible).await?;
-        Ok(sse::snapshot(&sse::event_id(&self.epoch, self.high_water), &json!({ "items": items })))
+        Ok(sse::snapshot(
+            &sse::event_id(&self.epoch, self.high_water),
+            &json!({ "items": items }),
+        ))
     }
 
     /// The snapshot items of `visible`, and the ids they hold (so a `created` event of the same approval is not sent twice).
     async fn items(&mut self, visible: &[Target]) -> Result<Vec<Value>, AdminError> {
         let principals: Vec<Uuid> = visible.iter().map(|t| t.id).collect();
-        let pending = if principals.is_empty() { Vec::new() } else { pending_views(&self.state, &principals).await? };
+        let pending = if principals.is_empty() {
+            Vec::new()
+        } else {
+            pending_views(&self.state, &principals).await?
+        };
         let labels = delegation::labels(visible);
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);
         let grants = active_grants(&self.state, self.caller).await?;
@@ -474,7 +501,17 @@ impl Feed {
         let mut items: Vec<Value> = Vec::with_capacity(pending.len());
         for v in &pending {
             let label = label_of(&labels, v.principal.0);
-            items.push(project(&self.state, &who, grants.get(&v.principal.0), v, label, Some(&required)).await);
+            items.push(
+                project(
+                    &self.state,
+                    &who,
+                    grants.get(&v.principal.0),
+                    v,
+                    label,
+                    Some(&required),
+                )
+                .await,
+            );
         }
         self.in_snapshot = pending.iter().map(|v| v.id).collect();
         Ok(items)
@@ -499,7 +536,10 @@ impl sse::Feed<Item> for Feed {
                 self.candidates = Candidates::default();
                 self.in_snapshot.clear();
                 self.high_water = self.state.turns.approvals().journal().head();
-                vec![sse::snapshot(&sse::event_id(&self.epoch, self.high_water), &json!({ "items": [] }))]
+                vec![sse::snapshot(
+                    &sse::event_id(&self.epoch, self.high_water),
+                    &json!({ "items": [] }),
+                )]
             }
         }
     }
@@ -532,12 +572,19 @@ async fn events_route(
     Session(caller): Session,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
-    let permit = state.approval_streams.acquire(caller).ok_or_else(|| sse::too_many_streams("approval"))?;
+    let permit = state
+        .approval_streams
+        .acquire(caller)
+        .ok_or_else(|| sse::too_many_streams("approval"))?;
     // Subscribe before reading anything, so nothing emitted in between is missed.
     let (rx, head) = state.turns.approvals().journal().subscribe();
     let epoch = state.turns.approvals().journal().epoch().to_string();
-    let all = delegation::targets(&state.pool, caller).await.map_err(internal)?;
-    let visible = delegation::visible(&state.pool, caller, SCOPE).await.map_err(internal)?;
+    let all = delegation::targets(&state.pool, caller)
+        .await
+        .map_err(internal)?;
+    let visible = delegation::visible(&state.pool, caller, SCOPE)
+        .await
+        .map_err(internal)?;
     // O6: opening the stream is one read; no row per event, keepalive or re-sent snapshot.
     delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, &visible).await?;
     // Every grant's target is a candidate; the per-event `can(SCOPE)` narrows to the scope.
@@ -550,7 +597,9 @@ async fn events_route(
         in_snapshot: HashSet::new(),
         high_water: head,
     };
-    let start = sse::decide(&headers, &epoch, |after| state.turns.approvals().journal().replay_after(after));
+    let start = sse::decide(&headers, &epoch, |after| {
+        state.turns.approvals().journal().replay_after(after)
+    });
     let first = match start {
         Start::Replay(events, after) => {
             feed.high_water = events.last().map_or(after, |e| e.seq);
@@ -563,7 +612,14 @@ async fn events_route(
         Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot_for(&visible).await?],
         Start::Fresh => vec![feed.snapshot_for(&visible).await?],
     };
-    Ok(Sse::new(sse::drive(rx, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
+    Ok(Sse::new(sse::drive(
+        rx,
+        feed,
+        first,
+        permit,
+        Timing::keepalive(state.approval_keepalive),
+    ))
+    .into_response())
 }
 
 #[cfg(test)]

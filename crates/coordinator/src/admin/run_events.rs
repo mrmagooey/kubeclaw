@@ -64,7 +64,11 @@ const TOOL_CALLS: Access = Access::Authenticated {
 pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/agent-runs/:id/approval", run_approval_route, RUNS)
-        .get("/v1/tool-calls/:id/approval", call_approval_route, TOOL_CALLS)
+        .get(
+            "/v1/tool-calls/:id/approval",
+            call_approval_route,
+            TOOL_CALLS,
+        )
 }
 
 /// The event stream routes, merged outside the request timeout.
@@ -87,8 +91,12 @@ enum Projection {
 fn projection(credential: &Credential, run: &ApiRun) -> Projection {
     match credential {
         Credential::Session => Projection::Owner,
-        Credential::ApiKey { approvals: true, .. } => Projection::Owner,
-        Credential::ApiKey { key_id, .. } if run.row.api_key_id == Some(*key_id) => Projection::Owner,
+        Credential::ApiKey {
+            approvals: true, ..
+        } => Projection::Owner,
+        Credential::ApiKey { key_id, .. } if run.row.api_key_id == Some(*key_id) => {
+            Projection::Owner
+        }
         Credential::ApiKey { .. } => Projection::Redacted,
     }
 }
@@ -112,9 +120,14 @@ async fn approval_for(
     if projection(credential, run) == Projection::Owner {
         if let Credential::ApiKey { key_id, .. } = credential {
             if object.get("arguments").is_some() {
-                kubeclaw_store::audit::insert_key_argument_read(&state.pool, owner.0, *key_id, approval)
-                    .await
-                    .map_err(runs::internal)?;
+                kubeclaw_store::audit::insert_key_argument_read(
+                    &state.pool,
+                    owner.0,
+                    *key_id,
+                    approval,
+                )
+                .await
+                .map_err(runs::internal)?;
             }
         }
         return Ok(Some(object));
@@ -134,26 +147,45 @@ fn redact(object: &mut Value) {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // GET /v1/{agent-runs,tool-calls}/:id/approval
 
-async fn run_approval_route(State(state): State<Arc<AdminState>>, authed: Authed, AdminPath(id): AdminPath<String>, _: StrictQuery<NoParams>) -> Response {
+async fn run_approval_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    AdminPath(id): AdminPath<String>,
+    _: StrictQuery<NoParams>,
+) -> Response {
     runs::finish(approval(&state, &authed, &id, Kind::Run).await)
 }
 
-async fn call_approval_route(State(state): State<Arc<AdminState>>, authed: Authed, AdminPath(id): AdminPath<String>, _: StrictQuery<NoParams>) -> Response {
+async fn call_approval_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    AdminPath(id): AdminPath<String>,
+    _: StrictQuery<NoParams>,
+) -> Response {
     runs::finish(approval(&state, &authed, &id, Kind::ToolCall).await)
 }
 
 /// The approval a parked run waits on, as the caller may see it: `404` for a run of another user, a run that is not parked, and (O10) a
 /// key that neither started the run nor carries the `approvals` flag.
-async fn approval(state: &AdminState, authed: &Authed, id: &str, kind: Kind) -> Result<Response, AdminError> {
+async fn approval(
+    state: &AdminState,
+    authed: &Authed,
+    id: &str,
+    kind: Kind,
+) -> Result<Response, AdminError> {
     let principal = runs::caller(state, authed)?;
     let id = runs::parse_id(id, kind)?;
     let run = runs::load(state, id, principal, kind).await?;
     if projection(&authed.credential, &run) != Projection::Owner {
         return Err(no_pending_approval());
     }
-    let pending = agent_run::pending_approval_id(&state.pool, run.row.id).await.map_err(runs::internal)?;
+    let pending = agent_run::pending_approval_id(&state.pool, run.row.id)
+        .await
+        .map_err(runs::internal)?;
     let object = match pending {
-        Some(approval_id) => approval_for(state, principal, &authed.credential, &run, approval_id).await?,
+        Some(approval_id) => {
+            approval_for(state, principal, &authed.credential, &run, approval_id).await?
+        }
         None => None,
     };
     Ok(Json(object.ok_or_else(no_pending_approval)?).into_response())
@@ -222,11 +254,22 @@ impl RunFeed {
 
     /// The `approval.created` frame of the approval the run waits on, as this caller may see it (the arguments only after their audit row).
     async fn created_frame(&mut self, run: &ApiRun, approval: Uuid) -> Option<Event> {
-        let object = match approval_for(&self.state, self.principal, &self.credential, run, approval).await {
+        let object = match approval_for(
+            &self.state,
+            self.principal,
+            &self.credential,
+            run,
+            approval,
+        )
+        .await
+        {
             Ok(o) => o?,
             // The audit row could not be written: deliver the approval without its arguments.
             Err(_) => {
-                let mut o = owner_object(&self.state, self.principal, approval).await.ok().flatten()?;
+                let mut o = owner_object(&self.state, self.principal, approval)
+                    .await
+                    .ok()
+                    .flatten()?;
                 redact(&mut o);
                 o
             }
@@ -236,7 +279,10 @@ impl RunFeed {
 
     /// The `approval.resolved` frame of an approval the run no longer waits on: its stored object, never with arguments.
     async fn resolved_frame(&mut self, approval: Uuid) -> Option<Event> {
-        let row = approval_request::get(&self.state.pool, approval).await.ok().flatten()?;
+        let row = approval_request::get(&self.state.pool, approval)
+            .await
+            .ok()
+            .flatten()?;
         if row.principal != self.principal.0 {
             return None;
         }
@@ -263,14 +309,20 @@ impl RunFeed {
         if self.done {
             frames.push(self.frame("run.updated", &view));
         }
-        Ok(Out { frames, end: self.done })
+        Ok(Out {
+            frames,
+            end: self.done,
+        })
     }
 
     async fn pending_of(&self, run: &ApiRun) -> Option<Uuid> {
         if run.row.status() != Some(kubeclaw_store::agent_run::RunStatus::Waiting) {
             return None;
         }
-        agent_run::pending_approval_id(&self.state.pool, run.row.id).await.ok().flatten()
+        agent_run::pending_approval_id(&self.state.pool, run.row.id)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Reads the run and says what changed since the last look.
@@ -281,7 +333,9 @@ impl RunFeed {
         let run = match self.load().await {
             Ok(run) => run,
             Err(e) if e.status == axum::http::StatusCode::NOT_FOUND => {
-                return Out::ended(vec![self.frame("run.deleted", &json!({ "id": self.run_id }))]);
+                return Out::ended(vec![
+                    self.frame("run.deleted", &json!({ "id": self.run_id }))
+                ]);
             }
             Err(e) => {
                 tracing::warn!(code = %e.code, "run event stream could not read its run; trying again");
@@ -308,7 +362,10 @@ impl RunFeed {
             frames.extend(self.created_frame(&run, approval).await);
         }
         self.done = runs::is_terminal(&run.row);
-        Out { frames, end: self.done }
+        Out {
+            frames,
+            end: self.done,
+        }
     }
 }
 
@@ -348,19 +405,28 @@ impl Feed<Item> for RunFeed {
 
 /// Opens the stream: 401/404 as for the run's `GET`, then the cap (`429`), then `snapshot`. A `Last-Event-ID` is always a `reset`: ids of a
 /// run stream count the frames of one connection and nothing is kept for replay.
-async fn events(state: &Arc<AdminState>, authed: &Authed, headers: &HeaderMap, id: &str, kind: Kind) -> Result<Response, AdminError> {
+async fn events(
+    state: &Arc<AdminState>,
+    authed: &Authed,
+    headers: &HeaderMap,
+    id: &str,
+    kind: Kind,
+) -> Result<Response, AdminError> {
     let principal = runs::caller(state, authed)?;
     let run_id = runs::parse_id(id, kind)?;
     // Subscribe before reading the run, so an approval announced in between is not missed (it would only be seen at the next poll).
     let (rx, _) = state.turns.approvals().journal().subscribe();
     runs::load(state, run_id, principal, kind).await?;
-    let permit = state.run_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("run"))?;
+    let permit = state
+        .run_streams
+        .acquire(principal)
+        .ok_or_else(|| sse::too_many_streams("run"))?;
     let epoch = state.turns.approvals().journal().epoch().to_string();
     let mut feed = RunFeed {
         state: state.clone(),
         headers: headers.clone(),
         principal,
-        credential: authed.credential.clone(),
+        credential: authed.credential,
         kind,
         run_id,
         epoch: epoch.clone(),
@@ -376,10 +442,16 @@ async fn events(state: &Arc<AdminState>, authed: &Authed, headers: &HeaderMap, i
     }
     let opened = feed.opening().await?;
     first.extend(opened.frames);
-    let timing = Timing { keepalive: state.approval_keepalive, poll: Some(state.run_event_poll) };
+    let timing = Timing {
+        keepalive: state.approval_keepalive,
+        poll: Some(state.run_event_poll),
+    };
     if opened.end {
         // Already terminal: the frames, then a normal close.
-        let frames: Vec<_> = first.into_iter().map(Ok::<_, std::convert::Infallible>).collect();
+        let frames: Vec<_> = first
+            .into_iter()
+            .map(Ok::<_, std::convert::Infallible>)
+            .collect();
         drop(permit);
         return Ok(Sse::new(futures::stream::iter(frames)).into_response());
     }
