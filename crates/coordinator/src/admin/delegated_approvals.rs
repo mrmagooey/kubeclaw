@@ -402,7 +402,7 @@ async fn get_route(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// GET /v1/delegated/approvals/events
+// GET /v1/delegated/approval-events
 
 /// The state of one open stream: who is reading, which owners are worth a grant check, and what the snapshot already showed.
 struct Feed {

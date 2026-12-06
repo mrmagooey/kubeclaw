@@ -689,7 +689,7 @@ async fn a_restart_while_waiting_keeps_the_request_listed_and_deciding_it_resume
     assert_eq!((code, one["arguments"].clone()), (200, json!({"to": "x@y"})));
 
     // The SSE snapshot of the new instance holds it; the decision is announced on the stream.
-    let mut stream = b.http.get(format!("http://{}/v1/approvals/events", b.addr)).bearer_auth(&b.alice).send().await.unwrap();
+    let mut stream = b.http.get(format!("http://{}/v1/approval-events", b.addr)).bearer_auth(&b.alice).send().await.unwrap();
     let mut seen = String::new();
     tokio::time::timeout(WAIT, async {
         while !seen.contains(&id.to_string()) {
@@ -1003,7 +1003,7 @@ async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
     assert_eq!(code, 200, "{list}");
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     assert!(!list.to_string().contains("secret@y") && list["items"][0].get("arguments").is_none(), "{list}");
-    let mut sse = w.a.http.get(format!("http://{}/v1/approvals/events", w.a.addr)).bearer_auth(&w.a.alice).send().await.unwrap();
+    let mut sse = w.a.http.get(format!("http://{}/v1/approval-events", w.a.addr)).bearer_auth(&w.a.alice).send().await.unwrap();
     let snapshot = sse_until(&mut sse, &id.to_string()).await;
     assert!(!snapshot.contains("\"arguments\"") && !snapshot.contains("secret@y"), "{snapshot}");
     assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);

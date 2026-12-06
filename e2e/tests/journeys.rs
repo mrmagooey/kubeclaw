@@ -534,7 +534,7 @@ fn approval_audit(hw: i64, reason: &str, verdict: &str) -> Result<String> {
 //
 // channel-http -> coordinator -> broker -> fake-llm, two tool Jobs and capability-echo in one model step, the approval gate answered
 // from chat and from the user API, two foreground subagent runs, then the operator's read side (usage, approvals, conversations,
-// activity). The user's signed-in streams (`/v1/activity/events`, `/v1/approvals/events`) stay open for the whole conversation.
+// activity). The user's signed-in streams (`/v1/activity/events`, `/v1/approval-events`) stay open for the whole conversation.
 #[test]
 fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -> Result<()> {
     let stage = Stage::open(
@@ -550,7 +550,7 @@ fn a_research_session_uses_tools_approvals_and_subagents_in_one_conversation() -
     let conv = unique("jr-research");
     let token = stage.sign_in_user()?;
     let activity = stage.stream(&token, "/v1/activity/events")?;
-    let approvals = stage.stream(&token, "/v1/approvals/events")?;
+    let approvals = stage.stream(&token, "/v1/approval-events")?;
     let hw = audit_high_water()?;
     let ended = |n: usize| {
         activity

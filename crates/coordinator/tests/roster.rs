@@ -744,8 +744,8 @@ async fn member_sees_pending_approval_tool_name_but_no_id() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == "approval.pending")
-        .expect("approval.pending");
+        .find(|e| e["kind"] == "approval.created")
+        .expect("approval.created");
     assert!(pending["tool"].is_string(), "{pending}");
     assert!(pending.get("approval_id").is_none(), "{pending}");
     assert_eq!(decide(&aw.w, id, "approve", &sha).await.0, 200);

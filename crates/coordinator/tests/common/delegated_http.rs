@@ -202,6 +202,8 @@ enum Raw {
 pub struct Frame {
     pub name: String,
     pub data: Value,
+    /// The frame's `id:` (data frames have one, control frames do not).
+    pub id: Option<String>,
 }
 
 impl Sse {
@@ -274,6 +276,7 @@ impl Sse {
             let data = field("data:").unwrap_or_default();
             return Next::Frame(Frame {
                 name: field("event:").unwrap_or_default(),
+                id: field("id:"),
                 data: serde_json::from_str(&data).unwrap(),
             });
         }

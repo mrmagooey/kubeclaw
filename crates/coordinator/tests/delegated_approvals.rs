@@ -1,5 +1,5 @@
 //! Delegated access, cycle 2 (docs/specs/2026-12-05-v2-delegated-access.md D4-D6, D13): `GET /v1/delegated/approvals`,
-//! `GET /v1/delegated/approvals/:id` and `GET /v1/delegated/approvals/events` against real gated turns of alice. bob is the delegate,
+//! `GET /v1/delegated/approvals/:id` and `GET /v1/delegated/approval-events` against real gated turns of alice. bob is the delegate,
 //! carol another user, dave a user with no grant at all. Every refusal has an accepted twin that differs only in the tested property.
 
 mod common;
@@ -287,7 +287,7 @@ async fn an_api_key_is_session_required_on_every_route() {
             "{path}"
         );
     }
-    let refused = Sse::open(d.w.addr, &key, "/v1/delegated/approvals/events")
+    let refused = Sse::open(d.w.addr, &key, "/v1/delegated/approval-events")
         .await
         .err()
         .unwrap();
@@ -403,7 +403,7 @@ async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one_without_its
         .await;
     assert_eq!(status, 200, "{one}");
     assert_eq!(key_label(&one), expected, "{one}");
-    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     let snap = sse.next().await;
@@ -464,7 +464,7 @@ async fn publish(d: &D, owner: &str) -> String {
 }
 
 async fn open_events(d: &D, token: &str) -> Sse {
-    let mut sse = Sse::open(d.w.addr, token, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, token, "/v1/delegated/approval-events")
         .await
         .unwrap();
     assert_eq!(sse.next().await.name, "snapshot");
@@ -567,7 +567,7 @@ async fn the_stream_delivers_a_visible_owners_events_and_stops_after_a_revoke() 
     .await;
     let g = d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
     d.grant("bob", "carol", &[Scope::ApprovalsRead]).await;
-    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     let snap = sse.next().await;
@@ -628,14 +628,14 @@ async fn the_stream_snapshot_lists_only_visible_pending_approvals_and_a_dead_ses
     .await;
     d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
     let (run, id, sha) = start(&d.w, "c1").await;
-    let mut seen = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut seen = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     let snap = seen.next().await;
     assert_eq!(snap.data["items"].as_array().unwrap().len(), 1);
     assert_eq!(snap.data["items"][0]["user"]["username"], "alice");
     assert_no_arguments(&snap.data, &sha);
-    let mut other = Sse::open(d.w.addr, &d.dave, "/v1/delegated/approvals/events")
+    let mut other = Sse::open(d.w.addr, &d.dave, "/v1/delegated/approval-events")
         .await
         .unwrap();
     assert_eq!(

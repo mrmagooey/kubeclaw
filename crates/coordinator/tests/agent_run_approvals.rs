@@ -346,7 +346,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     let (status, admin_list) = http_get(&w, &admin_token, "/admin/approvals?status=pending").await;
     assert_eq!((status, admin_list["items"][0]["agent_run"].clone()), (200, label.clone()));
     let mut events = w.deps.turn_control.approvals().subscribe();
-    let sse = w.http.get(format!("http://{}/v1/approvals/events", w.addr)).bearer_auth(&w.token).send().await.unwrap();
+    let sse = w.http.get(format!("http://{}/v1/approval-events", w.addr)).bearer_auth(&w.token).send().await.unwrap();
     assert_eq!(sse.status(), 200);
     let mut sse = Sse { resp: sse, buf: String::new() };
     let (name, snapshot) = sse.event().await;

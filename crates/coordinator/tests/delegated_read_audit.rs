@@ -174,7 +174,7 @@ async fn opening_a_stream_writes_its_rows_once_and_events_and_keepalives_write_n
     let ga = d.grant("alice").await;
     let bob = dh::uid(&d.aw.w.pool, "bob").await;
     for (surface, path) in [
-        ("approvals", "/v1/delegated/approvals/events"),
+        ("approvals", "/v1/delegated/approval-events"),
         ("activity", "/v1/delegated/activity/events"),
     ] {
         let before = d.rows().await.len();
@@ -229,7 +229,7 @@ async fn a_refused_stream_is_429_with_retry_after_and_writes_no_audit_row() {
     common::approvals_world::seed_password(&d.aw.w.pool, carol).await;
     d.grant("alice").await;
     for path in [
-        "/v1/delegated/approvals/events",
+        "/v1/delegated/approval-events",
         "/v1/delegated/activity/events",
     ] {
         let _open = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await.unwrap();
@@ -248,7 +248,7 @@ async fn a_refused_stream_is_429_with_retry_after_and_writes_no_audit_row() {
         );
     }
     // The owner streams share the constructor: alice holds a stream, her second is refused with the same header.
-    for path in ["/v1/approvals/events", "/v1/activity/events"] {
+    for path in ["/v1/approval-events", "/v1/activity/events"] {
         let _open = Sse::open(d.aw.w.addr, &d.aw.w.token, path).await.unwrap();
         let (status, retry, v) = refused(&d, &d.aw.w.token, path).await;
         assert_eq!(
@@ -285,7 +285,7 @@ async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
         );
     }
     for path in [
-        "/v1/delegated/approvals/events",
+        "/v1/delegated/approval-events",
         "/v1/delegated/activity/events",
     ] {
         let r = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await;
@@ -442,9 +442,9 @@ fn every_delegated_get_handler_audits_its_read() {
         [
             "activity/events",
             "activity/turns",
+            "approval-events",
             "approvals",
             "approvals/:id",
-            "approvals/events",
             "audit",
             "runs",
             "runs/:id",

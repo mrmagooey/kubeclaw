@@ -409,7 +409,7 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("GET", "/v1/approvals", Alice, LIST).collection(),
         r("GET", "/v1/approvals/:id", Alice, Item),
         r("POST", "/v1/approvals/:id/decision", Alice, Item).b(DECISION_BODY),
-        r("GET", "/v1/approvals/events", Alice, Stream).stream(),
+        r("GET", "/v1/approval-events", Alice, Stream).stream(),
         r("GET", "/v1/activity/turns", Alice, LIST).collection(),
         r("GET", "/v1/activity/turns/:turn_id", Alice, Item),
         r("GET", "/v1/activity/events", Alice, Stream).stream(),
@@ -435,7 +435,7 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("POST", "/v1/delegated/approvals/:id/decision", Bob, Item)
             .b(DECISION_BODY)
             .a(),
-        r("GET", "/v1/delegated/approvals/events", Bob, Stream)
+        r("GET", "/v1/delegated/approval-events", Bob, Stream)
             .stream()
             .a(),
         r("GET", "/v1/delegated/activity/turns", Bob, LIST)
@@ -2156,9 +2156,9 @@ async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
         w.token(Who::Bob).to_string(),
     );
     for (path, token) in [
-        ("/v1/approvals/events", &alice),
+        ("/v1/approval-events", &alice),
         ("/v1/activity/events", &alice),
-        ("/v1/delegated/approvals/events", &bob),
+        ("/v1/delegated/approval-events", &bob),
         ("/v1/delegated/activity/events", &bob),
     ] {
         let frames = sse_frames(&w, path, token).await;
@@ -2913,8 +2913,8 @@ async fn every_frame_type_of_the_approval_and_activity_streams_is_driven_and_che
     );
     // Approvals: snapshot, created, resolved.
     let approvals = [
-        ("/v1/approvals/events", &alice),
-        ("/v1/delegated/approvals/events", &bob),
+        ("/v1/approval-events", &alice),
+        ("/v1/delegated/approval-events", &bob),
     ];
     let mut open = Vec::new();
     for (path, token) in approvals {

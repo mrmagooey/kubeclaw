@@ -315,7 +315,7 @@ pub struct AdminState {
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
     /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
-    /// Open `GET /v1/approvals/events` streams, capped per process and per principal.
+    /// Open `GET /v1/approval-events` streams, capped per process and per principal.
     pub approval_streams: sse::Streams,
     /// Open `GET /v1/activity/events` streams, capped per process and per principal (counted apart from the approvals streams).
     pub activity_streams: sse::Streams,

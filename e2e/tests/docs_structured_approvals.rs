@@ -120,7 +120,7 @@ fn admin_api_has_both_approval_groups_as_headings() {
         "\n### GET /v1/approvals\n",
         "\n### GET /v1/approvals/:id\n",
         "\n### POST /v1/approvals/:id/decision\n",
-        "\n### GET /v1/approvals/events\n",
+        "\n### GET /v1/approval-events\n",
         "\n### GET /admin/approvals\n",
         "\n### GET /admin/approvals/:id\n",
         "\n### POST /admin/approvals/:id/deny\n",

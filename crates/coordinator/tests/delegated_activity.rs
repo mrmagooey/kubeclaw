@@ -500,7 +500,7 @@ async fn the_stream_never_projects_the_approval_id_and_a_dead_session_closes_it(
     .unwrap();
     let pending = loop {
         let f = sse.next().await;
-        if f.name == "approval.pending" {
+        if f.name == "approval.created" {
             break f.data;
         }
     };
