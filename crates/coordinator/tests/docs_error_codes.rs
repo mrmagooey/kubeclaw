@@ -45,14 +45,10 @@ fn documented() -> BTreeMap<String, (u16, u32)> {
 }
 
 fn registered() -> BTreeMap<String, (u16, u32)> {
-    let mut out: BTreeMap<String, (u16, u32)> = codes::CODES
+    codes::CODES
         .iter()
         .map(|s| (s.code.to_string(), (s.status, s.retry_after_secs)))
-        .collect();
-    for (shown, _, _, status, _) in codes::families() {
-        out.insert((*shown).to_string(), (*status, 0));
-    }
-    out
+        .collect()
 }
 
 #[test]
@@ -99,13 +95,6 @@ fn print_the_error_code_table() {
             )
         })
         .collect();
-    rows.extend(
-        codes::families()
-            .iter()
-            .map(|(shown, _, _, status, meaning)| {
-                (*status, (*shown).to_string(), "-".into(), *meaning)
-            }),
-    );
     rows.sort();
     println!("| `code` | Status | `Retry-After` | Meaning |\n| --- | --- | --- | --- |");
     for (status, code, retry, meaning) in rows {

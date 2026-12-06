@@ -667,7 +667,16 @@ fn malformed(route: &R) -> Option<(u16, &'static str, Option<&'static str>)> {
     }
     // The owner's own approvals and the delegated routes answer `404` for any id that is not theirs, a malformed one included: the
     // shape of an id tells nothing. Every other route names the input at fault.
-    if p.starts_with("/v1/approvals") || p.starts_with("/v1/delegated/") {
+    // The runs and tool-calls APIs hide other users' objects behind the same 404, so they belong to that class too.
+    if [
+        "/v1/approvals",
+        "/v1/delegated/",
+        "/v1/agent-runs",
+        "/v1/tool-calls",
+    ]
+    .iter()
+    .any(|prefix| p.starts_with(prefix))
+    {
         return Some((404, "not_found", None));
     }
     Some((400, "invalid_id", Some("id")))
@@ -739,24 +748,110 @@ async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_route() {
     }
 }
 
+/// Dotted path of key segments (`permissions[0].resource`), as the error's `field` spells it.
+fn dotted(segs: &[String]) -> String {
+    let mut out = String::new();
+    for s in segs {
+        if !s.starts_with('[') && !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(s);
+    }
+    out
+}
+
+/// `a.b.0.c` and `a.b[0].c` are one path: the schema routes spell an array index the first way, the serde routes the second.
+fn normal(field: &str) -> String {
+    field.replace('[', ".").replace(']', "")
+}
+
+/// The path of every object of `v` (the root is `[]`), each as its key segments; arrays contribute `[i]` segments.
+fn object_paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        Value::Object(m) => {
+            out.push(at.clone());
+            for (k, x) in m {
+                at.push(k.clone());
+                object_paths(x, at, out);
+                at.pop();
+            }
+        }
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                at.push(format!("[{i}]"));
+                object_paths(x, at, out);
+                at.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The path of every scalar of `v`.
+fn leaf_paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                at.push(k.clone());
+                leaf_paths(x, at, out);
+                at.pop();
+            }
+        }
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                at.push(format!("[{i}]"));
+                leaf_paths(x, at, out);
+                at.pop();
+            }
+        }
+        _ => out.push(at.clone()),
+    }
+}
+
+fn at_mut<'a>(v: &'a mut Value, segs: &[String]) -> &'a mut Value {
+    let mut cur = v;
+    for s in segs {
+        cur = match s.strip_prefix('[') {
+            Some(i) => &mut cur[i.trim_end_matches(']').parse::<usize>().unwrap()],
+            None => &mut cur[s.as_str()],
+        };
+    }
+    cur
+}
+
+/// Whether the object at `segs` is (or is inside) a documented open value (`kubeclaw_coordinator::admin::OPEN_BODY_FIELDS`).
+fn is_open(segs: &[String]) -> bool {
+    segs.iter()
+        .any(|s| kubeclaw_coordinator::admin::OPEN_BODY_FIELDS.contains(&s.as_str()))
+}
+
 #[tokio::test]
-async fn an_unknown_body_field_is_400_unknown_field_on_every_body_route() {
+async fn an_unknown_body_field_is_400_unknown_field_at_every_object_level_of_every_body_route() {
     let (w, _turns) = world().await;
-    let mut seen = 0;
+    let (mut seen, mut levels) = (0, 0);
     for route in converted().iter().filter(|r| r.body.is_some()) {
-        let mut body = World::body_of(route).unwrap();
-        body["zzz"] = json!(1);
+        let sample = World::body_of(route).unwrap();
+        let mut paths = Vec::new();
+        object_paths(&sample, &mut Vec::new(), &mut paths);
         let path = World::path(route.path, SOME_ID);
-        let (status, v) = w
-            .send(route, &path, route.query, Some(body), w.token_of(route))
-            .await;
-        assert_eq!(
-            (status, code_of(&v)),
-            (400, ("unknown_field", Some("zzz"))),
-            "{} {}: {v}",
-            route.method,
-            route.path
-        );
+        for at in paths.iter().filter(|p| !is_open(p)) {
+            let mut body = sample.clone();
+            at_mut(&mut body, at)["zzz"] = json!(1);
+            let (status, v) = w
+                .send(route, &path, route.query, Some(body), w.token_of(route))
+                .await;
+            let mut want = at.clone();
+            want.push("zzz".into());
+            assert_eq!(
+                (status, v["code"].as_str(), v["field"].as_str().map(normal)),
+                (400, Some("unknown_field"), Some(normal(&dotted(&want)))),
+                "{} {} at `{}`: {v}",
+                route.method,
+                route.path,
+                dotted(at)
+            );
+            levels += 1;
+        }
         // A body that is not JSON, and a body without the JSON content type, have their own codes.
         for (content_type, text, want) in [
             ("application/json", "{nope", "invalid_json"),
@@ -769,15 +864,20 @@ async fn an_unknown_body_field_is_400_unknown_field_on_every_body_route() {
             if let Some(t) = w.token_of(route) {
                 req = req.bearer_auth(t);
             }
-            let v: Value = req
+            let resp = req
                 .header("content-type", content_type)
                 .body(text)
                 .send()
                 .await
-                .unwrap()
-                .json()
-                .await
                 .unwrap();
+            let status = resp.status().as_u16();
+            let v: Value = resp.json().await.unwrap();
+            check_error(
+                &v,
+                status,
+                false,
+                &format!("{} {}", route.method, route.path),
+            );
             assert_eq!(
                 code_of(&v).0,
                 want,
@@ -792,13 +892,227 @@ async fn an_unknown_body_field_is_400_unknown_field_on_every_body_route() {
         seen,
         converted().iter().filter(|r| r.body.is_some()).count()
     );
-    assert!(seen >= 30, "the body routes were exercised: {seen}");
+    assert!(
+        seen >= 30 && levels >= 40,
+        "exercised: {seen} routes, {levels} levels"
+    );
+}
+
+const MARK: &str = "zqmarker9x";
+
+/// Fails when an error body names a request value in its `message` (or anywhere, for values), or is not small.
+fn assert_no_echo(leaks: &mut Vec<String>, v: &Value, status: u16, whole_body: bool, ctx: &str) {
+    if status < 400 {
+        return;
+    }
+    let text = v.to_string();
+    let searched = if whole_body {
+        text.clone()
+    } else {
+        v["message"].as_str().unwrap_or_default().to_string()
+    };
+    if searched.contains(MARK) {
+        leaks.push(format!(
+            "echoes a request value: {ctx} -> {status} {}",
+            &text[..text.len().min(300)]
+        ));
+    }
+    if text.len() >= 2048 {
+        leaks.push(format!("an error body of {} bytes: {ctx}", text.len()));
+    }
+}
+
+/// No request VALUE is ever in an error: every scalar of every body is replaced by a marker (and by a 100 KB string starting with it);
+/// every object level gets an unknown key that is the marker and one that is 100 KB long; a path parameter, a query value is the marker.
+/// The `message` (the whole body, for a value) must not contain the marker, and the body stays small.
+#[tokio::test]
+async fn no_request_value_or_key_is_echoed_in_a_message_and_error_bodies_stay_small() {
+    let (w, _turns) = world().await;
+    let big = format!("{MARK}{}", "a".repeat(100_000));
+    let big_key = "k".repeat(100_000);
+    let (mut requests, mut leaks) = (0, Vec::new());
+    for route in converted().iter().filter(|r| !r.public) {
+        let ctx = format!("{} {}", route.method, route.path);
+        // A request that succeeds must not end the sessions the rest of the loop uses (a password set on alice would): dave stands in.
+        let path = World::path(route.path, SOME_ID).replace("/alice", "/dave");
+        if let Some(sample) = World::body_of(route) {
+            let mut leaves = Vec::new();
+            leaf_paths(&sample, &mut Vec::new(), &mut leaves);
+            for at in &leaves {
+                for value in [MARK, big.as_str()] {
+                    let mut body = sample.clone();
+                    *at_mut(&mut body, at) = json!(value);
+                    let (status, v) = w
+                        .send(route, &path, route.query, Some(body), w.token_of(route))
+                        .await;
+                    assert_no_echo(
+                        &mut leaks,
+                        &v,
+                        status,
+                        true,
+                        &format!("{ctx} value at `{}`", dotted(at)),
+                    );
+                    requests += 1;
+                }
+            }
+            let mut objects = Vec::new();
+            object_paths(&sample, &mut Vec::new(), &mut objects);
+            for at in objects.iter().filter(|p| !is_open(p)) {
+                for key in [MARK, big_key.as_str()] {
+                    let mut body = sample.clone();
+                    at_mut(&mut body, at)[key] = json!(1);
+                    let (status, v) = w
+                        .send(route, &path, route.query, Some(body), w.token_of(route))
+                        .await;
+                    assert_no_echo(
+                        &mut leaks,
+                        &v,
+                        status,
+                        false,
+                        &format!("{ctx} key at `{}`", dotted(at)),
+                    );
+                    if key.len() > 1000 {
+                        assert!(
+                            status == 400
+                                && v["field"]
+                                    .as_str()
+                                    .is_some_and(|f| f.ends_with("(invalid name)")),
+                            "{ctx}: a 100 KB key is named by a fixed placeholder: {v}"
+                        );
+                    }
+                    requests += 1;
+                }
+            }
+        }
+        // A path parameter that is a name (every one that is not an id) is the marker.
+        let marked = route
+            .path
+            .replace(":id", SOME_ID)
+            .replace(":turn_id", SOME_ID)
+            .split('/')
+            .map(|seg| if seg.starts_with(':') { MARK } else { seg })
+            .collect::<Vec<_>>()
+            .join("/");
+        if marked
+            != route
+                .path
+                .replace(":id", SOME_ID)
+                .replace(":turn_id", SOME_ID)
+            || route.path.contains(':')
+        {
+            let (status, v) = w
+                .send(
+                    route,
+                    &marked,
+                    route.query,
+                    World::body_of(route),
+                    w.token_of(route),
+                )
+                .await;
+            assert_no_echo(&mut leaks, &v, status, true, &format!("{ctx} path"));
+        }
+        // A query value is the marker, for every parameter name a route of the surface takes.
+        for param in [
+            "limit",
+            "cursor",
+            "status",
+            "state",
+            "user",
+            "since",
+            "until",
+            "from_date",
+            "to_date",
+            "wait",
+            "channel_instance",
+            "group_by",
+            "source",
+            "kind",
+            "days",
+            "after_id",
+            "verdict",
+            "profile",
+        ] {
+            let query = if route.query.is_empty() {
+                format!("{param}={MARK}")
+            } else {
+                format!("{}&{param}={MARK}", route.query)
+            };
+            let (status, v) = w
+                .send(
+                    route,
+                    &path,
+                    &query,
+                    World::body_of(route),
+                    w.token_of(route),
+                )
+                .await;
+            assert_no_echo(&mut leaks, &v, status, true, &format!("{ctx} ?{param}"));
+            requests += 1;
+        }
+    }
+    leaks.sort();
+    leaks.dedup();
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+    assert!(requests > 1500, "{requests} requests");
+}
+
+/// The routes that take no body refuse one: `400 unexpected_body`, whatever it holds (and the empty twin is not that error).
+#[tokio::test]
+async fn a_bodiless_route_refuses_a_non_empty_body() {
+    let (w, _turns) = world().await;
+    let mut seen = 0;
+    for route in converted()
+        .iter()
+        .filter(|r| BODYLESS.contains(&(r.method, r.path)))
+    {
+        let path = World::path(route.path, SOME_ID);
+        for (content_type, body) in [("application/json", "{}"), ("text/plain", "x")] {
+            let mut req = w.aw.w.http.request(
+                reqwest::Method::from_bytes(route.method.as_bytes()).unwrap(),
+                format!("{}{path}", w.base),
+            );
+            req = req
+                .bearer_auth(w.token(route.who))
+                .header("content-type", content_type)
+                .body(body);
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: Value = resp.json().await.unwrap();
+            check_error(&v, status, false, route.path);
+            assert_eq!(
+                (status, code_of(&v).0),
+                (400, "unexpected_body"),
+                "{} {} ({content_type}): {v}",
+                route.method,
+                route.path
+            );
+        }
+        // The empty twin is not that error (only on the routes of an id nobody has: the others would disable, erase or log out the callers).
+        if route.path.contains(":id") {
+            let (_, v) = w.valid(route, SOME_ID, route.query).await;
+            assert_ne!(
+                code_of(&v).0,
+                "unexpected_body",
+                "{} {}",
+                route.method,
+                route.path
+            );
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, BODYLESS.len());
+    assert_eq!(seen, 14);
 }
 
 #[tokio::test]
 async fn a_malformed_path_parameter_answers_its_exact_envelope_per_route() {
     let (w, _turns) = world().await;
-    let mut seen = 0;
+    let (mut seen, mut v1) = (0, 0);
     for route in converted() {
         let Some(want) = malformed(&route) else {
             continue;
@@ -812,8 +1126,14 @@ async fn a_malformed_path_parameter_answers_its_exact_envelope_per_route() {
             route.path
         );
         seen += 1;
+        if route.path.starts_with("/v1/") {
+            v1 += 1;
+        }
     }
     assert!(seen >= 25, "the id routes were exercised: {seen}");
+    // The written rule: every `/v1/*/:id` route (the callers' own objects, which hide other users' behind 404) answers a malformed id as
+    // the same `404 not_found` as a missing one.
+    assert!(v1 >= 10, "the /v1 id routes were exercised: {v1}");
     // Repeating a delete is 204; an id that never existed is 404.
     let route = converted()
         .into_iter()
@@ -929,6 +1249,7 @@ async fn a_wrong_method_is_405_and_an_unknown_path_is_404_both_as_json() {
             "{path}"
         );
         let v: Value = resp.json().await.unwrap();
+        check_error(&v, 404, false, path);
         assert_eq!(code_of(&v).0, "not_found", "{path}");
     }
     // The probe outside the table is sealed too: a wrong method on `/healthz` is the same envelope.
@@ -941,6 +1262,7 @@ async fn a_wrong_method_is_405_and_an_unknown_path_is_404_both_as_json() {
             .unwrap();
     assert_eq!(resp.status().as_u16(), 405);
     let v: Value = resp.json().await.unwrap();
+    check_error(&v, 405, false, "POST /healthz");
     assert_eq!(code_of(&v).0, "method_not_allowed");
 }
 
@@ -981,6 +1303,7 @@ async fn the_failed_login_401_is_the_only_bodiless_error() {
             .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
     let v: Value = resp.json().await.unwrap();
+    check_error(&v, 401, false, "GET /admin/whoami");
     assert_eq!(code_of(&v).0, "unauthorized");
     // A malformed login body is a JSON 400, not the bodiless 401.
     let resp = login(json!({"type": "local", "username": "alice", "password": "x", "zzz": 1}))
@@ -988,6 +1311,7 @@ async fn the_failed_login_401_is_the_only_bodiless_error() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 400);
     let v: Value = resp.json().await.unwrap();
+    check_error(&v, 400, false, "POST /authenticate");
     assert_eq!(code_of(&v), ("unknown_field", Some("zzz")));
 }
 
@@ -1012,6 +1336,7 @@ async fn an_oversized_body_is_413_body_too_large() {
             .unwrap();
     assert_eq!(resp.status().as_u16(), 413);
     let v: Value = resp.json().await.unwrap();
+    check_error(&v, 413, false, "POST /admin/users (3 MiB)");
     assert_eq!(code_of(&v).0, "body_too_large");
 }
 

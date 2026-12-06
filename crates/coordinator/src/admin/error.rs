@@ -162,6 +162,15 @@ impl AdminError {
     }
 
     fn respond(self, current: Option<u64>) -> Response {
+        // Registry enforcement in every build: a code that is unregistered or carries another status never reaches a client.
+        if !super::codes::agrees(self.status.as_u16(), &self.code) {
+            tracing::error!(
+                code = %self.code,
+                status = %self.status,
+                "an admin error disagrees with admin/codes.rs; answering 500 internal_error"
+            );
+            return Self::internal().respond(None);
+        }
         let body = Body {
             code: &self.code,
             message: &self.message,
@@ -176,6 +185,7 @@ impl AdminError {
             (d > 0).then_some(d)
         });
         let mut resp = (self.status, Json(body)).into_response();
+        resp.extensions_mut().insert(super::envelope::Enveloped);
         if let Some(secs) = retry_after {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,

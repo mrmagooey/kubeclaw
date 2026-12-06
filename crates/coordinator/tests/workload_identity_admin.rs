@@ -177,9 +177,9 @@ async fn a_workload_put_creates_the_principal_and_default_buckets_and_is_idempot
 async fn bad_endpoints_are_400_with_the_documented_messages_and_nothing_is_stored() {
     let e = env().await;
     for (endpoint, ns, want) in [
-        ("http://x.other.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly <service>.acme-docs.svc.cluster.local (got \"x.other.svc.cluster.local\")"),
-        ("http://x.acme-docs.svc/mcp", "acme-docs", "(got \"x.acme-docs.svc\")"),
-        ("http://x/mcp", "acme-docs", "(got \"x\")"),
+        ("http://x.other.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly <service>.acme-docs.svc.cluster.local"),
+        ("http://x.acme-docs.svc/mcp", "acme-docs", "endpoint host must be exactly"),
+        ("http://x/mcp", "acme-docs", "endpoint host must be exactly"),
         ("http://x.acme-docs.svc.cluster.local.attacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
         ("http://x.acme-docs.svc.cluster.local%2eattacker.example/mcp", "acme-docs", "endpoint host must be exactly"),
         ("http://a.x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint host must be exactly"),
@@ -187,7 +187,7 @@ async fn bad_endpoints_are_400_with_the_documented_messages_and_nothing_is_store
         ("http://u:p@x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint must not contain userinfo"),
         ("http://10.0.0.5:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
         ("http://[::1]:8080/mcp", "acme-docs", "endpoint host must be the service's DNS name, not an IP address"),
-        ("ftp://x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint scheme must be http or https, got \"ftp\""),
+        ("ftp://x.acme-docs.svc.cluster.local/mcp", "acme-docs", "endpoint scheme must be http or https"),
         // The schema's `format: uri` MAY already refuse this (jsonschema validates formats per draft), so only the
         // status is asserted; the `endpoint is not a valid URL` text is pinned by the `endpoint_errors` unit test.
         ("not a url", "acme-docs", ""),
@@ -228,7 +228,7 @@ async fn the_scheme_rule_applies_to_every_put_but_a_legacy_host_is_never_restric
         .await;
     assert_eq!(s, 400);
     assert!(
-        text.contains("endpoint scheme must be http or https, got \"ftp\""),
+        text.contains("endpoint scheme must be http or https"),
         "{text}"
     );
     for endpoint in [
@@ -517,7 +517,7 @@ impl Env {
     }
 }
 
-const MINT_REFUSED: &str = "capability \"docs_index\" declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens";
+const MINT_REFUSED: &str = "the capability declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens";
 
 #[tokio::test]
 async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_one() {

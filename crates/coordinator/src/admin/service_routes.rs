@@ -24,7 +24,7 @@ use crate::secrets::service_spec::{
 };
 
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::strict::{NoBody, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
@@ -255,7 +255,7 @@ pub async fn list_services_route(
     let status = match &q.status {
         None => None,
         Some(s) => Some(parse_status(s).ok_or_else(|| {
-            AdminError::bad_request("invalid_status", format!("{s:?} is not a service status")).with_field("status")
+            AdminError::bad_request("invalid_status", "`status` is not a service status").with_field("status")
         })?),
     };
     let owner_filter: Option<Option<Uuid>> = if q.operator {
@@ -265,7 +265,7 @@ pub async fn list_services_route(
             .await
             .map_err(|_| internal())?;
         Some(Some(id.ok_or_else(|| {
-            AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            AdminError::not_found("no such user").with_field("user")
         })?))
     } else {
         None
@@ -292,7 +292,7 @@ pub async fn get_service_route(
     let row = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no service with id `{id}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such service"))?;
     let view = views_of(&state.pool, vec![row])
         .await?
         .pop()
@@ -319,7 +319,7 @@ pub async fn delete_service_route(
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(LifecycleError::NotFound) => {
-            Err(AdminError::not_found(format!("no service with id `{id}`")))
+            Err(AdminError::not_found("no such service"))
         }
         Err(e @ LifecycleError::Backend(_)) | Err(e @ LifecycleError::Incomplete(_)) => {
             // The row is `deleting` (never minted); the reaper keeps retrying, and calling again retries too.
@@ -356,7 +356,7 @@ async fn transition(
         .await
         .map_err(|_| internal())?
     else {
-        return Err(AdminError::not_found(format!("no service with id `{id}`")));
+        return Err(AdminError::not_found("no such service"));
     };
     // Try `pending` on its own first, so "was this a decision on a pending request?" is answered by the conditional update itself and
     // not by the earlier read (another admin could move the row in between).
@@ -389,7 +389,7 @@ async fn transition(
     let row = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no service with id `{id}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such service"))?;
     let view = views_of(&state.pool, vec![row])
         .await?
         .pop()
@@ -428,6 +428,7 @@ pub async fn approve_service_route(
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
@@ -446,6 +447,7 @@ pub async fn reject_service_route(
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
@@ -464,6 +466,7 @@ pub async fn disable_service_route(
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,

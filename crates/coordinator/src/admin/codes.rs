@@ -8,7 +8,9 @@
 //! - Every `429` and every `503` carries `Retry-After`, except the codes of [`NOT_RETRYABLE`] (a refusal that repeating cannot cure).
 //! - The error table of `docs/ADMIN-API.md` is exactly this registry (`tests/docs_error_codes.rs`).
 //!
-//! Families whose code is built from an input name (`invalid_<parameter>`, `cannot_<action>_self`) are matched by prefix and suffix.
+//! There are no patterns: a code built from an input name (`invalid_<parameter>`, `cannot_<action>_self`) is registered one by one, and
+//! `tests::built_codes_are_registered` derives the names from the route table, the strict query structs and the user actions, and fails
+//! listing every one that is missing.
 
 /// One registered code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,25 +41,7 @@ const fn r(code: &'static str, status: u16, retry: u32, meaning: &'static str) -
 }
 
 /// `503`s that repeating the request cannot cure (a missing component or configuration): no `Retry-After`.
-pub const NOT_RETRYABLE: &[&str] = &["volumes_unavailable", "unavailable"];
-
-/// The families built from an input name: (documented form, prefix, suffix, status, meaning).
-const FAMILIES: &[(&str, &str, &str, u16, &str)] = &[
-    (
-        "invalid_<name>",
-        "invalid_",
-        "",
-        400,
-        "the named parameter, field or path parameter has an invalid value (`field` names it)",
-    ),
-    (
-        "cannot_<action>_self",
-        "cannot_",
-        "_self",
-        409,
-        "the caller is the target of an action it may not take on itself",
-    ),
-];
+pub const NOT_RETRYABLE: &[&str] = &["volumes_unavailable", "unavailable", "not_healthy"];
 
 pub const CODES: &[CodeSpec] = &[
     // The envelope of the router (net-level failures and extractor rejections).
@@ -88,6 +72,39 @@ pub const CODES: &[CodeSpec] = &[
         500,
         "server side failure; the cause is in the coordinator log",
     ),
+    // The net under the handlers: the answer for an error status a layer or a route produced without the envelope.
+    c(
+        "unexpected_conflict",
+        409,
+        "a layer answered 409 without a code of its own",
+    ),
+    r(
+        "rate_limited",
+        429,
+        5,
+        "a layer answered 429 without a code of its own",
+    ),
+    c(
+        "bad_gateway",
+        502,
+        "an upstream service answered badly (net-level; no route produces it today)",
+    ),
+    r(
+        "service_unavailable",
+        503,
+        5,
+        "a layer answered 503 without a code of its own",
+    ),
+    c(
+        "gateway_timeout",
+        504,
+        "an upstream service did not answer in time (net-level; no route produces it today)",
+    ),
+    c(
+        "not_healthy",
+        503,
+        "`GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod",
+    ),
     // Strict input.
     c(
         "unknown_parameter",
@@ -111,6 +128,11 @@ pub const CODES: &[CodeSpec] = &[
     ),
     c("missing_field", 400, "a required body field is absent"),
     c("invalid_json", 400, "the body is not valid JSON"),
+    c(
+        "unexpected_body",
+        400,
+        "the route takes no request body and one was sent",
+    ),
     c(
         "invalid_body",
         400,
@@ -325,6 +347,25 @@ pub const CODES: &[CodeSpec] = &[
         400,
         "a mandatory guard hook cannot use user credentials",
     ),
+    c("invalid_active", 400, "the `active` filter is not a boolean"),
+    c("invalid_approvals", 400, "`approvals` is not a boolean"),
+    c("invalid_arguments", 400, "`arguments` does not validate for the tool"),
+    c("invalid_attachments", 400, "`attachments` is not valid"),
+    c("invalid_days", 400, "`days` is outside its range"),
+    c("invalid_deadline_seconds", 400, "`deadline_seconds` is outside its range"),
+    c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),
+    c("invalid_include_cancelled", 400, "`include_cancelled` is not a boolean"),
+    c("invalid_needs_relink", 400, "the `needs_relink` filter is not a boolean"),
+    c("invalid_operator", 400, "the `operator` filter is not a boolean"),
+    c("invalid_profile", 400, "`profile` is not valid"),
+    c("invalid_task", 400, "`task` is not valid"),
+    c("invalid_tool", 400, "`tool` is not valid"),
+    c("invalid_turn_id", 400, "the turn id is not a UUID"),
+    c("invalid_wait", 400, "`wait` is not an integer from 0 to 25"),
+    c("cannot_approve_self", 409, "the caller is the target of `approve` and may not approve their own account"),
+    c("cannot_disable_self", 409, "the caller is the target of `disable` and may not disable their own account"),
+    c("cannot_enable_self", 409, "the caller is the target of `enable` and may not enable their own account"),
+    c("cannot_erase_self", 409, "the caller is the target of `erase` and may not erase their own account"),
     // 404.
     c("user_not_found", 404, "no such user"),
     c("api_key_not_found", 404, "no such API key"),
@@ -690,15 +731,7 @@ pub const CODES: &[CodeSpec] = &[
 
 /// The registered status of `code`, or `None` for an unregistered one.
 pub fn status_of(code: &str) -> Option<u16> {
-    if let Some(s) = CODES.iter().find(|s| s.code == code) {
-        return Some(s.status);
-    }
-    FAMILIES
-        .iter()
-        .find(|(_, p, x, ..)| {
-            code.len() > p.len() + x.len() && code.starts_with(p) && code.ends_with(x)
-        })
-        .map(|f| f.3)
+    CODES.iter().find(|s| s.code == code).map(|s| s.status)
 }
 
 /// The default `Retry-After` of `code` (seconds), 0 when it has none.
@@ -712,11 +745,6 @@ pub fn default_retry_after(code: &str) -> u32 {
 /// Whether `(status, code)` agrees with the registry.
 pub fn agrees(status: u16, code: &str) -> bool {
     status_of(code) == Some(status)
-}
-
-/// The families, for the docs table.
-pub fn families() -> &'static [(&'static str, &'static str, &'static str, u16, &'static str)] {
-    FAMILIES
 }
 
 #[cfg(test)]
@@ -847,6 +875,94 @@ mod tests {
         );
     }
 
+    /// The codes built from an input name at run time: `invalid_<id parameter of a route>`, `invalid_<query field of a type other than
+    /// String>`, `invalid_<field of a run start>`, `cannot_<user action>_self`. Derived from the sources, so a new route, parameter or
+    /// action that builds a code nobody registered fails here, listing it.
+    fn built_codes() -> std::collections::BTreeSet<String> {
+        let mut want = std::collections::BTreeSet::new();
+        for spec in crate::admin::route_table() {
+            for seg in spec.path.split('/') {
+                if let Some(p) = seg.strip_prefix(':') {
+                    // A server id is `:id` or `:<x>_id` (a UUID: the only path parameter type that can fail to parse).
+                    if p == "id" || p.ends_with("_id") {
+                        want.insert(format!("invalid_{p}"));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let sources = crate::source_scan::production_sources(&root);
+        let query_types = Regex::new(
+            r"(?:StrictQuery<|parse_query::<|parse_query_str::<)([A-Z]\w*)>|let \w+: ([A-Z]\w*) = (?:strict::)?parse_query",
+        )
+        .unwrap();
+        let mut queries = std::collections::BTreeSet::new();
+        for (_, src) in &sources {
+            for c in query_types.captures_iter(src) {
+                queries.insert(c.get(1).or_else(|| c.get(2)).unwrap().as_str().to_string());
+            }
+        }
+        let def = Regex::new(r"(?s)struct (\w+)(?:<[^>]*>)?\s*\{([^}]*)\}").unwrap();
+        let field =
+            Regex::new(r"(?m)^\s*(?:pub(?:\([a-z]+\))?\s+)?(\w+)\s*:\s*([^,\n]+),").unwrap();
+        for (file, src) in &sources {
+            if !file.contains("admin") {
+                continue;
+            }
+            for d in def.captures_iter(src) {
+                if !queries.contains(&d[1]) || !src.contains(&format!("struct {}", &d[1])) {
+                    continue;
+                }
+                for f in field.captures_iter(&d[2]) {
+                    let ty = f[2].trim();
+                    let inner = ty
+                        .strip_prefix("Option<")
+                        .and_then(|t| t.strip_suffix('>'))
+                        .unwrap_or(ty);
+                    if inner != "String" {
+                        want.insert(format!("invalid_{}", &f[1]));
+                    }
+                }
+            }
+        }
+        let runs = sources
+            .iter()
+            .find(|(f, _)| f.ends_with("agent_run_api.rs"))
+            .expect("agent_run_api.rs")
+            .1
+            .clone();
+        let at = runs.find("fn field_of").expect("field_of");
+        let list = &runs[at..at + runs[at..].find(".iter()").unwrap()];
+        for c in Regex::new(r#""([a-z_]+)""#).unwrap().captures_iter(list) {
+            want.insert(format!("invalid_{}", &c[1]));
+        }
+        let users = sources
+            .iter()
+            .find(|(f, _)| f.ends_with("user_routes.rs"))
+            .expect("user_routes.rs")
+            .1
+            .clone();
+        for c in Regex::new(r#"StatusAction::\w+ => "(\w+)""#)
+            .unwrap()
+            .captures_iter(&users)
+        {
+            want.insert(format!("cannot_{}_self", &c[1]));
+        }
+        want.insert("cannot_erase_self".into());
+        want
+    }
+
+    #[test]
+    fn built_codes_are_registered() {
+        let want = built_codes();
+        assert!(want.len() > 15, "the derivation found only {want:?}");
+        let missing: Vec<&String> = want.iter().filter(|c| status_of(c).is_none()).collect();
+        assert!(
+            missing.is_empty(),
+            "built from an input name but not registered in admin/codes.rs: {missing:?}"
+        );
+    }
+
     #[test]
     fn every_registered_code_is_produced_somewhere() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -857,10 +973,13 @@ mod tests {
             .collect();
         // `invalid_since` and `invalid_until` are built as `invalid_{name}` by the audit routes' timestamp parser.
         const BUILT: &[&str] = &["invalid_since", "invalid_until"];
+        let built = built_codes();
         let unused: Vec<&str> = CODES
             .iter()
             .map(|s| s.code)
-            .filter(|c| !BUILT.contains(c) && !all.contains(&format!("\"{c}\"")))
+            .filter(|c| {
+                !BUILT.contains(c) && !built.contains(*c) && !all.contains(&format!("\"{c}\""))
+            })
             .collect();
         assert!(
             unused.is_empty(),

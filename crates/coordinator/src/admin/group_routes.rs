@@ -28,7 +28,7 @@ use kubeclaw_store::rbac::Permission;
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation::{self, NotDominated};
 use super::pagination::{Page};
 use super::access::Authed;
@@ -82,11 +82,11 @@ pub async fn create_group_route(
         }
         Ok(CreateGroupOutcome::NameTaken) => Err(AdminError::conflict(
             "group_exists",
-            format!("group {:?} already exists", body.name),
+            "a group with that name already exists",
         )
         .with_field("name")),
         Err(e) if e.downcast_ref::<identity::InvalidGroupName>().is_some() => {
-            Err(AdminError::bad_request("invalid_group_name", e.to_string()).with_field("name"))
+            Err(AdminError::bad_request("invalid_group_name", "the group name does not match the naming rules").with_field("name"))
         }
         Err(_) => Err(AdminError::internal()),
     }
@@ -116,7 +116,7 @@ async fn load_group(state: &AdminState, name: &str) -> Result<GroupResponse, Adm
         .into_iter()
         .find(|g| g.name == name)
         .map(GroupResponse::from)
-        .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such group").with_field("name"))
 }
 
 /// `GET /admin/groups/:name`: one group with its member counts. 404 unknown.
@@ -162,7 +162,7 @@ pub async fn delete_group_route(
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no group named `{name}`"))),
+        Ok(false) => Err(AdminError::not_found("no such group").with_field("name")),
         Err(e) if e.downcast_ref::<identity::GroupBoundByRoles>().is_some() => {
             let err = e.downcast_ref::<identity::GroupBoundByRoles>().unwrap();
             Err(AdminError::conflict("group_bound_by_roles", err.to_string()))
@@ -205,7 +205,7 @@ pub async fn list_group_members_route(
                 vec![m.username.clone(), m.source.clone()]
             }))
         })
-        .ok_or_else(|| AdminError::not_found(format!("no group named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such group").with_field("name"))
 }
 
 /// `PUT /admin/groups/:name/members/:username` (S3-T2, security-critical):
@@ -220,6 +220,7 @@ pub async fn add_group_member_route(
     Authed { principal, .. }: Authed,
     AdminPath((name, username)): AdminPath<(String, String)>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<(StatusCode, Json<GroupMemberResponse>), AdminError> {
     let actor_grants = state
         .policy
@@ -260,10 +261,10 @@ pub async fn add_group_member_route(
             ))
         }
         Err(e) if e.downcast_ref::<identity::UnknownGroup>().is_some() => {
-            Err(AdminError::not_found(e.to_string()).with_field("name"))
+            Err(AdminError::not_found("no such group").with_field("name"))
         }
         Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => {
-            Err(AdminError::not_found(e.to_string()).with_field("username"))
+            Err(AdminError::not_found("no such user").with_field("username"))
         }
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
@@ -313,9 +314,7 @@ pub async fn remove_group_member_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!(
-            "`{username}` is not a member of group `{name}`"
-        ))),
+        Ok(false) => Err(AdminError::not_found("the user is not a member of the group")),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");

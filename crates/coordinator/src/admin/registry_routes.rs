@@ -257,7 +257,7 @@ async fn refuse_unregistered_uses(
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(invalid_manifest(format!("uses.capabilities names unregistered capabilities: {missing:?}")).with_field("uses.capabilities"))
+        Err(invalid_manifest("uses.capabilities names a capability that is not registered").with_field("uses.capabilities"))
     }
 }
 
@@ -274,7 +274,6 @@ async fn operator_service_names(
 }
 
 /// The schema step of a manifest PUT, answered in the route's own shape (`unknown_field` for an unknown property).
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn precheck(kind: SchemaKind, body: &serde_json::Value) -> Result<(), AdminError> {
     validate(kind, body).map_err(|e| schema_error(&e))
 }
@@ -286,12 +285,9 @@ fn validate_tool_manifest(
 ) -> Result<ToolManifest, String> {
     validate(SchemaKind::ManifestTool, body).map_err(|e| e.to_string())?;
     let manifest: ToolManifest = serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())?;
     if validation::is_reserved_name(&manifest.name) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.name
-        ));
+        return Err("the name uses the reserved 'kubeclaw' namespace".to_string());
     }
     let unknown = validation::unknown_credential_ids_excluding_services(
         &manifest.credentials,
@@ -299,16 +295,12 @@ fn validate_tool_manifest(
         service_names,
     );
     if !unknown.is_empty() {
-        return Err(format!(
-            "credentials not present in the broker catalog: {unknown:?}"
-        ));
+        return Err("credentials names an entry that is not in the broker catalog".to_string());
     }
     let tunnel_or_verify_ids =
         validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
     if !tunnel_or_verify_ids.is_empty() {
-        return Err(format!(
-            "credentials naming a tunnel or verify-only catalog entry, which a tool manifest may never hold: {tunnel_or_verify_ids:?}"
-        ));
+        return Err("credentials names a tunnel or verify-only catalog entry, which a tool manifest may never hold".to_string());
     }
     let name_errs = validation::uses_name_errors(&manifest.name, &manifest.uses);
     if !name_errs.is_empty() {
@@ -420,7 +412,7 @@ pub async fn put_tool_route(
         scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {
-        return Err(name_mismatch(&name, "name", &manifest.name));
+        return Err(name_mismatch("name"));
     }
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
@@ -475,7 +467,7 @@ pub async fn get_tool_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no tool named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such tool"))
 }
 
 pub async fn list_tools_route(
@@ -503,7 +495,7 @@ pub async fn delete_tool_route(
         tracing::info!(admin = %principal.0, kind = "tool", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AdminError::not_found(format!("no tool named `{name}`")))
+        Err(AdminError::not_found("no such tool"))
     }
 }
 
@@ -514,7 +506,7 @@ pub const WORKLOAD_TAKEN_MSG: &str = "workload (namespace, service_account) is a
 fn parse_capability_manifest(body: &serde_json::Value) -> Result<CapabilityManifest, String> {
     validate(SchemaKind::ManifestCapability, body).map_err(|e| e.to_string())?;
     serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())
 }
 
 /// R3. `endpoint` is validated on PUT for the scheme (every manifest) and, for a manifest that declares `workload`
@@ -530,10 +522,7 @@ fn validate_parsed_capability(
     service_names: &std::collections::HashSet<String>,
 ) -> Result<CapabilityManifest, String> {
     if validation::is_reserved_name(&manifest.name) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.name
-        ));
+        return Err("the name uses the reserved 'kubeclaw' namespace".to_string());
     }
     let unknown_creds = validation::unknown_credential_ids_excluding_services(
         &manifest.credentials,
@@ -541,20 +530,16 @@ fn validate_parsed_capability(
         service_names,
     );
     if !unknown_creds.is_empty() {
-        return Err(format!(
-            "credentials not present in the broker catalog: {unknown_creds:?}"
-        ));
+        return Err("credentials names an entry that is not in the broker catalog".to_string());
     }
     let tunnel_or_verify_ids =
         validation::tunnel_or_verify_credential_ids(&manifest.credentials, catalog);
     if !tunnel_or_verify_ids.is_empty() {
-        return Err(format!(
-            "credentials naming a tunnel or verify-only catalog entry, which a capability manifest may never hold: {tunnel_or_verify_ids:?}"
-        ));
+        return Err("credentials names a tunnel or verify-only catalog entry, which a capability manifest may never hold".to_string());
     }
     let unknown_hooks = validation::unknown_hooks(&manifest.hooks);
     if !unknown_hooks.is_empty() {
-        return Err(format!("unknown hook name(s): {unknown_hooks:?}"));
+        return Err("hooks names an unknown hook".to_string());
     }
     let doubled = validation::doubly_declared_hooks(&manifest.hooks);
     if !doubled.is_empty() {
@@ -776,7 +761,7 @@ pub async fn put_capability_route(
     let manifest = validate_parsed_capability(manifest, &state.catalog, &state.kubeclaw_namespace, &service_names)
         .map_err(invalid_manifest)?;
     if manifest.name != name {
-        return Err(name_mismatch(&name, "name", &manifest.name));
+        return Err(name_mismatch("name"));
     }
 
     // D6 (before any 403, so malformed input is a 400 and never a permission probe): a mandatory guard never receives user credentials.
@@ -937,7 +922,7 @@ pub async fn get_capability_route(
     let manifest = registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no capability named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such capability"))?;
     let row = kubeclaw_store::capability_health::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -1011,9 +996,7 @@ pub async fn delete_capability_route(
         tracing::info!(admin = %principal.0, kind = "capability", name = %name, action = "delete", "admin registry delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AdminError::not_found(format!(
-            "no capability named `{name}`"
-        )))
+        Err(AdminError::not_found("no such capability"))
     }
 }
 
@@ -1042,30 +1025,24 @@ fn validate_basestring_template(template: &str) -> Result<(), String> {
     let mut has_body = false;
     while let Some(open) = rest.find('{') {
         let Some(close) = rest[open..].find('}') else {
-            return Err(format!(
-                "basestring_template {template:?} has an unterminated '{{' with no matching '}}'"
-            ));
+            return Err("basestring_template has an unterminated '{' with no matching '}'".to_string());
         };
         let placeholder = &rest[open + 1..open + close];
         match placeholder {
             "timestamp" => has_timestamp = true,
             "body" => has_body = true,
-            other => {
-                return Err(format!(
-                    "basestring_template {template:?} names unknown placeholder {{{other}}}; \
-                     only {{timestamp}} and {{body}} are recognised"
-                ));
+            _ => {
+                return Err("basestring_template names an unknown placeholder; only {timestamp} and {body} are recognised".to_string());
             }
         }
         rest = &rest[open + close + 1..];
     }
     if !has_timestamp || !has_body {
-        return Err(format!(
-            "basestring_template {template:?} must contain both {{timestamp}} and {{body}} \
-             at least once -- without {{body}} the signature proves nothing about the request \
-             content, and without {{timestamp}} the timestamp header is unauthenticated, letting \
+        return Err("basestring_template must contain both {timestamp} and {body} \
+             at least once -- without {body} the signature proves nothing about the request \
+             content, and without {timestamp} the timestamp header is unauthenticated, letting \
              a forged header bypass the replay-window check"
-        ));
+            .to_string());
     }
     Ok(())
 }
@@ -1076,12 +1053,9 @@ fn validate_channel_manifest(
 ) -> Result<ChannelManifest, String> {
     validate(SchemaKind::ManifestChannel, body).map_err(|e| e.to_string())?;
     let manifest: ChannelManifest = serde_json::from_value(body.clone())
-        .map_err(|e| format!("manifest passed schema validation but failed to parse: {e}"))?;
+        .map_err(|_| "manifest passed schema validation but failed to parse".to_string())?;
     if validation::is_reserved_name(&manifest.type_) {
-        return Err(format!(
-            "{:?} uses the reserved 'kubeclaw' namespace",
-            manifest.type_
-        ));
+        return Err("the type uses the reserved 'kubeclaw' namespace".to_string());
     }
     if manifest.verification == "signed_webhook" {
         // The schema already guarantees verification_config/basestring_template
@@ -1110,9 +1084,7 @@ fn validate_channel_manifest(
     // allowed_entries is checked instead, against the live catalog.
     let unknown = validation::unknown_allowed_entries(&manifest.allowed_entries, catalog);
     if !unknown.is_empty() {
-        return Err(format!(
-            "allowed_entries not present in the broker catalog: {unknown:?}"
-        ));
+        return Err("allowed_entries names an entry that is not in the broker catalog".to_string());
     }
     let mismatched = validation::mode_mismatched_allowed_entries(
         &manifest.allowed_entries,
@@ -1120,10 +1092,7 @@ fn validate_channel_manifest(
         catalog,
     );
     if !mismatched.is_empty() {
-        return Err(format!(
-            "allowed_entries naming an entry incompatible with credential_mode {:?}: {mismatched:?}",
-            manifest.credential_mode
-        ));
+        return Err("allowed_entries names an entry incompatible with credential_mode".to_string());
     }
     Ok(manifest)
 }
@@ -1187,7 +1156,7 @@ pub async fn put_channel_route(
     precheck(SchemaKind::ManifestChannel, &body)?;
     let manifest = validate_channel_manifest(&body, &state.catalog).map_err(invalid_manifest)?;
     if manifest.type_ != name {
-        return Err(name_mismatch(&name, "type", &manifest.type_));
+        return Err(name_mismatch("type"));
     }
 
     let outcome = registry::put_channel(&state.pool, &manifest)
@@ -1288,7 +1257,7 @@ pub async fn get_channel_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no channel named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such channel"))
 }
 
 pub async fn list_channels_route(
@@ -1323,10 +1292,10 @@ pub async fn delete_channel_route(
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no channel named `{name}`"))),
+        Ok(false) => Err(AdminError::not_found("no such channel")),
         Err(e) if e.downcast_ref::<registry::InUse>().is_some() => Err(AdminError::conflict(
             "in_use",
-            format!("channel `{name}` is still used by a channel instance"),
+            "the channel is still used by a channel instance",
         )),
         Err(_) => Err(AdminError::internal()),
     }
@@ -1348,7 +1317,7 @@ mod validate_basestring_template_tests {
     #[test]
     fn a_template_naming_an_unrecognised_placeholder_is_rejected() {
         let err = validate_basestring_template("{secret}:{body}").unwrap_err();
-        assert!(err.contains("secret"));
+        assert!(err.contains("unknown placeholder") && !err.contains("secret"));
     }
 
     /// R-SW5: `{body}` is required, not merely permitted -- omitting it

@@ -46,7 +46,7 @@ async fn a_loop_that_panics_fails_healthz_with_the_503_body() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         v,
-        serde_json::json!({"status": "loop_ended", "loops": ["liveness_it_panics"]})
+        serde_json::json!({"code": "not_healthy", "message": "a background loop of the coordinator has ended", "status": "loop_ended", "loops": ["liveness_it_panics"]})
     );
 }
 
@@ -97,7 +97,7 @@ async fn probe_router(app: axum::Router) -> (u16, String) {
     (r.status().as_u16(), r.text().await.unwrap())
 }
 
-const DEAD_BODY: &str = r#"{"status":"loop_ended","loops":["x"]}"#;
+const DEAD_BODY: &str = r#"{"code":"not_healthy","message":"a background loop of the coordinator has ended","status":"loop_ended","loops":["x"]}"#;
 
 /// The 503 through the REAL blob router and the REAL admin router (not just `healthz_router`), each with an injected health view.
 #[tokio::test]

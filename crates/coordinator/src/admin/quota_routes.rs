@@ -56,10 +56,9 @@ pub(crate) struct QuotaSubjectWire {
 }
 
 /// The quota kind named by `value`, or the 400 naming `field`.
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn parse_kind(value: &str, field: &'static str) -> Result<QuotaKind, AdminError> {
     QuotaKind::parse(value).ok_or_else(|| {
-        AdminError::bad_request("invalid_kind", format!("{value:?} is not a valid quota kind")).with_field(field)
+        AdminError::bad_request("invalid_kind", "the quota kind is not valid").with_field(field)
     })
 }
 
@@ -78,7 +77,7 @@ async fn resolve_subject(
                 .await
                 .map_err(|_| AdminError::internal())?;
         let id = id.ok_or_else(|| {
-            AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            AdminError::not_found("no such user").with_field("user")
         })?;
         Ok(BucketSubject::Principal(id))
     } else {
@@ -90,7 +89,7 @@ async fn resolve_subject(
             .await
             .map_err(|_| AdminError::internal())?
             .ok_or_else(|| {
-                AdminError::not_found(format!("no channel instance `{channel_instance}`"))
+                AdminError::not_found("no such channel instance")
                     .with_field("channel_instance")
             })?;
         Ok(BucketSubject::Channel(channel_instance.clone()))
@@ -217,9 +216,9 @@ fn path_subject(subject_kind: &str, subject: String) -> Result<QuotaSubjectWire,
             user: None,
             channel_instance: Some(subject),
         }),
-        other => Err(AdminError::bad_request(
+        _ => Err(AdminError::bad_request(
             "invalid_subject_kind",
-            format!("{other:?} is not a quota subject kind (user or channel_instance)"),
+            "the subject kind must be user or channel_instance",
         )
         .with_field("subject_kind")),
     }

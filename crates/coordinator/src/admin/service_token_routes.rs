@@ -74,11 +74,9 @@ fn mint(
 
 /// G6a: a capability that declares `workload` obtains its service token by EXCHANGE, never by a copied secret; the
 /// two credential paths never coexist (spec invariant 9).
-fn workload_mint_refusal(capability: &str, workload: Option<&WorkloadDecl>) -> Option<String> {
+fn workload_mint_refusal(workload: Option<&WorkloadDecl>) -> Option<String> {
     workload.map(|_| {
-        format!(
-            "capability {capability:?} declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens"
-        )
+        "the capability declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens".to_string()
     })
 }
 
@@ -118,9 +116,9 @@ pub async fn mint_service_token_route(
         .await
         .map_err(|_| AdminError::internal())?
     else {
-        return Err(AdminError::not_found(format!("capability {capability:?} is not registered")).with_field("name"));
+        return Err(AdminError::not_found("no such capability").with_field("name"));
     };
-    if let Some(msg) = workload_mint_refusal(&capability, manifest.workload.as_ref()) {
+    if let Some(msg) = workload_mint_refusal(manifest.workload.as_ref()) {
         return Err(AdminError::conflict("capability_has_workload", msg));
     }
     let svc = identity::create_service_principal(&state.pool, &capability)
@@ -139,9 +137,9 @@ pub async fn mint_service_token_route(
         .map_err(|_| AdminError::internal())?
     else {
         let _ = identity::retire_service_principal(&state.pool, &capability).await;
-        return Err(AdminError::not_found(format!("capability {capability:?} is not registered")).with_field("name"));
+        return Err(AdminError::not_found("no such capability").with_field("name"));
     };
-    if let Some(msg) = workload_mint_refusal(&capability, current.workload.as_ref()) {
+    if let Some(msg) = workload_mint_refusal(current.workload.as_ref()) {
         return Err(AdminError::conflict("capability_has_workload", msg));
     }
     ensure_default_buckets(&state, svc.id).await?;
@@ -180,7 +178,7 @@ pub async fn rotate_service_token_route(
             }
         })?
     else {
-        return Err(AdminError::not_found(format!("no service principal for capability {capability:?}")).with_field("name"));
+        return Err(AdminError::not_found("the capability has no service principal").with_field("name"));
     };
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, epoch = svc.token_epoch, "admin service-token rotated");
@@ -215,11 +213,11 @@ mod tests {
             service_account: "sa".into(),
         };
         assert_eq!(
-            workload_mint_refusal("docs_index", Some(&w)).as_deref(),
-            Some("capability \"docs_index\" declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens")
+            workload_mint_refusal(Some(&w)).as_deref(),
+            Some("the capability declares workload identity; obtain the service token by exchange, or remove \"workload\" from the manifest to use manual tokens")
         );
         assert_eq!(
-            workload_mint_refusal("docs_index", None),
+            workload_mint_refusal(None),
             None,
             "legacy capabilities keep manual mint"
         );

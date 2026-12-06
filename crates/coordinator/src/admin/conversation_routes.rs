@@ -88,7 +88,7 @@ pub async fn get_conversation_route(
     let row = conversation::get_conversation_admin(&state.pool, id)
         .await
         .map_err(internal)?
-        .ok_or_else(|| AdminError::not_found(format!("no conversation `{id}`")).with_field("id"))?;
+        .ok_or_else(|| AdminError::not_found("no such conversation").with_field("id"))?;
     Ok(Json(conversation_json(&row)))
 }
 
@@ -110,7 +110,7 @@ pub async fn delete_conversation_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
-    let not_found = || AdminError::not_found(format!("no conversation `{id}`")).with_field("id");
+    let not_found = || AdminError::not_found("no such conversation").with_field("id");
     let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
         .await
         .map_err(internal)?
@@ -170,7 +170,7 @@ pub async fn set_conversation_hold_route(
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let id = parse_id(&id)?;
     match conversation::set_hold(&state.pool, id, body.hold, principal).await.map_err(internal)? {
-        SetHold::NotFound => Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id")),
+        SetHold::NotFound => Err(AdminError::not_found("no such conversation").with_field("id")),
         outcome => {
             if outcome == SetHold::Changed {
                 tracing::info!(admin = %principal.0, conversation_id = %id, hold = body.hold, "admin conversation retention hold changed");
@@ -223,7 +223,7 @@ pub async fn set_conversation_owner_route(
         )
         .with_field("id")),
         SetOwner::NotFound => {
-            Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id"))
+            Err(AdminError::not_found("no such conversation").with_field("id"))
         }
         SetOwner::NotOidc => Err(AdminError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

@@ -23,7 +23,7 @@ use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
 use super::error::AdminError;
 use super::manifest_error::{name_mismatch, schema_error_as};
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::pagination::{Page};
 use super::access::Authed;
 use super::{AdminState};
@@ -167,7 +167,6 @@ fn missing(field: &'static str) -> AdminError {
     AdminError::bad_request("missing_field", format!("the field `{field}` is required")).with_field(field)
 }
 
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, AdminError> {
     // `"output": null` and `"conversation_retention_days": null` mean absent.
     let stripped;
@@ -185,7 +184,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| schema_error_as("invalid_channel_instance", &e))?;
     let body_id = body["id"].as_str().ok_or_else(|| missing("id"))?;
     if body_id != url_id {
-        return Err(name_mismatch(url_id, "id", body_id));
+        return Err(name_mismatch("id"));
     }
     let type_ = body["type"].as_str().ok_or_else(|| missing("type"))?.to_string();
     // `config` is optional (migration-free: stored as `{}` when absent).
@@ -210,7 +209,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     let output = match body.get("output") {
         None => OutputSettings::default(),
         Some(v) => OutputSettings::from_request(v)
-            .map_err(|e| AdminError::bad_request("invalid_channel_instance", format!("output: {e}")).with_field("output"))?,
+            .map_err(|_| AdminError::bad_request("invalid_channel_instance", "the `output` settings are not valid (reply_default must not exceed reply_max)").with_field("output"))?,
     };
     // Schema-checked integer in `0..=3650`; absent = NULL = the deployment default (a PUT replaces the whole instance, as for every other field).
     let conversation_retention_days = body["conversation_retention_days"].as_i64().and_then(|n| i32::try_from(n).ok());
@@ -441,7 +440,7 @@ pub async fn put_channel_instance_route(
             Ok(None) => {
                 return Err(AdminError::bad_request(
                     "unknown_role",
-                    format!("unknown ceiling_role {role:?}: no such role"),
+                    "`ceiling_role` names no role",
                 )
                 .with_field("ceiling_role"))
             }
@@ -576,7 +575,7 @@ pub async fn put_channel_instance_route(
         .with_field("type")),
         Err(e) if put_conflict(&e) == Some(PutInstanceConflict::UnknownChannelType) => Err(AdminError::bad_request(
             "unknown_channel_type",
-            format!("unknown channel type {type_:?}: no channel_manifest row"),
+            "`type` is not a registered channel type",
         )
         .with_field("type")),
         Err(e) if put_conflict(&e) == Some(PutInstanceConflict::VerificationCredentialInUse) => {
@@ -606,7 +605,7 @@ pub async fn get_channel_instance_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no channel instance `{id}`")))
+        .ok_or_else(|| AdminError::not_found("no such channel instance"))
 }
 
 pub async fn list_channel_instances_route(
@@ -656,10 +655,10 @@ pub async fn delete_channel_instance_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no channel instance `{id}`"))),
+        Ok(false) => Err(AdminError::not_found("no such channel instance")),
         Err(e) if e.downcast_ref::<ScheduleInUse>().is_some() => Err(AdminError::conflict(
             "in_use",
-            format!("channel instance `{id}` still has schedules; cancel them first"),
+            "the channel instance still has schedules; cancel them first",
         )),
         Err(_) => Err(AdminError::internal()),
     }
@@ -678,6 +677,7 @@ pub async fn rotate_channel_instance_credential_route(
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     if id == registry::API_CHANNEL_INSTANCE {
         return Err(super::registry_routes::reserved_channel("no credential can be issued"));
@@ -714,7 +714,7 @@ pub async fn rotate_channel_instance_credential_route(
                 stored_with_credential(&state, &id, Some(credential), false, &[]).await?,
             ))
         }
-        None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),
+        None => Err(AdminError::not_found("no such channel instance")),
     }
 }
 

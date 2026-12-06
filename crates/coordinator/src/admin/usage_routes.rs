@@ -38,6 +38,7 @@ fn bad(code: &str, message: impl Into<String>, field: &str) -> AdminError {
 
 /// A subject on the wire: exactly one of `user` (a username or id), `group` (a name) or `channel_instance` (an id).
 #[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SubjectWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
@@ -76,20 +77,14 @@ fn parse_metric(s: &str) -> Result<Metric, AdminError> {
     Metric::parse(s).ok_or_else(|| {
         bad(
             "invalid_metric",
-            format!("{s:?} is not a usage budget metric (tokens or cost_usd)"),
+            "`metric` must be tokens or cost_usd",
             "metric",
         )
     })
 }
 
 fn parse_period(s: &str) -> Result<Period, AdminError> {
-    Period::parse(s).ok_or_else(|| {
-        bad(
-            "invalid_period",
-            format!("{s:?} is not a usage budget period (day or month)"),
-            "period",
-        )
-    })
+    Period::parse(s).ok_or_else(|| bad("invalid_period", "`period` must be day or month", "period"))
 }
 
 fn path_subject(kind: &str, subject: String) -> Result<BudgetSubject, AdminError> {
@@ -99,9 +94,7 @@ fn path_subject(kind: &str, subject: String) -> Result<BudgetSubject, AdminError
         Some(SubjectKind::ChannelInstance) => Ok(BudgetSubject::ChannelInstance(subject)),
         None => Err(bad(
             "invalid_subject_kind",
-            format!(
-                "{kind:?} is not a usage budget subject kind (user, group or channel_instance)"
-            ),
+            "the subject kind must be user, group or channel_instance",
             "subject_kind",
         )),
     }
@@ -247,15 +240,10 @@ pub async fn put_budget_route(
 
 fn subject_not_found(s: &BudgetSubject) -> AdminError {
     match s {
-        BudgetSubject::User(n) => {
-            AdminError::not_found(format!("no user named `{n}`")).with_field("user")
-        }
-        BudgetSubject::Group(n) => {
-            AdminError::not_found(format!("no group named `{n}`")).with_field("group")
-        }
-        BudgetSubject::ChannelInstance(n) => {
-            AdminError::not_found(format!("no channel instance `{n}`"))
-                .with_field("channel_instance")
+        BudgetSubject::User(_) => AdminError::not_found("no such user").with_field("user"),
+        BudgetSubject::Group(_) => AdminError::not_found("no such group").with_field("group"),
+        BudgetSubject::ChannelInstance(_) => {
+            AdminError::not_found("no such channel instance").with_field("channel_instance")
         }
     }
 }
@@ -439,7 +427,7 @@ fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
     match s {
         Some(v) if Source::parse(v).is_none() => Err(bad(
             "invalid_source",
-            format!("{v:?} is not a usage source (turn, agent, compaction or gateway)"),
+            "`source` must be turn, agent, compaction or gateway",
             "source",
         )),
         _ => Ok(()),
@@ -458,9 +446,7 @@ pub async fn report_route(
         Some(s) => GroupBy::parse(s).ok_or_else(|| {
             bad(
                 "invalid_group_by",
-                format!(
-                    "{s:?} is not a group_by (user, group, channel_instance, model, day or source)"
-                ),
+                "`group_by` must be user, group, channel_instance, model, day or source",
                 "group_by",
             )
         })?,

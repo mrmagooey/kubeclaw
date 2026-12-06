@@ -89,7 +89,7 @@ pub async fn list_tasks_route(
                     .await
                     .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+                AdminError::not_found("no such user").with_field("user")
             })?))
         }
         None => None,

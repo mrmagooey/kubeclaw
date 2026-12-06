@@ -65,7 +65,8 @@ async fn authorize(
         Some(_) => Err(AdminError::bad_request(
             "api_key_unsupported_user",
             "API keys can only be issued to human users",
-        )),
+        )
+        .with_field("username")),
         None => Err(AdminError::new(
             StatusCode::NOT_FOUND,
             "user_not_found",
@@ -388,7 +389,7 @@ pub async fn revoke_all_api_keys_route(
         .await
         .map_err(|_| AdminError::internal())?;
     let Some((user_id, _)) = target else {
-        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+        return Err(AdminError::not_found("no such user").with_field("username"));
     };
     if user_id != caller.0 {
         escalation_guard(&state, caller, user_id, &username, "revoke_all_api_keys").await?;

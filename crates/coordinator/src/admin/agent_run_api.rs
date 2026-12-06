@@ -35,7 +35,7 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page, PageQuery};
-use super::strict::{self, parse_json_bytes, AdminPath, NoParams, StrictQuery};
+use super::strict::{self, parse_json_bytes, AdminPath, NoBody, NoParams};
 use super::AdminState;
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::agent::api::{
@@ -167,10 +167,10 @@ pub(crate) enum Kind {
     ToolCall,
 }
 
-fn not_found(id: Uuid, kind: Kind) -> AdminError {
+fn not_found(kind: Kind) -> AdminError {
     AdminError::not_found(match kind {
-        Kind::Run => format!("no agent run {id}"),
-        Kind::ToolCall => format!("no tool call {id}"),
+        Kind::Run => "no such agent run",
+        Kind::ToolCall => "no such tool call",
     })
 }
 
@@ -212,10 +212,10 @@ pub(crate) fn refuse_anonymous(principal: PrincipalId) -> Result<PrincipalId, Ad
     Ok(principal)
 }
 
-pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
-    Uuid::parse_str(id).map_err(|_| {
-        AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id")
-    })
+/// A malformed id is the same `404 not_found` as a missing one: these routes hide other users' runs behind 404, so (like
+/// `/v1/approvals/:id`) the shape of an id tells nothing (programme spec, convention 4).
+pub(crate) fn parse_id(id: &str, kind: Kind) -> Result<Uuid, AdminError> {
+    Uuid::parse_str(id).map_err(|_| not_found(kind))
 }
 
 /// A query string parsed inside the handler (after the gate), so a malformed query never beats the 404 of a disabled API.
@@ -300,7 +300,7 @@ pub(crate) fn invalid_request(text: &str) -> AdminError {
     if let Some(f) = unknown_name(text) {
         return AdminError::bad_request(
             "unknown_field",
-            format!("`{f}` is not a field of this request"),
+            "the request has a field this route does not take",
         )
         .with_field(f);
     }
@@ -456,7 +456,7 @@ async fn load(
     agent_run::get_api_run_of(&state.pool, id, principal.0, Some(kind == Kind::ToolCall))
         .await
         .map_err(internal)?
-        .ok_or_else(|| not_found(id, kind))
+        .ok_or_else(|| not_found(kind))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -550,11 +550,21 @@ pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
             "request_in_progress",
             crate::turn::agent::api::START_IN_PROGRESS_TEXT,
         ),
-        other => AdminError::new(
-            StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            other.code(),
-            other.text(),
-        ),
+        other => {
+            let e = AdminError::new(
+                StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                other.code(),
+                other.text(),
+            );
+            // A quota says when the bucket yields one token; the registry default applies when the text carries no time.
+            match other {
+                ApiRefusal::Quota(text) => match crate::quota::retry_after_hint(text) {
+                    Some(secs) => e.with_retry_after(secs),
+                    None => e,
+                },
+                _ => e,
+            }
+        }
     }
 }
 
@@ -678,7 +688,7 @@ pub(crate) async fn get(
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
     let q: GetQuery = parse_query(uri)?;
     let wait = match q.wait.as_deref() {
         None => 0,
@@ -727,19 +737,22 @@ async fn cancel_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     AdminPath(id): AdminPath<String>,
-    StrictQuery(_): StrictQuery<NoParams>,
+    uri: Uri,
+    _: NoBody,
 ) -> Response {
-    finish(cancel(&state, &authed, &id, Kind::Run).await)
+    finish(cancel(&state, &authed, &id, &uri, Kind::Run).await)
 }
 
 pub(crate) async fn cancel(
     state: &AdminState,
     authed: &Authed,
     id: &str,
+    uri: &Uri,
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
+    parse_query::<NoParams>(uri)?;
     let run = load(state, id, principal, kind).await?;
     let outcome = match run.row.task_id {
         Some(task_id) => task::cancel_task_as(&state.pool, TaskId(task_id), principal, "api")
@@ -771,19 +784,21 @@ async fn delete_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     AdminPath(id): AdminPath<String>,
-    StrictQuery(_): StrictQuery<NoParams>,
+    uri: Uri,
 ) -> Response {
-    finish(delete(&state, &authed, &id, Kind::Run).await)
+    finish(delete(&state, &authed, &id, &uri, Kind::Run).await)
 }
 
 pub(crate) async fn delete(
     state: &AdminState,
     authed: &Authed,
     id: &str,
+    uri: &Uri,
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let id = parse_id(id)?;
+    let id = parse_id(id, kind)?;
+    parse_query::<NoParams>(uri)?;
     let run = load(state, id, principal, kind).await?;
     if !is_terminal(&run.row) {
         return Err(
@@ -795,7 +810,7 @@ pub(crate) async fn delete(
         .await
         .map_err(internal)?
     else {
-        return Err(not_found(id, kind));
+        return Err(not_found(kind));
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -835,7 +850,7 @@ pub(crate) async fn delete(
             tracing::info!(user = %principal.0, run = %id, "agent run deleted via api");
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        None => Err(not_found(id, kind)),
+        None => Err(not_found(kind)),
     }
 }
 

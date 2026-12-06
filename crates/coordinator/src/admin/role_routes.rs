@@ -74,7 +74,7 @@ pub async fn put_role_route(
     if rbac::is_protected_role_name(&name) {
         return Err(AdminError::conflict(
             "protected_role",
-            format!("role {name:?} is protected"),
+            "the role is protected",
         ));
     }
     // C3 (review follow-up): validate the role name itself here, BEFORE
@@ -89,9 +89,7 @@ pub async fn put_role_route(
     if !rbac::valid_role_name(&name) {
         return Err(AdminError::bad_request(
             "invalid_role_name",
-            format!(
-                "{name:?} is not a valid role name (must be 1-64 characters, lowercase alphanumeric, '_' or '-' only)"
-            ),
+            "the role name must be 1-64 characters, lowercase alphanumeric, '_' or '-' only",
         )
         .with_field("name"));
     }
@@ -107,17 +105,14 @@ pub async fn put_role_route(
         if !rbac::valid_verb(&p.verb) {
             return Err(AdminError::bad_request(
                 "invalid_verb",
-                format!(
-                    "{:?} is not a valid verb (expected invoke, read or admin)",
-                    p.verb
-                ),
+                "the verb is not valid (expected invoke, read or admin)",
             )
             .with_field(format!("permissions[{i}].verb")));
         }
         if !rbac::valid_resource_string(&p.resource) {
             return Err(AdminError::bad_request(
                 "invalid_resource",
-                format!("{:?} is not a valid resource string", p.resource),
+                "the resource is not a valid resource string",
             )
             .with_field(format!("permissions[{i}].resource")));
         }
@@ -169,13 +164,13 @@ pub async fn put_role_route(
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
             "protected_role",
-            format!("role {name:?} is protected"),
+            "the role is protected",
         )),
         Err(e) if e.downcast_ref::<InvalidPermission>().is_some() => {
-            Err(AdminError::bad_request("invalid_permission", e.to_string()).with_field("permissions"))
+            Err(AdminError::bad_request("invalid_permission", "a permission of the role does not validate").with_field("permissions"))
         }
         Err(e) if e.downcast_ref::<InvalidRoleName>().is_some() => {
-            Err(AdminError::bad_request("invalid_role_name", e.to_string()).with_field("name"))
+            Err(AdminError::bad_request("invalid_role_name", "the role name does not match the naming rules").with_field("name"))
         }
         Err(e) if e.downcast_ref::<GroupSuperuserRefused>().is_some() => {
             Err(AdminError::conflict("group_superuser_refused", e.to_string()))
@@ -216,7 +211,7 @@ pub async fn get_role_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(|r| Json(r.into()))
-        .ok_or_else(|| AdminError::not_found(format!("no role named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such role"))
 }
 
 pub async fn list_roles_route(
@@ -265,7 +260,7 @@ pub async fn delete_role_route(
     if rbac::is_bind_or_delete_protected_role_name(&name) {
         return Err(AdminError::conflict(
             "protected_role",
-            format!("role {name:?} is protected"),
+            "the role is protected",
         ));
     }
 
@@ -289,7 +284,7 @@ pub async fn delete_role_route(
             tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no role named `{name}`"))),
+        Ok(false) => Err(AdminError::not_found("no such role")),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             escalation::log_refusal(&state.pool, principal, "role", &name, "delete", err).await;
@@ -306,7 +301,7 @@ pub async fn delete_role_route(
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => Err(AdminError::conflict(
             "protected_role",
-            format!("role {name:?} is protected"),
+            "the role is protected",
         )),
         Err(_) => Err(AdminError::internal()),
     }

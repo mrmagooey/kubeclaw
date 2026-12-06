@@ -60,23 +60,23 @@ impl Admin {
             .await
             .unwrap()
     }
+    /// `Value::Null` sends no body (the routes that take none refuse one).
     async fn post(&self, segments: &[&str], body: Value) -> reqwest::Response {
-        self.http
+        let req = self
+            .http
             .post(item_url(self.addr, segments))
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
+            .bearer_auth(&self.token);
+        let req = if body.is_null() { req } else { req.json(&body) };
+        req.send().await.unwrap()
     }
+    /// `Value::Null` sends no body (the routes that take none refuse one).
     async fn put(&self, segments: &[&str], body: Value) -> reqwest::Response {
-        self.http
+        let req = self
+            .http
             .put(item_url(self.addr, segments))
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
+            .bearer_auth(&self.token);
+        let req = if body.is_null() { req } else { req.json(&body) };
+        req.send().await.unwrap()
     }
 }
 
@@ -134,9 +134,9 @@ async fn users_and_groups_have_item_urls_and_mutations_return_the_resource() {
     let pw = json_of(pw).await;
     assert_eq!(pw["username"], "carol");
     assert!(!pw.to_string().contains("another long password"));
-    let off = json_of(a.post(&["users", "carol", "disable"], json!({})).await).await;
+    let off = json_of(a.post(&["users", "carol", "disable"], Value::Null).await).await;
     assert_eq!(off["status"], "disabled");
-    let on = json_of(a.post(&["users", "carol", "enable"], json!({})).await).await;
+    let on = json_of(a.post(&["users", "carol", "enable"], Value::Null).await).await;
     assert_eq!(on["status"], "active");
 
     // Groups: POST returns the group, GET :name returns it, a member PUT returns the member.
@@ -147,7 +147,7 @@ async fn users_and_groups_have_item_urls_and_mutations_return_the_resource() {
         json!({"name": "ops", "local_members": 0, "idp_members": 0})
     );
     let member = a
-        .put(&["groups", "ops", "members", "carol"], json!({}))
+        .put(&["groups", "ops", "members", "carol"], Value::Null)
         .await;
     assert_eq!(member.status(), 201);
     assert_eq!(

@@ -48,8 +48,7 @@ pub async fn preview_conversations_route(
             .map_err(|e| internal(&e))?;
         if !exists {
             return Err(
-                AdminError::not_found(format!("no channel instance `{instance}`"))
-                    .with_field("channel_instance"),
+                AdminError::not_found("no such channel instance").with_field("channel_instance")
             );
         }
     }

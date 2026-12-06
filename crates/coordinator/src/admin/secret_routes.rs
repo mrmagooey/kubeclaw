@@ -279,7 +279,7 @@ pub async fn delete_secret_route(
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
     else {
-        return Err(AdminError::not_found(format!("no secret named `{name}`")));
+        return Err(AdminError::not_found("no such secret"));
     };
     // Lock the secret's row (FOR UPDATE) so a concurrent `service add --secret` either lands first (and is seen here) or fails
     // with "unknown shared secret"; one short single-connection transaction, nothing held across the backend call below.
@@ -358,7 +358,7 @@ pub async fn get_secret_route(
     let row = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
-        .ok_or_else(|| AdminError::not_found(format!("no secret named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such secret"))?;
     Ok(Json(shared_view(row)))
 }
 

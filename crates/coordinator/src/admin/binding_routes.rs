@@ -256,13 +256,13 @@ pub async fn create_binding_route(
             ))
         }
         Err(e) if e.downcast_ref::<UnknownRole>().is_some() => {
-            Err(AdminError::not_found(e.to_string()).with_field("role"))
+            Err(AdminError::not_found("no such role").with_field("role"))
         }
         Err(e) if e.downcast_ref::<UnknownSubject>().is_some() => {
-            Err(AdminError::not_found(e.to_string()).with_field("subject"))
+            Err(AdminError::not_found("no such subject").with_field("subject"))
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err(AdminError::bad_request("invalid_subject_kind", e.to_string()).with_field("subject_kind"))
+            Err(AdminError::bad_request("invalid_subject_kind", "the subject kind must be user, group or channel_instance").with_field("subject_kind"))
         }
         Err(e) if e.downcast_ref::<AnonymousBindingRefused>().is_some() => {
             Err(AdminError::conflict("anonymous_binding_refused", e.to_string()).with_field("subject"))
@@ -271,7 +271,7 @@ pub async fn create_binding_route(
             Err(AdminError::conflict("group_superuser_refused", e.to_string()).with_field("role"))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err(AdminError::conflict("protected_role", e.to_string()).with_field("role"))
+            Err(AdminError::conflict("protected_role", "the role is protected").with_field("role"))
         }
         Err(_) => Err(AdminError::internal()),
     }
@@ -339,10 +339,10 @@ pub async fn delete_binding_route(
             Err(AdminError::conflict("last_admin_lockout", e.to_string()))
         }
         Err(e) if e.downcast_ref::<ProtectedRole>().is_some() => {
-            Err(AdminError::conflict("protected_role", e.to_string()).with_field("role"))
+            Err(AdminError::conflict("protected_role", "the role is protected").with_field("role"))
         }
         Err(e) if e.downcast_ref::<InvalidSubjectKind>().is_some() => {
-            Err(AdminError::bad_request("invalid_subject_kind", e.to_string()).with_field("subject_kind"))
+            Err(AdminError::bad_request("invalid_subject_kind", "the subject kind must be user, group or channel_instance").with_field("subject_kind"))
         }
         Err(_) => Err(AdminError::internal()),
     }

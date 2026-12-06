@@ -674,3 +674,24 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
     let expected: Set<String> = full.difference(&omitted).cloned().collect();
     assert_eq!(item, expected, "list item keys vs the documented omission");
 }
+
+/// Every field the request bodies leave open (`kubeclaw_coordinator::admin::OPEN_BODY_FIELDS`, which the conventions test skips when it injects
+/// unknown keys) is named in the "Open values" paragraph of the reference, and the paragraph names nothing else as open.
+#[test]
+fn the_open_body_fields_are_the_documented_open_values() {
+    let doc = read("../../docs/ADMIN-API.md");
+    let para = doc
+        .lines()
+        .find(|l| l.starts_with("**Open values.**"))
+        .expect("the Open values paragraph");
+    for f in kubeclaw_coordinator::admin::OPEN_BODY_FIELDS {
+        assert!(
+            para.contains(&format!("{f}`")),
+            "`{f}` is open in the code but not named in the Open values paragraph"
+        );
+    }
+    assert!(
+        !para.contains("`limit` of a usage budget") && para.contains("`commands.<name>`"),
+        "a sandbox's `commands` and a budget's `limit` are closed"
+    );
+}

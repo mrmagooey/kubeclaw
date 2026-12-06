@@ -73,7 +73,7 @@ pub async fn list_schedules_route(
                     .await
                     .map_err(|_| AdminError::internal())?;
             Some(PrincipalId(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+                AdminError::not_found("no such user").with_field("user")
             })?))
         }
         None => None,
@@ -126,10 +126,7 @@ pub async fn cancel_schedule_route(
         CancelOutcome::Cancelled => (false, "cancelled"),
         CancelOutcome::AlreadyCancelled => (true, "already_cancelled"),
         CancelOutcome::NotFound => {
-            return Err(AdminError::not_found(format!(
-                "no schedule with id `{}`",
-                id.0
-            )))
+            return Err(AdminError::not_found("no such schedule"))
         }
     };
     tracing::info!(

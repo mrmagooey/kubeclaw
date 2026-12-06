@@ -43,8 +43,8 @@ fn view_with_hits(r: &ToolOutputRule, hits: &std::collections::BTreeMap<String, 
     v
 }
 
-fn not_found(name: &str) -> AdminError {
-    AdminError::not_found(format!("no tool output rule named `{}`", name.chars().filter(|c| !c.is_control()).take(100).collect::<String>()))
+fn not_found(_name: &str) -> AdminError {
+    AdminError::not_found("no such tool output rule")
 }
 
 /// Non-fatal findings of a PUT (the response's `warnings`). Values are never mentioned.
@@ -103,7 +103,7 @@ pub async fn put_rule_route(
 ) -> Result<Response, AdminError> {
     let invalid = |e: validate::FieldError| {
         let code = if e.message == "unknown field" { "unknown_field" } else { "invalid_rule" };
-        AdminError::bad_request(code, e.message).with_field(e.field)
+        AdminError::bad_request(code, e.message).with_field(super::strict::echoable(&e.field))
     };
     let rule = validate::validate(&name, &body).map_err(invalid)?.0;
 

@@ -21,8 +21,8 @@ use kubeclaw_broker::shutdown::Shutdown;
 
 use crate::supervise::LoopHealth;
 
-/// `GET /healthz`: no auth. 200 "ok" while no registered background loop has ended unexpectedly; otherwise 503 with the JSON body
-/// `{"status":"loop_ended","loops":[names]}` (sorted), so the kubelet's liveness probe restarts the pod instead of leaving a dead
+/// `GET /healthz`: no auth. 200 "ok" while no registered background loop has ended unexpectedly; otherwise 503 with a JSON body:
+/// the error envelope (`code` `not_healthy`) plus `{"status":"loop_ended","loops":[names]}` (sorted), so the kubelet's liveness probe restarts the pod instead of leaving a dead
 /// loop silent. `health` is injected (production: [`LoopHealth::global`]). Merged OUTSIDE each router's timeout/concurrency layers so
 /// a saturated upload gate never fails a probe. The gateway listener has its own constant-`ok` `/healthz` and does not use this.
 pub fn healthz_router(health: LoopHealth) -> Router {
@@ -34,12 +34,19 @@ pub fn healthz_router(health: LoopHealth) -> Router {
                 if ended.is_empty() {
                     (StatusCode::OK, "ok".to_string()).into_response()
                 } else {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        serde_json::json!({"status": "loop_ended", "loops": ended}).to_string(),
-                    )
-                        .into_response()
+                    // The envelope plus the keys the probes already read. A dead loop does not heal, so no `Retry-After`: the
+                    // kubelet restarts the pod.
+                    let body = serde_json::json!({
+                        "code": "not_healthy",
+                        "message": "a background loop of the coordinator has ended",
+                        "status": "loop_ended",
+                        "loops": ended,
+                    });
+                    let mut resp =
+                        (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+                    resp.extensions_mut()
+                        .insert(crate::admin::envelope::Enveloped);
+                    resp
                 }
             }
         }),
@@ -414,7 +421,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"status": "loop_ended", "loops": ["retention", "scheduler"]})
+            serde_json::json!({"code": "not_healthy", "message": "a background loop of the coordinator has ended", "status": "loop_ended", "loops": ["retention", "scheduler"]})
         );
     }
 

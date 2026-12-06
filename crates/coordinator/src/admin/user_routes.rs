@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation;
 use super::access::Authed;
-use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
+use super::strict::{NoBody, AdminPath, NoParams, StrictJson, StrictQuery};
 use super::{AdminState};
 
 /// The user resource: `user_id` (UUID) + `username` (the item key) + `status` + timestamps.
@@ -53,7 +53,7 @@ async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, Ad
     .await
     .map_err(|_| AdminError::internal())?;
     row.map(UserSummary::from_row).ok_or_else(|| {
-        AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+        AdminError::not_found("no such user").with_field("username")
     })
 }
 
@@ -67,13 +67,19 @@ pub async fn get_user_route(
     Ok(Json(load_user(&state, &username).await?))
 }
 
-/// The 400 for a username or password the store refused: the store's text names which one.
+/// The 400 for a username or password the store refused: the typed error names which one. Fixed text, never the value.
 fn invalid_user_input(e: &anyhow::Error) -> AdminError {
-    let text = e.to_string();
-    if text.starts_with("password") {
-        AdminError::bad_request("invalid_password", text).with_field("password")
-    } else {
-        AdminError::bad_request("invalid_username", text).with_field("username")
+    match e.downcast_ref::<InvalidUserInput>().map(|i| i.field) {
+        Some("password") => AdminError::bad_request(
+            "invalid_password",
+            "the password must be at least 12 characters",
+        )
+        .with_field("password"),
+        _ => AdminError::bad_request(
+            "invalid_username",
+            "the username must be non-empty, lowercase alphanumeric, '_', '-' or '.' only",
+        )
+        .with_field("username"),
     }
 }
 
@@ -102,7 +108,7 @@ pub async fn create_user_route(
         }
         Ok(CreateUserOutcome::UsernameTaken) => Err(AdminError::conflict(
             "username_taken",
-            format!("username {:?} is taken", body.username),
+            "that username is taken",
         )
         .with_field("username")),
         Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => Err(invalid_user_input(&e)),
@@ -139,7 +145,7 @@ pub async fn set_password_route(
             .await
             .map_err(|_| AdminError::internal())?;
     let Some(target_id) = target_id else {
-        return Err(AdminError::not_found(format!("no user named `{username}`"))
+        return Err(AdminError::not_found("no such user")
             .with_field("username")
             .into());
     };
@@ -171,7 +177,7 @@ pub async fn set_password_route(
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = "set_password", "admin rbac set-password");
             Ok(Json(load_user(&state, &username).await?))
         }
-        Ok(false) => Err(AdminError::not_found(format!("no user named `{username}`"))
+        Ok(false) => Err(AdminError::not_found("no such user")
             .with_field("username")
             .into()),
         Err(e)
@@ -235,7 +241,7 @@ async fn set_user_status_route(
             .await
             .map_err(|_| AdminError::internal())?;
     let Some(target_id) = target_id else {
-        return Err(AdminError::not_found(format!("no user named `{username}`"))
+        return Err(AdminError::not_found("no such user")
             .with_field("username")
             .into());
     };
@@ -334,7 +340,7 @@ async fn set_user_status_route(
             tracing::info!(admin = %principal.0, kind = "user", name = ?username, action = %action_name, outcome = outcome_str, "admin rbac set-status");
             Ok(Json(load_user(&state, &username).await?))
         }
-        Ok(None) => Err(AdminError::not_found(format!("no user named `{username}`"))
+        Ok(None) => Err(AdminError::not_found("no such user")
             .with_field("username")
             .into()),
         Err(e) if e.downcast_ref::<rbac::LastActiveAdminLockout>().is_some() => {
@@ -349,6 +355,7 @@ pub async fn disable_user_route(
     Authed { principal, .. }: Authed,
     AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Disable).await
 }
@@ -358,6 +365,7 @@ pub async fn enable_user_route(
     Authed { principal, .. }: Authed,
     AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Enable).await
 }
@@ -367,6 +375,7 @@ pub async fn approve_user_route(
     Authed { principal, .. }: Authed,
     AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Approve).await
 }
@@ -390,6 +399,7 @@ pub async fn erase_user_route(
     Authed { principal, .. }: Authed,
     AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let row: Option<(uuid::Uuid, String, String)> =
         kubeclaw_store::rbac::user_id_status_kind_by_username(&state.pool, &username)
@@ -397,7 +407,7 @@ pub async fn erase_user_route(
             .map_err(erase_internal)?;
     let Some((target, status, kind)) = row else {
         return Err(
-            AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+            AdminError::not_found("no such user").with_field("username")
         );
     };
     if target == principal.0 {
@@ -472,7 +482,7 @@ pub async fn erase_user_route(
         }
         Err(crate::principal_erase::EraseError::NotFound) => {
             return Err(
-                AdminError::not_found(format!("no user named `{username}`")).with_field("username")
+                AdminError::not_found("no such user").with_field("username")
             )
         }
         Err(crate::principal_erase::EraseError::Protected) => return Err(not_allowed()),
@@ -535,7 +545,7 @@ pub async fn set_integration_route(
             .map_err(|_| AdminError::internal())?;
     if !updated {
         // Erased since the lookup, or erased: nothing was written.
-        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+        return Err(AdminError::not_found("no such user").with_field("username"));
     }
     // The user resource, its instants in the one timestamp format (the other user routes follow in a later cycle).
     let mut v = serde_json::to_value(load_user(&state, &username).await?).map_err(|_| AdminError::internal())?;

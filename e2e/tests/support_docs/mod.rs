@@ -436,7 +436,7 @@ pub fn closest_passage(doc: &str, needle: &str) -> Option<Passage> {
             let end = ceil(doc, start + window);
             let lower = doc[start..end].to_lowercase();
             let score = want.iter().filter(|w| lower.contains(w.as_str())).count();
-            if best.map_or(true, |b| score > b.0 || (score == b.0 && start < b.1)) {
+            if best.is_none_or(|b| score > b.0 || (score == b.0 && start < b.1)) {
                 best = Some((score, start, noff, hit));
             }
         }

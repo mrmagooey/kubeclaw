@@ -458,7 +458,7 @@ async fn deployment_claims_are_checked_against_the_cluster() {
         (400, Some("claim")),
         "a missing claim is a 400: {v}"
     );
-    assert!(v["message"].as_str().unwrap().contains("missing"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("names no PersistentVolumeClaim"), "{v}");
     let (s, v) = f.put_class("ref", &dep("rwo-only")).await;
     assert_eq!((s, v["field"].as_str()), (400, Some("claim")), "{v}");
     assert!(
@@ -926,7 +926,7 @@ async fn tool_volume_rules() {
     }
     refused(
         serde_json::json!([{"class": "nope", "path": "/x"}]),
-        "no volume class named",
+        "is not registered",
     )
     .await;
     refused(

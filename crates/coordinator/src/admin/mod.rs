@@ -5,6 +5,9 @@
 //! Router style follows `reference/channel-http/src/main.rs` (axum, one
 //! `AppState` behind `State`, handlers returning `Result<_, StatusCode>`).
 
+// `AdminError` is the admin surface's one error type, returned by value in every handler; its size is ratcheted, not boxed.
+#![allow(clippy::result_large_err)]
+
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,13 +24,13 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use self::access::{Access, AdminRoutes, Authed};
-use self::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
+use self::strict::{strict_page, NoBody, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
 pub mod access;
 pub mod codes;
-mod envelope;
+pub(crate) mod envelope;
 pub use access::RouteSpec;
 mod access_grant_routes;
 pub mod activity_api;
@@ -68,6 +71,7 @@ mod login_limiter;
 mod manifest_error;
 pub mod pagination;
 pub(crate) mod strict;
+pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
 mod quota_routes;
 mod registration_routes;
@@ -841,6 +845,7 @@ async fn logout(
     _: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
     headers: HeaderMap,
+    _: NoBody,
 ) -> Result<StatusCode, AdminError> {
     let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
     if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
@@ -1068,6 +1073,18 @@ fn is_bad_request(e: &anyhow::Error) -> bool {
         || e.downcast_ref::<identity::InvalidFingerprint>().is_some()
 }
 
+/// The 400 for an identity the store refused: fixed text, `field` the input at fault.
+fn invalid_identity(e: &anyhow::Error) -> AdminError {
+    let field = if e.downcast_ref::<identity::InvalidProvider>().is_some() {
+        "provider"
+    } else if e.downcast_ref::<identity::InvalidFingerprint>().is_some() {
+        "fingerprint"
+    } else {
+        e.downcast_ref::<identity::EmptyField>().map_or("subject", |f| f.0)
+    };
+    AdminError::bad_request("invalid_identity", "the identity input is not valid").with_field(field)
+}
+
 /// `POST /admin/identities` (spec M15). Thin wiring over
 /// `kubeclaw_store::identity::link_identity` -- that function is the
 /// create-only property's (and the `channel:`-only scoping's) only
@@ -1158,11 +1175,10 @@ async fn link_identity_route(
             }
         }
         Err(e) if e.downcast_ref::<identity::UnknownUsername>().is_some() => Err(
-            AdminError::not_found(format!("no user named `{}`", req.username))
-                .with_field("username"),
+            AdminError::not_found("no such user").with_field("username"),
         ),
         Err(e) if is_bad_request(&e) => {
-            Err(AdminError::bad_request("invalid_identity", e.to_string()))
+            Err(invalid_identity(&e))
         }
         Err(e)
             if e.downcast_ref::<kubeclaw_store::rbac::ServicePrincipalRefused>()
@@ -1171,7 +1187,8 @@ async fn link_identity_route(
             Err(AdminError::bad_request(
                 "service_principal_refused",
                 "identities cannot be linked to a service principal",
-            ))
+            )
+            .with_field("username"))
         }
         Err(_) => Err(AdminError::internal()),
     }
@@ -1243,7 +1260,7 @@ async fn unlink_identity_route(
         }
         Ok(false) => Err(AdminError::not_found("no such identity link")),
         Err(e) if is_bad_request(&e) => {
-            Err(AdminError::bad_request("invalid_identity", e.to_string()))
+            Err(invalid_identity(&e))
         }
         Err(_) => Err(AdminError::internal()),
     }

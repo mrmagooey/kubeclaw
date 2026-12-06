@@ -453,12 +453,21 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400);
+    // A route that takes no body refuses one (the session stays valid).
     let r = w
         .http
         .post(format!("http://{}/admin/logout", w.addr))
         .bearer_auth(&w.plain)
         .header("content-type", "application/json")
         .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = w
+        .http
+        .post(format!("http://{}/admin/logout", w.addr))
+        .bearer_auth(&w.plain)
         .send()
         .await
         .unwrap();

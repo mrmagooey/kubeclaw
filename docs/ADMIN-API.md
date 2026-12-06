@@ -64,19 +64,19 @@ Every non-2xx answer of the admin listener is one JSON body, whichever route, la
 
 `code` is a stable `snake_case` string for programs, with ONE HTTP status across the whole API (the table below is the registry); `message` is for people and never carries a value of the request. `field` names the request field, query parameter or path parameter the error is about, when one input is at fault. A `403` for a missing grant adds `required_permission` (`admin:<x>`) and `required_verb` (`read` or `admin`); `409 not_pending` adds `state`; `409 orphans_changed` adds `current`. `kubeclaw-admin` prints the `message` followed by the `code` in parentheses, and starts a `404` with `not found: `.
 
-The envelope is guaranteed at the router, below the handlers, so a route cannot escape it: an unmatched path is `404 not_found`, a method the path does not take is `405 method_not_allowed` with an `Allow` header (answered before authentication), the 30 second whole-request timeout is `408 request_timeout`, a body over the 2 MiB limit is `413 body_too_large`, a panic or any other server failure is `500 internal_error`, and every extractor rejection (a malformed path parameter, query or body) is a specific `400` below. `/healthz` is `text/plain` `ok` on success and the envelope on a wrong method. **The one exception is the `401` of a failed `POST /authenticate`: it has no body at all, so that "unknown user" and "wrong password" cannot be told apart** (a login the server cannot complete, or a malformed login body, is an ordinary envelope). Every other `401` is `{"code": "unauthorized", ...}`.
+The envelope is guaranteed at the router, below the handlers, so a route cannot escape it: an unmatched path is `404 not_found`, a method the path does not take is `405 method_not_allowed` with an `Allow` header (answered before authentication), the 30 second whole-request timeout is `408 request_timeout`, a body over the 2 MiB limit is `413 body_too_large`, a panic or any other server failure is `500 internal_error` (the panic is logged with the method and route, its payload never sent), and every extractor rejection (a malformed path parameter, query or body) is a specific `400` below. A route that builds an error body of its own is replaced too: the status is kept and the code is the net-level one for it (`403 forbidden`, `409 unexpected_conflict`, `429 rate_limited`, `502 bad_gateway`, `503 service_unavailable`, `504 gateway_timeout`; any other `4xx` keeps its status with `invalid_request`), with `Allow` and `Retry-After` kept, and the route is logged at warn; no route produces these today. `/healthz` is `text/plain` `ok` on success, the envelope on a wrong method, and on `503` the envelope plus its own keys (below). Not covered: the blob listener's plain-text `408` for a stalled upload and the gateway listener's own `/healthz` and `/readyz` answers (see the programme spec, "Not built"). **The one exception is the `401` of a failed `POST /authenticate`: it has no body at all, so that "unknown user" and "wrong password" cannot be told apart** (a login the server cannot complete, or a malformed login body, is an ordinary envelope). Every other `401` is `{"code": "unauthorized", ...}`.
 
-**Strict input.** On every route an unknown query parameter is `400 unknown_parameter` and an unknown JSON field `400 unknown_field`, each with `field` naming it (`limits.zzz` for a nested one); a repeated parameter is `400 duplicate_parameter`, a missing required one `400 missing_parameter` or `400 missing_field`, an unparsable one `400 invalid_<name>` (for example `invalid_limit`, `invalid_since`), a body that is not JSON `400 invalid_json`, a wrong type `400 invalid_body`, a missing or non-JSON content type `400 invalid_content_type`. A route that takes no query takes no parameter at all: a typo such as `?staus=pending` is an error, never an unfiltered list. A malformed path parameter (an id that is not a UUID) is `400 invalid_<parameter>` naming that parameter (`invalid_id`, `invalid_turn_id`); the exceptions are the owner's own approvals (`/v1/approvals/:id*`) and the delegated routes (`/v1/delegated/**/:id`), where the shape of an id tells nothing and a malformed one is the same `404 not_found` as an id that is not the caller's. Authentication and the route's grant come first: an unauthenticated request is `401` and an unauthorized one `403` whatever its input.
+**Strict input.** On every route an unknown query parameter is `400 unknown_parameter` and an unknown JSON field `400 unknown_field`, each with `field` naming it (`limits.zzz` for a nested one); a repeated parameter is `400 duplicate_parameter`, a missing required one `400 missing_parameter` or `400 missing_field`, an unparsable one `400 invalid_<name>` (for example `invalid_limit`, `invalid_since`), a body that is not JSON `400 invalid_json`, a wrong type `400 invalid_body`, a missing or non-JSON content type `400 invalid_content_type`. A route that takes no query takes no parameter at all: a typo such as `?staus=pending` is an error, never an unfiltered list. A route that takes no body refuses one: `400 unexpected_body`. **Malformed ids.** A malformed id on an operator route, or on a route whose ids the caller owns outright, is `400 invalid_<parameter>` naming that parameter (`invalid_id`, `invalid_turn_id`); on a route where the existence of another user's object must not be revealed (`/v1/approvals/:id*`, `/v1/delegated/**/:id`, `/v1/agent-runs/:id*`, `/v1/tool-calls/:id*`) it is the same `404 not_found` as a missing id. Authentication and the route's grant come first: an unauthenticated request is `401` and an unauthorized one `403` whatever its input.
 
-**Open values.** Strictness applies to the fields of a request. Where a field is by design an open value, what is inside it is the callee's own: `arguments` of `POST /v1/tool-calls` (the tool's arguments), `args_json_schema` and `resources` of a tool manifest, `exec.paths` of an exec tool, `hook_config` and `tools.pins` / `tools.descriptions` of a capability manifest, `config` of a channel instance, `commands` of a sandbox (its own members are checked by the sandbox schema) and `limit` of a usage budget. Everything else in a body is closed.
+**Open values.** Strictness applies to the fields of a request. Where a field is by design an open value, what is inside it is the callee's own: `arguments` of `POST /v1/tool-calls` (the tool's arguments), `args_json_schema` and `resources` of a tool manifest, `exec.paths` of an exec tool, `hook_config` and `tools.pins` / `tools.descriptions` of a capability manifest, `config` of a channel instance. Everything else in a body is closed, a sandbox's `commands` included (an unknown member is `400 unknown_field` with `field` `commands.<name>`). A test injects an unknown key at every object level of every body route except these.
 
-**`Retry-After`.** Every `429` and every retryable `503` carries `Retry-After` (whole seconds): `login_throttled` (the remaining backoff), `too_many_streams`, `too_many_waiters`, `too_many_runs`, `quota_exceeded`, `capacity_reached`, `export_limit`, `start_busy`, `agent_run_api_unavailable`, `kubernetes_unavailable` and `secret_store_unavailable`. The two `503`s that retrying cannot cure carry none: `volumes_unavailable` (this coordinator has no PVC access) and `unavailable` (token renewal is not enabled on the listener).
+**`Retry-After`.** Every `429` and every retryable `503` carries `Retry-After` (whole seconds): `login_throttled` (the remaining backoff), `too_many_streams`, `too_many_waiters`, `too_many_runs`, `quota_exceeded` (the seconds until the bucket yields one token, at most a day), `capacity_reached`, `export_limit`, `start_busy`, `agent_run_api_unavailable`, `kubernetes_unavailable` and `secret_store_unavailable`. The `503`s that retrying cannot cure carry none: `volumes_unavailable` (this coordinator has no PVC access), `unavailable` (token renewal is not enabled on the listener) and `not_healthy` (a dead loop does not heal: the pod is restarted).
 
 The wrong-method and unknown-path answers, `408` and `413` are listed with the other codes. A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`.
 
 ### Error codes
 
-Every code the admin listener answers, with its one status, its default `Retry-After` and its meaning. `invalid_<name>` and `cannot_<action>_self` are families built from the input or action name. The route-by-route triggers of the `409`s are in [409 conflict codes](#409-conflict-codes). The table is generated from `crates/coordinator/src/admin/codes.rs` and pinned against it by a test.
+Every code the admin listener answers, with its one status, its default `Retry-After` and its meaning. Codes built from an input name (`invalid_<parameter>`, `cannot_<action>_self`) are registered one by one; a test derives the names from the route table, the query structs and the user actions and fails listing any that is missing. The route-by-route triggers of the `409`s are in [409 conflict codes](#409-conflict-codes). The table is generated from `crates/coordinator/src/admin/codes.rs` and pinned against it by a test.
 
 | `code` | Status | `Retry-After` | Meaning |
 | --- | --- | --- | --- |
@@ -89,8 +89,12 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `expiry_too_long` | 400 | - | the grant lasts longer than this install allows |
 | `grantor_is_delegate` | 400 | - | an operator cannot grant themselves access to another user's data |
 | `group_policy_not_applicable` | 400 | - | the channel type has no group policy |
+| `invalid_active` | 400 | - | the `active` filter is not a boolean |
 | `invalid_after_id` | 400 | - | `after_id` is not a valid audit id |
 | `invalid_agent_profile` | 400 | - | the agent profile does not validate |
+| `invalid_approvals` | 400 | - | `approvals` is not a boolean |
+| `invalid_arguments` | 400 | - | `arguments` does not validate for the tool |
+| `invalid_attachments` | 400 | - | `attachments` is not valid |
 | `invalid_auth` | 400 | - | the service auth position is not valid |
 | `invalid_body` | 400 | - | the body has a field of the wrong type, or does not match the expected shape |
 | `invalid_capacity` | 400 | - | the quota capacity is not valid |
@@ -100,26 +104,33 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_created_after` | 400 | - | `created_after` is not an RFC 3339 timestamp |
 | `invalid_cursor` | 400 | - | the cursor is not one this server issued for this list |
 | `invalid_date` | 400 | - | a date is not `YYYY-MM-DD` |
+| `invalid_days` | 400 | - | `days` is outside its range |
+| `invalid_deadline_seconds` | 400 | - | `deadline_seconds` is outside its range |
 | `invalid_decision` | 400 | - | the decision is not `approve` or `deny` |
 | `invalid_entries` | 400 | - | the channel token entries are not valid |
 | `invalid_expiry` | 400 | - | the expiry is not valid |
 | `invalid_external_ref` | 400 | - | the external reference is not valid |
+| `invalid_grantor_qualifies` | 400 | - | the `grantor_qualifies` filter is not a boolean |
 | `invalid_group_by` | 400 | - | an unknown `group_by` |
 | `invalid_group_name` | 400 | - | the group name does not match the naming rules |
 | `invalid_id` | 400 | - | an id is not a UUID |
 | `invalid_idempotency_key` | 400 | - | the `Idempotency-Key` header is not valid |
 | `invalid_identity` | 400 | - | the identity does not validate |
+| `invalid_include_cancelled` | 400 | - | `include_cancelled` is not a boolean |
 | `invalid_json` | 400 | - | the body is not valid JSON |
 | `invalid_kind` | 400 | - | an unknown secret or quota kind |
 | `invalid_limit` | 400 | - | `limit` is outside its range |
 | `invalid_manifest` | 400 | - | the manifest does not validate |
 | `invalid_metric` | 400 | - | an unknown budget metric |
 | `invalid_name` | 400 | - | a name does not match the naming rules |
+| `invalid_needs_relink` | 400 | - | the `needs_relink` filter is not a boolean |
 | `invalid_oidc` | 400 | - | the `oidc` override does not validate |
+| `invalid_operator` | 400 | - | the `operator` filter is not a boolean |
 | `invalid_password` | 400 | - | the password is shorter than 12 characters |
 | `invalid_period` | 400 | - | an unknown budget period |
 | `invalid_permission` | 400 | - | a permission of the role does not validate |
 | `invalid_principal` | 400 | - | the principal is not valid |
+| `invalid_profile` | 400 | - | `profile` is not valid |
 | `invalid_query` | 400 | - | the query string is not valid |
 | `invalid_range` | 400 | - | the range starts after it ends |
 | `invalid_refill` | 400 | - | the quota refill rate is not valid |
@@ -135,9 +146,12 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_status` | 400 | - | an unknown status |
 | `invalid_subject` | 400 | - | the subject names none or both of its alternatives, or does not exist as written |
 | `invalid_subject_kind` | 400 | - | the subject kind is not `user` or `group` |
+| `invalid_task` | 400 | - | `task` is not valid |
 | `invalid_timestamp` | 400 | - | a timestamp is not RFC 3339 |
+| `invalid_tool` | 400 | - | `tool` is not valid |
 | `invalid_tools` | 400 | - | the tool scope is not valid |
 | `invalid_ttl` | 400 | - | the TTL is outside its range |
+| `invalid_turn_id` | 400 | - | the turn id is not a UUID |
 | `invalid_until` | 400 | - | `until` is not an RFC 3339 timestamp |
 | `invalid_url` | 400 | - | the service URL is not valid |
 | `invalid_username` | 400 | - | the username does not match the naming rules |
@@ -145,6 +159,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_verb` | 400 | - | an unknown permission verb |
 | `invalid_verdict` | 400 | - | an unknown verdict |
 | `invalid_volume` | 400 | - | the volume class does not validate |
+| `invalid_wait` | 400 | - | `wait` is not an integer from 0 to 25 |
 | `mandatory_guard_user_credentials` | 400 | - | a mandatory guard hook cannot use user credentials |
 | `missing_field` | 400 | - | a required body field is absent |
 | `missing_parameter` | 400 | - | a required query parameter is absent |
@@ -155,6 +170,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `range_too_long` | 400 | - | the date range is longer than 400 days |
 | `same_user` | 400 | - | the delegate and the target are the same user |
 | `service_principal_refused` | 400 | - | a service principal cannot be used here |
+| `unexpected_body` | 400 | - | the route takes no request body and one was sent |
 | `unknown_admin_resource` | 400 | - | a grant names an admin resource that does not exist |
 | `unknown_channel_type` | 400 | - | the channel type is not registered |
 | `unknown_field` | 400 | - | a body field the route does not take (`field` names it) |
@@ -193,6 +209,10 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `backend_cannot_store_keys` | 409 | - | the secret backend cannot store service keys |
 | `backend_read_only` | 409 | - | the secret backend is read only |
 | `binding_exists` | 409 | - | the binding exists |
+| `cannot_approve_self` | 409 | - | the caller is the target of `approve` and may not approve their own account |
+| `cannot_disable_self` | 409 | - | the caller is the target of `disable` and may not disable their own account |
+| `cannot_enable_self` | 409 | - | the caller is the target of `enable` and may not enable their own account |
+| `cannot_erase_self` | 409 | - | the caller is the target of `erase` and may not erase their own account |
 | `capability_has_workload` | 409 | - | the capability declares `workload`: its token comes from the exchange |
 | `conversation_already_owned` | 409 | - | the conversation already has an owner |
 | `conversation_busy` | 409 | - | the conversation's turn slot could not be taken in time |
@@ -225,6 +245,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `target_unavailable` | 409 | - | the target is disabled, erased or pending |
 | `too_many_rules` | 409 | - | the rule set is full |
 | `type_immutable` | 409 | - | the type of an existing channel instance cannot change |
+| `unexpected_conflict` | 409 | - | a layer answered 409 without a code of its own |
 | `user_erased` | 409 | - | an erased user stays a disabled tombstone |
 | `user_not_disabled` | 409 | - | the user is not disabled |
 | `user_not_pending` | 409 | - | the user is not pending |
@@ -245,21 +266,24 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `export_limit` | 429 | 5 s | the audit export cap is reached |
 | `login_throttled` | 429 | 1 s | too many failed logins for this user or address |
 | `quota_exceeded` | 429 | 60 s | a usage quota is exhausted |
+| `rate_limited` | 429 | 5 s | a layer answered 429 without a code of its own |
 | `too_many_runs` | 429 | 5 s | the caller has too many active runs |
 | `too_many_streams` | 429 | 5 s | the stream cap of the process or the caller is reached |
 | `too_many_waiters` | 429 | 1 s | the long-poll cap is reached |
 | `internal_error` | 500 | - | server side failure; the cause is in the coordinator log |
 | `metadata_not_recorded` | 500 | - | the secret was stored but its metadata could not be recorded |
 | `admin_oidc_disabled` | 501 | - | admin OIDC login is not enabled |
+| `bad_gateway` | 502 | - | an upstream service answered badly (net-level; no route produces it today) |
 | `broker_refused` | 502 | - | the secret broker refused the write |
 | `agent_run_api_unavailable` | 503 | 5 s | the `kubeclaw-api` instance is missing |
 | `kubernetes_unavailable` | 503 | 5 s | the PVC listing failed |
+| `not_healthy` | 503 | - | `GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod |
 | `secret_store_unavailable` | 503 | 5 s | the secret store cannot be reached |
+| `service_unavailable` | 503 | 5 s | a layer answered 503 without a code of its own |
 | `start_busy` | 503 | 2 s | every start slot stayed taken for the whole budget |
 | `unavailable` | 503 | - | the feature is not enabled on this listener |
 | `volumes_unavailable` | 503 | - | this coordinator cannot list or delete PVCs (no RBAC component) |
-| `invalid_<name>` | 400 | - | the named parameter, field or path parameter has an invalid value (`field` names it) |
-| `cannot_<action>_self` | 409 | - | the caller is the target of an action it may not take on itself |
+| `gateway_timeout` | 504 | - | an upstream service did not answer in time (net-level; no route produces it today) |
 
 ### 409 conflict codes
 
@@ -268,6 +292,7 @@ parentheses after the message.
 
 | `code` | Routes | Trigger |
 | --- | --- | --- |
+| `unexpected_conflict` | none (the net under the handlers) | a layer or a route answered `409` without a code of its own; no route produces it today |
 | `username_taken` | `POST /admin/users` | the username exists (an erased user's tombstone keeps its name taken) |
 | `anonymous_principal_protected` | `POST /admin/users/:username/password` | the target is the built-in anonymous principal |
 | `last_admin_lockout` | `POST /admin/users/:username/disable`, `DELETE /admin/bindings/:role/:subject_kind/:subject` | it would disable the last active user holding `admin:*`, or remove the last direct user binding to `admin` |
@@ -392,8 +417,7 @@ then a `401` everywhere. A missing, unknown or already-revoked token is `401 una
 ### GET /healthz
 
 No grant, no authentication, no body requirement. `200 ok` while the process serves requests and none of its supervised background
-loops has ended unexpectedly; once one has, `503` with the JSON body `{"status":"loop_ended","loops":["retention"]}` (the loop names, sorted),
-which the kubelet's liveness probe turns into a restart. Answered on the admin listener (and on the blob listener) outside the request
+loops has ended unexpectedly; once one has, `503` with the JSON body `{"status":"loop_ended","loops":["retention"]}` (the loop names, sorted) extended with the error envelope keys, so a client reads it like any other error: `{"code":"not_healthy","message":"a background loop of the coordinator has ended","status":"loop_ended","loops":["retention"]}`. `not_healthy` carries no `Retry-After`: a dead loop does not heal, and the body is what the kubelet's liveness probe turns into a restart. Answered on the admin listener (and on the blob listener) outside the request
 timeout and concurrency limits, so a busy server still answers probes. It does not report Postgres (that is `/readyz` on the blob listener).
 The gateway listener's own `/healthz` stays a constant `200 ok`. Use it for liveness checks.
 
@@ -1553,7 +1577,7 @@ Routes under `/v1/agent-runs` let a user start a background subagent run and fol
 - **One answer for foreign ids.** An id that does not exist, another user's run, a run started by chat or a capability, and a run of another channel are one `404 not_found`.
 - **Object.** `{id, profile, status, created_at, started_at, ended_at, deadline_at, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_reachable, pending_approval_id, task, is_error, api_key, result, result_source}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)): `pending`, `running` and `waiting` are not terminal. `approvals` is how many times the run parked. `approval_reachable` is `true` for a run started with `approvals: true`. `pending_approval_id` names the approval a `waiting` run is parked on (the id only, never the arguments; decide it on [`/v1/approvals`](#user-approvals)). `task` is the text the run was started with. `is_error` is `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed`. `result` is `null` until the run ends; then it is the report text (the text blocks of the run's task result, the framing header line removed, at most 16000 characters, already filtered by the tool output rules) with `result_source` `"task"`, or, when that text is gone (task-result retention cleared it) or was never written (a run cancelled, timed out or failed before it reported), the run's preview (at most 2000 characters) with `result_source` `"preview"`, or `null` and `null` when there is nothing. Files and links the run produced are not returned.
 - **Headers.** Every response carries `Cache-Control: no-store`.
-- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `invalid_id` / `unknown_parameter` / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
 ### POST /v1/agent-runs
 
@@ -1573,7 +1597,7 @@ The caller's API runs, newest first, in the standard `{items, next_cursor}` page
 
 ### GET /v1/agent-runs/:id
 
-The run object. `400 invalid_id` for an id that is not a UUID; `404` as above. `wait` (an integer `0..=25`, seconds; else `400 invalid_wait`, field `wait`; `0` and absent are the same) long-polls: a run that has ended answers at once, otherwise the server re-reads the run once a second until it ends or `wait` seconds passed and answers the object as it then is (a run that is still not terminal is a normal `200`: call again). A long-poll holds a permit, at most 4 per user and 64 per process, otherwise `429 too_many_waiters`; a read of a finished run never needs one.
+The run object. `404 not_found` for an id that is not a UUID, as for any id that is not the caller's; `404` as above. `wait` (an integer `0..=25`, seconds; else `400 invalid_wait`, field `wait`; `0` and absent are the same) long-polls: a run that has ended answers at once, otherwise the server re-reads the run once a second until it ends or `wait` seconds passed and answers the object as it then is (a run that is still not terminal is a normal `200`: call again). A long-poll holds a permit, at most 4 per user and 64 per process, otherwise `429 too_many_waiters`; a read of a finished run never needs one.
 
 ### POST /v1/agent-runs/:id/cancel
 
@@ -1593,7 +1617,7 @@ Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments,
 - **Object.** `{id, tool, arguments, status, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `approvals` is whether the start asked for approvals. `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
 - **Limits.** `tool` and `arguments` together are at most 16000 characters. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, and it is listed under [GET /admin/agent-runs](#get-adminagent-runs) with profile `kubeclaw-tool-call`. It makes no model request and records no tokens, but a usage budget that is already spent refuses it like any run.
 - **Headers.** Every response carries `Cache-Control: no-store`.
-- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `invalid_id` / `unknown_parameter` / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_seconds`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
 ### POST /v1/tool-calls
 
@@ -1607,7 +1631,7 @@ The caller's tool calls, newest first, in the standard `{items, next_cursor}` pa
 
 ### GET /v1/tool-calls/:id
 
-The call object. `400 invalid_id` for an id that is not a UUID; `404` as above. `wait` (an integer `0..=25`, seconds) long-polls exactly as [GET /v1/agent-runs/:id](#get-v1agent-runsid), under the same permits.
+The call object. `404 not_found` for an id that is not a UUID, as for any id that is not the caller's; `404` as above. `wait` (an integer `0..=25`, seconds) long-polls exactly as [GET /v1/agent-runs/:id](#get-v1agent-runsid), under the same permits.
 
 ### POST /v1/tool-calls/:id/cancel
 

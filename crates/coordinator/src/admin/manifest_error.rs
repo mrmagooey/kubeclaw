@@ -6,6 +6,7 @@
 use kubeclaw_proto::SchemaError;
 
 use super::error::AdminError;
+use super::strict::echoable;
 
 /// `/limits/x` -> `limits.x`; the root is `None`.
 fn dotted(pointer: &str) -> Option<String> {
@@ -22,18 +23,20 @@ fn unexpected(message: &str) -> Option<&str> {
 }
 
 /// The 400 for a document that failed its schema: `unknown_field` for an unknown property, else `code` (the route's own
-/// `invalid_<document>` code).
+/// `invalid_<document>` code). `field` is the dotted path, a caller-supplied key passed through [`echoable`]; the message is fixed
+/// text, never jsonschema's own (which quotes the offending value).
 pub(crate) fn schema_error_as(code: &'static str, e: &SchemaError) -> AdminError {
-    let at = dotted(&e.pointer);
+    let at = dotted(&e.pointer).map(|p| echoable(&p));
     if let Some(name) = unexpected(&e.message) {
-        let field = at.map_or_else(|| name.to_string(), |p| format!("{p}.{name}"));
+        let name = echoable(name);
+        let field = at.map_or_else(|| name.clone(), |p| format!("{p}.{name}"));
         return AdminError::bad_request(
             "unknown_field",
-            format!("`{field}` is not a field of this request"),
+            "the request has a field this route does not take",
         )
         .with_field(field);
     }
-    let err = AdminError::bad_request(code, e.to_string());
+    let err = AdminError::bad_request(code, format!("the document does not satisfy its schema: {}", e.message));
     match at {
         Some(f) => err.with_field(f),
         None => err,
@@ -51,10 +54,10 @@ pub(crate) fn invalid_manifest(message: impl Into<String>) -> AdminError {
 }
 
 /// The 400 for a URL name that is not the body's own: `field` is the body field that differs.
-pub(crate) fn name_mismatch(url_value: &str, field: &str, body_value: &str) -> AdminError {
+pub(crate) fn name_mismatch(field: &str) -> AdminError {
     AdminError::bad_request(
         "name_mismatch",
-        format!("the URL value {url_value:?} does not match the body's `{field}` {body_value:?}"),
+        "the URL name does not match the name in the body",
     )
     .with_field(field)
 }

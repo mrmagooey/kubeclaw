@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind, RunResult};
 use super::error::AdminError;
-use super::strict::{self, AdminPath, NoParams, StrictQuery};
+use super::strict::{self, AdminPath, NoBody, NoParams};
 use super::{AdminState, Credential};
 use crate::llm::direct::{parse_direct_task, DirectResult};
 use crate::turn::agent::api::{ApiRefusal, ApiStartOutcome, ApiStartRequest};
@@ -251,18 +251,19 @@ async fn cancel_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     AdminPath(id): AdminPath<String>,
-    StrictQuery(_): StrictQuery<NoParams>,
+    uri: Uri,
+    _: NoBody,
 ) -> Response {
-    runs::finish(runs::cancel(&state, &authed, &id, Kind::ToolCall).await)
+    runs::finish(runs::cancel(&state, &authed, &id, &uri, Kind::ToolCall).await)
 }
 
 async fn delete_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     AdminPath(id): AdminPath<String>,
-    StrictQuery(_): StrictQuery<NoParams>,
+    uri: Uri,
 ) -> Response {
-    runs::finish(runs::delete(&state, &authed, &id, Kind::ToolCall).await)
+    runs::finish(runs::delete(&state, &authed, &id, &uri, Kind::ToolCall).await)
 }
 
 #[cfg(test)]

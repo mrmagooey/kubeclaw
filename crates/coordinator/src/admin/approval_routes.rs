@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
@@ -66,7 +66,7 @@ pub async fn list_approvals_route(
                 .await
                 .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+                AdminError::not_found("no such user").with_field("user")
             })?))
         }
         None => None,
@@ -116,6 +116,7 @@ pub async fn deny_approval_route(
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<uuid::Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(

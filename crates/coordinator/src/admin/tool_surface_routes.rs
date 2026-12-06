@@ -49,7 +49,7 @@ pub async fn get_capability_tools_route(
     registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no capability named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such capability"))?;
     let row = kubeclaw_store::capability_health::get_tool_surface(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?;

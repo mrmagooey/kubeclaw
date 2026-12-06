@@ -102,8 +102,8 @@ pub(super) fn parse_ts(
     raw.map(chrono::DateTime::parse_from_rfc3339)
         .transpose()
         .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
-        .map_err(|e| {
-            AdminError::bad_request(format!("invalid_{name}"), format!("invalid `{name}`: {e}")).with_field(name.to_string())
+        .map_err(|_| {
+            AdminError::bad_request(format!("invalid_{name}"), format!("`{name}` must be an RFC 3339 timestamp")).with_field(name.to_string())
         })
 }
 
@@ -118,7 +118,7 @@ pub(super) async fn resolve_user(
         .await
         .map_err(|_| AdminError::internal())?;
     id.map(Some).ok_or_else(|| {
-        AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+        AdminError::not_found("no such user").with_field("user")
     })
 }
 

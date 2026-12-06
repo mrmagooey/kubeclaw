@@ -32,7 +32,11 @@ pub(crate) fn compile_regex(pattern: &str) -> Result<Regex, String> {
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_DFA_LIMIT)
         .build()
-        .map_err(|e| e.to_string())?;
+        // The compiler's own text quotes the pattern, which an error must not.
+        .map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => "the pattern is too large to compile".to_string(),
+            _ => "the pattern is not a valid regular expression".to_string(),
+        })?;
     if re.is_match("") {
         return Err("the pattern matches the empty string".to_string());
     }

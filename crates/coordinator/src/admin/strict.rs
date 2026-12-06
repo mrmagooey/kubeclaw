@@ -22,6 +22,21 @@ use serde::de::DeserializeOwned;
 use super::error::AdminError;
 use super::pagination::PageQuery;
 
+/// The request-body fields whose value is a document of the caller's own, so that its keys are not ours to refuse (dotted from the body
+/// root, matched by the last segment): a JSON Schema, a tool's arguments and resources, an exec tool's paths, a capability's hook configuration and tool pins and descriptions, a channel instance's configuration. Every other object of
+/// every body refuses an unknown key (convention 5); `tests/api_conventions.rs` injects one at every level except these, and
+/// `docs/ADMIN-API.md` names each.
+pub const OPEN_BODY_FIELDS: &[&str] = &[
+    "args_json_schema",
+    "arguments",
+    "config",
+    "descriptions",
+    "hook_config",
+    "paths",
+    "pins",
+    "resources",
+];
+
 /// A name fit to echo in an error: the parameter or field name the caller sent, never a value.
 pub(crate) fn echoable(name: &str) -> String {
     let ok = !name.is_empty()
@@ -77,26 +92,22 @@ fn query_error(path: &str, msg: &str) -> AdminError {
     match classify(msg) {
         Fault::Unknown(n) => AdminError::bad_request(
             "unknown_parameter",
-            format!("`{}` is not a parameter of this route", echoable(&n)),
+            "the request has a parameter this route does not take",
         )
         .with_field(echoable(&n)),
-        Fault::Missing(n) => AdminError::bad_request(
-            "missing_parameter",
-            format!("the parameter `{}` is required", echoable(&n)),
-        )
-        .with_field(echoable(&n)),
+        Fault::Missing(n) => {
+            AdminError::bad_request("missing_parameter", "a required parameter is missing")
+                .with_field(echoable(&n))
+        }
         Fault::Duplicate(n) => AdminError::bad_request(
             "duplicate_parameter",
-            format!("the parameter `{}` was given more than once", echoable(&n)),
+            "a parameter was given more than once",
         )
         .with_field(echoable(&n)),
         Fault::Invalid if path != "." && !path.is_empty() => {
             let f = echoable(path);
-            AdminError::bad_request(
-                format!("invalid_{f}"),
-                format!("the parameter `{f}` has an invalid value"),
-            )
-            .with_field(f)
+            AdminError::bad_request(format!("invalid_{f}"), "a parameter has an invalid value")
+                .with_field(f)
         }
         Fault::Invalid => AdminError::bad_request("invalid_query", "the query string is not valid"),
     }
@@ -114,30 +125,21 @@ fn body_error(path: &str, msg: &str) -> AdminError {
             };
             AdminError::bad_request(
                 "unknown_field",
-                format!("`{f}` is not a field of this request"),
+                "the request has a field this route does not take",
             )
             .with_field(f)
         }
         Fault::Missing(n) => {
             let f = echoable(&join_path(path, &n));
-            AdminError::bad_request("missing_field", format!("the field `{f}` is required"))
-                .with_field(f)
+            AdminError::bad_request("missing_field", "a required field is missing").with_field(f)
         }
         Fault::Duplicate(n) => {
             let f = echoable(&join_path(path, &n));
-            AdminError::bad_request(
-                "invalid_body",
-                format!("the field `{f}` appears more than once"),
-            )
-            .with_field(f)
+            AdminError::bad_request("invalid_body", "a field appears more than once").with_field(f)
         }
         Fault::Invalid if path != "." && !path.is_empty() => {
             let f = echoable(path);
-            AdminError::bad_request(
-                "invalid_body",
-                format!("the field `{f}` has an invalid value"),
-            )
-            .with_field(f)
+            AdminError::bad_request("invalid_body", "a field has an invalid value").with_field(f)
         }
         Fault::Invalid => AdminError::bad_request(
             "invalid_body",
@@ -164,12 +166,40 @@ where
 
 /// A raw query string parsed strictly into `T`, for the handlers that must run their own gate (a disabled feature, a refused
 /// principal) before a malformed query is reported.
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn parse_query_str<T: DeserializeOwned>(raw: Option<&str>) -> Result<T, AdminError> {
     let de =
         serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.unwrap_or("").as_bytes()));
     serde_path_to_error::deserialize(de)
         .map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
+}
+
+/// The body of a route that takes none (an action on the path, a PUT whose value is the path): a non-empty body is
+/// `400 unexpected_body`, as strict as an unknown field. Declare it last, after the route's other extractors.
+pub(crate) struct NoBody;
+
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequest<S> for NoBody {
+    type Rejection = AdminError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| {
+                if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                    too_large()
+                } else {
+                    AdminError::bad_request("invalid_body", "the request body could not be read")
+                }
+            })?;
+        if bytes.is_empty() {
+            Ok(NoBody)
+        } else {
+            Err(AdminError::bad_request(
+                "unexpected_body",
+                "this route takes no request body",
+            ))
+        }
+    }
 }
 
 /// The query of a route that takes no parameters: any parameter is `400 unknown_parameter`.
@@ -253,7 +283,6 @@ fn content_type_error() -> AdminError {
 }
 
 /// A JSON document parsed strictly into `T` (the body of [`StrictJson`]).
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn parse_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AdminError> {
     let de = &mut serde_json::Deserializer::from_slice(bytes);
     serde_path_to_error::deserialize(de).map_err(|e| {
@@ -266,7 +295,6 @@ fn parse_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AdminError> 
 }
 
 /// A body already read (a handler that gates before it parses) checked and parsed as [`StrictJson`] would.
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn parse_json_bytes<T: DeserializeOwned>(
     headers: &HeaderMap,
     bytes: &[u8],
@@ -343,7 +371,6 @@ async fn param_name<S: Send + Sync>(
 
 /// A JSON value (a body that is validated as a document) parsed strictly into `T`: an unknown or a missing field is
 /// `unknown_field` / `missing_field`, any other mismatch is `400 code` with `field` the path of the value at fault.
-#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn from_value_as<T: DeserializeOwned>(
     code: &'static str,
     v: &serde_json::Value,
@@ -353,8 +380,7 @@ pub(crate) fn from_value_as<T: DeserializeOwned>(
         match classify(&msg) {
             Fault::Invalid if path != "." && !path.is_empty() => {
                 let f = echoable(&path);
-                AdminError::bad_request(code, format!("the field `{f}` has an invalid value"))
-                    .with_field(f)
+                AdminError::bad_request(code, "a field has an invalid value").with_field(f)
             }
             Fault::Invalid => {
                 AdminError::bad_request(code, "the document does not match the expected shape")
@@ -409,7 +435,7 @@ where
                 let f = echoable(&key);
                 Err(AdminError::bad_request(
                     format!("invalid_{f}"),
-                    format!("`{f}` is not a valid value"),
+                    "a path parameter is not a valid value",
                 )
                 .with_field(f))
             }
@@ -420,6 +446,40 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// Types under `admin/` that derive `Deserialize` without `deny_unknown_fields`, and why each is allowed: none is a request body or a
+    /// query struct (those must refuse what they do not know; convention 5).
+    const OPEN_BY_DESIGN: &[(&str, &str)] = &[(
+        "PageQuery",
+        "the paging pair `StrictPage::page` builds; never deserialized from a request itself",
+    )];
+
+    #[test]
+    fn every_deserialize_struct_of_the_admin_surface_refuses_unknown_fields() {
+        let derive = regex::Regex::new(
+            r"(?s)#\[derive\([^)]*\bDeserialize\b[^)]*\)\]((?:\s*#\[[^\]]*\])*)\s*(?:pub(?:\([a-z]+\))?\s+)?struct\s+(\w+)",
+        )
+        .unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+        let mut seen = 0;
+        let mut open = Vec::new();
+        for (file, src) in crate::source_scan::production_sources(&root) {
+            for c in derive.captures_iter(&src) {
+                seen += 1;
+                let (attrs, name) = (&c[1], &c[2]);
+                if !attrs.contains("deny_unknown_fields")
+                    && !OPEN_BY_DESIGN.iter().any(|(n, _)| *n == name)
+                {
+                    open.push(format!("{file}: {name}"));
+                }
+            }
+        }
+        assert!(seen > 40, "the scan found only {seen} structs");
+        assert!(
+            open.is_empty(),
+            "Deserialize structs without #[serde(deny_unknown_fields)] (add it, or list the type in OPEN_BY_DESIGN with the reason): {open:#?}"
+        );
+    }
+
     use super::*;
     use serde::Deserialize;
 
@@ -575,7 +635,7 @@ mod tests {
     #[tokio::test]
     async fn a_malformed_path_parameter_names_its_own_key() {
         let app = axum::Router::new().route(
-            "/things/:thing_id",
+            "/things/:turn_id",
             axum::routing::get(|AdminPath(_): AdminPath<uuid::Uuid>| async {}),
         );
         let req = |p: &str| {
@@ -587,7 +647,7 @@ mod tests {
         let (status, v) = answer(app.clone(), req("/things/nope")).await;
         assert_eq!(
             (status, v["code"].as_str(), v["field"].as_str()),
-            (400, Some("invalid_thing_id"), Some("thing_id"))
+            (400, Some("invalid_turn_id"), Some("turn_id"))
         );
         let (status, _) = answer(app, req("/things/00000000-0000-0000-0000-000000000001")).await;
         assert_eq!(status, 200);

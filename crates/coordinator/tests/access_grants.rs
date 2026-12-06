@@ -1774,7 +1774,7 @@ async fn without_read_admin_users_an_unavailable_user_looks_like_an_unknown_one_
                     404,
                     "not_found",
                     Some(slot),
-                    json!(format!("no user named `{name}`"))
+                    json!("no such user")
                 ),
                 "{slot}={name} without read admin:users"
             );

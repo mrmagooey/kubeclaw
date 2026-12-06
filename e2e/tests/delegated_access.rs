@@ -614,7 +614,7 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
         decidable["can_decide"] == true
             && decidable["arguments"]["path"] == "/get?m=delegdec-1"
             && decidable["arguments_sha256"].is_string()
-            && decidable.get("decided_by").map_or(true, |d| d.is_null()),
+            && decidable.get("decided_by").is_none_or(|d| d.is_null()),
         "with the tool grant the delegate sees the arguments: {decidable}"
     );
 

@@ -117,7 +117,7 @@ pub async fn get_agent_profile_route(
     let p = agent_profile::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no agent profile named `{name}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such agent profile"))?;
     Ok(Json(profile_view(&p)))
 }
 
@@ -132,7 +132,7 @@ pub async fn put_agent_profile_route(
 ) -> Result<Response, AdminError> {
     if let Some(key) = body.as_object().and_then(|o| o.keys().find(|k| !validation::AGENT_PROFILE_FIELDS.contains(&k.as_str()))) {
         let key = super::strict::echoable(key);
-        return Err(AdminError::bad_request("unknown_field", format!("`{key}` is not a field of this request")).with_field(key));
+        return Err(AdminError::bad_request("unknown_field", "the request has a field this route does not take").with_field(key));
     }
     if let Some((field, message)) = validation::agent_profile_errors(&name, &body, &state.agent_limits).into_iter().next() {
         return Err(AdminError::bad_request("invalid_agent_profile", message).with_field(field));
@@ -212,7 +212,7 @@ pub async fn delete_agent_profile_route(
 ) -> Result<StatusCode, AdminError> {
     let removed = agent_profile::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if !removed {
-        return Err(AdminError::not_found(format!("no agent profile named `{name}`")));
+        return Err(AdminError::not_found("no such agent profile"));
     }
     tracing::info!(admin = %principal.0, profile = %name, "admin agent profile deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -241,7 +241,7 @@ pub async fn list_agent_runs_route(
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(RunStatus::parse(s).ok_or_else(|| {
-            AdminError::bad_request("invalid_status", format!("{s:?} is not a run status")).with_field("status")
+            AdminError::bad_request("invalid_status", "`status` is not a run status").with_field("status")
         })?),
     };
     let conversation_id = match q.conversation.as_deref() {
@@ -257,7 +257,7 @@ pub async fn list_agent_runs_route(
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("principal")
+                AdminError::not_found("no such user").with_field("principal")
             })?)
         }
     };
@@ -281,7 +281,7 @@ pub async fn get_agent_run_route(
     let run = agent_run::get(&state.pool, id)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no agent run `{id}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such agent run"))?;
     let pending = agent_run::pending_approval_id(&state.pool, id).await.map_err(|_| AdminError::internal())?;
     Ok(Json(run_full(&run, pending)))
 }

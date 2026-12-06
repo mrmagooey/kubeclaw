@@ -60,7 +60,7 @@ pub async fn list_turns_route(
                 .await
                 .map_err(|_| AdminError::internal())?;
         let id = id.ok_or_else(|| {
-            AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+            AdminError::not_found("no such user").with_field("user")
         })?;
         turns.retain(|t| t.principal.0 == id);
     }
@@ -103,7 +103,7 @@ pub async fn get_turn_route(
         .snapshot()
         .into_iter()
         .find(|t| t.turn_id == turn_id)
-        .ok_or_else(|| AdminError::not_found(format!("no turn with id `{turn_id}`")))?;
+        .ok_or_else(|| AdminError::not_found("no such turn"))?;
     let username: Option<String> =
         kubeclaw_store::rbac::username_by_id(&state.pool, turn.principal.0)
             .await
@@ -131,9 +131,7 @@ pub async fn cancel_turn_route(
         TurnCancel::AlreadyCancelling => ("running", true),
         TurnCancel::Queued => ("queued", false),
         TurnCancel::NotFound => {
-            return Err(AdminError::not_found(format!(
-                "no turn with id `{turn_id}`"
-            )))
+            return Err(AdminError::not_found("no such turn"))
         }
     };
     tracing::info!(

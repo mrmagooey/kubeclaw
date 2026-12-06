@@ -13,7 +13,7 @@ use kubeclaw_store::sandbox::{self, SandboxManifest, SandboxPutOutcome};
 
 use super::error::AdminError;
 use super::manifest_error::{name_mismatch, schema_error_as};
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
+use super::strict::{echoable, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::pagination::{Page};
 use super::validation;
 use super::access::Authed;
@@ -172,10 +172,10 @@ fn limit_quantity(
         None => Ok(default.to_string()),
         Some(q) if !is_quantity(q) => Err(invalid(
             &format!("limits.{key}"),
-            format!("limits.{key} {q:?} is not a valid Kubernetes quantity (for example \"500m\" or \"1Gi\")"),
+            format!("limits.{key} is not a valid Kubernetes quantity (for example \"500m\" or \"1Gi\")"),
         )),
         Some(q) if quantity_value(q) > max => {
-            Err(invalid(&format!("limits.{key}"), format!("limits.{key} {q:?} exceeds the maximum of {max_text}")))
+            Err(invalid(&format!("limits.{key}"), format!("limits.{key} exceeds the maximum of {max_text}")))
         }
         Some(q) => Ok(q.to_string()),
     }
@@ -250,7 +250,7 @@ pub fn validate_sandbox(
         if !risky.is_empty() {
             return Err(invalid(
                 "commands.allow",
-                format!("approval \"first_use\" is refused with a shell or interpreter in commands.allow {risky:?}: approving it once would approve any code"),
+                "approval \"first_use\" is refused with a shell or interpreter in commands.allow: approving it once would approve any code",
             ));
         }
     }
@@ -259,7 +259,8 @@ pub fn validate_sandbox(
     let commands = obj.get("commands").cloned().ok_or_else(|| internal("commands"))?;
     let cobj = commands.as_object().ok_or_else(|| internal("commands"))?;
     if let Some(extra) = cobj.keys().find(|k| *k != "mode" && *k != "allow") {
-        return Err(invalid("commands", format!("commands has an unknown field {extra:?}; only \"mode\" and \"allow\" are accepted")));
+        let field = format!("commands.{}", echoable(extra));
+        return Err(AdminError::bad_request("unknown_field", "`commands` takes only `mode` and `allow`").with_field(field));
     }
     let mode = cobj.get("mode").and_then(|m| m.as_str()).unwrap_or_default();
     match mode {
@@ -292,16 +293,16 @@ pub fn validate_sandbox(
             let mut seen = std::collections::HashSet::new();
             for p in &allow {
                 if !p.starts_with('/') {
-                    return Err(invalid("commands.allow", format!("commands.allow entry {p:?} must be an absolute path (start with `/`)")));
+                    return Err(invalid("commands.allow", "commands.allow entries must be absolute paths (start with `/`)"));
                 }
                 if !is_command_path(p) {
                     return Err(invalid(
                         "commands.allow",
-                        format!("commands.allow entry {p:?} must be an absolute path to a program, without whitespace, control or invisible formatting characters, a trailing slash, or an empty, `.` or `..` segment"),
+                        "commands.allow entries must be absolute paths to a program, without whitespace, control or invisible formatting characters, a trailing slash, or an empty, `.` or `..` segment",
                     ));
                 }
                 if !seen.insert(*p) {
-                    return Err(invalid("commands.allow", format!("commands.allow lists {p:?} twice")));
+                    return Err(invalid("commands.allow", "commands.allow lists a command twice"));
                 }
             }
             if approval == "never" && runtime_class.is_none() {
@@ -309,9 +310,7 @@ pub fn validate_sandbox(
                 if !risky.is_empty() {
                     return Err(invalid(
                         "commands.allow",
-                        format!(
-                            "commands.allow holds a shell or interpreter {risky:?}, which runs arbitrary code; it requires approval \"always\" or a runtime_class"
-                        ),
+                        "commands.allow holds a shell or interpreter, which runs arbitrary code; it requires approval \"always\" or a runtime_class",
                     ));
                 }
             }
@@ -329,23 +328,23 @@ pub fn validate_sandbox(
         }
         let unknown = validation::unknown_credential_ids_excluding_services(&credentials, catalog, service_names);
         if !unknown.is_empty() {
-            return Err(invalid("credentials", format!("credentials not present in the broker catalog: {unknown:?}")));
+            return Err(invalid("credentials", "credentials names an entry that is not in the broker catalog"));
         }
         let tunnel = validation::tunnel_or_verify_credential_ids(&credentials, catalog);
         if !tunnel.is_empty() {
             return Err(invalid(
                 "credentials",
-                format!("credentials naming a tunnel or verify-only catalog entry, which a sandbox may never hold: {tunnel:?}"),
+                "credentials names a tunnel or verify-only catalog entry, which a sandbox may never hold",
             ));
         }
         let mut seen = std::collections::HashSet::new();
-        if let Some(dup) = credentials.iter().find(|c| !seen.insert(c.as_str())) {
-            return Err(invalid("credentials", format!("credentials lists {dup:?} twice")));
+        if credentials.iter().any(|c| !seen.insert(c.as_str())) {
+            return Err(invalid("credentials", "credentials lists an entry twice"));
         }
     }
     if let Some(rc) = &runtime_class {
         if !is_dns1123_subdomain(rc) {
-            return Err(invalid("runtime_class", format!("runtime_class {rc:?} is not a DNS-1123 subdomain")));
+            return Err(invalid("runtime_class", "runtime_class is not a DNS-1123 subdomain"));
         }
     }
 
@@ -361,14 +360,14 @@ pub fn validate_sandbox(
     });
 
     let run_as = match obj.get("run_as") {
-        Some(r) => Some(serde_json::from_value(r.clone()).map_err(|e| invalid("run_as", format!("run_as: {e}")))?),
+        Some(r) => Some(serde_json::from_value(r.clone()).map_err(|_| invalid("run_as", "run_as does not match its expected shape"))?),
         None => None,
     };
 
     // volumes (V4): shape, `/work` allowed exactly, and not with warm (consistent YAGNI line). Class existence and the read-only rule are
     // checked with the classes loaded, in the route.
     let volumes: Vec<kubeclaw_store::volume::VolumeDecl> = match obj.get("volumes") {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| invalid("volumes", format!("volumes: {e}")))?,
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| invalid("volumes", "volumes does not match its expected shape"))?,
         None => Vec::new(),
     };
     if !volumes.is_empty() {
@@ -409,7 +408,7 @@ fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Valu
         Some(m) if !(MIN_WARM_MAX_SECONDS..=ceiling).contains(&m) => {
             return Err(invalid(
                 "warm.max_seconds",
-                format!("warm.max_seconds {m} must be between {MIN_WARM_MAX_SECONDS} and the operator ceiling {ceiling}"),
+                format!("warm.max_seconds must be between {MIN_WARM_MAX_SECONDS} and the operator ceiling {ceiling}"),
             ))
         }
         Some(m) => m,
@@ -419,7 +418,7 @@ fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Valu
         Some(i) if !(MIN_WARM_IDLE_SECONDS..=max).contains(&i) => {
             return Err(invalid(
                 "warm.idle_seconds",
-                format!("warm.idle_seconds {i} must be between {MIN_WARM_IDLE_SECONDS} and warm.max_seconds ({max})"),
+                format!("warm.idle_seconds must be between {MIN_WARM_IDLE_SECONDS} and warm.max_seconds"),
             ))
         }
         Some(i) => i,
@@ -502,7 +501,7 @@ pub async fn put_sandbox_route(
         scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {
-        return Err(name_mismatch(&name, "name", &manifest.name));
+        return Err(name_mismatch("name"));
     }
 
     // V4: naming a volume class the stored sandbox did not needs `admin:volumes` too; compared with the pre-image inside the store's
@@ -545,7 +544,7 @@ pub async fn get_sandbox_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no sandbox named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such sandbox"))
 }
 
 pub async fn list_sandboxes_route(
@@ -569,7 +568,7 @@ pub async fn delete_sandbox_route(
         tracing::info!(admin = %principal.0, kind = "sandbox", name = %name, action = "delete", "admin sandbox delete");
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AdminError::not_found(format!("no sandbox named `{name}`")))
+        Err(AdminError::not_found("no such sandbox"))
     }
 }
 

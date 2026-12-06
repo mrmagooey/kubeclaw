@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::manifest_error::name_mismatch;
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
+use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
 use super::pagination::{ts_id_key, Page};
 use super::access::Authed;
 use super::{require_admin_grant, AdminState};
@@ -103,7 +103,7 @@ pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, S
             return err(
                 i,
                 "class",
-                format!("class {:?} is not a valid volume class name", d.class),
+                "class is not a valid volume class name".into(),
             );
         }
         if d.path == "/" {
@@ -113,23 +113,20 @@ pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, S
             return err(
                 i,
                 "path",
-                format!("path {:?} must be absolute and normalised: no whitespace, control or invisible characters, trailing slash, or empty, `.` or `..` segment", d.path),
+                "path must be absolute and normalised: no whitespace, control or invisible characters, trailing slash, or empty, `.` or `..` segment".into(),
             );
         }
         if d.path.len() > MAX_PATH_BYTES {
             return err(i, "path", format!("path is {} bytes; at most {MAX_PATH_BYTES} are allowed", d.path.len()));
         }
         if let Some(r) = reserved.iter().find(|r| r.strip_prefix(d.path.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
-            return err(i, "path", format!("path {:?} is a parent of {r}, which the Job already uses", d.path));
+            return err(i, "path", format!("path is a parent of {r}, which the Job already uses"));
         }
         if let Some(r) = reserved.iter().find(|r| is_under(&d.path, r)) {
             return err(
                 i,
                 "path",
-                format!(
-                    "path {:?} is equal to or under {r}, which the Job already uses",
-                    d.path
-                ),
+                format!("path is equal to or under {r}, which the Job already uses"),
             );
         }
         if is_under(&d.path, "/work") && !(sandbox && d.path == "/work") {
@@ -141,7 +138,7 @@ pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, S
             return err(
                 i,
                 "path",
-                format!("path {:?} is not allowed: {why}", d.path),
+                format!("path is not allowed: {why}"),
             );
         }
         for (j, o) in decls.iter().enumerate().take(i) {
@@ -149,20 +146,14 @@ pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, S
                 return err(
                     i,
                     "class",
-                    format!(
-                        "class {:?} is listed twice (volumes[{j}] and volumes[{i}])",
-                        d.class
-                    ),
+                    format!("class is listed twice (volumes[{j}] and volumes[{i}])"),
                 );
             }
             if o.path == d.path {
                 return err(
                     i,
                     "path",
-                    format!(
-                        "path {:?} is listed twice (volumes[{j}] and volumes[{i}])",
-                        d.path
-                    ),
+                    format!("path is listed twice (volumes[{j}] and volumes[{i}])"),
                 );
             }
         }
@@ -183,10 +174,7 @@ pub fn resolve_decls(
         let Some(c) = classes.iter().find(|c| c.name == d.class) else {
             return Err((
                 format!("volumes[{i}].class"),
-                format!(
-                    "no volume class named {:?}; register it with PUT /admin/volumes/{}",
-                    d.class, d.class
-                ),
+                "the volume class is not registered; register it with PUT /admin/volumes/<name>".to_string(),
             ));
         };
         let mut d = d.clone();
@@ -194,14 +182,14 @@ pub fn resolve_decls(
             if d.read_only == Some(false) {
                 return Err((
                     format!("volumes[{i}].read_only"),
-                    format!("class {:?} is a deployment class, which is always mounted read-only; remove read_only or set it true", d.class),
+                    "the class is a deployment class, which is always mounted read-only; remove read_only or set it true".to_string(),
                 ));
             }
             d.read_only = Some(true);
         } else if parallel_safe && d.read_only != Some(true) {
             return Err((
                 format!("volumes[{i}].read_only"),
-                format!("a parallel_safe tool may not mount the writable volume {:?} (two parallel calls would wait on each other); set read_only true or drop parallel_safe", d.class),
+                "a parallel_safe tool may not mount a writable volume (two parallel calls would wait on each other); set read_only true or drop parallel_safe".to_string(),
             ));
         }
         out.push(d);
@@ -219,8 +207,8 @@ pub fn put_error(e: kubeclaw_store::registry::PutToolError, what: &str) -> Admin
     use kubeclaw_store::registry::PutToolError as E;
     match e {
         E::NeedsVolumesAdmin(_) => AdminError::forbidden(RESOURCE, Verb::Admin),
-        E::UnknownVolumeClass(c) => invalid("volumes", format!("no volume class named {c:?}")),
-        E::ScopeChanged(c) => invalid("volumes", format!("the volume class {c:?} changed while the manifest was checked; retry")),
+        E::UnknownVolumeClass(_) => invalid("volumes", "a volume class is not registered"),
+        E::ScopeChanged(_) => invalid("volumes", "a volume class changed while the manifest was checked; retry"),
         E::Db(e) => {
             tracing::error!(error = %e, "{what} put failed");
             AdminError::internal()
@@ -263,7 +251,7 @@ pub async fn may_add_classes(
 fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass, AdminError> {
     let mut c: VolumeClass = from_value_as("invalid_volume", body)?;
     if !is_class_name(&c.name) {
-        return Err(invalid("name", format!("name {:?} must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit", c.name)));
+        return Err(invalid("name", "name must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit"));
     }
     if c.name == RESERVED_NAME {
         return Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")));
@@ -296,7 +284,7 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
         if !super::sandbox_routes::is_dns1123_subdomain(claim) {
             return Err(invalid(
                 "claim",
-                format!("claim {claim:?} is not a valid PersistentVolumeClaim name"),
+                "claim is not a valid PersistentVolumeClaim name",
             ));
         }
         if claim.starts_with("kc-vol-") {
@@ -324,14 +312,14 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
             return Err(invalid("size_mib", "size_mib is required"));
         };
         if !(MIN_SIZE_MIB..=ceiling).contains(&u64::from(size)) {
-            return Err(invalid("size_mib", format!("size_mib {size} must be between {MIN_SIZE_MIB} and the operator ceiling {ceiling}")));
+            return Err(invalid("size_mib", format!("size_mib must be between {MIN_SIZE_MIB} and the operator ceiling {ceiling}")));
         }
         match c.idle_days {
             None => c.idle_days = Some(DEFAULT_IDLE_DAYS),
             Some(d) if !(1..=365).contains(&d) => {
                 return Err(invalid(
                     "idle_days",
-                    format!("idle_days {d} must be between 1 and 365"),
+                    "idle_days must be between 1 and 365",
                 ))
             }
             Some(_) => {}
@@ -363,7 +351,7 @@ async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> 
     let Some(info) = info else {
         return Err(invalid(
             "claim",
-            format!("no PersistentVolumeClaim named {claim:?} in the coordinator's namespace"),
+            "claim names no PersistentVolumeClaim in the coordinator's namespace",
         ));
     };
     if !info
@@ -373,11 +361,11 @@ async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> 
     {
         return Err(invalid(
             "claim",
-            format!("claim {claim:?} has access modes {:?}; a deployment class needs ReadOnlyMany or ReadWriteMany (a ReadWriteOnce claim cannot be mounted by concurrent pods)", info.access_modes),
+            format!("the claim has access modes {:?}; a deployment class needs ReadOnlyMany or ReadWriteMany (a ReadWriteOnce claim cannot be mounted by concurrent pods)", info.access_modes),
         ));
     }
     if info.labels.contains_key(VOLUME_LABEL) {
-        return Err(invalid("claim", format!("claim {claim:?} carries the {VOLUME_LABEL} label: it is a coordinator-managed volume, not an operator claim")));
+        return Err(invalid("claim", format!("the claim carries the {VOLUME_LABEL} label: it is a coordinator-managed volume, not an operator claim")));
     }
     Ok(())
 }
@@ -391,7 +379,7 @@ pub async fn put_volume_route(
 ) -> Result<Response, AdminError> {
     let class = validate_class(&body, state.volume_max_mib)?;
     if class.name != name {
-        return Err(name_mismatch(&name, "name", &class.name));
+        return Err(name_mismatch("name"));
     }
     if let Some(claim) = &class.claim {
         check_claim(&state, claim).await?;
@@ -436,7 +424,7 @@ pub async fn get_volume_route(
         .await
         .map_err(|_| AdminError::internal())?
         .map(Json)
-        .ok_or_else(|| AdminError::not_found(format!("no volume class named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such volume class"))
 }
 
 pub async fn list_volumes_route(
@@ -462,7 +450,7 @@ pub async fn delete_volume_route(
             tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found(format!("no volume class named `{name}`"))),
+        Ok(false) => Err(AdminError::not_found("no such volume class")),
         Err(ClassDeleteError::Referenced(by)) => Err(AdminError::conflict(
             "volume_in_use",
             format!("the class is named by {}; remove it from their volumes first", by.join(", ")),
@@ -485,6 +473,7 @@ pub async fn delete_volume_route(
 #[allow(clippy::result_large_err)]
 pub async fn put_reserved_name_route(_: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
 ) -> Result<Response, AdminError> {
     Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
 }
@@ -674,7 +663,7 @@ async fn require_class(state: &AdminState, name: &str) -> Result<VolumeClass, Ad
     volume::get_class(&state.pool, name)
         .await
         .map_err(|_| AdminError::internal())?
-        .ok_or_else(|| AdminError::not_found(format!("no volume class named `{name}`")))
+        .ok_or_else(|| AdminError::not_found("no such volume class"))
 }
 
 pub async fn list_instances_route(
@@ -720,9 +709,7 @@ pub async fn delete_instance_route(
         .await
         .map_err(|_| AdminError::internal())?;
     let Some(row) = row.filter(|r| r.class == name) else {
-        return Err(AdminError::not_found(format!(
-            "no instance `{id}` of volume class `{name}`"
-        )));
+        return Err(AdminError::not_found("no such instance"));
     };
     volume::mark_erasing(&state.pool, row.id, "operator")
         .await

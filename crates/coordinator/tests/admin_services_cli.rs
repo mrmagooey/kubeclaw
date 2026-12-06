@@ -135,7 +135,7 @@ async fn add_ls_approve_reject_disable_and_rm_round_trip() {
     );
     assert!(!rm_again.status_ok);
     assert!(
-        rm_again.stderr.contains("no service with id"),
+        rm_again.stderr.contains("no such service"),
         "{}",
         rm_again.stderr
     );
