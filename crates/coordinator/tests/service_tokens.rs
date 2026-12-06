@@ -215,7 +215,7 @@ async fn mint_creates_the_principal_with_default_buckets_once_and_returns_a_veri
             .await
             .unwrap()
             .status(),
-        200
+        201
     );
     let cap_after: f64 = sqlx::query_scalar(
         "SELECT capacity::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_call'",
@@ -252,7 +252,7 @@ async fn mint_enforces_the_ttl_bounds_requires_a_registered_capability_and_the_g
     };
     assert_eq!(
         post("rag", json!({"ttl_secs": 7_776_000}), token.clone()).await,
-        200,
+        201,
         "max TTL accepted (positive control)"
     );
     assert_eq!(
@@ -529,7 +529,7 @@ async fn mint_and_rotate_repair_a_missing_default_bucket_and_never_overwrite_tun
         bucket("llm_call").await.is_none(),
         "precondition: bucket is gone"
     );
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     assert_eq!(bucket("llm_call").await.unwrap().0, 60.0);
     // The G4 kind is repaired exactly like the others.
     sqlx::query("DELETE FROM quota_bucket WHERE principal = $1 AND kind = 'embedding_call'")
@@ -541,11 +541,11 @@ async fn mint_and_rotate_repair_a_missing_default_bucket_and_never_overwrite_tun
         bucket("embedding_call").await.is_none(),
         "precondition: gone"
     );
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     assert_eq!(bucket("embedding_call").await.unwrap().0, 60.0);
     // (b) operator tunes; mint and rotate both leave the tuned values alone.
     sqlx::query("UPDATE quota_bucket SET capacity = 9, refill_per_second = 0.5 WHERE principal = $1 AND kind = 'llm_call'").bind(svc).execute(&pool).await.unwrap();
-    assert_eq!(mint_status(&client, addr, &token, "").await, 200);
+    assert_eq!(mint_status(&client, addr, &token, "").await, 201);
     assert_eq!(bucket("llm_call").await.unwrap(), (9.0, 0.5));
     assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 200);
     assert_eq!(bucket("llm_call").await.unwrap(), (9.0, 0.5));
@@ -600,7 +600,7 @@ async fn mint_and_rotate_refuse_a_disabled_principal_until_it_is_enabled() {
     assert!(en.status().is_success());
     assert_eq!(
         mint_status(&client, addr, &token, "").await,
-        200,
+        201,
         "positive control"
     );
     assert_eq!(mint_status(&client, addr, &token, "/rotate").await, 200);
