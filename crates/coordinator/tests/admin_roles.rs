@@ -395,7 +395,8 @@ async fn basic_crud_404s_and_list_and_delete() {
         .send()
         .await
         .unwrap();
-    assert_eq!(missing_delete.status(), reqwest::StatusCode::NOT_FOUND);
+    // Deleting a role that is not there is 204: the repeat of a delete.
+    assert_eq!(missing_delete.status(), reqwest::StatusCode::NO_CONTENT);
 
     let create = client
         .put(format!("http://{addr}/admin/roles/crud-role"))

@@ -357,7 +357,8 @@ async fn class_put_get_list_delete_round_trip() {
 
     assert_eq!(f.delete("/admin/volumes/scratch").await.0, 204);
     assert_eq!(f.get("/admin/volumes/scratch").await.0, 404);
-    assert_eq!(f.delete("/admin/volumes/scratch").await.0, 404);
+    // The repeat of a delete is 204.
+    assert_eq!(f.delete("/admin/volumes/scratch").await.0, 204);
 }
 
 #[tokio::test]
@@ -661,10 +662,10 @@ async fn instances_list_and_operator_erase() {
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
     let first = items.iter().find(|i| i["id"] == a.to_string()).unwrap();
-    assert_eq!(first["principal"], u1.to_string());
+    assert_eq!(first["user"]["id"], u1.to_string());
     assert_eq!(first["pvc_name"], kubeclaw_store::volume::pvc_name(a));
     assert_eq!(
-        (first["state"].as_str(), first["size_mib"].as_u64()),
+        (first["status"].as_str(), first["size_mib"].as_u64()),
         (Some("ready"), Some(64))
     );
     assert!(first.get("last_used_at").is_some() && first["conversation_id"].is_null());
@@ -687,8 +688,8 @@ async fn instances_list_and_operator_erase() {
         f.delete(&format!("/admin/volumes/notes/instances/{b}"))
             .await
             .0,
-        404,
-        "wrong class"
+        204,
+        "wrong class: no such instance under that class, so the delete is the repeat of a delete (nothing is touched)"
     );
     assert_eq!(
         f.delete(&format!(
@@ -697,7 +698,7 @@ async fn instances_list_and_operator_erase() {
         ))
         .await
         .0,
-        404
+        204
     );
     assert_eq!(
         f.delete("/admin/volumes/scratch/instances/not-a-uuid")
@@ -725,11 +726,8 @@ async fn instances_list_and_operator_erase() {
 
     // all of them
     let (s, v) = f.delete("/admin/volumes/scratch/instances").await;
-    assert_eq!(
-        (s, v["erasing"].as_u64()),
-        (200, Some(1)),
-        "only the busy one was still live: {v}"
-    );
+    // 204: the count of the old answer is read from the instances that now erase.
+    assert_eq!((s, v), (204, serde_json::Value::Null));
     assert_eq!(
         state_of(b).await,
         ("erasing".to_string(), Some("operator".to_string()))

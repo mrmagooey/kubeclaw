@@ -6848,7 +6848,7 @@ mod tests {
     #[test]
     fn a_delegates_decision_is_recorded_as_delegate_and_denies_as_the_designated_approver() {
         use approval::{ApprovalState as S, Decision as D, DelegateRef, Refusal as R, Resolution as Res, Surface};
-        let by = DelegateRef { id: kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(3)), username: "bob".into(), grant_id: uuid::Uuid::from_u128(4) };
+        let by = DelegateRef { id: kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(3)), username: "bob".into(), integration: false, grant_id: uuid::Uuid::from_u128(4) };
         let via = format!("delegate:{}", uuid::Uuid::from_u128(3));
         let ok = outcome_of(Some(&msg(D::Approve, false, Surface::Delegate(by.clone()))), "chan-1");
         assert_eq!((ok.state, ok.resolution, ok.audit_reason, ok.refusal, ok.via.as_str()), (S::Approved, Res::Delegate, "approved", None, via.as_str()));

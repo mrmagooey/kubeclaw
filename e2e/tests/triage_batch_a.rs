@@ -83,7 +83,7 @@ fn conversation_get_returns_the_row_and_a_coded_404() -> Result<()> {
     ensure!(resp.status().as_u16() == 200, "GET /admin/conversations/:id: {}", resp.status());
     let http_row: Value = resp.json()?;
     ensure!(
-        http_row["id"] == id.as_str() && http_row["instance"] == instance.as_str() && http_row["ref"] == conv_ref.as_str(),
+        http_row["id"] == id.as_str() && http_row["channel_instance"] == instance.as_str() && http_row["ref"] == conv_ref.as_str(),
         "http row: {http_row}"
     );
 

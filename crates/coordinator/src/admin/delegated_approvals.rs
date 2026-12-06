@@ -5,7 +5,7 @@
 //! - Login session only; every answer comes through `crate::delegation`. An id whose STORED owner is not a target the caller can see for
 //!   the scope answers the same 404 as a missing id; `?user=` unknown or not visible is `delegation::user_not_found`.
 //! - Converted to the API conventions (docs/specs/2026-12-06-v2-api-consistency.md section 3): strict query (`unknown_parameter`), the
-//!   lifecycle filter is `status` (the owner route follows in cycle D; the object's own key stays `state`, as the owner's), timestamps in
+//!   lifecycle filter and the object's own key are `status`, as on the owner route, timestamps in
 //!   the one format, `decided_by` as the user reference `{id, username, integration}`.
 //! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) built
 //!   field by field (an allow-list, `delegated_json`) without `arguments_sha256` and `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
@@ -107,7 +107,7 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         .filter(|d| d.id == caller.0)
         .map(|d| delegation::user_label(d.id, &d.username, false));
     let mut v = json!({
-        "id": id, "state": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
+        "id": id, "status": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
         "rewritten_by": rewritten_by, "turn_id": turn_id, "channel_instance": channel_instance,
         "conversation_ref": conversation_ref, "created_at": created_at, "expires_at": expires_at, "decided_at": decided_at,
         "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,
@@ -590,6 +590,7 @@ mod tests {
             decided_by: Some(DeciderLabel {
                 id: decided_by,
                 username: "dee".into(),
+                integration: false,
             }),
         }
     }
@@ -620,7 +621,7 @@ mod tests {
                 "resolution",
                 "rewritten_by",
                 "source",
-                "state",
+                "status",
                 "tool",
                 "turn_id",
                 "user",

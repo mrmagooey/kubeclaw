@@ -3,7 +3,7 @@
 //! Exposure: `admin:agent_runs` shows every user's run, including task text, profile snapshot and result previews, just
 //! as `admin:tasks` shows other users' task descriptions and results; grant it as sensitively.
 //! Reads need `read`, mutations `admin`. A PUT is validated field by field (`validation::agent_profile_errors`) before any
-//! database write; its body answers with the stored profile plus `warnings` (only when there are some).
+//! database write; its body answers with the stored profile plus `warnings` (`[]` when there are none).
 
 use std::sync::Arc;
 
@@ -12,15 +12,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_store::agent_profile::{self, AgentMode, AgentProfile, PutOutcome, MAX_PROFILES};
-use kubeclaw_store::agent_run::{self, RunFilter, RunRow, RunStatus};
+use kubeclaw_store::agent_run::{self, ApiRun, RunFilter, RunRow, RunStatus};
+use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId};
 use kubeclaw_store::registry;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
+use super::strict::{AdminPath, NoBody, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::timefmt;
+use super::userref::UserRefs;
 use super::validation;
 use super::access::Authed;
 use super::{AdminState};
@@ -35,64 +38,87 @@ fn profile_view(p: &AgentProfile) -> Value {
         "tools": p.tools,
         "max_iterations": p.max_iterations,
         "max_output_tokens": p.max_output_tokens,
-        "timeout_seconds": p.timeout_seconds,
-        "default_deadline_seconds": p.default_deadline_seconds,
+        "timeout_secs": p.timeout_seconds,
+        "default_deadline_secs": p.default_deadline_seconds,
         "modes": p.modes.as_str(),
         "thinking_budget_tokens": p.thinking_budget_tokens,
-        "updated_at": p.updated_at,
+        "updated_at": timefmt::rfc3339(p.updated_at),
     })
 }
 
-/// A run in a list: no `profile_snapshot`, `effective_tools` or `task_text` (up to 48 000 characters each row).
-fn run_summary(r: &RunRow) -> Value {
-    json!({
-        "id": r.id,
-        "profile": r.profile,
-        "mode": r.mode,
-        "principal": r.principal,
-        "conversation_id": r.conversation_id,
-        "channel_instance_id": r.channel_instance_id,
-        "conversation_ref": r.conversation_ref,
-        "parent_turn_id": r.parent_turn_id,
-        "parent_tool_use_id": r.parent_tool_use_id,
-        "task_id": r.task_id,
-        "status": r.status,
-        "model": r.model,
-        "iterations": r.iterations,
-        "tool_calls": r.tool_calls,
-        "model_calls": r.model_calls,
-        "input_tokens": r.input_tokens,
-        "output_tokens": r.output_tokens,
-        "result_preview": r.result_preview,
-        "created_at": r.created_at,
-        "started_at": r.started_at,
-        "ended_at": r.ended_at,
-        "started_by": r.started_by,
-        "started_via": r.started_via,
-        "api_key": r.api_key_id.zip(r.api_key_name.as_ref()).map(|(id, name)| json!({"id": id, "name": name})),
-    })
+/// A run in a list: [`super::run_view::base`] and the agent counters, plus what only an operator sees (the conversation, the parent,
+/// the model, the stored result preview). No `profile_snapshot`, `effective_tools` or `task` (up to 48 000 characters each row).
+fn run_summary(r: &RunRow, deadline_at: Option<chrono::DateTime<chrono::Utc>>, user: &Value) -> Value {
+    let run = ApiRun { row: r.clone(), deadline_at };
+    let mut m = super::run_view::base(&run, user);
+    super::run_view::agent_counters(&mut m, r);
+    for (k, v) in [
+        ("mode", json!(r.mode)),
+        ("conversation_id", json!(r.conversation_id)),
+        ("channel_instance", json!(r.channel_instance_id)),
+        ("conversation_ref", json!(r.conversation_ref)),
+        ("parent_turn_id", json!(r.parent_turn_id)),
+        ("parent_tool_use_id", json!(r.parent_tool_use_id)),
+        ("task_id", json!(r.task_id)),
+        ("model", json!(r.model)),
+        ("result_preview", json!(r.result_preview)),
+        ("started_by", json!(r.started_by)),
+        ("started_via", json!(r.started_via)),
+    ] {
+        m.insert(k.to_string(), v);
+    }
+    if super::run_view::kind(r) == "tool_call" {
+        restrict_tool_call(&mut m, r);
+    }
+    Value::Object(m)
 }
 
-fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
-    let mut v = run_summary(r);
+/// The operator's view of a direct tool call (programme spec, review fix D3-1): the tool's NAME only. The arguments (inside the task
+/// text) and the tool's output (the result preview, the result, attachments) are the owner's alone, as on the owner's and the delegate's
+/// views; a restricted view omits the keys it withholds. The same rule is applied to the task of such a run in `task_routes`.
+const TOOL_CALL_WITHHELD: &[&str] = &["task", "result_preview", "result", "attachments"];
+
+fn restrict_tool_call(m: &mut serde_json::Map<String, Value>, r: &RunRow) {
+    for k in TOOL_CALL_WITHHELD {
+        m.remove(*k);
+    }
+    let tool = crate::llm::direct::parse_direct_task(&r.task_text).map(|(t, _)| t);
+    m.insert("tool".to_string(), json!(tool));
+}
+
+fn run_full(r: &RunRow, deadline_at: Option<chrono::DateTime<chrono::Utc>>, user: &Value, pending_approval_id: Option<Uuid>) -> Value {
+    let mut v = run_summary(r, deadline_at, user);
     v["profile_snapshot"] = r.profile_snapshot.clone();
     v["effective_tools"] = r.effective_tools.clone();
-    v["task_text"] = Value::String(r.task_text.clone());
-    v["attachments"] = r.attachments.clone();
+    if super::run_view::kind(r) != "tool_call" {
+        v["task"] = Value::String(r.task_text.clone());
+        v["attachments"] = r.attachments.clone();
+    }
     v["owner_instance"] = serde_json::json!(r.owner_instance);
-    v["lease_until"] = serde_json::json!(r.lease_until);
+    v["lease_until"] = timefmt::value(r.lease_until);
     // Counts only (T11): no transcript content is ever shown.
     v["resume_count"] = serde_json::json!(r.resume_count);
     v["compactions"] = serde_json::json!(r.compactions);
-    // Approvals (P11): how many times the run parked, whether it can be asked at all, and the id of the approval a `waiting` run is parked
-    // on. The id only: the parked call (tool arguments) is never shown here; the arguments are the owner's alone.
+    // The id of the approval a `waiting` run is parked on. The id only: the parked call (tool arguments) is never shown here; the
+    // arguments are the owner's alone.
     // Nesting lineage (N2, N6).
     v["run_depth"] = serde_json::json!(r.run_depth);
     v["parent_run_id"] = serde_json::json!(r.parent_run_id);
-    v["approvals"] = serde_json::json!(r.approvals);
-    v["approval_reachable"] = serde_json::json!(r.approval_reachable);
     v["pending_approval_id"] = serde_json::json!(pending_approval_id);
     v
+}
+
+/// The deadlines of the API runs among `rows` (one query); other runs have none.
+async fn deadlines_of(state: &AdminState, rows: &[RunRow]) -> Result<std::collections::HashMap<Uuid, chrono::DateTime<chrono::Utc>>, AdminError> {
+    let mut principals: Vec<Uuid> = rows.iter().map(|r| r.principal).collect();
+    principals.sort_unstable();
+    principals.dedup();
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    Ok(agent_run::api_deadlines_for(&state.pool, &principals, &ids)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .into_iter()
+        .collect())
 }
 
 /// `GET /admin/agent-profiles`: every profile (at most 20), ordered by name.
@@ -149,8 +175,8 @@ pub async fn put_agent_profile_route(
         }),
         max_iterations: int("max_iterations", 10),
         max_output_tokens: body.get("max_output_tokens").and_then(Value::as_i64).map(|n| n as i32),
-        timeout_seconds: int("timeout_seconds", 300),
-        default_deadline_seconds: int("default_deadline_seconds", 3600),
+        timeout_seconds: int("timeout_secs", 300),
+        default_deadline_seconds: int("default_deadline_secs", 3600),
         modes: body.get("modes").and_then(Value::as_str).and_then(AgentMode::parse).unwrap_or(AgentMode::Both),
         thinking_budget_tokens: body
             .get("thinking_budget_tokens")
@@ -197,9 +223,7 @@ pub async fn put_agent_profile_route(
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
     state.usage.warn_profile_model(&state.pool, &name, stored.model.as_deref()).await;
     let mut out = profile_view(&stored);
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
-    }
+    out["warnings"] = json!(warnings);
     Ok((status, Json(out)).into_response())
 }
 
@@ -211,17 +235,19 @@ pub async fn delete_agent_profile_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let removed = agent_profile::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
-    if !removed {
-        return Err(AdminError::not_found("no such agent profile"));
+    // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+    if removed {
+        tracing::info!(admin = %principal.0, profile = %name, "admin agent profile deleted");
+    } else {
+        super::strict::log_absent_delete("DELETE /admin/agent-profiles/:name", &name);
     }
-    tracing::info!(admin = %principal.0, profile = %name, "admin agent profile deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListRunsQuery {
-    principal: Option<String>,
+    user: Option<String>,
     conversation: Option<String>,
     status: Option<String>,
     profile: Option<String>,
@@ -230,7 +256,7 @@ pub(crate) struct ListRunsQuery {
 }
 strict_page!(ListRunsQuery);
 
-/// `GET /admin/agent-runs[?principal=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
+/// `GET /admin/agent-runs[?user=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
 pub async fn list_agent_runs_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -250,14 +276,14 @@ pub async fn list_agent_runs_route(
             AdminError::bad_request("invalid_id", "conversation must be a UUID").with_field("conversation")
         })?),
     };
-    let owner = match &q.principal {
+    let owner = match &q.user {
         None => None,
         Some(username) => {
             let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {
-                AdminError::not_found("no such user").with_field("principal")
+                AdminError::not_found("no such user").with_field("user")
             })?)
         }
     };
@@ -266,7 +292,9 @@ pub async fn list_agent_runs_route(
         .await
         .map_err(|_| AdminError::internal())?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
-    Ok(Json(page.map(|r| run_summary(&r))))
+    let users = UserRefs::load(&state.pool, page.items.iter().map(|r| r.principal).collect()).await?;
+    let deadlines = deadlines_of(&state, &page.items).await?;
+    Ok(Json(page.map(|r| run_summary(&r, deadlines.get(&r.id).copied(), &users.get(r.principal)))))
 }
 
 /// `GET /admin/agent-runs/:id`: the run with its profile snapshot, effective tools and task text.
@@ -282,6 +310,75 @@ pub async fn get_agent_run_route(
         .await
         .map_err(|_| AdminError::internal())?
         .ok_or_else(|| AdminError::not_found("no such agent run"))?;
-    let pending = agent_run::pending_approval_id(&state.pool, id).await.map_err(|_| AdminError::internal())?;
-    Ok(Json(run_full(&run, pending)))
+    Ok(Json(full_view(&state, &run).await?))
+}
+
+/// The full operator object of `run`.
+async fn full_view(state: &AdminState, run: &RunRow) -> Result<Value, AdminError> {
+    let pending = agent_run::pending_approval_id(&state.pool, run.id).await.map_err(|_| AdminError::internal())?;
+    let users = UserRefs::load(&state.pool, vec![run.principal]).await?;
+    let deadlines = deadlines_of(state, std::slice::from_ref(run)).await?;
+    Ok(run_full(run, deadlines.get(&run.id).copied(), &users.get(run.principal), pending))
+}
+
+/// [`full_view`] after a state change took effect: every lookup that fails falls back (unresolved user, no pending approval, no
+/// deadline) instead of turning the success into an error.
+async fn full_view_after_effect(state: &AdminState, run: &RunRow) -> Value {
+    let pending = agent_run::pending_approval_id(&state.pool, run.id).await.ok().flatten();
+    let users = UserRefs::load_after_effect(&state.pool, vec![run.principal]).await;
+    let deadlines = deadlines_of(state, std::slice::from_ref(run)).await.unwrap_or_default();
+    run_full(run, deadlines.get(&run.id).copied(), &users.get(run.principal), pending)
+}
+
+/// `POST /admin/agent-runs/:id/cancel`: the operator's cancel, with the semantics of the owner's `POST /v1/agent-runs/:id/cancel`: the
+/// run's task is cancelled (`202` and the run, whose status settles within seconds); a run whose task already ended is answered
+/// unchanged with `200`. A foreground run has no task: it belongs to its turn, and the answer is `409 foreground_run` naming the turn
+/// (`POST /admin/turns/:turn_id/cancel`). `404` for an unknown id.
+/// Audited only when a cancel was requested: the task's own row, an `authz_audit` row under `agent_run:<id>` naming the operator, and
+/// `cancelled_by = 'admin:<operator>'`.
+pub async fn cancel_agent_run_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    AdminPath(id): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    _: NoBody,
+) -> Result<Response, AdminError> {
+    let id = Uuid::parse_str(&id)
+        .map_err(|_| AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id"))?;
+    let internal = |e: anyhow::Error| {
+        tracing::error!(error = %format!("{e:#}"), "admin agent run cancel failed");
+        AdminError::internal()
+    };
+    let run = agent_run::get(&state.pool, id).await.map_err(internal)?.ok_or_else(|| AdminError::not_found("no such agent run"))?;
+    let Some(task_id) = run.task_id else {
+        return Ok(foreground_run_refusal(&run));
+    };
+    let outcome = task::admin_cancel_task(&state.pool, TaskId(task_id), principal).await.map_err(internal)?;
+    let status = match outcome {
+        CancelTaskOutcome::Cancelled => {
+            if let Ok(Some(row)) = task::get_task(&state.pool, TaskId(task_id)).await {
+                crate::task::audit_task(&state.pool, &row, "allow", &format!("task cancelled by admin {}", principal.0)).await;
+                crate::task::report_task_settled(state.turns.activity(), &row);
+            }
+            if let Err(e) = kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", &format!("agent_run:{id}"), "allow", "cancel outcome=cancelled", Some("admin")).await {
+                tracing::warn!(error = %e, run = %id, "the agent run cancel audit row could not be written");
+            }
+            StatusCode::ACCEPTED
+        }
+        CancelTaskOutcome::AlreadyFinished(_) | CancelTaskOutcome::NotFound => StatusCode::OK,
+    };
+    tracing::info!(admin = %principal.0, kind = "agent_run", name = %id, action = "cancel", outcome = %status, "admin agent run cancel");
+    // The row as it is now: the run's watcher or the agent pass ends it within seconds. The cancel has taken effect: a failed read
+    // below answers with what is known, never an error.
+    let run = agent_run::get(&state.pool, id).await.ok().flatten().unwrap_or(run);
+    Ok((status, Json(full_view_after_effect(&state, &run).await)).into_response())
+}
+
+/// `409 foreground_run` with the `turn_id` of the run's turn in the body.
+fn foreground_run_refusal(run: &RunRow) -> Response {
+    AdminError::conflict(
+        "foreground_run",
+        "a foreground run belongs to its turn: cancel it with POST /admin/turns/:turn_id/cancel",
+    )
+    .into_response_with_turn(&run.parent_turn_id)
 }

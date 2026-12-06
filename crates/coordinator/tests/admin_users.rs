@@ -1040,7 +1040,7 @@ async fn clear_relink_is_escalation_guarded_per_identity_and_in_bulk() {
     // per-identity: narrow admin refused, row still flagged
     let r = post(
         wt.clone(),
-        json!({"instance": "dev-g", "native_identity": "aci-s"}),
+        json!({"channel_instance": "dev-g", "native_identity": "aci-s"}),
     )
     .await;
     assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
@@ -1048,17 +1048,17 @@ async fn clear_relink_is_escalation_guarded_per_identity_and_in_bulk() {
     // control: the narrow admin may clear a user it dominates
     let r = post(
         wt.clone(),
-        json!({"instance": "dev-g", "native_identity": "aci-p"}),
+        json!({"channel_instance": "dev-g", "native_identity": "aci-p"}),
     )
     .await;
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     assert_eq!(flagged(pool.clone()).await, 1);
     // bulk: one flagged row (aci-s) is not dominated -> refused, nothing cleared
-    let r = post(wt.clone(), json!({"instance": "dev-g"})).await;
+    let r = post(wt.clone(), json!({"channel_instance": "dev-g"})).await;
     assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(flagged(pool.clone()).await, 1, "bulk refused wholesale");
     // positive control: the dominating admin succeeds
-    let r = post(st, json!({"instance": "dev-g"})).await;
+    let r = post(st, json!({"channel_instance": "dev-g"})).await;
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     assert_eq!(flagged(pool.clone()).await, 0);
 }
@@ -1118,7 +1118,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     assert!(all["next_cursor"].is_null());
     let a: Value = client
         .get(format!(
-            "http://{addr}/admin/identities?needs_relink=true&instance=dev-a"
+            "http://{addr}/admin/identities?needs_relink=true&channel_instance=dev-a"
         ))
         .bearer_auth(&t)
         .send()
@@ -1181,7 +1181,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     let c1: Value = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))
         .bearer_auth(&t)
-        .json(&json!({"instance": "dev-a", "native_identity": "x"}))
+        .json(&json!({"channel_instance": "dev-a", "native_identity": "x"}))
         .send()
         .await
         .unwrap()
@@ -1192,7 +1192,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     let c2: Value = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))
         .bearer_auth(&t)
-        .json(&json!({"instance": "dev-a"}))
+        .json(&json!({"channel_instance": "dev-a"}))
         .send()
         .await
         .unwrap()
@@ -1222,7 +1222,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     let denied = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))
         .bearer_auth(&wrong)
-        .json(&json!({"instance": "dev-b"}))
+        .json(&json!({"channel_instance": "dev-b"}))
         .send()
         .await
         .unwrap();

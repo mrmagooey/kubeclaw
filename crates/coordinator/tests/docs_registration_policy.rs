@@ -54,7 +54,7 @@ fn install_documents_every_reason_code_and_every_caveat() {
         "disable;from=pending",
         "per coordinator process",
         "registration:oidc:",
-        "--created-after",
+        "--since",
         "the generic 401 on admin OIDC login",
     ] {
         assert!(

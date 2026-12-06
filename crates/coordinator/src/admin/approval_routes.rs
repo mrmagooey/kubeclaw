@@ -3,7 +3,6 @@
 //! `admin:*` covers it through the generic matcher. The views are the user API's approval objects plus `user`, never with
 //! `arguments`, and not owner-filtered. There is no admin approve: an operator can only refuse a call.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -15,8 +14,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
+use super::approval_api::{await_decision, check_status, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
 use super::error::AdminError;
+use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
@@ -28,36 +28,32 @@ use crate::turn::approval::{ApprovalView, Decision, IdCheck, Surface};
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListApprovalsQuery {
     user: Option<String>,
-    state: Option<String>,
+    status: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 strict_page!(ListApprovalsQuery);
 
-/// The object with its owner's username (`null` once the user is gone).
-fn admin_json(view: &ApprovalView, username: Option<&str>) -> Value {
+/// The object with its owner as a user reference (`{id, username: null, integration: false}` once the user row is gone).
+fn admin_json(view: &ApprovalView, users: &UserRefs) -> Value {
     let mut v = to_json(view);
-    v["user"] = username.map_or(Value::Null, |u| Value::String(u.to_string()));
+    v["user"] = users.get(view.principal.0);
     v
 }
 
-/// Usernames for the owners of registry entries, in one query.
-async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap<Uuid, String>, AdminError> {
-    let ids: Vec<Uuid> = views.iter().map(|v| v.principal.0).collect();
-    let rows: Vec<(Uuid, String)> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
-        .await
-        .map_err(internal)?;
-    Ok(rows.into_iter().collect())
+/// The owners of `views`, in one query.
+async fn users_of(state: &AdminState, views: &[ApprovalView]) -> Result<UserRefs, AdminError> {
+    UserRefs::load(&state.pool, views.iter().map(|v| v.principal.0).collect()).await
 }
 
-/// `GET /admin/approvals[?user=&state=&limit=&cursor=]`: newest first. `state=pending` reads the registry; anything else
+/// `GET /admin/approvals[?user=&status=&limit=&cursor=]`: newest first. `status=pending` reads the registry; anything else
 /// reads the table, with the stale-row rule of the user API.
 pub async fn list_approvals_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
     StrictQuery(q): StrictQuery<ListApprovalsQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    check_state(q.state.as_deref())?;
+    check_status(q.status.as_deref())?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
@@ -71,7 +67,7 @@ pub async fn list_approvals_route(
         }
         None => None,
     };
-    if q.state.as_deref() == Some("pending") {
+    if q.status.as_deref() == Some("pending") {
         let mut views = state.turns.approvals().pending_all();
         if let Some(o) = owner {
             views.retain(|v| v.principal == o);
@@ -80,16 +76,17 @@ pub async fn list_approvals_route(
         let parked = approval_request::list_parked_pending_any(&state.pool, owner.map(|o| o.0)).await.map_err(internal)?;
         let views = merged(views, parked.iter().map(|p| ApprovalView::from(&p.row)).collect());
         let page = pending_page(views, after, page.limit);
-        let names = usernames(&state, &page.items).await?;
-        return Ok(Json(page.map(|v| admin_json(&v, names.get(&v.principal.0).map(String::as_str)))));
+        let users = users_of(&state, &page.items).await?;
+        return Ok(Json(page.map(|v| admin_json(&v, &users))));
     }
-    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.state.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, owner.map(|o| o.0), q.status.as_deref(), after, page.limit + 1)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
+    let users = UserRefs::load(&state.pool, page.items.iter().map(|r| r.principal).collect()).await?;
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(admin_json(&row_view(&state, r).await, r.username.as_deref()));
+        items.push(admin_json(&row_view(&state, r).await, &users));
     }
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
@@ -102,11 +99,12 @@ pub async fn get_approval_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     if let Some((view, _arguments)) = state.turns.approvals().get(id) {
-        let names = usernames(&state, std::slice::from_ref(&view)).await?;
-        return Ok(Json(admin_json(&view, names.get(&view.principal.0).map(String::as_str))));
+        let users = users_of(&state, std::slice::from_ref(&view)).await?;
+        return Ok(Json(admin_json(&view, &users)));
     }
     let row = approval_request::get(&state.pool, id).await.map_err(internal)?.ok_or_else(not_found)?;
-    Ok(Json(admin_json(&row_view(&state, &row).await, row.username.as_deref())))
+    let users = UserRefs::load(&state.pool, vec![row.principal]).await?;
+    Ok(Json(admin_json(&row_view(&state, &row).await, &users)))
 }
 
 /// `POST /admin/approvals/:id/deny`: refuses a pending approval as an operator. `200` with the recorded object, `202` when
@@ -147,9 +145,9 @@ pub async fn deny_approval_route(
         outcome = outcome, "admin approval deny"
     );
     let (status, view) = result?;
-    // The deny is already delivered and recorded, so a failed lookup only blanks `user`.
-    let names = usernames(&state, std::slice::from_ref(&view)).await;
-    Ok((status, Json(deny_body(&view, names))))
+    // The deny is already delivered and recorded, so a failed lookup only leaves the user unresolved.
+    let users = users_of(&state, std::slice::from_ref(&view)).await;
+    Ok((status, Json(deny_body(&view, users))))
 }
 
 /// Denies the parked request `id` as an operator; `Ok(None)` when there is none to deny.
@@ -160,13 +158,13 @@ async fn parked_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> Res
     decide_parked_route(state, id, Decision::Deny, Decider::Operator, &row.arguments_sha256, Surface::Admin(operator)).await
 }
 
-/// The deny response object; a failed username lookup leaves `user` null instead of failing a decided approval.
-fn deny_body(view: &ApprovalView, names: Result<HashMap<Uuid, String>, AdminError>) -> Value {
-    let names = names.unwrap_or_else(|e| {
-        tracing::warn!(approval_id = %view.id, error = ?e, "username lookup after an approval deny failed");
-        HashMap::new()
+/// The deny response object; a failed user lookup leaves `user` unresolved instead of failing a decided approval.
+fn deny_body(view: &ApprovalView, users: Result<UserRefs, AdminError>) -> Value {
+    let users = users.unwrap_or_else(|e| {
+        tracing::warn!(approval_id = %view.id, error = ?e, "user lookup after an approval deny failed");
+        UserRefs::default()
     });
-    admin_json(view, names.get(&view.principal.0).map(String::as_str))
+    admin_json(view, &users)
 }
 
 #[cfg(test)]
@@ -201,17 +199,18 @@ mod tests {
     }
 
     #[test]
-    fn deny_body_names_the_user_when_the_lookup_works() {
+    fn deny_body_renders_an_unresolved_user_as_the_id_with_a_null_username() {
         let p = Uuid::new_v4();
-        let body = deny_body(&view(p), Ok(HashMap::from([(p, "alice".to_string())])));
-        assert_eq!(body["user"], "alice");
+        let users = UserRefs::default();
+        let body = deny_body(&view(p), Ok(users));
+        assert_eq!(body["user"], serde_json::json!({"id": p, "username": null, "integration": false}));
     }
 
     #[test]
     fn deny_body_survives_a_failed_username_lookup_with_a_null_user() {
         let v = view(Uuid::new_v4());
         let body = deny_body(&v, Err(AdminError::internal()));
-        assert!(body["user"].is_null());
+        assert_eq!(body["user"]["username"], serde_json::Value::Null);
         assert_eq!(body["id"], v.id.to_string());
     }
 }

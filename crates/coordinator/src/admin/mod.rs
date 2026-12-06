@@ -72,6 +72,8 @@ pub mod pagination;
 pub(crate) mod strict;
 pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
+pub mod run_view;
+pub(crate) mod userref;
 mod quota_routes;
 mod registration_routes;
 mod registry_routes;
@@ -732,7 +734,7 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/services/:id/disable", service_routes::disable_service_route, Access::admin("admin:services"))
         .get("/admin/schedules", schedule_routes::list_schedules_route, Access::read("admin:schedules"))
         .get("/admin/schedules/:id", schedule_routes::get_schedule_route, Access::read("admin:schedules"))
-        .delete("/admin/schedules/:id", schedule_routes::cancel_schedule_route, Access::admin("admin:schedules"))
+        .post("/admin/schedules/:id/cancel", schedule_routes::cancel_schedule_route, Access::admin("admin:schedules"))
         .get("/admin/conversations", conversation_routes::list_conversations_route, Access::read("admin:conversations"))
         .get("/admin/conversations/:id", conversation_routes::get_conversation_route, Access::read("admin:conversations"))
         .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, Access::admin("admin:conversations"))
@@ -745,15 +747,16 @@ fn router_routes() -> AdminRoutes {
         .delete("/admin/agent-profiles/:name", agent_routes::delete_agent_profile_route, Access::admin("admin:agent_profiles"))
         .get("/admin/agent-runs", agent_routes::list_agent_runs_route, Access::read("admin:agent_runs"))
         .get("/admin/agent-runs/:id", agent_routes::get_agent_run_route, Access::read("admin:agent_runs"))
+        .post("/admin/agent-runs/:id/cancel", agent_routes::cancel_agent_run_route, Access::admin("admin:agent_runs"))
         .get("/admin/approvals", approval_routes::list_approvals_route, Access::read("admin:approvals"))
         .get("/admin/approvals/:id", approval_routes::get_approval_route, Access::read("admin:approvals"))
         .post("/admin/approvals/:id/deny", approval_routes::deny_approval_route, Access::admin("admin:approvals"))
         .get("/admin/tasks", task_routes::list_tasks_route, Access::read("admin:tasks"))
         .get("/admin/tasks/:id", task_routes::get_task_route, Access::read("admin:tasks"))
-        .delete("/admin/tasks/:id", task_routes::cancel_task_route, Access::admin("admin:tasks"))
+        .post("/admin/tasks/:id/cancel", task_routes::cancel_task_route, Access::admin("admin:tasks"))
         .get("/admin/turns", turn_routes::list_turns_route, Access::read("admin:turns"))
         .get("/admin/turns/:turn_id", turn_routes::get_turn_route, Access::read("admin:turns"))
-        .delete("/admin/turns/:turn_id", turn_routes::cancel_turn_route, Access::admin("admin:turns"))
+        .post("/admin/turns/:turn_id/cancel", turn_routes::cancel_turn_route, Access::admin("admin:turns"))
         .get("/admin/groups", group_routes::list_groups_route, Access::read("admin:groups"))
         .post("/admin/groups", group_routes::create_group_route, Access::admin("admin:groups"))
         .get("/admin/groups/:name", group_routes::get_group_route, Access::read("admin:groups"))
@@ -880,7 +883,8 @@ struct ListUsersQuery {
     limit: Option<u32>,
     cursor: Option<String>,
     status: Option<String>,
-    created_after: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
 }
 strict_page!(ListUsersQuery);
 
@@ -903,24 +907,12 @@ async fn list_users(
             .with_field("status"))
         }
     };
-    let created_after = match q.created_after.as_deref() {
-        None => None,
-        Some(s) => Some(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|_| {
-                    AdminError::bad_request(
-                        "invalid_created_after",
-                        "created_after must be an RFC 3339 timestamp (encode a '+' offset as %2B, or use Z)",
-                    )
-                    .with_field("created_after")
-                })?
-                .with_timezone(&chrono::Utc),
-        ),
-    };
+    let since = timefmt::instant_param("since", q.since.as_deref())?;
+    let until = timefmt::instant_param("until", q.until.as_deref())?;
 
-    // `created_at > $4` is NULL for pre-upgrade rows (created_at NULL), which excludes them.
+    // `created_at` is NULL for pre-upgrade rows, which a `since`/`until` window excludes.
     let rows: Vec<user_routes::UserRow> =
-        kubeclaw_store::rbac::list_users_page(&state.pool, after, page.limit + 1, status, created_after)
+        kubeclaw_store::rbac::list_users_page(&state.pool, after, page.limit + 1, status, since, until)
             .await
     .map_err(|_| AdminError::internal())?;
 
@@ -976,7 +968,7 @@ async fn link_identity_route(
     Authed { principal, .. }: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(req): StrictJson<LinkIdentityRequest>,
-) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), AdminError> {
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
     // UnknownUsername -> 404 mapping below, unchanged) BEFORE linking:
@@ -1047,7 +1039,7 @@ async fn link_identity_route(
                         .await
                         .map_err(|_| AdminError::internal())?
                         .ok_or_else(AdminError::internal)?;
-                    Ok((StatusCode::CREATED, Json(entry)))
+                    Ok((StatusCode::CREATED, Json(identity_routes::identity_view(&state, &entry).await?)))
                 }
                 identity::LinkOutcome::AlreadyLinked => Err(AdminError::conflict(
                     "already_linked",
@@ -1139,7 +1131,8 @@ async fn unlink_identity_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such identity link")),
+        // Repeating an unlink (or unlinking a link that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => Ok(StatusCode::NO_CONTENT),
         Err(e) if is_bad_request(&e) => {
             Err(invalid_identity(&e))
         }

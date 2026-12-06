@@ -60,7 +60,7 @@ fn admin_api_documents_both_approval_groups() {
             "\"approvals\": false}`",
             "`/v1/approvals*` routes (see [User approvals](#user-approvals))",
             "`400 invalid_decision`",
-            "`invalid_state`",
+            "`invalid_status`",
             "with `via` `api`",
             "\"arguments\": {\"path\": \"/data/old.csv\"}",
             "`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, default 120 s",

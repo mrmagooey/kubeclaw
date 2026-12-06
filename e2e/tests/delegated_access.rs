@@ -624,7 +624,7 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
     )?;
     ensure!(
         status == 200
-            && decided["state"] == "approved"
+            && decided["status"] == "approved"
             && decided["resolution"] == "delegate"
             && decided["decided_by"]["username"] == DELEGATE
             && decided["can_decide"] == false
@@ -649,7 +649,7 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
     )?;
     ensure!(
         status == 200
-            && own["state"] == "approved"
+            && own["status"] == "approved"
             && own["resolution"] == "delegate"
             && own["decided_by"]["username"] == DELEGATE,
         "the owner's view: HTTP {status} {own}"

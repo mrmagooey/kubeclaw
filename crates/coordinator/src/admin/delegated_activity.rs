@@ -110,7 +110,7 @@ strict_page!(ListQuery);
 
 /// The keyset position of an entry in the list order (live first, then newest `started_at` first, then `turn_id`): strings that sort in
 /// that order.
-fn order_key(s: &crate::activity::event::TurnSummary) -> Vec<String> {
+pub(crate) fn order_key(s: &crate::activity::event::TurnSummary) -> Vec<String> {
     vec![
         u8::from(s.ended).to_string(),
         format!("{:020}", i64::MAX - s.started_at.timestamp_micros().max(0)),

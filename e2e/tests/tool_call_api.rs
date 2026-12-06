@@ -346,7 +346,10 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // The one exception (cycle C): a tool-scoped key may read its own restricted session view (`GET /v1/session`, what `whoami` calls).
     let (ok, who, err) = cli(&narrow_key, &["whoami"])?;
     ensure!(ok, "the narrow key reads its session view: {err}");
-    ensure!(!who.contains("kcak_"), "the view never carries a key: {who}");
+    ensure!(
+        !who.contains("kcak_"),
+        "the view never carries a key: {who}"
+    );
     for tool in [GATED, UNGRANTED, "no_such_tool"] {
         let (ok, _, err) = cli(&narrow_key, &["tool-call", "start", "--tool", tool])?;
         ensure!(
@@ -453,7 +456,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     )?;
     ensure!(
         status == 200
-            && pending["state"] == "pending"
+            && pending["status"] == "pending"
             && pending["arguments"].to_string().contains("tc-approved-5"),
         "the parked request as its owner sees it: HTTP {status} {pending}"
     );
@@ -474,7 +477,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         Some(json!({"decision": "approve", "arguments_sha256": pending["arguments_sha256"]})),
     )?;
     ensure!(
-        status == 200 && decided["state"] == "approved",
+        status == 200 && decided["status"] == "approved",
         "decision: HTTP {status} {decided}"
     );
     let done = wait_status(&wide_key, &call_id, &["completed"])?;
@@ -535,7 +538,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // 7. Housekeeping by the caller and the operator's view. No model request was made for any of it.
     let listed = view(&narrow_key, &["tool-call", "list"])?;
     ensure!(
-        listed["items"].as_array().is_some_and(|a| a.len() == 4),
+        listed.as_array().is_some_and(|a| a.len() == 4),
         "the user's four calls: {listed}"
     );
     let (ok, _, err) = cli(&narrow_key, &["tool-call", "delete", &id])?;

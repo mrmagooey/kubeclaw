@@ -252,7 +252,7 @@ async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approv
     let (status, done) = d.decide(&d.bob, id, "approve", &sha).await;
     assert_eq!(status, 200, "{done}");
     assert_eq!(
-        (done["state"].as_str(), done["resolution"].as_str()),
+        (done["status"].as_str(), done["resolution"].as_str()),
         (Some("approved"), Some("delegate"))
     );
     assert_eq!(
@@ -338,7 +338,7 @@ async fn a_delegate_denies_a_foreground_call_and_the_model_hears_the_designated_
     let sha = one["arguments_sha256"].as_str().unwrap().to_string();
     let (status, done) = d.decide(&d.bob, id, "deny", &sha).await;
     assert_eq!(
-        (status, done["state"].as_str(), done["resolution"].as_str()),
+        (status, done["status"].as_str(), done["resolution"].as_str()),
         (200, Some("denied"), Some("delegate")),
         "{done}"
     );
@@ -561,7 +561,7 @@ async fn the_first_decider_wins_in_both_orders() {
     assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
     let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
     assert_eq!(
-        (status, body["code"].as_str(), body["state"].as_str()),
+        (status, body["code"].as_str(), body["status"].as_str()),
         (409, Some("not_pending"), Some("approved")),
         "{body}"
     );
@@ -571,7 +571,7 @@ async fn the_first_decider_wins_in_both_orders() {
     assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
     let (status, body) = decide(&d.w, id, "approve", &sha).await;
     assert_eq!(
-        (status, body["code"].as_str(), body["state"].as_str()),
+        (status, body["code"].as_str(), body["status"].as_str()),
         (409, Some("not_pending"), Some("denied")),
         "{body}"
     );
@@ -655,7 +655,7 @@ async fn a_delegate_approves_and_denies_parked_requests_through_the_store() {
 
         let (status, done) = d.decide(&d.bob, id, decision, &sha).await;
         assert_eq!(
-            (status, done["state"].as_str(), done["resolution"].as_str()),
+            (status, done["status"].as_str(), done["resolution"].as_str()),
             (200, Some(want), Some("delegate")),
             "{done}"
         );
@@ -728,7 +728,7 @@ async fn parked_requests_follow_the_same_checks() {
     assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
     let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
     assert_eq!(
-        (status, body["code"].as_str(), body["state"].as_str()),
+        (status, body["code"].as_str(), body["status"].as_str()),
         (409, Some("not_pending"), Some("approved"))
     );
     // A revoked grant: the decision of a request raised later is the 404.
@@ -964,13 +964,13 @@ async fn an_expired_parked_request_answers_as_the_owner_route_does() {
         (
             owner_status,
             owner_body["code"].as_str(),
-            owner_body["state"].as_str()
+            owner_body["status"].as_str()
         ),
         (409, Some("not_pending"), Some("expired")),
         "{owner_body}"
     );
     assert_eq!(
-        (status, body["code"].as_str(), body["state"].as_str()),
+        (status, body["code"].as_str(), body["status"].as_str()),
         (owner_status, Some("not_pending"), Some("expired")),
         "{body}"
     );
@@ -1005,7 +1005,7 @@ async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() 
     .unwrap();
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
     assert_eq!(
-        (status, body["code"].as_str(), body["state"].as_str()),
+        (status, body["code"].as_str(), body["status"].as_str()),
         (409, Some("not_pending"), Some("pending")),
         "{body}"
     );

@@ -250,7 +250,6 @@ pub const CODES: &[CodeSpec] = &[
         "a name does not match the naming rules",
     ),
     c("invalid_status", 400, "an unknown status"),
-    c("invalid_state", 400, "an unknown approval state"),
     c(
         "invalid_decision",
         400,
@@ -265,11 +264,6 @@ pub const CODES: &[CodeSpec] = &[
         "invalid_idempotency_key",
         400,
         "the `Idempotency-Key` header is not valid",
-    ),
-    c(
-        "invalid_created_after",
-        400,
-        "`created_after` is not an RFC 3339 timestamp",
     ),
     c(
         "invalid_after_id",
@@ -352,10 +346,11 @@ pub const CODES: &[CodeSpec] = &[
     c("invalid_arguments", 400, "`arguments` does not validate for the tool"),
     c("invalid_attachments", 400, "`attachments` is not valid"),
     c("invalid_days", 400, "`days` is outside its range"),
-    c("invalid_deadline_seconds", 400, "`deadline_seconds` is outside its range"),
+    c("invalid_deadline_secs", 400, "`deadline_secs` is outside its range"),
     c("invalid_grantor_qualifies", 400, "the `grantor_qualifies` filter is not a boolean"),
     c("invalid_include_cancelled", 400, "`include_cancelled` is not a boolean"),
     c("invalid_needs_relink", 400, "the `needs_relink` filter is not a boolean"),
+    c("invalid_unowned", 400, "the `unowned` filter is not a boolean"),
     c("invalid_operator", 400, "the `operator` filter is not a boolean"),
     c("invalid_profile", 400, "`profile` is not valid"),
     c("invalid_task", 400, "`task` is not valid"),
@@ -411,6 +406,11 @@ pub const CODES: &[CodeSpec] = &[
         "the target is disabled, erased or pending",
     ),
     c("external_name", 409, "the name is an external pointer"),
+    c(
+        "foreground_run",
+        409,
+        "the run belongs to its turn: cancel the turn instead",
+    ),
     c("grant_exists", 409, "an identical grant exists"),
     c(
         "hold_changed",
@@ -651,7 +651,6 @@ pub const CODES: &[CodeSpec] = &[
     ),
     c("invalid_source", 400, "an unknown usage source"),
     c("invalid_group_by", 400, "an unknown `group_by`"),
-    c("invalid_timestamp", 400, "a timestamp is not RFC 3339"),
     c("invalid_metric", 400, "an unknown budget metric"),
     c("invalid_period", 400, "an unknown budget period"),
     c(

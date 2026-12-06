@@ -50,7 +50,7 @@ async fn a_recorded_surface_is_served_with_both_timestamps() {
     assert_eq!(body["tools"], surface["tools"]);
     for k in ["checked_at", "changed_at"] {
         let ts = body[k].as_str().unwrap_or_else(|| panic!("{k}: {body}"));
-        assert!(ts.ends_with('Z') && ts.len() == 20, "RFC 3339 UTC seconds: {ts}");
+        assert!(ts.ends_with('Z') && ts.len() == 24, "RFC 3339 UTC milliseconds: {ts}");
     }
 }
 

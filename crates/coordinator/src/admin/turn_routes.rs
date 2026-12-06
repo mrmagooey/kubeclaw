@@ -1,37 +1,39 @@
-//! `GET /admin/turns`, `GET /admin/turns/:turn_id` and `DELETE /admin/turns/:turn_id` (G5a,
+//! `GET /admin/turns`, `GET /admin/turns/:turn_id` and `POST /admin/turns/:turn_id/cancel` (G5a,
 //! docs/specs/2026-10-05-v2-turn-control.md §9). Grant kind `admin:turns`; the bootstrap
 //! admin's `admin:*` covers it through the same generic matcher every `admin:<kind>` grant
 //! uses -- no seed code. No escalation guard: a cancel grants nothing (same reasoning as
 //! `schedule_routes.rs`). The list exposes other principals' conversation activity, so it has
 //! its own grant (the `audit_routes.rs` reasoning).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
 
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
+use super::timefmt;
+use super::userref::UserRefs;
+use super::strict::{AdminPath, NoBody, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{Page};
 use super::access::Authed;
 use super::{AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnInfo, TurnState};
 
 
-fn turn_json(t: &TurnInfo, username: Option<&String>) -> serde_json::Value {
+/// The turn object: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued.
+fn turn_json(t: &TurnInfo, users: &UserRefs) -> serde_json::Value {
     serde_json::json!({
-        "turn_id": t.turn_id,
+        "id": t.turn_id,
         "channel_instance": t.key.channel_instance,
         "conversation_ref": t.key.conversation_ref,
-        "user_id": t.principal.0.to_string(),
-        "username": username,
-        "state": match t.state {
+        "user": users.get(t.principal.0),
+        "status": match t.state {
             TurnState::Running => "running",
             TurnState::Queued => "queued",
         },
-        "enqueued_at": t.enqueued_at.to_rfc3339(),
-        "started_at": t.started_at.map(|s| s.to_rfc3339()),
+        "created_at": timefmt::rfc3339(t.enqueued_at),
+        "started_at": timefmt::value(t.started_at),
         "cancelling": t.cancelling,
     })
 }
@@ -64,16 +66,11 @@ pub async fn list_turns_route(
         })?;
         turns.retain(|t| t.principal.0 == id);
     }
-    let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
-    let names: HashMap<uuid::Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
-        .await
-        .map_err(|_| AdminError::internal())?
-        .into_iter()
-        .collect();
+    let users = UserRefs::load(&state.pool, turns.iter().map(|t| t.principal.0).collect()).await?;
     let rows: Vec<(Vec<String>, serde_json::Value)> = turns
         .iter()
         .map(|t| {
-            let json = turn_json(t, names.get(&t.principal.0));
+            let json = turn_json(t, &users);
             // Oldest first; the zero-padded timestamp sorts lexically, the (unique) turn id breaks ties.
             let key = vec![
                 format!("{:020}", t.enqueued_at.timestamp_micros()),
@@ -104,32 +101,37 @@ pub async fn get_turn_route(
         .into_iter()
         .find(|t| t.turn_id == turn_id)
         .ok_or_else(|| AdminError::not_found("no such turn"))?;
-    let username: Option<String> =
-        kubeclaw_store::rbac::username_by_id(&state.pool, turn.principal.0)
-            .await
-            .map_err(|_| AdminError::internal())?;
-    Ok(Json(turn_json(&turn, username.as_ref())))
+    let users = UserRefs::load(&state.pool, vec![turn.principal.0]).await?;
+    Ok(Json(turn_json(&turn, &users)))
 }
 
-/// Cancels a running turn (its token fires; `run_turn`'s cleanup ends it `turn_cancelled` and
-/// writes the audit row naming this operator) or removes a queued one (its waiting task does
-/// the same). 404 for an unknown or already-ending turn.
+/// `POST /admin/turns/:turn_id/cancel`: cancels a running turn (its token fires; `run_turn`'s cleanup ends it `turn_cancelled` and
+/// writes the audit row naming this operator) or removes a queued one (its waiting task does the same). `202` and the turn object
+/// (`cancelling: true`): the turn ends within moments; `200` and the object when a cancellation is already under way. A turn that
+/// is unknown or already ending is `404`: turns are live objects, an ended turn is no longer readable.
 pub async fn cancel_turn_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     AdminPath(turn_id): AdminPath<uuid::Uuid>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<serde_json::Value>, AdminError> {
+    _: NoBody,
+) -> Result<(StatusCode, Json<serde_json::Value>), AdminError> {
     // The coordinator mints turn ids as UUIDs; anything else is a client error and is never
     // looked up.
     let turn_id = turn_id.to_string();
-    let (was, already_cancelling) = match state
+    let mut turn = state
+        .turns
+        .snapshot()
+        .into_iter()
+        .find(|t| t.turn_id == turn_id)
+        .ok_or_else(|| AdminError::not_found("no such turn"))?;
+    let (was, status) = match state
         .turns
         .cancel_turn(&turn_id, Canceller::Admin(principal))
     {
-        TurnCancel::Running => ("running", false),
-        TurnCancel::AlreadyCancelling => ("running", true),
-        TurnCancel::Queued => ("queued", false),
+        TurnCancel::Running => ("running", StatusCode::ACCEPTED),
+        TurnCancel::AlreadyCancelling => ("running", StatusCode::OK),
+        TurnCancel::Queued => ("queued", StatusCode::ACCEPTED),
         TurnCancel::NotFound => {
             return Err(AdminError::not_found("no such turn"))
         }
@@ -138,9 +140,7 @@ pub async fn cancel_turn_route(
         admin = %principal.0, kind = "turn", name = %turn_id, action = "cancel",
         outcome = was, "admin turn cancel"
     );
-    Ok(Json(serde_json::json!({
-        "turn_id": turn_id,
-        "was": was,
-        "already_cancelling": already_cancelling,
-    })))
+    turn.cancelling = true;
+    let users = UserRefs::load_after_effect(&state.pool, vec![turn.principal.0]).await;
+    Ok((status, Json(turn_json(&turn, &users))))
 }

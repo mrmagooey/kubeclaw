@@ -1119,7 +1119,7 @@ kubeclaw-admin registration set --mode approval --allowed-group staff --allowed-
 
 `kubeclaw-admin registration set` sends the full document: any list you omit is cleared (including the gate), and `--pending-max`
 defaults to 1000. `get` first if you only mean to change one field. Reading needs the grant `admin:registration` (read), writing
-needs it with admin. `kubeclaw-admin users list --status pending --created-after 2026-10-27T00:00:00Z` filters the listing (`active`,
+needs it with admin. `kubeclaw-admin users list --status pending --since 2026-10-27T00:00:00Z` filters the listing (`active`,
 `disabled` or `pending`; an RFC 3339 time). As with every subcommand here, the credential goes after the subcommand
 (`users list --token T`).
 
@@ -1149,7 +1149,7 @@ Caveats:
 
 - The gate is not continuous authorisation. Removing someone from the IdP group does not disable their existing account; disable
   it, or use the lifecycle hooks.
-- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--created-after` excludes them. For OIDC
+- `created_at` is NULL for users that pre-date the upgrade (it is not backfilled), and `--since` / `--until` exclude them. For OIDC
   users it is the first sign-in.
 - Before closing registration, create a local break-glass admin (`kubeclaw-admin` local accounts). The PUT caller keeps access
   through their existing identity, and closing never touches existing accounts, but a local account does not depend on the IdP.
@@ -1460,9 +1460,9 @@ independent: widening one never widens the other.
   --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success; like `link-identity` it is escalation-guarded: `403 escalation_refused` unless the caller dominates the linked user's
   grants). `unlink-identity` requires the `channel:<instance-id>` provider form, as `link-identity` does; `identity get` reads whatever provider it is given
   (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
-- **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
+- **Key changes:** `kubeclaw-admin identity list --needs-relink [--channel-instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
-  `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
+  `kubeclaw-admin identity clear-relink --channel-instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
   device may really have been recycled; clear only after you have confirmed with the user out of band.
   Omitting `--native-identity` clears the whole instance (one audit row, with the count).
@@ -2527,9 +2527,9 @@ Finished outbox rows, orphaned blobs, notices, dedupe rows and decided approvals
 **Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
 conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
-`kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
+`kubeclaw-admin conversation ls --unowned` (add `--channel-instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>` (not together with `--unowned`), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--user <username>` (not together with `--unowned`; an unknown username is an error), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
 `admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
@@ -4170,20 +4170,20 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 ```bash
 kubeclaw-admin turn list                  # running and queued turns, oldest first
 kubeclaw-admin turn get <turn-id>         # one turn (GET /admin/turns/:turn_id)
-kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
+kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admin/turns/:turn_id/cancel)
 ```
 
-- `list` (optionally `--user <username>`) and `get <turn-id>` show `turn_id`, channel instance, conversation, `user_id` and `username`, `state`
-  (`running` or `queued`), `enqueued_at`, `started_at` and `cancelling`.
+- `list` (optionally `--user <username>`) and `get <turn-id>` show `id` (the turn id), channel instance, conversation, `user` (a user reference), `status`
+  (`running` or `queued`), `created_at` (when it was enqueued), `started_at` and `cancelling`.
 - `cancel` stops a running turn (its channel receives `turn_cancelled`, its tool Jobs are deleted, the
-  conversation history is closed so the next turn works) or removes a queued one. A second cancel of a
-  turn that is already stopping answers `already_cancelling: true`; an unknown id is `not found`. It
+  conversation history is closed so the next turn works) or removes a queued one. The answer is the turn with `cancelling: true` (`202`; `200`
+  when a cancel is already under way); an unknown id is `not found`. It
   writes an audit row (`resource turn:<id>`, `verb admin`) and logs `admin turn cancel` naming the operator.
   **This is the recovery for a stuck conversation**, and the only way to cancel on a channel whose
   verification scheme does not cover the CANCEL control (`matrix_event`, `signed_webhook`; `oidc_jwt` honours CANCEL after full verification, owner-scoped).
-  The route is `DELETE /admin/turns/<turn-id>`: a turn that is already past the point a cancel can win
+  The route is `POST /admin/turns/<turn-id>/cancel` (it replaced a `DELETE` that meant cancel): a turn that is already past the point a cancel can win
   (it is ending) or an unknown id answers `404` (a repeated cancel of a turn that is already stopping
-  answers `already_cancelling: true`, not 404); an id that is not a UUID answers `400`.
+  answers `200` with `cancelling: true`, not 404); an id that is not a UUID answers `400`.
 - **Turn logging (#71).** At the default level the coordinator logs two `info` lines per turn: `turn started`
   (`turn_id`, `instance_id`, `principal_id`) and `turn finished` (the same fields plus `outcome` =
   `completed`, `failed`, `cancelled` or `refused`, and `duration_ms`). `principal_id` is the user's UUID; the
@@ -4372,7 +4372,7 @@ capability can make LLM calls as the original user. Migration `0029_background_t
 ```bash
 kubeclaw-admin task list [--user <username>] [--status running|completed|failed|cancelled|timed_out] [--limit N]
 kubeclaw-admin task get <task-id>      # includes the raw result while it is retained
-kubeclaw-admin task cancel <task-id>   # idempotent
+kubeclaw-admin task cancel <task-id>   # idempotent: POST /admin/tasks/:id/cancel answers the task
 ```
 
   `list` shows, per task, the capability, the user, the conversation, `status`, `delivery` (`none`, `pending`,
@@ -4969,7 +4969,7 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a m
 ```bash
 # a profile; put needs admin on admin:agent_profiles (at most 20 profiles exist)
 kubeclaw-admin agent-profile put scout --file /tmp/scout.json
-# {"description": "Fetches and summarises pages", "system_prompt": "...", "tools": ["http_get"], "max_iterations": 10, "timeout_seconds": 300}
+# {"description": "Fetches and summarises pages", "system_prompt": "...", "tools": ["http_get"], "max_iterations": 10, "timeout_secs": 300}
 
 # read and remove them (admin:agent_profiles, read for the first two)
 kubeclaw-admin agent-profile list             # every profile, as a JSON array
@@ -4988,7 +4988,7 @@ kubeclaw-admin binding create --role subagents --subject-kind channel_instance -
 
 The user and the channel must both hold the grants; the channel side is its ceiling (see "Per-instance ceiling role" for channels that cannot prove who the sender is).
 
-A tool is offered only when the user holds at least one `agent:<name>` whose profile allows that tool's mode (`modes`). An unknown profile, an unpermitted one and one whose `model` is no longer allowed all give the model the same refusal, `agent profile not available`. `model` is `null` (the coordinator's model) or the coordinator model or one of `KUBECLAW_GATEWAY_ALLOWED_MODELS`, and is re-checked when a run starts: a profile whose model has since been removed from the allow-list is not offered and gives the same `agent profile not available` refusal (with a coordinator WARN). `modes` (`foreground`, `background` or `both`, default `both`) decides which tool offers the profile. Profile fields and defaults: `max_iterations` 10 (1 to 25), `timeout_seconds` 300 (10 to 600; foreground bound), `default_deadline_seconds` 3600 (30 to 86400; background default), `modes` `both`, `thinking_budget_tokens` `null` (inherit `KUBECLAW_THINKING_BUDGET_TOKENS`; `0` off; see "Operating thinking" before enabling the deployment budget); each `tools` item is `"*"`, an exact model-visible tool name or `<capability>__*`, at most 128 items, and the run is offered the profile's list intersected with the tools the user can call, minus every built-in, approval-gated tool, background tool and egress-gated tool. A run's profile is snapshotted when the call is admitted, so editing or deleting a profile does not change a running run; a background result is re-authorized at delivery (`agent:<profile>` and `tool:kubeclaw/start_agent`) and dropped like any unauthorized task result if a grant was revoked.
+A tool is offered only when the user holds at least one `agent:<name>` whose profile allows that tool's mode (`modes`). An unknown profile, an unpermitted one and one whose `model` is no longer allowed all give the model the same refusal, `agent profile not available`. `model` is `null` (the coordinator's model) or the coordinator model or one of `KUBECLAW_GATEWAY_ALLOWED_MODELS`, and is re-checked when a run starts: a profile whose model has since been removed from the allow-list is not offered and gives the same `agent profile not available` refusal (with a coordinator WARN). `modes` (`foreground`, `background` or `both`, default `both`) decides which tool offers the profile. Profile fields and defaults: `max_iterations` 10 (1 to 25), `timeout_secs` 300 (10 to 600; foreground bound), `default_deadline_secs` 3600 (30 to 86400; background default), `modes` `both`, `thinking_budget_tokens` `null` (inherit `KUBECLAW_THINKING_BUDGET_TOKENS`; `0` off; see "Operating thinking" before enabling the deployment budget); each `tools` item is `"*"`, an exact model-visible tool name or `<capability>__*`, at most 128 items, and the run is offered the profile's list intersected with the tools the user can call, minus every built-in, approval-gated tool, background tool and egress-gated tool. A run's profile is snapshotted when the call is admitted, so editing or deleting a profile does not change a running run; a background result is re-authorized at delivery (`agent:<profile>` and `tool:kubeclaw/start_agent`) and dropped like any unauthorized task result if a grant was revoked.
 
 **Settings.** `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`: runs a turn may start, both tools together), `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`: the clamp on `deadline_seconds`) and `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`: pending plus running background runs of all users; the refusal text is `too many subagents are running; try later` and it still spends a `task_create` token). `KUBECLAW_TURN_TOOL_CONCURRENCY` also bounds how many foreground runs of one turn run at once, and the parallel-safe inner calls of a run (foreground runs share the parent turn's limit; each background run has its own inner-call limit equal to `KUBECLAW_TURN_TOOL_CONCURRENCY`, so the worst case is `KUBECLAW_AGENT_MAX_BACKGROUND` times that many concurrent inner executions). `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3, `0..=10`) bounds a chain of follow-up turns that keep calling `kubeclaw/start_agent`: inbound and scheduled turns are depth 0, a follow-up is 1 plus the deepest task it delivers, and a start from a deeper turn is refused with `subagent chain limit reached` before the slot and the quota are touched (risk 305). `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens` list, empty by default) gives a run its profile model's window, and applies only to a profile that names its `model`; a profile without one uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`, like the parent turn, and startup refuses an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`. List every profile `model` whose window differs from the fallback. The environment variable reference lists all of them.
 
@@ -5002,9 +5002,9 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 **Lease heartbeats and foreground runs.** Every coordinator process renews the leases of the runs it drives on a heartbeat (a third of the lease), and only of runs that are live in that process: a background row whose run has left the process (for example a run that stopped itself, below) is not renewed, lapses and is recovered. A background run whose heartbeats keep failing stops itself before its lease lapses and writes NOTHING (like a graceful shutdown): its row stays `running` with its transcript, and lease recovery then decides, as for any lapsed row: it requeues and resumes the run when it is eligible, else fails the row and completes the task with `coordinator_restarted`. A FOREGROUND run cannot be stopped that way (it runs inside its parent turn), so when heartbeats keep failing for longer than the lease a peer can recover its row as `failed` while the run is still running in its turn; the run's own later writes are fenced and change nothing, and the turn still receives its report. Watch for the warning `the agent run lease heartbeat failed` and fix the database connection.
 
-**Agent runs API commands.** A user (not an operator) starts and follows runs through the external API with their own session token or API key: `kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin run list [--status <s>] [--profile <p>] [--cursor <c>]`, `kubeclaw-admin run get <id> [--wait <0-25>]`, `kubeclaw-admin run wait <id> [--timeout <seconds>]` (exit 0 for `completed`, 1 for any other end or the timeout), `kubeclaw-admin run cancel <id>` and `kubeclaw-admin run delete <id>`. Each prints the JSON view of the run (`ADMIN-API.md` "Agent runs API"). The existing `agent-run` commands below are the operator's view and are unchanged.
+**Agent runs API commands.** A user (not an operator) starts and follows runs through the external API with their own session token or API key: `kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-secs <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin run list [--status <s>] [--profile <p>]`, `kubeclaw-admin run get <id> [--wait <0-25>]`, `kubeclaw-admin run wait <id> [--timeout <seconds>]` (exit 0 for `completed`, 1 for any other end or the timeout), `kubeclaw-admin run cancel <id>` and `kubeclaw-admin run delete <id>`. Each prints the JSON view of the run (`ADMIN-API.md` "Agent runs API"). The existing `agent-run` commands below are the operator's view and are unchanged.
 
-**Observing runs.** `kubeclaw-admin agent-run list [--principal <name>] [--conversation <id>] [--status <s>] [--profile <p>]` and `agent-run get <id>` (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. No API or admin route reads a run's transcript: a background run stores it while it runs (see "Run transcripts, resume and compaction") and deletes it when the run ends, and `agent-run get` shows only the counts `resume_count` and `compactions`. Erasing a user deletes the user's runs and their transcripts, and deleting a conversation deletes its runs and transcripts.
+**Observing runs.** `kubeclaw-admin agent-run list [--user <name>] [--conversation <id>] [--status <s>] [--profile <p>]` `agent-run get <id>` and `kubeclaw-admin agent-run cancel <id>` (`POST /admin/agent-runs/:id/cancel`, the operator's cancel of a run; idempotent; grant `admin admin:agent_runs`) (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. No API or admin route reads a run's transcript: a background run stores it while it runs (see "Run transcripts, resume and compaction") and deletes it when the run ends, and `agent-run get` shows only the counts `resume_count` and `compactions`. Erasing a user deletes the user's runs and their transcripts, and deleting a conversation deletes its runs and transcripts.
 
 **Metrics.** The `kubeclaw_agent_*` counters are served by the opt-in metrics listener; see "Metrics" above for the families, enabling the component and the scrape trust boundary. A background run stopped from outside by its watcher (`cancel_task`, its deadline, conversation deletion, the principal disabled) records the usage it had accumulated, on its row and in these metrics.
 
@@ -5043,7 +5043,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **Expiry and the cap.** `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` (default 3600, `60..=86400`) is how long a parked request stays pending; it never outlives the task's deadline. An expired request gives the run the expiry text and requeues it. A BACKGROUND run may park at most 10 times (`approvals` on the row counts parks); the next is refused ("This run has asked for approval too many times."). The cap does not apply to a foreground run, whose waits are bounded by its deadline. A waiting run still counts as a running task for the per-user task limit.
 - **Restart.** Parked requests are durable and are excluded from the startup sweep (`parked = true` rows only; a foreground in-run request is registry-backed and is swept as before). A waiting run is never leased, claimed or recovered. After a restart the request is listed again (the snapshot is the stored rows) and a decision resumes the run.
 - **Still ONE coordinator replica (D7).** SSE `created` and `resolved` for parked rows are emitted by the process that parks or decides, so with a second replica a watcher could miss them (risk 331). Listing and deciding read the stored rows.
-- **Content at rest.** The arguments of a parked call are stored on the run (`parked_call`) until it is decided, expired or the run ends, then deleted; they are served only to the owner while pending (risk 328). The admin run view (`GET /admin/agent-runs/:id`, `kubeclaw-admin agent-run get`) shows `status`, the `approvals` count (parks), `approval_reachable` and `pending_approval_id` (the approval a `waiting` run is parked on, else null), never the call or its arguments.
+- **Content at rest.** The arguments of a parked call are stored on the run (`parked_call`) until it is decided, expired or the run ends, then deleted; they are served only to the owner while pending (risk 328). The admin run view (`GET /admin/agent-runs/:id`, `kubeclaw-admin agent-run get`) shows `status`, `approvals` (whether the run may park on approvals), `approval_count` (how many times it parked), `kind`, `terminal` and `pending_approval_id` (the approval a `waiting` run is parked on, else null), never the call or its arguments.
 - **Files before a park are not delivered.** A run that parks and later ends keeps no files or rich links it produced before the park: a run's files and links are delivered only when it ends `completed`, and the run outcome of a park (and of any non-completed end) drops them (risk 332). Ask for them again after the approval, or have the run produce them in its final step.
 - **Audit.** A parked request's decision writes an `authz_audit` row (`via` `api` for the owner, `admin:<operator id>` for an operator deny, `agent_run_id` set); its expiry, an orphan cancel, the end of its task and an erase write a `deny` row with reason `expired` or `cancelled`, `via` `channel:<instance>`, in the same transaction.
 - **Metric.** `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` (`approved`, `denied`, `expired`, `cancelled`, `refused`).
@@ -5073,7 +5073,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 **Runs started by a capability.** Migration `0075_agent_gateway.sql` adds `agent_run.started_by` (`model` or `capability`, default `model`) and `started_via` (`capability:<name>` or null). A capability whose manifest lists a profile in `uses.agents` can start a synchronous run of it during a live turn through `POST /v1/agent-runs` (capability author guide 5q; spec `docs/specs/2026-11-23-v2-gateway-agent-runs.md`). It needs the same grants as the model path, `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` for the user under the channel ceiling, and shares the turn's `KUBECLAW_AGENT_MAX_PER_TURN` slots and the `agent_run` quota with model-started runs. What to know when operating it:
 
 - **Review the profile's tools first.** A capability listed in `uses.agents` can drive that profile's whole tool set (what the user may call, narrowed by the profile) with task text of its own, as the user. Its own `uses` do not bound the run. Treat listing a profile as granting the capability those tools, and review the profile before you register the manifest (risk 312). A guard capability may be listed too and then starts runs from a parent-turn hook.
-- **About 110 seconds at most.** A run's deadline is the smaller of the profile's `timeout_seconds` and the delegation's remaining life minus 15 seconds; with today's 125 second per-call tokens that is about 110 seconds however high the profile's timeout is. A token with less than 10 seconds left is refused. Long work still goes through `kubeclaw/start_agent`.
+- **About 110 seconds at most.** A run's deadline is the smaller of the profile's `timeout_secs` and the delegation's remaining life minus 15 seconds; with today's 125 second per-call tokens that is about 110 seconds however high the profile's timeout is. A token with less than 10 seconds left is refused. Long work still goes through `kubeclaw/start_agent`.
 - **Permit pool.** The endpoint has its own pool of 8 requests in flight, at most 4 per capability (a full pool is `429 concurrency_cap`, not audited, as for every gateway concurrency limit). Two capabilities can fill all 8 permits and starve others until their runs end; a run holds its permit for its whole length (risk 313). There is no setting.
 - **Files are dropped.** A capability-started run does not deliver files to the user.
 - **Result preview.** `agent_run.result_preview` holds the report text the capability received; no parent guard has run over it (risk 315). The capability's own tool result is guarded by the parent turn as usual.
@@ -5090,7 +5090,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **`KUBECLAW_AGENT_MAX_RUN_DEPTH`** (default `1`, `0..=1`, digits only): a run started by a turn has depth 0 and a child has its parent's depth plus 1. A run is offered `run_agent` only while its own depth is below the maximum, so at the default one level exists (a child cannot nest again) and `0` turns nesting off (a lower value narrows a background run at its next resume). A start above the maximum is refused with `subagent runs cannot be nested this deep`.
 - **Identity and tools.** A child takes its parent's identity (principal, channel, conversation). Its tools are the parent run's effective tools intersected with the child profile's `tools`, so a child never gets a tool, a gated tool or `start_agent` its parent run lacks, and a child at the maximum depth has no `run_agent`.
 - **Slots.** A child takes an agent slot of the same live turn (`KUBECLAW_AGENT_MAX_PER_TURN`, shared by every level: the 9th run of a turn is refused `subagent limit reached for this turn` at the default, so a run started by the turn can start at most 7 children) and one `agent_run` quota token. A BACKGROUND parent has its own live turn and its own slots, so the worst case is the number of running background runs (`KUBECLAW_AGENT_MAX_BACKGROUND`, 50) times `KUBECLAW_AGENT_MAX_PER_TURN` children at depth 1 (risk 334). A `run_agent` call holds no inner-call permit while its child runs (no deadlock); the child's own calls do, so `KUBECLAW_TURN_TOOL_CONCURRENCY` still caps concurrent inner tool calls per turn.
-- **Deadline.** A child's deadline is the earlier of its own profile `timeout_seconds` and its parent run's deadline; cancelling or timing out the parent ends the child `cancelled`. A child is never persisted or resumed: after a crash it fails like any foreground run, and a background parent's in-flight `run_agent` call is closed with the "may or may not have completed" text on resume.
+- **Deadline.** A child's deadline is the earlier of its own profile `timeout_secs` and its parent run's deadline; cancelling or timing out the parent ends the child `cancelled`. A child is never persisted or resumed: after a crash it fails like any foreground run, and a background parent's in-flight `run_agent` call is closed with the "may or may not have completed" text on resume.
 - **Approvals in nested runs.** A child of a foreground run whose root turn has a user (an inbound turn no capability started) waits on the root turn's approval gate like its parent, through the turn's ordinary prompt. A child of a BACKGROUND run has no user and cannot park, so it gets no approval-gated tools and a guard `ask` is refused `no_user`, stricter than its parent (risk 335).
 - **Lineage.** `GET /admin/agent-runs/:id` and `kubeclaw-admin agent-run get <id>` show `run_depth` and `parent_run_id` (null for a run started by a turn, set null if the parent row is deleted); `parent_turn_id` and `parent_tool_use_id` are as for any run. Hooks, guards, approval labels and `authz_audit.agent_run_id` name the INNERMOST run only; walk `parent_run_id` for the chain (risk 337).
 
@@ -5159,7 +5159,7 @@ Spec: `docs/specs/2026-12-05-v2-tool-call-api.md`; routes: `docs/ADMIN-API.md`, 
 
 **Tool-call keys.** `kubeclaw-admin api-key create --username <user> --name <label> --tool <name> [--tool <name>...]` makes a key that works only on `/v1/tool-calls` and starts calls only for the named tools (1 to 64). Give an external client such a key instead of an ordinary one: an ordinary key is the whole user on every route that accepts keys. The scope narrows and never grants, cannot be combined with `--approvals`, and is shown as `tools` by `api-key list`. To limit one client to one set of tools without a scope, give it its own user.
 
-**Commands.** `kubeclaw-admin tool-call start --tool <name> [--arguments '<json object>'] [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin tool-call list [--status <s>] [--cursor <c>]`, `kubeclaw-admin tool-call get <id> [--wait <0-25>]`, `kubeclaw-admin tool-call cancel <id>`, `kubeclaw-admin tool-call delete <id>`; each takes `--token` or `--api-key`.
+**Commands.** `kubeclaw-admin tool-call start --tool <name> [--arguments '<json object>'] [--deadline-secs <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin tool-call list [--status <s>]`, `kubeclaw-admin tool-call get <id> [--wait <0-25>]`, `kubeclaw-admin tool-call cancel <id>`, `kubeclaw-admin tool-call delete <id>`; each takes `--token` or `--api-key`.
 
 **Limits.** `tool` and `arguments` together are at most 16000 characters; a result longer than about 15000 characters of JSON is cut and marked `truncated`. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, is picked up by the agent pass like a run (so it starts within the task tick, not instantly), and appears to operators under `kubeclaw-admin agent-run list --profile kubeclaw-tool-call`.
 
@@ -5716,7 +5716,7 @@ Every admin resource has an item URL that answers `GET` (the same body a list ro
 
 | Resource | Key (the field a row carries) | Item URL |
 |---|---|---|
-| user | `username` (`user_id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
+| user | `username` (`id` is the UUID) | `/admin/users/:username` (`/password`, `/disable`, `/enable` below it) |
 | group | `name` | `/admin/groups/:name` (members: `/admin/groups/:name/members[/:username]`) |
 | role | `name` | `/admin/roles/:name` |
 | binding | `role` + `subject_kind` + `subject` (no id of its own) | `/admin/bindings/:role/:subject_kind/:subject` |
@@ -5732,12 +5732,12 @@ Every admin resource has an item URL that answers `GET` (the same body a list ro
 | channel instance | `id` | `/admin/channel-instances/:id` |
 
 Per-user secrets have no admin item URL: a user's keys belong to that user, and the admin sees only a count per owner in
-`GET /admin/secrets` (`"kind": "per_user"`, with `user_id` and `username`). A user binding's `subject` is the **username** (a list row
-also carries `user_id`), so a row's `subject` feeds straight back into the item path.
+`GET /admin/secrets` (`"kind": "per_user"`, with `user`, a user reference). A user binding's `subject` is the **username** (a list row
+also carries `user`, the bound user as a reference), so a row's `subject` feeds straight back into the item path.
 
 One vocabulary for people: every filter is `user=<username>` (`/admin/tasks`, `/schedules`, `/turns`, `/audit/authz`, `/services`; an unknown
-username is a 404 with `"field": "user"`), and every row that names a person carries `user_id` (the UUID) and `username`. The older
-`principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answered `user_id` and `username` (it is now `GET /v1/session`, which says more).
+username is a 404 with `"field": "user"`), and every object that names a person carries a user reference `{id, username, integration}` under a role key (`user`, `decided_by`, `cancelled_by`, ...; `null` when there is none, `{id, username: null, integration: false}` when the user row is gone). The older
+`user_id`, `principal`, `owner` and `owner_id` fields and the `principal`/`owner` filters were removed. `GET /admin/whoami` answered `user_id` and `username` (it is now `GET /v1/session`, which says more).
 
 Mutations answer with the stored resource (200 or 201): `POST /admin/users` the user, `POST /admin/users/:username/password`, `/disable` and `/enable`
 the user (never the password), `POST /admin/groups` the group, `PUT /admin/groups/:name/members/:username` the member, `PUT /admin/roles/:name`

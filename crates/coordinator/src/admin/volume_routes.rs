@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::manifest_error::name_mismatch;
 use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
-use super::pagination::{ts_id_key, Page};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{require_admin_grant, AdminState};
 
@@ -450,7 +450,11 @@ pub async fn delete_volume_route(
             tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such volume class")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/volumes/:name", &name);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(ClassDeleteError::Referenced(by)) => Err(AdminError::conflict(
             "volume_in_use",
             format!("the class is named by {}; remove it from their volumes first", by.join(", ")),
@@ -542,14 +546,14 @@ pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed,
                 "volume_id": p.volume_id,
                 "class": p.class,
                 "size": p.size,
-                "created_at": p.created,
-                "age_seconds": (now - p.created).num_seconds().max(0),
+                "created_at": super::timefmt::rfc3339(p.created),
+                "age_secs": (now - p.created).num_seconds().max(0),
             })
         })
         .collect();
     Ok(Json(json!({
         "held": hold.is_some(),
-        "restored_at": hold.as_ref().map(|h| h.restored_at),
+        "restored_at": super::timefmt::value(hold.as_ref().map(|h| h.restored_at)),
         "dump": hold.as_ref().and_then(|h| h.dump.clone()),
         "orphans": items,
         "names_sha256": names_sha256(&names),
@@ -631,27 +635,31 @@ pub struct InstanceView {
     id: Uuid,
     class: String,
     scope: String,
-    principal: Uuid,
+    /// The user the instance belongs to, as a user reference.
+    user: serde_json::Value,
     conversation_id: Option<Uuid>,
     pvc_name: String,
     size_mib: i32,
-    state: String,
+    /// `ready`, `busy` or `erasing`.
+    status: String,
     stop_reason: Option<String>,
+    #[serde(serialize_with = "super::timefmt::ser::dt")]
     created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(serialize_with = "super::timefmt::ser::dt")]
     last_used_at: chrono::DateTime<chrono::Utc>,
 }
 
-impl From<VolumeRow> for InstanceView {
-    fn from(r: VolumeRow) -> Self {
+impl InstanceView {
+    fn new(r: VolumeRow, users: &super::userref::UserRefs) -> Self {
         Self {
             id: r.id,
             class: r.class,
             scope: r.scope,
-            principal: r.principal,
+            user: users.get(r.principal),
             conversation_id: r.conversation_id,
             pvc_name: r.pvc_name,
             size_mib: r.size_mib,
-            state: r.state,
+            status: r.state,
             stop_reason: r.stop_reason,
             created_at: r.created_at,
             last_used_at: r.last_used_at,
@@ -674,13 +682,13 @@ pub async fn list_instances_route(
 ) -> Result<Json<Page<InstanceView>>, AdminError> {
     let page = q.page().resolve()?;
     require_class(&state, &name).await?;
-    let rows = volume::instances(&state.pool, &name)
+    let after = parse_ts_id(&page.after)?;
+    let rows = volume::instances_page(&state.pool, &name, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?;
-    let items: Vec<InstanceView> = rows.into_iter().map(InstanceView::from).collect();
-    Ok(Json(Page::from_all(items, &page, |v| {
-        ts_id_key(v.created_at, v.id)
-    })))
+    let users = super::userref::UserRefs::load(&state.pool, rows.iter().map(|r| r.principal).collect()).await?;
+    let items: Vec<InstanceView> = rows.into_iter().map(|r| InstanceView::new(r, &users)).collect();
+    Ok(Json(Page::from_probe(items, page.limit, |v| ts_id_key(v.created_at, v.id))))
 }
 
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
@@ -689,13 +697,13 @@ pub async fn delete_instances_route(
     Authed { principal, .. }: Authed,
     AdminPath(name): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<serde_json::Value>, AdminError> {
+) -> Result<StatusCode, AdminError> {
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
         .map_err(|_| AdminError::internal())?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete_instances", marked = rows.len(), "admin volume instances erase");
-    Ok(Json(json!({ "erasing": rows.len() })))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /admin/volumes/:name/instances/:id`: one instance -> `erasing` (`operator`); idempotent (an already erasing row is 204).
@@ -709,7 +717,8 @@ pub async fn delete_instance_route(
         .await
         .map_err(|_| AdminError::internal())?;
     let Some(row) = row.filter(|r| r.class == name) else {
-        return Err(AdminError::not_found("no such instance"));
+        // An instance that is gone (erased by the sweep) or never was: `204`, the repeat of a delete.
+        return Ok(StatusCode::NO_CONTENT);
     };
     volume::mark_erasing(&state.pool, row.id, "operator")
         .await

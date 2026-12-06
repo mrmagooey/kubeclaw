@@ -86,6 +86,8 @@ pub struct EntryInfo {
     pub run: Option<RunLabel>,
     pub owner: PrincipalId,
     pub owner_name: Option<String>,
+    /// The owner's `integration` flag (for the `user` reference of the summary).
+    pub owner_integration: bool,
     pub conversation_id: Uuid,
     pub channel_instance: String,
     pub conversation_ref: String,
@@ -105,6 +107,8 @@ pub struct EntryMeta {
     pub run: Option<RunLabel>,
     pub owner: PrincipalId,
     pub owner_name: Option<String>,
+    /// The owner's `integration` flag (for the `user` reference of the summary).
+    pub owner_integration: bool,
     pub conversation_id: Uuid,
     pub channel_instance: String,
     pub conversation_ref: String,
@@ -125,6 +129,7 @@ impl From<EntryInfo> for EntryMeta {
             run: i.run,
             owner: i.owner,
             owner_name: i.owner_name,
+            owner_integration: i.owner_integration,
             conversation_id: i.conversation_id,
             channel_instance: i.channel_instance,
             conversation_ref: i.conversation_ref,
@@ -274,6 +279,7 @@ impl Entry {
             conversation_ref: m.conversation_ref.clone(),
             conversation_kind: m.conversation_kind,
             owner: m.owner_name.clone(),
+            owner_integration: m.owner_integration,
             owner_id: m.owner.0,
             model: m.model.clone(),
             ended: self.ended.is_some(),
@@ -1010,11 +1016,12 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
             ConversationKind::Unknown
         }
     };
-    let owner_name = match kubeclaw_store::rbac::username_by_id(&deps.pool, ctx.principal.0).await {
-        Ok(name) => name,
+    let (owner_name, owner_integration) = match kubeclaw_store::rbac::username_and_integration(&deps.pool, ctx.principal.0).await {
+        Ok(Some((name, integration))) => (Some(name), integration),
+        Ok(None) => (None, false),
         Err(error) => {
             tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the owner's username for the activity entry failed");
-            None
+            (None, false)
         }
     };
     // Fail closed: if the instance's output settings cannot be read, neither detail nor members is allowed.
@@ -1043,6 +1050,7 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
         run: None,
         owner: ctx.principal,
         owner_name,
+        owner_integration,
         conversation_id: ctx.conversation.0,
         channel_instance: ctx.channel_instance.clone(),
         conversation_ref: ctx.conversation_ref.clone(),
@@ -1159,6 +1167,7 @@ fn test_info(
         run: None,
         owner,
         owner_name: Some("alice".into()),
+        owner_integration: false,
         conversation_id: conversation,
         channel_instance: "inst".into(),
         conversation_ref: "ref".into(),

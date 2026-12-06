@@ -72,12 +72,12 @@ async fn put_creates_then_updates_with_201_then_200() {
     assert_eq!(st, 201, "{v}");
     assert_eq!(v["name"], "researcher");
     assert_eq!(v["max_iterations"], 10);
-    assert_eq!(v["timeout_seconds"], 300);
-    assert_eq!(v["default_deadline_seconds"], 3600);
+    assert_eq!(v["timeout_secs"], 300);
+    assert_eq!(v["default_deadline_secs"], 3600);
     assert_eq!(v["modes"], "both");
     assert_eq!(v["model"], Value::Null);
     assert_eq!(v["max_output_tokens"], Value::Null);
-    assert!(v.get("warnings").is_none(), "no warnings key when empty: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "no warnings key when empty: {v}");
 
     let mut upd = profile();
     upd["description"] = json!("Looks things up, twice");
@@ -92,7 +92,8 @@ async fn put_creates_then_updates_with_201_then_200() {
     assert_eq!((got["max_iterations"].clone(), got["max_output_tokens"].clone(), got["modes"].clone()), (json!(3), json!(1000), json!("foreground")));
     assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 204);
     assert_eq!(get_json(&a, "/admin/agent-profiles/researcher").await.0, 404);
-    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 404);
+    // Repeating a delete (or deleting a name that never existed) is 204 too.
+    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 204);
 }
 
 #[tokio::test]
@@ -102,7 +103,7 @@ async fn put_accepts_the_run_agent_opt_in_and_refuses_start_agent() {
     body["tools"] = json!(["kubeclaw/run_agent"]);
     let (st, v) = put_profile(&a, "nester", &body).await;
     assert_eq!(st, 201, "{v}");
-    assert!(v.get("warnings").is_none(), "no unmatched-tool warning for run_agent: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "no unmatched-tool warning for run_agent: {v}");
     body["tools"] = json!(["kubeclaw/start_agent"]);
     let (st, v) = put_profile(&a, "starter", &body).await;
     assert_eq!((st, v["field"].as_str()), (400, Some("tools")), "{v}");
@@ -178,10 +179,10 @@ async fn put_refuses_bad_fields_by_name() {
         ("p", "max_iterations", with("max_iterations", json!("3"))),
         ("p", "max_output_tokens", with("max_output_tokens", json!(0))),
         ("p", "max_output_tokens", with("max_output_tokens", json!(4097))),
-        ("p", "timeout_seconds", with("timeout_seconds", json!(9))),
-        ("p", "timeout_seconds", with("timeout_seconds", json!(601))),
-        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(29))),
-        ("p", "default_deadline_seconds", with("default_deadline_seconds", json!(86401))),
+        ("p", "timeout_secs", with("timeout_secs", json!(9))),
+        ("p", "timeout_secs", with("timeout_secs", json!(601))),
+        ("p", "default_deadline_secs", with("default_deadline_secs", json!(29))),
+        ("p", "default_deadline_secs", with("default_deadline_secs", json!(86401))),
         ("p", "modes", with("modes", json!("sometimes"))),
         ("p", "model", with("model", json!(5))),
         ("p", "name", with("name", json!("other"))),
@@ -207,12 +208,12 @@ async fn put_refuses_bad_fields_by_name() {
     assert_eq!(put_profile(&a, "mixed", &mixed).await.0, 201, "model-visible names are [A-Za-z0-9_-]");
     let edge = json!({
         "description": long(300), "system_prompt": long(32000), "tools": (0..127).map(|i| format!("t{i}")).chain([long(128)]).collect::<Vec<_>>(),
-        "max_iterations": 25, "max_output_tokens": 4096, "timeout_seconds": 600, "default_deadline_seconds": 86400, "modes": "background",
+        "max_iterations": 25, "max_output_tokens": 4096, "timeout_secs": 600, "default_deadline_secs": 86400, "modes": "background",
     });
     assert_eq!(put_profile(&a, "edge", &edge).await.0, 201);
     assert_eq!(put_profile(&a, &"n".repeat(61), &profile()).await.0, 201);
     let lows = json!({"description": "d", "system_prompt": "s", "tools": [], "max_iterations": 1, "max_output_tokens": 1,
-        "timeout_seconds": 10, "default_deadline_seconds": 30});
+        "timeout_secs": 10, "default_deadline_secs": 30});
     assert_eq!(put_profile(&a, "lows", &lows).await.0, 201);
     let (_, list) = get_json(&a, "/admin/agent-profiles").await;
     assert_eq!(list["items"].as_array().unwrap().len(), 5, "general + the four accepted: {list}");
@@ -383,19 +384,19 @@ async fn runs_list_filters_and_paginates() {
     assert_eq!(get_json(&a, "/admin/agent-runs?limit=0").await.0, 400);
 
     // Each filter alone, and combined.
-    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?principal=bob").await.1), vec![s(r3)]);
+    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?user=bob").await.1), vec![s(r3)]);
     assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?conversation={c2}")).await.1), vec![s(r3)]);
     assert_eq!(ids(&get_json(&a, "/admin/agent-runs?status=failed").await.1), vec![s(r4)]);
     assert_eq!(ids(&get_json(&a, "/admin/agent-runs?profile=other").await.1), vec![s(r2)]);
-    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?principal=alice&conversation={c1}&status=running&profile=general")).await.1), vec![s(r1)]);
-    assert_eq!(get_json(&a, "/admin/agent-runs?principal=nobody").await.0, 404);
+    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?user=alice&conversation={c1}&status=running&profile=general")).await.1), vec![s(r1)]);
+    assert_eq!(get_json(&a, "/admin/agent-runs?user=nobody").await.0, 404);
     assert_eq!(get_json(&a, "/admin/agent-runs?status=weird").await.0, 400);
     assert_eq!(get_json(&a, "/admin/agent-runs?conversation=nope").await.0, 400);
 
     // One run in full.
     let (st, one) = get_json(&a, &format!("/admin/agent-runs/{r2}")).await;
     assert_eq!(st, 200);
-    assert_eq!(one["task_text"], "do the thing");
+    assert_eq!(one["task"], "do the thing");
     assert_eq!(one["profile_snapshot"]["system_prompt"], "secret prompt");
     assert_eq!(one["effective_tools"], json!(["a"]));
     assert_eq!(one["status"], "running");
@@ -510,7 +511,7 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
     // Inherit: null in the view, no warning when the deployment budget fits.
     let (st, v) = put("p", profile()).await;
     assert_eq!(st, 201);
-    assert!(v["thinking_budget_tokens"].is_null() && v.get("warnings").is_none(), "{v}");
+    assert!(v["thinking_budget_tokens"].is_null() && v["warnings"] == serde_json::json!([]), "{v}");
     // A budget stored and viewed.
     let (st, v) = put("p", with(json!(2048), None)).await;
     assert_eq!((st, v["thinking_budget_tokens"].clone()), (200, json!(2048)), "{v}");
@@ -542,5 +543,5 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
         "{v}"
     );
     let (_, v) = put("small", with(json!(0), Some(4000))).await;
-    assert!(v.get("warnings").is_none(), "an explicit off never warns: {v}");
+    assert!(v["warnings"] == serde_json::json!([]), "an explicit off never warns: {v}");
 }

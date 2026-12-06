@@ -502,7 +502,7 @@ async fn an_unauthenticated_malformed_request_to_a_handler_enforced_route_is_401
     let w = world().await;
     let r = w
         .http
-        .get(format!("http://{}/v1/approvals?state=bogus", w.addr))
+        .get(format!("http://{}/v1/approvals?status=bogus", w.addr))
         .send()
         .await
         .unwrap();

@@ -1,4 +1,4 @@
-//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&instance=<id>]` and
+//! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&channel_instance=<id>]` and
 //! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
@@ -23,22 +23,39 @@ use super::{AdminState};
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListIdentitiesQuery {
     needs_relink: Option<bool>,
-    instance: Option<String>,
+    channel_instance: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 strict_page!(ListIdentitiesQuery);
 
-/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `instance=<id>` are optional
+/// One identity link as the admin API shows it: the store entry with its user as a reference (`user`), not `user_id` + `username`.
+pub(crate) fn identity_json(e: &RelinkEntry, users: &super::userref::UserRefs) -> serde_json::Value {
+    json!({
+        "user": users.get(e.user_id),
+        "provider": e.provider,
+        "subject": e.subject,
+        "fingerprint_pinned": e.fingerprint_pinned,
+        "needs_relink": e.needs_relink,
+    })
+}
+
+/// The identity of one entry, as [`identity_json`] renders it (one user lookup).
+pub(crate) async fn identity_view(state: &AdminState, e: &RelinkEntry) -> Result<serde_json::Value, AdminError> {
+    let users = super::userref::UserRefs::load(&state.pool, vec![e.user_id]).await?;
+    Ok(identity_json(e, &users))
+}
+
+/// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `channel_instance=<id>` are optional
 /// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
     StrictQuery(q): StrictQuery<ListIdentitiesQuery>,
-) -> Result<Json<Page<RelinkEntry>>, AdminError> {
+) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let page = q.page().resolve()?;
     let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
-    let provider = q.instance.map(|i| format!("channel:{i}"));
+    let provider = q.channel_instance.map(|i| format!("channel:{i}"));
     let rows = identity::list_identities(
         &state.pool,
         provider.as_deref(),
@@ -51,9 +68,9 @@ pub async fn list_identities_route(
         tracing::error!(error = %e, "listing identities failed");
         AdminError::internal()
     })?;
-    Ok(Json(Page::from_probe(rows, page.limit, |r| {
-        vec![r.provider.clone(), r.subject.clone()]
-    })))
+    let page = Page::from_probe(rows, page.limit, |r| vec![r.provider.clone(), r.subject.clone()]);
+    let users = super::userref::UserRefs::load(&state.pool, page.items.iter().map(|e| e.user_id).collect()).await?;
+    Ok(Json(page.map(|e| identity_json(&e, &users))))
 }
 
 /// `GET /admin/identities/:provider/:subject`: one identity link (both segments percent-encoded). 404 when unlinked.
@@ -62,18 +79,18 @@ pub async fn get_identity_route(
     _: Authed,
     AdminPath((provider, subject)): AdminPath<(String, String)>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<RelinkEntry>, AdminError> {
-    identity::get_identity(&state.pool, &provider, &subject)
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let entry = identity::get_identity(&state.pool, &provider, &subject)
         .await
         .map_err(|_| AdminError::internal())?
-        .map(Json)
-        .ok_or_else(|| AdminError::not_found("no such identity link"))
+        .ok_or_else(|| AdminError::not_found("no such identity link"))?;
+    Ok(Json(identity_view(&state, &entry).await?))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClearRelinkRequest {
-    instance: String,
+    channel_instance: String,
     native_identity: Option<String>,
 }
 
@@ -84,7 +101,7 @@ pub async fn clear_relink_route(
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(req): StrictJson<ClearRelinkRequest>,
 ) -> Result<Json<Value>, AdminError> {
-    let provider = format!("channel:{}", req.instance);
+    let provider = format!("channel:{}", req.channel_instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
     // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.
     let owners: Vec<uuid::Uuid> = match req.native_identity.as_deref() {
@@ -142,7 +159,7 @@ pub async fn clear_relink_route(
     };
     let reason = format!(
         "needs_relink_cleared;via={via};instance={};count={cleared}",
-        req.instance
+        req.channel_instance
     );
     insert_identity_audit(
         &state.pool,
@@ -157,6 +174,6 @@ pub async fn clear_relink_route(
         tracing::error!(error = %e, "auditing a needs_relink clear failed");
         AdminError::internal()
     })?;
-    tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.instance, count = cleared, "admin cleared needs_relink");
+    tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.channel_instance, count = cleared, "admin cleared needs_relink");
     Ok(Json(json!({ "cleared": cleared })))
 }

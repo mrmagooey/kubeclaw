@@ -243,14 +243,14 @@ pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalV
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
 
-/// Refuses a `state` filter that is not one of the five states.
-pub(crate) fn check_state(state: Option<&str>) -> Result<(), AdminError> {
-    match state {
+/// Refuses a `status` filter that is not one of the five lifecycle values.
+pub(crate) fn check_status(status: Option<&str>) -> Result<(), AdminError> {
+    match status {
         Some(s) if !STATES.contains(&s) => Err(AdminError::bad_request(
-            "invalid_state",
-            "state must be one of pending, approved, denied, expired, cancelled",
+            "invalid_status",
+            "status must be one of pending, approved, denied, expired, cancelled",
         )
-        .with_field("state")),
+        .with_field("status")),
         _ => Ok(()),
     }
 }
@@ -335,28 +335,28 @@ pub(crate) async fn await_decision(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
-    state: Option<String>,
+    status: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 strict_page!(ListQuery);
 
-/// `GET /v1/approvals[?state=&limit=&cursor=]`: the caller's approvals, newest first.
+/// `GET /v1/approvals[?status=&limit=&cursor=]`: the caller's approvals, newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, credential }: Authed,
     StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let principal = approver_for(principal, credential)?;
-    check_state(q.state.as_deref())?;
+    check_status(q.status.as_deref())?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
-    if q.state.as_deref() == Some("pending") {
+    if q.status.as_deref() == Some("pending") {
         let views = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
         let page = pending_page(views, after, page.limit);
         return Ok(Json(page.map(|v| to_json(&v))));
     }
-    let rows = approval_request::list_page(&state.pool, Some(principal.0), q.state.as_deref(), after, page.limit + 1)
+    let rows = approval_request::list_page(&state.pool, Some(principal.0), q.status.as_deref(), after, page.limit + 1)
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));

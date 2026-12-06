@@ -1062,7 +1062,7 @@ async fn cancel_route_settles_the_task_cancelled() {
             .await;
     let token = common::http_login(addr, "root", "pw-root-admin-1").await;
     let r = reqwest::Client::new()
-        .delete(format!("http://{addr}/admin/tasks/{task_id}"))
+        .post(format!("http://{addr}/admin/tasks/{task_id}/cancel"))
         .bearer_auth(&token)
         .send()
         .await

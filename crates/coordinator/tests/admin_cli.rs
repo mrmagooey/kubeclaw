@@ -136,7 +136,7 @@ async fn login_with_the_right_password_works_end_to_end_and_the_wrong_password_i
         .unwrap_or_else(|e| panic!("whoami must print JSON ({e}): {}", whoami.stdout));
     assert_eq!(
         who,
-        serde_json::json!({"user_id": alice.0.to_string(), "username": "alice"})
+        serde_json::json!({"id": alice.0.to_string(), "username": "alice"})
     );
 
     // The assertion under test: the SAME username, wrong password.
@@ -239,7 +239,7 @@ async fn users_is_refused_without_the_admin_grant_and_succeeds_once_it_is_added(
             .iter()
             .any(|u| u["username"] == "alice"
                 && u["status"] == "active"
-                && u["user_id"].is_string()),
+                && u["id"].is_string()),
         "the seeded user must appear in `users` output: {}",
         after.stdout
     );
@@ -421,10 +421,10 @@ async fn unlink_identity_succeeds_once_and_a_second_unlink_fails_clearly() {
         None,
     );
     assert!(
-        !second.status_ok,
-        "unlinking an already-unlinked pair must exit non-zero"
+        second.status_ok,
+        "unlinking an already-unlinked pair is a repeat of a delete: {}",
+        second.stderr
     );
-    assert!(!second.stderr.is_empty());
 }
 
 /// `registry put/get/list/delete tool` round-trips through the real
@@ -1882,10 +1882,8 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         None,
     );
     assert!(cancel.status_ok, "{}", cancel.stderr);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&cancel.stdout).unwrap()["already_cancelled"],
-        false
-    );
+    let cancelled: serde_json::Value = serde_json::from_str(&cancel.stdout).unwrap();
+    assert_eq!((cancelled["status"].as_str(), cancelled["cancelled_by"]["username"].is_string()), (Some("cancelled"), true), "{cancelled}");
     let again = run_cli(
         &[
             "--url",
@@ -1898,10 +1896,9 @@ async fn schedule_list_and_cancel_drive_the_admin_routes() {
         ],
         None,
     );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&again.stdout).unwrap()["already_cancelled"],
-        true
-    );
+    // Cancelling it again is the same object, unchanged.
+    let again: serde_json::Value = serde_json::from_str(&again.stdout).unwrap();
+    assert_eq!((again["status"].as_str(), again["cancelled_by"].clone()), (Some("cancelled"), cancelled["cancelled_by"].clone()));
 
     // Hidden by default; shown with --include-cancelled.
     let live = run_cli(
@@ -1991,9 +1988,9 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     let list = run_cli(&["--url", &url, "turn", "list", "--token", &token], None);
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!(v[0]["turn_id"], turn_id);
-    assert_eq!(v[0]["state"], "running");
-    assert_eq!(v[0]["username"], "alice");
+    assert_eq!(v[0]["id"], turn_id);
+    assert_eq!(v[0]["status"], "running");
+    assert_eq!(v[0]["user"]["username"], "alice");
 
     let cancel = run_cli(
         &["--url", &url, "turn", "cancel", &turn_id, "--token", &token],
@@ -2002,8 +1999,8 @@ async fn turn_list_and_cancel_drive_the_admin_routes() {
     assert!(cancel.status_ok, "{}", cancel.stderr);
     let v: serde_json::Value = serde_json::from_str(&cancel.stdout).unwrap();
     assert_eq!(
-        (v["was"].as_str(), v["already_cancelling"].as_bool()),
-        (Some("running"), Some(false))
+        (v["status"].as_str(), v["cancelling"].as_bool()),
+        (Some("running"), Some(true))
     );
     assert!(turns.running_token(&turn_id).unwrap().is_cancelled());
 
@@ -2083,7 +2080,7 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
     assert_eq!(
-        (v[0]["id"].as_str(), v[0]["username"].as_str()),
+        (v[0]["id"].as_str(), v[0]["user"]["username"].as_str()),
         (Some(t.id.0.to_string().as_str()), Some("alice"))
     );
     let id = t.id.0.to_string();
@@ -2103,9 +2100,13 @@ async fn task_list_get_and_cancel_drive_the_admin_routes() {
     assert!(cancel.status_ok, "{}", cancel.stderr);
     let v: serde_json::Value = serde_json::from_str(&cancel.stdout).unwrap();
     assert_eq!(
-        (v["status"].as_str(), v["already_finished"].as_bool()),
-        (Some("cancelled"), Some(false))
+        (v["status"].as_str(), v["id"].as_str(), v["cancelled_by"]["username"].is_string()),
+        (Some("cancelled"), Some(id.as_str()), true)
     );
+    // Cancelling again answers the same task, unchanged.
+    let again = run_cli(&["--url", &url, "task", "cancel", &id, "--token", &token], None);
+    assert!(again.status_ok, "{}", again.stderr);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&again.stdout).unwrap()["status"], "cancelled");
     // Unknown id: the exact, short refusal (like schedules).
     let unknown = run_cli(
         &[
@@ -2163,21 +2164,21 @@ async fn approval_list_get_and_deny_drive_the_admin_routes() {
         out.stdout
     };
     let token = login("root");
-    let list = run_cli(&["--url", &url, "approval", "list", "--user", "alice", "--state", "pending", "--token", &token], None);
+    let list = run_cli(&["--url", &url, "approval", "list", "--user", "alice", "--status", "pending", "--token", &token], None);
     assert!(list.status_ok, "{}", list.stderr);
     let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
-    assert_eq!((v[0]["id"].as_str(), v[0]["user"].as_str()), (Some(id.as_str()), Some("alice")));
+    assert_eq!((v[0]["id"].as_str(), v[0]["user"]["username"].as_str()), (Some(id.as_str()), Some("alice")));
     assert!(v[0].get("arguments").is_none());
     let unknown = run_cli(&["--url", &url, "approval", "list", "--user", "ghost", "--token", &token], None);
     assert!(!unknown.status_ok);
     assert!(unknown.stderr.starts_with("not found:"), "{}", unknown.stderr);
     let get = run_cli(&["--url", &url, "approval", "get", &id, "--token", &token], None);
     assert!(get.status_ok, "{}", get.stderr);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&get.stdout).unwrap()["state"], "pending");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&get.stdout).unwrap()["status"], "pending");
     let deny = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
     assert!(deny.status_ok, "{}", deny.stderr);
     let v: serde_json::Value = serde_json::from_str(&deny.stdout).unwrap();
-    assert_eq!((v["state"].as_str(), v["resolution"].as_str()), (Some("denied"), Some("admin")));
+    assert_eq!((v["status"].as_str(), v["resolution"].as_str()), (Some("denied"), Some("admin")));
     finish(&w, turn).await;
     let again = run_cli(&["--url", &url, "approval", "deny", &id, "--token", &token], None);
     assert!(!again.status_ok);
@@ -2357,7 +2358,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             "identity",
             "list",
             "--needs-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,
@@ -2387,7 +2388,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             &url,
             "identity",
             "clear-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,
@@ -2410,7 +2411,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             "identity",
             "list",
             "--needs-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,
@@ -2579,7 +2580,7 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
     );
     assert!(ls2.status_ok && !ls2.stdout.contains(&id), "{}", ls2.stdout);
     let owned = run_cli(
-        &["--url", &url, "conversation", "ls", "--owner", "alice", "--token", &token],
+        &["--url", &url, "conversation", "ls", "--user", "alice", "--token", &token],
         None,
     );
     assert!(owned.stdout.contains(&id) && owned.stdout.contains("alice"), "{}", owned.stdout);
@@ -2592,8 +2593,8 @@ async fn conversation_ls_rm_and_set_owner_drive_the_admin_routes() {
         &["--url", &url, "conversation", "rm", &id, "--token", &token],
         None,
     );
-    assert!(!again.status_ok);
-    assert!(again.stderr.contains("no such conversation"), "{}", again.stderr);
+    // The repeat of a delete is 204.
+    assert!(again.status_ok, "{}", again.stderr);
 }
 
 /// `kubeclaw-admin user erase` (S1.6/S1.7) through the real binary and route: refused on an active user, succeeds
@@ -2909,7 +2910,9 @@ async fn volume_put_get_list_delete_and_instances_round_trip() {
     let inst = run_cli(&["--url", &url, "volume", "instances", "scratch", "--token", &token], None);
     assert!(inst.stdout.contains("erasing") && inst.stdout.contains("operator"), "{}", inst.stdout);
     let all = run_cli(&["--url", &url, "volume", "instances", "scratch", "--erase-all", "--token", &token], None);
-    assert!(all.status_ok && all.stdout.contains("erasing"), "{}", all.stdout);
+    assert!(all.status_ok && all.stdout.trim().is_empty(), "{}", all.stdout);
+    let inst = run_cli(&["--url", &url, "volume", "instances", "scratch", "--token", &token], None);
+    assert!(inst.stdout.contains("erasing"), "{}", inst.stdout);
 
     sqlx::query("DELETE FROM managed_volume").execute(&pool).await.unwrap();
     let del = run_cli(&["--url", &url, "volume", "delete", "scratch", "--token", &token], None);
@@ -2961,8 +2964,9 @@ async fn tool_output_rule_cli_round_trip() {
     assert!(del.status_ok, "{}", del.stderr);
     let gone = run_cli(&["--url", &url, "tool-output-rule", "get", "pw", "--token", &token], None);
     assert!(!gone.status_ok && gone.stderr.contains("not found") && gone.stderr.contains("`pw`"), "{}", gone.stderr);
+    // Deleting it again is 204 too: the repeat of a delete.
     let gone = run_cli(&["--url", &url, "tool-output-rule", "delete", "pw", "--token", &token], None);
-    assert!(!gone.status_ok && gone.stderr.contains("`pw`"), "{}", gone.stderr);
+    assert!(gone.status_ok, "{}", gone.stderr);
     for p in [file, bad] {
         let _ = std::fs::remove_file(p);
     }

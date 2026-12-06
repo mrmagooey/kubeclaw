@@ -954,7 +954,7 @@ async fn the_code_never_appears_in_the_api_the_events_the_audit_the_rows_or_the_
     // A wrong attempt and a decision, so every path logs what it logs.
     let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
     say(&h, ALICE, CONV, &format!("/approve {wrong}")).await;
-    let (_, list) = api(&h, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&h, "GET", "/v1/approvals?status=pending", None).await;
     let (_, one) = api(&h, "GET", &format!("/v1/approvals/{id}"), None).await;
     say(&h, ALICE, CONV, &format!("/approve {code}")).await;
     let (_, after) = api(&h, "GET", &format!("/v1/approvals/{id}"), None).await;

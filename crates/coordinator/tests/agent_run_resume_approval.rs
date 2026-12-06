@@ -450,11 +450,11 @@ async fn approve_resumes_the_run_and_the_tool_runs_exactly_once_with_the_approve
     let events = w.a.deps.turn_control.approvals().subscribe();
 
     // The list (pending and unfiltered), GET with the arguments, for the owner.
-    let (code, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{list}");
-    assert_eq!((items[0]["id"].as_str(), items[0]["parked"].clone(), items[0]["state"].as_str()), (Some(id.to_string().as_str()), json!(true), Some("pending")));
+    assert_eq!((items[0]["id"].as_str(), items[0]["parked"].clone(), items[0]["status"].as_str()), (Some(id.to_string().as_str()), json!(true), Some("pending")));
     assert_eq!(items[0]["agent_run"]["profile"], "rs_approve");
     assert!(items[0].get("arguments").is_none(), "the list never carries arguments");
     let (_, all) = api(&w.a, &w.a.alice, "GET", "/v1/approvals", None).await;
@@ -464,7 +464,7 @@ async fn approve_resumes_the_run_and_the_tool_runs_exactly_once_with_the_approve
 
     // Decided by the owner: 200, the stored row, SSE Resolved, the metric, the audit, the run pending again.
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
-    assert_eq!((code, v["state"].as_str(), v["resolution"].as_str(), v["parked"].clone()), (200, Some("approved"), Some("api"), json!(true)), "{v}");
+    assert_eq!((code, v["status"].as_str(), v["resolution"].as_str(), v["parked"].clone()), (200, Some("approved"), Some("api"), json!(true)), "{v}");
     let resolved = events_until(&w.a.deps, events, ApprovalState::Approved).await;
     assert_eq!(resolved.id, id);
     assert_eq!(outcome(&w.profile, "approved"), 1);
@@ -472,7 +472,7 @@ async fn approve_resumes_the_run_and_the_tool_runs_exactly_once_with_the_approve
     assert_eq!(approval_audit_runs(&w.pool).await, vec![Some(run)], "the audit row names the run");
     assert_eq!(run_status(&w.pool).await, "pending");
     let (code, after) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
-    assert_eq!((code, after["state"].as_str()), (200, Some("approved")));
+    assert_eq!((code, after["status"].as_str()), (200, Some("approved")));
     assert!(after.get("arguments").is_none(), "arguments only while pending");
     let (code, again) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
     assert_eq!((code, again["code"].as_str()), (409, Some("not_pending")), "{again}");
@@ -511,7 +511,7 @@ async fn a_foreign_principal_gets_404_a_wrong_digest_409_and_nothing_changes() {
         assert_eq!(code, 404, "{who} may not approve it");
         let (code, _) = decide(&w.a, token, id, "deny", &sha).await;
         assert_eq!(code, 404, "{who} may not deny it through the user API");
-        let (_, list) = api(&w.a, token, "GET", "/v1/approvals?state=pending", None).await;
+        let (_, list) = api(&w.a, token, "GET", "/v1/approvals?status=pending", None).await;
         assert_eq!(list["items"].as_array().unwrap().len(), 0, "{who} sees none of it");
     }
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &"0".repeat(64)).await;
@@ -526,9 +526,9 @@ async fn a_foreign_principal_gets_404_a_wrong_digest_409_and_nothing_changes() {
     // A pending parked row is never stale-closed by a read, whatever its expiry says.
     sqlx::query("UPDATE approval_request SET expires_at = now() - interval '10 minutes'").execute(&w.pool).await.unwrap();
     let (_, all) = api(&w.a, &w.a.alice, "GET", "/v1/approvals", None).await;
-    assert_eq!(all["items"][0]["state"], "pending", "{all}");
+    assert_eq!(all["items"][0]["status"], "pending", "{all}");
     let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
-    assert_eq!(one["state"], "pending");
+    assert_eq!(one["status"], "pending");
     assert!(one.get("arguments").is_none(), "no arguments once it is past its expiry");
     assert_eq!(requests(&w.pool).await[0].1, "pending", "the read closed nothing");
 }
@@ -540,7 +540,7 @@ async fn deny_puts_the_refusal_in_the_transcript_and_the_repeat_is_refused_also_
     let w = world("rs_deny", vec![park_batch("x@y"), Script::Never], Duration::from_secs(3600), 3).await;
     let (id, sha) = the_request(&w.pool).await;
     let (code, v) = decide(&w.a, &w.a.alice, id, "deny", &sha).await;
-    assert_eq!((code, v["state"].as_str()), (200, Some("denied")), "{v}");
+    assert_eq!((code, v["status"].as_str()), (200, Some("denied")), "{v}");
     assert_eq!(outcome(&w.profile, "denied"), 1);
     pass(&w.a).await;
     w.a.router.wait_requests(2).await;
@@ -576,8 +576,8 @@ async fn an_expired_request_resumes_the_run_with_the_expiry_text() {
     back_date(&w.pool).await;
     // Past its expiry (swept or not) a decision is refused and nothing resumes.
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
-    assert_eq!((code, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("expired")), "{v}");
-    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    assert_eq!((code, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("expired")), "{v}");
+    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 0, "an expired request is not listed as pending");
     assert_eq!(run_status(&w.pool).await, "waiting");
     // The agent pass expires it and claims the run in the same pass.
@@ -683,7 +683,7 @@ async fn a_restart_while_waiting_keeps_the_request_listed_and_deciding_it_resume
     kubeclaw_store::approval_request::sweep_pending(&w.pool).await.unwrap();
     let b = instance(&w.pool, Router::new(vec![], vec![text("REPORT")]), Duration::from_secs(3600), None, 0).await;
     assert!(b.deps.turn_control.approvals().pending_all().is_empty(), "nothing is in memory");
-    let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 1, "the new instance lists the parked request: {list}");
     let (code, one) = api(&b, &b.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
     assert_eq!((code, one["arguments"].clone()), (200, json!({"to": "x@y"})));
@@ -729,7 +729,7 @@ async fn a_decision_racing_expiry_and_task_end_has_exactly_one_winner() {
     assert_eq!(events_until(&w.a.deps, events, ApprovalState::Cancelled).await.id, id);
     assert_eq!(outcome(&w.profile, "cancelled"), 1);
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
-    assert_eq!((code, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("cancelled")), "{v}");
+    assert_eq!((code, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("cancelled")), "{v}");
     assert_eq!(approval_audits(&w.pool).await, vec![("cancelled".to_string(), Some(format!("channel:{CHAN}")))], "only the task end's row; the losing decision left none");
     assert_eq!(parked_call(&w.pool).await, None);
 
@@ -784,10 +784,10 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     let (id, sha) = the_request(&w.pool).await;
     let events = w.a.deps.turn_control.approvals().subscribe();
     // The operator lists it (without arguments) and cannot read or approve it through the user API; there is no admin approve route.
-    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     assert_eq!(list["items"][0]["id"], id.to_string());
-    assert_eq!(list["items"][0]["user"], "alice");
+    assert_eq!(list["items"][0]["user"]["username"], "alice");
     assert!(list["items"][0].get("arguments").is_none());
     let (code, _) = decide(&w.a, &w.a.op, id, "approve", &sha).await;
     assert_eq!(code, 404);
@@ -797,7 +797,8 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     grant_role(&w.pool, "user", &op.to_string(), "read", "admin:agent_runs").await;
     let (code, view) = api(&w.a, &w.a.op, "GET", &format!("/admin/agent-runs/{run}"), None).await;
     assert_eq!(code, 200, "{view}");
-    assert_eq!((view["approvals"].clone(), view["pending_approval_id"].as_str(), view["status"].as_str()), (json!(1), Some(id.to_string().as_str()), Some("waiting")), "{view}");
+    assert_eq!((view["approvals"].clone(), view["pending_approval_id"].as_str(), view["status"].as_str()), (json!(true), Some(id.to_string().as_str()), Some("waiting")), "{view}");
+    assert_eq!(view["approval_count"], 1);
     let raw = view.to_string();
     assert!(!raw.contains("parked_call") && !raw.contains("canonical_args") && !raw.contains("x@y"), "{raw}");
     let (code, _) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/approve"), None).await;
@@ -808,7 +809,7 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     assert_eq!(code, 403);
     // The deny: 200 with the stored row, SSE, metric, audit via admin; the run resumes with the operator text and the tool never runs.
     let (code, v) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/deny"), None).await;
-    assert_eq!((code, v["state"].as_str(), v["resolution"].as_str(), v["user"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")), "{v}");
+    assert_eq!((code, v["status"].as_str(), v["resolution"].as_str(), v["user"]["username"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")), "{v}");
     assert_eq!(events_until(&w.a.deps, events, ApprovalState::Denied).await.id, id);
     assert_eq!(outcome(&w.profile, "denied"), 1);
     let audits = approval_audits(&w.pool).await;
@@ -998,7 +999,7 @@ async fn sse_until(resp: &mut reqwest::Response, needle: &str) -> String {
 async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
     let w = world("rs_no_args", vec![park_batch("secret@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
-    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     assert!(!list.to_string().contains("secret@y") && list["items"][0].get("arguments").is_none(), "{list}");
@@ -1006,7 +1007,7 @@ async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
     let snapshot = sse_until(&mut sse, &id.to_string()).await;
     assert!(!snapshot.contains("\"arguments\"") && !snapshot.contains("secret@y"), "{snapshot}");
     assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
-    let resolved = sse_until(&mut sse, "\"state\":\"approved\"").await;
+    let resolved = sse_until(&mut sse, "\"status\":\"approved\"").await;
     assert!(resolved.contains("approval.resolved"), "{resolved}");
     assert!(!resolved.contains("\"arguments\"") && !resolved.contains("secret@y"), "{resolved}");
 }
@@ -1027,7 +1028,7 @@ async fn another_users_approvals_key_cannot_decide_and_nothing_moves() {
         .unwrap();
     assert_eq!(r.status(), 201, "{:?}", r.text().await);
     let key = r.json::<Value>().await.unwrap()["key"].as_str().unwrap().to_string();
-    let (code, list) = api(&w.a, &key, "GET", "/v1/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &key, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!((code, list["items"].as_array().map(Vec::len)), (200, Some(0)), "the key works, and sees none of alice's");
     for decision in ["approve", "deny"] {
         let (code, _) = decide(&w.a, &key, id, decision, &sha).await;
@@ -1113,7 +1114,7 @@ async fn erasing_the_conversation_while_parked_announces_and_counts_the_cancel()
     let r = requests(&w.pool).await;
     assert_eq!((r[0].1.as_str(), r[0].2.as_deref()), ("cancelled", Some("turn_cancelled")));
     assert_eq!(approval_audits(&w.pool).await.last().map(|a| a.0.clone()), Some("cancelled".to_string()), "the erase audited the cancel");
-    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().map(Vec::len), Some(0), "{list}");
 }
 

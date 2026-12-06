@@ -517,15 +517,13 @@ fn the_operator_can_list_show_and_cancel_tasks_and_a_cancelled_task_gets_no_foll
     );
     let cancelled = env.admin.json(&["task", "cancel", &id])?;
     assert_eq!(
-        (
-            cancelled["status"].as_str(),
-            cancelled["already_finished"].as_bool()
-        ),
-        (Some("cancelled"), Some(false)),
+        (cancelled["status"].as_str(), cancelled["id"].as_str()),
+        (Some("cancelled"), Some(id.as_str())),
         "{cancelled}"
     );
+    // Cancelling again answers the same task, unchanged.
     let again = env.admin.json(&["task", "cancel", &id])?;
-    assert_eq!(again["already_finished"], true, "{again}");
+    assert_eq!(again, cancelled, "{again}");
     // Positive control for "no follow-up": the OTHER task, completed now, IS delivered and its framed End reaches the
     // adapter (found by its header)...
     let (status, body) = env.complete(&env.svc_echo, &finished, "done")?;

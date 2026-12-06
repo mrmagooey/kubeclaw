@@ -147,7 +147,7 @@ impl World {
 async fn put_list_delete_round_trips_and_never_returns_the_value() {
     let w = world().await;
     let put = w.put("acme-key", SENTINEL).await;
-    assert_eq!(put.status(), 200);
+    assert_eq!(put.status(), 201);
     let body: Value = put.json().await.unwrap();
     assert_eq!(
         (
@@ -164,7 +164,7 @@ async fn put_list_delete_round_trips_and_never_returns_the_value() {
         ),
         "a PUT returns the stored resource (the same metadata a GET returns)"
     );
-    assert!(body["updated_by"].is_string());
+    assert!(body["updated_by"]["username"].is_string());
     let fetched = w.get("acme-key").await;
     assert_eq!(fetched.status(), 200);
     let fetched: Value = fetched.json().await.unwrap();
@@ -194,7 +194,8 @@ async fn put_list_delete_round_trips_and_never_returns_the_value() {
         "the backend value is deleted"
     );
     assert_eq!(w.meta_rows().await, 0);
-    assert_eq!(w.delete("acme-key").await.status(), 404);
+    // The repeat of a delete is 204.
+    assert_eq!(w.delete("acme-key").await.status(), 204);
 }
 
 #[tokio::test]
@@ -264,7 +265,7 @@ async fn every_route_needs_a_session_and_the_admin_secrets_grant() {
         "a refused call never reaches the writer"
     );
     // Positive control: the same requests succeed for the granted admin.
-    assert_eq!(w.put("x", "v").await.status(), 200);
+    assert_eq!(w.put("x", "v").await.status(), 201);
     assert_eq!(w.register("y", "k8s:a#b").await.status(), 201);
 }
 
@@ -288,7 +289,7 @@ async fn the_file_backend_answers_backend_read_only_and_writes_no_metadata() {
 #[tokio::test]
 async fn an_unavailable_store_is_503_and_changes_nothing() {
     let w = world().await;
-    assert_eq!(w.put("keep", "v1").await.status(), 200);
+    assert_eq!(w.put("keep", "v1").await.status(), 201);
     w.writer
         .set_failure(Some(SecretWriteError::Unavailable("vault down".into())));
     let r = w.put("keep", "v2").await;
@@ -414,7 +415,7 @@ async fn a_reference_the_active_backend_cannot_read_is_refused() {
 #[tokio::test]
 async fn managed_and_external_do_not_overwrite_each_other() {
     let w = world().await;
-    assert_eq!(w.put("m", "v").await.status(), 200);
+    assert_eq!(w.put("m", "v").await.status(), 201);
     assert_eq!(w.register("m", "k8s:a#b").await.status(), 409);
     assert_eq!(w.register("e", "k8s:a#b").await.status(), 201);
     assert_eq!(w.put("e", "v").await.status(), 409);
@@ -424,7 +425,7 @@ async fn managed_and_external_do_not_overwrite_each_other() {
 #[tokio::test]
 async fn delete_is_refused_while_a_service_references_the_secret() {
     let w = world().await;
-    assert_eq!(w.put("acme-key", "v").await.status(), 200);
+    assert_eq!(w.put("acme-key", "v").await.status(), 201);
     sqlx::query(
         "INSERT INTO service (id, name, owner_user_id, scope, host, port, path_prefix, position, shared_secret, status, created_by, created_at, updated_at) \
          VALUES ($1, 'acme', NULL, 'shared', 'api.acme.test', 443, '', '{\"type\":\"bearer\"}'::jsonb, 'acme-key', 'active', 'test', now(), now())",
@@ -451,7 +452,7 @@ async fn value_size_bounds_and_names_are_validated_before_the_writer() {
     assert_eq!(w.put("k", &"a".repeat(8193)).await.status(), 400);
     assert_eq!(
         w.put("k", &"a".repeat(8192)).await.status(),
-        200,
+        201,
         "8192 bytes is the maximum"
     );
     for bad in ["Upper", "has.dot", "-lead", "a b", &"a".repeat(64)] {
@@ -482,7 +483,7 @@ async fn value_size_bounds_and_names_are_validated_before_the_writer() {
 async fn a_multi_line_value_is_stored_verbatim() {
     let w = world().await;
     let pem = "-----BEGIN KEY-----\nabc\ndef\n-----END KEY-----\n";
-    assert_eq!(w.put("pem", pem).await.status(), 200);
+    assert_eq!(w.put("pem", pem).await.status(), 201);
     assert_eq!(
         w.writer.held_sha256(None, "pem"),
         Some(FakeSecretWriter::fingerprint(pem))
@@ -492,7 +493,7 @@ async fn a_multi_line_value_is_stored_verbatim() {
 #[tokio::test]
 async fn mutations_write_audit_rows_without_the_value() {
     let w = world().await;
-    assert_eq!(w.put("acme-key", SENTINEL).await.status(), 200);
+    assert_eq!(w.put("acme-key", SENTINEL).await.status(), 201);
     assert_eq!(w.register("ext", "k8s:a#b").await.status(), 201);
     assert_eq!(w.delete("acme-key").await.status(), 204);
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -578,7 +579,7 @@ async fn a_metadata_failure_after_a_successful_put_is_distinct_logged_and_retrya
         .await
         .unwrap();
     let retry = w.put("stranded-key", SENTINEL).await;
-    assert_eq!(retry.status(), 200, "the same request converges");
+    assert_eq!(retry.status(), 201, "the same request converges");
     assert_eq!(w.meta_rows().await, 1);
     assert_eq!(w.list().await["shared"][0]["name"], "stranded-key");
 }
@@ -663,7 +664,7 @@ async fn a_put_losing_the_race_to_an_external_register_is_a_409_and_logged_and_l
 #[tokio::test]
 async fn registering_over_a_managed_secret_is_a_409_and_changes_nothing() {
     let w = world().await;
-    assert_eq!(w.put("m", "v").await.status(), 200);
+    assert_eq!(w.put("m", "v").await.status(), 201);
     assert_eq!(w.register("m", "k8s:a#b").await.status(), 409);
     let row = &w.list().await["shared"][0];
     assert_eq!(row["mode"], "managed");
@@ -694,7 +695,7 @@ async fn a_burst_of_concurrent_puts_completes_on_one_name_and_on_many() {
     })
     .await
     .expect("the burst must not stall");
-    assert!(all.iter().all(|s| *s == 200), "{all:?}");
+    assert!(all.iter().all(|s| *s == 200 || *s == 201), "{all:?}");
     assert_eq!(w.list().await["shared"].as_array().unwrap().len(), 17);
 }
 
@@ -736,8 +737,8 @@ impl World {
 /// Two shared secrets and per-user keys for two owners (a per-user secret has no admin write route; the user sets it).
 async fn mixed_world() -> World {
     let w = world().await;
-    assert_eq!(w.put("alpha", "v").await.status(), 200);
-    assert_eq!(w.put("beta", "v").await.status(), 200);
+    assert_eq!(w.put("alpha", "v").await.status(), 201);
+    assert_eq!(w.put("beta", "v").await.status(), 201);
     for name in ["owner-one", "owner-two"] {
         let uid = insert_local_user(&w.pool, name, PW).await;
         sqlx::query(
@@ -784,7 +785,7 @@ async fn kind_filter_returns_only_that_kind_and_absent_is_the_unchanged_mixed_li
         kinds(per_user["items"].as_array().unwrap()),
         ["per_user", "per_user"]
     );
-    assert!(per_user["items"][0]["count"] == 1 && per_user["items"][0]["user_id"].is_string());
+    assert!(per_user["items"][0]["count"] == 1 && per_user["items"][0]["user"]["id"].is_string());
 }
 
 #[tokio::test]

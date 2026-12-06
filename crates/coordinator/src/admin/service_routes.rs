@@ -24,6 +24,8 @@ use crate::secrets::service_spec::{
 };
 
 use super::error::AdminError;
+use super::timefmt;
+use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
@@ -52,10 +54,8 @@ fn unknown_secret() -> AdminError {
 pub(crate) struct ServiceView {
     id: Uuid,
     name: String,
-    /// Username of the owner; `null` for an operator service (or an owner whose user no longer exists).
-    username: Option<String>,
-    /// UUID of the owning user; `null` for an operator service.
-    user_id: Option<Uuid>,
+    /// The owning user; `null` for an operator service.
+    user: serde_json::Value,
     scope: &'static str,
     url: String,
     host: String,
@@ -64,9 +64,10 @@ pub(crate) struct ServiceView {
     position: serde_json::Value,
     shared_secret: Option<String>,
     status: &'static str,
-    origin_instance: Option<String>,
+    origin_channel_instance: Option<String>,
     origin_conversation: Option<String>,
-    created_by: String,
+    /// The user that created it (`admin:<uuid>`, `user:<uuid>` in the store); `null` when the creator is not a user.
+    created_by: serde_json::Value,
     created_at: String,
     /// Number of user keys bound to this service (always 0 for a `shared` service).
     keys: i64,
@@ -82,12 +83,9 @@ fn render_url(host: &str, port: i32, path_prefix: &str) -> String {
 
 async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceView>, AdminError> {
     let fail = |_| AdminError::internal();
-    let owners: Vec<Uuid> = rows.iter().filter_map(|r| r.owner_user_id).collect();
-    let names: HashMap<Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(pool, &owners)
-        .await
-        .map_err(fail)?
-        .into_iter()
-        .collect();
+    let mut ids: Vec<Uuid> = rows.iter().filter_map(|r| r.owner_user_id).collect();
+    ids.extend(rows.iter().filter_map(|r| super::userref::actor_user(&r.created_by)));
+    let users = UserRefs::load(pool, ids).await?;
     let service_ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
     let keys: HashMap<String, i64> = kubeclaw_store::secret_meta::per_user_key_counts(pool, &service_ids)
         .await
@@ -97,13 +95,12 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
     Ok(rows
         .into_iter()
         .map(|r| ServiceView {
-            username: r.owner_user_id.and_then(|o| names.get(&o).cloned()),
-            user_id: r.owner_user_id,
+            user: users.opt(r.owner_user_id),
             scope: scope_str(r.scope),
             url: render_url(&r.host, r.port, &r.path_prefix),
             keys: keys.get(&r.id.to_string()).copied().unwrap_or(0),
             status: status_str(r.status),
-            created_at: r.created_at.to_rfc3339(),
+            created_at: timefmt::rfc3339(r.created_at),
             id: r.id,
             name: r.name,
             host: r.host,
@@ -111,9 +108,9 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
             path_prefix: r.path_prefix,
             position: r.position,
             shared_secret: r.shared_secret,
-            origin_instance: r.origin_instance,
+            origin_channel_instance: r.origin_instance,
             origin_conversation: r.origin_conversation,
-            created_by: r.created_by,
+            created_by: users.actor(Some(&r.created_by)),
         })
         .collect())
 }
@@ -318,8 +315,10 @@ pub async fn delete_service_route(
             audit(&state, principal, id, "delete").await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
+        // Repeating a delete (the row is gone) or deleting an id that never existed: `204`.
         Err(LifecycleError::NotFound) => {
-            Err(AdminError::not_found("no such service"))
+            super::strict::log_absent_delete("DELETE /admin/services/:id", &id.to_string());
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(e @ LifecycleError::Backend(_)) | Err(e @ LifecycleError::Incomplete(_)) => {
             // The row is `deleting` (never minted); the reaper keeps retrying, and calling again retries too.

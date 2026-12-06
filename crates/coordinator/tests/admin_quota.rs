@@ -319,7 +319,8 @@ async fn quota_set_list_update_delete_round_trips_through_the_route() {
         &json!({"subject": {"user": "quota-target-1"}, "kind": "llm_turn"}),
     )
     .await;
-    assert_eq!(delete_again.status(), reqwest::StatusCode::NOT_FOUND);
+    // The repeat of a delete is 204.
+    assert_eq!(delete_again.status(), reqwest::StatusCode::NO_CONTENT);
 }
 
 /// The round trip again, but for a `channel_instance` subject -- the other

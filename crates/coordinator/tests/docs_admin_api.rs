@@ -491,9 +491,17 @@ fn the_run_schedule_and_audit_objects_document_every_field() {
 
     // Agent runs: the list object, then the extra detail fields.
     let agent = read("src/admin/agent_routes.rs");
-    let summary = json_literal_keys(fn_body(&agent, "run_summary"));
+    // The operator list object: the keys of every run object, the agent run's counters, and the operator-only keys `run_summary` adds as
+    // `("key", json!(..))` pairs.
+    let mut summary: Set<String> = kubeclaw_coordinator::admin::run_view::COMMON_KEYS.iter().map(|k| k.to_string()).collect();
+    summary.extend(kubeclaw_coordinator::admin::run_view::AGENT_KEYS.iter().map(|k| k.to_string()));
+    summary.extend(fn_body(&agent, "run_summary").lines().filter_map(|l| {
+        let l = l.trim_start().strip_prefix("(\"")?;
+        let (key, rest) = l.split_once('"')?;
+        rest.starts_with(", json!(").then(|| key.to_string())
+    }));
     let detail = index_assigned_keys(fn_body(&agent, "run_full"));
-    assert!(summary.len() >= 20 && detail.len() >= 12, "{summary:?} {detail:?}");
+    assert!(summary.len() >= 20 && detail.len() >= 11, "{summary:?} {detail:?}");
     let list = route_section(&doc, "GET", "/admin/agent-runs");
     assert_eq!(brace_set(&list, "A run in a list is `"), summary, "agent run list object");
     let one = route_section(&doc, "GET", "/admin/agent-runs/:id");
@@ -526,7 +534,7 @@ fn the_run_schedule_and_audit_objects_document_every_field() {
     // Schedules.
     let sched = read("src/admin/schedule_routes.rs");
     let keys = json_literal_keys(fn_body(&sched, "schedule_json"));
-    assert!(keys.len() >= 14, "{keys:?}");
+    assert!(keys.len() >= 13, "{keys:?}");
     let doc_sched = route_section(&doc, "GET", "/admin/schedules");
     assert_eq!(brace_set(&doc_sched, "each `"), keys, "schedule object");
 
@@ -543,7 +551,7 @@ fn the_run_schedule_and_audit_objects_document_every_field() {
             (!l.starts_with("//") && !name.contains(' ')).then(|| name.to_string())
         })
         .collect();
-    assert!(fields.len() >= 12 && fields.contains("via") && fields.contains("turn_id"), "{fields:?}");
+    assert!(fields.len() >= 11 && fields.contains("via") && fields.contains("turn_id"), "{fields:?}");
     let doc_audit = route_section(&doc, "GET", "/admin/audit/authz");
     // The field table lists exactly the response struct's fields.
     assert_eq!(first_cell_tokens(&doc_audit), fields, "audit row field table vs AuditRowResponse");
@@ -649,16 +657,17 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
     };
     let run = ApiRun::fresh(&new, uuid::Uuid::nil(), now, now);
     let keys = |v: serde_json::Value| -> Set<String> { v.as_object().unwrap().keys().cloned().collect() };
-    let full = keys(fresh_view(&run));
-    let item = keys(list_item(&run));
-    assert!(full.len() >= 19 && item.len() >= 14 && full.contains("pending_approval_id"), "{full:?} {item:?}");
+    let user = serde_json::Value::Null;
+    let full = keys(fresh_view(&run, &user));
+    let item = keys(list_item(&run, &user));
+    assert!(full.len() >= 22 && item.len() >= 18 && full.contains("pending_approval_id"), "{full:?} {item:?}");
 
     let doc = read("../../docs/ADMIN-API.md");
-    let at = doc.find("- **Object.** `{id, profile, status").expect("the agent runs API Object bullet");
+    let at = doc.find("- **Object.** `{id, kind, user, profile, status").expect("the agent runs API Object bullet");
     let documented = brace_set(&doc[at..], "- **Object.** `");
     assert_eq!(documented, full, "ADMIN-API `/v1/agent-runs` Object vs the production fresh_view keys");
 
-    // The list item is the object without the five keys the GET list section names; derive that omission from the doc too.
+    // The list item is the object without the four keys the GET list section names; derive that omission from the doc too.
     let list = route_section(&doc, "GET", "/v1/agent-runs");
     let tail = list.split("An item is the run object without ").nth(1).expect("the list item sentence");
     let omitted: Set<String> = tail
@@ -670,7 +679,7 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
         .step_by(2)
         .map(String::from)
         .collect();
-    assert_eq!(omitted.len(), 5, "{omitted:?}");
+    assert_eq!(omitted.len(), 4, "{omitted:?}");
     let expected: Set<String> = full.difference(&omitted).cloned().collect();
     assert_eq!(item, expected, "list item keys vs the documented omission");
 }

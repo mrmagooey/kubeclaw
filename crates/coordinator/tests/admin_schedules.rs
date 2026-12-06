@@ -52,7 +52,7 @@ async fn admin_schedules_require_their_own_grant() {
     );
     let t_del = http_login(addr, "quota-admin", "pw-quota-admin").await;
     assert_eq!(
-        c.delete(format!("{url}/{}", uuid::Uuid::new_v4()))
+        c.post(format!("{url}/{}/cancel", uuid::Uuid::new_v4()))
             .bearer_auth(&t_del)
             .send()
             .await
@@ -118,8 +118,7 @@ async fn list_shape_filters_pagination_and_validation() {
     let first = &rows[0];
     assert_eq!(first["id"], ids[4].0.to_string());
     for key in [
-        "user_id",
-        "username",
+        "user",
         "channel_instance",
         "conversation_ref",
         "trigger",
@@ -151,7 +150,7 @@ async fn list_shape_filters_pagination_and_validation() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|s| s["username"] == "bob"));
+        .all(|s| s["user"]["username"] == "bob"));
     // Three pages of 2/2/1 return every row exactly once, newest first.
     let mut seen: Vec<String> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -198,19 +197,29 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
     let c = reqwest::Client::new();
     let del = |id: String| {
         let req = c
-            .delete(format!("http://{addr}/admin/schedules/{id}"))
+            .post(format!("http://{addr}/admin/schedules/{id}/cancel"))
             .bearer_auth(&t);
         async move { req.send().await.unwrap() }
     };
 
     let first = del(id.0.to_string()).await;
     assert_eq!(first.status(), 200);
+    let first: Value = first.json().await.unwrap();
     assert_eq!(
-        first.json::<Value>().await.unwrap(),
-        serde_json::json!({ "id": id.0.to_string(), "status": "cancelled", "already_cancelled": false })
+        (first["id"].as_str(), first["status"].as_str()),
+        (Some(id.0.to_string().as_str()), Some("cancelled")),
+        "{first}"
     );
-    let second: Value = del(id.0.to_string()).await.json().await.unwrap();
-    assert_eq!(second["already_cancelled"], true);
+    assert_eq!(
+        first["cancelled_by"]["id"],
+        root.0.to_string(),
+        "the operator who cancelled is a user reference"
+    );
+    // Cancelling again is the same schedule, unchanged, 200.
+    let again = del(id.0.to_string()).await;
+    assert_eq!(again.status(), 200);
+    let second: Value = again.json().await.unwrap();
+    assert_eq!(second, first);
 
     assert_eq!(del(uuid::Uuid::new_v4().to_string()).await.status(), 404);
     assert_eq!(del("not-a-uuid".to_string()).await.status(), 400);
@@ -259,5 +268,5 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
         .await
         .unwrap();
     assert_eq!(all["items"][0]["status"], "cancelled");
-    assert_eq!(all["items"][0]["cancelled_by"], format!("admin:{}", root.0));
+    assert_eq!(all["items"][0]["cancelled_by"]["id"], root.0.to_string());
 }

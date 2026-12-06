@@ -31,8 +31,9 @@ fn parse_id(id: &str) -> Result<uuid::Uuid, AdminError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
-    instance: Option<String>,
-    owner: Option<String>,
+    channel_instance: Option<String>,
+    user: Option<String>,
+    unowned: Option<bool>,
     #[serde(rename = "ref")]
     conversation_ref: Option<String>,
     limit: Option<u32>,
@@ -47,26 +48,27 @@ pub async fn list_conversations_route(
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
-    let owner = match q.owner.as_deref() {
-        None => OwnerFilter::Any,
-        Some("none") => OwnerFilter::None,
-        Some(name) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
+    let owner = match (q.user.as_deref(), q.unowned) {
+        (Some(_), Some(true)) => {
+            return Err(AdminError::bad_request(
+                "conflicting_parameters",
+                "`user` and `unowned=true` cannot be combined",
+            )
+            .with_field("unowned"))
+        }
+        (Some(name), _) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
             .await
             .map_err(internal)?
         {
             Some(u) => OwnerFilter::User(u),
-            // An unknown owner matches nothing: an empty page, not an error.
-            None => {
-                return Ok(Json(Page {
-                    items: vec![],
-                    next_cursor: None,
-                }))
-            }
+            None => return Err(AdminError::not_found("no such user").with_field("user")),
         },
+        (None, Some(true)) => OwnerFilter::None,
+        (None, _) => OwnerFilter::Any,
     };
     let rows = conversation::list_conversations(
         &state.pool,
-        q.instance.as_deref(),
+        q.channel_instance.as_deref(),
         &owner,
         q.conversation_ref.as_deref(),
         after,
@@ -92,13 +94,22 @@ pub async fn get_conversation_route(
     Ok(Json(conversation_json(&row)))
 }
 
+/// The conversation as it is now (the answer of the two `PUT`s that change one of its fields).
+async fn current(state: &AdminState, id: uuid::Uuid) -> Result<Json<serde_json::Value>, AdminError> {
+    let row = conversation::get_conversation_admin(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| AdminError::not_found("no such conversation").with_field("id"))?;
+    Ok(Json(conversation_json(&row)))
+}
+
 fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Value {
     serde_json::json!({
         "id": r.id.to_string(),
-        "instance": r.instance,
+        "channel_instance": r.instance,
         "ref": r.conversation_ref,
-        "owner": r.owner_username,
-        "created_at": r.created_at.to_rfc3339(),
+        "user": super::userref::joined(r.owner_principal, r.owner_username.as_deref(), r.owner_integration),
+        "created_at": super::timefmt::rfc3339(r.created_at),
         "retention_hold": r.retention_hold,
     })
 }
@@ -110,12 +121,13 @@ pub async fn delete_conversation_route(
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
-    let not_found = || AdminError::not_found("no such conversation").with_field("id");
+    // Repeating a delete (the conversation is gone) or deleting an id that never existed: `204`.
     let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
         .await
         .map_err(internal)?
     else {
-        return Err(not_found());
+        super::strict::log_absent_delete("DELETE /admin/conversations/:id", &id.to_string());
+        return Ok(StatusCode::NO_CONTENT);
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -148,7 +160,7 @@ pub async fn delete_conversation_route(
             tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, rationale_scrubbed = c.rationale_scrubbed, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }
-        None => Err(not_found()),
+        None => Ok(StatusCode::NO_CONTENT),
     }
 }
 
@@ -175,7 +187,7 @@ pub async fn set_conversation_hold_route(
             if outcome == SetHold::Changed {
                 tracing::info!(admin = %principal.0, conversation_id = %id, hold = body.hold, "admin conversation retention hold changed");
             }
-            Ok(Json(serde_json::json!({ "id": id.to_string(), "retention_hold": body.hold })))
+            current(&state, id).await
         }
     }
 }
@@ -192,7 +204,7 @@ pub async fn set_conversation_owner_route(
     AdminPath(id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<SetOwnerBody>,
-) -> Result<StatusCode, AdminError> {
+) -> Result<Json<serde_json::Value>, AdminError> {
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =
         kubeclaw_store::rbac::user_id_kind_status_by_username(&state.pool, &body.username)
@@ -216,7 +228,7 @@ pub async fn set_conversation_owner_route(
         .await
         .map_err(internal)?
     {
-        SetOwner::Set => Ok(StatusCode::NO_CONTENT),
+        SetOwner::Set => current(&state, id).await,
         SetOwner::AlreadyOwned => Err(AdminError::conflict(
             "conversation_already_owned",
             "the conversation already has an owner",

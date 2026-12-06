@@ -436,6 +436,9 @@ pub struct ApprovalView {
     pub id: Uuid,
     #[serde(skip)]
     pub principal: PrincipalId,
+    /// The lifecycle value. Serialized as `status` (programme spec convention 8); the channel protocol's `Approval.state` is built by
+    /// [`ApprovalView::to_proto`] and keeps its name.
+    #[serde(rename = "status")]
     pub state: ApprovalState,
     pub resolution: Option<Resolution>,
     pub tool: String,
@@ -446,8 +449,11 @@ pub struct ApprovalView {
     pub turn_id: String,
     pub channel_instance: String,
     pub conversation_ref: String,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::dt")]
     pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::dt")]
     pub expires_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::admin::timefmt::ser::opt")]
     pub decided_at: Option<DateTime<Utc>>,
     /// The model's sanitized stated reason for the call: UNTRUSTED text for display and audit only (string or null).
     pub rationale: Option<String>,
@@ -463,11 +469,24 @@ pub struct ApprovalView {
     pub decided_by: Option<DeciderLabel>,
 }
 
-/// The delegate behind a `delegate` resolution as it is named in a view: `{id, username}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`, with the
+/// delegate's real flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeciderLabel {
     pub id: Uuid,
     pub username: String,
+    pub integration: bool,
+}
+
+impl Serialize for DeciderLabel {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut o = s.serialize_struct("DeciderLabel", 3)?;
+        o.serialize_field("id", &self.id)?;
+        o.serialize_field("username", &self.username)?;
+        o.serialize_field("integration", &self.integration)?;
+        o.end()
+    }
 }
 
 /// P12: where an in-run approval request comes from.
@@ -477,8 +496,7 @@ pub struct AgentRunLabel {
     pub profile: String,
     /// `foreground` or `background`.
     pub mode: String,
-    /// The API key that started the run (an API run or a direct tool call started with a key); absent otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The API key that started the run (an API run or a direct tool call started with a key); `null` otherwise.
     pub api_key: Option<ApiKeyLabel>,
 }
 
@@ -521,7 +539,7 @@ impl From<&ApprovalRow> for ApprovalView {
             },
             parked: r.parked,
             announced: r.announced,
-            decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username }),
+            decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username, integration: r.decided_by_integration.unwrap_or(false) }),
         }
     }
 }
@@ -650,13 +668,14 @@ pub enum Surface {
 pub struct DelegateRef {
     pub id: PrincipalId,
     pub username: String,
+    pub integration: bool,
     pub grant_id: Uuid,
 }
 
 impl DelegateRef {
     /// The label a resolved view carries.
     pub fn label(&self) -> DeciderLabel {
-        DeciderLabel { id: self.id.0, username: self.username.clone() }
+        DeciderLabel { id: self.id.0, username: self.username.clone(), integration: self.integration }
     }
 
     /// What the stored row records.
@@ -2101,7 +2120,7 @@ mod tests {
         let mut v = view(3, 1);
         let j = serde_json::to_value(&v).unwrap();
         assert!(j.get("principal").is_none());
-        assert_eq!((j["state"].as_str(), j["resolution"].is_null()), (Some("pending"), true));
+        assert_eq!((j["status"].as_str(), j.get("state"), j["resolution"].is_null()), (Some("pending"), None, true));
         let p = v.to_proto();
         assert_eq!((p.resolution.as_str(), p.rewritten_by.as_str(), p.decided_at.as_str()), ("", "", ""));
         assert_eq!(p.created_at, "2026-01-02T03:04:05.000Z");
@@ -2231,13 +2250,13 @@ mod tests {
 
     #[test]
     fn a_delegate_surface_records_delegate_via_and_resolution() {
-        let d = DelegateRef { id: PrincipalId(Uuid::from_u128(7)), username: "bob".into(), grant_id: Uuid::from_u128(8) };
+        let d = DelegateRef { id: PrincipalId(Uuid::from_u128(7)), username: "bob".into(), integration: true, grant_id: Uuid::from_u128(8) };
         let s = Surface::Delegate(d.clone());
         assert_eq!(s.via("kc-web"), format!("delegate:{}", Uuid::from_u128(7)));
         assert_eq!(s.resolution(), Resolution::Delegate);
         assert_eq!(s.delegate(), Some(&d));
         assert_eq!(Surface::Api.delegate(), None);
-        assert_eq!(d.label(), DeciderLabel { id: Uuid::from_u128(7), username: "bob".into() });
+        assert_eq!(d.label(), DeciderLabel { id: Uuid::from_u128(7), username: "bob".into(), integration: true });
         assert_eq!(d.decision().grant_id, Uuid::from_u128(8));
     }
 

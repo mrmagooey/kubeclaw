@@ -417,7 +417,7 @@ async fn the_list_uses_the_sweeps_predicate_and_shows_the_hold() {
     assert_eq!(items[0]["class"], "cache");
     assert_eq!(items[0]["size"], "512Mi");
     assert!(items[0]["created_at"].is_string());
-    let age = items[0]["age_seconds"].as_i64().unwrap();
+    let age = items[0]["age_secs"].as_i64().unwrap();
     assert!((89 * 60..=91 * 60).contains(&age), "{age}");
 
     // What the sweep deletes after the release is exactly that list.

@@ -63,15 +63,15 @@ async fn list_and_get_need_admin_approvals_read_and_never_show_arguments() {
         assert!(v["message"].as_str().unwrap().contains("admin:approvals"), "{v}");
     }
     // Pending: the registry holds the arguments, the admin views must still not carry them.
-    let (status, list) = get_as(&w, &reader, "/admin/approvals?state=pending").await;
+    let (status, list) = get_as(&w, &reader, "/admin/approvals?status=pending").await;
     assert_eq!(status, 200, "{list}");
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     let item = &list["items"][0];
-    assert_eq!((item["id"].as_str(), item["user"].as_str(), item["state"].as_str()), (Some(id.to_string().as_str()), Some("alice"), Some("pending")));
+    assert_eq!((item["id"].as_str(), item["user"]["username"].as_str(), item["status"].as_str()), (Some(id.to_string().as_str()), Some("alice"), Some("pending")));
     assert_eq!(item["arguments_sha256"], sha);
     assert!(item.get("arguments").is_none(), "{item}");
     let (status, got) = get_as(&w, &reader, &format!("/admin/approvals/{id}")).await;
-    assert_eq!((status, got["user"].as_str(), got["state"].as_str()), (200, Some("alice"), Some("pending")));
+    assert_eq!((status, got["user"]["username"].as_str(), got["status"].as_str()), (200, Some("alice"), Some("pending")));
     assert!(got.get("arguments").is_none(), "{got}");
     // The same object is `arguments`-free for the owner's list too; only her `GET :id` shows them.
     assert!(get(&w, &format!("/v1/approvals/{id}")).await.1.get("arguments").is_some());
@@ -79,10 +79,10 @@ async fn list_and_get_need_admin_approvals_read_and_never_show_arguments() {
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
     finish(&w, r).await;
     let (_, list) = get_as(&w, &reader, "/admin/approvals").await;
-    assert_eq!(list["items"][0]["user"], "alice");
+    assert_eq!(list["items"][0]["user"]["username"], "alice");
     assert!(list["items"][0].get("arguments").is_none());
     let (status, got) = get_as(&w, &reader, &format!("/admin/approvals/{id}")).await;
-    assert_eq!((status, got["state"].as_str(), got["user"].as_str()), (200, Some("approved"), Some("alice")));
+    assert_eq!((status, got["status"].as_str(), got["user"]["username"].as_str()), (200, Some("approved"), Some("alice")));
     assert!(got.get("arguments").is_none());
     // A missing id.
     assert_eq!(get_as(&w, &reader, &format!("/admin/approvals/{}", Uuid::new_v4())).await.0, 404);
@@ -101,18 +101,18 @@ async fn list_filters_by_user_and_state() {
         v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
     };
     // Everyone's pending approvals, from the registry.
-    let (_, v) = get_as(&w, &reader, "/admin/approvals?state=pending").await;
+    let (_, v) = get_as(&w, &reader, "/admin/approvals?status=pending").await;
     assert_eq!(ids(&v), vec![id.to_string()]);
     // By user.
     let (_, v) = get_as(&w, &reader, "/admin/approvals?user=bob").await;
     assert_eq!(ids(&v), vec![bob_denied.to_string()]);
-    assert_eq!(v["items"][0]["user"], "bob");
-    let (_, v) = get_as(&w, &reader, "/admin/approvals?user=alice&state=pending").await;
+    assert_eq!(v["items"][0]["user"]["username"], "bob");
+    let (_, v) = get_as(&w, &reader, "/admin/approvals?user=alice&status=pending").await;
     assert_eq!(ids(&v), vec![id.to_string()]);
-    let (_, v) = get_as(&w, &reader, "/admin/approvals?user=bob&state=pending").await;
+    let (_, v) = get_as(&w, &reader, "/admin/approvals?user=bob&status=pending").await;
     assert!(ids(&v).is_empty());
     // By state, from the table.
-    let (_, v) = get_as(&w, &reader, "/admin/approvals?state=denied").await;
+    let (_, v) = get_as(&w, &reader, "/admin/approvals?status=denied").await;
     assert_eq!(ids(&v), vec![bob_denied.to_string()]);
     // Newest first, with a cursor.
     let (_, v) = get_as(&w, &reader, "/admin/approvals?limit=1").await;
@@ -124,8 +124,8 @@ async fn list_filters_by_user_and_state() {
     // Unknown user and bad state.
     let (status, v) = get_as(&w, &reader, "/admin/approvals?user=ghost").await;
     assert_eq!((status, v["field"].as_str()), (404, Some("user")));
-    let (status, v) = get_as(&w, &reader, "/admin/approvals?state=bogus").await;
-    assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_state"), Some("state")));
+    let (status, v) = get_as(&w, &reader, "/admin/approvals?status=bogus").await;
+    assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_status"), Some("status")));
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
     finish(&w, r).await;
 }
@@ -144,7 +144,7 @@ async fn deny_needs_admin_verb_and_reaches_the_model_as_operator_declined() {
     assert_eq!(deny_as(&w, &nobody, id).await.0, 403);
     assert!(w.deps.turn_control.approvals().get(id).is_some(), "a refused deny left the approval pending");
     let (status, v) = deny_as(&w, &denier, id).await;
-    assert_eq!((status, v["state"].as_str(), v["resolution"].as_str(), v["user"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")));
+    assert_eq!((status, v["status"].as_str(), v["resolution"].as_str(), v["user"]["username"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")));
     assert!(v.get("arguments").is_none());
     finish(&w, r).await;
     assert_eq!(sends(&w), 0);
@@ -172,7 +172,7 @@ async fn deny_on_resolved_is_409_not_pending() {
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
     finish(&w, r).await;
     let (status, v) = deny_as(&w, &denier, id).await;
-    assert_eq!((status, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("approved")));
+    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("approved")));
     // The state is the stored one: nothing about the approval changed.
     assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
     // A missing id is a 404.
@@ -190,7 +190,7 @@ async fn a_slow_acknowledgement_answers_202_and_the_deny_still_lands() {
     let (status, v) = deny_as(&w, &denier, id).await;
     set_test_resolve_delay(None);
     assert_eq!(status, 202, "{v}");
-    assert_eq!((v["state"].as_str(), v["user"].as_str()), (Some("pending"), Some("alice")));
+    assert_eq!((v["status"].as_str(), v["user"]["username"].as_str()), (Some("pending"), Some("alice")));
     finish(&w, r).await;
     assert_eq!(settled_rows(&w.pool).await, vec![("denied".to_string(), Some("admin".to_string()))]);
 }
@@ -202,7 +202,7 @@ async fn the_admin_views_and_the_deny_response_carry_the_rationale_or_null() {
     let denier = admin_with(&w, "denier", "admin").await;
     let (r1, id1, _) = start(&w, "c1").await;
     let (r2, id2, _) = start(&w, "c2").await;
-    let (_, list) = get_as(&w, &reader, "/admin/approvals?state=pending").await;
+    let (_, list) = get_as(&w, &reader, "/admin/approvals?status=pending").await;
     let by_id = |v: &Value, id: Uuid| {
         v["items"].as_array().unwrap().iter().find(|i| i["id"] == id.to_string()).cloned().expect("listed")
     };
@@ -219,7 +219,7 @@ async fn the_admin_views_and_the_deny_response_carry_the_rationale_or_null() {
     finish(&w, r2).await;
     // Resolved rows come from the table and keep it.
     let (_, got) = get_as(&w, &reader, &format!("/admin/approvals/{id1}")).await;
-    assert_eq!((got["state"].as_str(), got["rationale"].as_str()), (Some("denied"), Some("to send the weekly report")));
+    assert_eq!((got["status"].as_str(), got["rationale"].as_str()), (Some("denied"), Some("to send the weekly report")));
     // The admin deny's decision audit row carries it too.
     let rows: Vec<(Option<String>,)> =
         sqlx::query_as("SELECT rationale FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id")

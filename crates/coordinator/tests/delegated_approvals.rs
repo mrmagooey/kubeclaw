@@ -103,7 +103,7 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     assert_eq!(got.len(), 1);
     assert_eq!(got[0]["id"], id.to_string());
     assert_eq!(
-        (got[0]["tool"].as_str(), got[0]["state"].as_str()),
+        (got[0]["tool"].as_str(), got[0]["status"].as_str()),
         (Some("mail__send"), Some("pending"))
     );
     assert_eq!(got[0]["user"]["username"], "alice");
@@ -160,7 +160,7 @@ async fn a_grant_with_approvals_decide_also_reads_and_the_owners_own_routes_stay
     // The owner route is unchanged: alice sees her own with arguments and digest, bob sees none of hers there.
     let (_, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
     assert_eq!(own["arguments"]["to"], MARKER);
-    let (_, bobs) = d.get(&d.bob, "/v1/approvals?state=pending").await;
+    let (_, bobs) = d.get(&d.bob, "/v1/approvals?status=pending").await;
     assert!(items(&bobs).is_empty());
     assert_eq!(d.get(&d.bob, &format!("/v1/approvals/{id}")).await.0, 404);
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
@@ -316,7 +316,7 @@ async fn a_delegates_own_approvals_are_not_on_the_delegated_routes() {
         "not_found"
     );
     assert_eq!(
-        items(&get(&d.w, "/v1/approvals?state=pending").await.1).len(),
+        items(&get(&d.w, "/v1/approvals?status=pending").await.1).len(),
         1,
         "her own route still lists it"
     );
@@ -594,7 +594,7 @@ async fn the_stream_delivers_a_visible_owners_events_and_stops_after_a_revoke() 
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
     let resolved = sse.next().await;
     assert_eq!(
-        (resolved.name.as_str(), resolved.data["state"].as_str()),
+        (resolved.name.as_str(), resolved.data["status"].as_str()),
         ("approval.resolved", Some("denied"))
     );
     finish(&d.w, run).await;

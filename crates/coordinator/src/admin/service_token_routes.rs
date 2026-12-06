@@ -8,6 +8,7 @@ use super::service_principal::ensure_default_buckets;
 use super::access::Authed;
 use super::{AdminState};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
 use kubeclaw_store::registry::WorkloadDecl;
@@ -110,7 +111,7 @@ pub async fn mint_service_token_route(
     AdminPath(capability): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     OptionalStrictJson(body): OptionalStrictJson<ServiceTokenRequest>,
-) -> Result<Json<ServiceTokenResponse>, AdminError> {
+) -> Result<(StatusCode, Json<ServiceTokenResponse>), AdminError> {
     let ttl = ttl(&body)?;
     let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
@@ -144,7 +145,8 @@ pub async fn mint_service_token_route(
     }
     ensure_default_buckets(&state, svc.id).await?;
     tracing::info!(admin = %admin.0, capability = ?capability, created = svc.created, "admin service-token minted");
-    mint(&state, &capability, svc.id, svc.token_epoch, ttl)
+    // A POST that creates a credential answers `201` (it is minted again on every call).
+    mint(&state, &capability, svc.id, svc.token_epoch, ttl).map(|j| (StatusCode::CREATED, j))
 }
 
 pub async fn rotate_service_token_route(

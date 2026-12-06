@@ -521,26 +521,42 @@ pub async fn username_and_integration(
         .await
 }
 
-/// The admin user list: keyset on `username` (`after`, exclusive), optional exact `status`, optional `created_at >
-/// created_after` (`created_at > $4` is NULL for pre-upgrade rows, which excludes them), at most `limit` rows.
+/// `SELECT id, username, integration FROM "user" WHERE id = ANY($1)`: what the user references of one page need, in ONE query
+/// (unknown ids are absent). An erased user's tombstone row still holds the old username: it is not returned, so a reference to an
+/// erased user is the unresolved form.
+pub async fn user_refs_by_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, String, bool)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, username, integration FROM "user" WHERE id = ANY($1) AND erased_at IS NULL"#)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
+/// The admin user list: keyset on `username` (`after`, exclusive), optional exact `status`, optional half-open `created_at` window
+/// `[since, until)` (NULL for pre-upgrade rows, which a window excludes), at most `limit` rows.
 pub async fn list_users_page(
     db: impl sqlx::PgExecutor<'_>,
     after: Option<String>,
     limit: i64,
     status: Option<String>,
-    created_after: Option<chrono::DateTime<chrono::Utc>>,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<UserRow>, sqlx::Error> {
     sqlx::query_as(
         r#"SELECT id, username, status, created_at, status_changed_at, integration FROM "user"
            WHERE ($1::text IS NULL OR username > $1)
              AND ($3::text IS NULL OR status = $3)
-             AND ($4::timestamptz IS NULL OR created_at > $4)
+             AND ($4::timestamptz IS NULL OR created_at >= $4)
+             AND ($5::timestamptz IS NULL OR created_at < $5)
            ORDER BY username LIMIT $2"#,
     )
     .bind(after)
     .bind(limit)
     .bind(status)
-    .bind(created_after)
+    .bind(since)
+    .bind(until)
     .fetch_all(db)
     .await
 }

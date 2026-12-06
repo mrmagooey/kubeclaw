@@ -204,7 +204,7 @@ async fn group_members_page_too() {
     let names: Vec<&str> = pages
         .iter()
         .flatten()
-        .map(|m| m["username"].as_str().unwrap())
+        .map(|m| m["user"]["username"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["m-0", "m-1", "m-2", "m-3", "m-4"]);
 }
@@ -227,7 +227,7 @@ async fn service_token_mint_and_rotate_accept_no_body_no_content_type_or_an_empt
     let url = format!("http://{addr}/admin/registry/capabilities/rag/service-token");
     // No body, no content type.
     let r = c.post(&url).bearer_auth(&token).send().await.unwrap();
-    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
     // Empty body with a JSON content type.
     let r = c
         .post(&url)
@@ -237,7 +237,7 @@ async fn service_token_mint_and_rotate_accept_no_body_no_content_type_or_an_empt
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     // Rotate, bodiless.
     let r = c
         .post(format!("{url}/rotate"))
@@ -421,7 +421,7 @@ async fn identity_filters_and_cursor_compose() {
     let pages = walk(
         addr,
         &token,
-        "/admin/identities?needs_relink=true&instance=dev-a",
+        "/admin/identities?needs_relink=true&channel_instance=dev-a",
         2,
     )
     .await;
@@ -434,7 +434,7 @@ async fn identity_filters_and_cursor_compose() {
     let healthy = walk(
         addr,
         &token,
-        "/admin/identities?needs_relink=false&instance=dev-a",
+        "/admin/identities?needs_relink=false&channel_instance=dev-a",
         1,
     )
     .await;

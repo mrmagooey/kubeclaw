@@ -209,7 +209,7 @@ fn the_operator_can_find_bind_and_erase_a_legacy_conversation() -> Result<()> {
         "conversation",
         "ls",
         "--unowned",
-        "--instance",
+        "--channel-instance",
         "web-e2e",
         "--ref",
         &legacy_ref,
@@ -233,7 +233,7 @@ fn the_operator_can_find_bind_and_erase_a_legacy_conversation() -> Result<()> {
         "conversation",
         "ls",
         "--unowned",
-        "--instance",
+        "--channel-instance",
         "web-e2e",
         "--ref",
         &legacy_ref,
@@ -257,8 +257,9 @@ fn the_operator_can_find_bind_and_erase_a_legacy_conversation() -> Result<()> {
         ))?,
         "0"
     );
+    // Deleting an absent conversation is a 204 now; that it is gone is asserted by the get below.
     let (ok, _o, e) = admin.run(&["conversation", "rm", &id])?;
-    assert!(!ok, "a second rm is a 404: {e}");
+    assert!(ok, "a second rm of an absent conversation is a 204: {e}");
     let (ok, _o, e) = admin.run(&["conversation", "get", &id])?;
     assert!(
         !ok && e.starts_with("not found: ") && e.contains("(not_found"),

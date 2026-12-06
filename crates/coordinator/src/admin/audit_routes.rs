@@ -46,8 +46,8 @@ strict_page!(ListAuditQuery);
 #[derive(Serialize)]
 pub(crate) struct AuditRowResponse {
     id: i64,
-    user_id: Option<String>,
-    username: Option<String>,
+    /// The principal as a user reference; `null` for a row with no principal.
+    user: serde_json::Value,
     resource: String,
     verb: String,
     verdict: String,
@@ -65,8 +65,7 @@ impl From<audit::AuditRow> for AuditRowResponse {
     fn from(row: audit::AuditRow) -> Self {
         AuditRowResponse {
             id: row.id,
-            user_id: row.principal.map(|p| p.to_string()),
-            username: row.principal_username,
+            user: super::userref::joined(row.principal, row.principal_username.as_deref(), row.principal_integration),
             resource: row.resource,
             verb: row.verb,
             verdict: row.verdict,
@@ -75,18 +74,16 @@ impl From<audit::AuditRow> for AuditRowResponse {
             via: row.via,
             rationale: row.rationale,
             agent_run_id: row.agent_run_id.map(|r| r.to_string()),
-            created_at: row.created_at.to_rfc3339(),
+            created_at: super::timefmt::rfc3339(row.created_at),
         }
     }
 }
 
 impl AuditRowResponse {
-    /// The delegated view of the row: the same fields, with the target's `user` label in place of `user_id`/`username`.
+    /// The delegated view of the row: the same fields, with the target's `user` label.
     pub(super) fn with_user_label(self, label: serde_json::Value) -> serde_json::Value {
         let mut v = serde_json::to_value(self).expect("a plain struct serializes");
         if let Some(m) = v.as_object_mut() {
-            m.remove("user_id");
-            m.remove("username");
             m.insert("user".to_string(), label);
         }
         v
@@ -99,12 +96,7 @@ pub(super) fn parse_ts(
     name: &str,
     raw: Option<&str>,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
-    raw.map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
-        .map_err(|_| {
-            AdminError::bad_request(format!("invalid_{name}"), format!("`{name}` must be an RFC 3339 timestamp")).with_field(name.to_string())
-        })
+    super::timefmt::instant_param(name, raw)
 }
 
 /// The `user` filter: a username resolved to its id (404 naming `user` when unknown).

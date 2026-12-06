@@ -2,6 +2,10 @@
 //! a `Z` suffix and millisecond precision, `2026-12-06T09:30:00.123Z`. Every route converted to the conventions renders its instants
 //! through [`rfc3339`]; later cycles move the rest.
 //! Calendar days are not instants and stay `YYYY-MM-DD`.
+//!
+//! Three ways in, by what builds the view: [`ser`] (`#[serde(serialize_with = ...)]`) on a view struct's instant fields, [`value`] for a
+//! view built as `serde_json::Value`, and [`instants`] for an object produced by shared code, with an explicit list of keys. Request
+//! parsing of an instant ([`parse`]) accepts any RFC 3339 offset and precision.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
@@ -16,9 +20,49 @@ pub(crate) fn value(t: Option<DateTime<Utc>>) -> Value {
     t.map_or(Value::Null, |t| Value::String(rfc3339(t)))
 }
 
-/// The instant keys of the run and tool-call views (shared with the owner routes, whose serialization keeps its old precision until
-/// cycle D).
-pub(crate) const RUN_INSTANTS: &[&str] = &["created_at", "started_at", "ended_at", "deadline_at"];
+/// Parses a request instant: RFC 3339 with any offset and any fractional precision, normalized to UTC.
+pub(crate) fn parse(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// A `since` / `until` query value: RFC 3339 with any offset or `None`; anything else is `400 invalid_<name>` naming the parameter.
+/// A window is half-open, `[since, until)`.
+#[allow(clippy::result_large_err)]
+pub(crate) fn instant_param(
+    name: &str,
+    raw: Option<&str>,
+) -> Result<Option<DateTime<Utc>>, super::error::AdminError> {
+    raw.map(|s| {
+        parse(s).ok_or_else(|| {
+            super::error::AdminError::bad_request(
+                format!("invalid_{name}"),
+                format!("`{name}` must be an RFC 3339 timestamp"),
+            )
+            .with_field(name.to_string())
+        })
+    })
+    .transpose()
+}
+
+/// `#[serde(serialize_with = "...")]` functions that render an instant field in the one format.
+pub(crate) mod ser {
+    use chrono::{DateTime, Utc};
+    use serde::Serializer;
+
+    pub(crate) fn dt<S: Serializer>(t: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::rfc3339(*t))
+    }
+
+    pub(crate) fn opt<S: Serializer>(t: &Option<DateTime<Utc>>, s: S) -> Result<S::Ok, S::Error> {
+        match t {
+            Some(t) => s.serialize_str(&super::rfc3339(*t)),
+            None => s.serialize_none(),
+        }
+    }
+}
+
 /// The instant keys of an approval view.
 pub(crate) const APPROVAL_INSTANTS: &[&str] = &["created_at", "expires_at", "decided_at"];
 /// The instant keys of a user resource.

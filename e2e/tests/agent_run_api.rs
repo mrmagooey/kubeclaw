@@ -425,14 +425,14 @@ fn a_run_started_with_an_api_key_completes_replays_by_key_and_is_deleted() -> Re
     // The list shows it (and only the caller's own runs).
     let page = env.view(&["list", "--status", "completed", "--profile", "general"])?;
     ensure!(
-        page["items"]
-            .as_array()
+        // The CLI follows every page and prints the merged items.
+        page.as_array()
             .is_some_and(|items| items.iter().any(|i| i["id"] == id.as_str())),
         "{page}"
     );
     let (ok, out, _) = env.run(&env.other_key, &["list"])?;
     ensure!(
-        ok && parse(&out)?["items"].as_array().is_some_and(Vec::is_empty),
+        ok && parse(&out)?.as_array().is_some_and(Vec::is_empty),
         "another user's list is not empty: {out}"
     );
     let (ok, _, err) = env.run(&env.other_key, &["get", &id])?;
@@ -443,7 +443,7 @@ fn a_run_started_with_an_api_key_completes_replays_by_key_and_is_deleted() -> Re
 
     // Delete a terminal run: gone, and its key is burned.
     let deleted = env.view(&["delete", &id])?;
-    ensure!(deleted["deleted"] == true, "{deleted}");
+    ensure!(deleted["exists"] == false, "{deleted}");
     let (ok, _, err) = env.run(&env.key, &["get", &id])?;
     ensure!(
         !ok && err.contains("not found"),
@@ -514,7 +514,7 @@ fn a_slow_run_is_cancelled_and_then_deleted() -> Result<()> {
     );
 
     ensure!(
-        env.view(&["delete", &id])?["deleted"] == true,
+        env.view(&["delete", &id])?["exists"] == false,
         "delete of the cancelled run"
     );
     let (ok, _, err) = env.run(&env.key, &["get", &id])?;

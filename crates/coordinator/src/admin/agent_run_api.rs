@@ -23,7 +23,7 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_store::agent_run::{self, ApiRun, RunRow, RunStatus};
+use kubeclaw_store::agent_run::{self, ApiRun, RunStatus};
 use kubeclaw_store::conversation::{self, EraseBy};
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId};
 use kubeclaw_store::PrincipalId;
@@ -175,14 +175,29 @@ fn not_found(kind: Kind) -> AdminError {
 }
 
 /// The full view of a run for the API it is served on.
-async fn view_of(state: &AdminState, run: &ApiRun, kind: Kind) -> Result<Value, AdminError> {
+async fn view_of(
+    state: &AdminState,
+    run: &ApiRun,
+    kind: Kind,
+    user: &Value,
+) -> Result<Value, AdminError> {
     match kind {
-        Kind::Run => run_view(state, run).await,
+        Kind::Run => run_view(state, run, user).await,
         Kind::ToolCall => Ok(super::tool_call_api::full_view(
             run,
             &run_result(state, run).await?,
+            user,
         )),
     }
+}
+
+/// The caller as the `user` of the runs they read: `{id, username, integration}`. Never an error: it runs after a run was started or
+/// cancelled, and a failed lookup there must not turn the success into a 401/500 (the unresolved reference is the fallback).
+pub(crate) async fn owner_ref(state: &AdminState, principal: PrincipalId) -> Value {
+    super::userref::after_effect(
+        principal.0,
+        kubeclaw_store::rbac::username_and_integration(&state.pool, principal.0).await,
+    )
 }
 
 /// The caller: authenticated (the middleware did that) and not the anonymous principal (401). The enabled flag is NOT checked here: with
@@ -270,7 +285,7 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
     [
         "profile",
         "task",
-        "deadline_seconds",
+        "deadline_secs",
         "approvals",
         "attachments",
         "tool",
@@ -323,17 +338,7 @@ pub(crate) fn report_text(raw: &str) -> String {
     body.chars().take(RESULT_MAX_CHARS).collect()
 }
 
-pub(crate) fn is_terminal(row: &RunRow) -> bool {
-    row.status().is_some_and(RunStatus::is_terminal)
-}
-
-/// `{id, name}` of the API key that started the run, or `null` (a session start, or a run from before the key was recorded).
-pub(crate) fn api_key_of(run: &ApiRun) -> Value {
-    match (&run.row.api_key_id, &run.row.api_key_name) {
-        (Some(id), Some(name)) => json!({"id": id, "name": name}),
-        _ => Value::Null,
-    }
-}
+pub(crate) use super::run_view::is_terminal;
 
 /// The id of the API key that authenticated the request; `None` for a session.
 pub(crate) fn key_id_of(authed: &Authed) -> Option<Uuid> {
@@ -343,48 +348,27 @@ pub(crate) fn key_id_of(authed: &Authed) -> Option<Uuid> {
     }
 }
 
-/// The fields of the run view common to a list item and a full view.
-fn base_view(run: &ApiRun) -> serde_json::Map<String, Value> {
-    let r = &run.row;
-    let is_error = match r.status() {
-        Some(s) if s.is_terminal() => json!(matches!(
-            s,
-            RunStatus::TimedOut | RunStatus::Cancelled | RunStatus::Failed
-        )),
-        _ => Value::Null,
-    };
-    let Value::Object(map) = json!({
-        "id": r.id,
-        "profile": r.profile,
-        "status": r.status,
-        "created_at": r.created_at,
-        "started_at": r.started_at,
-        "ended_at": r.ended_at,
-        "deadline_at": run.deadline_at,
-        "iterations": r.iterations,
-        "tool_calls": r.tool_calls,
-        "model_calls": r.model_calls,
-        "input_tokens": r.input_tokens,
-        "output_tokens": r.output_tokens,
-        "approval_reachable": r.approval_reachable,
-        "is_error": is_error,
-        "api_key": api_key_of(run),
-    }) else {
-        unreachable!("a json object literal")
-    };
-    map
+/// The fields of the run view common to a list item and a full view: [`run_view::base`] plus the agent run's counters.
+fn base_view(run: &ApiRun, user: &Value) -> serde_json::Map<String, Value> {
+    let mut m = super::run_view::base(run, user);
+    super::run_view::agent_counters(&mut m, &run.row);
+    m
 }
 
-/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source`, `pending_approval_id` and `approvals`.
-pub fn list_item(run: &ApiRun) -> Value {
-    Value::Object(base_view(run))
+/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source` and
+/// `pending_approval_id`.
+pub fn list_item(run: &ApiRun, user: &Value) -> Value {
+    Value::Object(base_view(run, user))
 }
 
 /// The full view `V`: a terminal run carries its result (the task's text, else the preview, else `null`/`null`).
-pub(crate) async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError> {
+pub(crate) async fn run_view(
+    state: &AdminState,
+    run: &ApiRun,
+    user: &Value,
+) -> Result<Value, AdminError> {
     let r = &run.row;
-    let mut v = base_view(run);
-    v.insert("approvals".into(), json!(r.approvals));
+    let mut v = base_view(run, user);
     v.insert("task".into(), json!(r.task_text));
     let RunResult {
         text,
@@ -437,9 +421,8 @@ async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, Admin
 
 /// (pub: the docs test derives the documented keys from it.) The view of a run this very request started: `pending`, no result, no pending approval. Built without any read, so a database failure
 /// after the run exists can never turn the 202 into a 500.
-pub fn fresh_view(run: &ApiRun) -> Value {
-    let mut v = base_view(run);
-    v.insert("approvals".into(), json!(run.row.approvals));
+pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
+    let mut v = base_view(run, user);
     v.insert("task".into(), json!(run.row.task_text));
     v.insert("pending_approval_id".into(), Value::Null);
     v.insert("result".into(), Value::Null);
@@ -515,7 +498,8 @@ async fn start(
         .await
     {
         ApiStartOutcome::Started(run) => {
-            let mut response = json_response(StatusCode::ACCEPTED, fresh_view(&run));
+            let user = owner_ref(state, principal).await;
+            let mut response = json_response(StatusCode::ACCEPTED, fresh_view(&run, &user));
             if let Ok(location) = HeaderValue::from_str(&format!("/v1/agent-runs/{}", run.row.id)) {
                 response.headers_mut().insert(header::LOCATION, location);
             }
@@ -523,7 +507,11 @@ async fn start(
         }
         // A replay is the CURRENT run (possibly finished), whose view reads the result and the pending approval: a failed read is a 500.
         ApiStartOutcome::Replayed(run) => {
-            Ok(json_response(StatusCode::OK, run_view(state, &run).await?))
+            let user = owner_ref(state, principal).await;
+            Ok(json_response(
+                StatusCode::OK,
+                run_view(state, &run, &user).await?,
+            ))
         }
         // A busy gate is a 503 the client retries after a short wait.
         ApiStartOutcome::Refused(ApiRefusal::StartBusy) => {
@@ -641,6 +629,7 @@ pub(crate) async fn list(
             .map_err(internal)?
             .into_iter()
             .collect();
+    let user = owner_ref(state, principal).await;
     let items = page
         .items
         .into_iter()
@@ -648,8 +637,8 @@ pub(crate) async fn list(
             let deadline_at = deadlines.get(&row.id).copied();
             let run = ApiRun { row, deadline_at };
             match kind {
-                Kind::Run => list_item(&run),
-                Kind::ToolCall => super::tool_call_api::list_item(&run),
+                Kind::Run => list_item(&run, &user),
+                Kind::ToolCall => super::tool_call_api::list_item(&run, &user),
             }
         })
         .collect();
@@ -724,9 +713,10 @@ pub(crate) async fn get(
             }
         }
     }
+    let user = owner_ref(state, principal).await;
     Ok(json_response(
         StatusCode::OK,
-        view_of(state, &run, kind).await?,
+        view_of(state, &run, kind, &user).await?,
     ))
 }
 
@@ -774,7 +764,11 @@ pub(crate) async fn cancel(
     };
     // The row as it is now: the run's watcher or the agent pass ends it within seconds.
     let run = load(state, id, principal, kind).await?;
-    Ok(json_response(status, view_of(state, &run, kind).await?))
+    let user = owner_ref(state, principal).await;
+    Ok(json_response(
+        status,
+        view_of(state, &run, kind, &user).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -799,7 +793,14 @@ pub(crate) async fn delete(
     let principal = caller(state, authed)?;
     let id = parse_id(id, kind)?;
     parse_query::<NoParams>(uri)?;
-    let run = load(state, id, principal, kind).await?;
+    // Repeating a delete (the run is gone) answers `204`; an id that is another user's answers the same, so it tells nothing.
+    let run = match load(state, id, principal, kind).await {
+        Ok(run) => run,
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+            return Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(e) => return Err(e),
+    };
     if !is_terminal(&run.row) {
         return Err(
             AdminError::conflict("run_not_terminal", "cancel the run first").with_field("id"),
@@ -810,7 +811,7 @@ pub(crate) async fn delete(
         .await
         .map_err(internal)?
     else {
-        return Err(not_found(kind));
+        return Ok(StatusCode::NO_CONTENT.into_response());
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -850,7 +851,7 @@ pub(crate) async fn delete(
             tracing::info!(user = %principal.0, run = %id, "agent run deleted via api");
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        None => Err(not_found(kind)),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
 }
 
@@ -915,8 +916,8 @@ mod tests {
             Some("task")
         );
         assert_eq!(
-            field_of("deadline_seconds must be an integer from 30 to 86400").as_deref(),
-            Some("deadline_seconds")
+            field_of("deadline_secs must be an integer from 30 to 86400").as_deref(),
+            Some("deadline_secs")
         );
         assert_eq!(
             field_of("approvals must be a boolean").as_deref(),

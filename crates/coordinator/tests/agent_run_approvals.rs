@@ -334,8 +334,8 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!(gated_calls(&w), 0, "nothing ran before the decision");
 
     // The API list, the SSE snapshot, the object, and the admin list all carry the label.
-    let label = json!({"id": run.to_string(), "profile": "ra_api", "mode": "foreground"});
-    let (_, list) = http_get(&w, &w.token, "/v1/approvals?state=pending").await;
+    let label = json!({"id": run.to_string(), "profile": "ra_api", "mode": "foreground", "api_key": null});
+    let (_, list) = http_get(&w, &w.token, "/v1/approvals?status=pending").await;
     assert_eq!((list["items"][0]["agent_run"].clone(), list["items"][0]["parked"].clone()), (label.clone(), json!(false)));
     let (_, one) = http_get(&w, &w.token, &format!("/v1/approvals/{id}")).await;
     assert_eq!(one["agent_run"], label);
@@ -343,7 +343,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     seed_password(&w.pool, admin).await;
     grant_role(&w.pool, "user", &admin.0.to_string(), "read", "admin:approvals").await;
     let admin_token = common::http_login(w.addr, "root", PASSWORD).await;
-    let (status, admin_list) = http_get(&w, &admin_token, "/admin/approvals?state=pending").await;
+    let (status, admin_list) = http_get(&w, &admin_token, "/admin/approvals?status=pending").await;
     assert_eq!((status, admin_list["items"][0]["agent_run"].clone()), (200, label.clone()));
     let mut events = w.deps.turn_control.approvals().subscribe();
     let sse = w.http.get(format!("http://{}/v1/approvals/events", w.addr)).bearer_auth(&w.token).send().await.unwrap();
@@ -353,7 +353,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!((name.as_str(), snapshot["items"][0]["agent_run"].clone()), ("snapshot", label.clone()));
 
     let (status, done) = api_decide(&w, id, "approve", &sha).await;
-    assert_eq!((status, done["state"].as_str(), done["agent_run"].clone()), (200, Some("approved"), label.clone()));
+    assert_eq!((status, done["status"].as_str(), done["agent_run"].clone()), (200, Some("approved"), label.clone()));
     let (name, resolved) = sse.event().await;
     assert_eq!((name.as_str(), resolved["agent_run"].clone(), resolved["parked"].clone()), ("approval.resolved", label.clone(), json!(false)));
     finish(&w, r).await;
@@ -372,7 +372,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!(audit(&w.pool).await, vec![("approved".to_string(), Some(run))], "the audit row names the run");
     // The stored row reads back with its label too (the label is not in the table's own columns).
     let (_, stored) = http_get(&w, &w.token, &format!("/v1/approvals/{id}")).await;
-    assert_eq!((stored["state"].clone(), stored["agent_run"].clone(), stored["parked"].clone()), (json!("approved"), label, json!(false)));
+    assert_eq!((stored["status"].clone(), stored["agent_run"].clone(), stored["parked"].clone()), (json!("approved"), label, json!(false)));
     assert_eq!(outcomes("ra_api"), [1, 0, 0, 0, 0], "the metric counts the approval once");
     assert!(
         kubeclaw_coordinator::metrics::render_all()

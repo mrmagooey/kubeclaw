@@ -258,7 +258,7 @@ async fn put_get_list_delete_round_trip_with_defaults_applied() {
     assert_eq!(del.status(), 204);
     assert_eq!(f.get("/admin/sandboxes/box").await.0, 404);
     let del = f.client.delete(format!("http://{}/admin/sandboxes/box", f.addr)).bearer_auth(&f.token).send().await.unwrap();
-    assert_eq!(del.status(), 404, "deleting a missing sandbox");
+    assert_eq!(del.status(), 204, "deleting a missing sandbox is the repeat of a delete");
 }
 
 #[tokio::test]

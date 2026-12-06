@@ -27,16 +27,15 @@ use axum::Json;
 use kubeclaw_store::access_grant::Scope;
 use kubeclaw_store::agent_run::{self, ApiRun, TOOL_CALL_PROFILE};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::access::AdminRoutes;
-use super::agent_run_api::{is_terminal, list_item as run_item, run_view};
+use super::agent_run_api::{list_item as run_item, run_view};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
-use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
 use crate::delegation::{self, ReadSurface, Session, Target};
@@ -63,18 +62,14 @@ fn is_tool_call(run: &ApiRun) -> bool {
     run.row.profile == TOOL_CALL_PROFILE
 }
 
-/// The list item of a run: the owner's list view of its kind (a tool call: tool name, status and times only), plus `kind` and `user`.
+/// The list item of a run: the owner's list view of its kind (a tool call: tool name, status and times only); `kind`, `terminal` and the
+/// owner's `user` are keys of every run object.
 fn item(run: &ApiRun, label: &Value) -> Value {
-    let (kind, mut v) = if is_tool_call(run) {
-        ("tool_call", call_item(run))
+    if is_tool_call(run) {
+        call_item(run, label)
     } else {
-        ("agent_run", run_item(run))
-    };
-    v["kind"] = json!(kind);
-    v["terminal"] = json!(is_terminal(&run.row));
-    v["user"] = label.clone();
-    timefmt::instants(&mut v, timefmt::RUN_INSTANTS);
-    v
+        run_item(run, label)
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,15 +153,11 @@ async fn full_agent_run(
     run: &ApiRun,
     label: &Value,
 ) -> Result<Value, AdminError> {
-    let mut v = run_view(state, run).await?;
+    let mut v = run_view(state, run, label).await?;
     // D6: the id of the approval a waiting run is parked on is not shown (it would lead to the arguments elsewhere).
     if let Some(o) = v.as_object_mut() {
         o.remove("pending_approval_id");
     }
-    v["kind"] = json!("agent_run");
-    v["terminal"] = json!(is_terminal(&run.row));
-    v["user"] = label.clone();
-    timefmt::instants(&mut v, timefmt::RUN_INSTANTS);
     Ok(v)
 }
 
@@ -175,6 +166,7 @@ mod tests {
     use super::*;
     use crate::llm::direct::direct_task;
     use kubeclaw_store::agent_run::{NewRun, RunStatus, StartedBy};
+    use serde_json::json;
 
     const ARG_MARKER: &str = "ARGUMENT-MARKER-7f3a";
     const RESULT_MARKER: &str = "RESULT-MARKER-91bc";

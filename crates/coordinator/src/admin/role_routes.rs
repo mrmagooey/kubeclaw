@@ -284,7 +284,11 @@ pub async fn delete_role_route(
             tracing::info!(admin = %principal.0, kind = "role", name = %name, action = "delete", "admin rbac delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such role")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/roles/:name", &name);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             escalation::log_refusal(&state.pool, principal, "role", &name, "delete", err).await;

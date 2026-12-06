@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation::{self, NotDominated};
-use super::pagination::{Page};
+use super::pagination::{exactly, Page};
 use super::access::Authed;
 use super::{AdminState};
 
@@ -162,7 +162,11 @@ pub async fn delete_group_route(
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("no such group").with_field("name")),
+        // Repeating a delete (or deleting a name that never existed: the two cannot be told apart) is `204` too.
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/groups/:name", &name);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<identity::GroupBoundByRoles>().is_some() => {
             let err = e.downcast_ref::<identity::GroupBoundByRoles>().unwrap();
             Err(AdminError::conflict("group_bound_by_roles", err.to_string()))
@@ -173,15 +177,20 @@ pub async fn delete_group_route(
 
 #[derive(Serialize)]
 pub(crate) struct GroupMemberResponse {
-    username: String,
+    /// The member, as a user reference.
+    user: serde_json::Value,
     source: String,
+    /// The paging key (`username`, `source`); not part of the object.
+    #[serde(skip)]
+    username: String,
 }
 
 impl From<identity::GroupMemberRow> for GroupMemberResponse {
     fn from(m: identity::GroupMemberRow) -> Self {
         GroupMemberResponse {
-            username: m.username,
+            user: super::userref::reference(m.user_id, &m.username, m.integration),
             source: m.source,
+            username: m.username,
         }
     }
 }
@@ -195,15 +204,14 @@ pub async fn list_group_members_route(
     StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<GroupMemberResponse>>, AdminError> {
     let page = q.page().resolve()?;
-    identity::get_group_members(&state.pool, &name)
+    let after = exactly::<2>(&page.after)?.map(|[u, s]| (u.clone(), s.clone()));
+    identity::get_group_members_page(&state.pool, &name, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?
         .map(|members| {
-            let members = members.into_iter().map(GroupMemberResponse::from).collect();
+            let members: Vec<GroupMemberResponse> = members.into_iter().map(GroupMemberResponse::from).collect();
             // (username, source): a username can appear once per source.
-            Json(Page::from_all(members, &page, |m| {
-                vec![m.username.clone(), m.source.clone()]
-            }))
+            Json(Page::from_probe(members, page.limit, |m| vec![m.username.clone(), m.source.clone()]))
         })
         .ok_or_else(|| AdminError::not_found("no such group").with_field("name"))
 }
@@ -228,7 +236,14 @@ pub async fn add_group_member_route(
         .await
         .map_err(|_| AdminError::internal())?;
 
+    let target = kubeclaw_store::rbac::user_row_by_username(&state.pool, &username)
+        .await
+        .map_err(|_| AdminError::internal())?;
     let member = GroupMemberResponse {
+        user: match &target {
+            Some((id, name, _, _, _, integration)) => super::userref::reference(*id, name, *integration),
+            None => serde_json::Value::Null,
+        },
         username: username.clone(),
         source: "local".to_string(),
     };
@@ -314,7 +329,11 @@ pub async fn remove_group_member_route(
             );
             Ok(StatusCode::NO_CONTENT)
         }
-        Ok(false) => Err(AdminError::not_found("the user is not a member of the group")),
+        // Not a member (any more): the repeat of a remove is `204`.
+        Ok(false) => {
+            super::strict::log_absent_delete("DELETE /admin/groups/:name/members/:username", &username);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{name}/{username}");

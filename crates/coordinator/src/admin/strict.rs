@@ -37,6 +37,13 @@ pub const OPEN_BODY_FIELDS: &[&str] = &[
     "resources",
 ];
 
+/// A `DELETE` of something that does not exist answers `204` like a real one (a hard-deleted row cannot be told from one that never
+/// existed), so a typo would be silent: it is logged at `info` with the route template and the name (through [`echoable`]), never
+/// audited.
+pub(crate) fn log_absent_delete(route: &str, name: &str) {
+    tracing::info!(route, name = %echoable(name), "DELETE of a target that does not exist (answered 204, nothing deleted)");
+}
+
 /// A name fit to echo in an error: the parameter or field name the caller sent, never a value.
 pub(crate) fn echoable(name: &str) -> String {
     let ok = !name.is_empty()

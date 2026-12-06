@@ -263,7 +263,7 @@ async fn authentication_and_grant_come_before_validation() {
         ("GET", "/admin/usage/budgets"),
         ("GET", "/admin/usage/budgets/user/alice/tokens/day"),
         ("DELETE", "/admin/usage/budgets/user/alice/tokens/day"),
-        ("GET", "/admin/usage?from=garbage"),
+        ("GET", "/admin/usage?from_date=garbage"),
         ("GET", "/admin/usage/calls?limit=0"),
     ];
     for (m, p) in routes {
@@ -348,7 +348,10 @@ async fn put_creates_updates_and_logs_and_names_the_subject() {
             (json!(5000), json!(0), json!(0))
         );
         assert!(
-            v["resets_at"].as_str().unwrap().ends_with("-01T00:00:00Z"),
+            v["resets_at"]
+                .as_str()
+                .unwrap()
+                .ends_with("-01T00:00:00.000Z"),
             "{v}"
         );
         let (s, v) = put(&w, tokens_put(subject.clone(), "month", 7000)).await;
@@ -676,22 +679,22 @@ async fn item_routes_validate_the_path_and_delete_removes() {
             );
         }
     }
-    // absent: 404 for GET and DELETE, also for an unknown subject
+    // absent: 404 for GET, 204 for DELETE (the repeat of a delete), also for an unknown subject
     for path in [
         "/admin/usage/budgets/user/alice/tokens/day",
         "/admin/usage/budgets/user/nobody/tokens/day",
         "/admin/usage/budgets/group/nogroup/tokens/day",
     ] {
         assert_eq!(get(&w, path).await.0, 404, "GET {path}");
-        assert_eq!(delete(&w, path).await.0, 404, "DELETE {path}");
+        assert_eq!(delete(&w, path).await.0, 204, "DELETE {path}");
     }
     let path = "/admin/usage/budgets/user/svc%3Adocs/tokens/day";
     assert_eq!(delete(&w, path).await.0, 204);
     assert_eq!(get(&w, path).await.0, 404);
     assert_eq!(
         delete(&w, path).await.0,
-        404,
-        "a second delete finds nothing"
+        204,
+        "the repeat of a delete is 204"
     );
     let logs = String::from_utf8(common::shared_log_buf().lock().unwrap().clone()).unwrap();
     assert!(logs.contains("admin usage budget removed"), "{logs}");
@@ -712,12 +715,16 @@ async fn the_report_groups_filters_and_validates() {
     seed_usage(&w).await;
     let today = Utc::now().date_naive();
     let from = (today - Duration::days(5)).to_string();
-    let q = |extra: &str| format!("/admin/usage?from={from}&to={today}{extra}");
+    let q = |extra: &str| format!("/admin/usage?from_date={from}&to_date={today}{extra}");
 
     let (s, v) = get(&w, &q("")).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(
-        (v["from"].clone(), v["to"].clone(), v["group_by"].clone()),
+        (
+            v["from_date"].clone(),
+            v["to_date"].clone(),
+            v["group_by"].clone()
+        ),
         (json!(from), json!(today.to_string()), json!("user"))
     );
     let r = rows_by_key(&v);
@@ -798,10 +805,10 @@ async fn the_report_groups_filters_and_validates() {
     assert!(rows_by_key(&v).contains_key("bob"));
 
     for (query, code) in [
-        ("from=2026-13-01", "invalid_date"),
-        ("to=nope", "invalid_date"),
-        ("from=2026-12-02&to=2026-12-01", "invalid_range"),
-        ("from=2024-01-01&to=2026-12-01", "range_too_long"),
+        ("from_date=2026-13-01", "invalid_date"),
+        ("to_date=nope", "invalid_date"),
+        ("from_date=2026-12-02&to_date=2026-12-01", "invalid_range"),
+        ("from_date=2024-01-01&to_date=2026-12-01", "range_too_long"),
         ("group_by=channel-instance", "invalid_group_by"),
         ("source=cron", "invalid_source"),
     ] {
@@ -809,7 +816,7 @@ async fn the_report_groups_filters_and_validates() {
         assert_eq!((s, v["code"].as_str()), (400, Some(code)), "{query}: {v}");
     }
     // exactly 400 days is allowed
-    let (s, _) = get(&w, "/admin/usage?from=2026-01-01&to=2027-02-04").await;
+    let (s, _) = get(&w, "/admin/usage?from_date=2026-01-01&to_date=2027-02-04").await;
     assert_eq!(s, 200);
 }
 
@@ -879,7 +886,7 @@ async fn calls_page_newest_first_with_a_cursor_and_filters() {
         "newest first: {stamps:?}"
     );
     let first = &seen[0];
-    assert_eq!(first["user"], "bob");
+    assert_eq!(first["user"]["username"], "bob");
     for k in [
         "id",
         "created_at",
@@ -918,19 +925,19 @@ async fn calls_page_newest_first_with_a_cursor_and_filters() {
     assert_eq!(v["items"], json!([]));
     let from = (t0 + Duration::minutes(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let to = (t0 + Duration::minutes(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let (_, v) = get(&w, &format!("/admin/usage/calls?from={from}&to={to}")).await;
+    let (_, v) = get(&w, &format!("/admin/usage/calls?since={from}&until={to}")).await;
     assert_eq!(
         v["items"].as_array().unwrap().len(),
         1,
-        "from inclusive, to exclusive: {v}"
+        "since inclusive, until exclusive: {v}"
     );
     for (q, code) in [
         ("limit=0", "invalid_limit"),
         ("limit=501", "invalid_limit"),
         ("cursor=%21", "invalid_cursor"),
-        ("from=yesterday", "invalid_timestamp"),
+        ("since=yesterday", "invalid_since"),
         (
-            "from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z",
+            "since=2026-12-02T00:00:00Z&until=2026-12-01T00:00:00Z",
             "invalid_range",
         ),
         ("source=cron", "invalid_source"),

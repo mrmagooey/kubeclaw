@@ -202,6 +202,7 @@ pub(crate) async fn decision_route(
     let by = DelegateRef {
         id: caller,
         username: grant.delegate_username.clone(),
+        integration: grant.delegate_integration,
         grant_id: grant.id,
     };
     let decider = Decider::Delegate {
