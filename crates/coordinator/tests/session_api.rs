@@ -19,14 +19,24 @@ use uuid::Uuid;
 const PW: &str = "correct horse battery";
 
 async fn seed_user(pool: &PgPool, username: &str, password: Option<&str>) -> Uuid {
-    kubeclaw_store::rbac::create_user(pool, username, password).await.unwrap();
-    kubeclaw_store::rbac::user_id_by_username(pool, username).await.unwrap().unwrap()
+    kubeclaw_store::rbac::create_user(pool, username, password)
+        .await
+        .unwrap();
+    kubeclaw_store::rbac::user_id_by_username(pool, username)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 /// A role holding `(verb, resource)` pairs, bound to a user or a group.
 async fn role(pool: &PgPool, subject_kind: &str, subject: &str, perms: &[(&str, &str)]) {
     let id = Uuid::new_v4();
-    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)").bind(id).bind(format!("r-{id}")).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, $2)")
+        .bind(id)
+        .bind(format!("r-{id}"))
+        .execute(pool)
+        .await
+        .unwrap();
     for (verb, resource) in perms {
         sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)")
             .bind(id)
@@ -81,7 +91,10 @@ async fn env_with(sw: Switches) -> Env {
     };
     let mut turns = kubeclaw_coordinator::turn::control::TurnControl::default();
     if sw.activity_off {
-        turns = turns.with_activity(ActivityHub::new(ActivityConfig { enabled: false, ..Default::default() }));
+        turns = turns.with_activity(ActivityHub::new(ActivityConfig {
+            enabled: false,
+            ..Default::default()
+        }));
     }
     let state = AdminState::new(
         auth,
@@ -99,9 +112,19 @@ async fn env_with(sw: Switches) -> Env {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
-    Env { pool, addr, http: reqwest::Client::new(), _guard: guard }
+    Env {
+        pool,
+        addr,
+        http: reqwest::Client::new(),
+        _guard: guard,
+    }
 }
 
 async fn env() -> Env {
@@ -125,10 +148,19 @@ impl Env {
     async fn login(&self, username: &str, password: &str) -> String {
         let r = self.login_raw(username, password).await;
         assert_eq!(r.status(), 201);
-        r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+        r.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
-    async fn call(&self, method: Method, path: &str, bearer: Option<&str>, body: Option<Value>) -> (u16, Value, reqwest::header::HeaderMap) {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value, reqwest::header::HeaderMap) {
         let mut r = self.http.request(method, self.url(path));
         if let Some(b) = bearer {
             r = r.bearer_auth(b);
@@ -139,7 +171,11 @@ impl Env {
         let resp = r.send().await.unwrap();
         let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
         let text = resp.text().await.unwrap();
-        (status, serde_json::from_str(&text).unwrap_or(Value::Null), headers)
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::Null),
+            headers,
+        )
     }
 
     async fn get(&self, path: &str, bearer: &str) -> (u16, Value) {
@@ -147,16 +183,27 @@ impl Env {
         (s, v)
     }
 
-    async fn send(&self, method: Method, path: &str, bearer: &str, body: Option<Value>) -> (u16, Value) {
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let (s, v, _) = self.call(method, path, Some(bearer), body).await;
         (s, v)
     }
 
     /// A key of the caller through `/v1/api-keys`; `(id, plaintext)`.
     async fn own_key(&self, session: &str, body: Value) -> (String, String) {
-        let (s, v) = self.send(Method::POST, "/v1/api-keys", session, Some(body)).await;
+        let (s, v) = self
+            .send(Method::POST, "/v1/api-keys", session, Some(body))
+            .await;
         assert_eq!(s, 201, "{v}");
-        (v["id"].as_str().unwrap().into(), v["key"].as_str().unwrap().into())
+        (
+            v["id"].as_str().unwrap().into(),
+            v["key"].as_str().unwrap().into(),
+        )
     }
 }
 
@@ -176,23 +223,39 @@ async fn login_answers_201_with_the_token_and_the_session_object_that_get_descri
     let token = login["token"].as_str().unwrap();
     let (s, got) = e.get("/v1/session", token).await;
     assert_eq!(s, 200);
-    assert_eq!(login["session"], got, "the login's `session` is the object of GET /v1/session");
+    assert_eq!(
+        login["session"], got,
+        "the login's `session` is the object of GET /v1/session"
+    );
 
     let user = &got["user"];
-    assert_eq!((user["username"].as_str(), user["integration"].as_bool()), (Some("alice"), Some(false)));
+    assert_eq!(
+        (user["username"].as_str(), user["integration"].as_bool()),
+        (Some("alice"), Some(false))
+    );
     assert!(Uuid::parse_str(user["id"].as_str().unwrap()).is_ok());
     assert_eq!(got["credential"]["kind"], "session");
-    assert!(got["credential"]["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(got["credential"]["created_at"]
+        .as_str()
+        .unwrap()
+        .ends_with('Z'));
     assert_eq!(got["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!((got["is_operator"].clone(), got["permissions"].clone()), (json!(false), json!([])));
+    assert_eq!(
+        (got["is_operator"].clone(), got["permissions"].clone()),
+        (json!(false), json!([]))
+    );
 
     // `expires_at` is the session's own deadline: an hour after it was issued, RFC 3339 with millisecond precision.
     let (issued, expires) = (
-        chrono::DateTime::parse_from_rfc3339(got["credential"]["created_at"].as_str().unwrap()).unwrap(),
+        chrono::DateTime::parse_from_rfc3339(got["credential"]["created_at"].as_str().unwrap())
+            .unwrap(),
         chrono::DateTime::parse_from_rfc3339(got["expires_at"].as_str().unwrap()).unwrap(),
     );
     assert_eq!((expires - issued).num_seconds(), 3600);
-    assert_eq!(got["expires_at"].as_str().unwrap().len(), "2026-12-06T09:30:00.123Z".len());
+    assert_eq!(
+        got["expires_at"].as_str().unwrap().len(),
+        "2026-12-06T09:30:00.123Z".len()
+    );
 }
 
 #[tokio::test]
@@ -200,9 +263,13 @@ async fn logout_is_204_and_not_repeatable_the_second_call_is_401() {
     let e = env().await;
     seed_user(&e.pool, "alice", Some(PW)).await;
     let token = e.login("alice", PW).await;
-    let (s, _, _) = e.call(Method::DELETE, "/v1/session", Some(&token), None).await;
+    let (s, _, _) = e
+        .call(Method::DELETE, "/v1/session", Some(&token), None)
+        .await;
     assert_eq!(s, 204);
-    let (s, v, _) = e.call(Method::DELETE, "/v1/session", Some(&token), None).await;
+    let (s, v, _) = e
+        .call(Method::DELETE, "/v1/session", Some(&token), None)
+        .await;
     assert_eq!((s, code(&v)), (401, "unauthorized"));
     assert_eq!(e.get("/v1/session", &token).await.0, 401);
     // A key is not a session.
@@ -219,7 +286,11 @@ async fn a_failed_login_is_still_the_bodiless_401_and_the_old_paths_are_gone() {
     let r = e.login_raw("alice", "wrong").await;
     assert_eq!(r.status(), 401);
     assert!(r.bytes().await.unwrap().is_empty());
-    for (method, path) in [(Method::POST, "/authenticate"), (Method::POST, "/admin/logout"), (Method::GET, "/admin/whoami")] {
+    for (method, path) in [
+        (Method::POST, "/authenticate"),
+        (Method::POST, "/admin/logout"),
+        (Method::GET, "/admin/whoami"),
+    ] {
         for bearer in [None, Some("anything")] {
             let (s, v, _) = e.call(method.clone(), path, bearer, Some(json!({}))).await;
             assert_eq!((s, code(&v)), (404, "not_found"), "{method} {path}");
@@ -231,32 +302,84 @@ async fn a_failed_login_is_still_the_bodiless_401_and_the_old_paths_are_gone() {
 async fn an_api_key_is_described_with_its_own_credential_and_every_kind_works() {
     let e = env().await;
     let alice = seed_user(&e.pool, "alice", Some(PW)).await;
-    role(&e.pool, "user", &alice.to_string(), &[("invoke", "tool:echo")]).await;
+    role(
+        &e.pool,
+        "user",
+        &alice.to_string(),
+        &[("invoke", "tool:echo")],
+    )
+    .await;
     let s = e.login("alice", PW).await;
-    let (plain_id, plain) = e.own_key(&s, json!({"name": "plain", "expires_in_secs": 7200})).await;
-    let (_, approvals) = e.own_key(&s, json!({"name": "appr", "approvals": true})).await;
-    let (scoped_id, scoped) = e.own_key(&s, json!({"name": "scoped", "tools": ["echo", "other"]})).await;
+    let (plain_id, plain) = e
+        .own_key(&s, json!({"name": "plain", "expires_in_secs": 7200}))
+        .await;
+    let (_, approvals) = e
+        .own_key(&s, json!({"name": "appr", "approvals": true}))
+        .await;
+    let (scoped_id, scoped) = e
+        .own_key(&s, json!({"name": "scoped", "tools": ["echo", "other"]}))
+        .await;
 
     let (st, v) = e.get("/v1/session", &plain).await;
     assert_eq!(st, 200, "{v}");
     let c = &v["credential"];
     assert_eq!(
-        (c["kind"].as_str(), c["id"].as_str(), c["name"].as_str(), c["approvals"].as_bool(), c["tools"].clone()),
-        (Some("api_key"), Some(plain_id.as_str()), Some("plain"), Some(false), Value::Null)
+        (
+            c["kind"].as_str(),
+            c["id"].as_str(),
+            c["name"].as_str(),
+            c["approvals"].as_bool(),
+            c["tools"].clone()
+        ),
+        (
+            Some("api_key"),
+            Some(plain_id.as_str()),
+            Some("plain"),
+            Some(false),
+            Value::Null
+        )
     );
     assert!(c["created_at"].as_str().unwrap().ends_with('Z'));
-    assert!(v["expires_at"].as_str().is_some(), "a key with a lifetime reports it: {v}");
-    assert_eq!(v["permissions"], json!([{"resource": "tool:echo", "verb": "invoke"}]));
+    assert!(
+        v["expires_at"].as_str().is_some(),
+        "a key with a lifetime reports it: {v}"
+    );
+    assert_eq!(
+        v["permissions"],
+        json!([{"resource": "tool:echo", "verb": "invoke"}])
+    );
 
     let (_, v) = e.get("/v1/session", &approvals).await;
-    assert_eq!((v["credential"]["approvals"].clone(), v["expires_at"].clone()), (json!(true), Value::Null));
+    assert_eq!(
+        (
+            v["credential"]["approvals"].clone(),
+            v["expires_at"].clone()
+        ),
+        (json!(true), Value::Null)
+    );
 
     let (st, v) = e.get("/v1/session", &scoped).await;
     assert_eq!(st, 200, "a tool-scoped key may describe itself: {v}");
-    assert_eq!((v["credential"]["id"].as_str(), v["credential"]["tools"].clone()), (Some(scoped_id.as_str()), json!(["echo", "other"])));
+    assert_eq!(
+        (
+            v["credential"]["id"].as_str(),
+            v["credential"]["tools"].clone()
+        ),
+        (Some(scoped_id.as_str()), json!(["echo", "other"]))
+    );
 
     // A revoked key describes nothing.
-    assert_eq!(e.send(Method::DELETE, &format!("/v1/api-keys/{plain_id}"), &s, None).await.0, 204);
+    assert_eq!(
+        e.send(
+            Method::DELETE,
+            &format!("/v1/api-keys/{plain_id}"),
+            &s,
+            None
+        )
+        .await
+        .0,
+        204
+    );
     assert_eq!(e.get("/v1/session", &plain).await.0, 401);
 }
 
@@ -267,14 +390,22 @@ async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
     let e = env().await;
     seed_user(&e.pool, "alice", Some(PW)).await;
     let s = e.login("alice", PW).await;
-    let (_, scoped) = e.own_key(&s, json!({"name": "scoped", "tools": ["echo"]})).await;
+    let (_, scoped) = e
+        .own_key(&s, json!({"name": "scoped", "tools": ["echo"]}))
+        .await;
     let id = Uuid::new_v4();
     let (mut refused, mut reached) = (0, Vec::new());
     for spec in route_table() {
         let path = spec
             .path
             .split('/')
-            .map(|seg| if seg.starts_with(':') { id.to_string() } else { seg.to_string() })
+            .map(|seg| {
+                if seg.starts_with(':') {
+                    id.to_string()
+                } else {
+                    seg.to_string()
+                }
+            })
             .collect::<Vec<_>>()
             .join("/");
         let method = Method::from_bytes(spec.method.as_str().as_bytes()).unwrap();
@@ -306,16 +437,44 @@ async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
 }
 
 #[tokio::test]
-async fn permissions_are_the_engines_effective_grants_sorted_and_is_operator_follows_admin_resources() {
+async fn permissions_are_the_engines_effective_grants_sorted_and_is_operator_follows_admin_resources(
+) {
     let e = env().await;
     let alice = seed_user(&e.pool, "alice", Some(PW)).await;
     let bob = seed_user(&e.pool, "bob", Some(PW)).await;
     // Direct roles, and a group role that repeats one grant.
-    role(&e.pool, "user", &alice.to_string(), &[("invoke", "tool:b"), ("read", "capability:rag")]).await;
-    let group: Uuid = sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('team') RETURNING id"#).fetch_one(&e.pool).await.unwrap();
-    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)").bind(group).bind(alice).execute(&e.pool).await.unwrap();
-    role(&e.pool, "group", &group.to_string(), &[("invoke", "tool:a"), ("invoke", "tool:b")]).await;
-    role(&e.pool, "user", &bob.to_string(), &[("read", "admin:users")]).await;
+    role(
+        &e.pool,
+        "user",
+        &alice.to_string(),
+        &[("invoke", "tool:b"), ("read", "capability:rag")],
+    )
+    .await;
+    let group: Uuid =
+        sqlx::query_scalar(r#"INSERT INTO "group" (name) VALUES ('team') RETURNING id"#)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO group_member (group_id, user_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(alice)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    role(
+        &e.pool,
+        "group",
+        &group.to_string(),
+        &[("invoke", "tool:a"), ("invoke", "tool:b")],
+    )
+    .await;
+    role(
+        &e.pool,
+        "user",
+        &bob.to_string(),
+        &[("read", "admin:users")],
+    )
+    .await;
 
     let session = e.login("alice", PW).await;
     let (_, v) = e.get("/v1/session", &session).await;
@@ -340,17 +499,38 @@ async fn permissions_are_the_engines_effective_grants_sorted_and_is_operator_fol
         .collect();
     want.sort();
     want.dedup();
-    let got: Vec<(String, String)> =
-        v["permissions"].as_array().unwrap().iter().map(|p| (p["resource"].as_str().unwrap().into(), p["verb"].as_str().unwrap().into())).collect();
+    let got: Vec<(String, String)> = v["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["resource"].as_str().unwrap().into(),
+                p["verb"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
     assert_eq!(got, want);
 
     // A read-only operator is an operator.
     let b = e.login("bob", PW).await;
     let (_, v) = e.get("/v1/session", &b).await;
-    assert_eq!((v["is_operator"].clone(), v["permissions"].clone()), (json!(true), json!([{"resource": "admin:users", "verb": "read"}])));
+    assert_eq!(
+        (v["is_operator"].clone(), v["permissions"].clone()),
+        (
+            json!(true),
+            json!([{"resource": "admin:users", "verb": "read"}])
+        )
+    );
     // ...and a key of alice carries exactly alice's grants.
     let (_, key) = e.own_key(&session, json!({"name": "k"})).await;
-    assert_eq!(e.get("/v1/session", &key).await.1["permissions"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        e.get("/v1/session", &key).await.1["permissions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]
@@ -371,12 +551,21 @@ async fn features_follow_the_switches_of_the_coordinator() {
         })
     );
     // Three switches turned the other way: the run API on, the activity hub off, a second login method.
-    let on = env_with(Switches { agent_run_api: true, activity_off: true, oidc: true }).await;
+    let on = env_with(Switches {
+        agent_run_api: true,
+        activity_off: true,
+        oidc: true,
+    })
+    .await;
     seed_user(&on.pool, "alice", Some(PW)).await;
     let t = on.login("alice", PW).await;
     let (_, v) = on.get("/v1/session", &t).await;
     assert_eq!(
-        (v["features"]["agent_run_api"].clone(), v["features"]["activity"].clone(), v["features"]["oidc_login"].clone()),
+        (
+            v["features"]["agent_run_api"].clone(),
+            v["features"]["activity"].clone(),
+            v["features"]["oidc_login"].clone()
+        ),
         (json!(true), json!(false), json!(true)),
         "{v}"
     );
@@ -419,7 +608,12 @@ async fn own_keys_are_listed_created_read_and_revoked_and_another_users_key_id_i
     assert!(e.get(&format!("/v1/api-keys/{b_id}"), &b).await.1["revoked_at"].is_null());
     // Revoke is repeatable (204), the row stays.
     for _ in 0..2 {
-        assert_eq!(e.send(Method::DELETE, &format!("/v1/api-keys/{a_id}"), &a, None).await.0, 204);
+        assert_eq!(
+            e.send(Method::DELETE, &format!("/v1/api-keys/{a_id}"), &a, None)
+                .await
+                .0,
+            204
+        );
     }
     assert!(e.get(&format!("/v1/api-keys/{a_id}"), &a).await.1["revoked_at"].is_string());
     let (s, v) = e.get("/v1/api-keys/not-a-uuid", &a).await;
@@ -429,7 +623,14 @@ async fn own_keys_are_listed_created_read_and_revoked_and_another_users_key_id_i
     assert_eq!((s, code(&v)), (400, "invalid_limit"));
     let (s, v) = e.get("/v1/api-keys?zzz=1", &a).await;
     assert_eq!((s, code(&v)), (400, "unknown_parameter"));
-    let (s, v) = e.send(Method::POST, "/v1/api-keys", &a, Some(json!({"name": "x", "zzz": 1}))).await;
+    let (s, v) = e
+        .send(
+            Method::POST,
+            "/v1/api-keys",
+            &a,
+            Some(json!({"name": "x", "zzz": 1})),
+        )
+        .await;
     assert_eq!((s, code(&v)), (400, "unknown_field"));
 }
 
@@ -446,7 +647,11 @@ async fn every_creation_rule_holds_on_the_own_route() {
     assert_eq!((s, code(&v)), (400, "invalid_name"));
     let (s, v) = post(json!({"name": "n", "expires_in_secs": 59}), a.clone()).await;
     assert_eq!((s, code(&v)), (400, "invalid_expiry"));
-    let (s, v) = post(json!({"name": "n", "approvals": true, "tools": ["t"]}), a.clone()).await;
+    let (s, v) = post(
+        json!({"name": "n", "approvals": true, "tools": ["t"]}),
+        a.clone(),
+    )
+    .await;
     assert_eq!((s, code(&v)), (400, "invalid_tools"));
     let (s, v) = post(json!({"name": "n", "tools": []}), a.clone()).await;
     assert_eq!((s, code(&v)), (400, "invalid_tools"));
@@ -465,13 +670,26 @@ async fn every_creation_rule_holds_on_the_own_route() {
 /// `/admin/users/:username/api-keys*` is for operators acting on a user: `admin:users` is needed even for one's own keys, the escalation guard
 /// and the approvals-key rule are unchanged, and the key objects have the same keys on both routes.
 #[tokio::test]
-async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_and_keep_their_guards() {
+async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_and_keep_their_guards(
+) {
     let e = env().await;
     let alice = seed_user(&e.pool, "alice", Some(PW)).await;
     let bob = seed_user(&e.pool, "bob", Some(PW)).await;
     let dave = seed_user(&e.pool, "dave", Some(PW)).await;
-    role(&e.pool, "user", &alice.to_string(), &[("admin", "admin:users")]).await;
-    role(&e.pool, "user", &dave.to_string(), &[("admin", "admin:roles")]).await;
+    role(
+        &e.pool,
+        "user",
+        &alice.to_string(),
+        &[("admin", "admin:users")],
+    )
+    .await;
+    role(
+        &e.pool,
+        "user",
+        &dave.to_string(),
+        &[("admin", "admin:roles")],
+    )
+    .await;
     let _ = bob;
     let (a, b) = (e.login("alice", PW).await, e.login("bob", PW).await);
     let (b_id, _) = e.own_key(&b, json!({"name": "b1"})).await;
@@ -480,10 +698,26 @@ async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_
     for name in ["bob", "alice", "ghost"] {
         for (m, path, body) in [
             (Method::GET, format!("/admin/users/{name}/api-keys"), None),
-            (Method::POST, format!("/admin/users/{name}/api-keys"), Some(json!({"name": "x"}))),
-            (Method::GET, format!("/admin/users/{name}/api-keys/{b_id}"), None),
-            (Method::DELETE, format!("/admin/users/{name}/api-keys/{b_id}"), None),
-            (Method::DELETE, format!("/admin/users/{name}/api-keys"), None),
+            (
+                Method::POST,
+                format!("/admin/users/{name}/api-keys"),
+                Some(json!({"name": "x"})),
+            ),
+            (
+                Method::GET,
+                format!("/admin/users/{name}/api-keys/{b_id}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/admin/users/{name}/api-keys/{b_id}"),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("/admin/users/{name}/api-keys"),
+                None,
+            ),
         ] {
             let (s, v) = e.send(m.clone(), &path, &b, body).await;
             assert_eq!((s, code(&v)), (403, "forbidden"), "{m} {path}");
@@ -495,21 +729,64 @@ async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_
     let (s, theirs) = e.get("/admin/users/bob/api-keys", &a).await;
     assert_eq!(s, 200);
     let (_, mine) = e.get("/v1/api-keys", &b).await;
-    let keys = |v: &Value| -> Vec<String> { v["items"][0].as_object().unwrap().keys().cloned().collect() };
+    let keys =
+        |v: &Value| -> Vec<String> { v["items"][0].as_object().unwrap().keys().cloned().collect() };
     assert_eq!(keys(&theirs), keys(&mine));
-    let (s, made) = e.send(Method::POST, "/admin/users/bob/api-keys", &a, Some(json!({"name": "from-alice"}))).await;
+    let (s, made) = e
+        .send(
+            Method::POST,
+            "/admin/users/bob/api-keys",
+            &a,
+            Some(json!({"name": "from-alice"})),
+        )
+        .await;
     assert_eq!(s, 201, "{made}");
-    let (s, v) = e.send(Method::POST, "/admin/users/bob/api-keys", &a, Some(json!({"name": "appr", "approvals": true}))).await;
+    let (s, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/bob/api-keys",
+            &a,
+            Some(json!({"name": "appr", "approvals": true})),
+        )
+        .await;
     assert_eq!((s, code(&v)), (403, "approvals_key_self_only"));
-    let (s, _) = e.send(Method::DELETE, &format!("/admin/users/bob/api-keys/{}", made["id"].as_str().unwrap()), &a, None).await;
+    let (s, _) = e
+        .send(
+            Method::DELETE,
+            &format!("/admin/users/bob/api-keys/{}", made["id"].as_str().unwrap()),
+            &a,
+            None,
+        )
+        .await;
     assert_eq!(s, 204);
-    let (s, v) = e.send(Method::POST, "/admin/users/ghost/api-keys", &a, Some(json!({"name": "x"}))).await;
+    let (s, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/ghost/api-keys",
+            &a,
+            Some(json!({"name": "x"})),
+        )
+        .await;
     assert_eq!((s, code(&v)), (404, "user_not_found"));
     // The escalation guard: dave holds a grant alice lacks.
-    let (s, v) = e.send(Method::POST, "/admin/users/dave/api-keys", &a, Some(json!({"name": "x"}))).await;
+    let (s, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/dave/api-keys",
+            &a,
+            Some(json!({"name": "x"})),
+        )
+        .await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"));
     // An operator acting on themselves is fine, and an approvals key for oneself too.
-    let (s, v) = e.send(Method::POST, "/admin/users/alice/api-keys", &a, Some(json!({"name": "self", "approvals": true}))).await;
+    let (s, v) = e
+        .send(
+            Method::POST,
+            "/admin/users/alice/api-keys",
+            &a,
+            Some(json!({"name": "self", "approvals": true})),
+        )
+        .await;
     assert_eq!(s, 201, "{v}");
     assert_eq!(e.get("/admin/users/alice/api-keys", &a).await.0, 200);
 }
@@ -523,7 +800,14 @@ async fn a_password_change_ends_every_session_and_the_new_password_works() {
     let (s1, s2) = (e.login("alice", PW).await, e.login("alice", PW).await);
     let (_, key) = e.own_key(&s1, json!({"name": "k"})).await;
     let new = "an entirely new password";
-    let (s, v, _) = e.call(Method::POST, "/v1/password", Some(&s1), Some(json!({"current_password": PW, "new_password": new}))).await;
+    let (s, v, _) = e
+        .call(
+            Method::POST,
+            "/v1/password",
+            Some(&s1),
+            Some(json!({"current_password": PW, "new_password": new})),
+        )
+        .await;
     assert_eq!((s, v), (204, Value::Null));
     // Every session ends, the caller's included; keys are kept (O2).
     for t in [&s1, &s2] {
@@ -541,7 +825,15 @@ async fn a_password_change_ends_every_session_and_the_new_password_works() {
             .fetch_all(&e.pool)
             .await
             .unwrap();
-    assert_eq!(rows, vec![("admin".to_string(), "user:alice".to_string(), "allow".to_string(), "changed own password".to_string())]);
+    assert_eq!(
+        rows,
+        vec![(
+            "admin".to_string(),
+            "user:alice".to_string(),
+            "allow".to_string(),
+            "changed own password".to_string()
+        )]
+    );
 }
 
 #[tokio::test]
@@ -549,20 +841,60 @@ async fn the_password_rules_are_the_operators_and_a_refused_change_changes_nothi
     let e = env().await;
     seed_user(&e.pool, "alice", Some(PW)).await;
     let s = e.login("alice", PW).await;
-    let (st, v) = e.send(Method::POST, "/v1/password", &s, Some(json!({"current_password": PW, "new_password": "short"}))).await;
-    assert_eq!((st, code(&v), v["field"].clone()), (400, "invalid_password", json!("password")), "{v}");
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(json!({"current_password": PW, "new_password": "short"})),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v), v["field"].clone()),
+        (400, "invalid_password", json!("password")),
+        "{v}"
+    );
     // The operator's route says the same.
     let root = seed_user(&e.pool, "root", Some(PW)).await;
     role(&e.pool, "user", &root.to_string(), &[("admin", "admin:*")]).await;
     let r = e.login("root", PW).await;
-    let (st, ov) = e.send(Method::POST, "/admin/users/alice/password", &r, Some(json!({"password": "short"}))).await;
+    let (st, ov) = e
+        .send(
+            Method::POST,
+            "/admin/users/alice/password",
+            &r,
+            Some(json!({"password": "short"})),
+        )
+        .await;
     assert_eq!((st, code(&ov)), (400, code(&v)));
-    assert_eq!(e.get("/v1/session", &s).await.0, 200, "the session survives a refused change");
-    assert_eq!(e.login_raw("alice", PW).await.status(), 201, "the password is unchanged");
+    assert_eq!(
+        e.get("/v1/session", &s).await.0,
+        200,
+        "the session survives a refused change"
+    );
+    assert_eq!(
+        e.login_raw("alice", PW).await.status(),
+        201,
+        "the password is unchanged"
+    );
     // Unknown fields and a missing field.
-    let (st, v) = e.send(Method::POST, "/v1/password", &s, Some(json!({"current_password": PW, "new_password": "x", "zzz": 1}))).await;
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(json!({"current_password": PW, "new_password": "x", "zzz": 1})),
+        )
+        .await;
     assert_eq!((st, code(&v)), (400, "unknown_field"));
-    let (st, v) = e.send(Method::POST, "/v1/password", &s, Some(json!({"current_password": PW}))).await;
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(json!({"current_password": PW})),
+        )
+        .await;
     assert_eq!((st, code(&v)), (400, "missing_field"));
 }
 
@@ -573,13 +905,26 @@ async fn a_key_is_session_required_and_an_account_without_a_local_password_is_40
     let s = e.login("alice", PW).await;
     let (_, key) = e.own_key(&s, json!({"name": "k"})).await;
     // The session check comes first: a key with a bad body is still 403.
-    for body in [json!({"current_password": PW, "new_password": "another good password"}), json!({"zzz": 1})] {
+    for body in [
+        json!({"current_password": PW, "new_password": "another good password"}),
+        json!({"zzz": 1}),
+    ] {
         let (st, v) = e.send(Method::POST, "/v1/password", &key, Some(body)).await;
         assert_eq!((st, code(&v)), (403, "session_required"));
     }
     // A session of an account that has no local password (it signed in another way).
-    sqlx::query(r#"UPDATE "user" SET password_hash = NULL WHERE username = 'alice'"#).execute(&e.pool).await.unwrap();
-    let (st, v) = e.send(Method::POST, "/v1/password", &s, Some(json!({"current_password": PW, "new_password": "another good password"}))).await;
+    sqlx::query(r#"UPDATE "user" SET password_hash = NULL WHERE username = 'alice'"#)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (st, v) = e
+        .send(
+            Method::POST,
+            "/v1/password",
+            &s,
+            Some(json!({"current_password": PW, "new_password": "another good password"})),
+        )
+        .await;
     assert_eq!((st, code(&v)), (409, "no_local_password"));
 }
 
@@ -590,20 +935,31 @@ async fn a_wrong_current_password_is_403_and_counts_against_the_login_throttle()
     let e = env().await;
     seed_user(&e.pool, "alice", Some(PW)).await;
     let s = e.login("alice", PW).await;
-    let body = |p: &str| Some(json!({"current_password": p, "new_password": "another good password"}));
+    let body =
+        |p: &str| Some(json!({"current_password": p, "new_password": "another good password"}));
     for _ in 0..5 {
-        let (st, v, _) = e.call(Method::POST, "/v1/password", Some(&s), body("nope")).await;
+        let (st, v, _) = e
+            .call(Method::POST, "/v1/password", Some(&s), body("nope"))
+            .await;
         assert_eq!((st, code(&v)), (403, "wrong_password"));
     }
-    let (st, v, h) = e.call(Method::POST, "/v1/password", Some(&s), body(PW)).await;
+    let (st, v, h) = e
+        .call(Method::POST, "/v1/password", Some(&s), body(PW))
+        .await;
     assert_eq!((st, code(&v)), (429, "login_throttled"), "{v}");
     assert!(h.get("retry-after").is_some());
-    assert_eq!(e.login_raw("alice", PW).await.status(), 429, "the same counter backs login off");
+    assert_eq!(
+        e.login_raw("alice", PW).await.status(),
+        429,
+        "the same counter backs login off"
+    );
     // Nothing was changed: the old password still works once the backoff has passed.
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     assert_eq!(e.login_raw("alice", PW).await.status(), 201);
     // The wrong attempts are in the user's own audit as denials.
-    let (_, a) = e.get("/v1/audit?verdict=deny&resource=user:alice", &s).await;
+    let (_, a) = e
+        .get("/v1/audit?verdict=deny&resource=user:alice", &s)
+        .await;
     assert_eq!(a["items"].as_array().unwrap().len(), 5, "{a}");
 }
 
@@ -625,12 +981,21 @@ async fn own_audit_lists_only_the_callers_rows_with_filters_paging_and_no_row_fo
     let alice = seed_user(&e.pool, "alice", Some(PW)).await;
     let bob = seed_user(&e.pool, "bob", Some(PW)).await;
     for i in 0..5 {
-        audit_row(&e.pool, Some(alice), &format!("tool:a{i}"), if i % 2 == 0 { "allow" } else { "deny" }).await;
+        audit_row(
+            &e.pool,
+            Some(alice),
+            &format!("tool:a{i}"),
+            if i % 2 == 0 { "allow" } else { "deny" },
+        )
+        .await;
     }
     audit_row(&e.pool, Some(bob), "tool:bobs", "allow").await;
     audit_row(&e.pool, None, "admin:login", "deny").await;
     let s = e.login("alice", PW).await;
-    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit").fetch_one(&e.pool).await.unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
 
     let (st, v) = e.get("/v1/audit", &s).await;
     assert_eq!(st, 200, "{v}");
@@ -645,7 +1010,10 @@ async fn own_audit_lists_only_the_callers_rows_with_filters_paging_and_no_row_fo
     }
     let ids: Vec<i64> = items.iter().map(|i| i["id"].as_i64().unwrap()).collect();
     assert!(ids.windows(2).all(|w| w[0] > w[1]), "newest first");
-    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit").fetch_one(&e.pool).await.unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit")
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
     assert_eq!(before, after, "reading one's own audit writes no row");
 
     // Filters.
@@ -657,7 +1025,14 @@ async fn own_audit_lists_only_the_callers_rows_with_filters_paging_and_no_row_fo
     assert_eq!(v["items"].as_array().unwrap().len(), 0);
     let (_, v) = e.get("/v1/audit?until=2000-01-01T00:00:00Z", &s).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 0);
-    for (q, c) in [("verdict=maybe", "invalid_verdict"), ("since=yesterday", "invalid_since"), ("until=x", "invalid_until"), ("user=bob", "unknown_parameter"), ("limit=0", "invalid_limit"), ("cursor=zz", "invalid_cursor")] {
+    for (q, c) in [
+        ("verdict=maybe", "invalid_verdict"),
+        ("since=yesterday", "invalid_since"),
+        ("until=x", "invalid_until"),
+        ("user=bob", "unknown_parameter"),
+        ("limit=0", "invalid_limit"),
+        ("cursor=zz", "invalid_cursor"),
+    ] {
         let (st, v) = e.get(&format!("/v1/audit?{q}"), &s).await;
         assert_eq!((st, code(&v)), (400, c), "{q}");
     }
@@ -665,9 +1040,17 @@ async fn own_audit_lists_only_the_callers_rows_with_filters_paging_and_no_row_fo
     // Paging: two at a time, no row twice, none missing.
     let (mut seen, mut cursor) = (Vec::new(), None::<String>);
     loop {
-        let q = cursor.as_ref().map_or("limit=2".to_string(), |c| format!("limit=2&cursor={c}"));
+        let q = cursor
+            .as_ref()
+            .map_or("limit=2".to_string(), |c| format!("limit=2&cursor={c}"));
         let (_, v) = e.get(&format!("/v1/audit?{q}"), &s).await;
-        seen.extend(v["items"].as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()));
+        seen.extend(
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_i64().unwrap()),
+        );
         match v["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
@@ -679,11 +1062,21 @@ async fn own_audit_lists_only_the_callers_rows_with_filters_paging_and_no_row_fo
     let forged = encode_cursor(&[(i64::MAX).to_string()]);
     let (_, v) = e.get(&format!("/v1/audit?cursor={forged}"), &s).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 5);
-    assert!(v["items"].as_array().unwrap().iter().all(|i| i["user"]["username"] == "alice"));
+    assert!(v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["user"]["username"] == "alice"));
 
     // A key sees the same rows; a tool-scoped key is refused.
     let (_, key) = e.own_key(&s, json!({"name": "k"})).await;
-    assert_eq!(e.get("/v1/audit?resource=tool:a1", &key).await.1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        e.get("/v1/audit?resource=tool:a1", &key).await.1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let (_, scoped) = e.own_key(&s, json!({"name": "sc", "tools": ["t"]})).await;
     let (st, v) = e.get("/v1/audit", &scoped).await;
     assert_eq!((st, code(&v)), (403, "key_scope"));

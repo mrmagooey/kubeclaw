@@ -155,12 +155,7 @@ impl W {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let (s, v) = self
-            .call(
-                Method::POST,
-                "/v1/api-keys",
-                token,
-                Some(body),
-            )
+            .call(Method::POST, "/v1/api-keys", token, Some(body))
             .await;
         assert_eq!(s, 201, "{v}");
         v["key"].as_str().unwrap().to_string()

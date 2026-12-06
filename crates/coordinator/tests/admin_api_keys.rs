@@ -108,15 +108,22 @@ impl Env {
             .as_str()
             .unwrap()
             .to_string();
-        self.owners.lock().unwrap().insert(token.clone(), username.to_string());
+        self.owners
+            .lock()
+            .unwrap()
+            .insert(token.clone(), username.to_string());
         token
     }
 
     /// The path a call really takes: the owner's own key routes are `/v1/api-keys`, the rest stays as given.
     fn route(&self, method: &reqwest::Method, path: &str, bearer: &str) -> String {
         let owner = self.owners.lock().unwrap().get(bearer).cloned();
-        let Some(owner) = owner else { return path.to_string() };
-        let Some(rest) = path.strip_prefix(&format!("/admin/users/{owner}/api-keys")) else { return path.to_string() };
+        let Some(owner) = owner else {
+            return path.to_string();
+        };
+        let Some(rest) = path.strip_prefix(&format!("/admin/users/{owner}/api-keys")) else {
+            return path.to_string();
+        };
         // Revoke-all (`DELETE` with no id) has no own route.
         if rest.is_empty() && method == reqwest::Method::DELETE {
             return path.to_string();
@@ -286,9 +293,7 @@ async fn revoked_expired_disabled_owner_and_unknown_keys_are_401() {
     }
 
     // Unknown / malformed kcak_ keys: the same bare 401 as any other bad token.
-    let bad = e
-        .call(Method::GET, "/v1/session", "kcak_nope", None)
-        .await;
+    let bad = e.call(Method::GET, "/v1/session", "kcak_nope", None).await;
     let other = e.call(Method::GET, "/v1/session", "nope", None).await;
     assert_eq!(bad.status(), 401);
     assert_eq!(bad.text().await.unwrap(), other.text().await.unwrap());

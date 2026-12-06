@@ -33,7 +33,9 @@ use crate::delegation::Session;
 
 /// `POST /v1/password`: the handler requires a login session (an API key is `403 session_required`).
 const SESSION_ONLY: Access = Access::Authenticated {
-    handler_enforced: Some("login session only (an API key is session_required); the current password is verified"),
+    handler_enforced: Some(
+        "login session only (an API key is session_required); the current password is verified",
+    ),
 };
 
 pub(crate) fn routes() -> AdminRoutes {
@@ -60,7 +62,10 @@ pub(crate) fn permission_views(set: &PermissionSet) -> Vec<PermissionView> {
     let mut v: Vec<PermissionView> = set
         .0
         .iter()
-        .map(|g| PermissionView { resource: g.resource.0.clone(), verb: verb_str(g.verb) })
+        .map(|g| PermissionView {
+            resource: g.resource.0.clone(),
+            verb: verb_str(g.verb),
+        })
         .collect();
     v.sort();
     v.dedup();
@@ -90,7 +95,10 @@ pub(crate) async fn effective_permissions(
 
 /// What authenticated the request, with what the description needs of it.
 enum Described {
-    Session { issued_at: chrono::DateTime<chrono::Utc>, expires_at: chrono::DateTime<chrono::Utc> },
+    Session {
+        issued_at: chrono::DateTime<chrono::Utc>,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
     Key(Box<ApiKeyRow>),
 }
 
@@ -108,7 +116,10 @@ fn features(state: &AdminState) -> Value {
 
 fn credential_view(d: &Described) -> (Value, Value) {
     match d {
-        Described::Session { issued_at, expires_at } => (
+        Described::Session {
+            issued_at,
+            expires_at,
+        } => (
             json!({"kind": "session", "created_at": timefmt::rfc3339(*issued_at)}),
             json!(timefmt::rfc3339(*expires_at)),
         ),
@@ -127,7 +138,11 @@ fn credential_view(d: &Described) -> (Value, Value) {
 }
 
 /// The session object of `GET /v1/session` (and of the login response).
-async fn session_view(state: &AdminState, principal: PrincipalId, d: &Described) -> Result<Value, AdminError> {
+async fn session_view(
+    state: &AdminState,
+    principal: PrincipalId,
+    d: &Described,
+) -> Result<Value, AdminError> {
     let user = user_reference(state, principal).await?;
     let permissions = effective_permissions(state.policy.as_ref(), principal).await?;
     let (credential, expires_at) = credential_view(d);
@@ -143,7 +158,10 @@ async fn session_view(state: &AdminState, principal: PrincipalId, d: &Described)
 }
 
 /// `{id, username, integration}` of `principal`; a credential whose user is gone is `401`.
-pub(crate) async fn user_reference(state: &AdminState, principal: PrincipalId) -> Result<Value, AdminError> {
+pub(crate) async fn user_reference(
+    state: &AdminState,
+    principal: PrincipalId,
+) -> Result<Value, AdminError> {
     let row = rbac::username_and_integration(&state.pool, principal.0)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -155,15 +173,25 @@ pub(crate) async fn user_reference(state: &AdminState, principal: PrincipalId) -
 /// any API key (a tool-call key too: it is the one other route such a key reaches).
 async fn describe_route(
     State(state): State<Arc<AdminState>>,
-    Authed { principal, credential }: Authed,
+    Authed {
+        principal,
+        credential,
+    }: Authed,
     headers: HeaderMap,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let described = match credential {
         Credential::Session => {
             let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
-            let (issued_at, expires_at) = state.sessions.times(token).await.ok_or_else(AdminError::unauthorized)?;
-            Described::Session { issued_at, expires_at }
+            let (issued_at, expires_at) = state
+                .sessions
+                .times(token)
+                .await
+                .ok_or_else(AdminError::unauthorized)?;
+            Described::Session {
+                issued_at,
+                expires_at,
+            }
         }
         Credential::ApiKey { key_id, .. } => {
             let row = kubeclaw_store::api_key::get(&state.pool, principal.0, key_id)
@@ -195,13 +223,15 @@ fn throttled_response(refused: &super::login_limiter::Refused) -> Response {
     // Whole seconds, rounded up.
     let secs = refused.wait.as_millis().div_ceil(1000).max(1);
     if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, v);
     }
     resp
 }
 
 fn peer_ip(peer: Option<ConnectInfo<std::net::SocketAddr>>) -> String {
-    peer.map(|ConnectInfo(a)| a.ip().to_string()).unwrap_or_else(|| "unknown".to_string())
+    peer.map(|ConnectInfo(a)| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Best effort: an audit-store outage must not turn a 401/429 into a 500 (the refusal itself is already decided), but is logged.
@@ -258,9 +288,19 @@ async fn login_route(
     let Ok(issued) = state.sessions.issue(&state.pool, id).await else {
         return AdminError::internal().into_response();
     };
-    let described = Described::Session { issued_at: issued.issued_at, expires_at: issued.expires_at };
+    let described = Described::Session {
+        issued_at: issued.issued_at,
+        expires_at: issued.expires_at,
+    };
     match session_view(&state, id, &described).await {
-        Ok(session) => (StatusCode::CREATED, Json(LoginResponse { token: issued.token, session })).into_response(),
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(LoginResponse {
+                token: issued.token,
+                session,
+            }),
+        )
+            .into_response(),
         Err(e) => {
             // The session exists but its description could not be built: end it rather than leave a token nobody received.
             state.sessions.revoke(&issued.token).await;
@@ -305,9 +345,15 @@ async fn local_password_state(state: &AdminState, id: PrincipalId) -> Result<Str
         .await
         .map_err(|_| AdminError::internal())?
         .ok_or_else(AdminError::unauthorized)?;
-    let row = rbac::user_login_row_by_username(&state.pool, &username).await.map_err(|_| AdminError::internal())?;
+    let row = rbac::user_login_row_by_username(&state.pool, &username)
+        .await
+        .map_err(|_| AdminError::internal())?;
     match row {
-        Some((_, Some(_), _, kind)) if kind == "human" && id.0 != kubeclaw_store::ANONYMOUS_PRINCIPAL => Ok(username),
+        Some((_, Some(_), _, kind))
+            if kind == "human" && id.0 != kubeclaw_store::ANONYMOUS_PRINCIPAL =>
+        {
+            Ok(username)
+        }
         _ => Err(AdminError::conflict(
             "no_local_password",
             "this account has no local password to change (it signs in another way)",
@@ -333,7 +379,10 @@ async fn verify_current(
             return Err(throttled_response(&refused));
         }
     };
-    let creds = Credentials::Local { username: username.to_string(), password: current.to_string() };
+    let creds = Credentials::Local {
+        username: username.to_string(),
+        password: current.to_string(),
+    };
     match state.authenticator.authenticate(&creds).await {
         Ok(Principal::User(id)) if id == me => {
             reservation.success();
@@ -341,10 +390,21 @@ async fn verify_current(
         }
         _ => {
             reservation.failure();
-            if let Err(e) = audit::insert_admin_refusal(&state.pool, me.0, &format!("user:{username}"), "wrong current password").await {
+            if let Err(e) = audit::insert_admin_refusal(
+                &state.pool,
+                me.0,
+                &format!("user:{username}"),
+                "wrong current password",
+            )
+            .await
+            {
                 tracing::warn!(error = %e, "writing the wrong-current-password audit row failed");
             }
-            Err(AdminError::forbidden_because("wrong_password", "the current password is not correct").into_response())
+            Err(AdminError::forbidden_because(
+                "wrong_password",
+                "the current password is not correct",
+            )
+            .into_response())
         }
     }
 }
@@ -365,13 +425,23 @@ async fn password_route(
         Ok(u) => u,
         Err(e) => return e.into_response(),
     };
-    if let Err(resp) = verify_current(&state, me, &username, &peer_ip(peer), &body.current_password).await {
+    if let Err(resp) = verify_current(
+        &state,
+        me,
+        &username,
+        &peer_ip(peer),
+        &body.current_password,
+    )
+    .await
+    {
         return resp;
     }
     match rbac::change_own_password(&state.pool, &username, &body.new_password, me.0).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => AdminError::unauthorized().into_response(),
-        Err(e) if e.downcast_ref::<rbac::InvalidUserInput>().is_some() => super::user_routes::invalid_user_input(&e).into_response(),
+        Err(e) if e.downcast_ref::<rbac::InvalidUserInput>().is_some() => {
+            super::user_routes::invalid_user_input(&e).into_response()
+        }
         Err(e) => {
             tracing::error!(error = %e, "changing an own password failed");
             AdminError::internal().into_response()
@@ -440,7 +510,10 @@ mod tests {
     use kubeclaw_policy::{Grant, ResourceRef, Verb};
 
     fn g(verb: Verb, resource: &str) -> Grant {
-        Grant { verb, resource: ResourceRef(resource.to_string()) }
+        Grant {
+            verb,
+            resource: ResourceRef(resource.to_string()),
+        }
     }
 
     #[test]
@@ -451,7 +524,10 @@ mod tests {
             g(Verb::Read, "tool:b"),
             g(Verb::Admin, "tool:a"),
         ]);
-        let v: Vec<(String, &str)> = permission_views(&set).into_iter().map(|p| (p.resource, p.verb)).collect();
+        let v: Vec<(String, &str)> = permission_views(&set)
+            .into_iter()
+            .map(|p| (p.resource, p.verb))
+            .collect();
         assert_eq!(
             v,
             vec![
@@ -464,11 +540,17 @@ mod tests {
 
     #[test]
     fn an_operator_holds_any_admin_resource() {
-        let none = permission_views(&PermissionSet(vec![g(Verb::Invoke, "tool:*"), g(Verb::Read, "capability:rag")]));
+        let none = permission_views(&PermissionSet(vec![
+            g(Verb::Invoke, "tool:*"),
+            g(Verb::Read, "capability:rag"),
+        ]));
         assert!(!is_operator(&none));
         for r in ["admin:*", "admin:users"] {
             for verb in [Verb::Read, Verb::Admin] {
-                assert!(is_operator(&permission_views(&PermissionSet(vec![g(verb, r)]))), "{r}");
+                assert!(
+                    is_operator(&permission_views(&PermissionSet(vec![g(verb, r)]))),
+                    "{r}"
+                );
             }
         }
     }
