@@ -298,7 +298,7 @@ async fn approvals_flag_is_self_only() {
     let admin_token = common::http_login(w.addr, "root", PASSWORD).await;
     let r = w
         .http
-        .post(url(&w, "/v1/api-keys"))
+        .post(url(&w, "/admin/users/alice/api-keys"))
         .bearer_auth(&admin_token)
         .json(&json!({"name": "for-alice", "approvals": true}))
         .send()
@@ -309,7 +309,7 @@ async fn approvals_flag_is_self_only() {
     // Without the flag the admin may still issue the key (the existing rule), and it does not carry the flag.
     let r = w
         .http
-        .post(url(&w, "/v1/api-keys"))
+        .post(url(&w, "/admin/users/alice/api-keys"))
         .bearer_auth(&admin_token)
         .json(&json!({"name": "for-alice"}))
         .send()

@@ -684,7 +684,7 @@ async fn row14_oidc_verifiers_come_from_the_config_and_the_admin_one_only_from_t
     );
     assert_eq!(
         admin_login(&w, &admin_token).await,
-        200,
+        201,
         "the admin audience logs in to the admin surface"
     );
     assert_eq!(

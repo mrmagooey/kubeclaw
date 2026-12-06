@@ -1055,7 +1055,7 @@ async fn a_tool_call_key_works_only_here_and_only_for_the_tools_it_names() {
         &w,
         Some(&w.ann_token.clone()),
         Method::DELETE,
-        &format!("/admin/users/ann/api-keys/{scoped_id}"),
+        &format!("/v1/api-keys/{scoped_id}"),
         None,
         &[],
     )
@@ -1260,7 +1260,7 @@ async fn the_key_that_started_a_call_or_a_run_is_named_on_it_and_on_its_approval
         &w,
         Some(&tok),
         Method::DELETE,
-        &format!("/admin/users/ann/api-keys/{id_a}"),
+        &format!("/v1/api-keys/{id_a}"),
         None,
         &[],
     )
