@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::CredentialId;
 use kubeclaw_store::registry;
@@ -158,7 +159,7 @@ pub async fn mint_channel_token_route(
     Authed { principal: admin, .. }: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<MintChannelTokenRequest>,
-) -> Result<Json<MintChannelTokenResponse>, AdminError> {
+) -> Result<(StatusCode, Json<MintChannelTokenResponse>), AdminError> {
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
     // both attacker-controlled and must never reach the keyring unbounded.
@@ -299,10 +300,14 @@ pub async fn mint_channel_token_route(
         None,
     )
     .await;
-    Ok(Json(MintChannelTokenResponse {
-        token,
-        expires_at: super::timefmt::rfc3339(
-            chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX / 2)),
-        ),
-    }))
+    // A POST that creates a credential answers `201`.
+    Ok((
+        StatusCode::CREATED,
+        Json(MintChannelTokenResponse {
+            token,
+            expires_at: super::timefmt::rfc3339(
+                chrono::Utc::now() + chrono::Duration::seconds(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX / 2)),
+            ),
+        }),
+    ))
 }

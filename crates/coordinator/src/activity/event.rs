@@ -106,7 +106,9 @@ pub struct TurnSummary {
     pub conversation_ref: String,
     pub conversation_kind: ConversationKind,
     pub owner: Option<String>,
-    /// The owner's principal, for the delegated routes' `user` label (not serialized by `summary_json`).
+    /// The owner's `integration` flag.
+    pub owner_integration: bool,
+    /// The owner's principal: with `owner` and `owner_integration` it makes the `user` reference of [`summary_json`].
     pub owner_id: Uuid,
     pub model: String,
     /// `true` once `turn.ended` was published.
@@ -349,7 +351,7 @@ fn ts(t: &DateTime<Utc>) -> String {
 /// The summary object of spec 5.2.
 pub fn summary_json(s: &TurnSummary) -> Value {
     json!({
-        "turn_id": s.turn_id,
+        "id": s.turn_id,
         "kind": s.kind.as_str(),
         "parent_turn_id": s.parent_turn_id,
         "run": s.run.as_ref().map(|r| json!({"id": r.id, "profile": r.profile, "mode": r.mode})),
@@ -357,9 +359,9 @@ pub fn summary_json(s: &TurnSummary) -> Value {
         "conversation_id": s.conversation_id,
         "conversation_ref": s.conversation_ref,
         "conversation_kind": s.conversation_kind.as_str(),
-        "owner": s.owner,
+        "user": crate::admin::userref::joined(Some(s.owner_id), s.owner.as_deref(), Some(s.owner_integration)),
         "model": s.model,
-        "state": if s.ended { "ended" } else { "running" },
+        "status": if s.ended { "ended" } else { "running" },
         "outcome": s.outcome.map(Outcome::as_str),
         "started_at": ts(&s.started_at),
         "ended_at": s.ended_at.as_ref().map(ts),
@@ -481,7 +483,7 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             resolution,
         } => {
             put("tool", json!(tool));
-            put("state", json!(state));
+            put("status", json!(state));
             put("resolution", json!(resolution));
             if is_owner {
                 put("approval_id", json!(approval_id));

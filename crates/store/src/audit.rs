@@ -29,6 +29,8 @@ pub struct AuditRow {
     /// `None` for a row with no principal (e.g. a refused exchange of an unknown token).
     pub principal: Option<Uuid>,
     pub principal_username: Option<String>,
+    /// The principal's `integration` flag (the user reference of the admin API); `None` with `principal_username`.
+    pub principal_integration: Option<bool>,
     pub resource: String,
     pub verb: String,
     pub verdict: String,
@@ -120,7 +122,7 @@ pub async fn list_authz_audit_for(
     Ok(q.build_query_as().fetch_all(pool).await?)
 }
 
-const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
+const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, u.integration AS principal_integration, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal

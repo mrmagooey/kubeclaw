@@ -436,6 +436,9 @@ pub struct ApprovalView {
     pub id: Uuid,
     #[serde(skip)]
     pub principal: PrincipalId,
+    /// The lifecycle value. Serialized as `status` (programme spec convention 8); the channel protocol's `Approval.state` is built by
+    /// [`ApprovalView::to_proto`] and keeps its name.
+    #[serde(rename = "status")]
     pub state: ApprovalState,
     pub resolution: Option<Resolution>,
     pub tool: String,
@@ -466,11 +469,23 @@ pub struct ApprovalView {
     pub decided_by: Option<DeciderLabel>,
 }
 
-/// The delegate behind a `delegate` resolution as it is named in a view: `{id, username}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The delegate behind a `delegate` resolution as it is named in a view: the user reference `{id, username, integration}`. A delegate
+/// holding an active grant is never an integration user, so `integration` is always `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeciderLabel {
     pub id: Uuid,
     pub username: String,
+}
+
+impl Serialize for DeciderLabel {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut o = s.serialize_struct("DeciderLabel", 3)?;
+        o.serialize_field("id", &self.id)?;
+        o.serialize_field("username", &self.username)?;
+        o.serialize_field("integration", &false)?;
+        o.end()
+    }
 }
 
 /// P12: where an in-run approval request comes from.

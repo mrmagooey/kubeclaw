@@ -20,10 +20,10 @@ use super::access::Authed;
 use super::strict::{NoBody, AdminPath, NoParams, StrictJson, StrictQuery};
 use super::{AdminState};
 
-/// The user resource: `user_id` (UUID) + `username` (the item key) + `status` + timestamps.
+/// The user resource: `id` (UUID) + `username` (the item key) + `status` + timestamps.
 #[derive(Serialize)]
 pub(crate) struct UserSummary {
-    pub(crate) user_id: String,
+    pub(crate) id: String,
     pub(crate) username: String,
     pub(crate) status: String,
     /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
@@ -40,7 +40,7 @@ pub(crate) type UserRow = kubeclaw_store::rbac::UserRow;
 impl UserSummary {
     pub(crate) fn from_row((id, username, status, created_at, changed, integration): UserRow) -> Self {
         Self {
-            user_id: id.to_string(),
+            id: id.to_string(),
             username,
             status,
             created_at,
@@ -539,7 +539,7 @@ pub async fn set_integration_route(
     StrictJson(body): StrictJson<IntegrationRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let user = load_user(&state, &username).await?;
-    let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
+    let id = uuid::Uuid::parse_str(&user.id).map_err(|_| AdminError::internal())?;
     integration_guard(&state, principal, id, &username, body.integration).await?;
     let updated =
         kubeclaw_store::access_grant::set_integration_as(&state.pool, id, body.integration, Some((principal.0, &username)))

@@ -499,7 +499,8 @@ strict_page!(CallsQuery);
 pub(crate) struct CallResponse {
     id: i64,
     created_at: String,
-    user: String,
+    /// The caller of the model as a user reference.
+    user: serde_json::Value,
     channel_instance: Option<String>,
     conversation_id: Option<String>,
     turn_id: Option<String>,
@@ -554,6 +555,7 @@ pub async fn calls_route(
             id.to_string(),
         ])
     });
+    let users = super::userref::UserRefs::load(&state.pool, result.rows.iter().map(|r| r.principal).collect()).await?;
     Ok(Json(Page {
         items: result
             .rows
@@ -561,7 +563,7 @@ pub async fn calls_route(
             .map(|r| CallResponse {
                 id: r.id,
                 created_at: timefmt::rfc3339(r.created_at),
-                user: r.username.unwrap_or_else(|| r.principal.to_string()),
+                user: users.get(r.principal),
                 channel_instance: r.channel_instance_id,
                 conversation_id: r.conversation_id.map(|v| v.to_string()),
                 turn_id: r.turn_id.map(|v| v.to_string()),
@@ -736,7 +738,7 @@ mod tests {
         let call = CallResponse {
             id: 0,
             created_at: String::new(),
-            user: String::new(),
+            user: serde_json::Value::Null,
             channel_instance: None,
             conversation_id: None,
             turn_id: None,

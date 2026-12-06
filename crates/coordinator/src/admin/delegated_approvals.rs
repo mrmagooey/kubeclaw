@@ -107,7 +107,7 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         .filter(|d| d.id == caller.0)
         .map(|d| delegation::user_label(d.id, &d.username, false));
     let mut v = json!({
-        "id": id, "state": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
+        "id": id, "status": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
         "rewritten_by": rewritten_by, "turn_id": turn_id, "channel_instance": channel_instance,
         "conversation_ref": conversation_ref, "created_at": created_at, "expires_at": expires_at, "decided_at": decided_at,
         "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,

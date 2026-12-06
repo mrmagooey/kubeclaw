@@ -74,6 +74,11 @@ impl UserRefs {
         }
     }
 
+    /// The username of `id`, when its row was found.
+    pub(crate) fn username(&self, id: Uuid) -> Option<&str> {
+        self.0.get(&id).map(|(u, _)| u.as_str())
+    }
+
     /// The reference of an optional id (`null` for none).
     pub(crate) fn opt(&self, id: Option<Uuid>) -> Value {
         id.map_or(Value::Null, |i| self.get(i))

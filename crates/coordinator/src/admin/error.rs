@@ -42,7 +42,8 @@ struct Body<'a> {
     required_permission: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_verb: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The approval's `status` on a `409 not_pending` (the key is `status`: convention 8; the field keeps its old name here).
+    #[serde(rename = "status", skip_serializing_if = "Option::is_none")]
     state: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<u64>,
@@ -73,7 +74,7 @@ impl AdminError {
         self
     }
 
-    /// Adds the approval `state` the error reports.
+    /// Adds the approval `status` the error reports.
     pub fn with_state(mut self, state: impl Into<String>) -> Self {
         self.state = Some(state.into());
         self

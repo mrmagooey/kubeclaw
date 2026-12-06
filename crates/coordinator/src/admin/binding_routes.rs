@@ -146,16 +146,16 @@ pub(crate) async fn ceiling_cap_warnings(
     Ok((warnings, ceiling))
 }
 
-/// The UUID of a `user` binding's subject, for the POST response (best effort: the write already succeeded).
-async fn user_id_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> Option<String> {
+/// The reference of a `user` binding's subject, for the POST response (best effort: the write already succeeded); `null` for another kind.
+async fn user_ref_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> serde_json::Value {
     if subject_kind != "user" {
-        return None;
+        return serde_json::Value::Null;
     }
-    kubeclaw_store::rbac::user_id_by_username(pool, subject)
-        .await
-        .ok()
-        .flatten()
-        .map(|id| id.to_string())
+    let id = kubeclaw_store::rbac::user_id_by_username(pool, subject).await.ok().flatten();
+    match id {
+        Some(id) => super::userref::UserRefs::load(pool, vec![id]).await.map_or(serde_json::Value::Null, |u| u.get(id)),
+        None => serde_json::Value::Null,
+    }
 }
 
 #[derive(Deserialize)]
@@ -235,7 +235,7 @@ pub async fn create_binding_route(
                         role: body.role.clone(),
                         subject_kind: body.subject_kind.clone(),
                         subject: body.subject.clone(),
-                        user_id: user_id_of(&state.pool, &body.subject_kind, &body.subject).await,
+                        user: user_ref_of(&state.pool, &body.subject_kind, &body.subject).await,
                     },
                     warnings,
                     ceiling,
@@ -365,13 +365,12 @@ pub(crate) struct BindingResponse {
     subject_kind: String,
     /// The key as the write routes take it: a username for `user` bindings (never the UUID), a group name or channel instance id otherwise.
     subject: String,
-    /// The bound user's UUID; present only for `subject_kind == "user"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_id: Option<String>,
+    /// The bound user as a user reference; `null` unless `subject_kind == "user"`.
+    user: serde_json::Value,
 }
 
 /// Renders store bindings in the write routes' vocabulary: `user` bindings are stored by UUID, so their `subject` is resolved to the
-/// username (the UUID moves to `user_id`). A user row that no longer resolves keeps the raw id as its subject.
+/// username (the user moves to `user`). A user row that no longer resolves keeps the raw id as its subject.
 async fn render_bindings(
     pool: &sqlx::PgPool,
     bindings: Vec<Binding>,
@@ -381,31 +380,23 @@ async fn render_bindings(
         .filter(|b| b.subject_kind == "user")
         .filter_map(|b| b.subject_id.parse().ok())
         .collect();
-    let names: std::collections::HashMap<uuid::Uuid, String> =
-        kubeclaw_store::rbac::usernames_by_ids(pool, &ids)
-        .await
-        .map_err(|_| AdminError::internal())?
-        .into_iter()
-        .collect();
+    let users = super::userref::UserRefs::load(pool, ids).await?;
     Ok(bindings
         .into_iter()
         .map(|b| {
-            let name = (b.subject_kind == "user")
-                .then(|| b.subject_id.parse::<uuid::Uuid>().ok())
-                .flatten()
-                .and_then(|id| names.get(&id).cloned());
-            match name {
-                Some(username) => BindingResponse {
+            let id = (b.subject_kind == "user").then(|| b.subject_id.parse::<uuid::Uuid>().ok()).flatten();
+            match id.and_then(|id| users.username(id).map(|n| (id, n.to_string()))) {
+                Some((id, username)) => BindingResponse {
                     role: b.role,
                     subject_kind: b.subject_kind,
                     subject: username,
-                    user_id: Some(b.subject_id),
+                    user: users.get(id),
                 },
                 None => BindingResponse {
                     role: b.role,
                     subject_kind: b.subject_kind,
                     subject: b.subject_id,
-                    user_id: None,
+                    user: serde_json::Value::Null,
                 },
             }
         })

@@ -632,11 +632,13 @@ pub struct InstanceView {
     id: Uuid,
     class: String,
     scope: String,
-    principal: Uuid,
+    /// The user the instance belongs to, as a user reference.
+    user: serde_json::Value,
     conversation_id: Option<Uuid>,
     pvc_name: String,
     size_mib: i32,
-    state: String,
+    /// `ready`, `busy` or `erasing`.
+    status: String,
     stop_reason: Option<String>,
     #[serde(serialize_with = "super::timefmt::ser::dt")]
     created_at: chrono::DateTime<chrono::Utc>,
@@ -644,17 +646,17 @@ pub struct InstanceView {
     last_used_at: chrono::DateTime<chrono::Utc>,
 }
 
-impl From<VolumeRow> for InstanceView {
-    fn from(r: VolumeRow) -> Self {
+impl InstanceView {
+    fn new(r: VolumeRow, users: &super::userref::UserRefs) -> Self {
         Self {
             id: r.id,
             class: r.class,
             scope: r.scope,
-            principal: r.principal,
+            user: users.get(r.principal),
             conversation_id: r.conversation_id,
             pvc_name: r.pvc_name,
             size_mib: r.size_mib,
-            state: r.state,
+            status: r.state,
             stop_reason: r.stop_reason,
             created_at: r.created_at,
             last_used_at: r.last_used_at,
@@ -681,7 +683,8 @@ pub async fn list_instances_route(
     let rows = volume::instances_page(&state.pool, &name, after, page.limit + 1)
         .await
         .map_err(|_| AdminError::internal())?;
-    let items: Vec<InstanceView> = rows.into_iter().map(InstanceView::from).collect();
+    let users = super::userref::UserRefs::load(&state.pool, rows.iter().map(|r| r.principal).collect()).await?;
+    let items: Vec<InstanceView> = rows.into_iter().map(|r| InstanceView::new(r, &users)).collect();
     Ok(Json(Page::from_probe(items, page.limit, |v| ts_id_key(v.created_at, v.id))))
 }
 
