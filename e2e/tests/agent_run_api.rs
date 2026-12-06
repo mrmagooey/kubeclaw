@@ -425,14 +425,14 @@ fn a_run_started_with_an_api_key_completes_replays_by_key_and_is_deleted() -> Re
     // The list shows it (and only the caller's own runs).
     let page = env.view(&["list", "--status", "completed", "--profile", "general"])?;
     ensure!(
-        page["items"]
-            .as_array()
+        // The CLI follows every page and prints the merged items.
+        page.as_array()
             .is_some_and(|items| items.iter().any(|i| i["id"] == id.as_str())),
         "{page}"
     );
     let (ok, out, _) = env.run(&env.other_key, &["list"])?;
     ensure!(
-        ok && parse(&out)?["items"].as_array().is_some_and(Vec::is_empty),
+        ok && parse(&out)?.as_array().is_some_and(Vec::is_empty),
         "another user's list is not empty: {out}"
     );
     let (ok, _, err) = env.run(&env.other_key, &["get", &id])?;

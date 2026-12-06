@@ -538,7 +538,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // 7. Housekeeping by the caller and the operator's view. No model request was made for any of it.
     let listed = view(&narrow_key, &["tool-call", "list"])?;
     ensure!(
-        listed["items"].as_array().is_some_and(|a| a.len() == 4),
+        listed.as_array().is_some_and(|a| a.len() == 4),
         "the user's four calls: {listed}"
     );
     let (ok, _, err) = cli(&narrow_key, &["tool-call", "delete", &id])?;

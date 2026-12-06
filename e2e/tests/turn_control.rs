@@ -287,7 +287,7 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| format!("the running turn is not listed: {listed}"))?;
     assert_eq!(row["status"], "running");
-    let id = row["turn_id"].as_str().context("turn_id")?.to_string();
+    let id = row["id"].as_str().context("turn id")?.to_string();
 
     let audit_count = || {
         psql_scalar(&format!(

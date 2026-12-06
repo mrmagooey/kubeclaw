@@ -150,7 +150,7 @@ fn items_have_urls_deletes_are_bodyless_and_mutations_return_the_resource() -> R
         "GET identity",
     )?;
     ensure!(
-        got["subject"] == SUBJECT && got["username"] == USER,
+        got["subject"] == SUBJECT && got["user"]["username"] == USER,
         "{got}"
     );
     ensure!(

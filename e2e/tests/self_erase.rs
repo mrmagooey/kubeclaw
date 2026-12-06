@@ -50,7 +50,7 @@ fn conversation_rows(env: &DeviceEnv, conv: &str) -> Result<String> {
     env.admin_cli(&[
         "conversation",
         "ls",
-        "--instance",
+        "--channel-instance",
         DEVICE_INSTANCE,
         "--ref",
         conv,
