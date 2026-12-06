@@ -139,7 +139,8 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_needs_relink` | 400 | - | the `needs_relink` filter is not a boolean |
 | `invalid_oidc` | 400 | - | the `oidc` override does not validate |
 | `invalid_operator` | 400 | - | the `operator` filter is not a boolean |
-| `invalid_password` | 400 | - | the password is shorter than 12 characters |
+| `invalid_password` | 400 | - | the password is shorter than 12 characters or longer than 1024 bytes |
+| `password_unchanged` | 400 | - | the new password equals the current one |
 | `invalid_period` | 400 | - | an unknown budget period |
 | `invalid_permission` | 400 | - | a permission of the role does not validate |
 | `invalid_principal` | 400 | - | the principal is not valid |
@@ -179,7 +180,6 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `name_mismatch` | 400 | - | the URL name differs from the name in the body |
 | `no_allowed_entries` | 400 | - | the channel token has no allowed entries |
 | `no_scopes` | 400 | - | a grant needs at least one scope |
-| `not_a_session` | 400 | - | an API key is not a session and cannot be logged out |
 | `range_too_long` | 400 | - | the date range is longer than 400 days |
 | `same_user` | 400 | - | the delegate and the target are the same user |
 | `service_principal_refused` | 400 | - | a service principal cannot be used here |
@@ -264,6 +264,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `user_not_disabled` | 409 | - | the user is not disabled |
 | `user_not_pending` | 409 | - | the user is not pending |
 | `no_local_password` | 409 | - | the account has no local password to change (OIDC, service or anonymous principal) |
+| `password_changed` | 409 | - | the password was changed while `POST /v1/password` was verifying the current one |
 | `user_pending` | 409 | - | the user is pending approval |
 | `username_taken` | 409 | - | the username exists (an erased user's tombstone keeps its name taken) |
 | `verification_credential_in_use` | 409 | - | the verification credential is bound to another instance |
@@ -326,6 +327,7 @@ parentheses after the message.
 | `cannot_approve_self`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | `POST /admin/users/:username/approve`, `/disable`, `/enable`, `/erase` | the caller is the target |
 | `user_not_pending` | `POST /admin/users/:username/approve` | the user is not pending |
 | `no_local_password` | `POST /v1/password` | the account has no local password to change |
+| `password_changed` | `POST /v1/password` | the password was changed (by the user in another request, or by an operator reset) after this request read it; nothing was written, log in again and retry |
 | `user_pending` | `POST /admin/users/:username/enable`, `POST /admin/users/:username/api-keys`, `POST /v1/api-keys` | the user is pending approval (approve or reject it first) |
 | `user_erased` | `POST /admin/users/:username/enable` | an erased user stays a disabled tombstone |
 | `user_not_disabled` | `POST /admin/users/:username/erase` | the user is not disabled (also when it was re-enabled during the erase) |

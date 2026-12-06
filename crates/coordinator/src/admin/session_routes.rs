@@ -120,7 +120,14 @@ fn credential_view(d: &Described) -> (Value, Value) {
             issued_at,
             expires_at,
         } => (
-            json!({"kind": "session", "created_at": timefmt::rfc3339(*issued_at)}),
+            json!({
+                "kind": "session",
+                "id": null,
+                "name": null,
+                "approvals": null,
+                "tools": null,
+                "created_at": timefmt::rfc3339(*issued_at),
+            }),
             json!(timefmt::rfc3339(*expires_at)),
         ),
         Described::Key(k) => (
@@ -137,24 +144,29 @@ fn credential_view(d: &Described) -> (Value, Value) {
     }
 }
 
-/// The session object of `GET /v1/session` (and of the login response).
+/// The session object of `GET /v1/session` (and of the login response). A tool-scoped key gets a restricted view (convention 8): the
+/// keys `permissions` and `is_operator` are omitted, since such a key reaches nothing those would describe.
 async fn session_view(
     state: &AdminState,
     principal: PrincipalId,
     d: &Described,
 ) -> Result<Value, AdminError> {
     let user = user_reference(state, principal).await?;
-    let permissions = effective_permissions(state.policy.as_ref(), principal).await?;
     let (credential, expires_at) = credential_view(d);
-    Ok(json!({
+    let mut view = json!({
         "user": user,
         "credential": credential,
         "expires_at": expires_at,
-        "is_operator": is_operator(&permissions),
-        "permissions": permissions,
         "features": features(state),
         "version": env!("CARGO_PKG_VERSION"),
-    }))
+    });
+    if matches!(d, Described::Key(k) if k.tool_scope.is_some()) {
+        return Ok(view);
+    }
+    let permissions = effective_permissions(state.policy.as_ref(), principal).await?;
+    view["is_operator"] = json!(is_operator(&permissions));
+    view["permissions"] = json!(permissions);
+    Ok(view)
 }
 
 /// `{id, username, integration}` of `principal`; a credential whose user is gone is `401`.
@@ -164,7 +176,10 @@ pub(crate) async fn user_reference(
 ) -> Result<Value, AdminError> {
     let row = rbac::username_and_integration(&state.pool, principal.0)
         .await
-        .map_err(|_| AdminError::internal())?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "looking up the caller's user row failed");
+            AdminError::internal()
+        })?;
     let (username, integration) = row.ok_or_else(AdminError::unauthorized)?;
     Ok(json!({"id": principal.0, "username": username, "integration": integration}))
 }
@@ -210,7 +225,8 @@ async fn describe_route(
 #[derive(Serialize)]
 struct LoginResponse {
     token: String,
-    session: Value,
+    /// `null` when the description could not be built (see [`login_route`]); `GET /v1/session` then answers for itself.
+    session: Option<Value>,
 }
 
 fn throttled_response(refused: &super::login_limiter::Refused) -> Response {
@@ -247,7 +263,8 @@ async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip
 ///
 /// Throttled (`login_limiter`): while the attempted username or the TCP peer IP is backed off, the request is refused with 429 +
 /// `Retry-After` BEFORE the authenticator runs. `X-Forwarded-For` is deliberately not consulted: it is client-controlled. Every refusal
-/// and every failure writes an audit row (never the password). Success is `201 {token, session}`.
+/// and every failure writes an audit row (never the password). Success is `201 {token, session}`; `session` is `null` if the caller's
+/// effective grants or user row could not be read after the credentials were verified (logged at `error`).
 async fn login_route(
     State(state): State<Arc<AdminState>>,
     peer: Option<ConnectInfo<std::net::SocketAddr>>,
@@ -292,25 +309,28 @@ async fn login_route(
         issued_at: issued.issued_at,
         expires_at: issued.expires_at,
     };
-    match session_view(&state, id, &described).await {
-        Ok(session) => (
-            StatusCode::CREATED,
-            Json(LoginResponse {
-                token: issued.token,
-                session,
-            }),
-        )
-            .into_response(),
+    // The login does not depend on the description: an operator must still be able to log in to repair a broken grant row. `null` here,
+    // and `GET /v1/session` answers `500` itself while the cause lasts.
+    let session = match session_view(&state, id, &described).await {
+        Ok(v) => Some(v),
         Err(e) => {
-            // The session exists but its description could not be built: end it rather than leave a token nobody received.
-            state.sessions.revoke(&issued.token).await;
-            e.into_response()
+            tracing::error!(status = %e.status, "login succeeded but the session object could not be built; answering session: null");
+            None
         }
-    }
+    };
+    (
+        StatusCode::CREATED,
+        Json(LoginResponse {
+            token: issued.token,
+            session,
+        }),
+    )
+        .into_response()
 }
 
 /// `DELETE /v1/session`: revokes the bearer session token (204). A missing, unknown or already-revoked token is `401`, like every
-/// authenticated route, so a second logout with the same token is `401`, not `204`. An API key is not a session: `400 not_a_session`.
+/// authenticated route, so a second logout with the same token is `401`, not `204` (the stated exception to convention 3: the credential
+/// that would authenticate the repeat is gone). An API key is not a session: `403 session_required` (convention 11).
 async fn logout_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -320,8 +340,8 @@ async fn logout_route(
 ) -> Result<StatusCode, AdminError> {
     let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
     if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
-        return Err(AdminError::bad_request(
-            "not_a_session",
+        return Err(AdminError::forbidden_because(
+            "session_required",
             "an API key is not a session; revoke it with DELETE /v1/api-keys/:id",
         ));
     }
@@ -339,8 +359,12 @@ struct ChangePassword {
     new_password: String,
 }
 
-/// The caller's `(username, has a local password)`: an OIDC-only user, a service principal and the anonymous principal have none.
-async fn local_password_state(state: &AdminState, id: PrincipalId) -> Result<String, AdminError> {
+/// The caller's `(username, stored password hash)`: an OIDC-only user, a service principal and the anonymous principal have none. The
+/// hash is what the change is later compared and swapped against.
+async fn local_password_state(
+    state: &AdminState,
+    id: PrincipalId,
+) -> Result<(String, String), AdminError> {
     let username = rbac::username_by_id(&state.pool, id.0)
         .await
         .map_err(|_| AdminError::internal())?
@@ -349,10 +373,10 @@ async fn local_password_state(state: &AdminState, id: PrincipalId) -> Result<Str
         .await
         .map_err(|_| AdminError::internal())?;
     match row {
-        Some((_, Some(_), _, kind))
+        Some((_, Some(hash), _, kind))
             if kind == "human" && id.0 != kubeclaw_store::ANONYMOUS_PRINCIPAL =>
         {
-            Ok(username)
+            Ok((username, hash))
         }
         _ => Err(AdminError::conflict(
             "no_local_password",
@@ -409,11 +433,25 @@ async fn verify_current(
     }
 }
 
+/// `400 invalid_password` for a password over the cap, naming `field` (before any hashing or throttle bookkeeping).
+fn check_length(value: &str, field: &'static str) -> Result<(), AdminError> {
+    if value.len() > rbac::MAX_PASSWORD_BYTES {
+        return Err(AdminError::bad_request(
+            "invalid_password",
+            format!("the password must be at most {} bytes", rbac::MAX_PASSWORD_BYTES),
+        )
+        .with_field(field));
+    }
+    Ok(())
+}
+
 /// `POST /v1/password {current_password, new_password}`: the caller changes their own password. Session only (`403 session_required`).
-/// Order: session, strict query and body, `409 no_local_password`, the current password under the login throttle (`403 wrong_password`,
-/// `429 login_throttled`), the operator's password rules (`400 invalid_password`), then the change. `204`: EVERY session of the user ends,
-/// the caller's too (`"user".password_changed_at` stamps it: a token issued before it is refused), so the client logs in again with the
-/// new password. API keys are kept (O2).
+/// Order: session, strict query and body, `409 no_local_password`, the length caps (`400 invalid_password`, the field named), the current
+/// password under the login throttle (`403 wrong_password`, `429 login_throttled`), `400 password_unchanged` for an equal new one, the
+/// operator's password rules (`400 invalid_password`, field `new_password`), then the change, which is a compare-and-swap on the hash
+/// the current password was read as (`409 password_changed` when it moved meanwhile). `204`: EVERY session of the user ends, the caller's
+/// too (`"user".password_changed_at` stamps it: a token issued before it is refused), so the client logs in again with the new password.
+/// API keys are kept (O2).
 async fn password_route(
     State(state): State<Arc<AdminState>>,
     Session(me): Session,
@@ -421,10 +459,18 @@ async fn password_route(
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<ChangePassword>,
 ) -> Response {
-    let username = match local_password_state(&state, me).await {
+    let (username, stored_hash) = match local_password_state(&state, me).await {
         Ok(u) => u,
         Err(e) => return e.into_response(),
     };
+    for (v, field) in [
+        (&body.current_password, "current_password"),
+        (&body.new_password, "new_password"),
+    ] {
+        if let Err(e) = check_length(v, field) {
+            return e.into_response();
+        }
+    }
     if let Err(resp) = verify_current(
         &state,
         me,
@@ -436,11 +482,27 @@ async fn password_route(
     {
         return resp;
     }
-    match rbac::change_own_password(&state.pool, &username, &body.new_password, me.0).await {
+    if body.new_password == body.current_password {
+        return AdminError::bad_request(
+            "password_unchanged",
+            "the new password is the same as the current one",
+        )
+        .with_field("new_password")
+        .into_response();
+    }
+    let changed =
+        rbac::change_own_password(&state.pool, &username, &body.new_password, me.0, &stored_hash).await;
+    match changed {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => AdminError::unauthorized().into_response(),
+        Ok(false) => AdminError::conflict(
+            "password_changed",
+            "the password was changed while this request was being checked; log in again and retry",
+        )
+        .into_response(),
         Err(e) if e.downcast_ref::<rbac::InvalidUserInput>().is_some() => {
-            super::user_routes::invalid_user_input(&e).into_response()
+            super::user_routes::invalid_user_input(&e)
+                .with_field("new_password")
+                .into_response()
         }
         Err(e) => {
             tracing::error!(error = %e, "changing an own password failed");

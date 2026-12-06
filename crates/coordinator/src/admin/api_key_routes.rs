@@ -11,13 +11,13 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{DateTime, Utc};
 use kubeclaw_store::api_key::{self, ApiKeyRow, CreateOutcome};
 use kubeclaw_store::PrincipalId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::error::AdminError;
+use super::timefmt;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::{Access, AdminRoutes, Authed};
@@ -85,7 +85,6 @@ async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
 
 /// The escalation guard of every route that acts on another user's keys: the actor must dominate the user's grants and delegated reach
 /// (`escalation::user_reach`); a refusal is logged and audited as `action`.
-#[allow(clippy::result_large_err)] // AdminError is the admin surface's one error type
 async fn escalation_guard(
     state: &AdminState,
     actor: PrincipalId,
@@ -114,10 +113,11 @@ pub(crate) struct KeyView {
     id: Uuid,
     name: String,
     prefix: String,
-    created_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
-    last_used_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    /// The instants are rendered by `timefmt` (convention 9).
+    created_at: String,
+    expires_at: Option<String>,
+    last_used_at: Option<String>,
+    revoked_at: Option<String>,
     approvals: bool,
     /// The tool scope of a tool-call key (`null` for an ordinary key).
     tools: Option<Vec<String>>,
@@ -129,10 +129,10 @@ impl From<ApiKeyRow> for KeyView {
             id: r.id,
             name: r.name,
             prefix: r.prefix,
-            created_at: r.created_at,
-            expires_at: r.expires_at,
-            last_used_at: r.last_used_at,
-            revoked_at: r.revoked_at,
+            created_at: timefmt::rfc3339(r.created_at),
+            expires_at: r.expires_at.map(timefmt::rfc3339),
+            last_used_at: r.last_used_at.map(timefmt::rfc3339),
+            revoked_at: r.revoked_at.map(timefmt::rfc3339),
             approvals: r.approvals,
             tools: r.tool_scope,
         }
@@ -178,13 +178,13 @@ pub(crate) struct CreateResponse {
     prefix: String,
     /// Shown exactly once.
     key: String,
-    created_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    created_at: String,
+    expires_at: Option<String>,
     approvals: bool,
     tools: Option<Vec<String>>,
 }
 
-pub fn own_routes() -> AdminRoutes {
+pub(crate) fn own_routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/api-keys", list_own_route, KEYS)
         .post("/v1/api-keys", create_own_route, KEYS)
@@ -210,7 +210,7 @@ pub async fn create_api_key_route(
 }
 
 /// `POST /v1/api-keys`: a key for the caller. The same rules as the operator route, with the caller as the key's user.
-pub async fn create_own_route(
+pub(crate) async fn create_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, credential }: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
@@ -324,8 +324,8 @@ async fn create_for(
                     name: row.name,
                     prefix: row.prefix,
                     key: plaintext,
-                    created_at: row.created_at,
-                    expires_at: row.expires_at,
+                    created_at: timefmt::rfc3339(row.created_at),
+                    expires_at: row.expires_at.map(timefmt::rfc3339),
                     approvals: row.approvals,
                     tools: row.tool_scope,
                 }),
@@ -351,7 +351,7 @@ pub async fn list_api_keys_route(
 }
 
 /// `GET /v1/api-keys[?limit=&cursor=]`: the caller's own keys, the same page and key objects as the operator route.
-pub async fn list_own_route(
+pub(crate) async fn list_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
     StrictQuery(q): StrictQuery<PageParams>,
@@ -394,7 +394,7 @@ pub async fn get_api_key_route(
 }
 
 /// `GET /v1/api-keys/:id`: one of the caller's own keys (a key of another user is `404 api_key_not_found`).
-pub async fn get_own_route(
+pub(crate) async fn get_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
@@ -420,7 +420,7 @@ pub async fn revoke_api_key_route(
 }
 
 /// `DELETE /v1/api-keys/:id`: revokes one of the caller's own keys (a key of another user is `404 api_key_not_found`).
-pub async fn revoke_own_route(
+pub(crate) async fn revoke_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
@@ -444,7 +444,6 @@ async fn revoke_for(state: &AdminState, t: Target, username: &str, id: Uuid) -> 
 /// `DELETE /admin/users/:username/api-keys` (O2): revokes every unrevoked key of the user in one transaction. `admin admin:users` (the
 /// route's access class) and, for another user, the same escalation guard as creating a key for them. `204`, also when there was
 /// nothing to revoke. One detail audit row (user and count) in the same transaction.
-#[allow(clippy::result_large_err)]
 pub async fn revoke_all_api_keys_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,

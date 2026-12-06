@@ -91,9 +91,9 @@ pub use channel_instance_routes::ChannelVerifiers;
 #[doc(hidden)]
 pub use secret_routes::{RACED_BODY, STRANDED_BODY};
 mod service_principal;
-pub(crate) mod session_routes;
 mod service_routes;
 mod service_token_routes;
+pub(crate) mod session_routes;
 mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;

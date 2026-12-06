@@ -69,10 +69,18 @@ impl Authenticator for LocalAuthenticator {
         // entire point: skipping it turns response time into a username
         // oracle. `user_id` stays `None` so the result cannot be a match no
         // matter what the comparison below returns.
+        // A password over the cap is simply a failed login (nothing stored can match it), but the verification still runs, against the
+        // dummy hash and on the capped prefix, so timing stays uniform and the input cost is bounded.
+        let too_long = password.len() > kubeclaw_store::rbac::MAX_PASSWORD_BYTES;
+        let attempt = &password.as_bytes()[..password.len().min(kubeclaw_store::rbac::MAX_PASSWORD_BYTES)];
         let (user_id, hash, status) = match row {
             // A service principal never password-logs-in, even if a hash were
             // somehow planted: it takes the dummy-hash path like "no password".
-            Some((id, Some(hash), status, kind)) if kind == "human" => (Some(id), hash, status),
+            Some((id, Some(hash), status, kind))
+                if kind == "human" && !too_long =>
+            {
+                (Some(id), hash, status)
+            }
             _ => (None, dummy_hash().to_string(), String::new()),
         };
 
@@ -85,7 +93,7 @@ impl Authenticator for LocalAuthenticator {
             .ok()
             .map(|parsed| {
                 Argon2::default()
-                    .verify_password(password.as_bytes(), &parsed)
+                    .verify_password(attempt, &parsed)
                     .is_ok()
             })
             .unwrap_or(false);
