@@ -55,6 +55,7 @@ pub enum ResetReason {
 }
 
 impl ResetReason {
+    #[cfg(test)]
     pub const ALL: [ResetReason; 4] = [ResetReason::Lagged, ResetReason::UnknownId, ResetReason::Expired, ResetReason::Restart];
 
     pub fn as_str(self) -> &'static str {

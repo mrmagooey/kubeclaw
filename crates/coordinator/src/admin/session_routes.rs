@@ -107,6 +107,7 @@ fn features(state: &AdminState) -> Value {
     json!({
         "agent_run_api": state.agent_run_api_enabled,
         "tool_call_api": true,
+        "run_events": true,
         "activity": state.turns.activity().enabled(),
         "delegated_access": true,
         "local_login": true,

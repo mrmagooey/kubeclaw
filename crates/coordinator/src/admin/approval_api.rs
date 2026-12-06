@@ -297,6 +297,31 @@ async fn list_route(
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
 
+/// The owner's object of approval `id`, with `arguments` while it is pending (a registry entry, or an unexpired PARKED row of a waiting run);
+/// `None` for an id that is another user's or does not exist (the same work is done for both: a stored-row lookup).
+pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id: Uuid) -> Result<Option<Value>, AdminError> {
+    if let Some((view, canonical)) = state.turns.approvals().get(id) {
+        if view.principal == principal {
+            let mut v = to_json(&view);
+            v["arguments"] = arguments_value(canonical);
+            return Ok(Some(v));
+        }
+    }
+    match approval_request::get(&state.pool, id).await.map_err(internal)? {
+        Some(row) if row.principal == principal.0 => {
+            let mut v = to_json(&row_view(state, &row).await);
+            // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
+            if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
+                if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
+                    v["arguments"] = arguments_value(args);
+                }
+            }
+            Ok(Some(v))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// `GET /v1/approvals/:id`: the object, with `arguments` while pending.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
@@ -306,27 +331,7 @@ async fn get_route(
 ) -> Result<Json<Value>, AdminError> {
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
-    if let Some((view, canonical)) = state.turns.approvals().get(id) {
-        if view.principal == principal {
-            let mut v = to_json(&view);
-            v["arguments"] = arguments_value(canonical);
-            return Ok(Json(v));
-        }
-    }
-    // Foreign and missing ids do the same work (a stored-row lookup) before the same 404.
-    match approval_request::get(&state.pool, id).await.map_err(internal)? {
-        Some(row) if row.principal == principal.0 => {
-            let mut v = to_json(&row_view(&state, &row).await);
-            // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
-            if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
-                if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
-                    v["arguments"] = arguments_value(args);
-                }
-            }
-            Ok(Json(v))
-        }
-        _ => Err(not_found()),
-    }
+    owner_object(&state, principal, id).await?.map(Json).ok_or_else(not_found)
 }
 
 #[derive(Deserialize)]
