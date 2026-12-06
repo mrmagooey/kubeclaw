@@ -1,11 +1,13 @@
 //! The API conventions (docs/specs/2026-12-06-v2-api-consistency.md section 3), pinned over the route table.
 //!
-//! `CONVERTED` is the explicit list of routes already brought to the conventions: the unmerged delegated-access routes (cycle A). Each
-//! later cycle adds its routes to the list (one line each) until it is the whole table. For every listed route the test sends real
-//! requests through the in-process router and checks: an unknown query parameter is `400 unknown_parameter`, an unknown body field
-//! `400 unknown_field`, a malformed `:id` answers the JSON envelope, a collection answers `{items, next_cursor}` and a `limit=1` walk
-//! by cursor reaches every row, every error body is JSON with a snake_case `code` (never `bad_request`) and a `message`, every
-//! timestamp is `YYYY-MM-DDTHH:MM:SS.mmmZ`, and a user reference is `{id, username, integration}`.
+//! `converted()` lists EVERY route of `route_table()` (cycle B: conventions 4 and 5 hold on the whole table; the completeness test
+//! fails when a route is added to the table and not here). For every route the tests send real requests through the in-process
+//! router and check: an unknown query parameter is `400 unknown_parameter`, an unknown body field `400 unknown_field`, a malformed
+//! path parameter answers its documented envelope, a wrong method is a JSON `405` with `Allow`, an unknown path a JSON `404`, every
+//! error body is JSON with a registered snake_case `code` (never `bad_request`, one status per code) and a `message`, every `429`
+//! and `503` carries `Retry-After`, and the bodiless `401` of a failed login is the one bodiless error. The routes of cycle A
+//! (`cycle_a`) are also checked for paging (`{items, next_cursor}` and a `limit=1` walk), timestamps
+//! (`YYYY-MM-DDTHH:MM:SS.mmmZ`) and user references (`{id, username, integration}`); later cycles switch those on route by route.
 
 mod common;
 
@@ -13,7 +15,7 @@ use common::activity_world::{self, open_entry, AW};
 use common::approvals_world::{seed_password, PASSWORD};
 use common::delegated_http as dh;
 use common::{grant_role, http_login, insert_user};
-use kubeclaw_coordinator::admin::route_table;
+use kubeclaw_coordinator::admin::{codes, route_table};
 use kubeclaw_store::access_grant::Scope;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -49,6 +51,10 @@ struct R {
     body: Option<&'static str>,
     /// The query a valid request needs.
     query: &'static str,
+    /// Needs no credential (`POST /authenticate`).
+    public: bool,
+    /// A route of cycle A: also checked for paging, timestamp and user-reference shapes, and its valid twin must not be a 400.
+    cycle_a: bool,
 }
 
 const fn r(method: &'static str, path: &'static str, who: Who, kind: Kind) -> R {
@@ -59,6 +65,27 @@ const fn r(method: &'static str, path: &'static str, who: Who, kind: Kind) -> R 
         kind,
         body: None,
         query: "",
+        public: false,
+        cycle_a: false,
+    }
+}
+
+impl R {
+    const fn b(mut self, body: &'static str) -> Self {
+        self.body = Some(body);
+        self
+    }
+    const fn q(mut self, query: &'static str) -> Self {
+        self.query = query;
+        self
+    }
+    const fn a(mut self) -> Self {
+        self.cycle_a = true;
+        self
+    }
+    const fn open(mut self) -> Self {
+        self.public = true;
+        self
     }
 }
 
@@ -68,42 +95,300 @@ const GRANT_BODY: &str =
     r#"{"delegate":"carol","target":"dave","scopes":["usage_read"],"reason":"r"}"#;
 const DECISION_BODY: &str = r#"{"decision":"approve","arguments_sha256":"x"}"#;
 
-/// The routes converted so far. Adding a route to a later cycle is one line here.
+const TOOL_BODY: &str = r#"{"name":"zz","image":"ghcr.io/kubeclaw/zz@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","description":"d","args_json_schema":{"type":"object"},"credentials":[],"resources":{},"timeout_seconds":30,"needs_workspace":false}"#;
+const CAPABILITY_BODY: &str = r#"{"name":"zz","image":"ghcr.io/kubeclaw/zz@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","endpoint":"http://capability-echo:8080/mcp","credentials":[],"hooks":[]}"#;
+const CHANNEL_BODY: &str = r#"{"type":"zz","image":"ghcr.io/kubeclaw/kubeclaw-channel-zz@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","credential_mode":"brokered","verification":"none","allowed_entries":[],"features":{"streaming":false,"attachments":false,"threads":false,"reactions":false,"max_message_bytes":1024}}"#;
+const SANDBOX_BODY: &str = r#"{"name":"zz","image":"ghcr.io/kubeclaw/box@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","description":"d","commands":{"mode":"allowlist","allow":["/bin/cat"]}}"#;
+const RULE_BODY: &str = r#"{"name":"zz","matcher":{"kind":"literal","value":"hunter2"},"action":"redact","tools":["*"]}"#;
+const PROFILE_BODY: &str = r#"{"description":"d","system_prompt":"Be brief.","tools":["*"]}"#;
+const VOLUME_BODY: &str = r#"{"name":"zz","scope":"principal","size_mib":64}"#;
+const INSTANCE_BODY: &str = r#"{"id":"zz","type":"http","config":{}}"#;
+
+/// The authenticated routes that take no body although they are POST or PUT (an action on the path, or a PUT whose value is the path).
+const BODYLESS: &[(&str, &str)] = &[
+    ("POST", "/admin/logout"),
+    ("POST", "/admin/users/:username/disable"),
+    ("POST", "/admin/users/:username/enable"),
+    ("POST", "/admin/users/:username/approve"),
+    ("POST", "/admin/users/:username/erase"),
+    ("POST", "/admin/channel-instances/:id/credential"),
+    ("PUT", "/admin/groups/:name/members/:username"),
+    ("POST", "/admin/services/:id/approve"),
+    ("POST", "/admin/services/:id/reject"),
+    ("POST", "/admin/services/:id/disable"),
+    ("PUT", "/admin/volumes/orphans"),
+    ("POST", "/admin/approvals/:id/deny"),
+    ("POST", "/v1/agent-runs/:id/cancel"),
+    ("POST", "/v1/tool-calls/:id/cancel"),
+];
+
+/// EVERY route of the table, one line each. A route added to `route_table()` without a line here fails
+/// `every_route_of_the_table_is_listed`.
 fn converted() -> Vec<R> {
+    let mut v = session_and_users();
+    v.extend(roles_registry_services());
+    v.extend(instances_runtime_views());
+    v.extend(usage_conversations_volumes());
+    v.extend(user_apis_and_delegated());
+    v
+}
+
+fn session_and_users() -> Vec<R> {
     use Kind::*;
     use Who::*;
     vec![
-        r("GET", "/admin/access-grants", Root, LIST),
-        R {
-            body: Some(GRANT_BODY),
-            ..r("POST", "/admin/access-grants", Root, Item)
-        },
-        r("DELETE", "/admin/access-grants/:id", Root, Item),
-        R {
-            body: Some(r#"{"integration":false}"#),
-            ..r("PUT", "/admin/users/:username/integration", Root, Item)
-        },
-        r("DELETE", "/admin/users/:username/api-keys", Root, Item),
-        r("GET", "/v1/access-grants", Alice, LIST),
-        r("GET", "/v1/usage", Alice, Report),
-        r("GET", "/v1/delegated/users", Bob, LIST),
-        R {
-            query: "user=alice",
-            ..r("GET", "/v1/delegated/usage", Bob, Report)
-        },
-        r("GET", "/v1/delegated/approvals", Bob, LIST),
-        r("GET", "/v1/delegated/approvals/:id", Bob, Item),
-        R {
-            body: Some(DECISION_BODY),
-            ..r("POST", "/v1/delegated/approvals/:id/decision", Bob, Item)
-        },
-        r("GET", "/v1/delegated/approvals/events", Bob, Stream),
-        r("GET", "/v1/delegated/activity/turns", Bob, LIST),
-        r("GET", "/v1/delegated/activity/events", Bob, Stream),
-        r("GET", "/v1/delegated/runs", Bob, LIST),
-        r("GET", "/v1/delegated/runs/:id", Bob, Item),
-        r("GET", "/v1/delegated/audit", Bob, GROW),
+        r("POST", "/authenticate", Root, Item)
+            .open()
+            .b(r#"{"type":"local","username":"zz","password":"zz"}"#),
+        r("POST", "/admin/logout", Root, Item),
+        r("GET", "/admin/whoami", Root, Report),
+        r("GET", "/admin/users", Root, LIST),
+        r("POST", "/admin/users", Root, Item)
+            .b(r#"{"username":"zz-new","password":"a-long-enough-password"}"#),
+        r("GET", "/admin/users/:username", Root, Report),
+        r("POST", "/admin/users/:username/password", Root, Item)
+            .b(r#"{"password":"a-long-enough-password"}"#),
+        r("POST", "/admin/users/:username/disable", Root, Item),
+        r("POST", "/admin/users/:username/enable", Root, Item),
+        r("POST", "/admin/users/:username/approve", Root, Item),
+        r("POST", "/admin/users/:username/erase", Root, Item),
+        r("PUT", "/admin/users/:username/integration", Root, Item)
+            .b(r#"{"integration":false}"#)
+            .a(),
+        r("GET", "/admin/users/:username/api-keys", Root, LIST),
+        r("POST", "/admin/users/:username/api-keys", Root, Item).b(r#"{"name":"k"}"#),
+        r("DELETE", "/admin/users/:username/api-keys", Root, Item).a(),
+        r("GET", "/admin/users/:username/api-keys/:id", Root, Item),
+        r("DELETE", "/admin/users/:username/api-keys/:id", Root, Item),
+        r("GET", "/admin/registration", Root, Report),
+        r("PUT", "/admin/registration", Root, Item).b(
+            r#"{"mode":"closed","allowed_groups":[],"allowed_email_domains":[],"pending_max":0}"#,
+        ),
+        r("GET", "/admin/identities", Root, LIST),
+        r("POST", "/admin/identities", Root, Item)
+            .b(r#"{"provider":"channel:zz","subject":"s","username":"alice"}"#),
+        r("GET", "/admin/identities/:provider/:subject", Root, Item),
+        r("DELETE", "/admin/identities/:provider/:subject", Root, Item),
+        r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"instance":"zz"}"#),
+        r("GET", "/admin/access-grants", Root, LIST).a(),
+        r("POST", "/admin/access-grants", Root, Item)
+            .b(GRANT_BODY)
+            .a(),
+        r("DELETE", "/admin/access-grants/:id", Root, Item).a(),
     ]
+}
+
+fn roles_registry_services() -> Vec<R> {
+    use Kind::*;
+    use Who::*;
+    vec![
+        r("GET", "/admin/roles", Root, LIST),
+        r("GET", "/admin/roles/:name", Root, Item),
+        r("PUT", "/admin/roles/:name", Root, Item)
+            .b(r#"{"permissions":[{"verb":"read","resource":"admin:users"}]}"#),
+        r("DELETE", "/admin/roles/:name", Root, Item),
+        r("GET", "/admin/bindings", Root, LIST),
+        r("POST", "/admin/bindings", Root, Item)
+            .b(r#"{"role":"zz","subject_kind":"user","subject":"alice"}"#),
+        r(
+            "GET",
+            "/admin/bindings/:role/:subject_kind/:subject",
+            Root,
+            Item,
+        ),
+        r(
+            "DELETE",
+            "/admin/bindings/:role/:subject_kind/:subject",
+            Root,
+            Item,
+        ),
+        r("GET", "/admin/groups", Root, LIST),
+        r("POST", "/admin/groups", Root, Item).b(r#"{"name":"zz"}"#),
+        r("GET", "/admin/groups/:name", Root, Item),
+        r("DELETE", "/admin/groups/:name", Root, Item),
+        r("GET", "/admin/groups/:name/members", Root, LIST),
+        r("PUT", "/admin/groups/:name/members/:username", Root, Item),
+        r(
+            "DELETE",
+            "/admin/groups/:name/members/:username",
+            Root,
+            Item,
+        ),
+        r("GET", "/admin/registry/tools", Root, LIST),
+        r("PUT", "/admin/registry/tools/:name", Root, Item).b(TOOL_BODY),
+        r("GET", "/admin/registry/tools/:name", Root, Item),
+        r("DELETE", "/admin/registry/tools/:name", Root, Item),
+        r("GET", "/admin/registry/capabilities", Root, LIST),
+        r("PUT", "/admin/registry/capabilities/:name", Root, Item).b(CAPABILITY_BODY),
+        r("GET", "/admin/registry/capabilities/:name", Root, Item),
+        r("DELETE", "/admin/registry/capabilities/:name", Root, Item),
+        r(
+            "GET",
+            "/admin/registry/capabilities/:name/tools",
+            Root,
+            Report,
+        ),
+        r(
+            "POST",
+            "/admin/registry/capabilities/:name/service-token",
+            Root,
+            Item,
+        )
+        .b(r#"{"ttl_secs":60}"#),
+        r(
+            "POST",
+            "/admin/registry/capabilities/:name/service-token/rotate",
+            Root,
+            Item,
+        )
+        .b(r#"{"ttl_secs":60}"#),
+        r("GET", "/admin/registry/channels", Root, LIST),
+        r("PUT", "/admin/registry/channels/:name", Root, Item).b(CHANNEL_BODY),
+        r("GET", "/admin/registry/channels/:name", Root, Item),
+        r("DELETE", "/admin/registry/channels/:name", Root, Item),
+        r("GET", "/admin/sandboxes", Root, LIST),
+        r("PUT", "/admin/sandboxes/:name", Root, Item).b(SANDBOX_BODY),
+        r("GET", "/admin/sandboxes/:name", Root, Item),
+        r("DELETE", "/admin/sandboxes/:name", Root, Item),
+        r("GET", "/admin/tool-output-rules", Root, LIST),
+        r("PUT", "/admin/tool-output-rules/:name", Root, Item).b(RULE_BODY),
+        r("GET", "/admin/tool-output-rules/:name", Root, Item),
+        r("DELETE", "/admin/tool-output-rules/:name", Root, Item),
+        r("GET", "/admin/secrets", Root, LIST),
+        r("POST", "/admin/secrets", Root, Item).b(r#"{"name":"zz","external_ref":"vault:zz"}"#),
+        r("GET", "/admin/secrets/:name", Root, Item),
+        r("PUT", "/admin/secrets/:name", Root, Item).b(r#"{"value":"v"}"#),
+        r("DELETE", "/admin/secrets/:name", Root, Item),
+        r("GET", "/admin/services", Root, LIST),
+        r("POST", "/admin/services", Root, Item)
+            .b(r#"{"name":"zz","url":"https://example.com","auth":"bearer","secret":"s"}"#),
+        r("GET", "/admin/services/:id", Root, Item),
+        r("DELETE", "/admin/services/:id", Root, Item),
+        r("POST", "/admin/services/:id/approve", Root, Item),
+        r("POST", "/admin/services/:id/reject", Root, Item),
+        r("POST", "/admin/services/:id/disable", Root, Item),
+    ]
+}
+
+fn instances_runtime_views() -> Vec<R> {
+    use Kind::*;
+    use Who::*;
+    vec![
+        r("GET", "/admin/channel-instances", Root, LIST),
+        r("PUT", "/admin/channel-instances/:id", Root, Item).b(INSTANCE_BODY),
+        r("GET", "/admin/channel-instances/:id", Root, Item),
+        r("DELETE", "/admin/channel-instances/:id", Root, Item),
+        r(
+            "POST",
+            "/admin/channel-instances/:id/credential",
+            Root,
+            Item,
+        ),
+        r("POST", "/admin/channel-tokens", Root, Item)
+            .b(r#"{"channel_type":"zz","workload":"zz","principal":"p"}"#),
+        r("GET", "/admin/schedules", Root, LIST),
+        r("GET", "/admin/schedules/:id", Root, Item),
+        r("DELETE", "/admin/schedules/:id", Root, Item),
+        r("GET", "/admin/tasks", Root, LIST),
+        r("GET", "/admin/tasks/:id", Root, Item),
+        r("DELETE", "/admin/tasks/:id", Root, Item),
+        r("GET", "/admin/turns", Root, LIST),
+        r("GET", "/admin/turns/:turn_id", Root, Item),
+        r("DELETE", "/admin/turns/:turn_id", Root, Item),
+        r("GET", "/admin/agent-profiles", Root, LIST),
+        r("PUT", "/admin/agent-profiles/:name", Root, Item).b(PROFILE_BODY),
+        r("GET", "/admin/agent-profiles/:name", Root, Item),
+        r("DELETE", "/admin/agent-profiles/:name", Root, Item),
+        r("GET", "/admin/agent-runs", Root, LIST),
+        r("GET", "/admin/agent-runs/:id", Root, Item),
+        r("GET", "/admin/approvals", Root, LIST),
+        r("GET", "/admin/approvals/:id", Root, Item),
+        r("POST", "/admin/approvals/:id/deny", Root, Item),
+        r("GET", "/admin/audit/authz", Root, GROW),
+        r("GET", "/admin/audit/authz/export", Root, Stream),
+    ]
+}
+
+fn usage_conversations_volumes() -> Vec<R> {
+    use Kind::*;
+    use Who::*;
+    vec![
+        r("GET", "/admin/usage", Root, Report),
+        r("GET", "/admin/usage/calls", Root, LIST),
+        r("GET", "/admin/usage/budgets", Root, LIST),
+        r("PUT", "/admin/usage/budgets", Root, Item)
+            .b(r#"{"subject":{"user":"alice"},"metric":"tokens","period":"day","limit":100}"#),
+        r("GET", "/admin/usage/budgets/:subject_kind/:subject/:metric/:period", Root, Item),
+        r("DELETE", "/admin/usage/budgets/:subject_kind/:subject/:metric/:period", Root, Item),
+        r("GET", "/admin/quota", Root, LIST),
+        r("PUT", "/admin/quota", Root, Item)
+            .b(r#"{"subject":{"user":"alice"},"kind":"llm_call","capacity":10.0,"refill_per_second":1.0}"#),
+        r("GET", "/admin/quota/:subject_kind/:subject/:kind", Root, Item),
+        r("DELETE", "/admin/quota/:subject_kind/:subject/:kind", Root, Item),
+        r("GET", "/admin/conversations", Root, LIST),
+        r("GET", "/admin/conversations/:id", Root, Item),
+        r("DELETE", "/admin/conversations/:id", Root, Item),
+        r("PUT", "/admin/conversations/:id/owner", Root, Item).b(r#"{"username":"alice"}"#),
+        r("PUT", "/admin/conversations/:id/hold", Root, Item).b(r#"{"hold":true}"#),
+        r("GET", "/admin/retention/conversations/preview", Root, Report),
+        r("GET", "/admin/volumes", Root, LIST),
+        r("GET", "/admin/volumes/orphans", Root, Report),
+        r("PUT", "/admin/volumes/orphans", Root, Item),
+        r("DELETE", "/admin/volumes/orphans", Root, Item),
+        r("POST", "/admin/volumes/orphans/release", Root, Item).b(r#"{"expected_orphans":0}"#),
+        r("GET", "/admin/volumes/:name", Root, Item),
+        r("PUT", "/admin/volumes/:name", Root, Item).b(VOLUME_BODY),
+        r("DELETE", "/admin/volumes/:name", Root, Item),
+        r("GET", "/admin/volumes/:name/instances", Root, LIST),
+        r("DELETE", "/admin/volumes/:name/instances", Root, Item),
+        r("DELETE", "/admin/volumes/:name/instances/:id", Root, Item),
+    ]
+}
+
+fn user_apis_and_delegated() -> Vec<R> {
+    use Kind::*;
+    use Who::*;
+    vec![
+        r("GET", "/v1/access-grants", Alice, LIST).a(),
+        r("GET", "/v1/usage", Alice, Report).a(),
+        r("GET", "/v1/approvals", Alice, LIST),
+        r("GET", "/v1/approvals/:id", Alice, Item),
+        r("POST", "/v1/approvals/:id/decision", Alice, Item).b(DECISION_BODY),
+        r("GET", "/v1/approvals/events", Alice, Stream),
+        r("GET", "/v1/activity/turns", Alice, Report),
+        r("GET", "/v1/activity/turns/:turn_id", Alice, Item),
+        r("GET", "/v1/activity/events", Alice, Stream),
+        r("POST", "/v1/agent-runs", Alice, Item).b(r#"{"profile":"zz","task":"t"}"#),
+        r("GET", "/v1/agent-runs", Alice, LIST),
+        r("GET", "/v1/agent-runs/:id", Alice, Item),
+        r("POST", "/v1/agent-runs/:id/cancel", Alice, Item),
+        r("DELETE", "/v1/agent-runs/:id", Alice, Item),
+        r("POST", "/v1/tool-calls", Alice, Item).b(r#"{"tool":"zz","arguments":{}}"#),
+        r("GET", "/v1/tool-calls", Alice, LIST),
+        r("GET", "/v1/tool-calls/:id", Alice, Item),
+        r("POST", "/v1/tool-calls/:id/cancel", Alice, Item),
+        r("DELETE", "/v1/tool-calls/:id", Alice, Item),
+        r("GET", "/v1/delegated/users", Bob, LIST).a(),
+        r("GET", "/v1/delegated/usage", Bob, Report)
+            .q("user=alice")
+            .a(),
+        r("GET", "/v1/delegated/approvals", Bob, LIST).a(),
+        r("GET", "/v1/delegated/approvals/:id", Bob, Item).a(),
+        r("POST", "/v1/delegated/approvals/:id/decision", Bob, Item)
+            .b(DECISION_BODY)
+            .a(),
+        r("GET", "/v1/delegated/approvals/events", Bob, Stream).a(),
+        r("GET", "/v1/delegated/activity/turns", Bob, LIST).a(),
+        r("GET", "/v1/delegated/activity/events", Bob, Stream).a(),
+        r("GET", "/v1/delegated/runs", Bob, LIST).a(),
+        r("GET", "/v1/delegated/runs/:id", Bob, Item).a(),
+        r("GET", "/v1/delegated/audit", Bob, GROW).a(),
+    ]
+}
+
+/// The routes of cycle A: the ones the paging, timestamp and shape checks run on.
+fn cycle_a() -> Vec<R> {
+    converted().into_iter().filter(|r| r.cycle_a).collect()
 }
 
 struct World {
@@ -121,7 +406,7 @@ async fn add(aw: &AW, name: &str) -> String {
 /// alice, bob (the delegate), carol and dave, five active grants (three onto alice; bob onto alice, carol and dave with every scope), one
 /// approval and one run per owner, and one live activity entry per owner.
 async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
-    let aw = activity_world::world().await;
+    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true)).await;
     add(&aw, "carol").await;
     add(&aw, "dave").await;
     grant_role(
@@ -189,9 +474,25 @@ impl World {
         }
     }
 
-    /// The concrete path of a template: `:id` becomes `id`, `:username` becomes `alice`.
+    /// The concrete path of a template: `:id` and `:turn_id` become `id`, the other parameters a value the route accepts.
     fn path(template: &str, id: &str) -> String {
-        template.replace(":id", id).replace(":username", "alice")
+        template
+            .replace(":id", id)
+            .replace(":turn_id", id)
+            .replace(":username", "alice")
+            .replace(":subject_kind", "user")
+            .replace(":subject", "alice")
+            .replace(":provider", "channel:zz")
+            .replace(":role", "zz")
+            .replace(":metric", "tokens")
+            .replace(":period", "day")
+            .replace(":kind", "llm_call")
+            .replace(":name", "zz")
+    }
+
+    /// The credential of the route's caller; `None` for a public route.
+    fn token_of(&self, route: &R) -> Option<&str> {
+        (!route.public).then(|| self.token(route.who))
     }
 
     /// Sends one request and applies the checks every response must pass; returns the status and the parsed body.
@@ -218,6 +519,7 @@ impl World {
         }
         let resp = req.send().await.unwrap();
         let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("retry-after").cloned();
         if route.kind == Kind::Stream && status < 300 {
             return (status, Value::Null); // an open event stream is dropped, not read
         }
@@ -237,9 +539,11 @@ impl World {
         let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {ctx}"));
         assert!(json_type, "not application/json: {ctx}");
         if status >= 400 {
-            check_error(&v, &ctx);
+            check_error(&v, status, retry_after.is_some(), &ctx);
         }
-        check_shapes(&v, &ctx);
+        if route.cycle_a {
+            check_shapes(&v, &ctx);
+        }
         (status, v)
     }
 
@@ -254,14 +558,15 @@ impl World {
             &path,
             query,
             Self::body_of(route),
-            Some(self.token(route.who)),
+            self.token_of(route),
         )
         .await
     }
 }
 
-/// An error body: a snake_case `code` that is not the generic `bad_request`, and a non-empty `message`.
-fn check_error(v: &Value, ctx: &str) {
+/// An error body: a registered snake_case `code` of its one status (never the generic `bad_request`), a non-empty `message`, and
+/// `Retry-After` on every `429` and `503` that can be retried.
+fn check_error(v: &Value, status: u16, has_retry_after: bool, ctx: &str) {
     let code = v["code"]
         .as_str()
         .unwrap_or_else(|| panic!("no code: {ctx}"));
@@ -273,6 +578,17 @@ fn check_error(v: &Value, ctx: &str) {
         "code {code:?}: {ctx}"
     );
     assert_ne!(code, "bad_request", "generic code: {ctx}");
+    assert!(
+        codes::agrees(status, code),
+        "code {code:?} is not registered with status {status}: {ctx}"
+    );
+    if matches!(status, 429 | 503) {
+        assert_eq!(
+            has_retry_after,
+            !codes::NOT_RETRYABLE.contains(&code),
+            "Retry-After of {code}: {ctx}"
+        );
+    }
     assert!(
         v["message"].as_str().is_some_and(|m| !m.is_empty()),
         "no message: {ctx}"
@@ -337,10 +653,41 @@ fn code_of(v: &Value) -> (&str, Option<&str>) {
 
 const SOME_ID: &str = "00000000-0000-0000-0000-000000000001";
 
+/// The documented answer to a malformed path parameter, per route: a typed parameter that does not parse. `None`: every value is a
+/// valid parameter of that route (a string).
+fn malformed(route: &R) -> Option<(u16, &'static str, Option<&'static str>)> {
+    let p = route.path;
+    if p.contains(":turn_id") {
+        return p
+            .starts_with("/admin/turns")
+            .then_some((400, "invalid_turn_id", Some("turn_id")));
+    }
+    if !p.contains(":id") || p.starts_with("/admin/channel-instances") {
+        return None;
+    }
+    // The owner's own approvals and the delegated routes answer `404` for any id that is not theirs, a malformed one included: the
+    // shape of an id tells nothing. Every other route names the input at fault.
+    if p.starts_with("/v1/approvals") || p.starts_with("/v1/delegated/") {
+        return Some((404, "not_found", None));
+    }
+    Some((400, "invalid_id", Some("id")))
+}
+
 #[test]
-fn the_converted_routes_are_routes_of_the_table_and_the_list_is_not_stale() {
+fn every_route_of_the_table_is_listed() {
     let table = route_table();
-    for c in converted() {
+    let listed = converted();
+    for t in &table {
+        assert!(
+            listed
+                .iter()
+                .any(|c| c.method == t.method.as_str() && c.path == t.path),
+            "{} {} is a route of the table but is not in converted()",
+            t.method,
+            t.path
+        );
+    }
+    for c in &listed {
         assert!(
             table
                 .iter()
@@ -350,27 +697,17 @@ fn the_converted_routes_are_routes_of_the_table_and_the_list_is_not_stale() {
             c.path
         );
     }
-    // Completeness: every route of the cycle-A surface is listed, so a new one cannot escape the conventions.
-    let owned = |path: &str| {
-        path.starts_with("/v1/delegated/")
-            || path.starts_with("/admin/access-grants")
-            || path.starts_with("/v1/access-grants")
-            || path == "/v1/usage"
-    };
-    let listed = converted();
-    for t in &table {
-        let extra = (t.method.as_str() == "PUT" && t.path == "/admin/users/:username/integration")
-            || (t.method.as_str() == "DELETE" && t.path == "/admin/users/:username/api-keys");
-        if owned(t.path) || extra {
-            assert!(
-                listed
-                    .iter()
-                    .any(|c| c.method == t.method.as_str() && c.path == t.path),
-                "{} {} is a route of the converted surface but is not in converted()",
-                t.method,
-                t.path
-            );
-        }
+    assert_eq!(listed.len(), table.len(), "a route is listed twice");
+    // Every POST or PUT has a body in the list, unless it is one of the few that take none.
+    for c in listed.iter().filter(|r| matches!(r.method, "POST" | "PUT")) {
+        let bodiless = BODYLESS.contains(&(c.method, c.path));
+        assert_eq!(
+            c.body.is_none(),
+            bodiless,
+            "{} {}: body in converted() and BODYLESS disagree",
+            c.method,
+            c.path
+        );
     }
     assert!(is_canonical_timestamp("2026-12-06T09:30:00.123Z"));
     assert!(!is_canonical_timestamp("2026-12-06T09:30:00Z"));
@@ -378,7 +715,7 @@ fn the_converted_routes_are_routes_of_the_table_and_the_list_is_not_stale() {
 }
 
 #[tokio::test]
-async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_converted_route() {
+async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_route() {
     let (w, _turns) = world().await;
     for route in converted() {
         let query = if route.query.is_empty() {
@@ -390,109 +727,93 @@ async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_converted_
         assert_eq!(
             (status, code_of(&v)),
             (400, ("unknown_parameter", Some("zzz"))),
-            "{} {}",
+            "{} {}: {v}",
             route.method,
             route.path
         );
-        // The twin: the same request without the unknown parameter is not a 400.
+    }
+    // The twin of a cycle-A route: the same request without the unknown parameter is not a 400.
+    for route in cycle_a() {
         let (status, _) = w.valid(&route, SOME_ID, route.query).await;
         assert_ne!(status, 400, "{} {}", route.method, route.path);
     }
 }
 
 #[tokio::test]
-async fn an_unknown_body_field_is_400_unknown_field_on_every_converted_body_route() {
+async fn an_unknown_body_field_is_400_unknown_field_on_every_body_route() {
     let (w, _turns) = world().await;
-    // A converted POST or PUT takes a body, so it must carry a valid one here: the property cannot skip a route by omission.
-    for route in converted()
-        .iter()
-        .filter(|r| matches!(r.method, "POST" | "PUT"))
-    {
-        assert!(
-            route.body.is_some(),
-            "{} {} has no body in converted()",
-            route.method,
-            route.path
-        );
-    }
     let mut seen = 0;
     for route in converted().iter().filter(|r| r.body.is_some()) {
         let mut body = World::body_of(route).unwrap();
         body["zzz"] = json!(1);
         let path = World::path(route.path, SOME_ID);
         let (status, v) = w
-            .send(
-                route,
-                &path,
-                route.query,
-                Some(body),
-                Some(w.token(route.who)),
-            )
+            .send(route, &path, route.query, Some(body), w.token_of(route))
             .await;
         assert_eq!(
             (status, code_of(&v)),
             (400, ("unknown_field", Some("zzz"))),
-            "{} {}",
+            "{} {}: {v}",
             route.method,
             route.path
         );
-        // A body that is not JSON, and one that is not an object of the right shape, have their own codes.
-        let req = w.aw.w.http.request(
-            reqwest::Method::from_bytes(route.method.as_bytes()).unwrap(),
-            format!("{}{path}", w.base),
-        );
-        let resp = req
-            .bearer_auth(w.token(route.who))
-            .header("content-type", "application/json")
-            .body("{nope")
-            .send()
-            .await
-            .unwrap();
-        let v: Value = resp.json().await.unwrap();
-        assert_eq!(
-            code_of(&v).0,
-            "invalid_json",
-            "{} {}",
-            route.method,
-            route.path
-        );
+        // A body that is not JSON, and a body without the JSON content type, have their own codes.
+        for (content_type, text, want) in [
+            ("application/json", "{nope", "invalid_json"),
+            ("text/plain", "{}", "invalid_content_type"),
+        ] {
+            let mut req = w.aw.w.http.request(
+                reqwest::Method::from_bytes(route.method.as_bytes()).unwrap(),
+                format!("{}{path}", w.base),
+            );
+            if let Some(t) = w.token_of(route) {
+                req = req.bearer_auth(t);
+            }
+            let v: Value = req
+                .header("content-type", content_type)
+                .body(text)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                code_of(&v).0,
+                want,
+                "{} {} ({content_type})",
+                route.method,
+                route.path
+            );
+        }
         seen += 1;
     }
     assert_eq!(
         seen,
-        converted()
-            .iter()
-            .filter(|r| matches!(r.method, "POST" | "PUT"))
-            .count(),
-        "every converted body route was exercised"
+        converted().iter().filter(|r| r.body.is_some()).count()
     );
+    assert!(seen >= 30, "the body routes were exercised: {seen}");
 }
 
 #[tokio::test]
-async fn a_malformed_id_answers_its_exact_envelope_per_route() {
+async fn a_malformed_path_parameter_answers_its_exact_envelope_per_route() {
     let (w, _turns) = world().await;
     let mut seen = 0;
     for route in converted() {
-        if !route.path.contains(":id") {
+        let Some(want) = malformed(&route) else {
             continue;
-        }
-        let (status, v) = w.valid(&route, "not-a-uuid", route.query).await;
-        // Operator routes name the input at fault; a delegate learns nothing from the id's shape (it is a 404 like an id that is not theirs).
-        let want = if route.path.starts_with("/admin/") {
-            (400, ("invalid_id", Some("id")))
-        } else {
-            (404, ("not_found", None))
         };
+        let (status, v) = w.valid(&route, "not-a-uuid", route.query).await;
         assert_eq!(
             (status, code_of(&v)),
-            want,
+            (want.0, (want.1, want.2)),
             "{} {}: {v}",
             route.method,
             route.path
         );
         seen += 1;
     }
-    assert!(seen >= 4, "the id routes were exercised: {seen}");
+    assert!(seen >= 25, "the id routes were exercised: {seen}");
     // Repeating a delete is 204; an id that never existed is 404.
     let route = converted()
         .into_iter()
@@ -503,21 +824,21 @@ async fn a_malformed_id_answers_its_exact_envelope_per_route() {
 }
 
 #[tokio::test]
-async fn authentication_comes_before_input_checks_on_every_converted_route_streams_included() {
+async fn authentication_comes_before_input_checks_on_every_route_streams_included() {
     let (w, _turns) = world().await;
-    for route in converted() {
+    for route in converted().iter().filter(|r| !r.public) {
         let ctx = format!("{} {}", route.method, route.path);
         let path = World::path(route.path, SOME_ID);
         let mut attempts: Vec<(String, Option<Value>)> = vec![
-            (route.query.to_string(), World::body_of(&route)),
-            ("zzz=1".to_string(), World::body_of(&route)),
+            (route.query.to_string(), World::body_of(route)),
+            ("zzz=1".to_string(), World::body_of(route)),
         ];
-        if let Some(mut body) = World::body_of(&route) {
+        if let Some(mut body) = World::body_of(route) {
             body["zzz"] = json!(1);
             attempts.push((route.query.to_string(), Some(body)));
         }
         for (query, body) in attempts {
-            let (status, v) = w.send(&route, &path, &query, body, None).await;
+            let (status, v) = w.send(route, &path, &query, body, None).await;
             assert_eq!(
                 (status, code_of(&v).0),
                 (401, "unauthorized"),
@@ -547,6 +868,153 @@ async fn authentication_comes_before_input_checks_on_every_converted_route_strea
     }
 }
 
+/// An unlisted method on a listed path is a JSON `405` with `Allow` (before authentication), an unknown path a JSON `404`.
+#[tokio::test]
+async fn a_wrong_method_is_405_and_an_unknown_path_is_404_both_as_json() {
+    let (w, _turns) = world().await;
+    let mut paths: Vec<&str> = converted().iter().map(|r| r.path).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    for template in paths {
+        let path = World::path(template, SOME_ID);
+        let resp =
+            w.aw.w
+                .http
+                .patch(format!("{}{path}", w.base))
+                .send()
+                .await
+                .unwrap();
+        let ctx = format!("PATCH {template}");
+        assert_eq!(resp.status().as_u16(), 405, "{ctx}");
+        let allow = resp
+            .headers()
+            .get("allow")
+            .unwrap_or_else(|| panic!("{ctx}: no Allow"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        for r in converted().iter().filter(|r| r.path == template) {
+            assert!(
+                allow.split(", ").any(|m| m == r.method),
+                "{ctx}: Allow {allow:?} lacks {}",
+                r.method
+            );
+        }
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(code_of(&v).0, "method_not_allowed", "{ctx}");
+        check_error(&v, 405, false, &ctx);
+    }
+    for path in [
+        "/",
+        "/nope",
+        "/admin",
+        "/admin/zzz",
+        "/admin/users/alice/zzz",
+        "/v1/zzz",
+        "/v1/delegated/zzz",
+    ] {
+        let resp =
+            w.aw.w
+                .http
+                .get(format!("{}{path}", w.base))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(resp.status().as_u16(), 404, "{path}");
+        assert!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json")),
+            "{path}"
+        );
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(code_of(&v).0, "not_found", "{path}");
+    }
+    // The probe outside the table is sealed too: a wrong method on `/healthz` is the same envelope.
+    let resp =
+        w.aw.w
+            .http
+            .post(format!("{}/healthz", w.base))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(code_of(&v).0, "method_not_allowed");
+}
+
+/// The one bodiless error of the listener is the `401` of a failed login; every other `401` carries the envelope.
+#[tokio::test]
+async fn the_failed_login_401_is_the_only_bodiless_error() {
+    let (w, _turns) = world().await;
+    let login = |body: Value| {
+        w.aw.w
+            .http
+            .post(format!("{}/authenticate", w.base))
+            .json(&body)
+            .send()
+    };
+    let resp = login(json!({"type": "local", "username": "alice", "password": "wrong"}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(
+        resp.bytes().await.unwrap().is_empty(),
+        "a failed login says nothing"
+    );
+    // The same failure for an unknown user: indistinguishable.
+    let resp = login(json!({"type": "local", "username": "nobody", "password": "wrong"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (resp.status().as_u16(), resp.bytes().await.unwrap().len()),
+        (401, 0)
+    );
+    // Any other 401 is the envelope.
+    let resp =
+        w.aw.w
+            .http
+            .get(format!("{}/admin/whoami", w.base))
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(code_of(&v).0, "unauthorized");
+    // A malformed login body is a JSON 400, not the bodiless 401.
+    let resp = login(json!({"type": "local", "username": "alice", "password": "x", "zzz": 1}))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(code_of(&v), ("unknown_field", Some("zzz")));
+}
+
+/// A body over the 2 MiB extractor limit is `413 body_too_large` as JSON.
+#[tokio::test]
+async fn an_oversized_body_is_413_body_too_large() {
+    let (w, _turns) = world().await;
+    let route = converted()
+        .into_iter()
+        .find(|r| r.path == "/admin/users" && r.method == "POST")
+        .unwrap();
+    let big = format!(r#"{{"username":"{}","password":"x"}}"#, "a".repeat(3 << 20));
+    let resp =
+        w.aw.w
+            .http
+            .post(format!("{}{}", w.base, route.path))
+            .bearer_auth(w.token(route.who))
+            .header("content-type", "application/json")
+            .body(big)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(resp.status().as_u16(), 413);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(code_of(&v).0, "body_too_large");
+}
+
 /// Every id of a collection page, or its JSON text for items without one.
 fn identities(v: &Value) -> Vec<String> {
     v["items"]
@@ -565,7 +1033,7 @@ fn identities(v: &Value) -> Vec<String> {
 async fn every_converted_collection_pages_by_cursor_and_a_limit_one_walk_reaches_every_row() {
     let (w, _turns) = world().await;
     let mut lists = 0;
-    for route in converted() {
+    for route in cycle_a() {
         let Kind::List { stable } = route.kind else {
             continue;
         };
@@ -650,7 +1118,7 @@ async fn every_converted_collection_pages_by_cursor_and_a_limit_one_walk_reaches
 #[tokio::test]
 async fn reports_are_not_collections_and_a_converted_list_has_no_other_collection_key() {
     let (w, _turns) = world().await;
-    for route in converted().iter().filter(|r| r.kind == Kind::Report) {
+    for route in cycle_a().iter().filter(|r| r.kind == Kind::Report) {
         let (status, v) = w.valid(route, SOME_ID, route.query).await;
         assert_eq!(status, 200, "{}: {v}", route.path);
         assert!(
@@ -726,7 +1194,7 @@ async fn an_api_key_is_403_session_required_before_any_input_check_on_every_dele
     let (w, _turns) = world().await;
     let key = dh::api_key(w.aw.w.addr, w.token(Who::Bob), "bob").await;
     let mut seen = 0;
-    for route in converted()
+    for route in cycle_a()
         .iter()
         .filter(|r| r.path.starts_with("/v1/delegated/"))
     {

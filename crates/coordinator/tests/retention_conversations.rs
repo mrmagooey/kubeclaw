@@ -849,20 +849,20 @@ async fn the_preview_counts_what_the_pass_would_consider_and_matches_the_pass() 
 #[tokio::test]
 async fn the_preview_refuses_bad_queries_and_unknown_instances() {
     let (a, _g) = admin(0).await;
-    for q in [
-        "days=0",
-        "days=3651",
-        "days=abc",
-        "days=-1",
-        "days=",
-        "bogus=1",
+    for (q, code) in [
+        ("days=0", "invalid_days"),
+        ("days=3651", "invalid_days"),
+        ("days=abc", "invalid_days"),
+        ("days=-1", "invalid_days"),
+        ("days=", "invalid_days"),
+        ("bogus=1", "unknown_parameter"),
     ] {
         let (st, body) = a
             .get(&format!("/admin/retention/conversations/preview?{q}"))
             .await;
         assert_eq!(
             (st, body["code"].as_str()),
-            (400, Some("invalid_query")),
+            (400, Some(code)),
             "{q}: {body}"
         );
     }

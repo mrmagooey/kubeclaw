@@ -36,7 +36,7 @@ pub async fn preview_conversations_route(
     if let Some(d) = q.days {
         if !(1..=3650).contains(&d) {
             return Err(AdminError::bad_request(
-                "invalid_query",
+                "invalid_days",
                 "days must be an integer between 1 and 3650",
             )
             .with_field("days"));

@@ -128,7 +128,7 @@ async fn an_unknown_query_parameter_is_a_400_not_an_unfiltered_list() {
     insert_user(&pool, "u-y", None, "pending").await;
     for k in ["staus", "createdafter", "bogus"] {
         let (s, body) = list(&c, addr, &t, &[(k, "pending")]).await;
-        assert_eq!((s, body["code"].as_str()), (400, Some("invalid_query")), "{k}");
+        assert_eq!((s, body["code"].as_str()), (400, Some("unknown_parameter")), "{k}");
     }
     // positive control: the correctly spelled parameter still works
     let (s, v) = list(&c, addr, &t, &[("status", "pending")]).await;

@@ -23,9 +23,11 @@ use serde::{Deserialize, Serialize};
 
 use super::access::Authed;
 use super::error::AdminError;
-use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{encode_cursor, exactly, invalid_cursor, Page};
-use super::{AdminState};
+use super::strict::{
+    strict_page, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery,
+};
+use super::AdminState;
 
 /// The longest `GET /admin/usage` date span, in days (the rollup default retention).
 const MAX_REPORT_DAYS: i64 = 400;

@@ -6,8 +6,8 @@
 //! resources the second run asked more often than the baseline must equal the recorded list.
 //!
 //! Driven for real (gate + dispatch): a registry tool with credentials and volume classes, a capability tool with user credentials, a
-//! sandbox with the network on and off and with volumes, an agent start with and without attachments (ungated here, so its recorded list is
-//! the pure function over the same source the gate builds). A builtin never reaches the gate without a guard asking, so it is covered by the
+//! sandbox with the network on and off and with volumes, and `run_agent` and `start_agent` with and without attachments, gated by a guard
+//! hook that asks (an agent source is never gated by itself), so the start goes through the real gate. A builtin never reaches the gate without a guard asking, so it is covered by the
 //! unit test in `turn/required.rs` (its list is the one tool resource).
 
 mod common;
@@ -432,16 +432,24 @@ async fn a_sandbox_with_the_network_on_records_its_credentials_and_volumes() {
     );
 }
 
-/// An agent start is not gated without a guard asking, so the gate's list is the function over the source the gate sees; the turn's
-/// authorizations are the real ones.
-async fn agent_asked(tool_name: &str, with_attachment: bool) -> (Asked, Asked) {
+const GUARD_URL: &str = "http://guard.test/mcp";
+const CALL_HOOK: &str = "kubeclaw.on_tool_call";
+/// The tool_use id of the agent start; the guard asks for this one only (the baseline's unknown call has another id).
+const START_ID: &str = "g1";
+
+/// An agent start reaches the approval gate only when a guard hook `ask`s for it (`gated` is false for an agent source, the profile
+/// authorization being its own gate). This world has such a guard, so the start goes through the REAL gate and dispatch: the gate's
+/// recorded list, the pure function over the same source, and the authorizations the start asked are three views of one list.
+async fn agent_world(tool_name: &str, with_attachment: bool) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
+    common::seed_capability(&pool, "guard", GUARD_URL, &[CALL_HOOK]).await;
     for r in [
         "tool:kubeclaw/start_agent",
         "tool:kubeclaw/run_agent",
         "tool:kubeclaw/read_attachment",
         "agent:general",
+        "capability:guard",
     ] {
         grant_both(&pool, &t.principal, CHAN, r).await;
     }
@@ -470,10 +478,14 @@ async fn agent_asked(tool_name: &str, with_attachment: bool) -> (Asked, Asked) {
     } else {
         json!({"profile": "general", "task": "go"})
     };
+    let mut start = call_turn(tool_name, args);
+    if let StreamEvent::ToolCall { id, .. } = &mut start[0] {
+        *id = START_ID.into();
+    }
     let llm = Arc::new(FakeLlm::scripted(vec![
         call_turn("nop", json!({})),
         done(),
-        call_turn(tool_name, args),
+        start,
         done(),
         done(),
         done(),
@@ -482,65 +494,85 @@ async fn agent_asked(tool_name: &str, with_attachment: bool) -> (Asked, Asked) {
         inner: SqlPolicyEngine::new(pool.clone()),
         asked: Mutex::new(vec![]),
     });
-    let mut d = rich_deps(
-        pool.clone(),
-        llm,
-        Arc::new(FakeCapability::new(
-            vec![],
-            HashMap::<String, CallResult>::new(),
-        )),
-        Arc::new(Sink),
-    );
+    let cap = FakeCapability::new(vec![], HashMap::<String, CallResult>::new())
+        .with_endpoint_answer(
+            GUARD_URL,
+            CALL_HOOK,
+            CallResult {
+                content: json!([]),
+                is_error: false,
+            },
+            Some(json!({"kubeclaw/verdict": "ask"})),
+        )
+        .with_verdict_only_for(&[START_ID]);
+    let mut d = rich_deps(pool.clone(), llm, Arc::new(cap), Arc::new(Sink));
     d.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     d.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
         Default::default(),
     ));
     d.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)));
     d.policy = rec.clone();
-    let w = W {
+    W {
         pool,
         _g: g,
         alice: t.principal,
         rec,
         deps: Arc::new(d),
-    };
-    finish(run_conv(&w, "c0").await).await;
-    let baseline = w.rec.take();
-    finish(run_conv(&w, "c1").await).await;
-    (baseline, w.rec.take())
+    }
 }
 
-/// The subagent's own tool listing asks about tools of its own; only the resources of the START are compared.
+/// What the start asked beyond the baseline, minus the subagent's own tool listing (`tool:<name>` of every tool the profile may use) and
+/// the guard's own scope grant (`capability:guard`: it decides whether the guard applies to the owner, so it only restricts the call
+/// and is deliberately not part of the list, `turn/required.rs`). Everything else counts: an extra credential, volume, sandbox, agent or
+/// capability-tool ask would be seen.
+fn start_asked(baseline: &Asked, asked: &Asked, tool_name: &str) -> BTreeSet<String> {
+    let own = [format!("tool:{tool_name}"), "tool:kubeclaw/read_attachment".to_string()];
+    beyond(baseline, asked)
+        .into_iter()
+        .filter(|r| (!r.starts_with("tool:") || own.contains(r)) && r != "capability:guard")
+        .collect()
+}
+
 async fn agent_kind(tool_name: &str, mode: AgentToolMode, with_attachment: bool) {
-    let (baseline, asked) = agent_asked(tool_name, with_attachment).await;
-    let recorded = required_resources(
+    let w = agent_world(tool_name, with_attachment).await;
+    let (baseline, asked, recorded) = gated(&w).await;
+    let pure: BTreeSet<String> = required_resources(
         &ToolSource::Agent { mode },
         tool_name,
         Some("general"),
         with_attachment,
     )
-    .unwrap();
-    let start: BTreeSet<String> = beyond(&baseline, &asked)
-        .into_iter()
-        .filter(|r| {
-            r.starts_with("agent:")
-                || r == "tool:kubeclaw/read_attachment"
-                || r == &format!("tool:{tool_name}")
-        })
-        .collect();
+    .unwrap()
+    .into_iter()
+    .collect();
+    let ctx = format!("{tool_name} attachments={with_attachment}: asked {asked:?}");
     assert_eq!(
-        start,
-        recorded.into_iter().collect::<BTreeSet<_>>(),
-        "{tool_name} attachments={with_attachment}: asked {asked:?}"
+        recorded, pure,
+        "the gate's list is not the pure function: {ctx}"
+    );
+    assert_eq!(
+        start_asked(&baseline, &asked, tool_name),
+        recorded,
+        "the recorded list drifted from the start's authorizations: {ctx}"
     );
 }
 
 #[tokio::test]
-async fn an_agent_start_records_its_profile_and_without_attachments_no_read_grant() {
+async fn a_run_agent_start_records_its_profile_and_without_attachments_no_read_grant() {
     agent_kind("kubeclaw/run_agent", AgentToolMode::Foreground, false).await;
 }
 
 #[tokio::test]
-async fn an_agent_start_with_attachments_records_the_read_attachment_grant() {
+async fn a_run_agent_start_with_attachments_records_the_read_attachment_grant() {
     agent_kind("kubeclaw/run_agent", AgentToolMode::Foreground, true).await;
+}
+
+#[tokio::test]
+async fn a_start_agent_start_records_its_profile_and_without_attachments_no_read_grant() {
+    agent_kind("kubeclaw/start_agent", AgentToolMode::Background, false).await;
+}
+
+#[tokio::test]
+async fn a_start_agent_start_with_attachments_records_the_read_attachment_grant() {
+    agent_kind("kubeclaw/start_agent", AgentToolMode::Background, true).await;
 }

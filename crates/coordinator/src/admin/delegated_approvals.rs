@@ -50,7 +50,7 @@ use super::delegated_decision;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::strict::{AdminPath, strict_page, NoParams, StrictPage, StrictQuery};
+use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
 use crate::delegation::{self, Delegate, ReadSurface, Session, Subject, Target};

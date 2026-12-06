@@ -171,7 +171,10 @@ async fn start(
     let key = runs::idempotency_key(headers).map_err(invalid)?;
     let parsed: Value = strict::parse_json_bytes(headers, body).map_err(invalid)?;
     if !parsed.is_object() {
-        return Err(invalid(AdminError::bad_request("invalid_body", "the request body must be a JSON object")));
+        return Err(invalid(AdminError::bad_request(
+            "invalid_body",
+            "the request body must be a JSON object",
+        )));
     }
     let start =
         validate_tool_call_start(&parsed).map_err(|text| invalid(runs::invalid_request(&text)))?;

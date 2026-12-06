@@ -15,7 +15,10 @@ fn dotted(pointer: &str) -> Option<String> {
 
 /// The first property name of jsonschema's "Additional properties are not allowed ('a' was unexpected)".
 fn unexpected(message: &str) -> Option<&str> {
-    message.strip_prefix("Additional properties are not allowed (")?.split('\'').nth(1)
+    message
+        .strip_prefix("Additional properties are not allowed (")?
+        .split('\'')
+        .nth(1)
 }
 
 /// The 400 for a document that failed its schema: `unknown_field` for an unknown property, else `code` (the route's own
@@ -24,7 +27,11 @@ pub(crate) fn schema_error_as(code: &'static str, e: &SchemaError) -> AdminError
     let at = dotted(&e.pointer);
     if let Some(name) = unexpected(&e.message) {
         let field = at.map_or_else(|| name.to_string(), |p| format!("{p}.{name}"));
-        return AdminError::bad_request("unknown_field", format!("`{field}` is not a field of this request")).with_field(field);
+        return AdminError::bad_request(
+            "unknown_field",
+            format!("`{field}` is not a field of this request"),
+        )
+        .with_field(field);
     }
     let err = AdminError::bad_request(code, e.to_string());
     match at {
@@ -62,16 +69,37 @@ mod tests {
             pointer: "/limits".into(),
             message: "Additional properties are not allowed ('zzz' was unexpected)".into(),
         });
-        assert_eq!((e.code.as_str(), e.field.as_deref()), ("unknown_field", Some("limits.zzz")));
-        let e = schema_error(&SchemaError { pointer: "".into(), message: "Additional properties are not allowed ('a', 'b' were unexpected)".into() });
-        assert_eq!((e.code.as_str(), e.field.as_deref()), ("unknown_field", Some("a")));
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("unknown_field", Some("limits.zzz"))
+        );
+        let e = schema_error(&SchemaError {
+            pointer: "".into(),
+            message: "Additional properties are not allowed ('a', 'b' were unexpected)".into(),
+        });
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("unknown_field", Some("a"))
+        );
     }
 
     #[test]
     fn any_other_failure_is_an_invalid_manifest_with_the_path() {
-        let e = schema_error(&SchemaError { pointer: "/name".into(), message: "\"x\" is not valid".into() });
-        assert_eq!((e.code.as_str(), e.field.as_deref()), ("invalid_manifest", Some("name")));
-        let e = schema_error(&SchemaError { pointer: "".into(), message: "\"name\" is a required property".into() });
-        assert_eq!((e.code.as_str(), e.field.as_deref()), ("invalid_manifest", None));
+        let e = schema_error(&SchemaError {
+            pointer: "/name".into(),
+            message: "\"x\" is not valid".into(),
+        });
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("invalid_manifest", Some("name"))
+        );
+        let e = schema_error(&SchemaError {
+            pointer: "".into(),
+            message: "\"name\" is a required property".into(),
+        });
+        assert_eq!(
+            (e.code.as_str(), e.field.as_deref()),
+            ("invalid_manifest", None)
+        );
     }
 }

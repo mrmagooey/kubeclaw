@@ -21,99 +21,310 @@ pub struct CodeSpec {
 }
 
 const fn c(code: &'static str, status: u16, meaning: &'static str) -> CodeSpec {
-    CodeSpec { code, status, meaning, retry_after_secs: 0 }
+    CodeSpec {
+        code,
+        status,
+        meaning,
+        retry_after_secs: 0,
+    }
 }
 
 const fn r(code: &'static str, status: u16, retry: u32, meaning: &'static str) -> CodeSpec {
-    CodeSpec { code, status, meaning, retry_after_secs: retry }
+    CodeSpec {
+        code,
+        status,
+        meaning,
+        retry_after_secs: retry,
+    }
 }
 
 /// `503`s that repeating the request cannot cure (a missing component or configuration): no `Retry-After`.
 pub const NOT_RETRYABLE: &[&str] = &["volumes_unavailable", "unavailable"];
 
-/// The families built from an input name: (prefix, suffix, status, meaning).
-const FAMILIES: &[(&str, &str, u16, &str)] = &[
-    ("invalid_", "", 400, "the named parameter, field or path parameter has an invalid value (`field` names it)"),
-    ("cannot_", "_self", 409, "the caller is the target of an action it may not take on itself"),
+/// The families built from an input name: (documented form, prefix, suffix, status, meaning).
+const FAMILIES: &[(&str, &str, &str, u16, &str)] = &[
+    (
+        "invalid_<name>",
+        "invalid_",
+        "",
+        400,
+        "the named parameter, field or path parameter has an invalid value (`field` names it)",
+    ),
+    (
+        "cannot_<action>_self",
+        "cannot_",
+        "_self",
+        409,
+        "the caller is the target of an action it may not take on itself",
+    ),
 ];
 
 pub const CODES: &[CodeSpec] = &[
     // The envelope of the router (net-level failures and extractor rejections).
     c("not_found", 404, "no such resource or route"),
-    c("method_not_allowed", 405, "the route does not take this method (`Allow` lists the methods)"),
-    c("request_timeout", 408, "the request did not complete within the 30 second limit"),
-    c("body_too_large", 413, "the request body is over the 2 MiB limit"),
-    c("unsupported_media_type", 415, "the request body has a media type the route does not read"),
+    c(
+        "method_not_allowed",
+        405,
+        "the route does not take this method (`Allow` lists the methods)",
+    ),
+    c(
+        "request_timeout",
+        408,
+        "the request did not complete within the 30 second limit",
+    ),
+    c(
+        "body_too_large",
+        413,
+        "the request body is over the 2 MiB limit",
+    ),
+    c(
+        "unsupported_media_type",
+        415,
+        "the request body has a media type the route does not read",
+    ),
     c("invalid_request", 400, "the request is malformed"),
-    c("internal_error", 500, "server side failure; the cause is in the coordinator log"),
+    c(
+        "internal_error",
+        500,
+        "server side failure; the cause is in the coordinator log",
+    ),
     // Strict input.
-    c("unknown_parameter", 400, "a query parameter the route does not take (`field` names it)"),
-    c("duplicate_parameter", 400, "a query parameter given more than once"),
-    c("missing_parameter", 400, "a required query parameter is absent"),
-    c("unknown_field", 400, "a body field the route does not take (`field` names it)"),
+    c(
+        "unknown_parameter",
+        400,
+        "a query parameter the route does not take (`field` names it)",
+    ),
+    c(
+        "duplicate_parameter",
+        400,
+        "a query parameter given more than once",
+    ),
+    c(
+        "missing_parameter",
+        400,
+        "a required query parameter is absent",
+    ),
+    c(
+        "unknown_field",
+        400,
+        "a body field the route does not take (`field` names it)",
+    ),
     c("missing_field", 400, "a required body field is absent"),
     c("invalid_json", 400, "the body is not valid JSON"),
-    c("invalid_body", 400, "the body has a field of the wrong type, or does not match the expected shape"),
-    c("invalid_content_type", 400, "the body needs `Content-Type: application/json`"),
+    c(
+        "invalid_body",
+        400,
+        "the body has a field of the wrong type, or does not match the expected shape",
+    ),
+    c(
+        "invalid_content_type",
+        400,
+        "the body needs `Content-Type: application/json`",
+    ),
     c("invalid_query", 400, "the query string is not valid"),
     // Authentication and authorization.
-    c("unauthorized", 401, "missing, unknown, expired or revoked credentials"),
-    c("forbidden", 403, "the caller lacks the grant (`required_permission`, `required_verb`)"),
-    c("escalation_refused", 403, "the change would give or confer more than the caller holds"),
-    c("session_required", 403, "the route needs an interactive login, not an API key"),
-    c("key_scope", 403, "a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name"),
-    c("approvals_key_required", 403, "the route needs an API key with the approvals flag"),
-    c("approvals_key_self_only", 403, "an approvals key may only be created for its own user"),
-    c("api_key_cannot_mint", 403, "an API key cannot create API keys"),
-    c("api_not_permitted", 403, "the caller lacks `invoke api:agent_runs` or `invoke api:tool_calls`"),
-    c("agent_not_available", 403, "the agent profile is not available to the caller"),
-    c("tool_not_available", 403, "the tool is not available to the caller"),
-    c("tool_grant_required", 403, "the delegate lacks a grant the approval needs"),
-    c("scope_not_held", 403, "the grantor does not hold a scope it grants"),
-    r("login_throttled", 429, 1, "too many failed logins for this user or address"),
-    c("admin_oidc_disabled", 501, "admin OIDC login is not enabled"),
+    c(
+        "unauthorized",
+        401,
+        "missing, unknown, expired or revoked credentials",
+    ),
+    c(
+        "forbidden",
+        403,
+        "the caller lacks the grant (`required_permission`, `required_verb`)",
+    ),
+    c(
+        "escalation_refused",
+        403,
+        "the change would give or confer more than the caller holds",
+    ),
+    c(
+        "session_required",
+        403,
+        "the route needs an interactive login, not an API key",
+    ),
+    c(
+        "key_scope",
+        403,
+        "a tool-call key used outside `/v1/tool-calls`, or for a tool it does not name",
+    ),
+    c(
+        "approvals_key_required",
+        403,
+        "the route needs an API key with the approvals flag",
+    ),
+    c(
+        "approvals_key_self_only",
+        403,
+        "an approvals key may only be created for its own user",
+    ),
+    c(
+        "api_key_cannot_mint",
+        403,
+        "an API key cannot create API keys",
+    ),
+    c(
+        "api_not_permitted",
+        403,
+        "the caller lacks `invoke api:agent_runs` or `invoke api:tool_calls`",
+    ),
+    c(
+        "agent_not_available",
+        403,
+        "the agent profile is not available to the caller",
+    ),
+    c(
+        "tool_not_available",
+        403,
+        "the tool is not available to the caller",
+    ),
+    c(
+        "tool_grant_required",
+        403,
+        "the delegate lacks a grant the approval needs",
+    ),
+    c(
+        "scope_not_held",
+        403,
+        "the grantor does not hold a scope it grants",
+    ),
+    r(
+        "login_throttled",
+        429,
+        1,
+        "too many failed logins for this user or address",
+    ),
+    c(
+        "admin_oidc_disabled",
+        501,
+        "admin OIDC login is not enabled",
+    ),
     // Per-route validation (400).
-    c("not_a_session", 400, "an API key is not a session and cannot be logged out"),
-    c("api_key_unsupported_user", 400, "API keys are not available for this kind of user"),
-    c("service_principal_refused", 400, "a service principal cannot be used here"),
-    c("invalid_cursor", 400, "the cursor is not one this server issued for this list"),
+    c(
+        "not_a_session",
+        400,
+        "an API key is not a session and cannot be logged out",
+    ),
+    c(
+        "api_key_unsupported_user",
+        400,
+        "API keys are not available for this kind of user",
+    ),
+    c(
+        "service_principal_refused",
+        400,
+        "a service principal cannot be used here",
+    ),
+    c(
+        "invalid_cursor",
+        400,
+        "the cursor is not one this server issued for this list",
+    ),
     c("invalid_limit", 400, "`limit` is outside its range"),
     c("invalid_id", 400, "an id is not a UUID"),
-    c("invalid_name", 400, "a name does not match the naming rules"),
+    c(
+        "invalid_name",
+        400,
+        "a name does not match the naming rules",
+    ),
     c("invalid_status", 400, "an unknown status"),
     c("invalid_state", 400, "an unknown approval state"),
-    c("invalid_decision", 400, "the decision is not `approve` or `deny`"),
-    c("invalid_conversation", 400, "the conversation filter is not valid"),
-    c("invalid_idempotency_key", 400, "the `Idempotency-Key` header is not valid"),
-    c("invalid_created_after", 400, "`created_after` is not an RFC 3339 timestamp"),
-    c("invalid_after_id", 400, "`after_id` is not a valid audit id"),
+    c(
+        "invalid_decision",
+        400,
+        "the decision is not `approve` or `deny`",
+    ),
+    c(
+        "invalid_conversation",
+        400,
+        "the conversation filter is not valid",
+    ),
+    c(
+        "invalid_idempotency_key",
+        400,
+        "the `Idempotency-Key` header is not valid",
+    ),
+    c(
+        "invalid_created_after",
+        400,
+        "`created_after` is not an RFC 3339 timestamp",
+    ),
+    c(
+        "invalid_after_id",
+        400,
+        "`after_id` is not a valid audit id",
+    ),
     c("invalid_expiry", 400, "the expiry is not valid"),
     c("invalid_tools", 400, "the tool scope is not valid"),
     c("invalid_manifest", 400, "the manifest does not validate"),
     c("invalid_volume", 400, "the volume class does not validate"),
     c("invalid_sandbox", 400, "the sandbox does not validate"),
-    c("invalid_rule", 400, "the tool output rule does not validate"),
-    c("invalid_agent_profile", 400, "the agent profile does not validate"),
+    c(
+        "invalid_rule",
+        400,
+        "the tool output rule does not validate",
+    ),
+    c(
+        "invalid_agent_profile",
+        400,
+        "the agent profile does not validate",
+    ),
     c("invalid_identity", 400, "the identity does not validate"),
     c("invalid_kind", 400, "an unknown secret or quota kind"),
-    c("invalid_external_ref", 400, "the external reference is not valid"),
+    c(
+        "invalid_external_ref",
+        400,
+        "the external reference is not valid",
+    ),
     c("invalid_value", 400, "the secret value is not valid"),
     c("invalid_principal", 400, "the principal is not valid"),
     c("invalid_ttl", 400, "the TTL is outside its range"),
     c("invalid_verb", 400, "an unknown permission verb"),
     c("invalid_resource", 400, "an unknown admin resource"),
-    c("unknown_admin_resource", 400, "a grant names an admin resource that does not exist"),
+    c(
+        "unknown_admin_resource",
+        400,
+        "a grant names an admin resource that does not exist",
+    ),
     c("invalid_role_name", 400, "the role name is not valid"),
-    c("invalid_subject_kind", 400, "the subject kind is not `user` or `group`"),
+    c(
+        "invalid_subject_kind",
+        400,
+        "the subject kind is not `user` or `group`",
+    ),
     c("invalid_verdict", 400, "an unknown verdict"),
-    c("invalid_entries", 400, "the channel token entries are not valid"),
-    c("no_allowed_entries", 400, "the channel token has no allowed entries"),
+    c(
+        "invalid_entries",
+        400,
+        "the channel token entries are not valid",
+    ),
+    c(
+        "no_allowed_entries",
+        400,
+        "the channel token has no allowed entries",
+    ),
     c("unknown_scope", 400, "an unknown delegation scope"),
     c("no_scopes", 400, "a grant needs at least one scope"),
-    c("unknown_workload", 400, "the workload is not a declared capability workload"),
-    c("verifier_not_configured", 400, "the channel needs an install-wide verifier this coordinator does not have"),
-    c("group_policy_not_applicable", 400, "the channel type has no group policy"),
-    c("mandatory_guard_user_credentials", 400, "a mandatory guard hook cannot use user credentials"),
+    c(
+        "unknown_workload",
+        400,
+        "the workload is not a declared capability workload",
+    ),
+    c(
+        "verifier_not_configured",
+        400,
+        "the channel needs an install-wide verifier this coordinator does not have",
+    ),
+    c(
+        "group_policy_not_applicable",
+        400,
+        "the channel type has no group policy",
+    ),
+    c(
+        "mandatory_guard_user_credentials",
+        400,
+        "a mandatory guard hook cannot use user credentials",
+    ),
     // 404.
     c("user_not_found", 404, "no such user"),
     c("api_key_not_found", 404, "no such API key"),
@@ -121,110 +332,360 @@ pub const CODES: &[CodeSpec] = &[
     c("agent_run_api_disabled", 404, "the agent runs API is off"),
     // 409.
     c("already_linked", 409, "the identity is already linked"),
-    c("api_key_name_taken", 409, "the user already has a key with that name"),
-    c("arguments_mismatch", 409, "`arguments_sha256` does not match the pending arguments"),
-    c("backend_cannot_store_keys", 409, "the secret backend cannot store service keys"),
+    c(
+        "api_key_name_taken",
+        409,
+        "the user already has a key with that name",
+    ),
+    c(
+        "arguments_mismatch",
+        409,
+        "`arguments_sha256` does not match the pending arguments",
+    ),
+    c(
+        "backend_cannot_store_keys",
+        409,
+        "the secret backend cannot store service keys",
+    ),
     c("backend_read_only", 409, "the secret backend is read only"),
     c("binding_exists", 409, "the binding exists"),
-    c("conversation_already_owned", 409, "the conversation already has an owner"),
-    c("conversation_busy", 409, "the conversation's turn slot could not be taken in time"),
-    c("delegate_unavailable", 409, "the delegate is disabled, erased or pending"),
-    c("target_unavailable", 409, "the target is disabled, erased or pending"),
+    c(
+        "conversation_already_owned",
+        409,
+        "the conversation already has an owner",
+    ),
+    c(
+        "conversation_busy",
+        409,
+        "the conversation's turn slot could not be taken in time",
+    ),
+    c(
+        "delegate_unavailable",
+        409,
+        "the delegate is disabled, erased or pending",
+    ),
+    c(
+        "target_unavailable",
+        409,
+        "the target is disabled, erased or pending",
+    ),
     c("external_name", 409, "the name is an external pointer"),
     c("grant_exists", 409, "an identical grant exists"),
-    c("hold_changed", 409, "a newer restore marker replaced the hold"),
-    c("idempotency_key_used", 409, "the idempotency key belongs to another request"),
+    c(
+        "hold_changed",
+        409,
+        "a newer restore marker replaced the hold",
+    ),
+    c(
+        "idempotency_key_used",
+        409,
+        "the idempotency key belongs to another request",
+    ),
     c("in_use", 409, "something still refers to the resource"),
-    c("limit_reached", 409, "the maximum number of agent profiles exists"),
+    c(
+        "limit_reached",
+        409,
+        "the maximum number of agent profiles exists",
+    ),
     c("managed_name", 409, "the name is a managed secret"),
     c("no_hold", 409, "no restore hold is on"),
     c("not_pending", 409, "the approval is no longer pending"),
-    c("orphans_changed", 409, "the orphan set differs from the expected one"),
+    c(
+        "orphans_changed",
+        409,
+        "the orphan set differs from the expected one",
+    ),
     c("protected_role", 409, "the role is protected"),
-    c("raced_with_service", 409, "a service claimed the secret meanwhile"),
-    c("request_in_progress", 409, "a start with the same key is still in progress"),
+    c(
+        "raced_with_service",
+        409,
+        "a service claimed the secret meanwhile",
+    ),
+    c(
+        "request_in_progress",
+        409,
+        "a start with the same key is still in progress",
+    ),
     c("reserved_channel", 409, "the channel type is reserved"),
-    c("role_in_use", 409, "a channel instance names the role as its ceiling"),
+    c(
+        "role_in_use",
+        409,
+        "a channel instance names the role as its ceiling",
+    ),
     c("run_not_terminal", 409, "the run has not finished"),
-    c("secret_referenced", 409, "something still refers to the secret"),
+    c(
+        "secret_referenced",
+        409,
+        "something still refers to the secret",
+    ),
     c("too_many_rules", 409, "the rule set is full"),
-    c("user_erased", 409, "an erased user stays a disabled tombstone"),
+    c(
+        "user_erased",
+        409,
+        "an erased user stays a disabled tombstone",
+    ),
     c("user_not_disabled", 409, "the user is not disabled"),
     c("user_not_pending", 409, "the user is not pending"),
     c("user_pending", 409, "the user is pending approval"),
     c("volume_has_instances", 409, "instance rows still exist"),
-    c("volume_immutable", 409, "an immutable field changes while instances exist"),
+    c(
+        "volume_immutable",
+        409,
+        "an immutable field changes while instances exist",
+    ),
     c("volume_in_use", 409, "a manifest names the volume class"),
     // 422.
     c("erase_not_allowed", 422, "the user may not be erased"),
-    c("invalid_registration_policy", 422, "the registration policy does not validate"),
-    c("owner_not_allowed", 422, "the user may not own the conversation"),
-    c("unpriced_models", 422, "the budget names models without a price"),
-    c("group_superuser_refused", 409, "a group-bound role cannot hold `admin:*`"),
-    c("anonymous_binding_refused", 409, "the anonymous principal cannot be bound to a role"),
-    c("invalid_permission", 400, "a permission of the role does not validate"),
+    c(
+        "invalid_registration_policy",
+        422,
+        "the registration policy does not validate",
+    ),
+    c(
+        "owner_not_allowed",
+        422,
+        "the user may not own the conversation",
+    ),
+    c(
+        "unpriced_models",
+        422,
+        "the budget names models without a price",
+    ),
+    c(
+        "group_superuser_refused",
+        409,
+        "a group-bound role cannot hold `admin:*`",
+    ),
+    c(
+        "anonymous_binding_refused",
+        409,
+        "the anonymous principal cannot be bound to a role",
+    ),
+    c(
+        "invalid_permission",
+        400,
+        "a permission of the role does not validate",
+    ),
     c("group_exists", 409, "the group exists"),
-    c("invalid_group_name", 400, "the group name does not match the naming rules"),
-    c("group_bound_by_roles", 409, "a role is still bound to the group"),
-    c("group_member_managed_by_idp", 409, "the membership is written by identity-provider sync"),
-    c("invalid_secret_mode", 400, "exactly one of `secret` and `per_user` is required"),
+    c(
+        "invalid_group_name",
+        400,
+        "the group name does not match the naming rules",
+    ),
+    c(
+        "group_bound_by_roles",
+        409,
+        "a role is still bound to the group",
+    ),
+    c(
+        "group_member_managed_by_idp",
+        409,
+        "the membership is written by identity-provider sync",
+    ),
+    c(
+        "invalid_secret_mode",
+        400,
+        "exactly one of `secret` and `per_user` is required",
+    ),
     c("invalid_url", 400, "the service URL is not valid"),
-    c("invalid_auth", 400, "the service auth position is not valid"),
+    c(
+        "invalid_auth",
+        400,
+        "the service auth position is not valid",
+    ),
     c("unknown_secret", 400, "the named secret does not exist"),
-    c("conflicting_parameters", 400, "two query parameters exclude each other"),
-    c("name_mismatch", 400, "the URL name differs from the name in the body"),
-    c("workload_taken", 409, "the workload `(namespace, service_account)` is declared by another capability"),
-    c("service_name_taken", 409, "a service or credential with that name exists"),
-    c("invalid_service_state", 409, "the service is not in a state the action applies to"),
-    c("service_principal_disabled", 409, "the capability's service principal is disabled"),
-    c("capability_has_workload", 409, "the capability declares `workload`: its token comes from the exchange"),
-    c("invalid_channel_instance", 400, "the channel instance does not validate"),
+    c(
+        "conflicting_parameters",
+        400,
+        "two query parameters exclude each other",
+    ),
+    c(
+        "name_mismatch",
+        400,
+        "the URL name differs from the name in the body",
+    ),
+    c(
+        "workload_taken",
+        409,
+        "the workload `(namespace, service_account)` is declared by another capability",
+    ),
+    c(
+        "service_name_taken",
+        409,
+        "a service or credential with that name exists",
+    ),
+    c(
+        "invalid_service_state",
+        409,
+        "the service is not in a state the action applies to",
+    ),
+    c(
+        "service_principal_disabled",
+        409,
+        "the capability's service principal is disabled",
+    ),
+    c(
+        "capability_has_workload",
+        409,
+        "the capability declares `workload`: its token comes from the exchange",
+    ),
+    c(
+        "invalid_channel_instance",
+        400,
+        "the channel instance does not validate",
+    ),
     c("invalid_oidc", 400, "the `oidc` override does not validate"),
     c("unknown_role", 400, "the named role does not exist"),
-    c("verification_required", 400, "the channel type needs `verification_credential` and `verification_namespace`"),
-    c("unknown_channel_type", 400, "the channel type is not registered"),
-    c("type_immutable", 409, "the type of an existing channel instance cannot change"),
-    c("verification_credential_in_use", 409, "the verification credential is bound to another instance"),
-    c("invalid_subject", 400, "the subject names none or both of its alternatives, or does not exist as written"),
+    c(
+        "verification_required",
+        400,
+        "the channel type needs `verification_credential` and `verification_namespace`",
+    ),
+    c(
+        "unknown_channel_type",
+        400,
+        "the channel type is not registered",
+    ),
+    c(
+        "type_immutable",
+        409,
+        "the type of an existing channel instance cannot change",
+    ),
+    c(
+        "verification_credential_in_use",
+        409,
+        "the verification credential is bound to another instance",
+    ),
+    c(
+        "invalid_subject",
+        400,
+        "the subject names none or both of its alternatives, or does not exist as written",
+    ),
     c("invalid_capacity", 400, "the quota capacity is not valid"),
     c("invalid_refill", 400, "the quota refill rate is not valid"),
     c("invalid_since", 400, "`since` is not an RFC 3339 timestamp"),
     c("invalid_until", 400, "`until` is not an RFC 3339 timestamp"),
-    c("same_user", 400, "the delegate and the target are the same user"),
-    c("grantor_is_delegate", 400, "an operator cannot grant themselves access to another user's data"),
+    c(
+        "same_user",
+        400,
+        "the delegate and the target are the same user",
+    ),
+    c(
+        "grantor_is_delegate",
+        400,
+        "an operator cannot grant themselves access to another user's data",
+    ),
     c("empty_reason", 400, "a grant needs a reason"),
-    c("delegate_is_integration", 400, "an integration user cannot be a delegate"),
-    c("expiry_in_past", 400, "the grant expiry is not in the future"),
-    c("expiry_too_long", 400, "the grant lasts longer than this install allows"),
+    c(
+        "delegate_is_integration",
+        400,
+        "an integration user cannot be a delegate",
+    ),
+    c(
+        "expiry_in_past",
+        400,
+        "the grant expiry is not in the future",
+    ),
+    c(
+        "expiry_too_long",
+        400,
+        "the grant lasts longer than this install allows",
+    ),
     c("invalid_date", 400, "a date is not `YYYY-MM-DD`"),
     c("invalid_range", 400, "the range starts after it ends"),
-    c("range_too_long", 400, "the date range is longer than 400 days"),
+    c(
+        "range_too_long",
+        400,
+        "the date range is longer than 400 days",
+    ),
     c("invalid_source", 400, "an unknown usage source"),
     c("invalid_group_by", 400, "an unknown `group_by`"),
     c("invalid_timestamp", 400, "a timestamp is not RFC 3339"),
     c("invalid_metric", 400, "an unknown budget metric"),
     c("invalid_period", 400, "an unknown budget period"),
-    c("username_taken", 409, "the username exists (an erased user's tombstone keeps its name taken)"),
-    c("anonymous_principal_protected", 409, "the built-in anonymous principal cannot be changed this way"),
-    c("last_admin_lockout", 409, "it would remove the last active holder of `admin:*`"),
-    c("invalid_username", 400, "the username does not match the naming rules"),
-    c("invalid_password", 400, "the password is shorter than 12 characters"),
+    c(
+        "username_taken",
+        409,
+        "the username exists (an erased user's tombstone keeps its name taken)",
+    ),
+    c(
+        "anonymous_principal_protected",
+        409,
+        "the built-in anonymous principal cannot be changed this way",
+    ),
+    c(
+        "last_admin_lockout",
+        409,
+        "it would remove the last active holder of `admin:*`",
+    ),
+    c(
+        "invalid_username",
+        400,
+        "the username does not match the naming rules",
+    ),
+    c(
+        "invalid_password",
+        400,
+        "the password is shorter than 12 characters",
+    ),
     // 429 and 503.
-    r("too_many_streams", 429, 5, "the stream cap of the process or the caller is reached"),
+    r(
+        "too_many_streams",
+        429,
+        5,
+        "the stream cap of the process or the caller is reached",
+    ),
     r("too_many_waiters", 429, 1, "the long-poll cap is reached"),
-    r("too_many_runs", 429, 5, "the caller has too many active runs"),
+    r(
+        "too_many_runs",
+        429,
+        5,
+        "the caller has too many active runs",
+    ),
     r("quota_exceeded", 429, 60, "a usage quota is exhausted"),
-    r("capacity_reached", 429, 10, "the deployment's capacity for runs is reached"),
+    r(
+        "capacity_reached",
+        429,
+        10,
+        "the deployment's capacity for runs is reached",
+    ),
     r("export_limit", 429, 5, "the audit export cap is reached"),
-    r("start_busy", 503, 2, "every start slot stayed taken for the whole budget"),
-    r("agent_run_api_unavailable", 503, 5, "the `kubeclaw-api` instance is missing"),
+    r(
+        "start_busy",
+        503,
+        2,
+        "every start slot stayed taken for the whole budget",
+    ),
+    r(
+        "agent_run_api_unavailable",
+        503,
+        5,
+        "the `kubeclaw-api` instance is missing",
+    ),
     r("kubernetes_unavailable", 503, 5, "the PVC listing failed"),
-    r("secret_store_unavailable", 503, 5, "the secret store cannot be reached"),
-    c("volumes_unavailable", 503, "this coordinator cannot list or delete PVCs (no RBAC component)"),
-    c("unavailable", 503, "the feature is not enabled on this listener"),
+    r(
+        "secret_store_unavailable",
+        503,
+        5,
+        "the secret store cannot be reached",
+    ),
+    c(
+        "volumes_unavailable",
+        503,
+        "this coordinator cannot list or delete PVCs (no RBAC component)",
+    ),
+    c(
+        "unavailable",
+        503,
+        "the feature is not enabled on this listener",
+    ),
     // 502.
     c("broker_refused", 502, "the secret broker refused the write"),
-    c("metadata_not_recorded", 500, "the secret was stored but its metadata could not be recorded"),
+    c(
+        "metadata_not_recorded",
+        500,
+        "the secret was stored but its metadata could not be recorded",
+    ),
 ];
 
 /// The registered status of `code`, or `None` for an unregistered one.
@@ -234,13 +695,18 @@ pub fn status_of(code: &str) -> Option<u16> {
     }
     FAMILIES
         .iter()
-        .find(|(p, x, ..)| code.len() > p.len() + x.len() && code.starts_with(p) && code.ends_with(x))
-        .map(|f| f.2)
+        .find(|(_, p, x, ..)| {
+            code.len() > p.len() + x.len() && code.starts_with(p) && code.ends_with(x)
+        })
+        .map(|f| f.3)
 }
 
 /// The default `Retry-After` of `code` (seconds), 0 when it has none.
 pub fn default_retry_after(code: &str) -> u32 {
-    CODES.iter().find(|s| s.code == code).map_or(0, |s| s.retry_after_secs)
+    CODES
+        .iter()
+        .find(|s| s.code == code)
+        .map_or(0, |s| s.retry_after_secs)
 }
 
 /// Whether `(status, code)` agrees with the registry.
@@ -249,7 +715,7 @@ pub fn agrees(status: u16, code: &str) -> bool {
 }
 
 /// The families, for the docs table.
-pub fn families() -> &'static [(&'static str, &'static str, u16, &'static str)] {
+pub fn families() -> &'static [(&'static str, &'static str, &'static str, u16, &'static str)] {
     FAMILIES
 }
 
@@ -284,9 +750,24 @@ mod tests {
     fn codes_are_unique_snake_case_error_statuses() {
         let mut seen = BTreeMap::new();
         for s in CODES {
-            assert!(seen.insert(s.code, s.status).is_none(), "`{}` is listed twice", s.code);
-            assert!(s.code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "{}", s.code);
-            assert!((400..600).contains(&s.status), "{} has status {}", s.code, s.status);
+            assert!(
+                seen.insert(s.code, s.status).is_none(),
+                "`{}` is listed twice",
+                s.code
+            );
+            assert!(
+                s.code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{}",
+                s.code
+            );
+            assert!(
+                (400..600).contains(&s.status),
+                "{} has status {}",
+                s.code,
+                s.status
+            );
             assert!(!s.meaning.is_empty(), "{} has no meaning", s.code);
         }
     }
@@ -295,18 +776,32 @@ mod tests {
     fn every_429_and_503_carries_retry_after_unless_listed_not_retryable() {
         for s in CODES.iter().filter(|s| s.status == 429 || s.status == 503) {
             let exempt = NOT_RETRYABLE.contains(&s.code);
-            assert_eq!(s.retry_after_secs == 0, exempt, "{}: Retry-After and NOT_RETRYABLE disagree", s.code);
+            assert_eq!(
+                s.retry_after_secs == 0,
+                exempt,
+                "{}: Retry-After and NOT_RETRYABLE disagree",
+                s.code
+            );
         }
         for code in NOT_RETRYABLE {
-            assert!(CODES.iter().any(|s| s.code == *code && s.status == 503), "{code} is not a listed 503");
+            assert!(
+                CODES.iter().any(|s| s.code == *code && s.status == 503),
+                "{code} is not a listed 503"
+            );
         }
     }
 
     /// The literal codes handed to an `AdminError` constructor anywhere in the production source: (code, status, file).
     fn literal_codes() -> Vec<(String, u16, String)> {
-        let by_helper = Regex::new(r#"AdminError::(bad_request|conflict|forbidden_because)\(\s*"([a-z0-9_]+)""#).unwrap();
+        let by_helper = Regex::new(
+            r#"AdminError::(bad_request|conflict|forbidden_because)\(\s*"([a-z0-9_]+)""#,
+        )
+        .unwrap();
         let by_bad = Regex::new(r#"\bbad\(\s*"([a-z0-9_]+)""#).unwrap();
-        let by_new = Regex::new(r#"AdminError::new\(\s*(?:axum::http::)?StatusCode::([A-Z_]+),\s*"([a-z0-9_]+)""#).unwrap();
+        let by_new = Regex::new(
+            r#"AdminError::new\(\s*(?:axum::http::)?StatusCode::([A-Z_]+),\s*"([a-z0-9_]+)""#,
+        )
+        .unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut out = Vec::new();
         for (file, src) in crate::source_scan::production_sources(&root) {
@@ -331,13 +826,25 @@ mod tests {
     #[test]
     fn source_codes_are_registered_with_one_status() {
         let found = literal_codes();
-        assert!(found.len() > 100, "the scan found only {} codes", found.len());
+        assert!(
+            found.len() > 100,
+            "the scan found only {} codes",
+            found.len()
+        );
         let bad: Vec<String> = found
             .iter()
             .filter(|(code, status, _)| !agrees(*status, code))
-            .map(|(code, status, file)| format!("{file}: `{code}` with status {status} (registered: {:?})", status_of(code)))
+            .map(|(code, status, file)| {
+                format!(
+                    "{file}: `{code}` with status {status} (registered: {:?})",
+                    status_of(code)
+                )
+            })
             .collect();
-        assert!(bad.is_empty(), "codes missing from admin/codes.rs or with a second status: {bad:#?}");
+        assert!(
+            bad.is_empty(),
+            "codes missing from admin/codes.rs or with a second status: {bad:#?}"
+        );
     }
 
     #[test]
@@ -350,8 +857,14 @@ mod tests {
             .collect();
         // `invalid_since` and `invalid_until` are built as `invalid_{name}` by the audit routes' timestamp parser.
         const BUILT: &[&str] = &["invalid_since", "invalid_until"];
-        let unused: Vec<&str> =
-            CODES.iter().map(|s| s.code).filter(|c| !BUILT.contains(c) && !all.contains(&format!("\"{c}\""))).collect();
-        assert!(unused.is_empty(), "registered but never produced: {unused:?}");
+        let unused: Vec<&str> = CODES
+            .iter()
+            .map(|s| s.code)
+            .filter(|c| !BUILT.contains(c) && !all.contains(&format!("\"{c}\"")))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "registered but never produced: {unused:?}"
+        );
     }
 }

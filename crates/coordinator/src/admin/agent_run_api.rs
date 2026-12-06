@@ -34,8 +34,8 @@ use uuid::Uuid;
 
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
-use super::strict::{self, parse_json_bytes, AdminPath, NoParams, StrictQuery};
 use super::pagination::{parse_ts_id, ts_id_key, Page, PageQuery};
+use super::strict::{self, parse_json_bytes, AdminPath, NoParams, StrictQuery};
 use super::AdminState;
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::agent::api::{
@@ -267,19 +267,46 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix("unexpected argument `") {
         return rest.split('`').next().map(str::to_string);
     }
-    ["profile", "task", "deadline_seconds", "approvals", "attachments", "tool", "arguments"]
-        .iter()
-        .find(|f| text.starts_with(**f))
-        .map(|f| f.to_string())
+    [
+        "profile",
+        "task",
+        "deadline_seconds",
+        "approvals",
+        "attachments",
+        "tool",
+        "arguments",
+    ]
+    .iter()
+    .find(|f| text.starts_with(**f))
+    .map(|f| f.to_string())
+}
+
+/// The name an "unknown field" refusal of the shared validation is about: its text is `unexpected argument `x`` (a run) or
+/// `unknown field x` (a tool call).
+fn unknown_name(text: &str) -> Option<String> {
+    let name = match text.strip_prefix("unknown field ") {
+        Some(rest) => Some(rest.to_string()),
+        None => text
+            .strip_prefix("unexpected argument `")
+            .and_then(|r| r.split('`').next())
+            .map(str::to_string),
+    };
+    name.map(|n| super::strict::echoable(&n))
 }
 
 /// The 400 for a start body the shared validation refused: `unknown_field` for an argument it does not take, `invalid_<field>` when the
 /// text names the field it is about, else `invalid_body`.
 pub(crate) fn invalid_request(text: &str) -> AdminError {
-    match (text.starts_with("unexpected argument `"), field_of(text)) {
-        (true, Some(f)) => AdminError::bad_request("unknown_field", format!("`{f}` is not a field of this request")).with_field(f),
-        (false, Some(f)) => AdminError::bad_request(format!("invalid_{f}"), text).with_field(f),
-        _ => AdminError::bad_request("invalid_body", text),
+    if let Some(f) = unknown_name(text) {
+        return AdminError::bad_request(
+            "unknown_field",
+            format!("`{f}` is not a field of this request"),
+        )
+        .with_field(f);
+    }
+    match field_of(text) {
+        Some(f) => AdminError::bad_request(format!("invalid_{f}"), text).with_field(f),
+        None => AdminError::bad_request("invalid_body", text),
     }
 }
 
@@ -463,7 +490,10 @@ async fn start(
     let key = idempotency_key(headers).map_err(invalid)?;
     let parsed: Value = parse_json_bytes(headers, body).map_err(invalid)?;
     if !parsed.is_object() {
-        return Err(invalid(AdminError::bad_request("invalid_body", "the request body must be a JSON object")));
+        return Err(invalid(AdminError::bad_request(
+            "invalid_body",
+            "the request body must be a JSON object",
+        )));
     }
     let start = validate_api_start(&parsed).map_err(|text| invalid(invalid_request(&text)))?;
     let starter = state.agent_run_api.as_ref().and_then(|w| w.upgrade());
@@ -569,11 +599,16 @@ pub(crate) async fn list(
     .resolve()?;
     let after = parse_ts_id(&page.after)?;
     // A tool call has no profile to filter by (its own is fixed), and the reserved profile is not a filter of the runs API.
-    if q.profile.is_some() && kind == Kind::ToolCall
-        || q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE)
-    {
+    if q.profile.is_some() && kind == Kind::ToolCall {
+        return Err(AdminError::bad_request(
+            "unknown_parameter",
+            "`profile` is not a parameter of this route",
+        )
+        .with_field("profile"));
+    }
+    if q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE) {
         return Err(
-            AdminError::bad_request("invalid_query", "profile is not a filter here")
+            AdminError::bad_request("invalid_profile", "profile is not a filter here")
                 .with_field("profile"),
         );
     }
@@ -881,7 +916,10 @@ mod tests {
             Some("colour")
         );
         // `arguments` is a field of the tool-call body; the runs API refuses a non-object body before this text is produced.
-        assert_eq!(field_of("arguments must be an object").as_deref(), Some("arguments"));
+        assert_eq!(
+            field_of("arguments must be an object").as_deref(),
+            Some("arguments")
+        );
     }
 
     #[test]

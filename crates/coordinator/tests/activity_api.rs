@@ -72,9 +72,9 @@ async fn malformed_query_without_token_is_401() {
         assert_eq!(status, 401, "{path}");
     }
     let (status, v) = get_as(&aw, &aw.w.token, "/v1/activity/turns?bogus=1").await;
-    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_query")));
+    assert_eq!((status, v["code"].as_str()), (400, Some("unknown_parameter")));
     let (status, v) = get_as(&aw, &aw.w.token, "/v1/activity/events?bogus=1").await;
-    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_query")));
+    assert_eq!((status, v["code"].as_str()), (400, Some("unknown_parameter")));
 }
 
 #[tokio::test]

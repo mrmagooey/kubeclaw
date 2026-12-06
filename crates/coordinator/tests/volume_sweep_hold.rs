@@ -443,18 +443,18 @@ async fn release_refuses_in_the_documented_order_and_never_releases_blind() {
     w.jobs.set_volume_available(true);
 
     hold(&w).await;
-    // The runner cannot touch PVCs: 409 volumes_unavailable on release and on the list; the hold stays.
+    // The runner cannot touch PVCs: 503 volumes_unavailable on release and on the list; the hold stays.
     w.jobs.set_volume_available(false);
     let (s, b) = release(&w, &w.admin, 1).await;
     assert_eq!(
         (s, b["code"].as_str()),
-        (409, Some("volumes_unavailable")),
+        (503, Some("volumes_unavailable")),
         "{b}"
     );
     let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
     assert_eq!(
         (s, b["code"].as_str()),
-        (409, Some("volumes_unavailable")),
+        (503, Some("volumes_unavailable")),
         "{b}"
     );
     w.jobs.set_volume_available(true);

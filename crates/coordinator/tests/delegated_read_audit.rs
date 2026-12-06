@@ -295,20 +295,80 @@ async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
     assert_eq!(d.get("/v1/access-grants").await.0, 200);
 }
 
+/// The line up to its `//` comment, where the `//` is outside a string or char literal (`"a // b"` and `'/'` keep their text). A string
+/// literal that does not end on its line is a panic: this scan reads one line at a time, so it must be extended before it can be trusted
+/// with such a module.
+fn strip_line_comment(line: &str) -> &str {
+    let b = line.as_bytes();
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_str = false,
+                _ => {}
+            }
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'\''
+            && i + 2 < b.len()
+            && (b[i + 2] == b'\'' || (b[i + 1] == b'\\' && i + 3 < b.len() && b[i + 3] == b'\''))
+        {
+            i += if b[i + 1] == b'\\' { 3 } else { 2 };
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    assert!(!in_str, "a string literal spans lines in a handler module (`{line}`): make `strip_line_comment` multi-line aware");
+    line
+}
+
 /// The source of a module without its `//` comments (whole-line and trailing), so a mention of `audit_read(` or of a route in a comment
-/// counts for nothing.
+/// counts for nothing. A `//` inside a string literal is not a comment.
 fn without_comments(src: &str) -> String {
     src.lines()
         .map(|l| {
             if l.trim_start().starts_with("//") {
                 ""
             } else {
-                l.split(" //").next().unwrap_or(l)
+                strip_line_comment(l)
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+#[test]
+fn comment_stripping_keeps_string_literals_and_chars() {
+    assert_eq!(
+        strip_line_comment(r#"let u = "http://x"; // note"#),
+        r#"let u = "http://x"; "#
+    );
+    assert_eq!(
+        strip_line_comment(r#"let s = "a \" // b"; // c"#),
+        r#"let s = "a \" // b"; "#
+    );
+    assert_eq!(
+        strip_line_comment("let c = '/'; let d = '\\''; // c"),
+        "let c = '/'; let d = '\\''; "
+    );
+    assert_eq!(
+        strip_line_comment("audit_read(); // audit_read("),
+        "audit_read(); "
+    );
+    assert_eq!(
+        without_comments("// only\nfn f() {} // t\n"),
+        "\nfn f() {} \n"
+    );
+}
+
+#[test]
+#[should_panic(expected = "string literal spans lines")]
+fn a_string_that_spans_lines_is_refused_rather_than_misread() {
+    strip_line_comment(r#"let s = "open"#);
 }
 
 /// `(route, handler)` of every GET registration of the source: `.get("/v1/delegated/..", handler, ..)` and

@@ -412,6 +412,7 @@ async fn the_caps_refuse_the_third_stream_of_a_principal_and_the_total() {
     // Per principal: the third of r1 is refused with 429 export_limit.
     let r = export(&w, &t1, q).await;
     assert_eq!(r.status(), 429);
+    assert_eq!(r.headers().get("retry-after").map(|v| v.to_str().unwrap()), Some("5"), "a refused export says when to retry");
     assert_eq!(r.json::<Value>().await.unwrap()["code"], "export_limit");
     // Another principal still fits (total 3) ...
     let b1 = export(&w, &t2, q).await;

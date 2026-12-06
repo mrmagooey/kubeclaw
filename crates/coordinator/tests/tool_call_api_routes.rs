@@ -820,14 +820,14 @@ async fn each_api_serves_only_its_own_kind() {
         "{}",
         r.body
     );
-    for path in [
-        "/v1/agent-runs?profile=kubeclaw-tool-call",
-        "/v1/tool-calls?profile=general",
+    for (path, code) in [
+        ("/v1/agent-runs?profile=kubeclaw-tool-call", "invalid_profile"),
+        ("/v1/tool-calls?profile=general", "unknown_parameter"),
     ] {
         let r = send(&w, Some(&tok), Method::GET, path, None, &[]).await;
         assert_eq!(
             (r.status, r.code()),
-            (400, Some("invalid_query")),
+            (400, Some(code)),
             "{path}: {}",
             r.body
         );
@@ -886,9 +886,17 @@ async fn a_start_is_idempotent_and_the_body_is_validated() {
         ("not an object", json!(["plain"])),
     ] {
         let r = call(&w, &tok, body, None).await;
+        let code = match why {
+            "no tool" | "tool not a string" | "empty tool" | "too large" => "invalid_tool",
+            "arguments not an object" => "invalid_arguments",
+            "unknown field" => "unknown_field",
+            "approvals not a boolean" => "invalid_approvals",
+            "not an object" => "invalid_body",
+            other => panic!("a case without an expected code: {other}"),
+        };
         assert_eq!(
             (r.status, r.code()),
-            (400, Some("invalid_request")),
+            (400, Some(code)),
             "{why}: {}",
             r.body
         );

@@ -2,9 +2,9 @@
 //! service-token mint/rotate routes (spec §4.10) and, since G6a, the capability put route (a manifest with `workload`
 //! creates its principal at registration, so it must not be left unmetered).
 
+use super::error::AdminError;
 use super::AdminState;
 use crate::quota::{self, QuotaKind};
-use super::error::AdminError;
 
 /// Default buckets for a NEW service principal: 60 calls, refilling 60/hour.
 const DEFAULT_BUCKET_CAPACITY: f64 = 60.0;

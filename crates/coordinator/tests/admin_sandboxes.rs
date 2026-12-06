@@ -472,7 +472,7 @@ async fn runtime_class_and_limit_rules() {
         (serde_json::json!({"timeout_seconds": 300.0}), "limits.timeout_seconds"),
         (serde_json::json!({"timeout_seconds": "300"}), "limits.timeout_seconds"),
         (serde_json::json!({"work_mib": 64.5}), "limits.work_mib"),
-        (serde_json::json!({"gpu": "1"}), "limits"),
+        (serde_json::json!({"gpu": "1"}), "limits.gpu"),
     ] {
         let mut b = box_json("bad");
         b["limits"] = limits.clone();
@@ -656,7 +656,9 @@ async fn warm_block_ranges_and_defaults() {
         b["warm"] = warm.clone();
         let (status, v) = f.put("wr", &b).await;
         assert_eq!(status, 400, "{warm}: {v}");
-        assert_eq!(v["code"].as_str().or(v["error"].as_str()), Some("invalid_sandbox"), "{v}");
+        // An unknown member is `unknown_field` like everywhere else; any other refusal is `invalid_sandbox`.
+        let want = if field == "warm" { "unknown_field" } else { "invalid_sandbox" };
+        assert_eq!(v["code"].as_str().or(v["error"].as_str()), Some(want), "{v}");
         assert!(v["field"].as_str().unwrap().starts_with(field), "{warm}: {v}");
     }
     let mut b = box_json("wr");

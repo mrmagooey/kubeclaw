@@ -589,61 +589,19 @@ fn the_channel_instance_body_documents_every_schema_property() {
     }
 }
 
-/// The `409` codes of the admin handlers: every `AdminError::conflict("code", ..)` (or a `const` code), plus the generic
-/// `conflict` for a `StatusCode::CONFLICT` conversion. The format-built `cannot_{action_name}_self` family is derived from the
-/// `StatusAction` variants the handler names (and the format string itself is asserted to exist); `cannot_erase_self` is a
-/// plain literal and is found like the others.
+/// The `409` codes of the admin listener: every code of the registry (`admin/codes.rs`) with status 409, and the concrete members of
+/// the `cannot_<action>_self` family (the actions are asserted to be the `StatusAction` variants of the user routes plus `erase`).
 #[test]
 fn every_409_code_is_in_the_conflict_table_and_back() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
-    let mut files = Vec::new();
-    for e in std::fs::read_dir(&dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().is_some_and(|x| x == "rs") {
-            let src = std::fs::read_to_string(&p).unwrap();
-            // Production code only: tests may build conflicts of their own. Cut at the `#[cfg(test)] mod` block (a
-            // `#[cfg(test)]` on a single item earlier in the file must not hide the production code after it).
-            let prod = match src.find("\n#[cfg(test)]\nmod ") {
-                Some(at) => {
-                    assert!(at > 0, "{}: no production code before its test module", p.display());
-                    src[..at].to_string()
-                }
-                None => src,
-            };
-            files.push((p, prod));
-        }
-    }
-    let all: String = files.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-    let const_value = |name: &str| -> String {
-        let needle = format!("const {name}: &str = \"");
-        let at = all.find(&needle).unwrap_or_else(|| panic!("const {name} not found"));
-        all[at + needle.len()..].split('"').next().unwrap().to_string()
-    };
-    let mut codes = Set::new();
-    for (_, src) in &files {
-        for chunk in src.split("AdminError::conflict(").skip(1) {
-            let arg = chunk.trim_start();
-            if let Some(rest) = arg.strip_prefix('"') {
-                codes.insert(rest.split('"').next().unwrap().to_string());
-            } else if arg.starts_with("format!(") {
-                // `cannot_{action_name}_self`, handled below.
-            } else {
-                let name: String = arg.chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
-                assert!(!name.is_empty(), "unrecognised conflict code argument: {:?}", &arg[..40.min(arg.len())]);
-                codes.insert(const_value(&name));
-            }
-        }
-        if src.contains("StatusCode::CONFLICT") {
-            codes.insert("conflict".to_string());
-        }
-    }
-    assert!(all.contains("format!(\"cannot_{action_name}_self\")"), "the self-action codes moved: update this test");
-    for a in ["approve", "disable", "enable"] {
-        assert!(all.contains(&format!("StatusAction::{}", a[..1].to_uppercase() + &a[1..])), "action {a}");
+    use kubeclaw_coordinator::admin::codes;
+    let mut codes: Set<String> = codes::CODES.iter().filter(|s| s.status == 409).map(|s| s.code.to_string()).collect();
+    let users = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin/user_routes.rs")).unwrap();
+    assert!(users.contains("format!(\"cannot_{action_name}_self\")"), "the self-action codes moved: update this test");
+    for a in ["approve", "disable", "enable", "erase"] {
         codes.insert(format!("cannot_{a}_self"));
     }
     assert!(
-        codes.len() >= 30 && ["not_pending", "in_use", "conflict", "secret_referenced", "backend_read_only", "cannot_erase_self"].iter().all(|c| codes.contains(*c)),
+        codes.len() >= 30 && ["not_pending", "in_use", "secret_referenced", "backend_read_only", "cannot_erase_self", "username_taken"].iter().all(|c| codes.contains(*c)),
         "extraction looks broken: {codes:?}"
     );
 

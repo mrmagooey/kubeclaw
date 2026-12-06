@@ -153,7 +153,7 @@ async fn malformed_json_names_the_field_serde_reports_and_never_echoes_values() 
         .unwrap();
     assert_eq!(r.status(), 400);
     let e = admin_error(r).await;
-    assert_eq!(e["code"], "invalid_body");
+    assert_eq!(e["code"], "missing_field");
     assert!(e["field"].is_string(), "a missing field is named: {e}");
 
     // Not JSON at all: a distinct code, no field.

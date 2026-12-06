@@ -55,19 +55,40 @@ async fn spawn_with_state(state: AdminState) -> std::net::SocketAddr {
     addr
 }
 
-async fn read_status_code(stream: TcpStream, within: Duration) -> u16 {
+/// The status and JSON body of the answer on `stream` (headers, then `content-length` bytes of body).
+async fn read_response(stream: TcpStream, within: Duration) -> (u16, serde_json::Value) {
+    use tokio::io::AsyncReadExt;
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    tokio::time::timeout(within, reader.read_line(&mut status_line))
-        .await
-        .expect("server did not respond within the bound -- looks hung, not just slow")
-        .expect("read status line");
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .expect("status line has a status code field")
-        .parse()
-        .expect("status code is numeric")
+    let (mut status, mut length, mut line) = (0u16, 0usize, String::new());
+    tokio::time::timeout(within, async {
+        loop {
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .await
+                .expect("read a header line");
+            let l = line.trim_end().to_ascii_lowercase();
+            if status == 0 {
+                status = l
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .expect("status line");
+            } else if let Some(n) = l.strip_prefix("content-length:") {
+                length = n.trim().parse().expect("numeric content-length");
+            } else if l.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).await.expect("read the body");
+        (
+            status,
+            serde_json::from_slice(&body).expect("the 408 body is JSON"),
+        )
+    })
+    .await
+    .expect("server did not respond within the bound -- looks hung, not just slow")
 }
 
 /// F2: a client that stalls mid-body against `/authenticate` (which
@@ -116,12 +137,16 @@ async fn a_stalled_admin_request_is_terminated_positive_control_a_normal_request
         .expect("write partial body");
 
     let started = Instant::now();
-    let status = read_status_code(stream, short_timeout * 10).await;
+    let (status, body) = read_response(stream, short_timeout * 10).await;
     let elapsed = started.elapsed();
 
     assert_eq!(
         status, 408,
         "a stalled admin request must be answered 408, not left hanging"
+    );
+    assert_eq!(
+        body["code"], "request_timeout",
+        "the 408 is the JSON envelope: {body}"
     );
     assert!(
         elapsed >= short_timeout,

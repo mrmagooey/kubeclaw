@@ -86,7 +86,8 @@ async fn list_and_get_need_admin_approvals_read_and_never_show_arguments() {
     assert!(got.get("arguments").is_none());
     // A missing id.
     assert_eq!(get_as(&w, &reader, &format!("/admin/approvals/{}", Uuid::new_v4())).await.0, 404);
-    assert_eq!(get_as(&w, &reader, "/admin/approvals/not-a-uuid").await.0, 404);
+    // A malformed id on an operator route names the input at fault (the owner's `/v1/approvals/:id` keeps its 404).
+    assert_eq!(get_as(&w, &reader, "/admin/approvals/not-a-uuid").await.0, 400);
 }
 
 #[tokio::test]
@@ -176,7 +177,7 @@ async fn deny_on_resolved_is_409_not_pending() {
     assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
     // A missing id is a 404.
     assert_eq!(deny_as(&w, &denier, Uuid::new_v4()).await.0, 404);
-    assert_eq!(deny_as(&w, &denier, "not-a-uuid").await.0, 404);
+    assert_eq!(deny_as(&w, &denier, "not-a-uuid").await.0, 400);
 }
 
 #[tokio::test]

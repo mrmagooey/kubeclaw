@@ -23,7 +23,11 @@ use super::error::AdminError;
 const LOGIN_PATH: &str = "/authenticate";
 
 /// The whole-request timeout of the bounded routes: `408 request_timeout` as JSON.
-pub(crate) async fn timeout_layer(State(timeout): State<Duration>, req: Request, next: Next) -> Response {
+pub(crate) async fn timeout_layer(
+    State(timeout): State<Duration>,
+    req: Request,
+    next: Next,
+) -> Response {
     match tokio::time::timeout(timeout, next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => AdminError::new(
@@ -50,10 +54,25 @@ fn generic(status: StatusCode) -> (StatusCode, &'static str, &'static str) {
         404 => ("not_found", "no such route"),
         405 => ("method_not_allowed", "this route does not take that method"),
         408 => ("request_timeout", "the request did not complete in time"),
-        413 => ("body_too_large", "the request body is larger than this route accepts"),
-        415 => ("unsupported_media_type", "the request body has a media type this route does not read"),
-        422 => ("invalid_body", "the request body does not match the expected shape"),
-        _ => return (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "internal error"),
+        413 => (
+            "body_too_large",
+            "the request body is larger than this route accepts",
+        ),
+        415 => (
+            "unsupported_media_type",
+            "the request body has a media type this route does not read",
+        ),
+        422 => (
+            "invalid_body",
+            "the request body does not match the expected shape",
+        ),
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+        }
     };
     (status, code, message)
 }
@@ -74,7 +93,9 @@ fn envelope_for(resp: Response) -> Response {
 pub(crate) async fn seal(req: Request, next: Next) -> Response {
     let login = req.method() == Method::POST && req.uri().path() == LOGIN_PATH;
     // The runs API's answers are never cached, also the ones an extractor refused before the handler's own `finish`.
-    let no_store = ["/v1/agent-runs", "/v1/tool-calls"].iter().any(|p| req.uri().path().starts_with(p));
+    let no_store = ["/v1/agent-runs", "/v1/tool-calls"]
+        .iter()
+        .any(|p| req.uri().path().starts_with(p));
     let resp = match AssertUnwindSafe(next.run(req)).catch_unwind().await {
         Ok(resp) => resp,
         Err(_) => {
@@ -83,10 +104,13 @@ pub(crate) async fn seal(req: Request, next: Next) -> Response {
         }
     };
     let status = resp.status();
-    let keep = status.as_u16() < 400 || is_json(&resp) || (login && status == StatusCode::UNAUTHORIZED);
+    let keep =
+        status.as_u16() < 400 || is_json(&resp) || (login && status == StatusCode::UNAUTHORIZED);
     let mut out = if keep { resp } else { envelope_for(resp) };
     if no_store {
-        out.headers_mut().entry(header::CACHE_CONTROL).or_insert(axum::http::HeaderValue::from_static("no-store"));
+        out.headers_mut()
+            .entry(header::CACHE_CONTROL)
+            .or_insert(axum::http::HeaderValue::from_static("no-store"));
     }
     out
 }
@@ -102,29 +126,48 @@ mod tests {
     fn app() -> Router {
         Router::new()
             .route("/ok", get(|| async { "ok" }))
-            .route("/plain400", get(|| async { (StatusCode::BAD_REQUEST, "plain text") }))
-            .route("/boom", get(|| async {
-                if std::hint::black_box(true) {
-                    panic!("boom");
-                }
-                "unreachable"
-            }))
+            .route(
+                "/plain400",
+                get(|| async { (StatusCode::BAD_REQUEST, "plain text") }),
+            )
+            .route(
+                "/boom",
+                get(|| async {
+                    if std::hint::black_box(true) {
+                        panic!("boom");
+                    }
+                    "unreachable"
+                }),
+            )
             .route("/authenticate", post(|| async { StatusCode::UNAUTHORIZED }))
             .route("/other401", post(|| async { StatusCode::UNAUTHORIZED }))
             .layer(axum::middleware::from_fn(seal))
     }
 
     async fn call(method: &str, path: &str) -> (StatusCode, Option<String>, Vec<u8>) {
-        let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
         let resp = app().oneshot(req).await.unwrap();
         let status = resp.status();
-        let allow = resp.headers().get("allow").map(|v| v.to_str().unwrap().to_string());
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 16).await.unwrap().to_vec();
+        let allow = resp
+            .headers()
+            .get("allow")
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap()
+            .to_vec();
         (status, allow, body)
     }
 
     fn code(body: &[u8]) -> String {
-        serde_json::from_slice::<serde_json::Value>(body).unwrap()["code"].as_str().unwrap().to_string()
+        serde_json::from_slice::<serde_json::Value>(body).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     #[tokio::test]
@@ -138,16 +181,25 @@ mod tests {
         let (s, _, b) = call("GET", "/nope").await;
         assert_eq!((s, code(&b)), (StatusCode::NOT_FOUND, "not_found".into()));
         let (s, allow, b) = call("POST", "/ok").await;
-        assert_eq!((s, code(&b)), (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed".into()));
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed".into())
+        );
         assert!(allow.unwrap().contains("GET"));
     }
 
     #[tokio::test]
     async fn a_plain_text_error_and_a_panic_are_enveloped() {
         let (s, _, b) = call("GET", "/plain400").await;
-        assert_eq!((s, code(&b)), (StatusCode::BAD_REQUEST, "invalid_request".into()));
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::BAD_REQUEST, "invalid_request".into())
+        );
         let (s, _, b) = call("GET", "/boom").await;
-        assert_eq!((s, code(&b)), (StatusCode::INTERNAL_SERVER_ERROR, "internal_error".into()));
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal_error".into())
+        );
     }
 
     #[tokio::test]
@@ -155,6 +207,9 @@ mod tests {
         let (s, _, b) = call("POST", "/authenticate").await;
         assert_eq!((s, b.len()), (StatusCode::UNAUTHORIZED, 0));
         let (s, _, b) = call("POST", "/other401").await;
-        assert_eq!((s, code(&b)), (StatusCode::UNAUTHORIZED, "unauthorized".into()));
+        assert_eq!(
+            (s, code(&b)),
+            (StatusCode::UNAUTHORIZED, "unauthorized".into())
+        );
     }
 }

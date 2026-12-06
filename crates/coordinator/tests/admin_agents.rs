@@ -190,7 +190,7 @@ async fn put_refuses_bad_fields_by_name() {
         ("_a", "name", profile()),
         ("a-b", "name", profile()),
         ("n123456789012345678901234567890123456789012345678901234567890x", "name", profile()),
-        ("p", "body", with("surprise", json!(1))),
+        ("p", "surprise", with("surprise", json!(1))),
     ];
     for (name, field, body) in &cases {
         let (st, v) = put_profile(&a, name, body).await;

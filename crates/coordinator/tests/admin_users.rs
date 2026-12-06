@@ -1176,7 +1176,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .unwrap();
     assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
     let bad: Value = bad.json().await.unwrap();
-    assert_eq!(bad["code"], "invalid_query");
+    assert_eq!(bad["code"], "invalid_needs_relink");
     // per-identity clear, then bulk clear: counts, audit, fingerprints kept
     let c1: Value = client
         .post(format!("http://{addr}/admin/identities/clear-relink"))

@@ -900,7 +900,7 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "invalid_status",
             Some("status"),
         ),
-        ("/v1/agent-runs?colour=red", "invalid_query", None),
+        ("/v1/agent-runs?colour=red", "unknown_parameter", Some("colour")),
         ("/v1/agent-runs?limit=0", "invalid_limit", Some("limit")),
         ("/v1/agent-runs?cursor=!!", "invalid_cursor", Some("cursor")),
     ] {
@@ -1128,7 +1128,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
         .await;
         assert_eq!(
             (r.status, r.code(), r.body["field"].as_str()),
-            (400, Some("invalid_query"), Some("wait")),
+            (400, Some("invalid_wait"), Some("wait")),
             "wait={bad:?}: {}",
             r.body
         );
@@ -1144,7 +1144,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
     .await;
     assert_eq!(
         (unknown.status, unknown.code()),
-        (400, Some("invalid_query"))
+        (400, Some("unknown_parameter"))
     );
     // Twins: the bounds themselves.
     assert_eq!(
@@ -1313,6 +1313,7 @@ async fn the_process_cap_is_shared_between_users() {
     )
     .await;
     assert_eq!((r.status, r.code()), (429, Some("too_many_waiters")));
+    assert_eq!(r.headers.get("retry-after").map(|v| v.to_str().unwrap()), Some("1"), "a refused long-poll says when to retry");
     // Release the holder by cancelling the run it waits on (a terminal run ends the poll at once).
     assert!(!holder.is_finished(), "the holder is still waiting");
     let cancel = send(
@@ -2070,11 +2071,19 @@ async fn start_refusals_come_in_the_documented_order() {
         (json!([1]), None, "arguments must be an object"),
     ] {
         let r = post_start(&w, &w.ann_token, body.clone(), Some("k")).await;
+        // An argument the call does not take is `unknown_field`; a refusal that names its field is `invalid_<field>`; the rest `invalid_body`.
+        let code = match field {
+            Some(_) if needle.starts_with("unexpected argument") => "unknown_field".to_string(),
+            Some(f) => format!("invalid_{f}"),
+            None => "invalid_body".to_string(),
+        };
         assert_eq!(
             (r.status, r.code(), r.body["field"].as_str()),
-            (400, Some("invalid_request"), field),
+            (400, Some(code.as_str()), field),
             "{body}"
         );
+        // An unknown argument is the strict extractors' own sentence, naming the field.
+        let needle = if code == "unknown_field" { "`colour` is not a field" } else { needle };
         assert!(
             r.body["message"].as_str().unwrap().contains(needle),
             "{body}: {}",

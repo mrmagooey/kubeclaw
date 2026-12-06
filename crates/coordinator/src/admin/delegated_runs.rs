@@ -35,7 +35,7 @@ use super::agent_run_api::{is_terminal, list_item as run_item, run_view};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::strict::{AdminPath, strict_page, NoParams, StrictPage, StrictQuery};
+use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;

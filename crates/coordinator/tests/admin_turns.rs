@@ -189,7 +189,7 @@ async fn delete_cancels_a_running_turn_a_queued_turn_reports_repeats_and_rejects
     assert_eq!(bad.status(), 400);
     assert_eq!(
         common::admin_error_message(bad).await,
-        "turn id must be a UUID"
+        "`turn_id` is not a valid value"
     );
 
     // The audit line names the operator and the turn.
