@@ -3,8 +3,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
 use kubeclaw_store::identity::{self, RelinkEntry};
@@ -13,27 +12,31 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::error::AdminError;
+use super::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
 use super::escalation;
-use super::pagination::{exactly, AdminQuery, Page, PageQuery};
+use super::pagination::{exactly, Page};
 use super::access::Authed;
-use super::{AdminJson, AdminState};
+use super::{AdminState};
 
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListIdentitiesQuery {
     needs_relink: Option<bool>,
     instance: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListIdentitiesQuery);
 
 /// Every identity link, ordered by `(provider, subject)`. `needs_relink=true|false` and `instance=<id>` are optional
 /// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListIdentitiesQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListIdentitiesQuery>,
 ) -> Result<Json<Page<RelinkEntry>>, AdminError> {
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
     let provider = q.instance.map(|i| format!("channel:{i}"));
     let rows = identity::list_identities(
@@ -57,7 +60,8 @@ pub async fn list_identities_route(
 pub async fn get_identity_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path((provider, subject)): Path<(String, String)>,
+    AdminPath((provider, subject)): AdminPath<(String, String)>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<RelinkEntry>, AdminError> {
     identity::get_identity(&state.pool, &provider, &subject)
         .await
@@ -67,6 +71,7 @@ pub async fn get_identity_route(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ClearRelinkRequest {
     instance: String,
     native_identity: Option<String>,
@@ -76,7 +81,8 @@ pub(crate) struct ClearRelinkRequest {
 pub async fn clear_relink_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(req): AdminJson<ClearRelinkRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(req): StrictJson<ClearRelinkRequest>,
 ) -> Result<Json<Value>, AdminError> {
     let provider = format!("channel:{}", req.instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
@@ -127,7 +133,7 @@ pub async fn clear_relink_route(
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "clearing needs_relink failed");
-        StatusCode::INTERNAL_SERVER_ERROR
+        AdminError::internal()
     })?;
     let via = if req.native_identity.is_some() {
         "admin_one"
@@ -149,7 +155,7 @@ pub async fn clear_relink_route(
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "auditing a needs_relink clear failed");
-        StatusCode::INTERNAL_SERVER_ERROR
+        AdminError::internal()
     })?;
     tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.instance, count = cleared, "admin cleared needs_relink");
     Ok(Json(json!({ "cleared": cleared })))

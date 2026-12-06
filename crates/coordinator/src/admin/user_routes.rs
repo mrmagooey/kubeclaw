@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::rbac::{self, CreateUserOutcome, InvalidUserInput};
@@ -17,12 +17,8 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation;
 use super::access::Authed;
-use super::strict::{NoParams, StrictJson, StrictQuery};
-use super::{AdminJson, AdminState};
-
-fn no_body(status: StatusCode) -> AdminError {
-    AdminError::from(status)
-}
+use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
+use super::{AdminState};
 
 /// The user resource: `user_id` (UUID) + `username` (the item key) + `status` + timestamps.
 #[derive(Serialize)]
@@ -65,12 +61,24 @@ async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, Ad
 pub async fn get_user_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<UserSummary>, AdminError> {
     Ok(Json(load_user(&state, &username).await?))
 }
 
+/// The 400 for a username or password the store refused: the store's text names which one.
+fn invalid_user_input(e: &anyhow::Error) -> AdminError {
+    let text = e.to_string();
+    if text.starts_with("password") {
+        AdminError::bad_request("invalid_password", text).with_field("password")
+    } else {
+        AdminError::bad_request("invalid_username", text).with_field("username")
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateUserRequest {
     username: String,
     password: Option<String>,
@@ -81,7 +89,8 @@ pub(crate) struct CreateUserRequest {
 pub async fn create_user_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<CreateUserRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserSummary>), AdminError> {
     match rbac::create_user_as(&state.pool, &body.username, body.password.as_deref(), Some(principal.0)).await {
         Ok(CreateUserOutcome::Created(_)) => {
@@ -91,19 +100,18 @@ pub async fn create_user_route(
                 Json(load_user(&state, &body.username).await?),
             ))
         }
-        Ok(CreateUserOutcome::UsernameTaken) => Err((
-            StatusCode::CONFLICT,
+        Ok(CreateUserOutcome::UsernameTaken) => Err(AdminError::conflict(
+            "username_taken",
             format!("username {:?} is taken", body.username),
         )
-            .into()),
-        Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
-        }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        .with_field("username")),
+        Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => Err(invalid_user_input(&e)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SetPasswordRequest {
     password: String,
 }
@@ -122,13 +130,14 @@ pub(crate) struct SetPasswordRequest {
 pub async fn set_password_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
-    AdminJson(body): AdminJson<SetPasswordRequest>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<SetPasswordRequest>,
 ) -> Result<Json<UserSummary>, AdminError> {
     let target_id: Option<uuid::Uuid> =
         kubeclaw_store::rbac::user_id_by_username(&state.pool, &username)
             .await
-            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|_| AdminError::internal())?;
     let Some(target_id) = target_id else {
         return Err(AdminError::not_found(format!("no user named `{username}`"))
             .with_field("username")
@@ -139,10 +148,10 @@ pub async fn set_password_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(&state.pool, principal, "user", &username, "set_password", &err).await;
         return Err(AdminError::forbidden_because(
@@ -169,15 +178,13 @@ pub async fn set_password_route(
             if e.downcast_ref::<rbac::AnonymousPrincipalProtected>()
                 .is_some() =>
         {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("anonymous_principal_protected", e.to_string()).with_field("username"))
         }
-        Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
-        }
+        Err(e) if e.downcast_ref::<InvalidUserInput>().is_some() => Err(invalid_user_input(&e)),
         Err(e) if e.downcast_ref::<rbac::ServicePrincipalRefused>().is_some() => {
-            Err((StatusCode::BAD_REQUEST, e.to_string()).into())
+            Err(AdminError::bad_request("service_principal_refused", e.to_string()).with_field("username"))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
@@ -226,7 +233,7 @@ async fn set_user_status_route(
     let target_id: Option<uuid::Uuid> =
         kubeclaw_store::rbac::user_id_by_username(&state.pool, &username)
             .await
-            .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|_| AdminError::internal())?;
     let Some(target_id) = target_id else {
         return Err(AdminError::not_found(format!("no user named `{username}`"))
             .with_field("username")
@@ -263,10 +270,10 @@ async fn set_user_status_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(&state.pool, principal, "user", &username, action_name, &err).await;
         return Err(AdminError::forbidden_because(
@@ -331,16 +338,17 @@ async fn set_user_status_route(
             .with_field("username")
             .into()),
         Err(e) if e.downcast_ref::<rbac::LastActiveAdminLockout>().is_some() => {
-            Err((StatusCode::CONFLICT, e.to_string()).into())
+            Err(AdminError::conflict("last_admin_lockout", e.to_string()).with_field("username"))
         }
-        Err(_) => Err(no_body(StatusCode::INTERNAL_SERVER_ERROR)),
+        Err(_) => Err(AdminError::internal()),
     }
 }
 
 pub async fn disable_user_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Disable).await
 }
@@ -348,7 +356,8 @@ pub async fn disable_user_route(
 pub async fn enable_user_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Enable).await
 }
@@ -356,14 +365,15 @@ pub async fn enable_user_route(
 pub async fn approve_user_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<UserSummary>, AdminError> {
     set_user_status_route(state, principal, username, StatusAction::Approve).await
 }
 
 fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
     tracing::error!(error = ?e, "admin user erase failed");
-    no_body(StatusCode::INTERNAL_SERVER_ERROR)
+    AdminError::internal()
 }
 
 /// `POST /admin/users/:username/erase` (#52, D17-D21): erases the data held for a DISABLED human user and keeps the
@@ -378,7 +388,8 @@ fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
 pub async fn erase_user_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     let row: Option<(uuid::Uuid, String, String)> =
         kubeclaw_store::rbac::user_id_status_kind_by_username(&state.pool, &username)
@@ -410,10 +421,10 @@ pub async fn erase_user_route(
         .policy
         .effective_grants(principal)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     let target_grants = escalation::user_reach(&state, PrincipalId(target))
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|_| AdminError::internal())?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
         escalation::log_refusal(&state.pool, principal, "user", &username, "erase", &err).await;
         return Err(AdminError::forbidden_because(
@@ -511,7 +522,7 @@ pub(crate) struct IntegrationRequest {
 pub async fn set_integration_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(username): Path<String>,
+    AdminPath(username): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<IntegrationRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
