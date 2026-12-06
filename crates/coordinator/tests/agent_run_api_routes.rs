@@ -1756,7 +1756,7 @@ async fn delete_needs_a_terminal_run_erases_it_and_audits() {
         )
         .await
         .status,
-        404
+        204 // the repeat of a delete
     );
     assert_eq!(
         send(

@@ -809,7 +809,7 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     assert_eq!(code, 403);
     // The deny: 200 with the stored row, SSE, metric, audit via admin; the run resumes with the operator text and the tool never runs.
     let (code, v) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/deny"), None).await;
-    assert_eq!((code, v["status"].as_str(), v["resolution"].as_str(), v["user"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")), "{v}");
+    assert_eq!((code, v["status"].as_str(), v["resolution"].as_str(), v["user"]["username"].as_str()), (200, Some("denied"), Some("admin"), Some("alice")), "{v}");
     assert_eq!(events_until(&w.a.deps, events, ApprovalState::Denied).await.id, id);
     assert_eq!(outcome(&w.profile, "denied"), 1);
     let audits = approval_audits(&w.pool).await;
