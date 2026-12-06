@@ -1727,10 +1727,10 @@ enum IdentityAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Clear needs_relink for a whole instance, or one identity with --native-identity (requires admin:users). Fingerprints are kept.
+    /// Clear needs_relink for a whole channel instance (--channel-instance), or one identity with --native-identity (requires admin:users). Fingerprints are kept.
     ClearRelink {
         #[arg(long)]
-        instance: String,
+        channel_instance: String,
         #[arg(long)]
         native_identity: Option<String>,
         #[command(flatten)]
@@ -5477,11 +5477,11 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
             }
             IdentityAction::ClearRelink {
-                instance,
+                channel_instance,
                 native_identity,
                 token: TokenArg { token },
             } => {
-                let mut req = serde_json::json!({ "instance": instance });
+                let mut req = serde_json::json!({ "channel_instance": channel_instance });
                 if let Some(n) = native_identity {
                     req["native_identity"] = n.into();
                 }

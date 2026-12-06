@@ -1462,7 +1462,7 @@ independent: widening one never widens the other.
   (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--channel-instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
-  `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
+  `kubeclaw-admin identity clear-relink --channel-instance <id> [--native-identity <id>]` clears the flag
   (fingerprints are kept). Warning: clear-relink re-trusts the identity, including one whose number or
   device may really have been recycled; clear only after you have confirmed with the user out of band.
   Omitting `--native-identity` clears the whole instance (one audit row, with the count).

@@ -2388,7 +2388,7 @@ async fn identity_list_needs_relink_and_clear_relink_round_trip_through_the_real
             &url,
             "identity",
             "clear-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             &token,

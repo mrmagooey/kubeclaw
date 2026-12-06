@@ -879,7 +879,7 @@ Admin. Unlinks. `204`, and `204` again when it is not linked; `403 escalation_re
 
 ### POST /admin/identities/clear-relink
 
-Admin. Body `{"instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
+Admin. Body `{"channel_instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
 clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one audit row.
 
 ## Registry (tools, capabilities, channel types)

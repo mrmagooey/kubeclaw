@@ -90,7 +90,7 @@ pub async fn get_identity_route(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClearRelinkRequest {
-    instance: String,
+    channel_instance: String,
     native_identity: Option<String>,
 }
 
@@ -101,7 +101,7 @@ pub async fn clear_relink_route(
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(req): StrictJson<ClearRelinkRequest>,
 ) -> Result<Json<Value>, AdminError> {
-    let provider = format!("channel:{}", req.instance);
+    let provider = format!("channel:{}", req.channel_instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
     // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.
     let owners: Vec<uuid::Uuid> = match req.native_identity.as_deref() {
@@ -159,7 +159,7 @@ pub async fn clear_relink_route(
     };
     let reason = format!(
         "needs_relink_cleared;via={via};instance={};count={cleared}",
-        req.instance
+        req.channel_instance
     );
     insert_identity_audit(
         &state.pool,
@@ -174,6 +174,6 @@ pub async fn clear_relink_route(
         tracing::error!(error = %e, "auditing a needs_relink clear failed");
         AdminError::internal()
     })?;
-    tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.instance, count = cleared, "admin cleared needs_relink");
+    tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.channel_instance, count = cleared, "admin cleared needs_relink");
     Ok(Json(json!({ "cleared": cleared })))
 }

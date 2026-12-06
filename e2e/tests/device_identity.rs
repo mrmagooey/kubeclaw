@@ -161,7 +161,7 @@ fn a_key_change_event_makes_the_next_message_anonymous_and_clear_relink_recovers
     }, || "the identity is not in `identity list --needs-relink` yet".to_string())?;
     let after = env.say_full(&aci, &unique("conv-kc-2"), "direct", &call, "fp-1", &unique("m"))?;
     assert!(anonymous_refusal(&after.text), "a flagged identity is anonymous: {after:?}");
-    let cleared = env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
+    let cleared = env.admin_cli(&["identity", "clear-relink", "--channel-instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
     assert!(cleared.contains("cleared: 1"), "{cleared}");
     let recovered = env.say_full(&aci, &unique("conv-kc-3"), "direct", &call, "fp-1", &unique("m"))?;
     assert!(dispatched(&recovered.text), "the fingerprint was kept, so the original key works again: {recovered:?}");
@@ -194,7 +194,7 @@ fn a_queued_message_behind_a_long_turn_ends_coded_when_its_sender_is_flagged() -
     let mine: Vec<_> = replies.iter().filter(|r| r.conversation_ref == conv).collect();
     assert!(mine.iter().any(|r| dispatched(&r.text)), "the RUNNING turn completed: {mine:?}");
     assert!(mine.iter().any(|r| r.error_code.as_deref() == Some("identity_needs_relink")), "the queued one ended coded: {mine:?}");
-    env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
+    env.admin_cli(&["identity", "clear-relink", "--channel-instance", DEVICE_INSTANCE, "--native-identity", &aci])?;
     env.unlink_aci(&aci);
     Ok(())
 }
@@ -219,7 +219,7 @@ fn an_event_flood_is_bounded_and_the_first_drop_is_audited() -> Result<()> {
     assert!(flagged > 0, "control: events inside the budget were applied: flagged {flagged}");
     assert!(flagged < 40 || dropped_after > dropped_before, "events past the budget were dropped: flagged {flagged}");
     assert!(dropped_after > dropped_before, "the first drop of the window is audited as event_rate_limited");
-    env.admin_cli(&["identity", "clear-relink", "--instance", DEVICE_INSTANCE])?;
+    env.admin_cli(&["identity", "clear-relink", "--channel-instance", DEVICE_INSTANCE])?;
     for a in &acis { env.unlink_aci(a); }
     Ok(())
 }

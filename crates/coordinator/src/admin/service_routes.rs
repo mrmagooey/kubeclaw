@@ -64,7 +64,7 @@ pub(crate) struct ServiceView {
     position: serde_json::Value,
     shared_secret: Option<String>,
     status: &'static str,
-    origin_instance: Option<String>,
+    origin_channel_instance: Option<String>,
     origin_conversation: Option<String>,
     /// The user that created it (`admin:<uuid>`, `user:<uuid>` in the store); `null` when the creator is not a user.
     created_by: serde_json::Value,
@@ -108,7 +108,7 @@ async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceVie
             path_prefix: r.path_prefix,
             position: r.position,
             shared_secret: r.shared_secret,
-            origin_instance: r.origin_instance,
+            origin_channel_instance: r.origin_instance,
             origin_conversation: r.origin_conversation,
             created_by: users.actor(Some(&r.created_by)),
         })
@@ -197,7 +197,7 @@ pub async fn create_service_route(
         position: serde_json::to_value(&position).map_err(|_| internal())?,
         shared_secret: body.secret.clone(),
         status: ServiceStatus::Active,
-        origin_instance: None,
+        origin_channel_instance: None,
         origin_conversation: None,
         created_by: format!("admin:{}", principal.0),
     };

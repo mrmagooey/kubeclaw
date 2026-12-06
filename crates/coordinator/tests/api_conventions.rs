@@ -215,7 +215,7 @@ fn session_and_users() -> Vec<R> {
             .b(r#"{"provider":"channel:zz","subject":"s","username":"alice"}"#),
         r("GET", "/admin/identities/:provider/:subject", Root, Item),
         r("DELETE", "/admin/identities/:provider/:subject", Root, Item),
-        r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"instance":"zz"}"#),
+        r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"channel_instance":"zz"}"#),
         r("GET", "/admin/access-grants", Root, LIST)
             .collection()
             .a(),
