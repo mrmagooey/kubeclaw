@@ -438,7 +438,10 @@ fn check_length(value: &str, field: &'static str) -> Result<(), AdminError> {
     if value.len() > rbac::MAX_PASSWORD_BYTES {
         return Err(AdminError::bad_request(
             "invalid_password",
-            format!("the password must be at most {} bytes", rbac::MAX_PASSWORD_BYTES),
+            format!(
+                "the password must be at most {} bytes",
+                rbac::MAX_PASSWORD_BYTES
+            ),
         )
         .with_field(field));
     }
@@ -490,8 +493,14 @@ async fn password_route(
         .with_field("new_password")
         .into_response();
     }
-    let changed =
-        rbac::change_own_password(&state.pool, &username, &body.new_password, me.0, &stored_hash).await;
+    let changed = rbac::change_own_password(
+        &state.pool,
+        &username,
+        &body.new_password,
+        me.0,
+        &stored_hash,
+    )
+    .await;
     match changed {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => AdminError::conflict(

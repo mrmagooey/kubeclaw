@@ -3716,13 +3716,10 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
         conf.contains("location = /v1/session {\n            if ($request_method != GET) {\n                return 404;"),
         "`/v1/session` is GET only:\n{conf}"
     );
-    for denied in ["/admin"] {
-        assert!(
-            !conf.contains(&format!("location ^~ {denied}"))
-                && !conf.contains(&format!("location {denied}")),
-            "{denied} must not be routed"
-        );
-    }
+    assert!(
+        !conf.contains("location ^~ /admin") && !conf.contains("location /admin"),
+        "/admin must not be routed"
+    );
     assert!(
         conf.contains("%2e") && conf.contains("return 404;"),
         "encoded and dot-segment paths are refused"
