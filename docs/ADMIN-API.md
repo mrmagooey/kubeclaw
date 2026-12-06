@@ -402,7 +402,9 @@ The `file` backend cannot hold managed secrets or services. A malformed value is
 No grant. Body, local user: `{"type": "local", "username": "...", "password": "..."}`; OIDC (needs the admin OIDC
 verifier configured): `{"type": "oidc", "id_token": "..."}`. Response `201 {"token": "<bearer>", "session": {...}}`, where `session` is the object of [`GET /v1/session`](#get-v1session) for the new session. Any credentials
 failure (unknown user, wrong password, a rejected `id_token`) is a `401` with no body at all, so an unknown user and a
-wrong password cannot be told apart.
+wrong password cannot be told apart. A password longer than 1024 bytes is simply a failed login (the same bodiless `401`, counted by the limiter; the password check still runs against a dummy hash, so the timing does not change).
+
+If the credentials are valid but the `session` object cannot be built (the user's grants or user row cannot be read), the login still succeeds: `201 {"token": "...", "session": null}`, and the coordinator logs the error. The client then calls `GET /v1/session`, which answers `500 internal_error` while the cause lasts. An operator must still be able to log in to repair a broken grant row.
 
 When admin OIDC login is not enabled on the coordinator (`KUBECLAW_ADMIN_OIDC_AUDIENCE` is not set), a `type: oidc`
 body is answered `501` with code `admin_oidc_disabled`, which is not a credentials failure:
@@ -429,8 +431,8 @@ capped at 15 minutes. A successful login clears the username's counter; the peer
 ### DELETE /v1/session
 
 No grant (any valid session token). No body. Revokes the bearer session token at once: `204`, and the same token is
-then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`, so logging out is not repeatable with the same token. An API key is not a session:
-`400 not_a_session` (revoke a key with `DELETE /v1/api-keys/:id`). `kubeclaw-admin logout`.
+then a `401` everywhere. A missing, unknown or already-revoked token is `401 unauthorized`, so logging out is not repeatable with the same token. This is the stated exception to the rule that a repeated `DELETE` is `204`: the credential that would authenticate the repeat is gone. An API key is not a session:
+`403 session_required` (revoke a key with `DELETE /v1/api-keys/:id`). `kubeclaw-admin logout`.
 
 ### GET /v1/session
 
@@ -439,7 +441,7 @@ No grant. Any session or API key, including a tool-call key (the one route besid
 ```json
 {
   "user": {"id": "<uuid>", "username": "alice", "integration": false},
-  "credential": {"kind": "session", "created_at": "2026-12-06T09:30:00.123Z"},
+  "credential": {"kind": "session", "id": null, "name": null, "approvals": null, "tools": null, "created_at": "2026-12-06T09:30:00.123Z"},
   "expires_at": "2026-12-06T10:30:00.123Z",
   "permissions": [{"resource": "tool:echo", "verb": "invoke"}],
   "is_operator": false,
@@ -448,9 +450,10 @@ No grant. Any session or API key, including a tool-call key (the one route besid
 }
 ```
 
-- `credential.kind` is `session` or `api_key`. A key adds `id`, `name`, `approvals` (boolean) and `tools` (the tool scope of a tool-call key, `null` for an ordinary key); `created_at` is the session's issue time or the key's creation time.
+- `credential` always has the same keys. `kind` is `session` or `api_key`; `created_at` is the session's issue time or the key's creation time; `id`, `name`, `approvals` (boolean) and `tools` (the tool scope of a tool-call key, `null` for an ordinary key) are the key's own and `null` for a session.
+- A tool-scoped key gets a restricted view: `permissions` and `is_operator` are omitted (the key reaches only `/v1/tool-calls*` and this route). Every other credential, sessions and plain and approvals keys included, gets the full object.
 - `expires_at` is the instant the credential stops working: the fixed end of the session (one hour after login), or the key's expiry, `null` for a key that never expires.
-- `permissions` are the caller's EFFECTIVE grants as the policy engine computes them for the admin listener: the user's own and their groups', with no channel ceiling (an admin call has no channel). Sorted by resource, then verb, each once. An API key authenticates with exactly its user's grants. `is_operator` is true when the caller holds any grant on an `admin:*` resource.
+- `permissions` are the caller's EFFECTIVE grants as the policy engine computes them for the admin listener: the user's own and their groups', with no channel ceiling (an admin call has no channel). Sorted by resource, then verb, each once: the user's grants BEFORE any channel ceiling, and resources may be wildcards (`tool:*`). A key calling `/v1/agent-runs` or `/v1/tool-calls` is further limited by the API channel's ceiling role and by the key's own `approvals` and `tools`, so the list is what the user holds, not what every route will allow that key. An API key authenticates with exactly its user's grants. `is_operator` is true when the caller holds any grant on an `admin:*` resource.
 - `features` are the optional subsystems a client would otherwise find out by a `404` or `403`: `agent_run_api` (`KUBECLAW_AGENT_RUN_API`; while false a run start is `404 agent_run_api_disabled`), `tool_call_api` (always on), `activity` (`KUBECLAW_ACTIVITY`; while false `/v1/activity/*` is `404 activity_disabled`), `delegated_access` (always on), `local_login` (always on) and `oidc_login` (admin OIDC is configured: `KUBECLAW_ADMIN_OIDC_AUDIENCE`). A client ignores keys it does not know. Reading it is not an authorization decision and writes no audit row.
 - `version` is the coordinator's version.
 
@@ -458,13 +461,15 @@ No grant. Any session or API key, including a tool-call key (the one route besid
 
 ### POST /v1/password
 
-Changes the caller's own password (O11). Login session only: an API key is `403 session_required` (checked before the body). Body `{"current_password": "...", "new_password": "..."}` (an unknown field is `400 unknown_field`). Checks, in order: `409 no_local_password` for an account that has no local password (it signs in with OIDC, a service principal, the anonymous principal); the current password, under the same throttle as failed logins for that user and address (a wrong one is `403 wrong_password` and counts as a failed login, so the route cannot be used to guess the password; after five in a row the answer is `429 login_throttled` with `Retry-After`, before any password check, and a login is throttled too); the operator's password rules (`400 invalid_password`, field `password`: at least 12 characters); then the change. `204`.
+Changes the caller's own password (O11). Login session only: an API key is `403 session_required` (checked before the body). Body `{"current_password": "...", "new_password": "..."}` (an unknown field is `400 unknown_field`). Checks, in order: `409 no_local_password` for an account that has no local password (it signs in with OIDC, a service principal, the anonymous principal); the current password, under the same throttle as failed logins for that user and address (a wrong one is `403 wrong_password` and counts as a failed login, so the route cannot be used to guess the password; after five in a row the answer is `429 login_throttled` with `Retry-After`, before any password check, and a login is throttled too); the operator's password rules (`400 invalid_password`, field `new_password`: at least 12 characters), and a new password equal to the current one is `400 password_unchanged` (field `new_password`); then the change. Either password longer than 1024 bytes is `400 invalid_password` with its field (`current_password` or `new_password`) before any hashing. The change is a compare-and-swap on the stored hash the current password was verified against: if the password was changed meanwhile (another request of the user, or an operator reset) nothing is written and the answer is `409 password_changed`; log in again and retry. `204`.
+
+A wrong current password counts as a failed login for that username and source address, so a stolen session can lock the user out of login for the limiter's window (as an unauthenticated attacker already can by guessing); a correct one resets the counter.
 
 **Every session of the user ends, the caller's own included** (the password change stamps the user: a token issued before it is refused), so the client logs in again with the new password. API keys are kept. One audit row: principal the user, verb `admin`, resource `user:<username>`, reason `changed own password`; a wrong current password writes a deny row with reason `wrong current password`. Never a password. `kubeclaw-admin password change` reads the current password and the new one from stdin, one per line.
 
 ### GET /v1/audit
 
-No grant. Session or API key (a tool-call key is `403 key_scope`). The caller's own `authz_audit` rows (principal = the caller), newest first: `{"items": [...], "next_cursor": ...}` with the item shape of [`GET /v1/delegated/audit`](#get-v1delegatedaudit) (`user` is the caller's reference). Query: `verdict` (`allow`|`deny`), `resource` (exact), `since` (inclusive) and `until` (exclusive) as RFC 3339, `limit`, `cursor`; an unknown parameter is `400 unknown_parameter` (so there is no `user` filter). Rows of other users and rows with no principal never appear. Reading one's own audit writes no row. `kubeclaw-admin audit mine`.
+No grant. Session or API key (a tool-call key is `403 key_scope`). The caller's own `authz_audit` rows (principal = the caller), newest first: `{"items": [...], "next_cursor": ...}` with the item shape of [`GET /v1/delegated/audit`](#get-v1delegatedaudit) (`user` is the caller's reference). Query: `verdict` (`allow`|`deny`), `resource` (exact), `since` (inclusive) and `until` (exclusive) as RFC 3339, `limit`, `cursor`; an unknown parameter is `400 unknown_parameter` (so there is no `user` filter). Rows of other users and rows with no principal never appear. Rows written ABOUT the caller by others are shown: a delegate's decision or read (`via: delegate:<uuid>`) and an operator's action on the account; that is intended. Reading one's own audit writes no row. `kubeclaw-admin audit mine`.
 
 ### GET /healthz
 

@@ -8,7 +8,7 @@
 //!
 //! Deliberately does not import `kubeclaw_coordinator::auth::Credentials`:
 //! that type is the server's internal wire format, `Deserialize`-only, and
-//! a client has no business coupling to it. The `/authenticate` request
+//! a client has no business coupling to it. The `POST /v1/session` request
 //! body is built here with a `serde_json::json!` literal instead -- if the
 //! two ever need to differ, one literal breaking is cheaper than a shared
 //! type forcing both sides to agree forever.
@@ -2189,7 +2189,7 @@ impl Args for TokenArg {
 }
 
 /// Joins `base` and `path`, collapsing exactly one trailing slash on `base`
-/// so `.../` + `/authenticate` never produces a double slash.
+/// so `.../` + `/v1/session` never produces a double slash.
 fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.strip_suffix('/').unwrap_or(base), path)
 }
@@ -2520,7 +2520,7 @@ fn render_manifest_json(body: &serde_json::Value) -> String {
     serde_json::to_string_pretty(body).unwrap_or_else(|_| body.to_string())
 }
 
-/// The `POST /authenticate` body for a local account. A function, not an
+/// The `POST /v1/session` body for a local account. A function, not an
 /// inline `json!` in `main`, so the exact wire shape is pinned by a test --
 /// this literal has to agree with `crates/coordinator/src/auth/mod.rs`'s
 /// `Credentials` enum (`#[serde(tag = "type", rename_all = "snake_case")]`)
@@ -2533,7 +2533,7 @@ fn local_credentials(username: &str, password: &str) -> serde_json::Value {
     })
 }
 
-/// The `POST /authenticate` body for an OIDC ID token. Same reasoning as
+/// The `POST /v1/session` body for an OIDC ID token. Same reasoning as
 /// `local_credentials` above.
 fn oidc_credentials(id_token: &str) -> serde_json::Value {
     serde_json::json!({

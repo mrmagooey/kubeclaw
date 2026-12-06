@@ -102,7 +102,7 @@ mod user_routes;
 pub(crate) mod validation;
 pub use validation::AgentLimits;
 
-/// How long a bearer token issued by `POST /authenticate` stays valid.
+/// How long a bearer token issued by `POST /v1/session` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 
 struct Session {
@@ -144,7 +144,7 @@ struct Issued {
 ///
 /// ponytail: tokens live only in this process's memory (lost on restart,
 /// invisible to a second coordinator replica). Expired entries are swept on
-/// every `issue` (and skipped on lookup); `revoke` backs `POST /admin/logout`.
+/// every `issue` (and skipped on lookup); `revoke` backs `DELETE /v1/session`.
 /// Fine for a single-process install with a read-mostly, low-traffic admin
 /// surface; upgrade path if
 /// the coordinator ever runs more than one replica or needs sessions to
@@ -166,7 +166,7 @@ struct SessionStore {
 impl SessionStore {
     /// (fix round 3) Takes `issued_at` from Postgres's own `now()` rather
     /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
-    /// comment for why. One extra query per login only: `/authenticate` is
+    /// comment for why. One extra query per login only: `POST /v1/session` is
     /// a rare, human-driven operation, never the hot per-request lookup
     /// path (`authenticated_principal_with_kind`, which does its own separate query
     /// already and does not go through this function at all). Fails
@@ -254,7 +254,7 @@ pub struct AdminState {
     /// process): `GET/DELETE /admin/turns` read and cancel through it.
     pub turns: Arc<crate::turn::control::TurnControl>,
     sessions: SessionStore,
-    /// Brute-force limiter for `/authenticate` (per username and per source IP).
+    /// Brute-force limiter for `POST /v1/session` and the current-password check of `POST /v1/password` (per username and per source IP).
     login_limiter: login_limiter::LoginLimiter,
     /// F1 follow-up (att-f1-brief.md): whole-request timeout, see
     /// `DEFAULT_REQUEST_TIMEOUT`'s doc comment. A state field (not a

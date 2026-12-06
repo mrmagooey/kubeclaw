@@ -23,7 +23,7 @@ use super::{
 /// What a route requires of the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// No credential (`POST /authenticate` only).
+    /// No credential (`POST /v1/session` only).
     Public,
     /// Any valid credential. The string names the rule the handler enforces itself, if any.
     Authenticated {

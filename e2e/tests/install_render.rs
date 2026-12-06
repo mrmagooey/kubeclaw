@@ -3702,7 +3702,8 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
             "= /v1/agent-runs",
             "^~ /v1/agent-runs/",
             "= /v1/approvals",
-            "^~ /v1/approvals/"
+            "^~ /v1/approvals/",
+            "= /v1/session"
         ],
         "exact and slash-prefix locations only, so /v1/agent-runsX is a 404: {conf}"
     );
@@ -3710,7 +3711,12 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
         default_denies,
         "the `location /` block must be a default deny:\n{conf}"
     );
-    for denied in ["/admin", "/v1/session"] {
+    // `/v1/session` is forwarded for GET only (discovery); login and logout stay a 404.
+    assert!(
+        conf.contains("location = /v1/session {\n            if ($request_method != GET) {\n                return 404;"),
+        "`/v1/session` is GET only:\n{conf}"
+    );
+    for denied in ["/admin"] {
         assert!(
             !conf.contains(&format!("location ^~ {denied}"))
                 && !conf.contains(&format!("location {denied}")),
