@@ -693,8 +693,8 @@ async fn item_routes_validate_the_path_and_delete_removes() {
     assert_eq!(get(&w, path).await.0, 404);
     assert_eq!(
         delete(&w, path).await.0,
-        404,
-        "a second delete finds nothing"
+        204,
+        "the repeat of a delete is 204"
     );
     let logs = String::from_utf8(common::shared_log_buf().lock().unwrap().clone()).unwrap();
     assert!(logs.contains("admin usage budget removed"), "{logs}");

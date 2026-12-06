@@ -603,7 +603,7 @@ async fn mint_is_refused_for_a_workload_capability_and_unchanged_for_a_legacy_on
         )
         .await
         .0,
-        200
+        201
     );
     assert_eq!(e.epoch("docs_index").await, Some(1));
     assert_eq!(
