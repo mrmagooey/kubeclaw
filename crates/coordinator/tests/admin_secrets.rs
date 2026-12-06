@@ -164,7 +164,7 @@ async fn put_list_delete_round_trips_and_never_returns_the_value() {
         ),
         "a PUT returns the stored resource (the same metadata a GET returns)"
     );
-    assert!(body["updated_by"].is_string());
+    assert!(body["updated_by"]["username"].is_string());
     let fetched = w.get("acme-key").await;
     assert_eq!(fetched.status(), 200);
     let fetched: Value = fetched.json().await.unwrap();
@@ -737,7 +737,7 @@ impl World {
 async fn mixed_world() -> World {
     let w = world().await;
     assert_eq!(w.put("alpha", "v").await.status(), 201);
-    assert_eq!(w.put("beta", "v").await.status(), 200);
+    assert_eq!(w.put("beta", "v").await.status(), 201);
     for name in ["owner-one", "owner-two"] {
         let uid = insert_local_user(&w.pool, name, PW).await;
         sqlx::query(

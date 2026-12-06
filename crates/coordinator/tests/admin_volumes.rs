@@ -688,8 +688,8 @@ async fn instances_list_and_operator_erase() {
         f.delete(&format!("/admin/volumes/notes/instances/{b}"))
             .await
             .0,
-        404,
-        "wrong class"
+        204,
+        "wrong class: no such instance under that class, so the delete is the repeat of a delete (nothing is touched)"
     );
     assert_eq!(
         f.delete(&format!(
@@ -698,7 +698,7 @@ async fn instances_list_and_operator_erase() {
         ))
         .await
         .0,
-        404
+        204
     );
     assert_eq!(
         f.delete("/admin/volumes/scratch/instances/not-a-uuid")

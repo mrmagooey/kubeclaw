@@ -260,5 +260,5 @@ async fn delete_cancels_idempotently_audits_the_operator_and_hides_from_the_defa
         .await
         .unwrap();
     assert_eq!(all["items"][0]["status"], "cancelled");
-    assert_eq!(all["items"][0]["cancelled_by"], format!("admin:{}", root.0));
+    assert_eq!(all["items"][0]["cancelled_by"]["id"], root.0.to_string());
 }

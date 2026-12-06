@@ -564,7 +564,7 @@ async fn list_filters_by_owner_operator_and_status() {
     assert_eq!(names(&w.list("?status=pending").await), ["a2"]);
     assert_eq!(names(&w.list("?user=alice&status=active").await), ["a1"]);
     let listed = w.list("?user=alice").await;
-    assert_eq!(listed[0]["username"], "alice");
+    assert_eq!(listed[0]["user"]["username"], "alice");
     for bad in [
         "?status=bogus",
         "?user=nobody-here",
@@ -889,7 +889,7 @@ async fn a_service_appearing_during_the_secret_delete_gets_a_distinct_409_saying
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     let r = http
         .delete(format!("http://{addr}/admin/secrets/k"))
         .bearer_auth(&token)

@@ -177,7 +177,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
     let (_, v) = get("/admin/tasks?user=bob".into()).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["id"], b1.id.0.to_string());
-    assert_eq!(v["items"][0]["username"], "bob");
+    assert_eq!(v["items"][0]["user"]["username"], "bob");
     let (_, v) = get("/admin/tasks?status=completed".into()).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["result_preview"], "the result");
