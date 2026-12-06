@@ -194,7 +194,8 @@ async fn put_list_delete_round_trips_and_never_returns_the_value() {
         "the backend value is deleted"
     );
     assert_eq!(w.meta_rows().await, 0);
-    assert_eq!(w.delete("acme-key").await.status(), 404);
+    // The repeat of a delete is 204.
+    assert_eq!(w.delete("acme-key").await.status(), 204);
 }
 
 #[tokio::test]
@@ -784,7 +785,7 @@ async fn kind_filter_returns_only_that_kind_and_absent_is_the_unchanged_mixed_li
         kinds(per_user["items"].as_array().unwrap()),
         ["per_user", "per_user"]
     );
-    assert!(per_user["items"][0]["count"] == 1 && per_user["items"][0]["user_id"].is_string());
+    assert!(per_user["items"][0]["count"] == 1 && per_user["items"][0]["user"]["id"].is_string());
 }
 
 #[tokio::test]

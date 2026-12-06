@@ -726,11 +726,8 @@ async fn instances_list_and_operator_erase() {
 
     // all of them
     let (s, v) = f.delete("/admin/volumes/scratch/instances").await;
-    assert_eq!(
-        (s, v["erasing"].as_u64()),
-        (200, Some(1)),
-        "only the busy one was still live: {v}"
-    );
+    // 204: the count of the old answer is read from the instances that now erase.
+    assert_eq!((s, v), (204, serde_json::Value::Null));
     assert_eq!(
         state_of(b).await,
         ("erasing".to_string(), Some("operator".to_string()))
