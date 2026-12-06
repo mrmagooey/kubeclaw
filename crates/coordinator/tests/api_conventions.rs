@@ -212,7 +212,9 @@ fn session_and_users() -> Vec<R> {
         r("GET", "/admin/identities/:provider/:subject", Root, Item),
         r("DELETE", "/admin/identities/:provider/:subject", Root, Item),
         r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"instance":"zz"}"#),
-        r("GET", "/admin/access-grants", Root, LIST).collection().a(),
+        r("GET", "/admin/access-grants", Root, LIST)
+            .collection()
+            .a(),
         r("POST", "/admin/access-grants", Root, Item)
             .b(GRANT_BODY)
             .a(),
@@ -269,7 +271,8 @@ fn roles_registry_services() -> Vec<R> {
             "/admin/registry/capabilities/:name/tools",
             Root,
             Report,
-        ).report(),
+        )
+        .report(),
         r(
             "POST",
             "/admin/registry/capabilities/:name/service-token",
@@ -415,17 +418,26 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("POST", "/v1/tool-calls/:id/cancel", Alice, Item),
         r("DELETE", "/v1/tool-calls/:id", Alice, Item),
         r("GET", "/v1/delegated/users", Bob, LIST).collection().a(),
-        r("GET", "/v1/delegated/usage", Bob, Report).report()
+        r("GET", "/v1/delegated/usage", Bob, Report)
+            .report()
             .q("user=alice")
             .a(),
-        r("GET", "/v1/delegated/approvals", Bob, LIST).collection().a(),
+        r("GET", "/v1/delegated/approvals", Bob, LIST)
+            .collection()
+            .a(),
         r("GET", "/v1/delegated/approvals/:id", Bob, Item).a(),
         r("POST", "/v1/delegated/approvals/:id/decision", Bob, Item)
             .b(DECISION_BODY)
             .a(),
-        r("GET", "/v1/delegated/approvals/events", Bob, Stream).stream().a(),
-        r("GET", "/v1/delegated/activity/turns", Bob, LIST).collection().a(),
-        r("GET", "/v1/delegated/activity/events", Bob, Stream).stream().a(),
+        r("GET", "/v1/delegated/approvals/events", Bob, Stream)
+            .stream()
+            .a(),
+        r("GET", "/v1/delegated/activity/turns", Bob, LIST)
+            .collection()
+            .a(),
+        r("GET", "/v1/delegated/activity/events", Bob, Stream)
+            .stream()
+            .a(),
         r("GET", "/v1/delegated/runs", Bob, LIST).collection().a(),
         r("GET", "/v1/delegated/runs/:id", Bob, Item).a(),
         r("GET", "/v1/delegated/audit", Bob, GROW).collection().a(),
@@ -598,7 +610,8 @@ impl World {
             check_error(&v, status, retry_after.is_some(), &ctx);
         }
         let instants = check_timestamps(&v, &ctx);
-        self.instants.fetch_add(instants, std::sync::atomic::Ordering::Relaxed);
+        self.instants
+            .fetch_add(instants, std::sync::atomic::Ordering::Relaxed);
         if route.cycle_a {
             check_user_refs(&v, &ctx);
         }
@@ -1468,7 +1481,10 @@ fn identities(v: &Value) -> Vec<String> {
 async fn every_collection_pages_by_cursor_and_a_limit_one_walk_reaches_every_row() {
     let (w, _held) = world_seeded().await;
     let mut lists = 0;
-    for route in converted().into_iter().filter(|r| r.shape == Shape::Collection) {
+    for route in converted()
+        .into_iter()
+        .filter(|r| r.shape == Shape::Collection)
+    {
         let Kind::List { stable } = route.kind else {
             panic!("{} {}: a collection is a List", route.method, route.path);
         };
@@ -1865,7 +1881,11 @@ fn every_get_route_without_a_path_parameter_is_marked_collection_report_single_o
             }
             Shape::Stream => assert_eq!(r.kind, Kind::Stream, "{}", r.path),
             Shape::Report | Shape::Single | Shape::Unmarked => {
-                assert!(!matches!(r.kind, Kind::List { .. }), "{}: a list is a collection()", r.path)
+                assert!(
+                    !matches!(r.kind, Kind::List { .. }),
+                    "{}: a list is a collection()",
+                    r.path
+                )
             }
         }
     }
@@ -1879,7 +1899,10 @@ fn instant_key(k: &str) -> bool {
 
 /// Instants that no seeded row of their collection can carry, with the reason.
 const NEVER_SET: &[(&str, &str)] = &[
-    ("/admin/users", "status_changed_at is always set; `created_at` is null only for pre-migration rows"),
+    (
+        "/admin/users",
+        "status_changed_at is always set; `created_at` is null only for pre-migration rows",
+    ),
     ("/v1/delegated/audit", "rows carry only `created_at`"),
 ];
 
@@ -1891,14 +1914,23 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
     let (w, _held) = world_seeded().await;
     let routes = converted();
     let mut unset = Vec::new();
-    for route in routes.iter().filter(|r| r.method == "GET" && r.kind != Kind::Stream) {
+    for route in routes
+        .iter()
+        .filter(|r| r.method == "GET" && r.kind != Kind::Stream)
+    {
         let (status, v) = w.valid(route, SOME_ID, route.query).await;
         if route.shape == Shape::Collection {
             assert_eq!(status, 200, "{}: {v}", route.path);
             let items = v["items"].as_array().unwrap();
             let mut keys = std::collections::BTreeSet::new();
             for i in items {
-                keys.extend(i.as_object().unwrap().keys().filter(|k| instant_key(k)).cloned());
+                keys.extend(
+                    i.as_object()
+                        .unwrap()
+                        .keys()
+                        .filter(|k| instant_key(k))
+                        .cloned(),
+                );
             }
             for k in keys {
                 let set = items.iter().any(|i| i[&k].is_string());
@@ -1915,23 +1947,27 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
     }
     let seen = w.instants.load(std::sync::atomic::Ordering::Relaxed);
     assert!(seen >= 300, "only {seen} instants were looked at");
-    assert!(unset.is_empty(), "optional instants no seeded row sets (the check never saw them): {unset:?}");
+    assert!(
+        unset.is_empty(),
+        "optional instants no seeded row sets (the check never saw them): {unset:?}"
+    );
 }
 
 /// The frames of an event stream read for a moment: `(event, data)` pairs.
 async fn sse_frames(w: &World, path: &str, token: &str) -> Vec<(String, Value)> {
-    let mut resp = w
-        .aw
-        .w
-        .http
-        .get(format!("{}{path}", w.base))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap();
+    let mut resp =
+        w.aw.w
+            .http
+            .get(format!("{}{path}", w.base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
     assert_eq!(resp.status(), 200, "{path}");
     let (mut text, mut frames) = (String::new(), Vec::new());
-    while let Ok(Ok(Some(chunk))) = tokio::time::timeout(std::time::Duration::from_millis(1500), resp.chunk()).await {
+    while let Ok(Ok(Some(chunk))) =
+        tokio::time::timeout(std::time::Duration::from_millis(1500), resp.chunk()).await
+    {
         text.push_str(&String::from_utf8_lossy(&chunk));
     }
     for block in text.split("\n\n") {
@@ -1954,7 +1990,10 @@ async fn sse_frames(w: &World, path: &str, token: &str) -> Vec<(String, Value)> 
 #[tokio::test]
 async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
     let (w, _held) = world_seeded().await;
-    let (alice, bob) = (w.token(Who::Alice).to_string(), w.token(Who::Bob).to_string());
+    let (alice, bob) = (
+        w.token(Who::Alice).to_string(),
+        w.token(Who::Bob).to_string(),
+    );
     for (path, token) in [
         ("/v1/approvals/events", &alice),
         ("/v1/activity/events", &alice),
@@ -1964,24 +2003,34 @@ async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
         let frames = sse_frames(&w, path, token).await;
         assert!(!frames.is_empty(), "{path}: no frame within the wait");
         let seen: usize = frames.iter().map(|(_, d)| check_timestamps(d, path)).sum();
-        assert!(seen >= 1, "{path}: the frames held no instant ({} frames)", frames.len());
+        assert!(
+            seen >= 1,
+            "{path}: the frames held no instant ({} frames)",
+            frames.len()
+        );
     }
     // The NDJSON export: one JSON object per line, each row's `created_at` canonical.
-    let resp = w
-        .aw
-        .w
-        .http
-        .get(format!("{}/admin/audit/authz/export", w.base))
-        .bearer_auth(w.token(Who::Root))
-        .send()
-        .await
-        .unwrap();
+    let resp =
+        w.aw.w
+            .http
+            .get(format!("{}/admin/audit/authz/export", w.base))
+            .bearer_auth(w.token(Who::Root))
+            .send()
+            .await
+            .unwrap();
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
-    let rows: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).expect("a JSON line")).collect();
+    let rows: Vec<Value> = body
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a JSON line"))
+        .collect();
     assert!(rows.len() >= 3, "{} rows", rows.len());
     let seen: usize = rows.iter().map(|r| check_timestamps(r, "export")).sum();
-    assert_eq!(seen, rows.len(), "every export row has exactly its `created_at`");
+    assert_eq!(
+        seen,
+        rows.len(),
+        "every export row has exactly its `created_at`"
+    );
 }
 
 /// Convention 7: the old filter names are gone everywhere (`unknown_parameter`, naming the parameter), and an unknown `user` is
@@ -1990,9 +2039,25 @@ async fn sse_frames_and_the_ndjson_export_carry_canonical_instants() {
 async fn the_filter_vocabulary_is_one_and_an_unknown_user_is_404_on_every_route_that_takes_one() {
     let (w, _held) = world_seeded().await;
     let mut taking_user = Vec::new();
-    for route in converted().iter().filter(|r| r.method == "GET" && !r.public) {
-        for old in ["principal", "owner", "instance", "state", "from", "to", "created_after", "username"] {
-            let q = if route.query.is_empty() { format!("{old}=alice") } else { format!("{}&{old}=alice", route.query) };
+    for route in converted()
+        .iter()
+        .filter(|r| r.method == "GET" && !r.public)
+    {
+        for old in [
+            "principal",
+            "owner",
+            "instance",
+            "state",
+            "from",
+            "to",
+            "created_after",
+            "username",
+        ] {
+            let q = if route.query.is_empty() {
+                format!("{old}=alice")
+            } else {
+                format!("{}&{old}=alice", route.query)
+            };
             let (status, v) = w.valid(route, SOME_ID, &q).await;
             assert_eq!(
                 (status, code_of(&v)),
@@ -2041,7 +2106,10 @@ async fn the_filter_vocabulary_is_one_and_an_unknown_user_is_404_on_every_route_
         "/v1/delegated/runs",
     ] {
         if expected != "/admin/users/:username/api-keys" {
-            assert!(taking_user.contains(&expected), "{expected} takes `user`: {taking_user:?}");
+            assert!(
+                taking_user.contains(&expected),
+                "{expected} takes `user`: {taking_user:?}"
+            );
         }
     }
 }

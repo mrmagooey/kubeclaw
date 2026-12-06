@@ -31,8 +31,6 @@ use crate::activity::{EntryMeta, PublishedItem, Replay, StoredEvent};
 pub const MAX_STREAMS: usize = 64;
 /// Event streams open at once for one principal.
 pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
-/// The most entries one list answers with.
-
 /// A login session (never an API key); the handlers scope every answer to the caller's own activity.
 const ACTIVITY: Access = Access::Authenticated {
     handler_enforced: Some("own activity only"),

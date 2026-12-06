@@ -348,7 +348,10 @@ async fn put_creates_updates_and_logs_and_names_the_subject() {
             (json!(5000), json!(0), json!(0))
         );
         assert!(
-            v["resets_at"].as_str().unwrap().ends_with("-01T00:00:00.000Z"),
+            v["resets_at"]
+                .as_str()
+                .unwrap()
+                .ends_with("-01T00:00:00.000Z"),
             "{v}"
         );
         let (s, v) = put(&w, tokens_put(subject.clone(), "month", 7000)).await;
@@ -717,7 +720,11 @@ async fn the_report_groups_filters_and_validates() {
     let (s, v) = get(&w, &q("")).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(
-        (v["from_date"].clone(), v["to_date"].clone(), v["group_by"].clone()),
+        (
+            v["from_date"].clone(),
+            v["to_date"].clone(),
+            v["group_by"].clone()
+        ),
         (json!(from), json!(today.to_string()), json!("user"))
     );
     let r = rows_by_key(&v);

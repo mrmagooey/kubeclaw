@@ -346,7 +346,10 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // The one exception (cycle C): a tool-scoped key may read its own restricted session view (`GET /v1/session`, what `whoami` calls).
     let (ok, who, err) = cli(&narrow_key, &["whoami"])?;
     ensure!(ok, "the narrow key reads its session view: {err}");
-    ensure!(!who.contains("kcak_"), "the view never carries a key: {who}");
+    ensure!(
+        !who.contains("kcak_"),
+        "the view never carries a key: {who}"
+    );
     for tool in [GATED, UNGRANTED, "no_such_tool"] {
         let (ok, _, err) = cli(&narrow_key, &["tool-call", "start", "--tool", tool])?;
         ensure!(

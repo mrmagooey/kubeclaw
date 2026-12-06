@@ -22,7 +22,9 @@ pub(crate) fn value(t: Option<DateTime<Utc>>) -> Value {
 
 /// Parses a request instant: RFC 3339 with any offset and any fractional precision, normalized to UTC.
 pub(crate) fn parse(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// A `since` / `until` query value: RFC 3339 with any offset or `None`; anything else is `400 invalid_<name>` naming the parameter.
