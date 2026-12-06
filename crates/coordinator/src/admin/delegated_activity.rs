@@ -222,10 +222,8 @@ impl Feed {
         match &p.item {
             PublishedItem::Event(ev) if ev.seq > self.high_water => Some(self.frame(ev, p.meta.owner.0)),
             PublishedItem::Event(_) => None,
-            _ => {
-                let frame = notice_frame(self.state.turns.activity().epoch(), &p)?;
-                Some(frame)
-            }
+            // See `activity_api::OwnerFeed::frames_for`: a notice at or below the snapshot's position is reflected in it.
+            _ => (p.seq > self.high_water).then(|| notice_frame(self.state.turns.activity().epoch(), &p)).flatten(),
         }
     }
 

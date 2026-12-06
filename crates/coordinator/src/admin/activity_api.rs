@@ -360,7 +360,9 @@ impl OwnerFeed {
                 }
                 Some(event_frame(hub.epoch(), ev, level, owner))
             }
-            _ => notice_frame(hub.epoch(), p),
+            // `turn.dropped` and `turn.evicted` carry the seq of the newest event when they were published: at or below the snapshot's
+            // position they happened before it and its summaries already show them.
+            _ => (p.seq > self.high_water).then(|| notice_frame(hub.epoch(), p)).flatten(),
         }
     }
 }

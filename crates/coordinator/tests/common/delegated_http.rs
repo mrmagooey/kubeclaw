@@ -40,6 +40,16 @@ pub async fn grant(
     }
 }
 
+/// The id of the active grant from `target` to `delegate`.
+pub async fn grant_id_of(pool: &PgPool, delegate: &str, target: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM access_grant WHERE delegate_id = $1 AND target_id = $2 AND revoked_at IS NULL")
+        .bind(uid(pool, delegate).await)
+        .bind(uid(pool, target).await)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 pub async fn revoke(pool: &PgPool, id: Uuid, by: &str) {
     assert!(access_grant::revoke(pool, id, uid(pool, by).await)
         .await
