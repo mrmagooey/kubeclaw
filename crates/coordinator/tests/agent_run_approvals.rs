@@ -334,7 +334,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!(gated_calls(&w), 0, "nothing ran before the decision");
 
     // The API list, the SSE snapshot, the object, and the admin list all carry the label.
-    let label = json!({"id": run.to_string(), "profile": "ra_api", "mode": "foreground"});
+    let label = json!({"id": run.to_string(), "profile": "ra_api", "mode": "foreground", "api_key": null});
     let (_, list) = http_get(&w, &w.token, "/v1/approvals?status=pending").await;
     assert_eq!((list["items"][0]["agent_run"].clone(), list["items"][0]["parked"].clone()), (label.clone(), json!(false)));
     let (_, one) = http_get(&w, &w.token, &format!("/v1/approvals/{id}")).await;

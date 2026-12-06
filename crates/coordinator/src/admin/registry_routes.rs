@@ -73,15 +73,15 @@ fn log_mandatory_scope_set(principal: &PrincipalId, old: Option<&CapabilityManif
     }
 }
 
-/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, `[]` when
-/// there are none (a key of a view is always present).
+/// A PUT answers with the stored resource (the same body a GET returns); spec §4.6 `warnings` ride along as an extra field, omitted
+/// when there are none: a registry manifest is a document echoed as published (the PUT answers what the GET answers).
 fn put_response<T: serde::Serialize>(
     status: StatusCode,
     resource: &T,
     warnings: Vec<String>,
 ) -> Result<Response, AdminError> {
     let mut body = serde_json::to_value(resource).map_err(|_| AdminError::internal())?;
-    if let Some(obj) = body.as_object_mut() {
+    if let (false, Some(obj)) = (warnings.is_empty(), body.as_object_mut()) {
         obj.insert("warnings".to_string(), serde_json::json!(warnings));
     }
     Ok((status, Json(body)).into_response())
@@ -1374,7 +1374,7 @@ mod put_response_tests {
     use super::*;
 
     #[tokio::test]
-    async fn put_response_carries_the_resource_and_always_a_warnings_array() {
+    async fn put_response_carries_the_resource_and_adds_warnings_only_when_there_are_some() {
         let body_of = |r: Response| async move {
             let status = r.status();
             let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
@@ -1389,7 +1389,7 @@ mod put_response_tests {
         let (s, v) = body_of(put_response(StatusCode::CREATED, &res, vec![]).unwrap()).await;
         assert_eq!(
             (s, v),
-            (StatusCode::CREATED, serde_json::json!({"name": "t", "warnings": []}))
+            (StatusCode::CREATED, serde_json::json!({"name": "t"}))
         );
         let (s, v) =
             body_of(put_response(StatusCode::OK, &res, vec!["careful".into()]).unwrap()).await;

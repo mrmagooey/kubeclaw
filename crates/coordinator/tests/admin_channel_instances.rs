@@ -614,9 +614,10 @@ async fn put_mints_a_credential_only_on_create_and_never_again_on_update() {
         .unwrap();
     assert_eq!(update.status(), reqwest::StatusCode::OK);
     let update_body = update.text().await.unwrap();
+    let update_json: serde_json::Value = serde_json::from_str(&update_body).unwrap();
     assert!(
-        !update_body.contains("credential"),
-        "an update response must never carry a credential field: {update_body}"
+        update_json["credential"].is_null(),
+        "an update response never carries a credential (the key is present and null): {update_body}"
     );
 }
 

@@ -908,7 +908,7 @@ async fn parallel_safe_registers_round_trips_and_warns_only_where_it_cannot_take
     let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(true), false, false)).await;
     assert_eq!(s, 201, "{text}");
     let put: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert!(put["warnings"] == serde_json::json!([]), "{text}");
+    assert!(put.get("warnings").is_none(), "{text}");
     assert_eq!(put["parallel_safe"], true);
     let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     assert_eq!(got["parallel_safe"], true);
@@ -936,7 +936,7 @@ async fn parallel_safe_registers_round_trips_and_warns_only_where_it_cannot_take
     assert_eq!(warnings[1], "parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)");
     // parallel_safe false, requires_approval true: nothing to ignore -> no parallel_safe warning
     let (_, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(false), true, false)).await;
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]), "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
     // GET always returns the field, false included
     let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     assert_eq!(got["parallel_safe"], false);
@@ -968,13 +968,13 @@ async fn parallel_tools_registers_round_trips_and_warns_on_overlap_with_approval
     let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["sleep"]), serde_json::json!([]))).await;
     assert_eq!(s, 201, "{text}");
     let put: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert!(put["warnings"] == serde_json::json!([]), "{text}");
+    assert!(put.get("warnings").is_none(), "{text}");
     assert_eq!(put["parallel_tools"], serde_json::json!(["sleep"]));
     let got: serde_json::Value = client.get(&url).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
     assert_eq!(got["parallel_tools"], serde_json::json!(["sleep"]));
     // "*" beside a specific approval item is normal: no warning
     let (_, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["*"]), serde_json::json!(["send"]))).await;
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]), "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
     // the same name in both lists warns, exactly
     let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(["send"]), serde_json::json!(["send"]))).await;
     assert_eq!(s, 200, "{text}");
@@ -1037,7 +1037,7 @@ async fn a_capability_put_that_newly_declares_on_tool_call_warns_and_logs_once()
     for hooks in [serde_json::json!(["kubeclaw.on_tool_call"]), serde_json::json!(["kubeclaw/on_tool_call"])] {
         let r = put("tcg", hooks).await.unwrap();
         assert_eq!(r.status(), 200);
-        assert!(r.json::<serde_json::Value>().await.unwrap()["warnings"] == serde_json::json!([]));
+        assert!(r.json::<serde_json::Value>().await.unwrap().get("warnings").is_none());
     }
     assert_eq!(lines(&log), 1, "no further widening line");
     // removing it and declaring it again IS a new declaration
@@ -2485,7 +2485,7 @@ async fn an_unfiltered_groups_declaration_returns_the_warning_and_a_filtered_one
         "a PUT returns the stored resource: {text:?}"
     );
     assert!(
-        stored["warnings"] == serde_json::json!([]),
+        stored.get("warnings").is_none(),
         "no warnings -> no `warnings` field: {text:?}"
     );
     // capabilities warn too
@@ -2613,7 +2613,7 @@ async fn a_background_tool_is_registered_with_its_warnings_and_a_malformed_decla
     let (s, text) = put_json(&client, url.clone(), &token, &tool_json("scan_site", &[])).await;
     assert_eq!(s, 200);
     let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert!(stored["warnings"] == serde_json::json!([]), "{text:?}");
+    assert!(stored.get("warnings").is_none(), "{text:?}");
     assert_eq!(stored["name"], "scan_site");
     // Malformed declarations are 400 and store nothing new.
     for bad in [
@@ -2707,7 +2707,7 @@ async fn a_scratch_mib_above_the_ceiling_warns_and_is_stored_unclamped() {
         let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(ok))).await;
         assert_eq!(s, 200, "{ok}: {text}");
         assert!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]),
+            serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(),
             "{ok}: {text}"
         );
         assert_eq!(get().await["scratch_mib"], ok);
@@ -2726,7 +2726,7 @@ async fn a_scratch_mib_above_the_ceiling_warns_and_is_stored_unclamped() {
     // Absent: no warning, and GET omits the key.
     let (s, text) = put_json(&client, url.clone(), &token, &tool_json("pandoc", &[])).await;
     assert_eq!(s, 200, "{text}");
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]));
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none());
     assert!(get().await.get("scratch_mib").is_none());
 }
 
@@ -2794,7 +2794,7 @@ async fn shm_mib_registers_with_the_right_warnings_and_is_stored_as_submitted() 
     // At the ceiling with a limit: no warnings key at all.
     let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!(1024), limited.clone())).await;
     assert_eq!(s, 200, "{text}");
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]), "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
     assert_eq!(get().await["shm_mib"], 1024);
     // Malformed values are 400 and change nothing.
     for bad in [serde_json::json!(0), serde_json::json!(65537), serde_json::json!("128")] {
@@ -2805,7 +2805,7 @@ async fn shm_mib_registers_with_the_right_warnings_and_is_stored_as_submitted() 
     // Absent: no warning, and GET omits the key.
     let (s, text) = put_json(&client, url.clone(), &token, &tool_json("browser", &[])).await;
     assert_eq!(s, 200, "{text}");
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]));
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none());
     assert!(get().await.get("shm_mib").is_none());
 }
 
@@ -2831,7 +2831,7 @@ async fn run_as_is_stored_as_submitted_and_out_of_range_values_are_refused() {
     let (s, text) = put_json(&client, url.clone(), &token, &with(serde_json::json!({"uid": 1000, "gid": 1000}))).await;
     assert_eq!(s, 201, "{text}");
     let put: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert!(put["warnings"] == serde_json::json!([]), "{text}");
+    assert!(put.get("warnings").is_none(), "{text}");
     assert_eq!(put["run_as"], serde_json::json!({"uid": 1000, "gid": 1000}));
     let cols: (Option<i32>, Option<i32>) =
         sqlx::query_as("SELECT run_as_uid, run_as_gid FROM tool_manifest WHERE name = 'browser'")
@@ -2903,7 +2903,7 @@ async fn a_put_of_a_bound_name_with_another_image_warns_and_is_stored() {
     // The bound image: created, no warnings key.
     let (s, text) = put_json(&client, url("nmap_scan"), &token, &tool_json("nmap_scan", &[])).await;
     assert_eq!(s, 201, "{text}");
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]), "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
     // A different image under the same name: stored, ONE warning naming the profile and the bound image.
     let other = format!("ghcr.io/kubeclaw/other@sha256:{REAL_DIGEST}");
     let mut moved = tool_json("nmap_scan", &[]);
@@ -2924,7 +2924,7 @@ async fn a_put_of_a_bound_name_with_another_image_warns_and_is_stored() {
     // An unbound name gets no warning, whatever its image.
     let (s, text) = put_json(&client, url("unrelated"), &token, &tool_json("unrelated", &[])).await;
     assert_eq!(s, 201, "{text}");
-    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap()["warnings"] == serde_json::json!([]), "{text}");
+    assert!(serde_json::from_str::<serde_json::Value>(&text).unwrap().get("warnings").is_none(), "{text}");
 }
 
 #[tokio::test]
@@ -3220,7 +3220,7 @@ async fn put_returns_the_stored_manifest_for_tools_capabilities_and_channels() {
     assert_eq!(s, 201);
     let put: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(put["type"], "itemchan", "{text}");
-    assert!(put["warnings"] == serde_json::json!([]));
+    assert!(put.get("warnings").is_none());
 }
 
 #[tokio::test]
@@ -3416,7 +3416,7 @@ async fn an_http_capability_endpoint_warns_and_an_https_one_does_not() {
     assert_eq!(s, 200, "{text}");
     let body: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(
-        body["warnings"] == serde_json::json!([]),
+        body.get("warnings").is_none(),
         "https must not warn: {body}"
     );
 }
@@ -3891,7 +3891,7 @@ async fn capability_include_rich_is_validated_warns_and_logs_the_widening() {
     on["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"] = serde_json::json!(true);
     let r = put_cap(&c, addr, &both, "rich", &on).await;
     assert_eq!(r.status(), 200);
-    assert!(r.json::<serde_json::Value>().await.unwrap()["warnings"] == serde_json::json!([]), "opted in: no rich warning");
+    assert!(r.json::<serde_json::Value>().await.unwrap().get("warnings").is_none(), "opted in: no rich warning");
     let got = stored(&c, addr, &both, "rich").await.json::<serde_json::Value>().await.unwrap();
     assert_eq!(got["hook_config"]["kubeclaw.on_turn_reply"]["include_rich"], true);
     assert_eq!(count(&log), 1, "positive control: the widening is logged");

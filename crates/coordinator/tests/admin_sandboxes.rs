@@ -246,7 +246,7 @@ async fn put_get_list_delete_round_trip_with_defaults_applied() {
     assert_eq!(status, 200);
     assert_eq!(got["name"], "box");
     assert_eq!(got["commands"], box_json("box")["commands"]);
-    assert!(got["warnings"] == serde_json::json!([]), "GET carries no warnings");
+    assert!(got.get("warnings").is_none(), "GET carries no warnings");
 
     f.put("alpha", &box_json("alpha")).await;
     let (status, list) = f.get("/admin/sandboxes").await;
