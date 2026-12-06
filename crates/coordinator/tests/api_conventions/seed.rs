@@ -388,7 +388,7 @@ fn live_turns(w: &World, alice: PrincipalId) -> Vec<SlotGuard> {
     (0..3)
         .map(|i| {
             let adm = Admission {
-                turn_id: format!("seed-turn-{i}"),
+                turn_id: Uuid::new_v4().to_string(),
                 owner: Owner::new(alice, ""),
                 idempotency_key: None,
             };

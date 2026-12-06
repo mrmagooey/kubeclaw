@@ -1914,6 +1914,7 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
     let (w, _held) = world_seeded().await;
     let routes = converted();
     let mut unset = Vec::new();
+    let mut first_rows: std::collections::HashMap<&str, Value> = Default::default();
     for route in routes
         .iter()
         .filter(|r| r.method == "GET" && r.kind != Kind::Stream)
@@ -1922,6 +1923,9 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
         if route.shape == Shape::Collection {
             assert_eq!(status, 200, "{}: {v}", route.path);
             let items = v["items"].as_array().unwrap();
+            if let Some(first) = items.first() {
+                first_rows.insert(route.path, first.clone());
+            }
             let mut keys = std::collections::BTreeSet::new();
             for i in items {
                 keys.extend(
@@ -1941,6 +1945,34 @@ async fn every_instant_of_every_route_is_canonical_and_the_seeded_rows_set_every
             }
         }
     }
+    // The item route of each collection, asked for a real row: the single-object views carry the same instants.
+    let mut items_read = 0;
+    for route in routes
+        .iter()
+        .filter(|r| r.method == "GET" && r.kind == Kind::Item && r.path.contains(':'))
+    {
+        let Some((parent, last)) = route.path.rsplit_once('/') else {
+            continue;
+        };
+        let Some(row) = first_rows.get(parent) else {
+            continue;
+        };
+        let key = match last {
+            ":id" => row["id"].as_str(),
+            ":name" => row["name"].as_str(),
+            ":username" => row["username"].as_str(),
+            ":turn_id" => row["turn_id"].as_str(),
+            _ => None,
+        };
+        let Some(key) = key else { continue };
+        let path = format!("{}/{key}", World::path(parent, SOME_ID));
+        let (status, v) = w
+            .send(route, &path, route.query, None, w.token_of(route))
+            .await;
+        assert_eq!(status, 200, "GET {path}: {v}");
+        items_read += 1;
+    }
+    assert!(items_read >= 12, "only {items_read} item routes were read");
     // Writes after the reads: their answers are bodies too (created objects carry instants; a one-time `expires_at` is RFC 3339).
     for route in routes.iter().filter(|r| r.method != "GET" && !r.public) {
         w.valid(route, SOME_ID, route.query).await;
