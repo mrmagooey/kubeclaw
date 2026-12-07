@@ -506,13 +506,13 @@ pub fn workload_ask_refusal(capability: &str) -> String {
     format!("tool call refused: guard {capability} requires user approval, which a workload cannot give")
 }
 
-/// `isError` text of a call whose tool the callee's complete listing does not show (N1 step 9).
+/// `isError` text of a call whose tool the callee's complete listing does not show (N1 step 7).
 const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
 /// `isError` text of a call whose turn or task ended while it was in flight.
 const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
-/// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 8).
+/// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 6).
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 /// The `code` of a nested call's `tool.finished` (open-ended: model-call codes are FailureCodes, these are gateway outcomes).
 const CODE_CALLEE_ERROR: &str = "callee_error";
@@ -534,7 +534,7 @@ impl From<Reason> for Early {
     }
 }
 
-/// What steps 2-5 of N1 resolved: the call's qualified name, the callee `y`, its raw tool name, its manifest and the arguments.
+/// What step 3 of N1 resolved: the call's qualified name, the callee `y`, its raw tool name, its manifest and the arguments.
 struct CallPlan {
     name: String,
     y: String,
@@ -557,7 +557,7 @@ async fn tools_call(
     }
 }
 
-/// `tools/call` in the order of docs/specs/2026-12-07-v2-tool-execution-hardening.md N1: a refusal before step 10 spends no quota and
+/// `tools/call` in the order of docs/specs/2026-12-07-v2-tool-execution-hardening.md N1: a refusal before step 8 (the charge) spends no quota and
 /// no nested budget.
 async fn tools_call_steps(
     state: &Arc<GatewayState>,
@@ -566,34 +566,89 @@ async fn tools_call_steps(
     req: RpcRequest,
 ) -> Result<Value, Early> {
     let started = std::time::Instant::now();
-    // Step 1: session, depth and mode (the callee's token will be depth + 1, so depth must be < max_depth).
+    // Step 1: body, auth, pool (done by `run`); step 2: the session, depth and mode (the callee's token will be depth + 1).
     let (principal, channel) = admit_session(state, claims, "mcp:tools/call", true).await?;
-    // Steps 2-5: declared `uses`, name resolution, the reserved-hook check, the manifest and `allow`.
+    // Step 3: declared `uses`, name resolution, the reserved-hook check, the manifest and `allow`.
     let plan = plan_call(state, claims, principal, &req.params).await?;
-    // Step 6: the check phase (declared, target known, `authorize`).
+    // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
+    let mut metric = CallMetric::new(&plan.y, started);
+    let out = checked_call(state, claims, headers, principal, &channel, plan, started).await;
+    metric.finish(&out);
+    out
+}
+
+/// Steps 4-13 of a call whose callee is known.
+async fn checked_call(
+    state: &Arc<GatewayState>,
+    claims: &DelegationClaims,
+    headers: &HeaderMap,
+    principal: PrincipalId,
+    channel: &Option<kubeclaw_store::ChannelInstanceId>,
+    plan: CallPlan,
+    started: std::time::Instant,
+) -> Result<Value, Early> {
+    // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
-    super::admit_target_check(state, claims, principal, &channel, &target).await?;
+    super::admit_target_check(state, claims, principal, channel, &target).await?;
     // N1 step 5: run/key scope (C3)
-    // Step 8: the circuit breaker. An unreachable capability is refused before the listing and the charge; nothing is dialled.
+    // Step 6: the circuit breaker. An unreachable capability is refused before the listing and the charge; nothing is dialled.
     if state.health.is_unreachable(&plan.y) {
-        return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE, started).await);
+        return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE).await);
     }
-    // Step 9: the tool as the callee lists it, and its arguments against that schema.
-    let tool = listed_tool(state, claims, principal, &plan, started).await?;
+    // Step 7: the tool as the callee lists it, and its arguments against that schema.
+    let tool = listed_tool(state, claims, principal, &plan).await?;
     let check = crate::turn::tools::ToolArgsCheck::default();
-    check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
-    // Step 10: the charge (nested budget, then the `tool_invocation` quota against `sub`).
-    super::admit_target_charge(state, claims, principal, &channel, Some(QuotaKind::ToolInvocation)).await?;
+    check_arguments(state, claims, principal, &plan, &tool, &check).await?;
+    // Step 8: the charge (nested budget, then the `tool_invocation` quota against `sub`).
+    super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
     // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
     let activity = NestedActivity::started(state, claims, &plan);
-    let out = after_charge(state, claims, headers, principal, plan, &tool, started).await;
+    let out = after_charge(state, claims, headers, principal, plan, &tool, &check).await;
     if let Some(a) = activity {
         a.finished(&out);
     }
     out
 }
 
-/// After the charge: step 12 (static half) the static gate, then step 11 the guards, then step 13 the dial.
+/// `kubeclaw_gateway_tool_calls_total` / `_seconds` (N1 step 14): ONE observation per `/mcp tools/call` exit from the check phase on.
+/// A handler dropped before its exit (the request deadline) records `gateway_timeout` instead.
+struct CallMetric {
+    capability: String,
+    started: std::time::Instant,
+    done: bool,
+}
+
+impl CallMetric {
+    fn new(capability: &str, started: std::time::Instant) -> Self {
+        CallMetric { capability: capability.to_string(), started, done: false }
+    }
+
+    fn record(&mut self, outcome: &str) {
+        self.done = true;
+        super::metrics::record_tool_call(&self.capability, outcome, self.started.elapsed());
+    }
+
+    fn finish(&mut self, out: &Result<Value, Early>) {
+        let outcome = match out {
+            Ok(v) if v["isError"] == true => CODE_CALLEE_ERROR,
+            Ok(_) => "ok",
+            Err(Early::Result(_)) => CODE_CALLEE_ERROR,
+            Err(Early::Tagged { code, .. }) => code,
+            Err(Early::Reason(r)) => r.code(),
+        };
+        self.record(outcome);
+    }
+}
+
+impl Drop for CallMetric {
+    fn drop(&mut self) {
+        if !self.done {
+            self.record(Reason::GatewayTimeout.code());
+        }
+    }
+}
+
+/// After the charge: step 10 (static half) the static gate, then step 9 the guards, then step 11 the dial.
 async fn after_charge(
     state: &Arc<GatewayState>,
     claims: &DelegationClaims,
@@ -601,21 +656,21 @@ async fn after_charge(
     principal: PrincipalId,
     mut plan: CallPlan,
     tool: &McpTool,
-    started: std::time::Instant,
+    check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<Value, Early> {
     // N1 (amended 2026-12-07): the static gate is refused before the guards while no prompt is possible; C7 moves it after the guards when a prompt can be shown.
-    // Step 12 (static half): a tool its capability gates behind /approve cannot be called by a workload (nobody to ask). Still after the charge.
+    // Step 10 (static half): a tool its capability gates behind /approve cannot be called by a workload (nobody to ask). Still after the charge.
     if registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw) {
         return Err(super::refuse_approval_required(state, claims, principal, &format!("{}__{}", plan.y, plan.raw)).await.into());
     }
-    // Step 11: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase), then the schema check
-    // again after a rewrite.
+    // Step 9: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase), then the schema check
+    // again after a rewrite (the same `check`, so the schema compiles once per call).
     let guard_note = guard_phase(state, headers, claims, principal, &mut plan).await?;
     if guard_note.is_some() {
-        check_arguments(state, claims, principal, &plan, tool, &crate::turn::tools::ToolArgsCheck::default(), started).await?;
+        check_arguments(state, claims, principal, &plan, tool, check).await?;
     }
-    // Step 13: the dial.
-    dial_call(state, claims, headers, principal, plan, guard_note, started).await
+    // Step 11: the dial.
+    dial_call(state, claims, headers, principal, plan, guard_note).await
 }
 
 /// The `tool.started` / `tool.finished` pair of a nested gateway call (spec C2-6). Only a call with a turn id publishes (turn mode and
@@ -701,7 +756,7 @@ fn result_text(v: &Value) -> String {
     blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
 }
 
-/// Steps 2-5: the live `uses`, the qualified name resolved to `<Y>__<raw>`, the reserved-hook check, the manifest and the `allow` list.
+/// Step 3: the live `uses`, the qualified name resolved to `<Y>__<raw>`, the reserved-hook check, the manifest and the `allow` list.
 async fn plan_call(
     state: &GatewayState,
     claims: &DelegationClaims,
@@ -766,8 +821,7 @@ async fn unmatched_name(state: &GatewayState, claims: &DelegationClaims, princip
     }
 }
 
-/// An `isError` exit of the check phase: audited under `reason` (an `authz_audit` deny row, like `refuse` writes), counted in the
-/// tool-call metric, and answered with the fixed `text`. If the audit row cannot be written the call still fails closed, as `Internal`.
+/// An `isError` exit of the check phase: audited under `reason` (an `authz_audit` deny row, like `refuse` writes) and answered with the fixed `text`. If the audit row cannot be written the call still fails closed, as `Internal`.
 async fn tool_exit(
     state: &GatewayState,
     claims: &DelegationClaims,
@@ -775,7 +829,6 @@ async fn tool_exit(
     plan: &CallPlan,
     reason: &'static str,
     text: &str,
-    started: std::time::Instant,
 ) -> Early {
     let written = kubeclaw_store::audit::write_gateway_refusal(
         &state.pool,
@@ -790,26 +843,24 @@ async fn tool_exit(
         tracing::error!(error = ?e, reason, "writing a gateway tool refusal audit row failed; failing closed");
         return Early::Reason(Reason::Internal);
     }
-    super::metrics::record_tool_call(&plan.y, reason, started.elapsed());
     Early::Tagged { value: is_error_result(text), code: reason, by: None }
 }
 
-/// Step 9, first half: the call's tool as the callee's listing shows it (`listing::resolve_listed_tool`).
+/// Step 7, first half: the call's tool as the callee's listing shows it (`listing::resolve_listed_tool`).
 async fn listed_tool(
     state: &GatewayState,
     claims: &DelegationClaims,
     principal: PrincipalId,
     plan: &CallPlan,
-    started: std::time::Instant,
 ) -> Result<McpTool, Early> {
     let failure = match resolve_listed_tool(state, claims, principal, &plan.y, &plan.cap, &plan.raw).await {
         Ok(tool) => return Ok(tool),
         Err(f) => f,
     };
     Err(match failure {
-        ResolveFailure::Unknown => tool_exit(state, claims, principal, plan, "tool_unknown", TEXT_UNKNOWN_TOOL, started).await,
+        ResolveFailure::Unknown => tool_exit(state, claims, principal, plan, "tool_unknown", TEXT_UNKNOWN_TOOL).await,
         ResolveFailure::Unverified => {
-            tool_exit(state, claims, principal, plan, "tool_unverified", TEXT_TOOL_UNVERIFIED, started).await
+            tool_exit(state, claims, principal, plan, "tool_unverified", TEXT_TOOL_UNVERIFIED).await
         }
         // A pinned tool keeps its refusal: a pin binds what the server says now.
         ResolveFailure::PinUnverified => {
@@ -819,7 +870,7 @@ async fn listed_tool(
     })
 }
 
-/// Step 9, second half (and step 11 after a rewrite): the arguments against the listed tool's input schema. A schema that does not
+/// Step 7, second half (and step 9 after a rewrite): the arguments against the listed tool's input schema. A schema that does not
 /// compile cannot validate and lets the call through (`ToolArgsCheck`'s fail-open).
 async fn check_arguments(
     state: &GatewayState,
@@ -828,15 +879,27 @@ async fn check_arguments(
     plan: &CallPlan,
     tool: &McpTool,
     check: &crate::turn::tools::ToolArgsCheck,
-    started: std::time::Instant,
 ) -> Result<(), Early> {
-    match check.check(&plan.name, &tool.input_schema, &plan.arguments) {
+    let warn = || warn_broken_schema_once(&plan.y, state.health.epoch(&plan.y));
+    match check.check_with(&plan.name, &tool.input_schema, &plan.arguments, warn) {
         Ok(()) => Ok(()),
-        Err(message) => Err(tool_exit(state, claims, principal, plan, "invalid_arguments", &message, started).await),
+        Err(message) => Err(tool_exit(state, claims, principal, plan, "invalid_arguments", &message).await),
     }
 }
 
-/// Step 11: the argument guards. Returns the guard's name when it rewrote the call (`plan.arguments` then holds the new arguments).
+/// Whether a callee's broken input schema is logged now: once per (capability, health epoch), so a callee that publishes one does not
+/// log on every call. The set is bounded (cleared when full; at worst a warning repeats).
+fn warn_broken_schema_once(capability: &str, epoch: u64) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    let set = seen.get_or_insert_with(Default::default);
+    if set.len() >= 1024 {
+        set.clear();
+    }
+    set.insert((capability.to_string(), epoch))
+}
+
+/// Step 9: the argument guards. Returns the guard's name when it rewrote the call (`plan.arguments` then holds the new arguments).
 /// docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7: an end user is behind a turn or task delegation, so the argument guards see the
 /// call (authorization and the `tool_invocation` quota have already passed). A service-mode call is a capability acting as itself: no user,
 /// no turn, not guarded (a documented hole).
@@ -946,7 +1009,7 @@ async fn callee_credentials(
     }
 }
 
-/// Step 13: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
+/// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
 async fn dial_call(
     state: &GatewayState,
     claims: &DelegationClaims,
@@ -954,7 +1017,6 @@ async fn dial_call(
     principal: PrincipalId,
     mut plan: CallPlan,
     guard_note: Option<String>,
-    started: std::time::Instant,
 ) -> Result<Value, Early> {
     let arguments = std::mem::take(&mut plan.arguments);
     let y = plan.y.as_str();
@@ -969,7 +1031,7 @@ async fn dial_call(
     let (identity, delegation) = callee_credentials(state, claims, headers, principal, &plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
-    let (epoch, dial_started) = (state.health.epoch(y), std::time::Instant::now());
+    let epoch = state.health.epoch(y);
     let raw = plan.raw.as_str();
     // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
     let dial = async {
@@ -984,11 +1046,11 @@ async fn dial_call(
                 .map(|o| o.result),
         }
     };
-    // Step 13: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
+    // Step 11: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
     let Some(called) = dial_until_end(state, claims, dial).await else {
-        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CALL_CANCELLED, started).await);
+        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CALL_CANCELLED).await);
     };
-    record_dial(state, y, epoch, &called, dial_started); // spec 9.1 site 5 + the tool-call metric
+    state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     Ok(match called {
         Ok(r) => {
             let mut v = json!({"content": r.content, "isError": r.is_error});
@@ -1024,6 +1086,10 @@ async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewaySt
                 tracing::warn!("gateway tools/call: task-mode claims without a valid task id; the call is not dialled");
                 return None;
             };
+            // A task that ended during the listing or the guards must not dial: the poll below only sees an end up to 5 s late.
+            if matches!(kubeclaw_store::task::running_task(&state.pool, task_id).await, Ok(None)) {
+                return None;
+            }
             tokio::select! {
                 biased; // a callee result that is already complete is delivered, not discarded (as in turn mode)
                 out = dial => Some(out),
@@ -1047,19 +1113,6 @@ async fn task_ended(state: &GatewayState, task_id: kubeclaw_store::task::TaskId)
             Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
         }
     }
-}
-
-/// What a finished dial records: the health outcome (spec 9.1 site 5) and the tool-call metric.
-fn record_dial(state: &GatewayState, y: &str, epoch: u64, called: &anyhow::Result<crate::capability::CallResult>, started: std::time::Instant) {
-    state.health.record_outcome(y, epoch, Source::Call, called);
-    record_call_metric(y, called, started.elapsed());
-}
-
-/// `kubeclaw_gateway_tool_calls_total` for a finished dial: `ok`, or `callee_error` for a transport
-/// failure or an `isError` result.
-fn record_call_metric(capability: &str, called: &anyhow::Result<crate::capability::CallResult>, elapsed: std::time::Duration) {
-    let outcome = if matches!(called, Ok(r) if !r.is_error) { "ok" } else { "callee_error" };
-    super::metrics::record_tool_call(capability, outcome, elapsed);
 }
 
 /// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled

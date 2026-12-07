@@ -268,10 +268,24 @@ impl ToolArgsCheck {
         schema: &serde_json::Value,
         arguments: &serde_json::Value,
     ) -> Result<(), String> {
+        self.check_with(tool, schema, arguments, || true)
+    }
+
+    /// `check`, where `warn_on_compile_error` decides whether a schema that does not compile is logged (asked once per instance, only
+    /// when the compile fails). The gateway builds one instance per call, so it passes a once-per-(capability, epoch) gate.
+    pub fn check_with(
+        &self,
+        tool: &str,
+        schema: &serde_json::Value,
+        arguments: &serde_json::Value,
+        warn_on_compile_error: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let compiled = self.0.get_or_init(|| {
             kubeclaw_proto::ArgsSchema::compile(schema)
                 .inspect_err(|e| {
-                    tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
+                    if warn_on_compile_error() {
+                        tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
+                    }
                 })
                 .ok()
         });

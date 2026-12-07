@@ -3099,6 +3099,8 @@ async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
     )
     .await;
     let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let timeout_series = r#"kubeclaw_gateway_tool_calls_total{capability="echo",outcome="gateway_timeout"}"#;
+    let t0 = metric_value(timeout_series);
     for method_call in [true, false] {
         let started = std::time::Instant::now();
         // Bounded here so a missing server-side deadline FAILS instead of hanging the test.
@@ -3115,6 +3117,7 @@ async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
         assert!(msg(&v).starts_with("gateway_timeout"), "{v}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+    assert_eq!(metric_value(timeout_series) - t0, 1.0, "the deadline exit of the tools/call is counted as gateway_timeout");
     // with max_in_flight = 1 a leaked permit would make this a 429 concurrency_cap
     assert_eq!(
         rpc(&gw, &tok, "ping", json!({})).await.0,
@@ -6343,12 +6346,17 @@ async fn a_disabled_principal_cannot_call_an_upstream_callee_through_the_gateway
 // ---------- capability tools policy on tools/call (docs/specs/2026-11-09-v2-capability-tools.md section 7) ----------
 
 async fn tool_world(gw: &Gw) -> (Uuid, String) {
+    tool_world_named(gw, "mail").await
+}
+
+/// `tool_world` with the callee named `cap` (a name unique to one test keeps its metric series its own).
+async fn tool_world_named(gw: &Gw, cap: &str) -> (Uuid, String) {
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
-    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["mail"]})).await;
-    insert_capability(&gw.pool, "mail", json!({})).await;
-    grant(&gw.pool, "user", &user.to_string(), "capability:mail").await;
-    grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": [cap]})).await;
+    insert_capability(&gw.pool, cap, json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), &format!("capability:{cap}")).await;
+    grant(&gw.pool, "channel_instance", "chan", &format!("capability:{cap}")).await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
         .bind(user).execute(&gw.pool).await.unwrap();
     (user, mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan")))
@@ -6465,6 +6473,20 @@ async fn a_listing_that_hangs_is_tool_pin_unverified_at_four_seconds_never_a_gat
     assert_eq!((s, msg_code(&v).as_str()), (403, "tool_pin_unverified"), "{v}");
     assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(20), "bounded by the 4 s listing deadline: {took:?}");
     assert_eq!(rec.calls().len(), 0);
+}
+
+/// A listing that times out is a health failure observation like every other listing failure.
+#[tokio::test]
+async fn a_listing_that_times_out_is_a_health_failure_observation() {
+    let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
+    let rec = Recorder { hang: true, ..Recorder::default() };
+    let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(health.snapshot("mail").map(|s| s.consecutive_failures), Some(1), "the timeout was observed");
 }
 
 #[tokio::test]
@@ -6616,6 +6638,35 @@ fn metric_value(series: &str) -> f64 {
         .lines()
         .find_map(|l| l.strip_prefix(series).and_then(|r| r.trim().parse::<f64>().ok()))
         .unwrap_or(0.0)
+}
+
+/// N1 step 14: every exit from the check phase on is counted exactly once, refusals included.
+#[tokio::test]
+async fn mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once() {
+    let rec = Recorder::default().with_tools(&ep("zmetq"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world_named(&gw, "zmetq").await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="zmetq",outcome="{o}"}}"#);
+    let (q0, a0, ok0, ce0) = (metric_value(&series("quota_exceeded")), metric_value(&series("approval_required")), metric_value(&series("ok")), metric_value(&series("callee_error")));
+    // a gated tool: refused after the charge
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["send"]'::jsonb WHERE name = 'zmetq'"#).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "approval_required"), "{v}");
+    assert_eq!(metric_value(&series("approval_required")) - a0, 1.0, "the static gate is counted");
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '[]'::jsonb WHERE name = 'zmetq'"#).execute(&gw.pool).await.unwrap();
+    // an exhausted quota
+    sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (429, "quota_exceeded"), "{v}");
+    assert_eq!(metric_value(&series("quota_exceeded")) - q0, 1.0, "the quota refusal is counted");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 0.0));
+    // a dialled call is counted once (not twice)
+    sqlx::query("UPDATE quota_bucket SET tokens = 5 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(metric_value(&series("ok")) - ok0, 1.0, "a dialled call is counted exactly once");
 }
 
 #[tokio::test]
