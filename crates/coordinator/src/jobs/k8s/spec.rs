@@ -489,12 +489,17 @@ fn build_job_json(
         });
         job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
     } else {
-        // C1: a finished foreground Job is reaped by the TTL-after-finished controller (the guard's delete is best-effort).
-        job_json["metadata"]["labels"]["kubeclaw.io/source"] = serde_json::json!("foreground");
-        job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
+        apply_foreground_lifecycle(&mut job_json);
     }
 
     Ok(job_json)
+}
+
+/// C1: a foreground Job is labelled so and reaped by the TTL-after-finished controller (the coordinator's own delete is
+/// best-effort).
+fn apply_foreground_lifecycle(job_json: &mut serde_json::Value) {
+    job_json["metadata"]["labels"]["kubeclaw.io/source"] = serde_json::json!("foreground");
+    job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
 }
 
 /// S8/W14: the `work` volume of a sandbox pod.

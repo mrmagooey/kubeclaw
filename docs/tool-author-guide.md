@@ -53,7 +53,7 @@ Every tool call runs in a fresh Job built by `build_job_json` (`crates/coordinat
 | proxy | `HTTPS_PROXY` and `https_proxy` for `public` and `tcp` credentials, when the operator set `KUBECLAW_BROKER_PROXY_URL` (section 10) | the credential and the operator variable |
 | executor | for an `exec` tool the `kubeclaw-exec-install` init container supplies `/.kubeclaw/exec`, a 16 MiB read-only volume, and runs it as the container command | `exec` |
 | persistent storage | none | `volumes` (section 14, "Managed volumes") |
-| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound | nothing |
+| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound; the Job itself carries `kubeclaw.io/source: foreground` | nothing |
 
 A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no service-account token (no token volume or env) and the label `kubeclaw.io/sandbox: "none"` instead of the workload label; that label is selected by the `kubeclaw-sandbox-deny` NetworkPolicy, so the pod has no egress at all, DNS included (its `dnsConfig` is still set, but unreachable).
 
