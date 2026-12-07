@@ -133,7 +133,7 @@ fn the_coordinator_client_section_states_the_values_the_code_uses() {
         "1 MiB", "MAX_RESPONSE_BYTES", "cannot be compiled",
     ]);
     assert_const(const_number("crates/broker/src/dynamic.rs", "DYNAMIC_READ_TIMEOUT"), 60, "DYNAMIC_READ_TIMEOUT (s)", hint);
-    assert_mentions(hint, &guide, &["each request has a 125 s deadline", "DYNAMIC_READ_TIMEOUT", "sends nothing for 60 s"]);
+    assert_mentions(hint, &guide, &["each request has a 133 s deadline", "DYNAMIC_READ_TIMEOUT", "sends nothing for 60 s"]);
 }
 
 #[test]

@@ -17,6 +17,9 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
   - A pinned tool whose listing fails is still 403 `tool_pin_unverified`, but no longer costs a quota unit.
   - A call to a capability the circuit breaker holds `unreachable` is refused before the listing and the charge: `isError` `capability unavailable`, audited `capability_unavailable`. The turn path refuses it the same way (typed failure `capability_unavailable`, no mint, no dial) when a capability goes `unreachable` mid-turn.
   - JSON-RPC error answers on `/mcp` are now the metric outcomes `method_not_found` and `invalid_request` instead of `ok`.
+  - Composers whose callees publish wrong or over-strict `inputSchema`s now get `invalid_arguments` results from the gateway. The turn path already enforced this.
+  - A call refused at the charge (quota or nested budget) publishes no activity row, and a call no longer heals an unreachable capability: only the prober does. Every call lists its tool, so an unpinned tool costs one listing at most every 10 s; the `/mcp` request deadline is now 133 s (the call timeout, 5 s of slack and two listing deadlines).
+- Coordinator: a nested gateway call from a turn (agent runs included) is visible in the activity stream. It publishes a `tool.started` / `tool.finished` pair with `call_id` `gw-<uuid>`, `call_index` null and an optional `via` field (`capability:<name>`, the caller). `tool.finished.code` carries the nested outcome (`callee_error`, `guard_refused`, `approval_required`, `cancelled`, or the gateway refusal's code). The approval UI shows the caller as "called by". Task-mode and service-mode calls publish nothing. `via` is absent on every other event, so existing consumers are unaffected (C2-6).
 
 ## [0.1.0] - unreleased
 

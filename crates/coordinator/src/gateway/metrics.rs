@@ -5,10 +5,10 @@
 //!   one observation per routed request, made by the `router()` middleware (`record_request`).
 //! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit (single pool `all`).
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
-//!   one observation per `/mcp tools/call` exit (`record_tool_call`).
+//!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
 //! `outcome` is a `Reason::code()` or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
-//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
+//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
 //! and `client_closed` (request dropped before its response head).
 //! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
 
@@ -39,7 +39,7 @@ pub struct GatewayOutcome(pub &'static str);
 
 static REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_requests_total",
-    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
     &["route", "outcome"],
 );
 static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
@@ -55,7 +55,7 @@ static IN_FLIGHT: GaugeVec = GaugeVec::new(
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_tool_calls_total",
-    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, or a refusal's wire code).",
+    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code); every exit from the check phase on is counted once.",
     &["capability", "outcome"],
 );
 static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(

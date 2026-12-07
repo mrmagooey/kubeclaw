@@ -56,6 +56,8 @@ gating `tools/call` or hooks on health; a half-open dial from the turn path; a
 `PUT`-time reachability warning (R216: `PUT` stays offline-tolerant); readiness of
 tool Jobs or channels.
 
+> Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.
+
 ## 2. Decisions (binding: the approved decision log)
 
 Row numbers are the decision log's.
@@ -67,7 +69,7 @@ Row numbers are the decision log's.
 | 2 | **Signals and probe identity.** (a) Background prober: tick 30 s +-20 % jitter, concurrency <= 8, per-capability timeout 5 s, re-reads the manifest list every tick (never upserts a deleted name). Probe = MCP `initialize` + `tools/list` ONLY (never `tools/call`), carrying an identity token with `sub` = the reserved string `kubeclaw-probe` (not a valid principal id, so no real principal can hold it), `channel_instance` = `conversation_ref` = `kubeclaw-probe`, `aud` = the capability name, plus a new claim `purpose: "probe"`. Works for legacy capabilities (no service principal needed). (b) Opportunistic signals from real per-turn listings, `/mcp` listings and tool calls count ONLY transport-level failures (connect_refused, timeout, tls, HTTP 5xx, invalid MCP response) and any success; user-specific outcomes (401/403/other 4xx, MCP application errors) never advance the state machine. All writes (prober + opportunistic) go through one in-process throttle: write on a state change or when the row is >= 60 s stale. | 7, 8, 9, 10 |
 | 3 | **States and hysteresis.** `unknown` -> `healthy` on first success; `healthy` -> `degraded` after 1 failure; `degraded` -> `unreachable` after 3 consecutive failures; any success -> `healthy` (`consecutive_failures = 0`). | 6 |
 | 4 | **Circuit breaker.** BOTH the per-turn listing (`turn/tools.rs`) and the gateway `/mcp` `tools/list` path skip capabilities whose status is `unreachable`; `unknown`/`degraded` are dialled. A recovered capability returns on the next successful probe (<= ~36 s, documented; no half-open dial from the turn path). Existing e2e tests that scale a capability down are listed and adapted (section 15.4). | 11 |
-| 5 | **Calls and hooks.** `/mcp` callee calls, turn tool calls and hooks are NOT gated (they fail fast with existing timeouts and unchanged error paths) but their transport-level failures and successes feed the state machine (row 2b). G5b capability-reported tasks and `notifications/cancelled` are unaffected (probes never call tools). | 9 |
+| 5 | **Calls and hooks.** `/mcp` callee calls, turn tool calls and hooks are NOT gated (they fail fast with existing timeouts and unchanged error paths) but their transport-level failures and successes feed the state machine (row 2b). G5b capability-reported tasks and `notifications/cancelled` are unaffected (probes never call tools). | 9 *(Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.)* |
 | 6 | **Admin exposure.** `GET /admin/registry/capabilities` and `/:name` include a `health` object `{status, consecutive_failures, last_ok_at, last_checked_at, last_error}`; `kubeclaw-admin registry list capability` shows a status column; `registry get capability --name` shows the object. No new grant (`admin:capabilities` read already covers it). | 12 |
 | 7 | **`last_error` content.** Built ONLY from the error class + HTTP status code (`timeout`, `http_503`, `connect_refused`, `tls`, `invalid_response`, ...) — never reqwest `Display` output (may contain the endpoint URL with userinfo/query tokens), response bodies or headers. | 5, 14 |
 | 8 | **Registration.** `PUT` unchanged (offline-tolerant, R216). Any manifest change (including endpoint or workload-only changes) resets health to `unknown`; the prober checks it next tick. | 13 |
@@ -90,7 +92,7 @@ Details the decision log left open, each marked **(spec decision)** where it app
 |---|---------------|
 | SD1 | The request path of `HttpMcpClient` is the private `send_with_id` (`capability/mcp.rs:161`); the log's "`post()`" means it. The typed error is `CapabilityError { class, status }` implementing `std::error::Error` with the SAME `Display` text as today's messages (logs and the model-visible `capability tool X failed: {e}` text do not change), attached with `anyhow::Error::new` and read back by `downcast_ref`. `last_error` never uses `Display`. |
 | SD2 | Classes and which advance the machine: see the table in section 5.2. 3xx and other non-2xx/non-4xx/non-5xx statuses are `invalid_response` (a redirect is never followed, `redirect::Policy::none()`; the endpoint is misconfigured). An error that carries no `CapabilityError` (a fake, or a future client) is UNCLASSIFIED: ignored by opportunistic callers, a failure of class `error` for the prober. |
-| SD3 | A `tools/call` or hook that returns `Ok(_)` — including `isError: true` — is a SUCCESS signal (a response proves the server is up). |
+| SD3 | A `tools/call` or hook that returns `Ok(_)` — including `isError: true` — is a SUCCESS signal (a response proves the server is up). *(Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.)* |
 | SD4 | One shared handle `CapabilityHealth` (`Arc`), in-memory authoritative for the breaker (a `std::sync::Mutex<HashMap>`, no DB read per turn), DB for admin/restart. `CapabilityHealth::disabled()` (records nothing, breaker never opens) is the default in `GatewayState::try_new` and in test constructors, so existing tests keep their behaviour; only the coordinator binary wires the live one. `TurnDeps` and `AdminState` gain a field; `visible_tool_list` gains a parameter (about 14 call sites and 18 `TurnDeps` constructors in tests change mechanically). |
 | SD5 | Observations carry the entry's `epoch` read before the dial; a reset bumps it, and an observation with a stale epoch is dropped. This closes the "in-flight probe of the OLD endpoint reports after a re-PUT" race inside the process. |
 | SD6 | The in-flight spawned DB write ordering guard: the upsert has `WHERE capability_health.updated_at <= EXCLUDED.updated_at`, `updated_at` being the observation's wall time, so two spawned writes cannot land out of order. |
@@ -135,6 +137,8 @@ Behaviour over time for one capability:
    the capability accepts connections (plus the probe's own duration, <= 5 s).
 5. A dead capability is hidden after ~3 failed turns or ~90 s of probes, whichever
    comes first (opportunistic failures count, clarification (c)).
+
+> Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.
 
 Capability author: your server receives, every ~30 s, an `initialize` followed by a
 `tools/list` with a bearer identity token whose `sub` is `kubeclaw-probe` and whose
@@ -281,6 +285,8 @@ consecutive failure (so the 2nd failure leaves it `degraded`), and any success r
 to `healthy` from every status (a successful `tools/call` to an `unreachable`
 capability heals it; calls are not gated, decision 5). Constants: `DEGRADED_AFTER = 1`,
 `UNREACHABLE_AFTER = 3`.
+
+> Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.
 
 State changes are logged once: `tracing::warn!(capability, from, to, last_error,
 "capability health changed")` (`info` for a transition to `healthy`). Names and codes
@@ -430,6 +436,8 @@ consult it:
 recovery is the prober's job (<= ~36 s; documented, R227). A cold start is `unknown`
 (or the loaded state, section 13) and is dialled — correct. `tools/call`, hooks and
 every other path are not gated (decision 5).
+
+> Note: superseded by tool-exec C2-1/C2-2 (2026-12-07): calls to an unreachable capability are refused; only the prober heals it.
 
 ## 12. Admin exposure
 

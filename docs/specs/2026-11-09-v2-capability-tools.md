@@ -27,7 +27,7 @@ trace is a WARN log. The gateway `tools/call` (`gateway/mcp.rs`) calls by name w
 | D10 | Surface storage: `capability_health.tool_surface JSONB` (`{partial, tools}`) replaced wholesale by an `IS DISTINCT FROM` UPDATE (replica-safe change detection), with `tool_surface_changed_at` set only on change |
 | D11 | Drift audit `capability.tool_drift`, written by the prober only when the UPDATE changed the row and a pinned tool's new entry is `pin_mismatch` with a sha256 different from that tool's previously stored one |
 | D12 | Enforcement happens at listing time on every listing (turn per-user listing, gateway `tools/list`, prober). Pins and `allow` do not affect health: a successful listing is healthy whatever was dropped |
-| D13 | Gateway `tools/call`: stateless `allow` check; for a pinned tool only, a call-time listing with the caller's token through `admit_capability_tools`, refused `tool_pin_unverified` unless the tool is in `kept`. Unpinned tools pay nothing. The turn needs no call-time check (it calls only tools it listed under the policy that turn) |
+| D13 | *(Superseded 2026-12-07 by docs/specs/2026-12-07-v2-tool-execution-hardening.md C2-3: every call lists its tool, unpinned tools through a 10 s cache, and a pinned tool's refusal comes before the charge.)* Gateway `tools/call`: stateless `allow` check; for a pinned tool only, a call-time listing with the caller's token through `admit_capability_tools`, refused `tool_pin_unverified` unless the tool is in `kept`. Unpinned tools pay nothing. The turn needs no call-time check (it calls only tools it listed under the policy that turn) |
 | D14 | `CapabilityClient::list_tools_report_at(&McpTarget, token) -> anyhow::Result<ListReport { tools, complete }>`, whose trait default dispatches a Direct target through the existing `list_tools(endpoint, token)` (other targets through `list_tools_at`) with `complete: true`, so existing fakes that implement only `list_tools` keep working unchanged; `HttpMcpClient` overrides it (`complete: false` when a later page failed, the `LIST_TOOLS_DEADLINE` (4 s) stopped it, or the 1000-tool cap did). `list_tools_at` keeps its signature |
 | D15 | A damaged stored `tools` reads as allow nothing (fail closed, as `upstream_from_db`) |
 | D16 | Any manifest change, now including `tools`, resets health to `unknown` and clears `tool_surface`; a re-apply of an identical (after the D1 normalisation) manifest does not |
@@ -116,6 +116,8 @@ PUT or a new capability the surface is empty until the first probe that finds a 
 after the next probe (at most one probe interval; if the first UPDATE matches no health row, the following probe).
 
 ## 7. Gateway `tools/call` (`gateway/mcp.rs`)
+
+> Note (2026-12-07): superseded by docs/specs/2026-12-07-v2-tool-execution-hardening.md C2-3 (every call lists its tool; the listing, the argument check and the pin refusal come before the charge).
 
 1. After the manifest read and before `admit_target_gated`: if `allow` is present and lacks the raw tool name, refuse with the
    new `Reason::ToolNotAllowed` (wire code `tool_not_allowed`, HTTP 403, `permission_error`, message "the capability does not expose
