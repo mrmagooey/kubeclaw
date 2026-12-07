@@ -129,7 +129,7 @@ async fn release(w: &W, token: &str, expected: i64) -> (u16, Value) {
 async fn release_with(w: &W, token: &str, body: Value) -> (u16, Value) {
     let r = w
         .http
-        .post(format!("http://{}/admin/volumes/orphans/release", w.addr))
+        .post(format!("http://{}/admin/volume-orphans/release", w.addr))
         .bearer_auth(token)
         .json(&body)
         .send()
@@ -293,7 +293,7 @@ async fn release_checks_the_names_hash_and_releases_only_the_marker_it_read() {
     w.jobs.insert_pvc(&name(1), pvc(vid(1), 60, "scratch"));
     w.jobs.insert_pvc(&name(2), pvc(vid(2), 60, "scratch"));
     hold(&w).await;
-    let (s, list) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (s, list) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!(s, 200);
     // The hash is of the sorted names joined by newlines.
     let mut names = [name(1), name(2)];
@@ -322,7 +322,7 @@ async fn release_checks_the_names_hash_and_releases_only_the_marker_it_read() {
     );
     assert!(vol::restore_hold(&w.pool).await.unwrap().is_some());
     // A bad hash and the right set: the right one releases (and is case-insensitive).
-    let (_, list) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (_, list) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     let now_hash = list["names_sha256"].as_str().unwrap().to_uppercase();
     let (s, _) = release_with(
         &w,
@@ -369,7 +369,7 @@ async fn the_list_uses_the_sweeps_predicate_and_shows_the_hold() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     // No hold yet.
-    let (status, body) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (status, body) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["held"], false);
     assert_eq!(body["restored_at"], Value::Null);
@@ -402,7 +402,7 @@ async fn the_list_uses_the_sweeps_predicate_and_shows_the_hold() {
     w.jobs.insert_pvc(&name(8), pvc(vid(8), 90, "cache"));
     hold(&w).await;
 
-    let (status, body) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (status, body) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["held"], true);
     assert_eq!(body["dump"], "pg-2026-12-01.dump");
@@ -451,7 +451,7 @@ async fn release_refuses_in_the_documented_order_and_never_releases_blind() {
         (503, Some("volumes_unavailable")),
         "{b}"
     );
-    let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (s, b) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!(
         (s, b["code"].as_str()),
         (503, Some("volumes_unavailable")),
@@ -474,7 +474,7 @@ async fn release_refuses_in_the_documented_order_and_never_releases_blind() {
         (503, Some("kubernetes_unavailable")),
         "{b}"
     );
-    let (s, _) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let (s, _) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!(s, 503);
     assert!(
         vol::restore_hold(&w.pool).await.unwrap().is_some(),
@@ -504,7 +504,7 @@ async fn release_refuses_in_the_documented_order_and_never_releases_blind() {
     ] {
         let r = w
             .http
-            .post(format!("http://{}/admin/volumes/orphans/release", w.addr))
+            .post(format!("http://{}/admin/volume-orphans/release", w.addr))
             .bearer_auth(&w.admin)
             .json(&bad)
             .send()
@@ -525,8 +525,8 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     let w = world().await;
     hold(&w).await;
     // 401 / 403 on both routes; a failed release changes nothing.
-    assert_eq!(get(&w, "/admin/volumes/orphans", None).await.0, 401);
-    let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.plain)).await;
+    assert_eq!(get(&w, "/admin/volume-orphans", None).await.0, 401);
+    let (s, b) = get(&w, "/admin/volume-orphans", Some(&w.plain)).await;
     assert_eq!(
         (
             s,
@@ -539,7 +539,7 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     assert_eq!((s, b["required_verb"].as_str()), (403, Some("admin")));
     let r = w
         .http
-        .post(format!("http://{}/admin/volumes/orphans/release", w.addr))
+        .post(format!("http://{}/admin/volume-orphans/release", w.addr))
         .json(&json!({"expected_orphans": 0}))
         .send()
         .await
@@ -547,32 +547,14 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     assert_eq!(r.status(), 401);
     assert!(vol::restore_hold(&w.pool).await.unwrap().is_some());
 
-    // The static route answers for `orphans`; any other name is still a class lookup.
-    let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    // The orphan report is its own path; a class lookup of any name is a class lookup.
+    let (s, b) = get(&w, "/admin/volume-orphans", Some(&w.admin)).await;
     assert_eq!((s, b["held"].clone()), (200, json!(true)));
     let (s, b) = get(&w, "/admin/volumes/nothing-here", Some(&w.admin)).await;
     assert_eq!((s, b["code"].as_str()), (404, Some("not_found")));
-    // The class name is reserved on PUT: the static route takes no body (a body is `400 unexpected_body`), and without one it says
-    // `400 invalid_volume`.
-    let r = w
-        .http
-        .put(format!("http://{}/admin/volumes/orphans", w.addr))
-        .bearer_auth(&w.admin)
-        .json(&json!({"name": "orphans", "scope": "principal", "size_mib": 128}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
-    assert_eq!(r.json::<Value>().await.unwrap()["code"], "unexpected_body");
-    let r = w
-        .http
-        .put(format!("http://{}/admin/volumes/orphans", w.addr))
-        .bearer_auth(&w.admin)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
-    assert_eq!(r.json::<Value>().await.unwrap()["code"], "invalid_volume");
+    // The old paths are gone, without aliases.
+    let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    assert_eq!((s, b["code"].as_str()), (404, Some("not_found")));
     // And the per-class routes keep working next to it.
     let r = w
         .http
@@ -585,27 +567,19 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     assert_eq!(r.status(), 201);
     let (s, b) = get(&w, "/admin/volumes/scratch1/instances", Some(&w.admin)).await;
     assert_eq!((s, b["items"].clone()), (200, json!([])));
-    // A class that existed under the reserved name before it was reserved can still be deleted.
-    vol::put_class(
-        &w.pool,
-        &vol::VolumeClass {
-            name: "orphans".into(),
-            scope: "principal".into(),
-            size_mib: Some(128),
-            storage_class: None,
-            idle_days: Some(30),
-            claim: None,
-            description: String::new(),
-        },
-    )
-    .await
-    .unwrap();
+    // `orphans` is an ordinary class name now.
+    let url = format!("http://{}/admin/volumes/orphans", w.addr);
     let r = w
         .http
-        .delete(format!("http://{}/admin/volumes/orphans", w.addr))
+        .put(&url)
         .bearer_auth(&w.admin)
+        .json(&json!({"name": "orphans", "scope": "principal", "size_mib": 128}))
         .send()
         .await
         .unwrap();
+    assert_eq!(r.status(), 201);
+    let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    assert_eq!((s, b["name"].as_str()), (200, Some("orphans")));
+    let r = w.http.delete(&url).bearer_auth(&w.admin).send().await.unwrap();
     assert_eq!(r.status(), 204);
 }

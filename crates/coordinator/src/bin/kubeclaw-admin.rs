@@ -4082,7 +4082,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Volume(VolumeArgs { action }) => match action {
             VolumeAction::Orphans(VolumeOrphansArgs { action }) => match action {
                 VolumeOrphansAction::List(VolumeListArgs { token: TokenArg { token } }) => {
-                    let resp = client.get(admin_url(&cli.url, &["volumes", "orphans"])?).bearer_auth(&token).send().await?;
+                    let resp = client.get(admin_url(&cli.url, &["volume-orphans"])?).bearer_auth(&token).send().await?;
                     let status = resp.status();
                     let response_body = resp.text().await.unwrap_or_default();
                     if !status.is_success() {
@@ -4097,7 +4097,7 @@ async fn run() -> anyhow::Result<()> {
                         release_body["expected_names_sha256"] = serde_json::Value::String(h);
                     }
                     let resp = client
-                        .post(admin_url(&cli.url, &["volumes", "orphans", "release"])?)
+                        .post(admin_url(&cli.url, &["volume-orphans", "release"])?)
                         .bearer_auth(&token)
                         .json(&release_body)
                         .send()
@@ -5712,7 +5712,7 @@ async fn run() -> anyhow::Result<()> {
                     req["native_identity"] = n.into();
                 }
                 let resp = client
-                    .post(admin_url(&cli.url, &["identities", "clear-relink"])?)
+                    .post(admin_url(&cli.url, &["identity-relinks", "clear"])?)
                     .bearer_auth(&token)
                     .json(&req)
                     .send()

@@ -1021,7 +1021,7 @@ async fn clear_relink_is_escalation_guarded_per_identity_and_in_bulk() {
         let client = client.clone();
         async move {
             client
-                .post(format!("http://{addr}/admin/identities/clear-relink"))
+                .post(format!("http://{addr}/admin/identity-relinks/clear"))
                 .bearer_auth(tok)
                 .json(&body)
                 .send()
@@ -1179,7 +1179,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     assert_eq!(bad["code"], "invalid_needs_relink");
     // per-identity clear, then bulk clear: counts, audit, fingerprints kept
     let c1: Value = client
-        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .post(format!("http://{addr}/admin/identity-relinks/clear"))
         .bearer_auth(&t)
         .json(&json!({"channel_instance": "dev-a", "native_identity": "x"}))
         .send()
@@ -1190,7 +1190,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         .unwrap();
     assert_eq!(c1["cleared"], 1);
     let c2: Value = client
-        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .post(format!("http://{addr}/admin/identity-relinks/clear"))
         .bearer_auth(&t)
         .json(&json!({"channel_instance": "dev-a"}))
         .send()
@@ -1220,7 +1220,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
         "the per-identity and the bulk clear are told apart"
     );
     let denied = client
-        .post(format!("http://{addr}/admin/identities/clear-relink"))
+        .post(format!("http://{addr}/admin/identity-relinks/clear"))
         .bearer_auth(&wrong)
         .json(&json!({"channel_instance": "dev-b"}))
         .send()

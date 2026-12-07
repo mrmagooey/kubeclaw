@@ -70,7 +70,7 @@ fn declarations_match_the_table_and_are_well_formed() {
             d.path
         );
         assert!(
-            !d.responses.is_empty() || d.always_refuses,
+            !d.responses.is_empty(),
             "{} {} declares no success response",
             d.method,
             d.path

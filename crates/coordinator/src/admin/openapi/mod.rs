@@ -69,8 +69,6 @@ pub struct RouteDoc {
     pub events: Vec<(&'static str, Value)>,
     /// A route a client reaches without a credential declares it here when the table does not (probes outside the table).
     pub probe: bool,
-    /// A route that has no success response: it always refuses (a reserved name). Its errors are its whole contract.
-    pub always_refuses: bool,
 }
 
 /// Starts the declaration of `method path`.
@@ -93,7 +91,6 @@ pub fn doc(
         errors: &[],
         events: Vec::new(),
         probe: false,
-        always_refuses: false,
     }
 }
 
@@ -193,12 +190,6 @@ impl RouteDoc {
     /// A `text/plain` success with exactly this body.
     pub fn ok_text(mut self, status: u16, text: &'static str) -> Self {
         self.responses.push((status, Resp::Text(text)));
-        self
-    }
-
-    /// Marks a route that never succeeds (no success response is declared).
-    pub fn always_refuses(mut self) -> Self {
-        self.always_refuses = true;
         self
     }
 

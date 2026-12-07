@@ -347,10 +347,10 @@ parentheses after the message.
 | `volume_immutable` | `PUT /admin/volumes/:name` | an immutable field changes while instances exist (`field` names it) |
 | `volume_in_use` | `DELETE /admin/volumes/:name` | a tool or sandbox manifest names the class |
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
-| `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
-| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
+| `no_hold` | `POST /admin/volume-orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
+| `orphans_changed` | `POST /admin/volume-orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
 | `foreground_run` | `POST /admin/agent-runs/:id/cancel` | the run is a foreground run (it has no task); the body carries `turn_id`: `POST /admin/turns/:turn_id/cancel` |
-| `hold_changed` | `POST /admin/volumes/orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
+| `hold_changed` | `POST /admin/volume-orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
 | `backend_read_only` | `PUT /admin/secrets/:name`, `DELETE /admin/secrets/:name` | the secret backend is the read-only `file` backend |
@@ -373,7 +373,7 @@ server did not issue is a `400` naming `cursor`.
 
 Not every `GET` is a collection. These answer one object or a computed report and never use `items`: `GET /v1/session`,
 `GET /admin/registration`, `GET /admin/users/:username`, `GET /admin/users/:username/effective-permissions`, `GET /admin/usage`, `GET /v1/usage`, `GET /v1/delegated/usage`,
-`GET /admin/volumes/orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
+`GET /admin/volume-orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
 entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
@@ -392,7 +392,7 @@ seconds in a key ending `_secs` (`ttl_secs`, `deadline_secs`, `timeout_secs`, `a
 The registry manifests of tools, sandboxes, capabilities and channels are documents authored against the published schemas
 (`crates/proto/schemas/`) and keep their own key names (`timeout_seconds`, `background.deadline_seconds`).
 
-Exceptions to these units: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names. The model-facing `start_agent` argument is `deadline_seconds`; the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds: a client paging by time uses cursors, not displayed timestamps. Action routes answer a report, not the resource: `POST .../erase`, `POST /admin/volumes/orphans/release`, `POST /admin/identities/clear-relink`; `POST /admin/secrets` is a named upsert; a cancel of an ended turn is `404` (turns are live objects); `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously (list the instances with `status=erasing` for the count). Every key of a view is present: `warnings` is `[]` and `ceiling`, `credential`, `api_key` are `null` when empty (exempt: selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`; the error envelope; and the registry documents: the manifests of tools, capabilities and channel types, whose PUT answers what the GET answers and adds `warnings` only when there are some, the sandbox manifest, whose unset optional members are absent, and a volume class, whose unset `size_mib`, `storage_class`, `idle_days` and `claim` are absent). Body fields: `POST /admin/identities/clear-relink` takes `channel_instance` (CLI `--channel-instance`); a service view names `origin_channel_instance`.
+Exceptions to these units: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names. The model-facing `start_agent` argument is `deadline_seconds`; the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds: a client paging by time uses cursors, not displayed timestamps. Action routes answer a report, not the resource: `POST .../erase`, `POST /admin/volume-orphans/release`, `POST /admin/identity-relinks/clear`; `POST /admin/secrets` is a named upsert; a cancel of an ended turn is `404` (turns are live objects); `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously (list the instances with `status=erasing` for the count). Every key of a view is present: `warnings` is `[]` and `ceiling`, `credential`, `api_key` are `null` when empty (exempt: selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`; the error envelope; and the registry documents: the manifests of tools, capabilities and channel types, whose PUT answers what the GET answers and adds `warnings` only when there are some, the sandbox manifest, whose unset optional members are absent, and a volume class, whose unset `size_mib`, `storage_class`, `idle_days` and `claim` are absent). Body fields: `POST /admin/identity-relinks/clear` takes `channel_instance` (CLI `--channel-instance`); a service view names `origin_channel_instance`.
 
 ### Filters, identifiers and mutations
 
@@ -982,7 +982,7 @@ Read. One identity row, or `404`.
 
 Admin. Unlinks. `204`, and `204` again when it is not linked; `403 escalation_refused` as for linking.
 
-### POST /admin/identities/clear-relink
+### POST /admin/identity-relinks/clear
 
 Admin. Body `{"channel_instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
 clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one audit row.
@@ -1192,21 +1192,13 @@ Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (
 
 Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing, gone, or never existed under that class), `400` for an id that is not a UUID.
 
-### GET /admin/volumes/orphans
+### GET /admin/volume-orphans
 
-Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_secs"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_secs"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. It is its own path, not a class: a volume class may be named `orphans` like any other.
 
-### POST /admin/volumes/orphans/release
+### POST /admin/volume-orphans/release
 
 Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `503` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
-
-### PUT /admin/volumes/orphans
-
-Grant `admin:volumes`, admin. Always `400` `invalid_volume`: `orphans` is a reserved class name.
-
-### DELETE /admin/volumes/orphans
-
-Grant `admin:volumes`, admin. Deletes a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).
 
 ## Channel instances
 

@@ -107,7 +107,7 @@ fn note<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
     }
 }
 
-/// The orphan predicate (spec 9.2), shared by sweep step (d), `GET /admin/volumes/orphans` and the release guard: the PVCs are listed
+/// The orphan predicate (spec 9.2), shared by sweep step (d), `GET /admin/volume-orphans` and the release guard: the PVCs are listed
 /// BEFORE the rows are read (a row is inserted before its PVC, so a PVC of the earlier listing whose id is missing from the later read
 /// really has no row), then filtered: it has a volume id, is not deleting, not owned, no row has that id, no deployment class claims its
 /// name, its name is the one the id derives (a label naming another volume is not ours) and it is at least `ORPHAN_AGE` old.

@@ -1,5 +1,5 @@
 //! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&channel_instance=<id>]` and
-//! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
+//! `POST /admin/identity-relinks/clear`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
 
@@ -204,7 +204,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("DELETE", "/admin/identities/:provider/:subject", "Unlink an identity (also when it is not linked).", "identities")
             .no_content(204)
             .errors(&["invalid_identity", "escalation_refused"]),
-        doc("POST", "/admin/identities/clear-relink", "Clear `needs_relink` of one identity or a whole channel instance.", "identities")
+        doc("POST", "/admin/identity-relinks/clear", "Clear `needs_relink` of one identity or a whole channel instance.", "identities")
             .body(clear)
             .ok(200, obj(vec![("cleared", integer())]))
             .errors(&["escalation_refused"]),

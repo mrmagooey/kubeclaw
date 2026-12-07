@@ -18,15 +18,12 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::manifest_error::name_mismatch;
-use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{require_admin_grant, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
-
-/// A class cannot be named this: `/admin/volumes/orphans` is the post-restore orphan list route, which wins over `/admin/volumes/:name`.
-pub const RESERVED_NAME: &str = "orphans";
 
 /// The default `idle_days` of a principal or conversation class (V3).
 pub const DEFAULT_IDLE_DAYS: u32 = 30;
@@ -253,9 +250,6 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
     if !is_class_name(&c.name) {
         return Err(invalid("name", "name must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit"));
     }
-    if c.name == RESERVED_NAME {
-        return Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")));
-    }
     if !volume::SCOPES.contains(&c.scope.as_str()) {
         return Err(invalid(
             "scope",
@@ -472,26 +466,6 @@ pub async fn delete_volume_route(
 
 // ---------- orphan PVCs and the post-restore hold (docs/specs/2026-12-01-v2-data-governance.md 9.4) ----------
 
-/// `PUT /admin/volumes/orphans`: the static orphan route shadows `/admin/volumes/:name`, so a PUT of the reserved name lands here
-/// and is answered with the same 400 a body naming it gets.
-#[allow(clippy::result_large_err)]
-pub async fn put_reserved_name_route(_: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-    _: NoBody,
-) -> Result<Response, AdminError> {
-    Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
-}
-
-/// `DELETE /admin/volumes/orphans`: a class created under that name before it was reserved must stay deletable.
-#[allow(clippy::result_large_err)]
-pub async fn delete_reserved_name_route(
-    state: State<Arc<AdminState>>,
-    authed: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<StatusCode, AdminError> {
-    delete_volume_route(state, authed, AdminPath(RESERVED_NAME.to_string()), StrictQuery(NoParams {})).await
-}
-
 fn volumes_unavailable() -> AdminError {
     AdminError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -529,7 +503,7 @@ async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, 
     })
 }
 
-/// `GET /admin/volumes/orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
+/// `GET /admin/volume-orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
 #[allow(clippy::result_large_err)]
 pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
@@ -577,7 +551,7 @@ pub struct ReleaseBody {
     expected_names_sha256: Option<String>,
 }
 
-/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `503 volumes_unavailable`,
+/// `POST /admin/volume-orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `503 volumes_unavailable`,
 /// the listing (`503`: never released blind), `409 orphans_changed` (the count, and the names hash when one was given), then the release
 /// of the marker read at the start only (`409 hold_changed` when a newer restore marker replaced it meanwhile, `409 no_hold` when it was
 /// released meanwhile), one audit row and the gauge.
@@ -727,8 +701,7 @@ pub async fn delete_instance_route(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// The declarations of these routes. `/admin/volumes/orphans` is the one static sibling of `/admin/volumes/:name`: in OpenAPI the
-/// literal path wins over the templated one, as in the router, and `orphans` is a reserved class name (`PUT` answers `400`).
+/// The declarations of these routes.
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
@@ -747,19 +720,13 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     let release = obj_opt(vec![("expected_orphans", integer())], vec![("expected_names_sha256", string())]);
     vec![
         doc("GET", "/admin/volumes", "List volume classes, ordered by name.", "volumes").paged().ok(200, page(r("VolumeClass"))),
-        doc("GET", "/admin/volumes/orphans", "The post-restore hold on orphan PVC deletion and the orphan candidates (a report).", "volumes")
+        doc("GET", "/admin/volume-orphans", "The post-restore hold on orphan PVC deletion and the orphan candidates (a report).", "volumes")
             .ok(200, r("VolumeOrphans"))
             .errors(ORPHANS),
-        doc("POST", "/admin/volumes/orphans/release", "Release the restore hold after the operator reviewed the orphans (a report).", "volumes")
+        doc("POST", "/admin/volume-orphans/release", "Release the restore hold after the operator reviewed the orphans (a report).", "volumes")
             .body(release)
             .ok(200, r("VolumeOrphansReleased"))
             .errors(&["no_hold", "orphans_changed", "hold_changed", "volumes_unavailable", "kubernetes_unavailable"]),
-        doc("PUT", "/admin/volumes/orphans", "Always `400 invalid_volume`: `orphans` is a reserved class name.", "volumes")
-            .always_refuses()
-            .errors(&["invalid_volume"]),
-        doc("DELETE", "/admin/volumes/orphans", "Delete a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).", "volumes")
-            .no_content(204)
-            .errors(&["volume_in_use", "volume_has_instances"]),
         doc("PUT", "/admin/volumes/:name", "Create or replace a volume class (201 created, 200 replaced).", "volumes")
             .body(class_body)
             .ok(201, r("VolumeClass"))

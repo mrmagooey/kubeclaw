@@ -154,7 +154,6 @@ const BODYLESS: &[(&str, &str)] = &[
     ("POST", "/admin/services/:id/approve"),
     ("POST", "/admin/services/:id/reject"),
     ("POST", "/admin/services/:id/disable"),
-    ("PUT", "/admin/volumes/orphans"),
     ("POST", "/admin/approvals/:id/deny"),
     ("POST", "/admin/tasks/:id/cancel"),
     ("POST", "/admin/turns/:turn_id/cancel"),
@@ -228,7 +227,7 @@ fn session_and_users() -> Vec<R> {
             .b(r#"{"provider":"channel:zz","subject":"s","username":"alice"}"#),
         r("GET", "/admin/identities/:provider/:subject", Root, Item),
         r("DELETE", "/admin/identities/:provider/:subject", Root, Item),
-        r("POST", "/admin/identities/clear-relink", Root, Item).b(r#"{"channel_instance":"zz"}"#),
+        r("POST", "/admin/identity-relinks/clear", Root, Item).b(r#"{"channel_instance":"zz"}"#),
         r("GET", "/admin/access-grants", Root, LIST)
             .collection()
             .a(),
@@ -400,10 +399,8 @@ fn usage_conversations_volumes() -> Vec<R> {
         r("PUT", "/admin/conversations/:id/hold", Root, Item).b(r#"{"hold":true}"#),
         r("GET", "/admin/retention/conversations/preview", Root, Report).report(),
         r("GET", "/admin/volumes", Root, LIST).collection(),
-        r("GET", "/admin/volumes/orphans", Root, Report).report(),
-        r("PUT", "/admin/volumes/orphans", Root, Item),
-        r("DELETE", "/admin/volumes/orphans", Root, Item),
-        r("POST", "/admin/volumes/orphans/release", Root, Item).b(r#"{"expected_orphans":0}"#),
+        r("GET", "/admin/volume-orphans", Root, Report).report(),
+        r("POST", "/admin/volume-orphans/release", Root, Item).b(r#"{"expected_orphans":0}"#),
         r("GET", "/admin/volumes/:name", Root, Item),
         r("PUT", "/admin/volumes/:name", Root, Item).b(VOLUME_BODY),
         r("DELETE", "/admin/volumes/:name", Root, Item),
@@ -986,6 +983,35 @@ fn every_route_of_the_table_is_listed() {
     assert!(!is_canonical_timestamp("2026-12-06T09:30:00.123456+00:00"));
 }
 
+/// Convention 2: no keyword sits in a path-parameter position. Under one prefix (parameters normalised), a position holds either
+/// static segments or one parameter, never both, so a literal can never shadow an id or a name.
+#[test]
+fn no_static_path_segment_has_a_sibling_parameter_segment() {
+    use std::collections::{BTreeMap, BTreeSet};
+    // prefix -> (static names seen, parameter names seen) at the next position
+    let mut at: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for t in route_table() {
+        let mut prefix = String::new();
+        for seg in t.path.split('/').skip(1) {
+            let e = at.entry(prefix.clone()).or_default();
+            match seg.strip_prefix(':') {
+                Some(name) => e.1.insert(name.to_string()),
+                None => e.0.insert(seg.to_string()),
+            };
+            prefix.push('/');
+            prefix.push_str(if seg.starts_with(':') { ":" } else { seg });
+        }
+    }
+    let mut bad = Vec::new();
+    for (prefix, (statics, params)) in &at {
+        if !statics.is_empty() && !params.is_empty() {
+            bad.push(format!("{prefix}/: static {statics:?} beside parameter {params:?}"));
+        }
+        assert!(params.len() <= 1, "{prefix}/: two parameter names {params:?} at one position");
+    }
+    assert!(bad.is_empty(), "keywords in parameter positions: {bad:#?}");
+}
+
 #[tokio::test]
 async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_route() {
     let (w, _turns) = world().await;
@@ -1369,7 +1395,7 @@ async fn a_bodiless_route_refuses_a_non_empty_body() {
         seen += 1;
     }
     assert_eq!(seen, BODYLESS.len());
-    assert_eq!(seen, 18);
+    assert_eq!(seen, 17);
 }
 
 #[tokio::test]
@@ -2381,7 +2407,6 @@ const PUT_NOT_CREATE: &[(&str, &str)] = &[
     ("/admin/registration", "the singleton policy: 200"),
     ("/admin/conversations/:id/owner", "sets a field of an existing conversation: 200"),
     ("/admin/conversations/:id/hold", "sets a field of an existing conversation: 200"),
-    ("/admin/volumes/orphans", "the legacy reserved name: 400"),
     ("/admin/secrets/:name", "needs a secret backend, which this world has not (503); asserted with a backend in admin_secrets.rs"),
 ];
 
@@ -2502,10 +2527,10 @@ const POST_ACTIONS: &[&str] = &[
     "/admin/users/:username/approve",
     "/admin/users/:username/erase",
     "/admin/authz/check",
-    "/admin/identities/clear-relink",
+    "/admin/identity-relinks/clear",
     "/admin/channel-instances/:id/credential",
     "/admin/registry/capabilities/:name/service-token/rotate",
-    "/admin/volumes/orphans/release",
+    "/admin/volume-orphans/release",
     "/admin/services/:id/approve",
     "/admin/services/:id/reject",
     "/admin/services/:id/disable",
