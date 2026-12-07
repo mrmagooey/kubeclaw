@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use body::run_turn_body;
 use tools::{
-    authorize_capability_tool, authorize_credential, authorize_sandbox, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
+    audited, authorize_capability_tool, authorize_credential, authorize_sandbox, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -1756,15 +1756,13 @@ async fn admit_tool_call_steps<'a>(
     // A capability tool is re-authorized per tool (`capability:<name>/<raw
     // tool>`, G2/G10): a capability-level grant covers that resource through
     // the grant hierarchy, so listing and calling are decided by the same code.
-    // The re-authorization gates a call that is about to run: the engine must audit it (never a non-auditing dry-run view).
-    kubeclaw_policy::require_auditing(deps.policy.as_ref())?;
     let still_authorized = match &tool.source {
         ToolSource::Capability { capability, raw_tool_name } => {
-            authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?
+            authorize_capability_tool(audited(deps.policy.as_ref())?, ctx, &capability.name, raw_tool_name, rationale).await?
         }
         // `authorize_tool` passes `ctx.agent_run()` to the audit row, for every call of a run (Q20).
         ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => {
-            authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
+            authorize_tool(audited(deps.policy.as_ref())?, ctx, name, rationale).await?
         }
         // docs/specs/2026-11-26-v2-sandbox-exec.md S17: the sandbox tool has no `tool:` resource. The sandbox is read leniently from the
         // arguments (they are not schema-checked yet) and must be one this turn's listing offered; then `sandbox:<name>` decides.

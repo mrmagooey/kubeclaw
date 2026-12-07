@@ -347,6 +347,7 @@ pub const CODES: &[CodeSpec] = &[
         "a mandatory guard hook cannot use user credentials",
     ),
     c("invalid_active", 400, "the `active` filter is not a boolean"),
+    c("invalid_all", 400, "the `all` parameter of a report is not a boolean"),
     c("invalid_approvals", 400, "`approvals` is not a boolean"),
     c("invalid_arguments", 400, "`arguments` does not validate for the tool"),
     c("invalid_attachments", 400, "`attachments` is not valid"),

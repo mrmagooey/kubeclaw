@@ -103,6 +103,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `grantor_is_delegate` | 400 | - | an operator cannot grant themselves access to another user's data |
 | `group_policy_not_applicable` | 400 | - | the channel type has no group policy |
 | `invalid_active` | 400 | - | the `active` filter is not a boolean |
+| `invalid_all` | 400 | - | the `all` parameter of a report is not a boolean |
 | `invalid_after_id` | 400 | - | `after_id` is not a valid audit id |
 | `invalid_agent_profile` | 400 | - | the agent profile does not validate |
 | `invalid_approvals` | 400 | - | `approvals` is not a boolean |

@@ -464,6 +464,7 @@ mod tests {
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
             ("mod.rs", ".merge(discovery_routes::routes())", 1),
             ("mod.rs", ".merge(permissions_routes::routes())", 1),
+            ("mod.rs", ".merge(watchers_routes::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(access_grant_routes::routes())", 1),
             ("mod.rs", ".merge(delegated_api::routes())", 1),

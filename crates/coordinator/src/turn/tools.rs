@@ -345,6 +345,13 @@ pub async fn authorize_capability(
     authorize_capability_in_run(policy, ctx.principal, &ctx.channel_instance, capability_name, ctx.agent_run()).await
 }
 
+/// The policy of an action that is about to run, checked to audit: a non-auditing dry-run view is an internal error, never a decision
+/// (`kubeclaw_policy::require_auditing`). A model's tool call is re-authorized through this.
+pub fn audited(policy: &dyn PolicyEngine) -> anyhow::Result<&dyn PolicyEngine> {
+    kubeclaw_policy::require_auditing(policy)?;
+    Ok(policy)
+}
+
 /// The resource strings every `authorize_*` check below decides, and `required::required_resources` lists (one place for each name).
 pub fn tool_resource(name: &str) -> String {
     format!("tool:{name}")
