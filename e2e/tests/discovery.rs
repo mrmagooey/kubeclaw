@@ -85,7 +85,12 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let restore = api_instance_body(&self.original, self.original["ceiling_role"].as_str().filter(|r| *r != ROLE));
+        let restore = api_instance_body(
+            &self.original,
+            self.original["ceiling_role"]
+                .as_str()
+                .filter(|r| *r != ROLE),
+        );
         if let Err(e) = op_file(&self.admin, &["channel-instance", "put"], &restore) {
             eprintln!("discovery cleanup: restoring {API_INSTANCE} failed: {e:#}");
         }
@@ -97,7 +102,13 @@ impl Drop for Guard {
 
 /// The `name`s of the items of a `... mine` listing, in order.
 fn names(list: &Value) -> Vec<String> {
-    list.as_array().map(|a| a.iter().filter_map(|i| i["name"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+    list.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -118,7 +129,12 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
     seed_e2e_fixture_with_capability_and(
         SEED_INSTANCE,
         USER,
-        &["api:tool_calls", "api:agent_runs", &format!("agent:{PROFILE}"), &format!("tool:{OUTSIDE}")],
+        &[
+            "api:tool_calls",
+            "api:agent_runs",
+            &format!("agent:{PROFILE}"),
+            &format!("tool:{OUTSIDE}"),
+        ],
         &[],
         &[
             "--register-tool",
@@ -133,7 +149,9 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
             &ungranted,
         ],
     )?;
-    psql_scalar(&format!("UPDATE tool_manifest SET requires_approval = true WHERE name = '{GATED}'"))?;
+    psql_scalar(&format!(
+        "UPDATE tool_manifest SET requires_approval = true WHERE name = '{GATED}'"
+    ))?;
     op_file(
         admin,
         &["agent-profile", "put", PROFILE],
@@ -152,11 +170,32 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
             {"verb": "invoke", "resource": "credential:echo-passthrough"},
         ]}),
     )?;
-    op(admin, &["binding", "create", "--role", ROLE, "--subject-kind", "channel_instance", "--subject", API_INSTANCE], None)?;
-    op_file(admin, &["channel-instance", "put"], &api_instance_body(&guard.original, Some(ROLE)))?;
+    op(
+        admin,
+        &[
+            "binding",
+            "create",
+            "--role",
+            ROLE,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            API_INSTANCE,
+        ],
+        None,
+    )?;
+    op_file(
+        admin,
+        &["channel-instance", "put"],
+        &api_instance_body(&guard.original, Some(ROLE)),
+    )?;
 
     // ---- keys: an ordinary key of the user's own, and a tool-call key for http_get minted by the operator ----
-    op(admin, &["user", "set-password", "--username", USER], Some(&format!("{USER_PW}\n")))?;
+    op(
+        admin,
+        &["user", "set-password", "--username", USER],
+        Some(&format!("{USER_PW}\n")),
+    )?;
     let owner_token = admin_login_waiting_out_throttle(&admin.binary, &admin.addr, USER, USER_PW)?;
     let mint = |extra: &[&str], token: &str, own: bool| -> Result<String> {
         let name = unique("discovery-key");
@@ -167,7 +206,10 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
-        ensure!(ok && out.trim().starts_with("kcak_"), "api-key create {extra:?}: {err}");
+        ensure!(
+            ok && out.trim().starts_with("kcak_"),
+            "api-key create {extra:?}: {err}"
+        );
         Ok(out.trim().to_string())
     };
     let plain_key = mint(&[], &owner_token, true)?;
@@ -182,32 +224,80 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
         ensure!(ok, "kubeclaw-admin {args:?} failed: {err}");
         serde_json::from_str(&out).with_context(|| format!("not JSON: {out}"))
     };
-    let user_id = psql_scalar(&format!("SELECT id FROM \"user\" WHERE username = '{USER}'"))?;
-    let audit_rows = || -> Result<String> { psql_scalar(&format!("SELECT count(*) FROM authz_audit WHERE principal = '{user_id}'")) };
+    let user_id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{USER}'"
+    ))?;
+    let audit_rows = || -> Result<String> {
+        psql_scalar(&format!(
+            "SELECT count(*) FROM authz_audit WHERE principal = '{user_id}'"
+        ))
+    };
 
     // 1. The key lists its tools: granted AND inside the ceiling AND a foreground registry tool. The gated one says it needs approvals.
     let before = audit_rows()?;
     let tools = view(&plain_key, &["tools", "mine"])?;
-    ensure!(names(&tools) == [GATED.to_string(), "http_get".to_string()], "the listed tools: {tools}");
-    let item = |n: &str| tools.as_array().and_then(|a| a.iter().find(|i| i["name"] == n)).cloned().unwrap_or(Value::Null);
-    ensure!(item(GATED)["requires_approval"] == true && item("http_get")["requires_approval"] == false, "{tools}");
-    ensure!(item("http_get")["args_json_schema"].is_object(), "a schema is listed: {tools}");
+    ensure!(
+        names(&tools) == [GATED.to_string(), "http_get".to_string()],
+        "the listed tools: {tools}"
+    );
+    let item = |n: &str| {
+        tools
+            .as_array()
+            .and_then(|a| a.iter().find(|i| i["name"] == n))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    ensure!(
+        item(GATED)["requires_approval"] == true && item("http_get")["requires_approval"] == false,
+        "{tools}"
+    );
+    ensure!(
+        item("http_get")["args_json_schema"].is_object(),
+        "a schema is listed: {tools}"
+    );
     // A listing is not an authorization decision: it writes no audit row for the user.
-    ensure!(audit_rows()? == before, "listing the tools wrote audit rows");
+    ensure!(
+        audit_rows()? == before,
+        "listing the tools wrote audit rows"
+    );
 
     // 2. A tool-call key lists only its scope, and cannot list profiles.
     let scoped = view(&scoped_key, &["tools", "mine"])?;
-    ensure!(names(&scoped) == ["http_get".to_string()], "a scoped key lists its scope: {scoped}");
+    ensure!(
+        names(&scoped) == ["http_get".to_string()],
+        "a scoped key lists its scope: {scoped}"
+    );
     let (ok, _, err) = cli(&scoped_key, &["agent-profiles", "mine"])?;
-    ensure!(!ok && err.contains("key_scope"), "a tool-call key is refused the profiles: {err}");
+    ensure!(
+        !ok && err.contains("key_scope"),
+        "a tool-call key is refused the profiles: {err}"
+    );
 
     // 3. The profiles: the one this user may name, with the tools a run of it would be offered (the gated tool needs approvals).
     let profiles = view(&plain_key, &["agent-profiles", "mine"])?;
-    ensure!(names(&profiles) == [PROFILE.to_string()], "the listed profiles: {profiles}");
-    ensure!(profiles[0]["tools"] == json!(["http_get"]), "a run is offered what the user may call: {profiles}");
+    ensure!(
+        names(&profiles) == [PROFILE.to_string()],
+        "the listed profiles: {profiles}"
+    );
+    ensure!(
+        profiles[0]["tools"] == json!(["http_get"]),
+        "a run is offered what the user may call: {profiles}"
+    );
 
     // 4. A listed tool starts and completes; an unlisted tool, and a gated one without approvals, are refused as unavailable.
-    let done = view(&scoped_key, &["tool-call", "start", "--tool", "http_get", "--arguments", r#"{"path":"/get?m=disc-1"}"#, "--wait", "25"])?;
+    let done = view(
+        &scoped_key,
+        &[
+            "tool-call",
+            "start",
+            "--tool",
+            "http_get",
+            "--arguments",
+            r#"{"path":"/get?m=disc-1"}"#,
+            "--wait",
+            "25",
+        ],
+    )?;
     let done = if done["status"] == "completed" {
         done
     } else {
@@ -228,35 +318,101 @@ fn a_key_lists_what_it_may_call_and_the_operator_asks_the_same_questions() -> Re
     ensure!(done["is_error"] == false, "the listed tool ran: {done}");
     for tool in [UNGRANTED, OUTSIDE, GATED] {
         let (ok, _, err) = cli(&plain_key, &["tool-call", "start", "--tool", tool])?;
-        ensure!(!ok && err.contains("tool_not_available"), "{tool} is not listed as startable without approvals, and a start refuses it: {err}");
+        ensure!(
+            !ok && err.contains("tool_not_available"),
+            "{tool} is not listed as startable without approvals, and a start refuses it: {err}"
+        );
     }
 
     // 5. The operator: what can the user do, through the API channel, and would a request be allowed?
     let report: Value = serde_json::from_str(&op(admin, &["user", "permissions", USER], None)?)?;
-    let held = |r: &str| report["permissions"].as_array().is_some_and(|p| p.iter().any(|g| g["verb"] == "invoke" && g["resource"] == r));
-    ensure!(held("tool:http_get") && held(&format!("tool:{OUTSIDE}")) && !held(&format!("tool:{UNGRANTED}")), "{report}");
-    ensure!(report["api_keys"]["count"].as_i64() >= Some(2) && report["api_keys"]["tool_scoped_count"].as_i64() >= Some(1), "{report}");
-    let report: Value = serde_json::from_str(&op(admin, &["user", "permissions", USER, "--channel-instance", API_INSTANCE], None)?)?;
-    let on_channel = |r: &str| report["effective_on_channel"].as_array().is_some_and(|p| p.iter().any(|g| g["resource"] == r));
-    ensure!(on_channel("tool:http_get") && !on_channel(&format!("tool:{OUTSIDE}")), "the ceiling narrows what the user holds: {report}");
-    ensure!(report["ceiling"]["roles"].as_array().is_some_and(|r| r.iter().any(|n| n == ROLE)), "{report}");
+    let held = |r: &str| {
+        report["permissions"].as_array().is_some_and(|p| {
+            p.iter()
+                .any(|g| g["verb"] == "invoke" && g["resource"] == r)
+        })
+    };
+    ensure!(
+        held("tool:http_get")
+            && held(&format!("tool:{OUTSIDE}"))
+            && !held(&format!("tool:{UNGRANTED}")),
+        "{report}"
+    );
+    ensure!(
+        report["api_keys"]["count"].as_i64() >= Some(2)
+            && report["api_keys"]["tool_scoped_count"].as_i64() >= Some(1),
+        "{report}"
+    );
+    let report: Value = serde_json::from_str(&op(
+        admin,
+        &[
+            "user",
+            "permissions",
+            USER,
+            "--channel-instance",
+            API_INSTANCE,
+        ],
+        None,
+    )?)?;
+    let on_channel = |r: &str| {
+        report["effective_on_channel"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|g| g["resource"] == r))
+    };
+    ensure!(
+        on_channel("tool:http_get") && !on_channel(&format!("tool:{OUTSIDE}")),
+        "the ceiling narrows what the user holds: {report}"
+    );
+    ensure!(
+        report["ceiling"]["roles"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|n| n == ROLE)),
+        "{report}"
+    );
 
     let before = audit_rows()?;
     let check = |resource: &str, channel: bool| -> Result<Value> {
-        let mut args = vec!["authz", "check", "--user", USER, "--verb", "invoke", "--resource", resource];
+        let mut args = vec![
+            "authz",
+            "check",
+            "--user",
+            USER,
+            "--verb",
+            "invoke",
+            "--resource",
+            resource,
+        ];
         if channel {
             args.extend(["--channel-instance", API_INSTANCE]);
         }
         serde_json::from_str(&op(admin, &args, None)?).context("authz check output")
     };
     let allowed = check("tool:http_get", true)?;
-    ensure!(allowed["allowed"] == true && allowed["reason"] == "allowed", "{allowed}");
+    ensure!(
+        allowed["allowed"] == true && allowed["reason"] == "allowed",
+        "{allowed}"
+    );
     let stopped = check(&format!("tool:{OUTSIDE}"), true)?;
-    ensure!(stopped["allowed"] == false && stopped["reason"] == "ceiling_denied" && stopped["matched"].is_object(), "{stopped}");
+    ensure!(
+        stopped["allowed"] == false
+            && stopped["reason"] == "ceiling_denied"
+            && stopped["matched"].is_object(),
+        "{stopped}"
+    );
     let none = check(&format!("tool:{UNGRANTED}"), false)?;
-    ensure!(none["allowed"] == false && none["reason"] == "no_grant" && none["matched"].is_null(), "{none}");
+    ensure!(
+        none["allowed"] == false && none["reason"] == "no_grant" && none["matched"].is_null(),
+        "{none}"
+    );
     // The answers match what the key could do: the tool the check allows is listed, the ones it denies are not.
-    ensure!(names(&tools).contains(&"http_get".to_string()) && !names(&tools).contains(&OUTSIDE.to_string()), "{tools}");
-    ensure!(audit_rows()? == before, "the dry run wrote audit rows for the user");
+    ensure!(
+        names(&tools).contains(&"http_get".to_string())
+            && !names(&tools).contains(&OUTSIDE.to_string()),
+        "{tools}"
+    );
+    ensure!(
+        audit_rows()? == before,
+        "the dry run wrote audit rows for the user"
+    );
     Ok(())
 }

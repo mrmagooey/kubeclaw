@@ -116,7 +116,10 @@ pub struct GrantSource {
 
 /// The provenance of every effective grant of `principal_id` (the user id as text), ordered for a stable report. The user's status is
 /// not consulted (the nominal grants, like [`user_and_group_grants`]).
-pub async fn user_and_group_grant_sources(pool: &PgPool, principal_id: &str) -> anyhow::Result<Vec<GrantSource>> {
+pub async fn user_and_group_grant_sources(
+    pool: &PgPool,
+    principal_id: &str,
+) -> anyhow::Result<Vec<GrantSource>> {
     Ok(sqlx::query_as(
         r#"
             SELECT rp.verb, rp.resource, r.name AS role, rb.subject_kind, g.name AS "group"

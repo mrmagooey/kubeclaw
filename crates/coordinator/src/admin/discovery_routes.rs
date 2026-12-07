@@ -44,9 +44,11 @@ const PROFILES: Access = Access::Authenticated {
 };
 
 pub(crate) fn routes() -> AdminRoutes {
-    AdminRoutes::new()
-        .get("/v1/tools", tools_route, TOOLS)
-        .get("/v1/agent-profiles", profiles_route, PROFILES)
+    AdminRoutes::new().get("/v1/tools", tools_route, TOOLS).get(
+        "/v1/agent-profiles",
+        profiles_route,
+        PROFILES,
+    )
 }
 
 #[derive(Deserialize)]
@@ -67,7 +69,10 @@ struct ProfilesQuery {
 strict_page!(ProfilesQuery);
 
 /// The caller's starter: the same gates as a start (anonymous 401, disabled 404, unwired 503).
-fn starter(state: &AdminState, authed: &Authed) -> Result<(kubeclaw_store::PrincipalId, Arc<dyn ApiRunStarter>), AdminError> {
+fn starter(
+    state: &AdminState,
+    authed: &Authed,
+) -> Result<(kubeclaw_store::PrincipalId, Arc<dyn ApiRunStarter>), AdminError> {
     let principal = runs::start_caller(state, authed)?;
     match state.agent_run_api.as_ref().and_then(|w| w.upgrade()) {
         Some(s) => Ok((principal, s)),
@@ -89,8 +94,14 @@ async fn tools(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Respons
     let page = q.page().resolve()?;
     // A key's own limit narrows the listing; a scope that cannot be read refuses (never an unscoped listing).
     let scope = tool_call_api::key_scope(state, authed).await?;
-    let mut offers = starter.callable_tools(principal).await.map_err(runs::internal)?;
-    offers.retain(|t| scope.as_ref().is_none_or(|s| s.contains(&t.name)) && q.name.as_ref().is_none_or(|n| *n == t.name));
+    let mut offers = starter
+        .callable_tools(principal)
+        .await
+        .map_err(runs::internal)?;
+    offers.retain(|t| {
+        scope.as_ref().is_none_or(|s| s.contains(&t.name))
+            && q.name.as_ref().is_none_or(|n| *n == t.name)
+    });
     let items = Page::from_all(offers, &page, |t| vec![t.name.clone()]).map(|t| {
         json!({
             "name": t.name,
@@ -102,7 +113,11 @@ async fn tools(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Respons
     Ok(runs::json_response(StatusCode::OK, to_value(items)))
 }
 
-async fn profiles_route(State(state): State<Arc<AdminState>>, authed: Authed, uri: Uri) -> Response {
+async fn profiles_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    uri: Uri,
+) -> Response {
     runs::finish(profiles(&state, &authed, &uri).await)
 }
 
@@ -110,7 +125,10 @@ async fn profiles(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Resp
     let (principal, starter) = starter(state, authed)?;
     let q: ProfilesQuery = strict::parse_query_str(uri.query())?;
     let page = q.page().resolve()?;
-    let offers = starter.startable_profiles(principal).await.map_err(runs::internal)?;
+    let offers = starter
+        .startable_profiles(principal)
+        .await
+        .map_err(runs::internal)?;
     let items = Page::from_all(offers, &page, |p| vec![p.name.clone()]).map(|p| {
         json!({
             "name": p.name,

@@ -194,8 +194,15 @@ fn session_and_users() -> Vec<R> {
         r("POST", "/admin/users", Root, Item)
             .b(r#"{"username":"zz-new","password":"a-long-enough-password"}"#),
         r("GET", "/admin/users/:username", Root, Report).single(),
-        r("GET", "/admin/users/:username/effective-permissions", Root, Report).report(),
-        r("POST", "/admin/authz/check", Root, Item).b(r#"{"user":"alice","verb":"invoke","resource":"tool:x"}"#),
+        r(
+            "GET",
+            "/admin/users/:username/effective-permissions",
+            Root,
+            Report,
+        )
+        .report(),
+        r("POST", "/admin/authz/check", Root, Item)
+            .b(r#"{"user":"alice","verb":"invoke","resource":"tool:x"}"#),
         r("POST", "/admin/users/:username/password", Root, Item)
             .b(r#"{"password":"a-long-enough-password"}"#),
         r("POST", "/admin/users/:username/disable", Root, Item),
@@ -482,7 +489,11 @@ async fn add(aw: &AW, name: &str) -> String {
 /// alice, bob (the delegate), carol and dave, five active grants (three onto alice; bob onto alice, carol and dave with every scope), one
 /// approval and one run per owner, and one live activity entry per owner.
 async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
-    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true).with_agent_run_api(discovery_stub::weak())).await;
+    let aw = activity_world::world_with(None, vec![], |s| {
+        s.with_agent_run_api_enabled(true)
+            .with_agent_run_api(discovery_stub::weak())
+    })
+    .await;
     add(&aw, "carol").await;
     add(&aw, "dave").await;
     grant_role(

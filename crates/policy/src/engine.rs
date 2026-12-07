@@ -129,7 +129,10 @@ pub trait PolicyEngine: Send + Sync {
     }
 
     /// The channel instance's ceiling as `authorize` composes it. No audit row. The default is a refusal to answer.
-    async fn channel_ceiling(&self, _channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+    async fn channel_ceiling(
+        &self,
+        _channel: &kubeclaw_store::ChannelInstanceId,
+    ) -> anyhow::Result<CeilingReport> {
         anyhow::bail!("this policy engine has no ceiling report")
     }
 }
@@ -143,13 +146,19 @@ impl PolicyEngine for DryRun<'_> {
     async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
         Ok(self.0.evaluate(req).await?.decision)
     }
-    async fn effective_grants(&self, principal: kubeclaw_store::PrincipalId) -> anyhow::Result<PermissionSet> {
+    async fn effective_grants(
+        &self,
+        principal: kubeclaw_store::PrincipalId,
+    ) -> anyhow::Result<PermissionSet> {
         self.0.effective_grants(principal).await
     }
     async fn evaluate(&self, req: &AuthzRequest) -> anyhow::Result<Evaluation> {
         self.0.evaluate(req).await
     }
-    async fn channel_ceiling(&self, channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+    async fn channel_ceiling(
+        &self,
+        channel: &kubeclaw_store::ChannelInstanceId,
+    ) -> anyhow::Result<CeilingReport> {
         self.0.channel_ceiling(channel).await
     }
 }

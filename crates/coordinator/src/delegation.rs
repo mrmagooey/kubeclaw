@@ -124,14 +124,30 @@ pub struct OfUser {
 }
 
 pub async fn of_user(pool: &PgPool, user: Uuid) -> anyhow::Result<OfUser> {
-    let side = |filter: access_grant::ListFilter| access_grant::list_page(pool, filter, None, OF_USER_MAX + 1);
-    let mut as_delegate = side(access_grant::ListFilter { delegate: Some(user), target: None, active: None }).await?;
-    let mut as_target = side(access_grant::ListFilter { delegate: None, target: Some(user), active: None }).await?;
+    let side = |filter: access_grant::ListFilter| {
+        access_grant::list_page(pool, filter, None, OF_USER_MAX + 1)
+    };
+    let mut as_delegate = side(access_grant::ListFilter {
+        delegate: Some(user),
+        target: None,
+        active: None,
+    })
+    .await?;
+    let mut as_target = side(access_grant::ListFilter {
+        delegate: None,
+        target: Some(user),
+        active: None,
+    })
+    .await?;
     let max = usize::try_from(OF_USER_MAX).unwrap_or(usize::MAX);
     let truncated = as_delegate.len() > max || as_target.len() > max;
     as_delegate.truncate(max);
     as_target.truncate(max);
-    Ok(OfUser { as_delegate, as_target, truncated })
+    Ok(OfUser {
+        as_delegate,
+        as_target,
+        truncated,
+    })
 }
 
 /// The active grant of `caller` on `owner` when it covers `scope`; `None` otherwise (no grant, expired, revoked, wrong scope,

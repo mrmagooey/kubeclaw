@@ -36,8 +36,16 @@ use super::{require_admin_grant, timefmt, userref, AdminState};
 
 pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
-        .get("/admin/users/:username/effective-permissions", effective_route, Access::read("admin:roles"))
-        .post("/admin/authz/check", check_route, Access::read("admin:roles"))
+        .get(
+            "/admin/users/:username/effective-permissions",
+            effective_route,
+            Access::read("admin:roles"),
+        )
+        .post(
+            "/admin/authz/check",
+            check_route,
+            Access::read("admin:roles"),
+        )
 }
 
 fn internal(what: &str, e: impl std::fmt::Display) -> AdminError {
@@ -46,7 +54,11 @@ fn internal(what: &str, e: impl std::fmt::Display) -> AdminError {
 }
 
 /// The reads beyond the middleware's `read admin:roles`: users and groups always, the channel's two when a channel is named.
-async fn require_reads(state: &AdminState, principal: PrincipalId, channel: bool) -> Result<(), AdminError> {
+async fn require_reads(
+    state: &AdminState,
+    principal: PrincipalId,
+    channel: bool,
+) -> Result<(), AdminError> {
     let mut resources = vec!["admin:users", "admin:groups"];
     if channel {
         resources.extend(["admin:channel_instances", "admin:channels"]);
@@ -73,17 +85,34 @@ impl Subject {
     }
 }
 
-async fn subject(state: &AdminState, username: &str, field: &'static str) -> Result<Subject, AdminError> {
-    match rbac::user_row_by_username(&state.pool, username).await.map_err(|e| internal("user lookup", e))? {
-        Some((id, username, status, _, _, integration)) => Ok(Subject { id, username, status, integration }),
+async fn subject(
+    state: &AdminState,
+    username: &str,
+    field: &'static str,
+) -> Result<Subject, AdminError> {
+    match rbac::user_row_by_username(&state.pool, username)
+        .await
+        .map_err(|e| internal("user lookup", e))?
+    {
+        Some((id, username, status, _, _, integration)) => Ok(Subject {
+            id,
+            username,
+            status,
+            integration,
+        }),
         None => Err(AdminError::not_found("no such user").with_field(field)),
     }
 }
 
 async fn channel_id(state: &AdminState, id: &str) -> Result<ChannelInstanceId, AdminError> {
-    match kubeclaw_store::registry::get_channel_instance(&state.pool, id).await.map_err(|e| internal("channel instance lookup", e))? {
+    match kubeclaw_store::registry::get_channel_instance(&state.pool, id)
+        .await
+        .map_err(|e| internal("channel instance lookup", e))?
+    {
         Some(_) => Ok(ChannelInstanceId(id.to_string())),
-        None => Err(AdminError::not_found("no such channel instance").with_field("channel_instance")),
+        None => {
+            Err(AdminError::not_found("no such channel instance").with_field("channel_instance"))
+        }
     }
 }
 
@@ -101,13 +130,18 @@ fn via(sources: &[&GrantSource]) -> Vec<Value> {
 fn by_grant(sources: &[GrantSource]) -> BTreeMap<(&str, &str), Vec<&GrantSource>> {
     let mut m: BTreeMap<(&str, &str), Vec<&GrantSource>> = BTreeMap::new();
     for s in sources {
-        m.entry((s.verb.as_str(), s.resource.as_str())).or_default().push(s);
+        m.entry((s.verb.as_str(), s.resource.as_str()))
+            .or_default()
+            .push(s);
     }
     m
 }
 
 fn plain(views: &[PermissionView]) -> Vec<Value> {
-    views.iter().map(|p| json!({"verb": p.verb, "resource": p.resource})).collect()
+    views
+        .iter()
+        .map(|p| json!({"verb": p.verb, "resource": p.resource}))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -126,16 +160,17 @@ fn permission_entries(views: &[PermissionView], sources: &[GrantSource]) -> Vec<
     views
         .iter()
         .map(|p| {
-            let v = by.get(&(p.verb, p.resource.as_str())).map(|s| via(s)).unwrap_or_default();
+            let v = by
+                .get(&(p.verb, p.resource.as_str()))
+                .map(|s| via(s))
+                .unwrap_or_default();
             json!({"verb": p.verb, "resource": p.resource, "via": v})
         })
         .collect()
 }
 
 fn delegated_view(d: &crate::delegation::OfUser) -> Value {
-    let grant = |g: &kubeclaw_store::access_grant::GrantRow, role: &str, other: Value| {
-        json!({"id": g.id, role: other, "scopes": g.scopes, "expires_at": timefmt::value(g.expires_at), "active": g.active})
-    };
+    let grant = |g: &kubeclaw_store::access_grant::GrantRow, role: &str, other: Value| json!({"id": g.id, role: other, "scopes": g.scopes, "expires_at": timefmt::value(g.expires_at), "active": g.active});
     json!({
         "as_delegate": d.as_delegate.iter().map(|g| grant(g, "target", crate::delegation::user_label(g.target_id, &g.target_username, g.target_integration))).collect::<Vec<_>>(),
         "as_target": d.as_target.iter().map(|g| grant(g, "delegate", crate::delegation::user_label(g.delegate_id, &g.delegate_username, g.delegate_integration))).collect::<Vec<_>>(),
@@ -146,10 +181,22 @@ fn delegated_view(d: &crate::delegation::OfUser) -> Value {
 /// `ceiling` and `effective_on_channel` of the report: both `null` without a channel. The ceiling is what the ENGINE intersects with
 /// (`PolicyEngine::channel_ceiling`: bound roles' permissions, narrowed by the trust cap); the effective set is `PermissionSet::effective`,
 /// the engine's own intersection of the user's grants with it.
-async fn channel_part(state: &AdminState, grants: &PermissionSet, channel: Option<ChannelInstanceId>) -> Result<(Value, Value), AdminError> {
-    let Some(channel) = channel else { return Ok((Value::Null, Value::Null)) };
-    let report = state.policy.channel_ceiling(&channel).await.map_err(|e| internal("channel ceiling", e))?;
-    let roles = kubeclaw_store::authz_grants::channel_ceiling_roles(&state.pool, &channel.0).await.map_err(|e| internal("ceiling roles", e))?;
+async fn channel_part(
+    state: &AdminState,
+    grants: &PermissionSet,
+    channel: Option<ChannelInstanceId>,
+) -> Result<(Value, Value), AdminError> {
+    let Some(channel) = channel else {
+        return Ok((Value::Null, Value::Null));
+    };
+    let report = state
+        .policy
+        .channel_ceiling(&channel)
+        .await
+        .map_err(|e| internal("channel ceiling", e))?;
+    let roles = kubeclaw_store::authz_grants::channel_ceiling_roles(&state.pool, &channel.0)
+        .await
+        .map_err(|e| internal("ceiling roles", e))?;
     let effective = PermissionSet::effective(grants, Some(&report.capped));
     let ceiling = json!({
         "channel_instance": channel.0,
@@ -179,18 +226,29 @@ pub(crate) async fn effective_route(
     let target = PrincipalId(user.id);
     let (views, grants, sources) = if user.active() {
         let views = effective_permissions(state.policy.as_ref(), target).await?;
-        let grants = state.policy.effective_grants(target).await.map_err(|e| internal("effective grants", e))?;
-        let sources = kubeclaw_store::authz_grants::user_and_group_grant_sources(&state.pool, &user.id.to_string())
+        let grants = state
+            .policy
+            .effective_grants(target)
             .await
-            .map_err(|e| internal("grant sources", e))?;
+            .map_err(|e| internal("effective grants", e))?;
+        let sources = kubeclaw_store::authz_grants::user_and_group_grant_sources(
+            &state.pool,
+            &user.id.to_string(),
+        )
+        .await
+        .map_err(|e| internal("grant sources", e))?;
         (views, grants, sources)
     } else {
         (Vec::new(), PermissionSet::default(), Vec::new())
     };
     let (ceiling, on_channel) = channel_part(&state, &grants, channel).await?;
-    let delegated = crate::delegation::of_user(&state.pool, user.id).await.map_err(|e| internal("delegated grants", e))?;
+    let delegated = crate::delegation::of_user(&state.pool, user.id)
+        .await
+        .map_err(|e| internal("delegated grants", e))?;
     let (count, approvals_count, tool_scoped_count) =
-        kubeclaw_store::api_key::usable_counts(&state.pool, user.id).await.map_err(|e| internal("key counts", e))?;
+        kubeclaw_store::api_key::usable_counts(&state.pool, user.id)
+            .await
+            .map_err(|e| internal("key counts", e))?;
     Ok(Json(json!({
         "user": user.reference(),
         "status": user.status,
@@ -220,17 +278,32 @@ fn parse_verb(verb: &str) -> Result<Verb, AdminError> {
         "invoke" => Ok(Verb::Invoke),
         "read" => Ok(Verb::Read),
         "admin" => Ok(Verb::Admin),
-        _ => Err(AdminError::bad_request("invalid_verb", "the verb is not valid (expected invoke, read or admin)").with_field("verb")),
+        _ => Err(AdminError::bad_request(
+            "invalid_verb",
+            "the verb is not valid (expected invoke, read or admin)",
+        )
+        .with_field("verb")),
     }
 }
 
-fn check_view(user: &Subject, e: &Evaluation, sources: &[GrantSource], ceiling_roles: Vec<String>) -> Value {
+fn check_view(
+    user: &Subject,
+    e: &Evaluation,
+    sources: &[GrantSource],
+    ceiling_roles: Vec<String>,
+) -> Value {
     let matched = e.matched.as_ref().map(|g| {
         let (verb, resource) = (verb_str(g.verb), g.resource.0.as_str());
-        let from: Vec<&GrantSource> = sources.iter().filter(|s| s.verb == verb && s.resource == resource).collect();
+        let from: Vec<&GrantSource> = sources
+            .iter()
+            .filter(|s| s.verb == verb && s.resource == resource)
+            .collect();
         json!({"verb": verb, "resource": resource, "via": via(&from)})
     });
-    let ceiling = e.ceiling.as_ref().map(|c| json!({"roles": ceiling_roles, "cap_role": c.cap_role, "allowed": c.allowed}));
+    let ceiling = e
+        .ceiling
+        .as_ref()
+        .map(|c| json!({"roles": ceiling_roles, "cap_role": c.cap_role, "allowed": c.allowed}));
     json!({
         "user": user.reference(),
         "allowed": matches!(e.decision, kubeclaw_policy::Decision::Allow),
@@ -254,7 +327,11 @@ pub(crate) async fn check_route(
     require_reads(&state, principal, body.channel_instance.is_some()).await?;
     let verb = parse_verb(&body.verb)?;
     if !rbac::valid_resource_string(&body.resource) {
-        return Err(AdminError::bad_request("invalid_resource", "the resource is not a valid resource string").with_field("resource"));
+        return Err(AdminError::bad_request(
+            "invalid_resource",
+            "the resource is not a valid resource string",
+        )
+        .with_field("resource"));
     }
     let user = subject(&state, &body.user, "user").await?;
     let channel = match &body.channel_instance {
@@ -274,11 +351,16 @@ pub(crate) async fn check_route(
         })
         .await
         .map_err(|e| internal("authorization dry run", e))?;
-    let sources = kubeclaw_store::authz_grants::user_and_group_grant_sources(&state.pool, &user.id.to_string())
-        .await
-        .map_err(|e| internal("grant sources", e))?;
+    let sources = kubeclaw_store::authz_grants::user_and_group_grant_sources(
+        &state.pool,
+        &user.id.to_string(),
+    )
+    .await
+    .map_err(|e| internal("grant sources", e))?;
     let roles = match &channel {
-        Some(c) => kubeclaw_store::authz_grants::channel_ceiling_roles(&state.pool, &c.0).await.map_err(|e| internal("ceiling roles", e))?,
+        Some(c) => kubeclaw_store::authz_grants::channel_ceiling_roles(&state.pool, &c.0)
+            .await
+            .map_err(|e| internal("ceiling roles", e))?,
         None => Vec::new(),
     };
     Ok(Json(check_view(&user, &evaluation, &sources, roles)))

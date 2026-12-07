@@ -4,7 +4,9 @@
 
 use std::sync::{Arc, Weak};
 
-use kubeclaw_coordinator::turn::agent::api::{ApiRefusal, ApiRunStarter, ApiStartOutcome, ApiStartRequest};
+use kubeclaw_coordinator::turn::agent::api::{
+    ApiRefusal, ApiRunStarter, ApiStartOutcome, ApiStartRequest,
+};
 use kubeclaw_coordinator::turn::agent::discovery::{ProfileOffer, ToolOffer};
 use kubeclaw_store::PrincipalId;
 use serde_json::json;
@@ -27,10 +29,18 @@ impl ApiRunStarter for Stub {
             })
             .collect())
     }
-    async fn startable_profiles(&self, _principal: PrincipalId) -> anyhow::Result<Vec<ProfileOffer>> {
+    async fn startable_profiles(
+        &self,
+        _principal: PrincipalId,
+    ) -> anyhow::Result<Vec<ProfileOffer>> {
         Ok(["s1", "s2", "s3"]
             .into_iter()
-            .map(|n| ProfileOffer { name: n.to_string(), description: format!("profile {n}"), default_deadline_secs: 300, tools: vec!["s1".into()] })
+            .map(|n| ProfileOffer {
+                name: n.to_string(),
+                description: format!("profile {n}"),
+                default_deadline_secs: 300,
+                tools: vec!["s1".into()],
+            })
             .collect())
     }
 }

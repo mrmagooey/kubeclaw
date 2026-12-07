@@ -179,10 +179,16 @@ pub trait ApiRunStarter: Send + Sync {
     async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome;
 
     /// The tools `principal` could call through `POST /v1/tool-calls` now (`discovery::callable_tools`): no audit row, nothing spent.
-    async fn callable_tools(&self, principal: PrincipalId) -> anyhow::Result<Vec<super::discovery::ToolOffer>>;
+    async fn callable_tools(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ToolOffer>>;
 
     /// The agent profiles `principal` could name on `POST /v1/agent-runs` now (`discovery::startable_profiles`).
-    async fn startable_profiles(&self, principal: PrincipalId) -> anyhow::Result<Vec<super::discovery::ProfileOffer>>;
+    async fn startable_profiles(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ProfileOffer>>;
 }
 
 /// `UUIDv5(API_RUN_NAMESPACE, "<principal>\0<key>\0<profile>")`: the run id of an idempotent start. Another user's key never collides with
@@ -633,11 +639,17 @@ impl ApiRunStarter for TurnAgentLauncher {
         }
     }
 
-    async fn callable_tools(&self, principal: PrincipalId) -> anyhow::Result<Vec<super::discovery::ToolOffer>> {
+    async fn callable_tools(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ToolOffer>> {
         super::discovery::callable_tools(&self.deps, principal).await
     }
 
-    async fn startable_profiles(&self, principal: PrincipalId) -> anyhow::Result<Vec<super::discovery::ProfileOffer>> {
+    async fn startable_profiles(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ProfileOffer>> {
         super::discovery::startable_profiles(&self.deps, principal).await
     }
 }

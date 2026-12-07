@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 use super::api::{api_context, authorize_start, API_RUNS_RESOURCE, API_TOOL_CALLS_RESOURCE};
 use super::API_VIA;
-use super::{effective_tools, mode_allowed, model_allowed, tool_call_profile, tool_callable, EffectiveRules};
+use super::{
+    effective_tools, mode_allowed, model_allowed, tool_call_profile, tool_callable, EffectiveRules,
+};
 use crate::turn::tools::{authorize_agent_via, visible_registry_tools, AgentToolMode, VisibleTool};
 use crate::turn::{volume, TurnContext, TurnDeps};
 use kubeclaw_store::agent_profile;
@@ -53,14 +55,28 @@ fn discovery_context(principal: PrincipalId) -> TurnContext {
 }
 
 /// The registry listing of `ctx` for the dry-run policy, as a start's listing builds it.
-async fn registry_listing(deps: &TurnDeps, dry: &DryRun<'_>, ctx: &TurnContext) -> anyhow::Result<Vec<VisibleTool>> {
+async fn registry_listing(
+    deps: &TurnDeps,
+    dry: &DryRun<'_>,
+    ctx: &TurnContext,
+) -> anyhow::Result<Vec<VisibleTool>> {
     let mut volume_asked = std::collections::HashMap::new();
-    visible_registry_tools(&deps.pool, dry, ctx, volume::available(deps), &mut volume_asked).await
+    visible_registry_tools(
+        &deps.pool,
+        dry,
+        ctx,
+        volume::available(deps),
+        &mut volume_asked,
+    )
+    .await
 }
 
 /// The tools `principal` may call through `POST /v1/tool-calls`, by name. Empty without `invoke api:tool_calls` (a start answers
 /// `not_permitted` then, whatever the tool).
-pub async fn callable_tools(deps: &TurnDeps, principal: PrincipalId) -> anyhow::Result<Vec<ToolOffer>> {
+pub async fn callable_tools(
+    deps: &TurnDeps,
+    principal: PrincipalId,
+) -> anyhow::Result<Vec<ToolOffer>> {
     let dry = DryRun(deps.policy.as_ref());
     if !authorize_start(&dry, principal, API_TOOL_CALLS_RESOURCE).await? {
         return Ok(Vec::new());
@@ -88,7 +104,10 @@ pub async fn callable_tools(deps: &TurnDeps, principal: PrincipalId) -> anyhow::
 /// The profiles `principal` may name on `POST /v1/agent-runs`: the user holds `invoke agent:<name>` under the API ceiling, the profile
 /// allows background runs and its model is allowed. Empty without `invoke api:agent_runs`. The reserved direct-call profile is not a
 /// stored profile and never appears.
-pub async fn startable_profiles(deps: &TurnDeps, principal: PrincipalId) -> anyhow::Result<Vec<ProfileOffer>> {
+pub async fn startable_profiles(
+    deps: &TurnDeps,
+    principal: PrincipalId,
+) -> anyhow::Result<Vec<ProfileOffer>> {
     let dry = DryRun(deps.policy.as_ref());
     if !authorize_start(&dry, principal, API_RUNS_RESOURCE).await? {
         return Ok(Vec::new());
@@ -113,8 +132,21 @@ pub async fn startable_profiles(deps: &TurnDeps, principal: PrincipalId) -> anyh
     Ok(startable
         .into_iter()
         .map(|p| {
-            let tools = effective_tools(&listed, deps.jobs.as_ref(), &p, EffectiveRules { approval_reachable: false, nest: false });
-            ProfileOffer { name: p.name, description: p.description, default_deadline_secs: i64::from(p.default_deadline_seconds), tools }
+            let tools = effective_tools(
+                &listed,
+                deps.jobs.as_ref(),
+                &p,
+                EffectiveRules {
+                    approval_reachable: false,
+                    nest: false,
+                },
+            );
+            ProfileOffer {
+                name: p.name,
+                description: p.description,
+                default_deadline_secs: i64::from(p.default_deadline_seconds),
+                tools,
+            }
         })
         .collect())
 }

@@ -1,4 +1,6 @@
-use crate::engine::{CeilingEvaluation, CeilingReport, Decision, Evaluation, Outcome, PolicyEngine};
+use crate::engine::{
+    CeilingEvaluation, CeilingReport, Decision, Evaluation, Outcome, PolicyEngine,
+};
 use crate::{AuthzRequest, Grant, PermissionSet, ResourceRef, Verb};
 use sqlx::PgPool;
 
@@ -309,9 +311,17 @@ impl SqlPolicyEngine {
                     .unwrap_or_else(|| install_wide.to_string());
                 let restricted = self.load_ceiling_role(&role).await?;
                 let capped = PermissionSet::effective(&raw, Some(&restricted));
-                Ok(ResolvedCeiling { raw, capped, cap: Some((trust, role)) })
+                Ok(ResolvedCeiling {
+                    raw,
+                    capped,
+                    cap: Some((trust, role)),
+                })
             }
-            _ => Ok(ResolvedCeiling { capped: raw.clone(), raw, cap: None }),
+            _ => Ok(ResolvedCeiling {
+                capped: raw.clone(),
+                raw,
+                cap: None,
+            }),
         }
     }
 
@@ -346,16 +356,17 @@ impl SqlPolicyEngine {
         // right here -- the ONE chokepoint every write path that can widen a channel's ceiling funnels through. (ponytail: the loads
         // inside `resolve_ceiling` are separate statements with no shared snapshot; a torn mix self-corrects on the next call.)
         let resolved = match &req.channel {
-            Some(channel) => Some(self.resolve_ceiling(&channel.0, Some((req.verb, resource))).await?),
+            Some(channel) => Some(
+                self.resolve_ceiling(&channel.0, Some((req.verb, resource)))
+                    .await?,
+            ),
             None => None,
         };
-        let effective = PermissionSet::effective(&user_grants, resolved.as_ref().map(|r| &r.capped));
+        let effective =
+            PermissionSet::effective(&user_grants, resolved.as_ref().map(|r| &r.capped));
         let user_match = user_grants.matching(req.verb, resource).cloned();
         let (decision, outcome) = if effective.allows(req.verb, resource) {
-            (
-                Decision::Allow,
-                Outcome::Allowed,
-            )
+            (Decision::Allow, Outcome::Allowed)
         } else if user_match.is_none() {
             (
                 Decision::Deny {
@@ -376,7 +387,10 @@ impl SqlPolicyEngine {
                 Some(reason) => (Decision::Deny { reason }, Outcome::CapDenied),
                 None => (
                     Decision::Deny {
-                        reason: format!("channel ceiling does not permit {:?} on {resource}", req.verb),
+                        reason: format!(
+                            "channel ceiling does not permit {:?} on {resource}",
+                            req.verb
+                        ),
                     },
                     Outcome::CeilingDenied,
                 ),
@@ -388,7 +402,8 @@ impl SqlPolicyEngine {
             principal_active: true,
             matched: user_match,
             ceiling: resolved.map(|r| CeilingEvaluation {
-                allowed: PermissionSet::effective(&user_grants, Some(&r.capped)).allows(req.verb, resource),
+                allowed: PermissionSet::effective(&user_grants, Some(&r.capped))
+                    .allows(req.verb, resource),
                 cap_role: r.cap.map(|(_, role)| role),
             }),
         })
@@ -403,7 +418,10 @@ impl PolicyEngine for SqlPolicyEngine {
         let (verdict, reason) = match &evaluation.decision {
             Decision::Allow => (
                 "allow",
-                format!("principal has an effective grant for {:?} on {resource}", req.verb),
+                format!(
+                    "principal has an effective grant for {:?} on {resource}",
+                    req.verb
+                ),
             ),
             Decision::Deny { reason } => ("deny", reason.clone()),
         };
@@ -415,7 +433,11 @@ impl PolicyEngine for SqlPolicyEngine {
             &reason,
             req.via.as_deref(),
             // No rationale for an inactive principal: a straggler call after an erase must not add model free text for an erased principal.
-            if evaluation.principal_active { req.rationale.as_deref() } else { None },
+            if evaluation.principal_active {
+                req.rationale.as_deref()
+            } else {
+                None
+            },
             req.agent_run,
         )
         .await?;
@@ -426,9 +448,16 @@ impl PolicyEngine for SqlPolicyEngine {
         self.decide(req).await
     }
 
-    async fn channel_ceiling(&self, channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+    async fn channel_ceiling(
+        &self,
+        channel: &kubeclaw_store::ChannelInstanceId,
+    ) -> anyhow::Result<CeilingReport> {
         let r = self.resolve_ceiling(&channel.0, None).await?;
-        Ok(CeilingReport { raw: r.raw, capped: r.capped, cap_role: r.cap.map(|(_, role)| role) })
+        Ok(CeilingReport {
+            raw: r.raw,
+            capped: r.capped,
+            cap_role: r.cap.map(|(_, role)| role),
+        })
     }
 
     /// No audit row: this is a read used by administration guards (A9/A10),
