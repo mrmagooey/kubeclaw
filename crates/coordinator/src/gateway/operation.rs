@@ -111,12 +111,11 @@ async fn run<Op: Operation>(
     // Step 0: an unconfigured operation answers before anything else (spec R8).
     let route = Op::route(state)?;
     // Step 1: concurrency permit, then the body cap -- both BEFORE authentication.
-    let permit = state.permits.clone().try_acquire_owned().map_err(|_| {
+    let permit = state.take_permit().inspect_err(|r| {
         tracing::warn!(
-            reason = Reason::ConcurrencyCap.code(),
+            reason = r.code(),
             "gateway request refused"
         );
-        Reason::ConcurrencyCap
     })?;
     let bytes = read_capped_body(state, &headers, body).await?;
     // Steps 2-3.
@@ -229,11 +228,11 @@ struct StreamGuard<Op: Operation> {
     cursor: EventCursor,
     /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
     ledger: Option<crate::usage::RecordOnDrop>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: super::GatewayPermit,
 }
 
 impl<Op: Operation> StreamGuard<Op> {
-    fn new(log: RequestLog, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+    fn new(log: RequestLog, permit: super::GatewayPermit) -> Self {
         StreamGuard {
             log,
             usage: Op::Usage::default(),
@@ -466,7 +465,7 @@ async fn perform<Op: Operation>(
     body: bytes::Bytes,
     headers: HeaderMap,
     (permit, ledger): (
-        tokio::sync::OwnedSemaphorePermit,
+        super::GatewayPermit,
         Option<crate::usage::RecordOnDrop>,
     ),
 ) -> Result<Response, Reason> {
@@ -590,9 +589,12 @@ mod tests {
                 status: 200,
                 request_id: None,
             },
-            std::sync::Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .unwrap(),
+            crate::gateway::GatewayPermit {
+                _permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+                _gauge: crate::gateway::metrics::InFlight::enter("all"),
+            },
         )
     }
 

@@ -300,11 +300,7 @@ async fn complete_run(
     body: Body,
 ) -> Result<Response, Refusal> {
     // 1. The shared in-flight permit (cheap: no body is read while it is held without authentication).
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     // 2. Authentication (header-only crypto) and the path value, BEFORE the scarce completion permit and the
     // 24 MiB body read: an unauthenticated peer must never hold a completion permit or force a body read.
     let claims = authenticate(state, &headers).inspect_err(|r| {
@@ -416,11 +412,7 @@ async fn progress_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
@@ -473,11 +465,7 @@ async fn delegation_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),

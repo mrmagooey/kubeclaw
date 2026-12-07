@@ -175,11 +175,7 @@ async fn run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Reason> {
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let bytes = read_capped_body(state, &headers, body).await?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
@@ -771,7 +767,7 @@ async fn tools_call(
     };
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
-    let epoch = state.health.epoch(y);
+    let (epoch, dial_started) = (state.health.epoch(y), std::time::Instant::now());
     // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
     let called = match &target {
         McpTarget::Direct { endpoint } => {
@@ -783,7 +779,7 @@ async fn tools_call(
             .await
             .map(|o| o.result),
     };
-    state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
+    record_dial(state, y, epoch, &called, dial_started); // spec 9.1 site 5 + the tool-call metric
     let value = match called {
         Ok(r) => {
             let mut v = json!({"content": r.content, "isError": r.is_error});
@@ -798,6 +794,19 @@ async fn tools_call(
         }
     };
     Ok(jsonrpc_result(req.id, value))
+}
+
+/// What a finished dial records: the health outcome (spec 9.1 site 5) and the tool-call metric.
+fn record_dial(state: &GatewayState, y: &str, epoch: u64, called: &anyhow::Result<crate::capability::CallResult>, started: std::time::Instant) {
+    state.health.record_outcome(y, epoch, Source::Call, called);
+    record_call_metric(y, called, started.elapsed());
+}
+
+/// `kubeclaw_gateway_tool_calls_total` for a finished dial: `ok`, or `callee_error` for a transport
+/// failure or an `isError` result.
+fn record_call_metric(capability: &str, called: &anyhow::Result<crate::capability::CallResult>, elapsed: std::time::Duration) {
+    let outcome = if matches!(called, Ok(r) if !r.is_error) { "ok" } else { "callee_error" };
+    super::metrics::record_tool_call(capability, outcome, elapsed);
 }
 
 /// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled

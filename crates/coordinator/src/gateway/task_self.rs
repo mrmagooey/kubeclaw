@@ -118,7 +118,7 @@ pub(crate) async fn progress_handler(State(state): State<Arc<GatewayState>>, hea
 }
 
 async fn progress_run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let caller = admit_self(state, &headers).await?;
     let bytes = read_capped_body_with(state, &headers, body, super::tasks::PROGRESS_BODY_CAP_BYTES).await?;
     let note = parse_progress(&bytes)?;
@@ -191,7 +191,7 @@ async fn output_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let caller = admit_self(state, &headers).await?;
     // Before the body is read: none free is 503 + Retry-After, never queued.
     let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
@@ -229,7 +229,7 @@ pub(crate) async fn finish_handler(State(state): State<Arc<GatewayState>>, heade
 }
 
 async fn finish_run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let caller = admit_self(state, &headers).await?;
     let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
     read_capped_body_with(state, &headers, body, FINISH_BODY_CAP_BYTES).await?; // read and ignored

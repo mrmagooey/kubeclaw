@@ -877,11 +877,7 @@ async fn run(
         return Err(Reason::OperationNotConfigured);
     };
     // 1. The shared in-flight permit, held across the body read (the read has its own deadline).
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     // 2-3. Capped body, strict shape.
     let bytes = read_capped_body_with(state, headers, body, EXCHANGE_BODY_CAP_BYTES).await?;
     let token = parse_exchange_body(&bytes)?;

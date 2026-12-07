@@ -61,7 +61,7 @@ async fn deny(
 }
 
 async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Result<Response, Reason> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+    let _permit = state.take_permit()?;
     let claims = authenticate(state, headers)?;
     let resource = format!(
         "attachment:{}:{}:{}",

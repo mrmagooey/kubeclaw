@@ -14,6 +14,7 @@ pub mod embeddings;
 pub mod error;
 pub mod exchange;
 pub mod mcp;
+pub mod metrics;
 pub mod messages;
 pub mod operation;
 pub mod task_self;
@@ -36,6 +37,13 @@ use kubeclaw_store::{registry, ChannelInstanceId, PrincipalId};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+/// The shared in-flight permit plus its gauge guard (`GatewayState::take_permit`); both release on drop.
+#[derive(Debug)]
+pub(crate) struct GatewayPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _gauge: metrics::InFlightGuard,
+}
 
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
@@ -585,6 +593,13 @@ impl GatewayState {
     pub fn with_review_timeout(mut self, d: std::time::Duration) -> Self {
         self.exchange.review_timeout = d;
         self
+    }
+
+    /// Takes the shared in-flight permit (try-acquire, never queued) and raises
+    /// `kubeclaw_gateway_in_flight{pool="all"}` until the returned permit is dropped.
+    pub(crate) fn take_permit(&self) -> Result<GatewayPermit, Reason> {
+        let permit = self.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+        Ok(GatewayPermit { _permit: permit, _gauge: metrics::InFlight::enter("all") })
     }
 
     /// Test hook: free in-flight permits right now (a test waits until the server holds one).
@@ -1217,6 +1232,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(metrics::middleware))
         .with_state(state)
 }
 
@@ -1269,6 +1285,48 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_route_records_one_request_outcome() {
+        use tower::ServiceExt;
+        let series = |route: &str, outcome: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_requests_total{{route=\"{route}\",outcome=\"{outcome}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let app = router(Arc::new(bare_state().await));
+        for (route, method, path) in [
+            ("mcp", "POST", "/mcp"),
+            ("messages", "POST", "/v1/messages"),
+            ("chat", "POST", "/v1/chat/completions"),
+            ("embeddings", "POST", "/v1/embeddings"),
+            ("attachments", "GET", "/v1/attachments/h"),
+            ("tasks", "POST", "/v1/tasks/t1/complete"),
+            ("task_self", "POST", "/v1/tasks/self/progress"),
+            ("agent_runs", "POST", "/v1/agent-runs"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", "not-a-token")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            // An operation nobody configured answers before authentication (spec R8).
+            let outcome = if matches!(route, "chat" | "embeddings") { "operation_not_configured" } else { "invalid_token" };
+            let before = series(route, outcome);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+            assert!(series(route, outcome) >= before + 1.0, "{route}: one {outcome} outcome");
+        }
+        // The exchange route (no bearer token) and the unmatched paths.
+        let req = axum::http::Request::builder().method("POST").uri("/v1/service-token").body(axum::body::Body::from("not json")).unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+        let mut t = String::new();
+        metrics::render(&mut t);
+        assert!(t.contains("route=\"exchange\""), "exchange route recorded: {t}");
+        assert!(!t.contains("route=\"healthz\""), "{t}");
     }
 
     #[tokio::test]
