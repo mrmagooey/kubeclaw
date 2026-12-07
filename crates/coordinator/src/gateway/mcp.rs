@@ -508,6 +508,8 @@ pub fn workload_ask_refusal(capability: &str) -> String {
 const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
+/// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 8).
+const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
 enum Early {
@@ -561,7 +563,10 @@ async fn tools_call_steps(
     let target = Target::Capability(plan.y.clone());
     super::admit_target_check(state, claims, principal, &channel, &target).await?;
     // N1 step 5: run/key scope (C3)
-    // N1 step 8: circuit breaker (Task 3)
+    // Step 8: the circuit breaker. An unreachable capability is refused before the listing and the charge; nothing is dialled.
+    if state.health.is_unreachable(&plan.y) {
+        return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE, started).await);
+    }
     // Step 9: the tool as the callee lists it, and its arguments against that schema.
     let tool = listed_tool(state, claims, principal, &plan, started).await?;
     let check = crate::turn::tools::ToolArgsCheck::default();

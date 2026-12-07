@@ -936,6 +936,44 @@ async fn a_turn_tool_call_feeds_the_state_machine_and_a_user_error_does_not() {
     );
 }
 
+/// N1 step 8 on the turn path: three failed calls make the capability unreachable mid-turn; the fourth call is neither minted for
+/// nor dialled, and is audited `capability_unavailable`.
+#[tokio::test]
+async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
+    let (pool, _c) = test_pool().await;
+    let (ctx0, _policy, ring) = world(&pool, &fake_endpoints(&["rag"])).await;
+    let principal = ctx0.principal;
+    let health = CapabilityHealth::in_memory(system_clock());
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    fake.set_call_error(Some((ErrorClass::ConnectRefused, None)));
+    let mut script: Vec<Vec<StreamEvent>> = (1..=4)
+        .map(|i| common::tool_call(&format!("call-{i}"), "rag__search", json!({"q": "x"})))
+        .collect();
+    script.push(vec![
+        StreamEvent::TextDelta("done".to_string()),
+        StreamEvent::End { stop_reason: "end_turn".to_string() },
+    ]);
+    let mut deps = test_deps(pool.clone());
+    deps.keyring = Some(ring.clone());
+    deps.capabilities = fake.clone();
+    deps.llm = Arc::new(FakeLlm::scripted(script));
+    deps.health = health.clone();
+    let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
+    tokio::time::timeout(Duration::from_secs(10), run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()))
+        .await
+        .expect("no hang")
+        .expect("a capability outage never fails the turn");
+    assert!(health.is_unreachable("rag"), "three failed calls hide it");
+    let dials = fake.calls().iter().filter(|(_, _, t)| t == "search").count();
+    assert_eq!(dials, 3, "the fourth call was refused before the dial");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'capability_unavailable' AND principal = $1")
+        .bind(principal.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "audited capability_unavailable");
+}
+
 #[tokio::test]
 async fn a_failing_hook_counts_toward_the_state_machine_and_still_fails_open() {
     let (pool, _c) = test_pool().await;
@@ -1142,11 +1180,18 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
     let gw = gateway(fake.clone(), health.clone()).await;
     mark_unreachable(&health, "down");
     let call = |name: &str| rpc(&gw, "tools/call", json!({"name": name, "arguments": {}}));
-    // Not gated: a call to an unreachable capability is still dialled (decision 5) ...
+    // N1 step 8 (C2): a call to an unreachable capability is refused, not dialled ...
+    let (s, v) = call("down__search").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], true);
+    assert_eq!(v["result"]["content"][0]["text"], "capability unavailable");
+    assert!(fake.calls().iter().all(|(_, _, t)| t != "search"), "never dialled");
+    assert!(health.is_unreachable("down"), "a refusal records nothing");
+    // ... until the prober (or any success) heals it; then the call is dialled again.
+    health.record("down", health.epoch("down"), Observation::Success);
     let (s, v) = call("down__search").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["result"]["isError"], false);
-    // ... and its success heals it (the next listing offers it again).
     assert_eq!(health.snapshot("down").unwrap().status, Status::Healthy);
     // A transport failure counts; a user-specific one does not.
     fake.set_call_error(Some((ErrorClass::Http4xx, Some(403))));

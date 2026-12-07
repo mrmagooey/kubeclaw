@@ -2375,6 +2375,50 @@ async fn dispatch_tool_call(
     }
 }
 
+/// The request `_meta` of a model-visible capability call: empty for an upstream capability, which receives nothing KubeClaw-minted.
+fn capability_call_context(
+    upstream: bool,
+    ctx: &TurnContext,
+    tool_use_id: &str,
+    window: u32,
+    group_size: usize,
+    user_creds: Option<&CapabilityUserCredentials>,
+) -> CallContext {
+    if upstream {
+        return CallContext::default();
+    }
+    CallContext {
+        turn_id: Some(ctx.turn_id.0.clone()),
+        tool_use_id: Some(tool_use_id.to_string()),
+        max_response_bytes: Some(context::response_budget_bytes(window, group_size)),
+        agent_run_id: ctx.agent_run().map(|r| r.to_string()),
+        user_services: user_creds.map(|u| u.services.clone()).unwrap_or_default(),
+    }
+}
+
+/// N1 step 8 on the turn path: the refusal of a call to a capability the circuit breaker holds `unreachable`. A typed failure
+/// `CapabilityUnavailable`, a model text that names no endpoint, and an `authz_audit` row `capability_unavailable` (best effort, as the
+/// turn path's other refusal rows are).
+async fn capability_unavailable(deps: &TurnDeps, ctx: &TurnContext, capability: &str, name: &str) -> DispatchResult {
+    let via = approval::Surface::Channel.via(&ctx.channel_instance);
+    if let Err(e) = kubeclaw_store::audit::write_gateway_refusal(
+        &deps.pool,
+        ctx.principal.0,
+        &via,
+        &format!("capability:{capability}"),
+        "capability_unavailable",
+        ctx.agent_run(),
+    )
+    .await
+    {
+        tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, capability, "recording a capability_unavailable refusal failed");
+    }
+    DispatchResult::failed(
+        failure::FailureCode::CapabilityUnavailable,
+        error_result(&format!("capability tool {name} could not be called: capability unavailable")),
+    )
+}
+
 /// The registry and capability arms of the dispatch. They never touch the turn's `TurnRichState`, so this takes no `&mut`: the form the
 /// parallel segment's stream can hold (docs/specs/2026-11-08-v2-parallel-tool-calls.md D10). Returns the raw MCP result of a dispatched
 /// call and its typed classification. A built-in is not dispatched here.
@@ -2619,6 +2663,10 @@ async fn dispatch_external_tool_call(
                 ));
             };
 
+            // N1 step 8: a capability the circuit breaker holds `unreachable` is neither minted for nor dialled.
+            if deps.health.is_unreachable(&capability.name) {
+                return Ok(capability_unavailable(deps, ctx, &capability.name, name).await);
+            }
             // One resolver for every caller. A transport that cannot be resolved fails only this call; there is no direct fallback.
             let target = match deps.capabilities.target_for(&capability.endpoint, capability.upstream.as_ref()) {
                 Ok(t) => t,
@@ -2702,17 +2750,7 @@ async fn dispatch_external_tool_call(
 
             // A transport error becomes an `isError` result to the model, not a turn error. Fail open per architecture §7.2.
             let epoch = deps.health.epoch(&capability.name);
-            let call_ctx = if upstream {
-                CallContext::default()
-            } else {
-                CallContext {
-                    turn_id: Some(ctx.turn_id.0.clone()),
-                    tool_use_id: Some(tool_use_id.to_string()),
-                    max_response_bytes: Some(context::response_budget_bytes(window, meta.group_size)),
-                    agent_run_id: ctx.agent_run().map(|r| r.to_string()),
-                    user_services: user_creds.as_ref().map(|u| u.services.clone()).unwrap_or_default(),
-                }
-            };
+            let call_ctx = capability_call_context(upstream, ctx, tool_use_id, window, meta.group_size, user_creds.as_ref());
             // Direct keeps today's `call_tool_with_meta` call EXACTLY; only a broker target uses the new surface (no delegation, no
             // user credentials: `None, None`).
             let called = match &target {

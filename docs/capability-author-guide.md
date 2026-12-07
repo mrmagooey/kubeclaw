@@ -1466,6 +1466,7 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
   5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
   refused or broken connection on a call does.
+- **An `unreachable` capability is not called at all.** A `tools/call` from a turn that was already running, or from another capability through the gateway, is refused before the dial (the caller sees `capability unavailable`; nothing reaches you and no quota is spent). The first successful probe lifts the refusal.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
 - **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
   the turn's system prompt, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole

@@ -1925,6 +1925,16 @@ async fn start_mcp_with(
     deadline: Option<Duration>,
     max_in_flight: Option<usize>,
 ) -> (Gw, Arc<Recorder>) {
+    start_mcp_health(config, rec, deadline, max_in_flight, None).await
+}
+
+async fn start_mcp_health(
+    config: GatewayConfig,
+    rec: Recorder,
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+    health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
+) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
     let (pool, c) = test_pool().await;
@@ -1947,6 +1957,10 @@ async fn start_mcp_with(
     };
     let state = match max_in_flight {
         Some(n) => state.with_max_in_flight(n),
+        None => state,
+    };
+    let state = match health {
+        Some(h) => state.with_health(h),
         None => state,
     };
     let agents = common::wire_launcher(
@@ -6482,6 +6496,33 @@ async fn mcp_listing_timeout_is_tool_unverified_not_tool_unknown_and_spends_noth
     assert_eq!(rec.calls().len(), 0);
     assert_eq!(quota_tokens(&gw.pool, user).await, before);
     assert_eq!((deny_rows(&gw.pool, user, "tool_unverified").await, deny_rows(&gw.pool, user, "tool_unknown").await), (1, 0));
+}
+
+/// N1 step 8: an unreachable capability is refused before the listing and the charge, and never dialled.
+#[tokio::test]
+async fn mcp_call_to_an_unreachable_capability_is_refused_without_quota_or_dial() {
+    use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth, Observation};
+    let health = CapabilityHealth::in_memory(system_clock());
+    let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
+    let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "control: healthy is called: {v}");
+    let after_control = quota_tokens(&gw.pool, user).await;
+    assert!(after_control < before);
+    let calls_before = rec.calls().len();
+    let e = health.epoch("mail");
+    for _ in 0..3 {
+        health.record("mail", e, Observation::Failure(kubeclaw_coordinator::capability::ErrorClass::Timeout, None));
+    }
+    assert!(health.is_unreachable("mail"));
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("capability unavailable")), "{v}");
+    assert_eq!(rec.calls().len(), calls_before, "nothing dialled, not even a listing");
+    assert_eq!(quota_tokens(&gw.pool, user).await, after_control, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "capability_unavailable").await, 1, "audited capability_unavailable");
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
   - New `isError` results (HTTP 200, audited, counted in `kubeclaw_gateway_tool_calls_total`): `unknown tool` (`tool_unknown`), `could not verify the tool definition` (`tool_unverified`), and the schema violations (`invalid_arguments`, also re-checked after a guard rewrite).
   - A statically `approval_tools`-gated tool is now refused AFTER the quota is spent (still before the guards; `approval_required`, audited `workload_call`).
   - A pinned tool whose listing fails is still 403 `tool_pin_unverified`, but no longer costs a quota unit.
+  - A call to a capability the circuit breaker holds `unreachable` is refused before the listing and the charge: `isError` `capability unavailable`, audited `capability_unavailable`. The turn path refuses it the same way (typed failure `capability_unavailable`, no mint, no dial) when a capability goes `unreachable` mid-turn.
   - JSON-RPC error answers on `/mcp` are now the metric outcomes `method_not_found` and `invalid_request` instead of `ok`.
 
 ## [0.1.0] - unreleased
