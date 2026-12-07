@@ -2452,7 +2452,13 @@ fn nested_call_with_invalid_arguments_is_refused_with_the_schema_message() -> Re
     let _restore = RestoreSummarise(&admin);
     let (token, svc, hw) = echo_service_token(&admin, "mcp-badargs")?;
     let watch = EchoWatch::start(Some(&svc))?;
-    let call = |args: Value| mcp_post(&token, "tools/call", json!({"name": "echo__echo", "arguments": args}));
+    let call = |args: Value| {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": args}),
+        )
+    };
 
     // echo's schema: {"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}.
     let (s, v) = call(json!({"text": 42}))?;
@@ -2471,44 +2477,65 @@ fn nested_call_with_invalid_arguments_is_refused_with_the_schema_message() -> Re
         0,
         "capability-echo must NOT be dialled for a call whose arguments violate its schema"
     );
-    assert_eq!(audit_reason_rows(hw, &svc, "invalid_arguments")?, 2, "both refusals audited `invalid_arguments`");
+    assert_eq!(
+        audit_reason_rows(hw, &svc, "invalid_arguments")?,
+        2,
+        "both refusals audited `invalid_arguments`"
+    );
 
     let (s, v) = call(json!({"text": "schema control"}))?;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(v["result"]["isError"], false, "control: valid arguments go through: {v}");
-    assert!(watch.delta(&svc)? >= 1, "control: capability-echo was dialled for the valid call");
+    assert_eq!(
+        v["result"]["isError"], false,
+        "control: valid arguments go through: {v}"
+    );
+    assert!(
+        watch.delta(&svc)? >= 1,
+        "control: capability-echo was dialled for the valid call"
+    );
     Ok(())
 }
 
-/// Restores capability-echo on drop (pass or fail) and waits until its health is no longer `unreachable`, so later tests are unaffected.
+/// Restores capability-echo on drop (pass or fail) and waits until its health is `healthy` again, so later tests are unaffected.
 struct EchoScaledDown<'a>(&'a Admin);
 
 impl EchoScaledDown<'_> {
     fn health(admin: &Admin) -> Result<String> {
         let out = admin.cli(&["registry", "get", "capability", "--name", "echo"])?;
-        let v: Value = serde_json::from_str(&out).with_context(|| format!("registry get capability: {out}"))?;
-        Ok(v["health"]["status"].as_str().unwrap_or_default().to_string())
+        let v: Value = serde_json::from_str(&out)
+            .with_context(|| format!("registry get capability: {out}"))?;
+        Ok(v["health"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
     }
 }
 
 impl Drop for EchoScaledDown<'_> {
     fn drop(&mut self) {
-        if let Err(e) = kubectl(&["-n", NAMESPACE, "scale", "deployment/capability-echo", "--replicas=1"]) {
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "scale",
+            "deployment/capability-echo",
+            "--replicas=1",
+        ]) {
             eprintln!("EchoScaledDown: scaling capability-echo back to 1 failed: {e:#}");
         }
-        if wait_for_deployment("capability-echo", Duration::from_secs(180)) != RolloutOutcome::Ready {
+        if wait_for_deployment("capability-echo", Duration::from_secs(180)) != RolloutOutcome::Ready
+        {
             eprintln!("EchoScaledDown: capability-echo did not become Ready again");
         }
         let admin = self.0;
         let r = wait_until(
-            "capability echo to be reachable again",
+            "capability echo health `healthy` again",
             Duration::from_secs(120),
             Duration::from_secs(2),
-            || Ok((Self::health(admin)? != "unreachable").then_some(())),
+            || Ok((Self::health(admin)? == "healthy").then_some(())),
             || format!("{:?}", Self::health(admin)),
         );
         if let Err(e) = r {
-            eprintln!("EchoScaledDown: health did not leave `unreachable`: {e:#}");
+            eprintln!("EchoScaledDown: health did not return to `healthy`: {e:#}");
         }
     }
 }
@@ -2522,14 +2549,26 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
     let admin = Admin::start("mcp-down")?;
     let _restore = RestoreSummarise(&admin);
     let (token, svc, hw) = echo_service_token(&admin, "mcp-down")?;
-    let call = || mcp_post(&token, "tools/call", json!({"name": "echo__echo", "arguments": {"text": "down probe"}}));
+    let call = || {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": "down probe"}}),
+        )
+    };
     let (s, v) = call()?;
     assert_eq!(s, 200, "control: echo is up: {v}");
     assert_eq!(v["result"]["isError"], false, "{v}");
 
     {
         let _restore_echo = EchoScaledDown(&admin);
-        kubectl(&["-n", NAMESPACE, "scale", "deployment/capability-echo", "--replicas=0"])?;
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "scale",
+            "deployment/capability-echo",
+            "--replicas=0",
+        ])?;
         wait_until(
             "capability echo health `unreachable`",
             ticks::probe_ticks(4) + Duration::from_secs(60),
@@ -2541,7 +2580,11 @@ fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Resul
         assert_eq!(s, 200, "{v}");
         assert_eq!(v["result"]["isError"], true, "{v}");
         assert_eq!(result_text(&v), "capability unavailable", "{v}");
-        assert_eq!(audit_reason_rows(hw, &svc, "capability_unavailable")?, 1, "audited `capability_unavailable`");
+        assert_eq!(
+            audit_reason_rows(hw, &svc, "capability_unavailable")?,
+            1,
+            "audited `capability_unavailable`"
+        );
     }
 
     let (s, v) = call()?;
@@ -2566,7 +2609,11 @@ fn scrape_coordinator_metrics() -> Result<String> {
         .timeout(Duration::from_secs(15))
         .send()
         .context("GET the coordinator /metrics")?;
-    ensure!(resp.status().is_success(), "coordinator /metrics answered {}", resp.status());
+    ensure!(
+        resp.status().is_success(),
+        "coordinator /metrics answered {}",
+        resp.status()
+    );
     Ok(resp.text()?)
 }
 
@@ -2590,13 +2637,29 @@ fn gateway_metrics_count_nested_calls() -> Result<()> {
         assert_eq!(s, 200, "{v}");
         assert_eq!(v["result"]["isError"], false, "{v}");
     }
-    let body = scrape_coordinator_metrics()?;
-    let after = metric_sample(&body, calls).with_context(|| format!("no `{calls}` sample in: {body}"))?;
-    assert!(after >= before + 2.0, "`{calls}` went {before} -> {after}, expected at least +2");
-    let requests = body
-        .lines()
-        .any(|l| l.starts_with("kubeclaw_gateway_requests_total{") && l.contains(r#"route="mcp""#) && l.contains(r#"outcome="ok""#));
-    assert!(requests, "kubeclaw_gateway_requests_total{{route=\"mcp\",outcome=\"ok\"}} is exported: {body}");
+    // The counter is recorded when the handler finishes: retry the scrape within a bounded deadline until the delta shows.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (body, after) = loop {
+        let body = scrape_coordinator_metrics()?;
+        let after = metric_sample(&body, calls).unwrap_or(0.0);
+        if after >= before + 2.0 || Instant::now() >= deadline {
+            break (body, after);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    assert!(
+        after >= before + 2.0,
+        "`{calls}` went {before} -> {after}, expected at least +2: {body}"
+    );
+    let requests = body.lines().any(|l| {
+        l.starts_with("kubeclaw_gateway_requests_total{")
+            && l.contains(r#"route="mcp""#)
+            && l.contains(r#"outcome="ok""#)
+    });
+    assert!(
+        requests,
+        "kubeclaw_gateway_requests_total{{route=\"mcp\",outcome=\"ok\"}} is exported: {body}"
+    );
     assert!(
         metric_sample(&body, r#"kubeclaw_gateway_in_flight{pool="all"}"#).is_some(),
         "kubeclaw_gateway_in_flight{{pool=\"all\"}} is exported: {body}"
