@@ -240,30 +240,43 @@ async fn env() -> Env {
 impl Env {
     /// A session of an operator (`admin:*`).
     async fn root(&self) -> String {
-        kubeclaw_store::rbac::create_user(&self.pool, "root", Some("correct horse battery"))
-            .await
-            .unwrap();
+        let Ok(kubeclaw_store::rbac::CreateUserOutcome::Created(root)) =
+            kubeclaw_store::rbac::create_user(&self.pool, "root", Some("correct horse battery"))
+                .await
+        else {
+            panic!("the operator was not created")
+        };
         let id = Uuid::new_v4();
         sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'everything')")
             .bind(id)
             .execute(&self.pool)
             .await
             .unwrap();
-        for verb in ["read", "admin", "invoke"] {
+        for (verb, resource) in [
+            ("read", "*"),
+            ("admin", "*"),
+            ("invoke", "*"),
+            ("read", "admin:*"),
+            ("admin", "admin:*"),
+        ] {
             sqlx::query(
-                "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, '*')",
+                "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, $3)",
             )
             .bind(id)
             .bind(verb)
+            .bind(resource)
             .execute(&self.pool)
             .await
             .unwrap();
         }
-        sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', 'root')")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+        )
+        .bind(id)
+        .bind(root.0.to_string())
+        .execute(&self.pool)
+        .await
+        .unwrap();
         let r = self
             .http
             .post(format!("http://{}/v1/session", self.addr))
@@ -348,9 +361,10 @@ async fn a_route_declared_without_a_body_refuses_one_and_one_with_a_body_reads_i
         let refused_body = code == "unexpected_body";
         if d.body.is_none() != refused_body {
             wrong.push(format!(
-                "{} {} -> {status} {code} (declared body: {})",
+                "{} {} -> {status} {code} {} (declared body: {})",
                 d.method,
                 d.path,
+                v["message"],
                 d.body.is_some()
             ));
         }

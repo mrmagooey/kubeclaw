@@ -605,6 +605,9 @@ pub fn schemas() -> Map<String, Value> {
     put("ActivityEvent", activity_event());
     put("DelegatedActivityEvent", with_user(&activity_event()));
     put("ResetPayload", reset_payload());
+    for (name, schema) in super::components_admin::schemas() {
+        m.insert(name.to_string(), schema);
+    }
     m
 }
 

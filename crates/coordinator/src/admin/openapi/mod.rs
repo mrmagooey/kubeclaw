@@ -20,6 +20,7 @@ mod assemble;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod check;
 pub mod components;
+mod components_admin;
 mod declared;
 pub mod pending;
 pub mod schema;

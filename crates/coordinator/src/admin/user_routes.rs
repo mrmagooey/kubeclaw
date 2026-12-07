@@ -585,3 +585,50 @@ async fn integration_guard(
         }
     }
 }
+
+/// The declarations of the user routes (`GET /admin/users` is registered in `mod.rs`).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const CHANGE: &[&str] = &["escalation_refused", "last_admin_lockout"];
+    const SELF_STATUS: &[&str] = &[
+        "escalation_refused",
+        "last_admin_lockout",
+        "cannot_disable_self",
+        "cannot_enable_self",
+        "cannot_approve_self",
+        "user_erased",
+        "user_pending",
+        "user_not_pending",
+    ];
+    let user = || r("User");
+    vec![
+        doc("GET", "/admin/users", "List users, ordered by username.", "users")
+            .paged()
+            .query("status", enum_of(&["active", "disabled", "pending"]), "Only users in this status.")
+            .query("since", r("Timestamp"), "Created at or after this instant (RFC 3339).")
+            .query("until", r("Timestamp"), "Created before this instant (RFC 3339).")
+            .ok(200, page(user())),
+        doc("POST", "/admin/users", "Create a user (a password is optional: without one the user cannot log in locally).", "users")
+            .body(obj_opt(vec![("username", string())], vec![("password", nullable(string()))]))
+            .ok(201, user())
+            .errors(&["username_taken", "invalid_password", "invalid_username"]),
+        doc("GET", "/admin/users/:username", "One user.", "users").ok(200, user()),
+        doc("POST", "/admin/users/:username/password", "Set a user's password; ends the user's login sessions.", "users")
+            .body(obj(vec![("password", string())]))
+            .ok(200, user())
+            .errors(&["escalation_refused", "invalid_password", "anonymous_principal_protected", "service_principal_refused"]),
+        doc("POST", "/admin/users/:username/disable", "Disable a user (the reject action on a pending user).", "users")
+            .ok(200, user())
+            .errors(SELF_STATUS),
+        doc("POST", "/admin/users/:username/enable", "Re-enable a user.", "users").ok(200, user()).errors(SELF_STATUS),
+        doc("POST", "/admin/users/:username/approve", "Approve a pending user.", "users").ok(200, user()).errors(SELF_STATUS),
+        doc("POST", "/admin/users/:username/erase", "Erase the data held for a disabled user; answers the counts.", "users")
+            .ok(200, r("UserEraseReport"))
+            .errors(&["cannot_erase_self", "erase_not_allowed", "escalation_refused", "user_not_disabled", "conversation_busy"]),
+        doc("PUT", "/admin/users/:username/integration", "Flag or unflag an integration user.", "users")
+            .body(obj(vec![("integration", boolean())]))
+            .ok(200, user())
+            .errors(CHANGE),
+    ]
+}
