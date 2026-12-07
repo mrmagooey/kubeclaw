@@ -55,12 +55,13 @@ function view(run) {
   };
 }
 
-// The run started with this plugin's key, so the key may read the approval it is parked on (`GET /v1/agent-runs/:id/approval`, with the
-// arguments): the log says what is waiting for whom to approve. Never fatal, never given to the model.
+// The run started with this plugin's key, so the key may read the approval it is parked on (`GET /v1/agent-runs/:id/approval`): the log
+// says what is waiting for approval: the tool and the arguments' digest, never the arguments themselves (a log is not where a call's data belongs).
+// Never fatal, never given to the model.
 async function logParkedApproval(id, approvalId, signal) {
   try {
     const a = await call("GET", `/v1/agent-runs/${id}/approval`, { signal });
-    console.error(`[kubeclaw-runs] run ${id} waits for approval ${approvalId}: tool ${a.tool}, arguments ${JSON.stringify(a.arguments)}`);
+    console.error(`[kubeclaw-runs] run ${id} waits for approval ${approvalId}: tool ${a.tool}, arguments digest ${a.arguments_sha256}`);
   } catch (e) {
     console.error(`[kubeclaw-runs] run ${id} waits for approval ${approvalId} (its details are not readable: ${e.message})`);
   }

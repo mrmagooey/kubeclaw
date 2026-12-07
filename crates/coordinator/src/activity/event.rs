@@ -377,8 +377,9 @@ pub fn summary_json(s: &TurnSummary) -> Value {
     })
 }
 
-/// The envelope and kind fields of spec 5.1 for a reader at `level`. `[detail]` fields appear only at `Detail`, `approval_id`
-/// only when `is_owner`.
+/// The envelope and kind fields of spec 5.1 for a reader at `level`. `[detail]` fields appear only at `Detail`. `approval.created` and
+/// `approval.resolved` carry the approval as a restricted view under `approval` (the approvals and run streams carry the whole object under
+/// the same event name); its `id` only when `is_owner`.
 pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> Value {
     let detail = level == Level::Detail;
     let mut o = serde_json::Map::new();
@@ -469,12 +470,16 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             expires_at,
             parked,
         } => {
-            put("tool", json!(tool));
-            put("expires_at", json!(ts(expires_at)));
-            put("parked", json!(parked));
+            // The approval as a restricted view under `approval`, keys named and typed as in the approval object (`id` for the owner only).
+            let mut a = serde_json::Map::new();
             if is_owner {
-                put("approval_id", json!(approval_id));
+                a.insert("id".into(), json!(approval_id));
             }
+            a.insert("tool".into(), json!(tool));
+            a.insert("status".into(), json!("pending"));
+            a.insert("expires_at".into(), json!(ts(expires_at)));
+            a.insert("parked".into(), json!(parked));
+            put("approval", Value::Object(a));
         }
         EventBody::ApprovalResolved {
             approval_id,
@@ -482,12 +487,14 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             state,
             resolution,
         } => {
-            put("tool", json!(tool));
-            put("status", json!(state));
-            put("resolution", json!(resolution));
+            let mut a = serde_json::Map::new();
             if is_owner {
-                put("approval_id", json!(approval_id));
+                a.insert("id".into(), json!(approval_id));
             }
+            a.insert("tool".into(), json!(tool));
+            a.insert("status".into(), json!(state));
+            a.insert("resolution".into(), json!(resolution));
+            put("approval", Value::Object(a));
         }
         EventBody::RunStarted { run, parent_run_id } => {
             put(
@@ -604,14 +611,17 @@ mod tests {
             resolution: None,
         });
         for e in [pending, resolved] {
-            assert!(project(&e, "ep", Level::Detail, false)
-                .get("approval_id")
-                .is_none());
-            assert!(project(&e, "ep", Level::Status, false)
-                .get("approval_id")
-                .is_none());
+            for level in [Level::Detail, Level::Status] {
+                let v = project(&e, "ep", level, false);
+                assert!(v["approval"].get("id").is_none());
+                assert!(v.get("approval_id").is_none());
+                // No approval field sits at the top level next to the event's own `id`.
+                for k in ["tool", "status", "expires_at", "parked", "resolution"] {
+                    assert!(v.get(k).is_none(), "{k} is nested under approval");
+                }
+            }
             assert_eq!(
-                project(&e, "ep", Level::Status, true)["approval_id"],
+                project(&e, "ep", Level::Status, true)["approval"]["id"],
                 json!(id)
             );
         }

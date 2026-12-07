@@ -3498,22 +3498,29 @@ struct SseFrame {
     data: serde_json::Value,
 }
 
-/// Accumulates the text of an SSE body and yields its complete frames (comments such as `: keepalive` and frames without data are skipped).
+/// The most bytes of one incomplete frame the follower holds: a larger frame ends the command with an error.
+const SSE_FRAME_MAX: usize = 1 << 20;
+
+/// Accumulates the BYTES of an SSE body and yields its complete frames (comments such as `: keepalive` and frames without data are skipped).
+/// Bytes, not text: a multi-byte character split across two chunks is only decoded once its frame is complete.
 #[derive(Default)]
-struct SseBuffer(String);
+struct SseBuffer(Vec<u8>);
 
 impl SseBuffer {
-    fn push(&mut self, chunk: &str) -> Vec<SseFrame> {
-        self.0.push_str(&chunk.replace("\r\n", "\n"));
+    fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<SseFrame>> {
+        // A CR is never part of a UTF-8 multi-byte sequence, so CRLF line ends are normalised on the raw bytes.
+        self.0.extend(chunk.iter().filter(|b| **b != b'\r'));
         let mut frames = Vec::new();
-        while let Some(at) = self.0.find("\n\n") {
-            let block: String = self.0.drain(..at + 2).collect();
+        while let Some(at) = self.0.windows(2).position(|w| w == b"\n\n") {
+            let raw: Vec<u8> = self.0.drain(..at + 2).collect();
+            let block = String::from_utf8_lossy(&raw);
             let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
             let Some(data) = field("data:") else { continue };
             let data = serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data));
             frames.push(SseFrame { id: field("id:"), event: field("event:").unwrap_or_default(), data });
         }
-        frames
+        anyhow::ensure!(self.0.len() <= SSE_FRAME_MAX, "a stream frame is larger than {SSE_FRAME_MAX} bytes; giving up");
+        Ok(frames)
     }
 }
 
@@ -3545,7 +3552,7 @@ async fn follow_events(client: &reqwest::Client, url: reqwest::Url, token: &str,
     }
     let mut buffer = SseBuffer::default();
     while let Some(chunk) = resp.chunk().await? {
-        for frame in buffer.push(&String::from_utf8_lossy(&chunk)) {
+        for frame in buffer.push(&chunk)? {
             writeln!(out, "{}", frame_line(&frame))?;
             out.flush()?;
             match frame_ends(&frame) {
@@ -8206,8 +8213,8 @@ mod tests {
     #[test]
     fn the_event_follower_reads_frames_across_chunks_skips_comments_and_stops_at_the_end() {
         let mut buf = SseBuffer::default();
-        assert!(buf.push(": keepalive\n\nid: e-1\nevent: snap").is_empty(), "an incomplete frame waits");
-        let frames = buf.push("shot\ndata: {\"id\":\"r\",\"terminal\":false}\n\nevent: reset\ndata: {\"reason\":\"lagged\"}\r\n\r\n");
+        assert!(buf.push(b": keepalive\n\nid: e-1\nevent: snap").unwrap().is_empty(), "an incomplete frame waits");
+        let frames = buf.push(b"shot\ndata: {\"id\":\"r\",\"terminal\":false}\n\nevent: reset\ndata: {\"reason\":\"lagged\"}\r\n\r\n").unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!((frames[0].id.as_deref(), frames[0].event.as_str()), (Some("e-1"), "snapshot"));
         assert_eq!(frames[1].id, None, "a control frame has no id");
@@ -8219,6 +8226,24 @@ mod tests {
         assert_eq!(end("run.deleted", serde_json::json!({})), Some(true));
         assert_eq!(end("session_expired", serde_json::json!({})), Some(false));
         assert_eq!(end("approval.created", serde_json::json!({"terminal": true})), None, "only a run update ends it");
+    }
+
+    #[test]
+    fn a_multi_byte_character_split_across_chunks_is_not_corrupted_and_a_huge_frame_is_refused() {
+        let frame = "event: run.updated\ndata: {\"note\":\"caf\u{e9} \u{1f600}\"}\n\n".as_bytes();
+        // Split inside the two-byte e-acute and inside the four-byte emoji.
+        let e = frame.iter().position(|b| *b == 0xC3).unwrap();
+        let smile = frame.iter().position(|b| *b == 0xF0).unwrap();
+        let mut buf = SseBuffer::default();
+        let mut got = Vec::new();
+        for part in [&frame[..e + 1], &frame[e + 1..smile + 2], &frame[smile + 2..]] {
+            got.extend(buf.push(part).unwrap());
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data["note"], "caf\u{e9} \u{1f600}");
+        let mut huge = SseBuffer::default();
+        let err = huge.push(&vec![b'a'; SSE_FRAME_MAX + 1]).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
     }
 
     #[test]

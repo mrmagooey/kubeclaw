@@ -505,6 +505,7 @@ async fn the_stream_never_projects_the_approval_id_and_a_dead_session_closes_it(
         }
     };
     assert!(pending.get("approval_id").is_none(), "{pending}");
+    assert!(pending["approval"].get("id").is_none() && pending["approval"]["tool"].is_string(), "{pending}");
     assert_eq!(pending["user"]["username"], "alice");
     assert_eq!(decide(&d.aw.w, id, "deny", &sha).await.0, 200);
     let resolved = loop {
@@ -513,7 +514,8 @@ async fn the_stream_never_projects_the_approval_id_and_a_dead_session_closes_it(
             break f.data;
         }
     };
-    assert!(resolved.get("approval_id").is_none());
+    assert!(resolved.get("approval_id").is_none() && resolved["approval"].get("id").is_none(), "{resolved}");
+    assert_eq!(resolved["approval"]["status"], "denied");
     finish(&d.aw.w, run).await;
     // A snapshot-started stream lists the entry at status too; then the session ends.
     let mut second = d

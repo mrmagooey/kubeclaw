@@ -323,11 +323,17 @@ async fn approval_id_owner_only() {
             .expect("approval.created")
     };
     let (_, owner) = get_as(&aw, &aw.w.token, &path).await;
-    assert_eq!(pending(&owner)["approval_id"], id.to_string());
+    assert_eq!(pending(&owner)["approval"]["id"], id.to_string());
+    for k in ["approval_id", "tool", "parked", "expires_at"] {
+        assert!(pending(&owner).get(k).is_none(), "{k} is nested under approval: {}", pending(&owner));
+    }
+    assert_eq!(pending(&owner)["approval"]["status"], "pending");
+    assert!(pending(&owner)["approval"]["tool"].is_string() && pending(&owner)["approval"]["parked"].is_boolean());
     let (status, admin) = get_as(&aw, &aw.admin_token, &path).await;
     assert_eq!(status, 200);
     assert_eq!(admin["turn"]["level"], "detail");
     assert!(pending(&admin).get("approval_id").is_none());
+    assert!(pending(&admin)["approval"].get("id").is_none() && pending(&admin)["approval"]["tool"].is_string());
     assert_eq!(decide(&aw.w, id, "approve", &sha).await.0, 200);
     finish(&aw.w, run).await;
 }
@@ -843,9 +849,10 @@ async fn approval_id_owner_only_on_stream() {
                 break f.data;
             }
         };
-        assert_eq!(pending.get("approval_id").is_some(), is_owner, "replay owner={is_owner}");
+        assert!(pending.get("approval_id").is_none(), "no top-level approval fields: {pending}");
+        assert_eq!(pending["approval"].get("id").is_some(), is_owner, "replay owner={is_owner}");
         if is_owner {
-            assert_eq!(pending["approval_id"], id.to_string());
+            assert_eq!(pending["approval"]["id"], id.to_string());
         }
     }
     // Live: the resolution reaches both streams.
@@ -857,7 +864,8 @@ async fn approval_id_owner_only_on_stream() {
                 break f.data;
             }
         };
-        assert_eq!(resolved.get("approval_id").is_some(), is_owner, "live owner={is_owner}");
+        assert_eq!(resolved["approval"].get("id").is_some(), is_owner, "live owner={is_owner}");
+        assert!(resolved.get("approval_id").is_none() && resolved.get("status").is_none() && resolved["approval"]["status"].is_string(), "{resolved}");
     }
     finish(&aw.w, run).await;
 }
