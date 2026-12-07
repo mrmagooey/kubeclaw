@@ -7,7 +7,8 @@
 use super::error::Reason;
 use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
-    admit_session, admit_target, authenticate, extract_token, refuse, run_of, task_id_of, GatewayState, Target,
+    admit_session, admit_target, authenticate, extract_token, refuse, run_of, task_id_of, GatewayState,
+    Target,
 };
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ResolveFailure};
@@ -899,25 +900,30 @@ async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewaySt
         DelegationMode::Turn => {
             let mut end = state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default())?;
             tokio::select! {
+                biased; // a callee result that is already complete is delivered, not discarded: the caller learns the truth about its side effect
+                out = dial => Some(out),
                 // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
                 _ = end.changed() => None,
-                out = dial => Some(out),
             }
         }
         DelegationMode::Task => {
-            let task_id = task_id_of(claims)?;
+            let Some(task_id) = task_id_of(claims) else {
+                tracing::warn!("gateway tools/call: task-mode claims without a valid task id; the call is not dialled");
+                return None;
+            };
             tokio::select! {
-                () = task_ended(state, task_id) => None,
+                biased; // a callee result that is already complete is delivered, not discarded (as in turn mode)
                 out = dial => Some(out),
+                () = task_ended(state, task_id) => None,
             }
         }
         _ => Some(dial.await),
     }
 }
 
-/// Resolves once the task is no longer running (checked every 5 s; a database error is logged and read as still running).
+/// Resolves once the task is no longer running (`running_task` also reads a task past its deadline as ended; checked every `task_poll_interval`, 5 s; a database error is logged and read as still running).
 async fn task_ended(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) {
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut tick = tokio::time::interval(state.task_poll_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // the first tick is immediate: admission just checked the row
     loop {

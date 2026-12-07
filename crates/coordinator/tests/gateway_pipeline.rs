@@ -1834,6 +1834,7 @@ struct Recorder {
     generic: bool,
     /// A callee whose `tools/call` never answers; `dropped` flips when its future is dropped (the call was cancelled).
     block_calls: bool,
+    /// Set when a blocked call's future is dropped (it was cancelled); never set by a call that returns.
     dropped: Arc<std::sync::atomic::AtomicBool>,
     /// Delay of every `tools/call` answer.
     call_delay: Duration,
@@ -1915,8 +1916,8 @@ impl CapabilityClient for Recorder {
             delegation: delegation.map(str::to_string),
             call_ctx: call.clone(),
         });
-        let _flag = DropFlag(self.dropped.clone());
         if self.block_calls {
+            let _flag = DropFlag(self.dropped.clone());
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(self.call_delay).await;
@@ -1955,6 +1956,22 @@ async fn start_mcp_health(
     max_in_flight: Option<usize>,
     health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
 ) -> (Gw, Arc<Recorder>) {
+    start_mcp_full(config, rec, deadline, max_in_flight, health, None).await
+}
+
+/// A recorder gateway whose task-liveness poll runs every `poll` (production 5 s).
+async fn start_mcp_poll(rec: Recorder, poll: Duration) -> (Gw, Arc<Recorder>) {
+    start_mcp_full(cfg(), rec, None, None, None, Some(poll)).await
+}
+
+async fn start_mcp_full(
+    config: GatewayConfig,
+    rec: Recorder,
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+    health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
+    task_poll: Option<Duration>,
+) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
     let (pool, c) = test_pool().await;
@@ -1977,6 +1994,10 @@ async fn start_mcp_health(
     };
     let state = match max_in_flight {
         Some(n) => state.with_max_in_flight(n),
+        None => state,
+    };
+    let state = match task_poll {
+        Some(d) => state.with_task_poll_interval(d),
         None => state,
     };
     let state = match health {
@@ -6639,9 +6660,12 @@ async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
 
 #[tokio::test]
 async fn mcp_call_is_cancelled_when_the_turn_ends() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
+    let (gw, rec) = start_mcp_health(cfg(), Recorder::blocking(), None, None, Some(health.clone())).await;
     let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#;
+    let m0 = metric_value(series);
     let driver = async {
         until_dialled(&rec, 1).await;
         assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
@@ -6652,6 +6676,8 @@ async fn mcp_call_is_cancelled_when_the_turn_ends() {
     assert_eq!((v["result"]["isError"].clone(), v["result"]["content"][0]["text"].clone()), (json!(true), json!(CANCELLED_TEXT)), "{v}");
     assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (notifications/cancelled)");
     assert_eq!(cancelled_rows(&gw.pool, user).await, 1, "audited `cancelled`");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as cancelled");
+    assert!(health.snapshot("rag").is_none_or(|s| s.consecutive_failures == 0), "a cancelled call is no callee failure");
 }
 
 #[tokio::test]
@@ -6667,7 +6693,7 @@ async fn mcp_call_for_an_already_ended_turn_is_not_dialled() {
 
 #[tokio::test]
 async fn mcp_call_is_cancelled_when_the_task_stops_running() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (gw, rec) = start_mcp_poll(Recorder::blocking(), Duration::from_millis(100)).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
@@ -6683,8 +6709,8 @@ async fn mcp_call_is_cancelled_when_the_task_stops_running() {
         assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
         kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
     };
-    // The poll runs every 5 s (up to 5 s of lag), so the call ends within ~6 s.
-    let (_, (s, v)) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(driver, call(&gw, &tok, "echo__x")) })
+    // The poll runs every 100 ms here (5 s in production).
+    let (_, (s, v)) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(driver, call(&gw, &tok, "echo__x")) })
         .await
         .expect("cancelled within the poll interval");
     assert_eq!(s, 200, "{v}");

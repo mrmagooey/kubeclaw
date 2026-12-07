@@ -419,6 +419,8 @@ pub struct GatewayState {
     pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
+    /// How often a nested call polls its task's liveness (production 5 s).
+    pub(crate) task_poll_interval: std::time::Duration,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
@@ -527,6 +529,7 @@ impl GatewayState {
             probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
+            task_poll_interval: std::time::Duration::from_secs(5),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
@@ -634,6 +637,12 @@ impl GatewayState {
     /// Test hook (the production value is `MCP_REQUEST_DEADLINE`).
     pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
         self.mcp_deadline = d;
+        self
+    }
+
+    /// Test hook (the production value is 5 s).
+    pub fn with_task_poll_interval(mut self, d: std::time::Duration) -> Self {
+        self.task_poll_interval = d;
         self
     }
 
