@@ -8,6 +8,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Added
 
+- Coordinator: a gateway `/mcp tools/call` in flight is cancelled when its turn (agent runs included) or background task ends: the dial is dropped (the callee receives MCP `notifications/cancelled`), the caller gets the `isError` result `capability call cancelled: the turn ended`, the call is audited with reason `cancelled` and counted as `kubeclaw_gateway_tool_calls_total{outcome="cancelled"}`. A task is polled every 5 s, so a call can outlive its task by up to 5 s; service-mode calls are not watched.
 - Coordinator: workload gateway metrics `kubeclaw_gateway_requests_total{route,outcome}`, `kubeclaw_gateway_request_seconds{route}`, `kubeclaw_gateway_in_flight{pool}`, `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}` (see `docs/INSTALL.md`, Metrics). Request outcome and latency reflect the response head; `client_closed` counts requests dropped before one.
 - Coordinator: gateway `/mcp tools/call` now follows one fixed order (spec 2026-12-07 N1). The callee's tool definition is fetched and the arguments are checked against its `inputSchema` BEFORE the nested budget and `tool_invocation` quota are spent.
   - Listing: one per call, cached 10 s per callee, user and health state, single-flight, bounded to 1024 entries; a failed listing is remembered for 2 s; a pinned tool always lists fresh.

@@ -1832,6 +1832,18 @@ struct Recorder {
     list_identities: std::sync::Mutex<Vec<(String, String)>>,
     /// Every endpoint without its own `tools` entry lists `GENERIC_TOOLS` (a call's tool is resolved against the listing, N1 step 9).
     generic: bool,
+    /// A callee whose `tools/call` never answers; `dropped` flips when its future is dropped (the call was cancelled).
+    block_calls: bool,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    /// Delay of every `tools/call` answer.
+    call_delay: Duration,
+}
+/// Sets the flag when dropped: the fake's view of a cancelled `call_tool` future.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 /// The raw tool names the generic listing offers: every tool name the tests that do not care about the listing call.
 const GENERIC_TOOLS: &[&str] = &["x", "a", "b", "c", "go", "do", "lookup", "embed", "ping", "chat", "send", "list"];
@@ -1839,6 +1851,9 @@ impl Recorder {
     /// A recorder whose every unregistered endpoint lists `GENERIC_TOOLS`, for tests about something other than the listing.
     fn generic() -> Self {
         Recorder { generic: true, ..Recorder::default() }
+    }
+    fn blocking() -> Self {
+        Recorder { generic: true, block_calls: true, ..Recorder::default() }
     }
     fn tool(name: &str) -> McpTool {
         McpTool {
@@ -1900,6 +1915,11 @@ impl CapabilityClient for Recorder {
             delegation: delegation.map(str::to_string),
             call_ctx: call.clone(),
         });
+        let _flag = DropFlag(self.dropped.clone());
+        if self.block_calls {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(self.call_delay).await;
         if self.fail_calls {
             anyhow::bail!("boom: internal detail")
         }
@@ -6592,4 +6612,96 @@ async fn mcp_metrics_count_method_not_found_and_tool_unknown() {
     assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("unknown tool")), "{v}");
     assert_eq!(metric_value(nf) - nf0, 1.0, "method_not_found is counted, not ok");
     assert_eq!(metric_value(tu) - tu0, 1.0);
+}
+
+// ---------- C2 task 4: a nested call is cancelled when its turn or task ends ----------
+
+const CANCELLED_TEXT: &str = "capability call cancelled: the turn ended";
+
+/// Polls until the callee has been dialled `n` times (the blocking fake records a call before it blocks).
+async fn until_dialled(rec: &Recorder, n: usize) {
+    for _ in 0..500 {
+        if rec.calls().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the callee was never dialled");
+}
+
+async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'cancelled' AND verdict = 'deny'")
+        .bind(principal)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mcp_call_is_cancelled_when_the_turn_ends() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call(&gw, &tok, "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["result"]["isError"].clone(), v["result"]["content"][0]["text"].clone()), (json!(true), json!(CANCELLED_TEXT)), "{v}");
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (notifications/cancelled)");
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 1, "audited `cancelled`");
+}
+
+#[tokio::test]
+async fn mcp_call_for_an_already_ended_turn_is_not_dialled() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    drop(live);
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 401, "an ended turn is refused at admission: {v}");
+    assert!(rec.calls().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_call_is_cancelled_when_the_task_stops_running() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    };
+    // The poll runs every 5 s (up to 5 s of lag), so the call ends within ~6 s.
+    let (_, (s, v)) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(driver, call(&gw, &tok, "echo__x")) })
+        .await
+        .expect("cancelled within the poll interval");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], CANCELLED_TEXT, "{v}");
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 1);
+}
+
+#[tokio::test]
+async fn service_mode_call_is_not_watched() {
+    let rec = Recorder { call_delay: Duration::from_millis(400), ..Recorder::generic() };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "called");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(cancelled_rows(&gw.pool, svc).await, 0);
 }

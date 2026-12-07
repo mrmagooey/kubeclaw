@@ -7,7 +7,7 @@
 use super::error::Reason;
 use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
-    admit_session, admit_target, authenticate, extract_token, refuse, run_of, GatewayState, Target,
+    admit_session, admit_target, authenticate, extract_token, refuse, run_of, task_id_of, GatewayState, Target,
 };
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ResolveFailure};
@@ -508,6 +508,8 @@ pub fn workload_ask_refusal(capability: &str) -> String {
 const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
+/// `isError` text of a call whose turn or task ended while it was in flight.
+const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
 /// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 8).
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 
@@ -585,7 +587,7 @@ async fn tools_call_steps(
         check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
     }
     // Step 13: the dial.
-    dial_call(state, claims, headers, principal, plan, guard_note).await
+    dial_call(state, claims, headers, principal, plan, guard_note, started).await
 }
 
 /// Steps 2-5: the live `uses`, the qualified name resolved to `<Y>__<raw>`, the reserved-hook check, the manifest and the `allow` list.
@@ -836,9 +838,11 @@ async fn dial_call(
     claims: &DelegationClaims,
     headers: &HeaderMap,
     principal: PrincipalId,
-    plan: CallPlan,
+    mut plan: CallPlan,
     guard_note: Option<String>,
+    started: std::time::Instant,
 ) -> Result<Value, Early> {
+    let arguments = std::mem::take(&mut plan.arguments);
     let y = plan.y.as_str();
     let target = match state.capabilities.target_for(&plan.cap.endpoint, plan.cap.upstream.as_ref()) {
         Ok(t) => t,
@@ -852,17 +856,23 @@ async fn dial_call(
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
     let (epoch, dial_started) = (state.health.epoch(y), std::time::Instant::now());
-    let (raw, arguments) = (plan.raw.as_str(), plan.arguments);
+    let raw = plan.raw.as_str();
     // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
-    let called = match &target {
-        McpTarget::Direct { endpoint } => {
-            state.capabilities.call_tool(endpoint, &identity, raw, arguments, delegation.as_deref(), &call).await
+    let dial = async {
+        match &target {
+            McpTarget::Direct { endpoint } => {
+                state.capabilities.call_tool(endpoint, &identity, raw, arguments, delegation.as_deref(), &call).await
+            }
+            McpTarget::Broker { .. } => state
+                .capabilities
+                .call_tool_at(&target, &identity, raw, arguments, None, None, &call)
+                .await
+                .map(|o| o.result),
         }
-        McpTarget::Broker { .. } => state
-            .capabilities
-            .call_tool_at(&target, &identity, raw, arguments, None, None, &call)
-            .await
-            .map(|o| o.result),
+    };
+    // Step 13: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
+    let Some(called) = dial_until_end(state, claims, dial).await else {
+        return Err(tool_exit(state, claims, principal, &plan, "cancelled", TEXT_CALL_CANCELLED, started).await);
     };
     record_dial(state, y, epoch, &called, dial_started); // spec 9.1 site 5 + the tool-call metric
     Ok(match called {
@@ -878,6 +888,46 @@ async fn dial_call(
             is_error_result("capability call failed")
         }
     })
+}
+
+/// Runs `dial` until it finishes or the turn or task it belongs to ends; `None` means it ended first and `dial` was dropped (which
+/// sends the callee MCP `notifications/cancelled`). Turn mode (agent runs too) watches the live turn's end signal; a turn that has
+/// already ended is not dialled at all. Task mode polls the live row every 5 s (so the end is seen up to 5 s late); a database error
+/// counts as "still running", because a transient failure must not cancel a live call. Service mode has nothing to watch.
+async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+    match claims.mode {
+        DelegationMode::Turn => {
+            let mut end = state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default())?;
+            tokio::select! {
+                // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
+                _ = end.changed() => None,
+                out = dial => Some(out),
+            }
+        }
+        DelegationMode::Task => {
+            let task_id = task_id_of(claims)?;
+            tokio::select! {
+                () = task_ended(state, task_id) => None,
+                out = dial => Some(out),
+            }
+        }
+        _ => Some(dial.await),
+    }
+}
+
+/// Resolves once the task is no longer running (checked every 5 s; a database error is logged and read as still running).
+async fn task_ended(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is immediate: admission just checked the row
+    loop {
+        tick.tick().await;
+        match kubeclaw_store::task::running_task(&state.pool, task_id).await {
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
+        }
+    }
 }
 
 /// What a finished dial records: the health outcome (spec 9.1 site 5) and the tool-call metric.
