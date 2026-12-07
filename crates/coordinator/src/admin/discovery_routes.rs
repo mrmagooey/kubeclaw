@@ -33,6 +33,7 @@ use super::strict::{self, strict_page, StrictPage};
 use super::tool_call_api;
 use super::AdminState;
 use crate::turn::agent::api::ApiRunStarter;
+use crate::turn::agent::discovery::ToolFilter;
 
 const TOOLS: Access = Access::Authenticated {
     handler_enforced: Some(
@@ -94,14 +95,15 @@ async fn tools(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Respons
     let page = q.page().resolve()?;
     // A key's own limit narrows the listing; a scope that cannot be read refuses (never an unscoped listing).
     let scope = tool_call_api::key_scope(state, authed).await?;
-    let mut offers = starter
-        .callable_tools(principal)
+    // Both narrow the registry before anything is evaluated.
+    let filter = ToolFilter {
+        name: q.name.clone(),
+        scope,
+    };
+    let offers = starter
+        .callable_tools(principal, &filter)
         .await
         .map_err(runs::internal)?;
-    offers.retain(|t| {
-        scope.as_ref().is_none_or(|s| s.contains(&t.name))
-            && q.name.as_ref().is_none_or(|n| *n == t.name)
-    });
     let items = Page::from_all(offers, &page, |t| vec![t.name.clone()]).map(|t| {
         json!({
             "name": t.name,

@@ -18,7 +18,11 @@ impl ApiRunStarter for Stub {
     async fn start(&self, _request: ApiStartRequest) -> ApiStartOutcome {
         ApiStartOutcome::Refused(ApiRefusal::Unavailable)
     }
-    async fn callable_tools(&self, _principal: PrincipalId) -> anyhow::Result<Vec<ToolOffer>> {
+    async fn callable_tools(
+        &self,
+        _principal: PrincipalId,
+        _filter: &kubeclaw_coordinator::turn::agent::discovery::ToolFilter,
+    ) -> anyhow::Result<Vec<ToolOffer>> {
         Ok(["s1", "s2", "s3"]
             .into_iter()
             .map(|n| ToolOffer {

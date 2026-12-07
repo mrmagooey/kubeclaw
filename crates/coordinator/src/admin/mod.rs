@@ -884,6 +884,8 @@ async fn require_admin_grant(
     resource: &str,
     verb: Verb,
 ) -> Result<(), AdminError> {
+    // The access check of an operator action: the engine must audit (never a non-auditing dry-run view).
+    kubeclaw_policy::require_auditing(policy).map_err(|_| AdminError::internal())?;
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
@@ -1169,6 +1171,37 @@ async fn unlink_identity_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine that would allow everything but does not audit (what a dry-run view is): the access check refuses to rely on it.
+    struct AllowsWithoutAuditing;
+
+    #[async_trait::async_trait]
+    impl PolicyEngine for AllowsWithoutAuditing {
+        async fn authorize(&self, _req: &AuthzRequest) -> anyhow::Result<Decision> {
+            Ok(Decision::Allow)
+        }
+        async fn effective_grants(
+            &self,
+            _principal: PrincipalId,
+        ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+            Ok(kubeclaw_policy::PermissionSet(Vec::new()))
+        }
+        fn audits(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn the_admin_access_check_refuses_a_non_auditing_engine() {
+        let r = require_admin_grant(
+            &AllowsWithoutAuditing,
+            PrincipalId(uuid::Uuid::new_v4()),
+            "admin:users",
+            Verb::Read,
+        )
+        .await;
+        assert!(r.is_err(), "a non-auditing engine must never let an admin route proceed");
+    }
 
     /// (S3-T4 fix round 3, code-quality review) `SessionStore::issue` must
     /// read `issued_at` from Postgres, not compute it locally -- proven

@@ -773,6 +773,19 @@ pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: 
     registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, nest: false }).iter().any(|t| t == tool)
 }
 
+/// The names of the registry tools of `listed` that [`tool_callable`] accepts, in ONE pass: `effective_tools` for a profile that selects
+/// every tool, once per rule set. `tool_callable` runs the same function for the one-tool profile, and a tool's membership does not depend
+/// on the other tools of the list (each is judged on its own manifest, its egress gate and the profile's selection), so this set is exactly
+/// the tools `tool_callable(listed, jobs, tool, approvals, ..)` accepts. Caller discovery uses it instead of asking per tool.
+pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunner, approvals: bool) -> std::collections::HashSet<String> {
+    let all = tool_call_profile("*");
+    let registry: std::collections::HashSet<&str> = listed.iter().filter(|t| matches!(t.source, ToolSource::Registry(_))).map(|t| t.name.as_str()).collect();
+    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, nest: false })
+        .into_iter()
+        .filter(|n| registry.contains(n.as_str()))
+        .collect()
+}
+
 /// The listing of a direct tool call, or `None` when the caller may not use `tool` here ([`tool_callable`]). (`api:tool_calls` itself was
 /// authorized by the start.)
 async fn tool_call_listing(deps: &TurnDeps, ctx: &TurnContext, tool: &str, approvals: bool, profile: &AgentProfile) -> anyhow::Result<Option<Vec<VisibleTool>>> {
@@ -790,15 +803,9 @@ pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool 
 
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
 async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
-    list_with(deps, deps.policy.as_ref(), ctx, approval_reachable).await
-}
-
-/// [`list_for`] under another policy view: caller discovery passes the non-auditing `DryRun`, so the same listing code runs without a row
-/// per tool.
-async fn list_with(deps: &TurnDeps, policy: &dyn PolicyEngine, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
     Ok(crate::turn::tools::visible_tool_list_with_agent_models(
         &deps.pool,
-        policy,
+        deps.policy.as_ref(),
         ctx,
         &deps.builtins,
         deps.capabilities.as_ref(),

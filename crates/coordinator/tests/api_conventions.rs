@@ -3097,3 +3097,35 @@ fn no_response_type_skips_a_key() {
         "a response type skips a key (emit null or [] instead): {offenders:?}"
     );
 }
+
+/// The conventions world wires a starter (the discovery stub), so its checks no longer reach the "no starter wired" path of the two run
+/// starts. A second, small world without one keeps that path under the conventions: the error envelope, a registered code of its one
+/// status, and `Retry-After`.
+#[tokio::test]
+async fn the_run_starts_without_a_starter_answer_the_conventional_503() {
+    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true)).await;
+    let token = add(&aw, "erin").await;
+    let http = reqwest::Client::new();
+    for (path, body) in [
+        ("/v1/agent-runs", r#"{"profile":"zz","task":"t"}"#),
+        ("/v1/tool-calls", r#"{"tool":"zz","arguments":{}}"#),
+        ("/v1/tools", ""),
+        ("/v1/agent-profiles", ""),
+    ] {
+        let url = format!("http://{}{path}", aw.w.addr);
+        let req = if body.is_empty() {
+            http.get(&url)
+        } else {
+            http.post(&url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        };
+        let resp = req.bearer_auth(&token).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("retry-after").is_some();
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(status, 503, "{path}: {v}");
+        assert_eq!(v["code"], "agent_run_api_unavailable", "{path}");
+        check_error(&v, status, retry_after, path);
+    }
+}

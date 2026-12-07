@@ -54,6 +54,8 @@ struct W {
     pool: PgPool,
     _g: kubeclaw_test_support::Guard,
     _launcher: Arc<TurnAgentLauncher>,
+    /// The capability the registry holds: a listing must never dial it.
+    cap: Arc<FakeCapability>,
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     ann: PrincipalId,
@@ -186,7 +188,46 @@ async fn key(
     }
 }
 
+/// An engine that decides like the real one but does not audit: what a `DryRun` passed to a start would be.
+struct NonAuditing(kubeclaw_policy::SqlPolicyEngine);
+
+#[async_trait]
+impl kubeclaw_policy::PolicyEngine for NonAuditing {
+    async fn authorize(
+        &self,
+        req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Decision> {
+        self.0.authorize(req).await
+    }
+    async fn effective_grants(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        self.0.effective_grants(principal).await
+    }
+    async fn evaluate(
+        &self,
+        req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Evaluation> {
+        self.0.evaluate(req).await
+    }
+    async fn decision_context(
+        &self,
+        principal: PrincipalId,
+        channel: Option<&kubeclaw_store::ChannelInstanceId>,
+    ) -> anyhow::Result<kubeclaw_policy::DecisionContext> {
+        self.0.decision_context(principal, channel).await
+    }
+    fn audits(&self) -> bool {
+        false
+    }
+}
+
 async fn world_with(enabled: bool, starter: bool) -> W {
+    world_full(enabled, starter, false).await
+}
+
+async fn world_full(enabled: bool, starter: bool, non_auditing: bool) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     ensure_api_channel(&pool).await.unwrap();
     let mut ids = HashMap::new();
@@ -196,6 +237,11 @@ async fn world_with(enabled: bool, starter: bool) -> W {
         ids.insert(u, id);
     }
     registry(&pool).await;
+    sqlx::query("INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks) VALUES ('toolcap', $1, 'http://toolcap.test/mcp', '{}', '{}')")
+        .bind(format!("registry.example/toolcap@sha256:{}", "0".repeat(64)))
+        .execute(&pool)
+        .await
+        .unwrap();
     profile(
         &pool,
         "general",
@@ -221,6 +267,7 @@ async fn world_with(enabled: bool, starter: bool) -> W {
             "tool:bg",
             "tool:outside",
             "tool:leaky",
+            "capability:toolcap",
         ])
         .collect();
     role(&pool, "ann-all", &ann_all).await;
@@ -257,6 +304,7 @@ async fn world_with(enabled: bool, starter: bool) -> W {
             "tool:gated",
             "tool:bg",
             "tool:leaky",
+            "capability:toolcap",
         ])
         .collect();
     role(&pool, "api-ceiling", &ceiling).await;
@@ -273,13 +321,26 @@ async fn world_with(enabled: bool, starter: bool) -> W {
         .await
         .unwrap();
 
+    let cap = Arc::new(FakeCapability::new(
+        vec![kubeclaw_coordinator::capability::McpTool {
+            name: "echo".into(),
+            description: "echo".into(),
+            input_schema: json!({"type": "object"}),
+        }],
+        HashMap::new(),
+    ));
     let mut deps = rich_deps(
         pool.clone(),
         kubeclaw_coordinator::llm::direct::DirectCallProvider::wrap(Arc::new(NoModel)),
-        Arc::new(FakeCapability::new(vec![], HashMap::new())),
+        cap.clone(),
         Arc::new(RecordingSink::default()),
     );
     deps.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
+    if non_auditing {
+        deps.policy = Arc::new(NonAuditing(kubeclaw_policy::SqlPolicyEngine::new(
+            pool.clone(),
+        )));
+    }
     deps.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)));
     let turn_control = deps.turn_control.clone();
     let launcher = Arc::new(TurnAgentLauncher::new(Arc::new(deps)));
@@ -322,6 +383,7 @@ async fn world_with(enabled: bool, starter: bool) -> W {
         pool,
         _g: g,
         _launcher: launcher,
+        cap,
         addr,
         http: reqwest::Client::new(),
         ann,
@@ -608,7 +670,17 @@ async fn disabled_and_unwired_answer_what_a_start_answers() {
 async fn a_tool_is_listed_if_and_only_if_a_start_does_not_refuse_it_as_unavailable() {
     let w = world().await;
     let mut tested = 0;
-    for who in ["ann", "ann-key", "bob", "ann-scoped"] {
+    // Every credential kind: a login session, a plain key, an approvals key, a scoped key (outside and inside the gated tool) and a
+    // second user. `approvals: true` is accepted from every one of them for a gated tool (the call parks until its owner decides), so
+    // `requires_approval` is the same statement for each.
+    for who in [
+        "ann",
+        "ann-key",
+        "ann-approvals",
+        "ann-scoped",
+        "ann-scoped-gated",
+        "bob",
+    ] {
         let listed = get(&w, who, "/v1/tools").await;
         assert_eq!(listed.status, 200);
         let by_name: HashMap<String, bool> = listed.body["items"]
@@ -647,7 +719,7 @@ async fn a_tool_is_listed_if_and_only_if_a_start_does_not_refuse_it_as_unavailab
             }
         }
     }
-    assert_eq!(tested, 48);
+    assert_eq!(tested, 72);
 }
 
 #[tokio::test]
@@ -729,6 +801,62 @@ async fn a_profile_shows_the_tools_a_run_would_be_offered_and_nothing_operator_s
     // bob's run is offered what bob holds: plain.
     let r = get(&w, "bob", "/v1/agent-profiles").await;
     assert_eq!(r.body["items"][0]["tools"], json!(["plain"]));
+}
+
+#[tokio::test]
+async fn a_listing_never_dials_a_capability_and_mints_no_token() {
+    let w = world().await;
+    for who in ["ann", "ann-key", "ann-approvals", "bob"] {
+        assert_eq!(get(&w, who, "/v1/agent-profiles").await.status, 200);
+        assert_eq!(get(&w, who, "/v1/tools").await.status, 200);
+    }
+    assert!(
+        w.cap.calls().is_empty(),
+        "a listing dialled a capability: {:?}",
+        w.cap.calls()
+    );
+    // The profile's tools are registry tools: the capability's own tool is not enumerated (a run still offers it to the model).
+    let r = get(&w, "ann", "/v1/agent-profiles").await;
+    for item in r.body["items"].as_array().unwrap() {
+        for t in item["tools"].as_array().unwrap() {
+            assert!(!t.as_str().unwrap().starts_with("toolcap__"), "{item}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn name_and_scope_narrow_before_any_decision_and_the_listing_writes_no_audit_row() {
+    let w = world().await;
+    let before = audit_rows(&w.pool).await;
+    assert_eq!(get(&w, "ann", "/v1/tools?name=plain").await.names(), ["plain"]);
+    assert!(get(&w, "ann", "/v1/tools?name=nosuch").await.names().is_empty());
+    assert_eq!(get(&w, "ann-scoped-gated", "/v1/tools").await.names(), ["gated"]);
+    assert_eq!(audit_rows(&w.pool).await, before);
+}
+
+/// A non-auditing engine in the place of the real one never starts anything: both starts are an internal error and write no run.
+#[tokio::test]
+async fn a_non_auditing_engine_cannot_gate_a_start() {
+    let w = world_full(true, true, true).await;
+    for (path, body) in [
+        ("/v1/tool-calls", json!({"tool": "plain"})),
+        ("/v1/agent-runs", json!({"profile": "general", "task": "t"})),
+    ] {
+        let r = start(&w, "ann", path, body).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (500, Some("internal_error")),
+            "{path}: {}",
+            r.body
+        );
+    }
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 0);
+    // Listing is a dry run and still answers.
+    assert_eq!(get(&w, "ann", "/v1/tools").await.names(), ["gated", "leaky", "plain"]);
 }
 
 #[tokio::test]

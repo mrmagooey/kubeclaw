@@ -1756,6 +1756,8 @@ async fn admit_tool_call_steps<'a>(
     // A capability tool is re-authorized per tool (`capability:<name>/<raw
     // tool>`, G2/G10): a capability-level grant covers that resource through
     // the grant hierarchy, so listing and calling are decided by the same code.
+    // The re-authorization gates a call that is about to run: the engine must audit it (never a non-auditing dry-run view).
+    kubeclaw_policy::require_auditing(deps.policy.as_ref())?;
     let still_authorized = match &tool.source {
         ToolSource::Capability { capability, raw_tool_name } => {
             authorize_capability_tool(deps.policy.as_ref(), ctx, &capability.name, raw_tool_name, rationale).await?

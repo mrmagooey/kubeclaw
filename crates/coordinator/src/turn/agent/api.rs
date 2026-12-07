@@ -182,6 +182,7 @@ pub trait ApiRunStarter: Send + Sync {
     async fn callable_tools(
         &self,
         principal: PrincipalId,
+        filter: &super::discovery::ToolFilter,
     ) -> anyhow::Result<Vec<super::discovery::ToolOffer>>;
 
     /// The agent profiles `principal` could name on `POST /v1/agent-runs` now (`discovery::startable_profiles`).
@@ -272,6 +273,8 @@ impl TurnAgentLauncher {
     /// Spec 8.2 steps 1 to 13. `Err` is an internal failure (the caller answers 500); every refusal is a typed outcome.
     pub(crate) async fn start_api(&self, req: ApiStartRequest) -> anyhow::Result<ApiStartOutcome> {
         let deps = &*self.deps;
+        // An action is authorized below: the engine must audit (never the non-auditing dry-run view).
+        kubeclaw_policy::require_auditing(deps.policy.as_ref())?;
         let ApiStartRequest {
             principal,
             idempotency_key,
@@ -642,8 +645,9 @@ impl ApiRunStarter for TurnAgentLauncher {
     async fn callable_tools(
         &self,
         principal: PrincipalId,
+        filter: &super::discovery::ToolFilter,
     ) -> anyhow::Result<Vec<super::discovery::ToolOffer>> {
-        super::discovery::callable_tools(&self.deps, principal).await
+        super::discovery::callable_tools(&self.deps, principal, filter).await
     }
 
     async fn startable_profiles(

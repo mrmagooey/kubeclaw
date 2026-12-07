@@ -754,8 +754,24 @@ pub async fn visible_registry_tools(
     volumes_usable: bool,
     volume_asked: &mut HashMap<String, bool>,
 ) -> anyhow::Result<Vec<VisibleTool>> {
+    visible_registry_tools_among(pool, policy, ctx, volumes_usable, volume_asked, &|_| true).await
+}
+
+/// [`visible_registry_tools`] over the manifests `among` selects: the others are never authorized (caller discovery narrows by `?name=`
+/// and by a scoped key's scope BEFORE it asks the policy anything).
+pub async fn visible_registry_tools_among(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    volumes_usable: bool,
+    volume_asked: &mut HashMap<String, bool>,
+    among: &(dyn Fn(&str) -> bool + Sync),
+) -> anyhow::Result<Vec<VisibleTool>> {
     let mut visible = Vec::new();
     for row in load_all_tool_manifests(pool).await? {
+        if !among(&row.name) {
+            continue;
+        }
         if authorize_tool(policy, ctx, &row.name, None).await?
             && super::volume::listed(policy, ctx, &row.volumes, volumes_usable, volume_asked).await?
         {
