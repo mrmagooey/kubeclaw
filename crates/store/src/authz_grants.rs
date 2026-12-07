@@ -101,3 +101,47 @@ pub async fn channel_ceiling_grants(
     .await?;
     Ok(rows)
 }
+
+/// One (verb, resource) of a user's effective grants and where it comes from: the role that holds it and the binding's subject
+/// (`user`, or a `group` the user belongs to, with the group's name). The same rows as [`user_and_group_grants`] with the provenance
+/// columns, so the set of `(verb, resource)` is identical.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct GrantSource {
+    pub verb: String,
+    pub resource: String,
+    pub role: String,
+    pub subject_kind: String,
+    pub group: Option<String>,
+}
+
+/// The provenance of every effective grant of `principal_id` (the user id as text), ordered for a stable report. The user's status is
+/// not consulted (the nominal grants, like [`user_and_group_grants`]).
+pub async fn user_and_group_grant_sources(pool: &PgPool, principal_id: &str) -> anyhow::Result<Vec<GrantSource>> {
+    Ok(sqlx::query_as(
+        r#"
+            SELECT rp.verb, rp.resource, r.name AS role, rb.subject_kind, g.name AS "group"
+            FROM role_permission rp
+            JOIN role_binding rb ON rb.role_id = rp.role_id
+            JOIN role r ON r.id = rp.role_id
+            LEFT JOIN "group" g ON rb.subject_kind = 'group' AND g.id::text = rb.subject_id
+            WHERE (rb.subject_kind = 'user' AND rb.subject_id = $1)
+               OR (rb.subject_kind = 'group' AND rb.subject_id IN (
+                    SELECT group_id::text FROM group_member WHERE user_id = $1::uuid))
+            ORDER BY rp.resource, rp.verb, r.name, rb.subject_kind, g.name
+            "#,
+    )
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The roles bound to a channel instance as its ceiling, by name.
+pub async fn channel_ceiling_roles(pool: &PgPool, channel_id: &str) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT r.name FROM role r JOIN role_binding rb ON rb.role_id = r.id
+           WHERE rb.subject_kind = 'channel_instance' AND rb.subject_id = $1 ORDER BY r.name"#,
+    )
+    .bind(channel_id)
+    .fetch_all(pool)
+    .await?)
+}
