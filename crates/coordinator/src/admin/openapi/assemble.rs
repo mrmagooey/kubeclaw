@@ -181,7 +181,11 @@ mod tests {
 
     #[test]
     fn a_deprecated_route_parameter_and_key_say_so() {
-        let plain = operation(&doc("GET", "/v1/session", "x", "session").query("a", schema::string(), "A."));
+        let plain = operation(&doc("GET", "/v1/session", "x", "session").query(
+            "a",
+            schema::string(),
+            "A.",
+        ));
         assert!(plain.get("deprecated").is_none());
         assert!(plain["parameters"][0].get("deprecated").is_none());
 
@@ -192,12 +196,18 @@ mod tests {
             .deprecated("since 0.3: use `GET /v1/other`");
         let op = operation(&d);
         assert_eq!(op["deprecated"], true);
-        assert_eq!(op["description"], "Deprecated since 0.3: use `GET /v1/other`");
+        assert_eq!(
+            op["description"],
+            "Deprecated since 0.3: use `GET /v1/other`"
+        );
         let params = op["parameters"].as_array().unwrap();
         let by = |n: &str| params.iter().find(|p| p["name"] == n).unwrap();
         assert!(by("a").get("deprecated").is_none());
         assert_eq!(by("b")["deprecated"], true);
-        assert!(by("b")["description"].as_str().unwrap().contains("since 0.2: use `a`"));
+        assert!(by("b")["description"]
+            .as_str()
+            .unwrap()
+            .contains("since 0.2: use `a`"));
 
         let key = schema::deprecated(schema::string(), "since 0.2: use `name`");
         assert_eq!(key["deprecated"], true);

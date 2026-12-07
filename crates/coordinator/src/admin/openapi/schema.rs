@@ -144,7 +144,10 @@ pub fn deprecated(schema: Value, note: &str) -> Value {
     let mut out = schema;
     if let Value::Object(m) = &mut out {
         m.insert("deprecated".to_string(), Value::Bool(true));
-        m.insert("description".to_string(), Value::String(format!("Deprecated {note}")));
+        m.insert(
+            "description".to_string(),
+            Value::String(format!("Deprecated {note}")),
+        );
     }
     out
 }

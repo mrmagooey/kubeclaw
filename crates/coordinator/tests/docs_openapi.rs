@@ -27,7 +27,12 @@ fn regenerate() {
 }
 
 fn read(rel: &str) -> String {
-    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(rel),
+    )
+    .unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
 /// Convention 12 (owner decision O12): the compatibility statement exists, says what it must and is linked from where a reader starts.
@@ -42,7 +47,10 @@ fn the_compatibility_statement_exists_and_is_linked() {
         "## Deprecation",
         "## How a client detects what a server supports",
     ] {
-        assert!(text.lines().any(|l| l == heading), "docs/API-COMPATIBILITY.md lacks the heading `{heading}`");
+        assert!(
+            text.lines().any(|l| l == heading),
+            "docs/API-COMPATIBILITY.md lacks the heading `{heading}`"
+        );
     }
     // Statements a client could be harmed by if they went missing.
     let norm = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -55,12 +63,24 @@ fn the_compatibility_statement_exists_and_is_linked() {
         "unknown value of an enumeration",
         "`main` before the 0.1.0 tag changed freely",
     ] {
-        assert!(norm.contains(needle), "docs/API-COMPATIBILITY.md lacks `{needle}`");
+        assert!(
+            norm.contains(needle),
+            "docs/API-COMPATIBILITY.md lacks `{needle}`"
+        );
     }
-    assert!(read("docs/ADMIN-API.md").contains("(API-COMPATIBILITY.md)"), "docs/ADMIN-API.md must link the statement");
-    assert!(read("README.md").contains("docs/API-COMPATIBILITY.md"), "README.md must list the statement");
+    assert!(
+        read("docs/ADMIN-API.md").contains("(API-COMPATIBILITY.md)"),
+        "docs/ADMIN-API.md must link the statement"
+    );
+    assert!(
+        read("README.md").contains("docs/API-COMPATIBILITY.md"),
+        "README.md must list the statement"
+    );
     let description = openapi::document()["info"]["description"].as_str().unwrap();
-    assert!(description.contains("docs/API-COMPATIBILITY.md"), "the OpenAPI info.description must point at the statement");
+    assert!(
+        description.contains("docs/API-COMPATIBILITY.md"),
+        "the OpenAPI info.description must point at the statement"
+    );
 }
 
 /// The statement's promise, per operation: every `/v1` operation is `stable`, every `/admin` one `may-change`, nothing else exists.
@@ -78,7 +98,10 @@ fn every_operation_declares_its_stability() {
                 assert_eq!(stability, "may-change", "{method} {path}");
                 admin += 1;
             } else {
-                assert_eq!(stability, "may-change", "{method} {path}: a probe is not part of the /v1 promise");
+                assert_eq!(
+                    stability, "may-change",
+                    "{method} {path}: a probe is not part of the /v1 promise"
+                );
             }
         }
     }

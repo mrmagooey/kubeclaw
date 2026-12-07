@@ -217,7 +217,12 @@ impl RouteDoc {
             .iter_mut()
             .chain(self.headers.iter_mut())
             .find(|p| p.name == name)
-            .unwrap_or_else(|| panic!("{} {} declares no parameter `{name}`", self.method, self.path));
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} {} declares no parameter `{name}`",
+                    self.method, self.path
+                )
+            });
         p.deprecated = Some(note);
         self
     }

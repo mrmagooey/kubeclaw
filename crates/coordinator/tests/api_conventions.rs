@@ -1009,9 +1009,14 @@ fn no_static_path_segment_has_a_sibling_parameter_segment() {
     let mut bad = Vec::new();
     for (prefix, (statics, params)) in &at {
         if !statics.is_empty() && !params.is_empty() {
-            bad.push(format!("{prefix}/: static {statics:?} beside parameter {params:?}"));
+            bad.push(format!(
+                "{prefix}/: static {statics:?} beside parameter {params:?}"
+            ));
         }
-        assert!(params.len() <= 1, "{prefix}/: two parameter names {params:?} at one position");
+        assert!(
+            params.len() <= 1,
+            "{prefix}/: two parameter names {params:?} at one position"
+        );
     }
     assert!(bad.is_empty(), "keywords in parameter positions: {bad:#?}");
 }

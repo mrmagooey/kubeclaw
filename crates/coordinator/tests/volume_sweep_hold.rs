@@ -580,6 +580,12 @@ async fn the_orphan_routes_are_authorized_and_the_static_route_wins_over_the_cla
     assert_eq!(r.status(), 201);
     let (s, b) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
     assert_eq!((s, b["name"].as_str()), (200, Some("orphans")));
-    let r = w.http.delete(&url).bearer_auth(&w.admin).send().await.unwrap();
+    let r = w
+        .http
+        .delete(&url)
+        .bearer_auth(&w.admin)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 204);
 }

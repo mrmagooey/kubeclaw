@@ -692,7 +692,10 @@ async fn own_keys_are_listed_created_read_and_revoked_and_another_users_key_id_i
     // Another user's key id is the 404 of a missing one, on read and on revoke; it stays untouched.
     for (m, st) in [(Method::GET, 404), (Method::DELETE, 404)] {
         let (s, v) = e.send(m, &format!("/v1/api-keys/{b_id}"), &a, None).await;
-        assert_eq!((s, code(&v), v["field"].as_str()), (st, "not_found", Some("id")));
+        assert_eq!(
+            (s, code(&v), v["field"].as_str()),
+            (st, "not_found", Some("id"))
+        );
     }
     assert!(e.get(&format!("/v1/api-keys/{b_id}"), &b).await.1["revoked_at"].is_null());
     // Revoke is repeatable (204), the row stays.
@@ -856,7 +859,10 @@ async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_
             Some(json!({"name": "x"})),
         )
         .await;
-    assert_eq!((s, code(&v), v["field"].as_str()), (404, "not_found", Some("username")));
+    assert_eq!(
+        (s, code(&v), v["field"].as_str()),
+        (404, "not_found", Some("username"))
+    );
     // The escalation guard: dave holds a grant alice lacks.
     let (s, v) = e
         .send(
