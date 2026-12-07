@@ -16,6 +16,7 @@ use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, 
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
+use crate::activity::event::{EventBody, RefusedBy, ToolFinishedDetail, ToolStartedDetail};
 use crate::quota::QuotaKind;
 use crate::turn::hooks::{self, GuardEnv, GuardSubject, ToolCallVerdict};
 use axum::body::Body;
@@ -518,6 +519,8 @@ const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 enum Early {
     Reason(Reason),
     Result(Value),
+    /// An isError result that also says why, for the activity event (`code`, and which admission stop refused it).
+    Tagged { value: Value, code: &'static str, by: Option<RefusedBy> },
 }
 
 impl From<Reason> for Early {
@@ -544,7 +547,7 @@ async fn tools_call(
 ) -> Result<Response, Reason> {
     let id = req.id.clone();
     match tools_call_steps(state, &claims, headers, req).await {
-        Ok(value) | Err(Early::Result(value)) => Ok(jsonrpc_result(id, value)),
+        Ok(value) | Err(Early::Result(value)) | Err(Early::Tagged { value, .. }) => Ok(jsonrpc_result(id, value)),
         Err(Early::Reason(reason)) => Err(reason),
     }
 }
@@ -561,7 +564,7 @@ async fn tools_call_steps(
     // Step 1: session, depth and mode (the callee's token will be depth + 1, so depth must be < max_depth).
     let (principal, channel) = admit_session(state, claims, "mcp:tools/call", true).await?;
     // Steps 2-5: declared `uses`, name resolution, the reserved-hook check, the manifest and `allow`.
-    let mut plan = plan_call(state, claims, principal, &req.params).await?;
+    let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 6: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
     super::admit_target_check(state, claims, principal, &channel, &target).await?;
@@ -576,6 +579,25 @@ async fn tools_call_steps(
     check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
     // Step 10: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, &channel, Some(QuotaKind::ToolInvocation)).await?;
+    // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
+    let activity = NestedActivity::started(state, claims, &plan);
+    let out = after_charge(state, claims, headers, principal, plan, &tool, started).await;
+    if let Some(a) = activity {
+        a.finished(&out);
+    }
+    out
+}
+
+/// Steps 11-13 after the charge: the static gate, the guards, the dial.
+async fn after_charge(
+    state: &Arc<GatewayState>,
+    claims: &DelegationClaims,
+    headers: &HeaderMap,
+    principal: PrincipalId,
+    mut plan: CallPlan,
+    tool: &McpTool,
+    started: std::time::Instant,
+) -> Result<Value, Early> {
     // N1 (amended 2026-12-07): the static gate is refused before the guards while no prompt is possible; C7 moves it after the guards when a prompt can be shown.
     // Step 12 (static half): a tool its capability gates behind /approve cannot be called by a workload (nobody to ask). Still after the charge.
     if registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw) {
@@ -585,10 +607,76 @@ async fn tools_call_steps(
     // again after a rewrite.
     let guard_note = guard_phase(state, headers, claims, principal, &mut plan).await?;
     if guard_note.is_some() {
-        check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
+        check_arguments(state, claims, principal, &plan, tool, &crate::turn::tools::ToolArgsCheck::default(), started).await?;
     }
     // Step 13: the dial.
     dial_call(state, claims, headers, principal, plan, guard_note, started).await
+}
+
+/// The `tool.started` / `tool.finished` pair of a nested gateway call (spec C2-6). Only a call with a turn id publishes (turn mode and
+/// agent runs); task and service mode carry none and publish nothing.
+struct NestedActivity {
+    hub: Arc<crate::activity::ActivityHub>,
+    turn_id: String,
+    run_id: Option<uuid::Uuid>,
+    call_id: String,
+    tool: String,
+    via: String,
+}
+
+impl NestedActivity {
+    fn started(state: &GatewayState, claims: &DelegationClaims, plan: &CallPlan) -> Option<Self> {
+        let hub = state.activity().filter(|h| h.enabled())?.clone();
+        let a = NestedActivity {
+            hub,
+            turn_id: claims.turn_id.clone()?,
+            run_id: run_of(claims),
+            call_id: format!("gw-{}", uuid::Uuid::new_v4()),
+            tool: crate::turn::failure::sanitize_tool_name(&plan.name),
+            via: claims.via.clone(),
+        };
+        let body = EventBody::ToolStarted {
+            call_id: a.call_id.clone(),
+            call_index: None,
+            tool: a.tool.clone(),
+            via: Some(a.via.clone()),
+            detail: Some(ToolStartedDetail::new(None, &plan.arguments)),
+        };
+        a.hub.publish(&a.turn_id, a.run_id, body);
+        Some(a)
+    }
+
+    /// One `tool.finished` for every exit after the charge.
+    fn finished(self, out: &Result<Value, Early>) {
+        let (ok, code, refused_by, text) = match out {
+            Ok(v) if v["isError"] == true => (false, Some("callee_error"), None, result_text(v)),
+            Ok(v) => (true, None, None, result_text(v)),
+            Err(Early::Result(v)) => (false, Some("callee_error"), None, result_text(v)),
+            Err(Early::Tagged { value, code, by }) => (false, Some(*code), *by, result_text(value)),
+            Err(Early::Reason(r)) => {
+                let by = matches!(r, Reason::ApprovalRequired).then_some(RefusedBy::Approval);
+                (false, Some(r.code()), by, String::new())
+            }
+        };
+        let body = EventBody::ToolFinished {
+            call_id: self.call_id,
+            call_index: None,
+            tool: self.tool,
+            ok,
+            code: code.map(str::to_string),
+            refused_by,
+            filtered: crate::output_rules::Filtered::None,
+            via: Some(self.via),
+            detail: Some(ToolFinishedDetail::new(&text)),
+        };
+        self.hub.publish(&self.turn_id, self.run_id, body);
+    }
+}
+
+/// The text blocks of an MCP result, joined.
+fn result_text(v: &Value) -> String {
+    let blocks = v["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+    blocks.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")
 }
 
 /// Steps 2-5: the live `uses`, the qualified name resolved to `<Y>__<raw>`, the reserved-hook check, the manifest and the `allow` list.
@@ -681,7 +769,7 @@ async fn tool_exit(
         return Early::Reason(Reason::Internal);
     }
     super::metrics::record_tool_call(&plan.y, reason, started.elapsed());
-    Early::Result(is_error_result(text))
+    Early::Tagged { value: is_error_result(text), code: reason, by: None }
 }
 
 /// Step 9, first half: the call's tool as the callee's listing shows it (`listing::resolve_listed_tool`).
@@ -756,7 +844,9 @@ async fn guard_phase(
             plan.arguments = new;
             guard_note = Some(by);
         }
-        ToolCallVerdict::Refused(text) => return Err(Early::Result(is_error_result(&text))),
+        ToolCallVerdict::Refused(text) => {
+            return Err(Early::Tagged { value: is_error_result(&text), code: "guard_refused", by: Some(RefusedBy::Guard) })
+        }
     }
     // A guard asked for the user's approval and no human is present: refuse, audited like the static gate. The guard's own
     // `call_asked` row was written by the guard runner. If the audit row cannot be written the refusal still stands.
@@ -777,7 +867,8 @@ async fn guard_phase(
         {
             tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
         }
-        return Err(Early::Result(is_error_result(&workload_ask_refusal(&first.capability))));
+        let value = is_error_result(&workload_ask_refusal(&first.capability));
+        return Err(Early::Tagged { value, code: "approval_required", by: Some(RefusedBy::Approval) });
     }
     Ok(guard_note)
 }

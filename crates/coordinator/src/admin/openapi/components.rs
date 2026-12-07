@@ -395,6 +395,7 @@ fn activity_event() -> Value {
                 ("tool", string()),
             ],
             vec![
+                ("via", string()),
                 ("rationale", nullable(string())),
                 ("arguments_json", string()),
                 ("arguments_truncated", boolean()),
@@ -411,7 +412,7 @@ fn activity_event() -> Value {
                 ("refused_by", nullable(enum_of(&super::enums::refused_by()))),
                 ("filtered", enum_of(&super::enums::filtered())),
             ],
-            vec![("result_text", string()), ("result_truncated", boolean())],
+            vec![("via", string()), ("result_text", string()), ("result_truncated", boolean())],
         ),
         event(
             "approval.created",

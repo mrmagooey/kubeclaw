@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::activity::{ActivityConfig, ActivityHub, ActivityTurn, EntryInfo, EntryKind};
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
@@ -69,13 +70,16 @@ struct W {
     pool: PgPool,
     ring: KeyRing,
     fake: Arc<FakeCapability>,
+    hub: Arc<ActivityHub>,
+    /// Keeps the activity entry of turn `t1` open.
+    _entry: ActivityTurn,
     user: Uuid,
     turn_token: String,
     service_token: String,
     _g: kubeclaw_test_support::Guard,
 }
 
-async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing) -> (std::net::SocketAddr, Arc<LiveTurns>) {
+async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>) -> (std::net::SocketAddr, Arc<LiveTurns>) {
     let live = Arc::new(LiveTurns::default());
     let state = GatewayState::try_new(
         pool.clone(),
@@ -87,6 +91,7 @@ async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing)
     )
     .unwrap()
     .with_capabilities(fake);
+    state.set_activity(hub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -166,12 +171,30 @@ async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) ->
     common::grant_role(&pool, "user", &svc.to_string(), "invoke", "capability:echo").await;
     let fake = Arc::new(fake);
     let ring = KeyRing::generate("k1");
-    let (addr, live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let hub = ActivityHub::new(ActivityConfig::default());
+    let entry = hub.open(EntryInfo {
+        turn_id: "t1".into(),
+        kind: EntryKind::Inbound,
+        parent_turn_id: None,
+        run: None,
+        owner: PrincipalId(user),
+        owner_name: None,
+        owner_integration: false,
+        conversation_id: Uuid::new_v4(),
+        channel_instance: CHAN.into(),
+        conversation_ref: "conv".into(),
+        conversation_kind: kubeclaw_coordinator::activity::ConversationKind::Direct,
+        model: "m".into(),
+        context_window_tokens: 1000,
+        detail_allowed: true,
+        members_allowed: false,
+    });
+    let (addr, live) = start_gateway(&pool, fake.clone(), &ring, hub.clone()).await;
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&claims(user, DelegationMode::Turn));
     let service_token = mint(&claims(svc, DelegationMode::Service));
-    W { addr, pool, ring, fake, user, turn_token, service_token, _g: g }
+    W { addr, pool, ring, fake, hub, _entry: entry, user, turn_token, service_token, _g: g }
 }
 
 async fn call(w: &W, token: &str, name: &str, args: Value) -> (u16, Value) {
@@ -488,7 +511,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, deny()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default())).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -578,7 +601,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, ask()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default())).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -718,4 +741,72 @@ async fn approval_refusal_audit_under_a_run_carries_its_id() {
             .await
             .unwrap();
     assert_eq!(rows, vec![("workload_call".to_string(), Some(run)), ("workload_call".to_string(), None)]);
+}
+
+// ---- C2 Task 5: activity events for nested calls --------------------------------------------------------------------------
+
+/// The tool events of turn `t1` the hub published while `f` ran, in order (kind, projected detail-level JSON).
+async fn tool_events<F: std::future::Future>(w: &W, f: F) -> (F::Output, Vec<(&'static str, Value)>) {
+    use kubeclaw_coordinator::activity::access::Level;
+    use kubeclaw_coordinator::activity::event::project;
+    use kubeclaw_coordinator::activity::PublishedItem;
+    let mut rx = w.hub.subscribe();
+    let out = f.await;
+    let mut seen = vec![];
+    while let Ok(p) = rx.try_recv() {
+        if let PublishedItem::Event(e) = &p.item {
+            if e.turn_id == "t1" && e.body.kind().starts_with("tool.") {
+                seen.push((e.body.kind(), project(e, "ep", Level::Detail, true)));
+            }
+        }
+    }
+    (out, seen)
+}
+
+#[tokio::test]
+async fn nested_turn_mode_call_publishes_started_and_finished_with_via() {
+    let w = world(&[], base(), true).await;
+    give_quota(&w).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+    let kinds: Vec<_> = ev.iter().map(|e| e.0).collect();
+    assert_eq!(kinds, ["tool.started", "tool.finished"], "{ev:?}");
+    let (s, f) = (&ev[0].1, &ev[1].1);
+    assert_eq!((s["tool"].as_str(), s["via"].as_str()), (Some("echo__echo"), Some("capability:summarise")), "{s}");
+    assert_eq!(s["arguments_json"], json!({"text": "x"}).to_string());
+    assert!(s["call_id"].as_str().unwrap().starts_with("gw-") && s["call_index"].is_null(), "{s}");
+    assert_eq!((f["call_id"].clone(), f["ok"].clone(), f["via"].as_str(), f["filtered"].as_str()), (s["call_id"].clone(), json!(true), Some("capability:summarise"), Some("none")), "{f}");
+    assert!(f["code"].is_null() && f["refused_by"].is_null(), "{f}");
+}
+
+#[tokio::test]
+async fn nested_refusals_finish_with_their_refused_by() {
+    // static gate -> approval; guard deny -> guard; guard ask -> approval
+    let w = world(&[], base(), true).await;
+    give_quota(&w).await;
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+    assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+    assert_eq!((ev[1].1["ok"].clone(), ev[1].1["refused_by"].as_str(), ev[1].1["code"].as_str()), (json!(false), Some("approval"), Some("approval_required")), "{ev:?}");
+
+    for (verdict, by) in [(deny(), "guard"), (ask(), "approval")] {
+        let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", verdict), true).await;
+        give_quota(&w).await;
+        let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+        assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+        assert_eq!((ev[1].1["ok"].clone(), ev[1].1["refused_by"].as_str()), (json!(false), Some(by)), "{ev:?}");
+    }
+}
+
+#[tokio::test]
+async fn service_mode_nested_call_publishes_nothing() {
+    let w = world(&[], base(), true).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.service_token, "echo__echo", json!({"text": "x"}))).await;
+    assert!(ev.is_empty(), "{ev:?}");
+}
+
+#[tokio::test]
+async fn a_call_refused_before_the_charge_publishes_nothing() {
+    let w = world(&[], base(), true).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__missing", json!({}))).await;
+    assert!(ev.is_empty(), "{ev:?}");
 }

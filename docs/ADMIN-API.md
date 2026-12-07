@@ -1731,8 +1731,8 @@ An event is a JSON object: `id`, `turn_id` (the turn it belongs to), `at` (RFC 3
 | `turn.ended` | `outcome` (`completed`, `failed`, `refused`, `cancelled`, `timed_out`), `ended_at`, `model_calls`, `input_tokens`, `output_tokens` |
 | `model.started` | `model_call` (1-based within its loop), `model` |
 | `model.finished` | `model_call`, `input_tokens`, `output_tokens`, `stop_reason` (each may be null) |
-| `tool.started` | `call_id`, `call_index` (null inside a run), `tool`; [detail] `rationale`, `arguments_json`, `arguments_truncated` |
-| `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null), `refused_by` (`guard`, `policy`, `approval` or null), `filtered` (`none`, `redacted` or `withheld`), whether a [tool output rule](#tool-output-rules) changed the result (a status field, shown at both levels, with no rule name, count or content); [detail] `result_text`, `result_truncated` |
+| `tool.started` | `call_id`, `call_index` (null inside a run), `tool`; `via` (only on a call a capability made through the gateway's `/mcp`, `capability:<name>`); [detail] `rationale`, `arguments_json`, `arguments_truncated` |
+| `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null; a nested gateway call carries its outcome instead, such as `callee_error` or `cancelled`), `via` (as on `tool.started`, present only on a nested gateway call), `refused_by` (`guard`, `policy`, `approval` or null), `filtered` (`none`, `redacted` or `withheld`), whether a [tool output rule](#tool-output-rules) changed the result (a status field, shown at both levels, with no rule name, count or content); [detail] `result_text`, `result_truncated` |
 | `approval.created` | `approval`: `{id (the owner only), tool, status ("pending"), expires_at, parked}` |
 | `approval.resolved` | `approval`: `{id (the owner only), tool, status, resolution}` |
 | `run.started` | `run` (`id`, `profile`, `mode`), `parent_run_id` |

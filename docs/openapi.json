@@ -377,6 +377,9 @@
               },
               "turn_id": {
                 "type": "string"
+              },
+              "via": {
+                "type": "string"
               }
             },
             "required": [
@@ -468,6 +471,9 @@
                 "type": "string"
               },
               "turn_id": {
+                "type": "string"
+              },
+              "via": {
                 "type": "string"
               }
             },
@@ -5049,6 +5055,9 @@
               },
               "user": {
                 "$ref": "#/components/schemas/UserRef"
+              },
+              "via": {
+                "type": "string"
               }
             },
             "required": [
@@ -5144,6 +5153,9 @@
               },
               "user": {
                 "$ref": "#/components/schemas/UserRef"
+              },
+              "via": {
+                "type": "string"
               }
             },
             "required": [
