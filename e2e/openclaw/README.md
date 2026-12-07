@@ -7,7 +7,7 @@ own agent loop and model; when its model wants something executed it calls a too
 | File | What it is |
 |---|---|
 | `package.json`, `package-lock.json` | OpenClaw, pinned (`2026.12.2`). Installed here, never globally. |
-| `plugin/` | The OpenClaw tool plugin `kubeclaw-runs`: `kubeclaw_run` (start a run and follow it to the end) and `kubeclaw_run_status`. Reads `KUBECLAW_URL` and `KUBECLAW_API_KEY` from the environment. Hand-written ESM in `dist/index.js`; `openclaw.plugin.json` is generated from it. |
+| `plugin/` | The OpenClaw tool plugin `kubeclaw-runs`: `kubeclaw_run` (start a run and follow it to the end; it first checks the profile against `GET /v1/agent-profiles` and logs a clear message when the key may not use it) and `kubeclaw_run_status`. Reads `KUBECLAW_URL` and `KUBECLAW_API_KEY` from the environment. Hand-written ESM in `dist/index.js`; `openclaw.plugin.json` is generated from it. |
 | `model-shim.mjs` | OpenClaw's model for the tests: forwards to the cluster's fake-llm (directly, or through the broker with a token) after removing OpenClaw's message envelope, so a prompt is the model's script (`CALL_TOOL:kubeclaw_run:{...}`). Logs the tool names OpenClaw offered. |
 | `Dockerfile`, `build-image.sh`, `k8s/openclaw-client.yaml` | The image and manifests of the confined-pod test. |
 
