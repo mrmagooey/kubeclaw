@@ -2016,6 +2016,116 @@
         ],
         "type": "object"
       },
+      "AuthzCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "ceiling": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "allowed": {
+                    "type": "boolean"
+                  },
+                  "cap_role": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "roles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "roles",
+                  "cap_role",
+                  "allowed"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "resource": {
+                    "type": "string"
+                  },
+                  "verb": {
+                    "enum": [
+                      "invoke",
+                      "read",
+                      "admin"
+                    ],
+                    "type": "string"
+                  },
+                  "via": {
+                    "items": {
+                      "$ref": "#/components/schemas/PermissionVia"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "verb",
+                  "resource",
+                  "via"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "allowed",
+              "user_inactive",
+              "no_grant",
+              "ceiling_denied",
+              "cap_denied"
+            ],
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserRef"
+          },
+          "user_status": {
+            "enum": [
+              "active",
+              "disabled",
+              "pending"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "allowed",
+          "reason",
+          "matched",
+          "ceiling",
+          "user_status"
+        ],
+        "type": "object"
+      },
       "Binding": {
         "additionalProperties": false,
         "properties": {
@@ -3094,6 +3204,252 @@
         ],
         "type": "object"
       },
+      "EffectivePermission": {
+        "additionalProperties": false,
+        "properties": {
+          "resource": {
+            "type": "string"
+          },
+          "verb": {
+            "enum": [
+              "invoke",
+              "read",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "via": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionVia"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "verb",
+          "resource",
+          "via"
+        ],
+        "type": "object"
+      },
+      "EffectivePermissions": {
+        "additionalProperties": false,
+        "properties": {
+          "api_keys": {
+            "additionalProperties": false,
+            "properties": {
+              "approvals_count": {
+                "type": "integer"
+              },
+              "count": {
+                "type": "integer"
+              },
+              "tool_scoped_count": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "count",
+              "approvals_count",
+              "tool_scoped_count"
+            ],
+            "type": "object"
+          },
+          "ceiling": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "cap_role": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "channel_instance": {
+                    "type": "string"
+                  },
+                  "permissions": {
+                    "items": {
+                      "$ref": "#/components/schemas/Permission"
+                    },
+                    "type": "array"
+                  },
+                  "roles": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "channel_instance",
+                  "roles",
+                  "cap_role",
+                  "permissions"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delegated": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "as_delegate": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "expires_at": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Timestamp"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "scopes": {
+                          "items": {
+                            "$ref": "#/components/schemas/Scope"
+                          },
+                          "type": "array"
+                        },
+                        "target": {
+                          "$ref": "#/components/schemas/UserRef"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "target",
+                        "scopes",
+                        "expires_at",
+                        "active"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "as_target": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "active": {
+                          "type": "boolean"
+                        },
+                        "delegate": {
+                          "$ref": "#/components/schemas/UserRef"
+                        },
+                        "expires_at": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Timestamp"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "id": {
+                          "format": "uuid",
+                          "type": "string"
+                        },
+                        "scopes": {
+                          "items": {
+                            "$ref": "#/components/schemas/Scope"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "delegate",
+                        "scopes",
+                        "expires_at",
+                        "active"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "truncated": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "as_delegate",
+                  "as_target",
+                  "truncated"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "effective_on_channel": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Permission"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "is_operator": {
+            "type": "boolean"
+          },
+          "permissions": {
+            "items": {
+              "$ref": "#/components/schemas/EffectivePermission"
+            },
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "disabled",
+              "pending"
+            ],
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserRef"
+          }
+        },
+        "required": [
+          "user",
+          "status",
+          "permissions",
+          "is_operator",
+          "delegated",
+          "api_keys",
+          "ceiling",
+          "effective_on_channel"
+        ],
+        "type": "object"
+      },
       "Error": {
         "additionalProperties": true,
         "description": "The error envelope (convention 4). `code` is stable snake_case with one status per code; further members (`state`, `loops`, ...) may appear.",
@@ -3211,6 +3567,37 @@
         "required": [
           "resource",
           "verb"
+        ],
+        "type": "object"
+      },
+      "PermissionVia": {
+        "additionalProperties": false,
+        "properties": {
+          "group": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "subject_kind": {
+            "enum": [
+              "user",
+              "group"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "subject_kind",
+          "group"
         ],
         "type": "object"
       },
@@ -3931,6 +4318,75 @@
           "integration"
         ],
         "type": "object"
+      },
+      "Watchers": {
+        "additionalProperties": false,
+        "properties": {
+          "delegates": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/AccessGrant"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operators": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "sees": {
+                  "items": {
+                    "enum": [
+                      "approvals",
+                      "turns",
+                      "agent_runs",
+                      "tasks",
+                      "usage",
+                      "audit",
+                      "conversations"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "user": {
+                  "$ref": "#/components/schemas/UserRef"
+                },
+                "via": {
+                  "items": {
+                    "$ref": "#/components/schemas/PermissionVia"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "user",
+                "via",
+                "sees"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserRef"
+          }
+        },
+        "required": [
+          "user",
+          "delegates",
+          "operators",
+          "truncated"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -3950,26 +4406,592 @@
   "paths": {
     "/admin/access-grants": {
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_access_grants",
+        "parameters": [
+          {
+            "description": "Page size, 1 to 500 (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only grants of this delegate (username).",
+            "in": "query",
+            "name": "delegate",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only grants onto this target (username).",
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only grants in force now (true) or only the others (false).",
+            "in": "query",
+            "name": "active",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Only grants whose creator still qualifies (true) or no longer does (false).",
+            "in": "query",
+            "name": "grantor_qualifies",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/AccessGrant"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_active`, `invalid_cursor`, `invalid_grantor_qualifies`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List access grants, newest first (a page may be short while `next_cursor` is set).",
+        "tags": [
+          "access-grants"
+        ],
         "x-kubeclaw-access": "read admin:access_grants",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       },
       "post": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "post_admin_access_grants",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "delegate": {
+                    "type": "string"
+                  },
+                  "expires_at": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "scopes": {
+                    "items": {
+                      "$ref": "#/components/schemas/Scope"
+                    },
+                    "type": "array"
+                  },
+                  "target": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "delegate",
+                  "target",
+                  "scopes",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessGrant"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `delegate_is_integration`, `duplicate_parameter`, `empty_reason`, `expiry_in_past`, `expiry_too_long`, `grantor_is_delegate`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `no_scopes`, `same_user`, `unknown_field`, `unknown_parameter`, `unknown_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope`, `scope_not_held` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `delegate_unavailable`, `grant_exists`, `target_unavailable`, `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `body_too_large` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unsupported_media_type` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Create an access grant.",
+        "tags": [
+          "access-grants"
+        ],
         "x-kubeclaw-access": "admin admin:access_grants",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
     "/admin/access-grants/{id}": {
       "delete": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "delete_admin_access_grants__id_",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Revoke an access grant (repeatable; the row stays as history).",
+        "tags": [
+          "access-grants"
+        ],
         "x-kubeclaw-access": "admin admin:access_grants",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
@@ -4079,10 +5101,222 @@
     },
     "/admin/authz/check": {
       "post": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "post_admin_authz_check",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "channel_instance": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "resource": {
+                    "type": "string"
+                  },
+                  "user": {
+                    "type": "string"
+                  },
+                  "verb": {
+                    "enum": [
+                      "invoke",
+                      "read",
+                      "admin"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "user",
+                  "verb",
+                  "resource"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthzCheck"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `invalid_resource`, `invalid_verb`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `body_too_large` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unsupported_media_type` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_supported` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "A dry run of the policy engine: would this request be allowed, and why. Writes nothing.",
+        "tags": [
+          "authz"
+        ],
         "x-kubeclaw-access": "read admin:roles",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
@@ -9205,40 +10439,883 @@
     },
     "/admin/users/{username}/api-keys": {
       "delete": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "delete_admin_users__username__api_keys",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `escalation_refused`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Revoke every API key of a user (repeatable).",
+        "tags": [
+          "api-keys"
+        ],
         "x-kubeclaw-access": "admin admin:users",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       },
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_users__username__api_keys",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page size, 1 to 500 (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/ApiKey"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List a user's API keys.",
+        "tags": [
+          "api-keys"
+        ],
         "x-kubeclaw-access": "read admin:users",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       },
       "post": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "post_admin_users__username__api_keys",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "approvals": {
+                    "type": "boolean"
+                  },
+                  "expires_in_secs": {
+                    "maximum": 315360000,
+                    "minimum": 60,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "tools": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyCreated"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_expiry`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_tools`, `invalid_username`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_cannot_mint`, `approvals_key_self_only`, `escalation_refused`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_name_taken`, `unexpected_conflict`, `user_pending` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `body_too_large` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unsupported_media_type` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Create an API key for a user (the key is shown once).",
+        "tags": [
+          "api-keys"
+        ],
         "x-kubeclaw-access": "admin admin:users",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
     "/admin/users/{username}/api-keys/{id}": {
       "delete": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "delete_admin_users__username__api_keys__id_",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `escalation_refused`, `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Revoke one API key of a user.",
+        "tags": [
+          "api-keys"
+        ],
         "x-kubeclaw-access": "admin admin:users",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       },
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_users__username__api_keys__id_",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKey"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "One API key of a user.",
+        "tags": [
+          "api-keys"
+        ],
         "x-kubeclaw-access": "read admin:users",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
@@ -9560,10 +11637,178 @@
     },
     "/admin/users/{username}/effective-permissions": {
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_users__username__effective_permissions",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Also the ceiling of this channel instance and what the user may do through it.",
+            "in": "query",
+            "name": "channel_instance",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EffectivePermissions"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_supported` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "What a user may do, with the role and binding behind each grant (a report).",
+        "tags": [
+          "users"
+        ],
         "x-kubeclaw-access": "read admin:roles",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
@@ -10289,10 +12534,168 @@
     },
     "/admin/users/{username}/watchers": {
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_users__username__watchers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "username",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Include revoked, expired and inactive grants in `delegates`.",
+            "in": "query",
+            "name": "all",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Watchers"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_all`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Who can see this user: delegates by access grant and operators by role (a report).",
+        "tags": [
+          "users"
+        ],
         "x-kubeclaw-access": "read admin:roles",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
@@ -19516,6 +21919,9 @@
   },
   "tags": [
     {
+      "name": "access-grants"
+    },
+    {
       "name": "activity"
     },
     {
@@ -19529,6 +21935,9 @@
     },
     {
       "name": "audit"
+    },
+    {
+      "name": "authz"
     },
     {
       "name": "bindings"

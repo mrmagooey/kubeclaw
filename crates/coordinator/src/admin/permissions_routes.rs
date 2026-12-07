@@ -416,3 +416,23 @@ pub(crate) async fn check_route(
     };
     Ok(Json(check_view(&user, &evaluation, &sources, roles)))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let check = obj_opt(
+        vec![("user", string()), ("verb", enum_of(&["invoke", "read", "admin"])), ("resource", string())],
+        vec![("channel_instance", nullable(string()))],
+    );
+    vec![
+        doc("GET", "/admin/users/:username/effective-permissions", "What a user may do, with the role and binding behind each grant (a report).", "users")
+            .query("channel_instance", string(), "Also the ceiling of this channel instance and what the user may do through it.")
+            .ok(200, r("EffectivePermissions"))
+            .errors(&["not_supported"]),
+        doc("POST", "/admin/authz/check", "A dry run of the policy engine: would this request be allowed, and why. Writes nothing.", "authz")
+            .body(check)
+            .ok(200, r("AuthzCheck"))
+            .errors(&["invalid_verb", "invalid_resource", "not_supported"]),
+    ]
+}

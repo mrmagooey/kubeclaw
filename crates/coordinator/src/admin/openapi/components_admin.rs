@@ -82,6 +82,127 @@ fn group() -> Value {
     ])
 }
 
+fn via() -> Value {
+    obj(vec![
+        ("role", string()),
+        ("subject_kind", enum_of(&["user", "group"])),
+        ("group", nullable(string())),
+    ])
+}
+
+fn effective_permission() -> Value {
+    obj(vec![
+        ("verb", enum_of(&["invoke", "read", "admin"])),
+        ("resource", string()),
+        ("via", array(r("PermissionVia"))),
+    ])
+}
+
+/// A grant of the user as shown inside the effective-permissions report: the counterpart under `key`.
+fn delegated_grant(counterpart: &str) -> Value {
+    obj(vec![
+        ("id", uuid()),
+        (counterpart, r("UserRef")),
+        ("scopes", array(r("Scope"))),
+        ("expires_at", ts_or_null()),
+        ("active", boolean()),
+    ])
+}
+
+fn effective_permissions() -> Value {
+    let delegated = obj(vec![
+        ("as_delegate", array(delegated_grant("target"))),
+        ("as_target", array(delegated_grant("delegate"))),
+        ("truncated", boolean()),
+    ]);
+    obj(vec![
+        ("user", r("UserRef")),
+        ("status", enum_of(USER_STATUSES)),
+        ("permissions", array(r("EffectivePermission"))),
+        ("is_operator", boolean()),
+        // `null` for a caller without `read admin:access_grants`.
+        ("delegated", nullable(delegated)),
+        (
+            "api_keys",
+            obj(vec![
+                ("count", integer()),
+                ("approvals_count", integer()),
+                ("tool_scoped_count", integer()),
+            ]),
+        ),
+        (
+            "ceiling",
+            nullable(obj(vec![
+                ("channel_instance", string()),
+                ("roles", array(string())),
+                ("cap_role", nullable(string())),
+                ("permissions", array(r("Permission"))),
+            ])),
+        ),
+        ("effective_on_channel", nullable(array(r("Permission")))),
+    ])
+}
+
+fn authz_check() -> Value {
+    obj(vec![
+        ("user", r("UserRef")),
+        ("allowed", boolean()),
+        (
+            "reason",
+            enum_of(&[
+                "allowed",
+                "user_inactive",
+                "no_grant",
+                "ceiling_denied",
+                "cap_denied",
+            ]),
+        ),
+        (
+            "matched",
+            nullable(obj(vec![
+                ("verb", enum_of(&["invoke", "read", "admin"])),
+                ("resource", string()),
+                ("via", array(r("PermissionVia"))),
+            ])),
+        ),
+        (
+            "ceiling",
+            nullable(obj(vec![
+                ("roles", array(string())),
+                ("cap_role", nullable(string())),
+                ("allowed", boolean()),
+            ])),
+        ),
+        ("user_status", enum_of(USER_STATUSES)),
+    ])
+}
+
+fn watchers() -> Value {
+    let operator = obj(vec![
+        ("user", r("UserRef")),
+        ("via", array(r("PermissionVia"))),
+        (
+            "sees",
+            array(enum_of(&[
+                "approvals",
+                "turns",
+                "agent_runs",
+                "tasks",
+                "usage",
+                "audit",
+                "conversations",
+            ])),
+        ),
+    ]);
+    obj(vec![
+        ("user", r("UserRef")),
+        // `null` for a caller without `read admin:access_grants`.
+        ("delegates", nullable(array(r("AccessGrant")))),
+        ("operators", array(operator)),
+        ("truncated", boolean()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -101,6 +222,11 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
                 ],
             ),
         ),
+        ("PermissionVia", via()),
+        ("EffectivePermission", effective_permission()),
+        ("EffectivePermissions", effective_permissions()),
+        ("AuthzCheck", authz_check()),
+        ("Watchers", watchers()),
         ("Group", group()),
         (
             "GroupMember",

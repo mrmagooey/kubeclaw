@@ -4,17 +4,6 @@
 //! --ignored --nocapture`.)
 
 pub const PENDING: &[(&str, &str)] = &[
-    ("GET", "/admin/users/:username/api-keys"),
-    ("POST", "/admin/users/:username/api-keys"),
-    ("DELETE", "/admin/users/:username/api-keys"),
-    ("GET", "/admin/users/:username/api-keys/:id"),
-    ("DELETE", "/admin/users/:username/api-keys/:id"),
-    ("GET", "/admin/users/:username/effective-permissions"),
-    ("POST", "/admin/authz/check"),
-    ("GET", "/admin/users/:username/watchers"),
-    ("GET", "/admin/access-grants"),
-    ("POST", "/admin/access-grants"),
-    ("DELETE", "/admin/access-grants/:id"),
     ("GET", "/admin/registry/tools"),
     ("PUT", "/admin/registry/tools/:name"),
     ("GET", "/admin/registry/tools/:name"),

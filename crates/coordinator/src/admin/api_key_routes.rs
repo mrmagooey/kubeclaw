@@ -488,3 +488,29 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("DELETE", "/v1/api-keys/:id", "Revoke one of the caller's API keys.", "api-keys").no_content(204).errors(ONE),
     ]
 }
+
+/// The declarations of the operator routes for another user's keys.
+pub(crate) fn operator_api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::schema::*;
+    use super::openapi::doc;
+    const CREATE: &[&str] = &["api_key_cannot_mint", "approvals_key_self_only", "invalid_tools", "user_pending", "invalid_name", "invalid_expiry", "api_key_name_taken", "api_key_unsupported_user", "escalation_refused", "user_not_found"];
+    const ONE: &[&str] = &["api_key_not_found", "api_key_unsupported_user", "user_not_found"];
+    let create = obj_opt(
+        vec![("name", string())],
+        vec![("expires_in_secs", int_range(60, 315_360_000)), ("approvals", boolean()), ("tools", array(string()))],
+    );
+    vec![
+        doc("GET", "/admin/users/:username/api-keys", "List a user's API keys.", "api-keys").paged().ok(200, page(r("ApiKey"))).errors(ONE),
+        doc("POST", "/admin/users/:username/api-keys", "Create an API key for a user (the key is shown once).", "api-keys")
+            .body(create)
+            .ok(201, r("ApiKeyCreated"))
+            .errors(CREATE),
+        doc("DELETE", "/admin/users/:username/api-keys", "Revoke every API key of a user (repeatable).", "api-keys")
+            .no_content(204)
+            .errors(&["escalation_refused"]),
+        doc("GET", "/admin/users/:username/api-keys/:id", "One API key of a user.", "api-keys").ok(200, r("ApiKey")).errors(ONE),
+        doc("DELETE", "/admin/users/:username/api-keys/:id", "Revoke one API key of a user.", "api-keys")
+            .no_content(204)
+            .errors(&["api_key_not_found", "api_key_unsupported_user", "user_not_found", "escalation_refused"]),
+    ]
+}

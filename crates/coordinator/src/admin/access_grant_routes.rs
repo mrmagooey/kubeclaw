@@ -580,3 +580,40 @@ mod tests {
         assert_eq!(parse_scopes(&[]).unwrap_err().code, "no_scopes");
     }
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let create = obj_opt(
+        vec![("delegate", string()), ("target", string()), ("scopes", array(r("Scope"))), ("reason", string())],
+        vec![("expires_at", nullable(string()))],
+    );
+    vec![
+        doc("GET", "/admin/access-grants", "List access grants, newest first (a page may be short while `next_cursor` is set).", "access-grants")
+            .paged()
+            .query("delegate", string(), "Only grants of this delegate (username).")
+            .query("target", string(), "Only grants onto this target (username).")
+            .query("active", boolean(), "Only grants in force now (true) or only the others (false).")
+            .query("grantor_qualifies", boolean(), "Only grants whose creator still qualifies (true) or no longer does (false).")
+            .ok(200, page(r("AccessGrant"))),
+        doc("POST", "/admin/access-grants", "Create an access grant.", "access-grants")
+            .body(create)
+            .ok(201, r("AccessGrant"))
+            .errors(&[
+                "no_scopes",
+                "unknown_scope",
+                "scope_not_held",
+                "empty_reason",
+                "expiry_in_past",
+                "expiry_too_long",
+                "same_user",
+                "grantor_is_delegate",
+                "delegate_is_integration",
+                "delegate_unavailable",
+                "target_unavailable",
+                "grant_exists",
+            ]),
+        doc("DELETE", "/admin/access-grants/:id", "Revoke an access grant (repeatable; the row stays as history).", "access-grants").no_content(204),
+    ]
+}
