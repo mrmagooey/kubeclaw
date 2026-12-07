@@ -3,9 +3,10 @@
 use std::sync::OnceLock;
 
 use super::super::{
-    activity_api, agent_run_api, api_key_routes, approval_api, delegated_activity, delegated_api,
-    delegated_approvals, delegated_audit, delegated_runs, discovery_routes, identity_routes,
-    registration_routes, run_events, session_routes, tool_call_api, user_routes,
+    activity_api, agent_run_api, api_key_routes, approval_api, binding_routes, delegated_activity,
+    delegated_api, delegated_approvals, delegated_audit, delegated_runs, discovery_routes,
+    group_routes, identity_routes, registration_routes, role_routes, run_events, session_routes,
+    tool_call_api, user_routes,
 };
 use super::RouteDoc;
 
@@ -32,6 +33,9 @@ pub fn declared() -> &'static [RouteDoc] {
         docs.extend(user_routes::api());
         docs.extend(registration_routes::api());
         docs.extend(identity_routes::api());
+        docs.extend(role_routes::api());
+        docs.extend(binding_routes::api());
+        docs.extend(group_routes::api());
         docs.extend(super::serve::api());
         docs.push(crate::net::healthz_doc());
         docs

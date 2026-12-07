@@ -442,3 +442,32 @@ pub async fn get_binding_route(
         .map(Json)
         .ok_or_else(|| AdminError::not_found("no such binding"))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let kinds = enum_of(&["user", "group", "channel_instance"]);
+    vec![
+        doc("POST", "/admin/bindings", "Bind a role to a user, group or channel instance.", "bindings")
+            .body(obj(vec![("role", string()), ("subject_kind", kinds.clone()), ("subject", string())]))
+            .ok(201, r("BindingCreated"))
+            .errors(&[
+                "binding_exists",
+                "escalation_refused",
+                "invalid_subject_kind",
+                "anonymous_binding_refused",
+                "group_superuser_refused",
+                "protected_role",
+            ]),
+        doc("GET", "/admin/bindings", "List role bindings.", "bindings")
+            .paged()
+            .query("role", string(), "Only bindings of this role.")
+            .query("subject", string(), "Only bindings of this subject.")
+            .ok(200, page(r("Binding"))),
+        doc("GET", "/admin/bindings/:role/:subject_kind/:subject", "One binding.", "bindings").ok(200, r("Binding")),
+        doc("DELETE", "/admin/bindings/:role/:subject_kind/:subject", "Remove a binding (repeatable).", "bindings")
+            .no_content(204)
+            .errors(&["escalation_refused", "last_admin_lockout", "protected_role", "invalid_subject_kind"]),
+    ]
+}

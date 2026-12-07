@@ -1307,8 +1307,7 @@ Grant `admin:roles`, admin. `204` (repeatable); same dominance guard as `PUT`; p
 
 Grant `admin:roles`, admin. Body `{"role": "...", "subject_kind": "user|group|channel_instance", "subject": "..."}`
 where `subject` is a username, a group name or a channel instance id. `201` with the binding
-`{role, subject_kind, subject, user}` (`user` is the bound user as a reference, `null` unless `subject_kind` is `user`) and, for a channel instance whose trust cap narrows the role, `warnings`
-and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
+`{role, subject_kind, subject, user, warnings, ceiling}` (`user` is the bound user as a reference, `null` unless `subject_kind` is `user`; `warnings` is `[]` and `ceiling` `null` unless the subject is a channel instance whose trust cap narrows the role). `403 escalation_refused` unless the caller dominates the role.
 
 ### GET /admin/bindings
 
@@ -1341,7 +1340,7 @@ Grant `admin:groups`, admin. `204` (repeatable); `409` while a role is bound to 
 
 ### GET /admin/groups/:name/members
 
-Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:groups`, read. List of `{user, source}` (`user` is a user reference; `source` is `local` or an IdP issuer). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/groups/:name/members/:username
 

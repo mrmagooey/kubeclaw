@@ -310,3 +310,31 @@ pub async fn delete_role_route(
         Err(_) => Err(AdminError::internal()),
     }
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const PUT: &[&str] = &[
+        "escalation_refused",
+        "protected_role",
+        "invalid_permission",
+        "invalid_role_name",
+        "group_superuser_refused",
+        "unknown_admin_resource",
+        "invalid_verb",
+        "invalid_resource",
+    ];
+    vec![
+        doc("GET", "/admin/roles", "List roles, ordered by name.", "roles").paged().ok(200, page(r("Role"))),
+        doc("PUT", "/admin/roles/:name", "Create or replace a role (201 created, 200 replaced).", "roles")
+            .body(obj(vec![("permissions", array(r("Permission")))]))
+            .ok(201, r("Role"))
+            .ok(200, r("Role"))
+            .errors(PUT),
+        doc("GET", "/admin/roles/:name", "One role.", "roles").ok(200, r("Role")),
+        doc("DELETE", "/admin/roles/:name", "Delete a role (repeatable).", "roles")
+            .no_content(204)
+            .errors(&["escalation_refused", "role_in_use", "protected_role"]),
+    ]
+}

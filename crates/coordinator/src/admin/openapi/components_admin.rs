@@ -56,6 +56,32 @@ fn identity() -> Value {
     ])
 }
 
+fn role() -> Value {
+    obj(vec![
+        ("name", string()),
+        ("permissions", array(r("Permission"))),
+    ])
+}
+
+const SUBJECT_KINDS: &[&str] = &["user", "group", "channel_instance"];
+
+fn binding() -> Value {
+    obj(vec![
+        ("role", string()),
+        ("subject_kind", enum_of(SUBJECT_KINDS)),
+        ("subject", string()),
+        ("user", nullable(r("UserRef"))),
+    ])
+}
+
+fn group() -> Value {
+    obj(vec![
+        ("name", string()),
+        ("local_members", integer()),
+        ("idp_members", integer()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -63,5 +89,22 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         ("UserEraseReport", erase_report()),
         ("Registration", registration()),
         ("Identity", identity()),
+        ("Role", role()),
+        ("Binding", binding()),
+        (
+            "BindingCreated",
+            extend(
+                &binding(),
+                vec![
+                    ("warnings", array(string())),
+                    ("ceiling", nullable(string())),
+                ],
+            ),
+        ),
+        ("Group", group()),
+        (
+            "GroupMember",
+            obj(vec![("user", r("UserRef")), ("source", string())]),
+        ),
     ]
 }

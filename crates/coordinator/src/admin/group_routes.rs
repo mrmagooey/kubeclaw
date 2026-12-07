@@ -355,3 +355,30 @@ pub async fn remove_group_member_route(
         Err(_) => Err(AdminError::internal()),
     }
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/admin/groups", "List groups with their member counts.", "groups").paged().ok(200, page(r("Group"))),
+        doc("POST", "/admin/groups", "Create a group.", "groups")
+            .body(obj(vec![("name", string())]))
+            .ok(201, r("Group"))
+            .errors(&["group_exists", "invalid_group_name"]),
+        doc("GET", "/admin/groups/:name", "One group.", "groups").ok(200, r("Group")),
+        doc("DELETE", "/admin/groups/:name", "Delete a group (repeatable; refused while a role is bound to it).", "groups")
+            .no_content(204)
+            .errors(&["group_bound_by_roles"]),
+        doc("GET", "/admin/groups/:name/members", "List the members of a group.", "groups")
+            .paged()
+            .ok(200, page(r("GroupMember"))),
+        doc("PUT", "/admin/groups/:name/members/:username", "Add a local member (201 the first time, 200 when already a member).", "groups")
+            .ok(201, r("GroupMember"))
+            .ok(200, r("GroupMember"))
+            .errors(&["escalation_refused", "service_principal_refused"]),
+        doc("DELETE", "/admin/groups/:name/members/:username", "Remove a local membership (repeatable).", "groups")
+            .no_content(204)
+            .errors(&["escalation_refused", "group_member_managed_by_idp"]),
+    ]
+}
