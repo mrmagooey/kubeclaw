@@ -166,7 +166,11 @@ fn check_error(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Result<(), S
     }
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| format!("an error body that is not JSON ({e})"))?;
-    validate(ERROR_KEY, &json!({ "$ref": "#/components/schemas/Error" }), &value)?;
+    validate(
+        ERROR_KEY,
+        &json!({ "$ref": "#/components/schemas/Error" }),
+        &value,
+    )?;
     let code = value["code"].as_str().unwrap_or_default();
     match super::super::codes::status_of(code) {
         None => return Err(format!("code `{code}` is not registered")),
@@ -199,7 +203,11 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::Json(schema) => {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|e| format!("a body that is not JSON ({e})"))?;
-            validate((doc.method, doc.path, status.as_u16(), "response"), schema, &value)
+            validate(
+                (doc.method, doc.path, status.as_u16(), "response"),
+                schema,
+                &value,
+            )
         }
     }
 }
@@ -239,7 +247,12 @@ fn excerpt(body: &[u8]) -> String {
     String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned()
 }
 
-fn violation_response(doc: &RouteDoc, status: StatusCode, message: &str, original: &[u8]) -> Response {
+fn violation_response(
+    doc: &RouteDoc,
+    status: StatusCode,
+    message: &str,
+    original: &[u8],
+) -> Response {
     let text = format!(
         "{}: {message} (original status {}, body starts: {})",
         context(doc, status),
@@ -257,7 +270,8 @@ fn violation_response(doc: &RouteDoc, status: StatusCode, message: &str, origina
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Coverage: which operations ever answered a validated success
 
-static COVERED: Mutex<Option<HashSet<(&'static str, &'static str, u16)>>> = Mutex::new(None);
+type Covered = HashSet<(&'static str, &'static str, u16)>;
+static COVERED: Mutex<Option<Covered>> = Mutex::new(None);
 
 /// `<target>/openapi-coverage/<binary>-<pid>.txt`; the target directory is the ancestor of the test binary that holds `CACHEDIR.TAG`.
 fn coverage_file() -> Option<std::path::PathBuf> {
@@ -278,14 +292,19 @@ fn record_success(doc: &'static RouteDoc, status: StatusCode) {
         return;
     }
     let key = (doc.method, doc.path, status.as_u16());
-    let mut guard = COVERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = COVERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !guard.get_or_insert_with(HashSet::new).insert(key) {
         return;
     }
     let _ = (|| -> std::io::Result<()> {
         let path = coverage_file().ok_or(std::io::ErrorKind::NotFound)?;
         std::fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::NotFound)?)?;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
         writeln!(f, "{} {} {}", key.0, key.1, key.2)
     })();
 }
@@ -323,8 +342,12 @@ fn check_frame(doc: &RouteDoc, frame: &str) -> Result<(), String> {
     }
     let value: Value = serde_json::from_str(&data)
         .map_err(|e| format!("the payload of `{name}` is not JSON ({e})"))?;
-    validate((doc.method, doc.path, 0, &format!("event:{name}")), schema, &value)
-        .map_err(|e| format!("event `{name}` {e}"))
+    validate(
+        (doc.method, doc.path, 0, &format!("event:{name}")),
+        schema,
+        &value,
+    )
+    .map_err(|e| format!("event `{name}` {e}"))
 }
 
 fn validated_stream(doc: &'static RouteDoc, status: StatusCode, body: Body) -> Body {
@@ -365,7 +388,12 @@ fn validated_ndjson(doc: &'static RouteDoc, status: StatusCode, row: Value, body
     Body::from_stream(stream)
 }
 
-fn check_ndjson_line(doc: &RouteDoc, status: StatusCode, row: &Value, line: &str) -> Result<(), String> {
+fn check_ndjson_line(
+    doc: &RouteDoc,
+    status: StatusCode,
+    row: &Value,
+    line: &str,
+) -> Result<(), String> {
     if line.is_empty() {
         return Ok(());
     }

@@ -34,7 +34,12 @@ pub enum Status {
 
 impl Status {
     /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
-    pub const ALL: &'static [Self] = &[Self::Unknown, Self::Healthy, Self::Degraded, Self::Unreachable];
+    pub const ALL: &'static [Self] = &[
+        Self::Unknown,
+        Self::Healthy,
+        Self::Degraded,
+        Self::Unreachable,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {

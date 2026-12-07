@@ -8,13 +8,9 @@ use serde_json::{json, Map, Value};
 
 use super::schema::*;
 
-
 /// The payload of a `reset` frame.
 pub fn reset_payload() -> Value {
-    obj(vec![(
-        "reason",
-        enum_of(&super::enums::reset_reasons()),
-    )])
+    obj(vec![("reason", enum_of(&super::enums::reset_reasons()))])
 }
 
 fn user_ref() -> Value {
@@ -298,10 +294,7 @@ fn usage_report() -> Value {
 fn activity_turn() -> Value {
     obj(vec![
         ("id", string()),
-        (
-            "kind",
-            enum_of(&super::enums::entry_kinds()),
-        ),
+        ("kind", enum_of(&super::enums::entry_kinds())),
         ("parent_turn_id", nullable(string())),
         ("run", nullable(r("ActivityRun"))),
         ("channel_instance", string()),
@@ -415,10 +408,7 @@ fn activity_event() -> Value {
                 ("tool", string()),
                 ("ok", boolean()),
                 ("code", nullable(string())),
-                (
-                    "refused_by",
-                    nullable(enum_of(&super::enums::refused_by())),
-                ),
+                ("refused_by", nullable(enum_of(&super::enums::refused_by()))),
                 ("filtered", enum_of(&super::enums::filtered())),
             ],
             vec![("result_text", string()), ("result_truncated", boolean())],
@@ -477,10 +467,7 @@ fn activity_event() -> Value {
             "task.settled",
             vec![
                 ("task_id", uuid()),
-                (
-                    "status",
-                    enum_of(&super::enums::task_statuses()),
-                ),
+                ("status", enum_of(&super::enums::task_statuses())),
             ],
             vec![],
         ),
@@ -530,7 +517,10 @@ fn build_schemas() -> Map<String, Value> {
     });
     put("UserRef", user_ref());
     put("ApiKeyLabel", api_key_label());
-    put("ApprovalStatus", enum_of(&super::enums::approval_statuses()));
+    put(
+        "ApprovalStatus",
+        enum_of(&super::enums::approval_statuses()),
+    );
     put("ApprovalResolution", enum_of(&super::enums::resolutions()));
     put("ApprovalSource", approval_source());
     put("ApprovalReason", approval_reason());

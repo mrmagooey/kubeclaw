@@ -536,7 +536,14 @@ pub enum GroupBy {
 
 impl GroupBy {
     /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
-    pub const ALL: &'static [Self] = &[Self::User, Self::Group, Self::ChannelInstance, Self::Model, Self::Day, Self::Source];
+    pub const ALL: &'static [Self] = &[
+        Self::User,
+        Self::Group,
+        Self::ChannelInstance,
+        Self::Model,
+        Self::Day,
+        Self::Source,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {

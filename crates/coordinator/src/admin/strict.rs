@@ -509,7 +509,11 @@ mod tests {
                 .to_string()
         }
         let several = expected_names(&message::<Several>());
-        assert!(!several.is_empty(), "serde's wording changed: {}", message::<Several>());
+        assert!(
+            !several.is_empty(),
+            "serde's wording changed: {}",
+            message::<Several>()
+        );
         assert_eq!(several, ["alpha", "beta_two", "gamma"]);
         assert_eq!(expected_names(&message::<One>()), ["only"]);
         assert!(expected_names(&message::<Empty>()).is_empty());

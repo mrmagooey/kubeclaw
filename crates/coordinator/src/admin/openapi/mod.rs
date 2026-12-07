@@ -354,8 +354,8 @@ pub fn codes_for(d: &RouteDoc, public: bool) -> Vec<&'static str> {
 
 /// The access class of a declared route (`Public` for a probe outside the table); built once from the route table.
 pub(crate) fn access_of(d: &RouteDoc) -> Option<super::access::Access> {
-    static ACCESS: OnceLock<std::collections::HashMap<(String, &'static str), super::access::Access>> =
-        OnceLock::new();
+    type AccessTable = std::collections::HashMap<(String, &'static str), super::access::Access>;
+    static ACCESS: OnceLock<AccessTable> = OnceLock::new();
     if d.probe {
         return Some(super::access::Access::Public);
     }

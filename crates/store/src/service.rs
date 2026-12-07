@@ -81,7 +81,13 @@ pub enum ServiceStatus {
 
 impl ServiceStatus {
     /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
-    pub const ALL: &'static [Self] = &[Self::Pending, Self::Active, Self::Rejected, Self::Disabled, Self::Deleting];
+    pub const ALL: &'static [Self] = &[
+        Self::Pending,
+        Self::Active,
+        Self::Rejected,
+        Self::Disabled,
+        Self::Deleting,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {

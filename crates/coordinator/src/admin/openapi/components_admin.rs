@@ -64,11 +64,13 @@ fn role() -> Value {
     ])
 }
 
-
 fn binding() -> Value {
     obj(vec![
         ("role", string()),
-        ("subject_kind", enum_of(&super::enums::budget_subject_kinds())),
+        (
+            "subject_kind",
+            enum_of(&super::enums::budget_subject_kinds()),
+        ),
         ("subject", string()),
         ("user", nullable(r("UserRef"))),
     ])
@@ -147,10 +149,7 @@ fn authz_check() -> Value {
     obj(vec![
         ("user", r("UserRef")),
         ("allowed", boolean()),
-        (
-            "reason",
-            enum_of(&super::enums::access_reasons()),
-        ),
+        ("reason", enum_of(&super::enums::access_reasons())),
         (
             "matched",
             nullable(obj(vec![
@@ -325,14 +324,8 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("conversation_ref", string()),
         ("origin_turn_id", string()),
         ("description", string()),
-        (
-            "status",
-            enum_of(&super::enums::task_statuses()),
-        ),
-        (
-            "delivery",
-            enum_of(&super::enums::delivery_statuses()),
-        ),
+        ("status", enum_of(&super::enums::task_statuses())),
+        ("delivery", enum_of(&super::enums::delivery_statuses())),
         ("delivery_attempts", integer()),
         ("delivery_reason", nullable(string())),
         ("created_at", ts()),
@@ -343,10 +336,7 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("cancelled_by", nullable(r("UserRef"))),
         ("result_is_error", nullable(boolean())),
         ("result_preview", nullable(string())),
-        (
-            "result_filtered",
-            enum_of(&super::enums::filtered()),
-        ),
+        ("result_filtered", enum_of(&super::enums::filtered())),
         ("result_pruned_at", ts_or_null()),
         ("nested_calls", integer()),
     ]
@@ -427,10 +417,7 @@ fn with_optional(mut base: Value, key: &str, schema: Value) -> Value {
 
 fn health() -> Value {
     obj(vec![
-        (
-            "status",
-            enum_of(&super::enums::health_statuses()),
-        ),
+        ("status", enum_of(&super::enums::health_statuses())),
         ("consecutive_failures", integer()),
         ("last_ok_at", ts_or_null()),
         ("last_checked_at", ts_or_null()),
@@ -443,10 +430,7 @@ fn tool_surface() -> Value {
         ("name", string()),
         ("sha256", string()),
         ("status", enum_of(&["admitted", "dropped"])),
-        (
-            "reason",
-            nullable(enum_of(&super::enums::drop_reasons())),
-        ),
+        ("reason", nullable(enum_of(&super::enums::drop_reasons()))),
         ("description", string()),
     ]);
     obj(vec![
@@ -489,10 +473,7 @@ fn service() -> Value {
         ("path_prefix", string()),
         ("position", credential_position()),
         ("shared_secret", nullable(string())),
-        (
-            "status",
-            enum_of(&super::enums::service_statuses()),
-        ),
+        ("status", enum_of(&super::enums::service_statuses())),
         ("origin_channel_instance", nullable(string())),
         ("origin_conversation", nullable(string())),
         ("created_by", nullable(r("UserRef"))),
@@ -539,7 +520,6 @@ fn channel_instance_body() -> Value {
     doc
 }
 
-
 /// A budget subject document: exactly one of the three keys.
 fn budget_subject() -> Value {
     one_of(vec![
@@ -551,7 +531,8 @@ fn budget_subject() -> Value {
 
 /// The stored service position (`kubeclaw_broker::token::ServicePosition`, serialized with `type` as its tag).
 fn credential_position() -> Value {
-    let tagged = |kind: &str, key: &'static str| obj(vec![("type", constant(kind)), (key, string())]);
+    let tagged =
+        |kind: &str, key: &'static str| obj(vec![("type", constant(kind)), (key, string())]);
     one_of(vec![
         obj(vec![("type", constant("bearer"))]),
         tagged("header", "name"),
@@ -576,17 +557,17 @@ fn budget() -> Value {
             ("resets_at", ts()),
         ])
     };
-    one_of(vec![shape("tokens", integer()), shape("cost_usd", string())])
+    one_of(vec![
+        shape("tokens", integer()),
+        shape("cost_usd", string()),
+    ])
 }
 
 fn usage_admin_report() -> Value {
     obj(vec![
         ("from_date", super::components::date()),
         ("to_date", super::components::date()),
-        (
-            "group_by",
-            enum_of(&super::enums::group_bys()),
-        ),
+        ("group_by", enum_of(&super::enums::group_bys())),
         ("rows", array(r("UsageRow"))),
     ])
 }
@@ -622,10 +603,7 @@ fn quota_subject() -> Value {
 fn quota_bucket() -> Value {
     obj(vec![
         ("subject", quota_subject()),
-        (
-            "kind",
-            enum_of(&super::enums::quota_kinds()),
-        ),
+        ("kind", enum_of(&super::enums::quota_kinds())),
         ("capacity", number()),
         ("refill_per_second", number()),
         ("tokens", number()),
@@ -637,10 +615,7 @@ fn volume_class() -> Value {
     obj_opt(
         vec![
             ("name", string()),
-            (
-                "scope",
-                enum_of(&kubeclaw_store::volume::SCOPES),
-            ),
+            ("scope", enum_of(&kubeclaw_store::volume::SCOPES)),
             ("description", string()),
         ],
         vec![

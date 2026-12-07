@@ -139,7 +139,10 @@ fn every_declared_schema_compiles_and_every_reference_resolves() {
         .collect();
     // Every component is referenced (the one exception, `Timestamp`, is the named type of `ts()`, which inlines it); a new unused one is a
     // dead declaration.
-    assert!(unused.is_empty(), "components nothing references: {unused:?}");
+    assert!(
+        unused.is_empty(),
+        "components nothing references: {unused:?}"
+    );
 }
 
 #[test]
@@ -576,6 +579,12 @@ fn generic_codes_are_attached_only_where_they_can_occur() {
         );
         let takes_id = d.path.split('/').any(|s| s == ":id");
         let own = d.errors.contains(&"invalid_id") || d.query.iter().any(|p| p.name == "id");
-        assert_eq!(codes.contains(&"invalid_id"), takes_id || own, "{} {}", d.method, d.path);
+        assert_eq!(
+            codes.contains(&"invalid_id"),
+            takes_id || own,
+            "{} {}",
+            d.method,
+            d.path
+        );
     }
 }

@@ -53,7 +53,13 @@ pub enum Outcome {
 
 impl Outcome {
     /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
-    pub const ALL: &'static [Self] = &[Self::Allowed, Self::UserInactive, Self::NoGrant, Self::CeilingDenied, Self::CapDenied];
+    pub const ALL: &'static [Self] = &[
+        Self::Allowed,
+        Self::UserInactive,
+        Self::NoGrant,
+        Self::CeilingDenied,
+        Self::CapDenied,
+    ];
 
     pub fn as_code(self) -> &'static str {
         match self {
