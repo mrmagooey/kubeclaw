@@ -6731,6 +6731,28 @@ async fn mcp_call_is_cancelled_when_the_turn_ends() {
     assert!(health.snapshot("rag").is_none_or(|s| s.consecutive_failures == 0), "a cancelled call is no callee failure");
 }
 
+/// A client that goes away mid-call is `client_closed`, never `gateway_timeout` (that label is the deadline's).
+#[tokio::test]
+async fn mcp_call_dropped_by_a_client_disconnect_is_counted_client_closed_not_gateway_timeout() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let closed = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_closed"}"#;
+    let timeout = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="gateway_timeout"}"#;
+    let (c0, t0) = (metric_value(closed), metric_value(timeout));
+    let abandoned = tokio::time::timeout(Duration::from_millis(500), call(&gw, &tok, "rag__lookup")).await;
+    assert!(abandoned.is_err(), "the callee blocks, so the client gave up");
+    for _ in 0..200 {
+        if metric_value(closed) > c0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(rec.calls().len(), 1, "the call was dialled before the client left");
+    assert_eq!(metric_value(closed) - c0, 1.0, "a plain drop is client_closed");
+    assert_eq!(metric_value(timeout) - t0, 0.0, "and not gateway_timeout");
+}
+
 #[tokio::test]
 async fn mcp_call_for_an_already_ended_turn_is_not_dialled() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;

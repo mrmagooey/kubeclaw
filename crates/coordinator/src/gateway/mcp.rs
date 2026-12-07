@@ -188,13 +188,26 @@ async fn run(
         );
     })?;
     let req = parse_request(&bytes)?;
-    match tokio::time::timeout(state.mcp_deadline, dispatch(state, claims, &headers, req)).await {
-        Ok(r) => r,
-        Err(_) => {
+    // The flag is raised BEFORE the timed-out handler future is dropped, so a `CallMetric` dropped mid-call can tell the deadline
+    // (`gateway_timeout`) from a plain drop such as a client disconnect (`client_closed`).
+    let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let work = DEADLINE_HIT.scope(deadline_hit.clone(), dispatch(state, claims, &headers, req));
+    let mut work = Box::pin(work);
+    tokio::select! {
+        biased;
+        r = &mut work => r,
+        () = tokio::time::sleep(state.mcp_deadline) => {
             tracing::warn!("gateway /mcp request exceeded its overall deadline");
+            deadline_hit.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(work);
             Err(Reason::GatewayTimeout)
         }
     }
+}
+
+tokio::task_local! {
+    /// Set by `run` when the request deadline elapsed (readable while the handler future is being dropped).
+    static DEADLINE_HIT: Arc<std::sync::atomic::AtomicBool>;
 }
 
 async fn dispatch(
@@ -610,7 +623,7 @@ async fn checked_call(
 }
 
 /// `kubeclaw_gateway_tool_calls_total` / `_seconds` (N1 step 14): ONE observation per `/mcp tools/call` exit from the check phase on.
-/// A handler dropped before its exit (the request deadline) records `gateway_timeout` instead.
+/// A handler dropped before its exit records `gateway_timeout` when `run`'s deadline fired, else `client_closed`.
 struct CallMetric {
     capability: String,
     started: std::time::Instant,
@@ -642,7 +655,8 @@ impl CallMetric {
 impl Drop for CallMetric {
     fn drop(&mut self) {
         if !self.done {
-            self.record(Reason::GatewayTimeout.code());
+            let deadline = DEADLINE_HIT.try_with(|f| f.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false);
+            self.record(if deadline { Reason::GatewayTimeout.code() } else { "client_closed" });
         }
     }
 }
