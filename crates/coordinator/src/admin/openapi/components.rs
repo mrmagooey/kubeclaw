@@ -395,7 +395,10 @@ fn activity_event() -> Value {
                 ("tool", string()),
             ],
             vec![
-                ("via", json!({ "type": "string", "description": "The capability that made a nested gateway call. Absent on model-initiated calls; calls under a service-mode delegation, or a task-mode delegation without a turn id, publish no activity events." })),
+                (
+                    "via",
+                    json!({ "type": "string", "description": "The capability that made a nested gateway call. Absent on model-initiated calls; calls under a service-mode delegation, or a task-mode delegation without a turn id, publish no activity events." }),
+                ),
                 ("rationale", nullable(string())),
                 ("arguments_json", string()),
                 ("arguments_truncated", boolean()),
@@ -408,11 +411,23 @@ fn activity_event() -> Value {
                 ("call_index", nullable(integer())),
                 ("tool", string()),
                 ("ok", boolean()),
-                ("code", nullable(json!({ "type": "string", "description": "Open-ended: a failure code for a model-initiated tool call; the gateway outcome (`callee_error`, `cancelled`, `guard_refused`, `approval_required`, or a gateway reason code) for a nested call." }))),
+                (
+                    "code",
+                    nullable(
+                        json!({ "type": "string", "description": "Open-ended: a failure code for a model-initiated tool call; the gateway outcome (`callee_error`, `cancelled`, `guard_refused`, `approval_required`, or a gateway reason code) for a nested call." }),
+                    ),
+                ),
                 ("refused_by", nullable(enum_of(&super::enums::refused_by()))),
                 ("filtered", enum_of(&super::enums::filtered())),
             ],
-            vec![("via", json!({ "type": "string", "description": "As on `tool.started`." })), ("result_text", string()), ("result_truncated", boolean())],
+            vec![
+                (
+                    "via",
+                    json!({ "type": "string", "description": "As on `tool.started`." }),
+                ),
+                ("result_text", string()),
+                ("result_truncated", boolean()),
+            ],
         ),
         event(
             "approval.created",

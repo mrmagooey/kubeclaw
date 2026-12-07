@@ -951,7 +951,9 @@ async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
         .collect();
     script.push(vec![
         StreamEvent::TextDelta("done".to_string()),
-        StreamEvent::End { stop_reason: "end_turn".to_string() },
+        StreamEvent::End {
+            stop_reason: "end_turn".to_string(),
+        },
     ]);
     let mut deps = test_deps(pool.clone());
     deps.keyring = Some(ring.clone());
@@ -961,14 +963,23 @@ async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
     let sink = Arc::new(common::RecordingSink::default());
     deps.outbound = sink.clone();
     let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
-    tokio::time::timeout(Duration::from_secs(10), run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()))
-        .await
-        .expect("no hang")
-        .expect("a capability outage never fails the turn");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()),
+    )
+    .await
+    .expect("no hang")
+    .expect("a capability outage never fails the turn");
     assert!(health.is_unreachable("rag"), "three failed calls hide it");
-    let dials = fake.calls().iter().filter(|(_, _, t)| t == "search").count();
+    let dials = fake
+        .calls()
+        .iter()
+        .filter(|(_, _, t)| t == "search")
+        .count();
     assert_eq!(dials, 3, "the fourth call was refused before the dial");
-    let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan", "thread-1").await.unwrap();
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan", "thread-1")
+        .await
+        .unwrap();
     let blocks: Vec<Value> = kubeclaw_store::conversation::load_context(&pool, conv)
         .await
         .unwrap()
@@ -977,11 +988,27 @@ async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
         .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
         .flat_map(|m| m.content.as_array().cloned().unwrap_or_default())
         .collect();
-    let codes: Vec<String> = sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect();
-    assert_eq!(codes.last().map(String::as_str), Some("capability_unavailable"), "typed failure on the refused call: {codes:?}");
+    let codes: Vec<String> = sink
+        .last_end()
+        .rich
+        .tool_failures
+        .iter()
+        .map(|f| f.code.clone())
+        .collect();
+    assert_eq!(
+        codes.last().map(String::as_str),
+        Some("capability_unavailable"),
+        "typed failure on the refused call: {codes:?}"
+    );
     let fourth = blocks.last().expect("a stored tool result").to_string();
-    assert!(fourth.contains("capability tool rag__search could not be called: capability unavailable"), "{fourth}");
-    assert!(!fourth.contains("rag.acme") && !fourth.contains("http://"), "no endpoint in the model text: {fourth}");
+    assert!(
+        fourth.contains("capability tool rag__search could not be called: capability unavailable"),
+        "{fourth}"
+    );
+    assert!(
+        !fourth.contains("rag.acme") && !fourth.contains("http://"),
+        "no endpoint in the model text: {fourth}"
+    );
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'capability_unavailable' AND principal = $1")
         .bind(principal.0)
         .fetch_one(&pool)
@@ -1201,7 +1228,10 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["result"]["isError"], true);
     assert_eq!(v["result"]["content"][0]["text"], "capability unavailable");
-    assert!(fake.calls().iter().all(|(_, _, t)| t != "search"), "never dialled");
+    assert!(
+        fake.calls().iter().all(|(_, _, t)| t != "search"),
+        "never dialled"
+    );
     assert!(health.is_unreachable("down"), "a refusal records nothing");
     // ... until the prober (or any success) heals it; then the call is dialled again.
     health.record("down", health.epoch("down"), Observation::Success);

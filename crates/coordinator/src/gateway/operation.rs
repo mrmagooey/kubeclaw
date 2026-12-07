@@ -112,10 +112,7 @@ async fn run<Op: Operation>(
     let route = Op::route(state)?;
     // Step 1: concurrency permit, then the body cap -- both BEFORE authentication.
     let permit = state.take_permit().inspect_err(|r| {
-        tracing::warn!(
-            reason = r.code(),
-            "gateway request refused"
-        );
+        tracing::warn!(reason = r.code(), "gateway request refused");
     })?;
     let bytes = read_capped_body(state, &headers, body).await?;
     // Steps 2-3.
@@ -464,10 +461,7 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    (permit, ledger): (
-        super::GatewayPermit,
-        Option<crate::usage::RecordOnDrop>,
-    ),
+    (permit, ledger): (super::GatewayPermit, Option<crate::usage::RecordOnDrop>),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
