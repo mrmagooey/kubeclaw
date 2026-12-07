@@ -60,6 +60,7 @@ mod delegated_decision;
 pub use delegated_decision::{set_test_pause_before_recheck, PauseHook};
 mod delegated_runs;
 mod delegated_stream;
+mod discovery_routes;
 pub(crate) mod sse;
 mod run_events;
 pub(crate) mod error;
@@ -71,6 +72,7 @@ mod identity_routes;
 mod login_limiter;
 mod manifest_error;
 pub mod pagination;
+mod permissions_routes;
 pub(crate) mod strict;
 pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
@@ -671,6 +673,8 @@ fn router_routes() -> AdminRoutes {
         .merge(approval_api::routes())
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
+        .merge(discovery_routes::routes())
+        .merge(permissions_routes::routes())
         .merge(run_events::routes())
         .merge(activity_api::routes())
         .merge(access_grant_routes::routes())

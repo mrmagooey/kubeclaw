@@ -144,7 +144,7 @@ async fn start_route(
 }
 
 /// The scope of the key that authenticated the request: `None` for a session or an ordinary key.
-async fn key_scope(state: &AdminState, authed: &Authed) -> Result<Option<Vec<String>>, AdminError> {
+pub(crate) async fn key_scope(state: &AdminState, authed: &Authed) -> Result<Option<Vec<String>>, AdminError> {
     let Credential::ApiKey {
         scope_of: Some(key_id),
         ..

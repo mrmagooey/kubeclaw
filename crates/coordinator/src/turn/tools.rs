@@ -744,6 +744,33 @@ pub async fn visible_tool_list_with_health(
     visible_tool_list_with_agent_models(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None, None).await
 }
 
+/// The registry tools `ctx`'s principal is offered: granted (`tool:<name>`, under the channel ceiling) and, for a tool that declares managed
+/// volumes, with every class granted. THE registry half of every listing: a turn's, a run's, a direct call's and caller discovery's
+/// (`GET /v1/tools`, which passes a non-auditing policy), so they cannot disagree on what is granted.
+pub async fn visible_registry_tools(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    volumes_usable: bool,
+    volume_asked: &mut HashMap<String, bool>,
+) -> anyhow::Result<Vec<VisibleTool>> {
+    let mut visible = Vec::new();
+    for row in load_all_tool_manifests(pool).await? {
+        if authorize_tool(policy, ctx, &row.name, None).await?
+            && super::volume::listed(policy, ctx, &row.volumes, volumes_usable, volume_asked).await?
+        {
+            visible.push(VisibleTool {
+                name: row.name.clone(),
+                description: registry_tool_description(&row),
+                input_schema: row.args_json_schema.clone(),
+                source: ToolSource::Registry(row),
+                args_check: ToolArgsCheck::default(),
+            });
+        }
+    }
+    Ok(visible)
+}
+
 /// `visible_tool_list_with_health`, plus the models the subagent offer may name (`(coordinator model, allowed models)`): a profile whose
 /// model `agent::admit` would refuse is not offered. `None` (the listing helpers) applies no model filter. The turn passes `Some`.
 #[allow(clippy::too_many_arguments)]
@@ -764,19 +791,7 @@ pub async fn visible_tool_list_with_agent_models(
     let volumes_usable = sandbox.is_some_and(|o| o.volumes);
     let mut volume_asked = HashMap::new();
 
-    for row in load_all_tool_manifests(pool).await? {
-        if authorize_tool(policy, ctx, &row.name, None).await?
-            && super::volume::listed(policy, ctx, &row.volumes, volumes_usable, &mut volume_asked).await?
-        {
-            visible.push(VisibleTool {
-                name: row.name.clone(),
-                description: registry_tool_description(&row),
-                input_schema: row.args_json_schema.clone(),
-                source: ToolSource::Registry(row),
-                args_check: ToolArgsCheck::default(),
-            });
-        }
-    }
+    visible.extend(visible_registry_tools(pool, policy, ctx, volumes_usable, &mut volume_asked).await?);
 
     for b in builtins {
         if b.offered_in(ctx) && authorize_tool(policy, ctx, b.name(), None).await? {
