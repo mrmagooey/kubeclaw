@@ -252,6 +252,9 @@ const SECOND_CHECK_ROUTES: &[Route] = &[
     ("DELETE", "/admin/registry/capabilities/:name"),
     ("PUT", "/admin/registry/tools/:name"),
     ("PUT", "/admin/sandboxes/:name"),
+    // `read admin:roles` in the table; the handler also needs `read admin:users` and `read admin:groups` (and the two channel reads with a channel).
+    ("GET", "/admin/users/:username/effective-permissions"),
+    ("POST", "/admin/authz/check"),
 ];
 
 /// Authenticated routes whose handler enforces a rule of its own.
@@ -272,6 +275,8 @@ const HANDLER_ENFORCED: &[Route] = &[
     ("GET", "/v1/agent-runs/:id/events"),
     ("POST", "/v1/agent-runs/:id/cancel"),
     ("DELETE", "/v1/agent-runs/:id"),
+    ("GET", "/v1/tools"),
+    ("GET", "/v1/agent-profiles"),
     ("POST", "/v1/tool-calls"),
     ("GET", "/v1/tool-calls"),
     ("GET", "/v1/tool-calls/:id"),
