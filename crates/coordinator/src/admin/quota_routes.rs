@@ -333,3 +333,27 @@ mod tests {
         }
     }
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let subject = obj_opt(vec![], vec![("user", string()), ("channel_instance", string())]);
+    let put = obj(vec![
+        ("subject", subject),
+        ("kind", string()),
+        ("capacity", number()),
+        ("refill_per_second", number()),
+    ]);
+    const CODES: &[&str] = &["invalid_subject", "invalid_kind", "invalid_capacity", "invalid_refill", "invalid_subject_kind"];
+    vec![
+        doc("PUT", "/admin/quota", "Set a quota bucket (201 created, 200 replaced).", "quota")
+            .body(put)
+            .ok(201, r("QuotaBucket"))
+            .ok(200, r("QuotaBucket"))
+            .errors(CODES),
+        doc("GET", "/admin/quota", "List quota buckets.", "quota").paged().ok(200, page(r("QuotaBucket"))),
+        doc("GET", "/admin/quota/:subject_kind/:subject/:kind", "One quota bucket.", "quota").ok(200, r("QuotaBucket")).errors(CODES),
+        doc("DELETE", "/admin/quota/:subject_kind/:subject/:kind", "Delete a quota bucket (repeatable).", "quota").no_content(204).errors(CODES),
+    ]
+}

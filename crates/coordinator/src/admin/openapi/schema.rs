@@ -32,6 +32,11 @@ pub fn int_range(min: i64, max: i64) -> Value {
     json!({ "type": "integer", "minimum": min, "maximum": max })
 }
 
+/// Any JSON number.
+pub fn number() -> Value {
+    json!({ "type": "number" })
+}
+
 pub fn boolean() -> Value {
     json!({ "type": "boolean" })
 }

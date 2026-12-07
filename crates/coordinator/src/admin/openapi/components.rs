@@ -299,7 +299,7 @@ fn usage_row() -> Value {
     ])
 }
 
-fn date() -> Value {
+pub fn date() -> Value {
     json!({ "type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$" })
 }
 

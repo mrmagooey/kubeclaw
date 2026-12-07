@@ -540,6 +540,100 @@ fn channel_instance_body() -> Value {
     doc
 }
 
+const USAGE_SOURCES: &[&str] = &["turn", "agent", "compaction", "gateway"];
+
+/// A budget subject document: exactly one of the three keys.
+fn budget_subject() -> Value {
+    one_of(vec![
+        obj(vec![("user", string())]),
+        obj(vec![("group", string())]),
+        obj(vec![("channel_instance", string())]),
+    ])
+}
+
+fn budget() -> Value {
+    // `limit` and `spent` are a token count (integer) or a decimal dollar string, by `metric`.
+    let amount = || one_of(vec![integer(), string()]);
+    obj(vec![
+        ("subject", budget_subject()),
+        ("metric", enum_of(&["tokens", "cost_usd"])),
+        ("period", enum_of(&["day", "month"])),
+        ("limit", amount()),
+        ("spent", amount()),
+        ("unpriced_calls", integer()),
+        ("resets_at", ts()),
+    ])
+}
+
+fn usage_admin_report() -> Value {
+    obj(vec![
+        ("from_date", super::components::date()),
+        ("to_date", super::components::date()),
+        (
+            "group_by",
+            enum_of(&[
+                "user",
+                "group",
+                "channel_instance",
+                "model",
+                "day",
+                "source",
+            ]),
+        ),
+        ("rows", array(r("UsageRow"))),
+    ])
+}
+
+fn usage_call() -> Value {
+    obj(vec![
+        ("id", integer()),
+        ("created_at", ts()),
+        ("user", r("UserRef")),
+        ("channel_instance", nullable(string())),
+        ("conversation_id", nullable(string())),
+        ("turn_id", nullable(string())),
+        ("agent_run_id", nullable(string())),
+        ("source", enum_of(USAGE_SOURCES)),
+        ("via", nullable(string())),
+        ("model", string()),
+        ("input_tokens", integer()),
+        ("cache_creation_tokens", integer()),
+        ("cache_read_tokens", integer()),
+        ("output_tokens", integer()),
+        ("cost_usd", nullable(string())),
+    ])
+}
+
+fn quota_subject() -> Value {
+    obj_opt(
+        vec![],
+        vec![("user", string()), ("channel_instance", string())],
+    )
+}
+
+fn quota_bucket() -> Value {
+    obj(vec![
+        ("subject", quota_subject()),
+        (
+            "kind",
+            enum_of(&[
+                "llm_turn",
+                "tool_invocation",
+                "schedule_create",
+                "schedule_fire",
+                "llm_call",
+                "embedding_call",
+                "task_create",
+                "attachment_fetch",
+                "agent_run",
+            ]),
+        ),
+        ("capacity", number()),
+        ("refill_per_second", number()),
+        ("tokens", number()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -686,6 +780,10 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
             "ChannelToken",
             obj(vec![("token", string()), ("expires_at", ts())]),
         ),
+        ("Budget", budget()),
+        ("UsageAdminReport", usage_admin_report()),
+        ("UsageCall", usage_call()),
+        ("QuotaBucket", quota_bucket()),
         ("Group", group()),
         (
             "GroupMember",
