@@ -354,9 +354,35 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   it is not charged against quota or the nested budget. `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
-- Each `tools/call` is checked against your `uses`, the user's grants (and the
-  channel ceiling in turn mode), the turn's nested-call budget (shared with
-  `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- Each `tools/call` is checked, in this order: the session (token, depth, turn
+  or task still live); your live `uses`; the name (a reserved `kubeclaw/` hook
+  name and a tool outside the callee's `allow` list are refused); your `uses`,
+  the callee being registered, and the user's grants (and the channel ceiling in
+  turn mode); then the callee's tool definition is fetched and your `arguments`
+  are checked against its `inputSchema`; only then are the turn's nested-call
+  budget (shared with `/v1/messages`) and the `tool_invocation` quota of the
+  charged principal spent; then the `on_tool_call` guards run (a rewrite is
+  checked against the schema again); then a tool the callee gates behind
+  `approval_tools` is refused; then the callee is dialled. A refusal before the
+  spend costs no quota and no nested budget; a guard denial, a rewrite that
+  breaks the schema and an `approval_tools` refusal come after it and have
+  cost both.
+- The tool definition is fetched with one listing of the callee per call
+  (with the identity `tools/list` would use), kept for 10 seconds per
+  (callee, user, health state) and shared by concurrent calls, so a burst of
+  calls to one callee costs one listing. A tool you pin in `tools.pins` is
+  always listed fresh. A listing that fails, times out (4 s) or is cut short
+  never reads as "unknown tool".
+- These refusals are `isError: true` results (HTTP 200) with a fixed text, each
+  also written as an audit row (`deny`, reason in brackets) and counted in
+  `kubeclaw_gateway_tool_calls_total`: `unknown tool` (`tool_unknown`: the
+  callee's complete listing does not contain the tool),
+  `could not verify the tool definition` (`tool_unverified`: the listing failed,
+  timed out or was incomplete), and `arguments for tool <Y>__<tool> do not match
+  its input schema: ...` (`invalid_arguments`: at most five violations, argument
+  values are never echoed). A schema that does not compile cannot validate and
+  lets the call through. A pinned tool whose fresh listing no longer matches its
+  pin stays the 403 `tool_pin_unverified`, now before any quota is spent.
 - `initialize` echoes the protocol version you ask for when it is one of
   `2025-06-18`, `2025-03-26`, `2024-11-05` (otherwise `2025-06-18`) and
   returns `capabilities: {"tools": {}}` and `serverInfo` `kubeclaw-gateway`.
@@ -408,8 +434,9 @@ x-kubeclaw-delegation: <inbound token>
 **How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
 is 4xx/5xx in the Anthropic error shape of section 6, and there is no JSON-RPC
 body to read. (2) A JSON-RPC `error` object (for example `-32601` for an
-unknown method). (3) `result.isError`: true means the callee failed; the text
-is fixed and the callee's own error is not relayed.
+unknown method). (3) `result.isError`: true means the call failed; the text
+is fixed (or, for `invalid_arguments`, names the schema violations) and the
+callee's own error is not relayed.
 
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
