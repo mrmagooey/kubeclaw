@@ -450,8 +450,8 @@ impl Feed<Item> for OwnerFeed {
         Out::frames(self.frame(&ev).into_iter().collect())
     }
 
-    async fn resync(&mut self) -> Vec<Event> {
-        self.snapshot().await.into_iter().collect()
+    async fn on_lag(&mut self) -> Out {
+        sse::lagged(self.snapshot().await.into_iter().collect())
     }
 
     async fn on_keepalive(&mut self) -> Option<Out> {

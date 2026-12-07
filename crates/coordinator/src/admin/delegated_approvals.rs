@@ -529,8 +529,8 @@ impl sse::Feed<Item> for Feed {
 
     /// After a broadcast lag: a snapshot rebuilt from the database NOW (the in-memory candidates may hold a revoked grant). Fails closed:
     /// when the rebuild fails the stream keeps no candidates until a keepalive reload succeeds, and sends an empty snapshot.
-    async fn resync(&mut self) -> Vec<Event> {
-        match self.snapshot().await {
+    async fn on_lag(&mut self) -> Out {
+        let frames = match self.snapshot().await {
             Ok(frame) => vec![frame],
             Err(_) => {
                 self.candidates = Candidates::default();
@@ -541,7 +541,8 @@ impl sse::Feed<Item> for Feed {
                     &json!({ "items": [] }),
                 )]
             }
-        }
+        };
+        sse::lagged(frames)
     }
 
     /// Re-checks the session and reloads the candidates; `None` ends the stream. Fails closed: when the session check errors

@@ -279,9 +279,9 @@ impl sse::Feed<Wake> for Feed {
     }
 
     /// After a broadcast lag: a snapshot of a reader rebuilt NOW (the in-memory set may hold a revoked grant).
-    async fn resync(&mut self) -> Vec<Event> {
+    async fn on_lag(&mut self) -> Out {
         self.reload().await;
-        vec![self.snapshot()]
+        sse::lagged(vec![self.snapshot()])
     }
 
     /// Keepalive: the session is re-checked (`None` ends the stream) and the visible owners reloaded; a changed set sends a snapshot.

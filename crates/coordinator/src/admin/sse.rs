@@ -22,6 +22,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::Event;
+use futures::StreamExt;
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -413,8 +414,9 @@ impl<T: Clone + Send + 'static> Source for broadcast::Receiver<T> {
 pub trait Feed<I: Send + 'static>: Send + 'static {
     /// The frames for one item of the source (nothing when the caller may not see it).
     async fn on_item(&mut self, item: I) -> Out;
-    /// After a lag: the frames that follow `reset {"reason":"lagged"}`: a `snapshot` of state read NOW, under the visibility rules NOW.
-    async fn resync(&mut self) -> Vec<Event>;
+    /// The consumer fell behind the broadcast. A stream with state to re-read answers `reset {"reason":"lagged"}` and then a `snapshot`
+    /// of state read NOW, under the visibility rules NOW (see [`lagged`]); a stream that observes a row may instead just look again.
+    async fn on_lag(&mut self) -> Out;
     /// A keepalive tick: re-checks the credential. `None` means the credential ended (the driver sends `session_expired` and closes);
     /// else the frames to send after the keepalive comment.
     async fn on_keepalive(&mut self) -> Option<Out>;
@@ -424,12 +426,24 @@ pub trait Feed<I: Send + 'static>: Send + 'static {
     }
 }
 
+/// The answer to a lag: `reset {"reason":"lagged"}` and then `snapshot_frames`.
+pub fn lagged(snapshot_frames: Vec<Event>) -> Out {
+    let mut frames = vec![reset(ResetReason::Lagged)];
+    frames.extend(snapshot_frames);
+    Out::frames(frames)
+}
+
+/// How long a stream waits for a client that is not reading before it gives up on it.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The timers of a stream.
 #[derive(Clone, Copy)]
 pub struct Timing {
     pub keepalive: Duration,
     /// A stream that observes state no source announces (run status) re-reads it at this interval.
     pub poll: Option<Duration>,
+    /// A frame (a keepalive too) that cannot be handed to the client within this time ends the stream and frees its permit.
+    pub write_timeout: Duration,
 }
 
 impl Timing {
@@ -437,15 +451,52 @@ impl Timing {
         Timing {
             keepalive,
             poll: None,
+            write_timeout: WRITE_TIMEOUT,
         }
     }
 }
 
-/// The stream: the `first` frames, then wake-ups until the feed ends, the credential ends or the source closes. The permit is held for the
-/// stream's whole life.
+/// Frames waiting for the client before the stream task blocks on it.
+const OUTBOX: usize = 8;
+
+/// The sending side of a stream: a bounded outbox with a write timeout.
+struct Writer {
+    tx: tokio::sync::mpsc::Sender<Event>,
+    timeout: Duration,
+}
+
+impl Writer {
+    /// False when the stream is over: the client went away, or did not read for the write timeout.
+    async fn send(&self, frame: Event) -> bool {
+        match self.tx.send_timeout(frame, self.timeout).await {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
+                tracing::warn!(
+                    "event stream closed: the client did not read for {:?}",
+                    self.timeout
+                );
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn send_all(&self, frames: Vec<Event>) -> bool {
+        for f in frames {
+            if !self.send(f).await {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The stream: the `first` frames, then wake-ups until the feed ends, the credential ends, the source closes, the client stops reading
+/// (write timeout) or the process shuts down. The loop runs in its own task, so a client that stops reading is noticed by the timeout and
+/// not only when the connection closes; the permit is held for the task's whole life.
 pub(crate) fn drive<S, F>(
-    mut source: S,
-    mut feed: F,
+    source: S,
+    feed: F,
     first: Vec<Event>,
     permit: StreamPermit,
     timing: Timing,
@@ -454,42 +505,82 @@ where
     S: Source,
     F: Feed<S::Item>,
 {
-    async_stream::stream! {
+    let (tx, rx) = tokio::sync::mpsc::channel(OUTBOX);
+    let writer = Writer {
+        tx,
+        timeout: timing.write_timeout,
+    };
+    tokio::spawn(async move {
         let _permit = permit;
-        for frame in first {
-            yield Ok(frame);
+        run(
+            source,
+            feed,
+            first,
+            timing,
+            writer,
+            crate::supervise::shutdown_handle(),
+        )
+        .await;
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx).map(Ok)
+}
+
+async fn run<S, F>(
+    mut source: S,
+    mut feed: F,
+    first: Vec<Event>,
+    timing: Timing,
+    out: Writer,
+    shutdown: Option<kubeclaw_broker::shutdown::Shutdown>,
+) where
+    S: Source,
+    F: Feed<S::Item>,
+{
+    if !out.send_all(first).await {
+        return;
+    }
+    let start = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval_at(start + timing.keepalive, timing.keepalive);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut poll = timing.poll.map(|p| {
+        let mut i = tokio::time::interval_at(start + p, p);
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        i
+    });
+    let shutdown = async move {
+        match shutdown {
+            Some(s) => s.wait().await,
+            None => std::future::pending::<()>().await,
         }
-        let start = tokio::time::Instant::now();
-        let mut tick = tokio::time::interval_at(start + timing.keepalive, timing.keepalive);
-        let mut poll = timing.poll.map(|p| tokio::time::interval_at(start + p, p));
-        loop {
-            let out = tokio::select! {
-                r = source.recv() => match r {
-                    Recv::Item(item) => feed.on_item(item).await,
-                    Recv::Lagged => {
-                        yield Ok(reset(ResetReason::Lagged));
-                        Out::frames(feed.resync().await)
+    };
+    tokio::pin!(shutdown);
+    loop {
+        let step = tokio::select! {
+            // The client went away while the stream was idle.
+            _ = out.tx.closed() => return,
+            // Draining: end promptly; the client reconnects to the next process.
+            _ = &mut shutdown => return,
+            r = source.recv() => match r {
+                Recv::Item(item) => feed.on_item(item).await,
+                Recv::Lagged => feed.on_lag().await,
+                Recv::Closed => return,
+            },
+            _ = async { match poll.as_mut() { Some(p) => { p.tick().await; } None => std::future::pending::<()>().await } } => feed.on_poll().await,
+            _ = tick.tick() => match feed.on_keepalive().await {
+                Some(next) => {
+                    if !out.send(keepalive()).await {
+                        return;
                     }
-                    Recv::Closed => break,
-                },
-                _ = async { match poll.as_mut() { Some(p) => { p.tick().await; } None => std::future::pending::<()>().await } } => feed.on_poll().await,
-                _ = tick.tick() => match feed.on_keepalive().await {
-                    Some(out) => {
-                        yield Ok(keepalive());
-                        out
-                    }
-                    None => {
-                        yield Ok(session_expired());
-                        break;
-                    }
-                },
-            };
-            for frame in out.frames {
-                yield Ok(frame);
-            }
-            if out.end {
-                break;
-            }
+                    next
+                }
+                None => {
+                    let _ = out.send(session_expired()).await;
+                    return;
+                }
+            },
+        };
+        if !out.send_all(step.frames).await || step.end {
+            return;
         }
     }
 }
@@ -621,8 +712,8 @@ mod tests {
             Out::one(data(&format!("p-{item}"), "n.seen", &json!({ "n": item })))
         }
 
-        async fn resync(&mut self) -> Vec<Event> {
-            vec![snapshot("p-0", &json!({ "items": [] }))]
+        async fn on_lag(&mut self) -> Out {
+            lagged(vec![snapshot("p-0", &json!({ "items": [] }))])
         }
 
         async fn on_keepalive(&mut self) -> Option<Out> {
@@ -714,8 +805,8 @@ mod tests {
             async fn on_item(&mut self, _: u32) -> Out {
                 Out::default()
             }
-            async fn resync(&mut self) -> Vec<Event> {
-                vec![]
+            async fn on_lag(&mut self) -> Out {
+                Out::default()
             }
             async fn on_keepalive(&mut self) -> Option<Out> {
                 Some(Out::default())
@@ -734,6 +825,7 @@ mod tests {
         let timing = Timing {
             keepalive: Duration::from_secs(60),
             poll: Some(Duration::from_millis(10)),
+            write_timeout: WRITE_TIMEOUT,
         };
         let s = drive(rx, Poller(0), vec![], permit(), timing);
         futures::pin_mut!(s);

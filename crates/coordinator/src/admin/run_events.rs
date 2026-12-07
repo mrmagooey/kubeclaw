@@ -10,21 +10,20 @@
 //! Visibility is that of `GET /v1/agent-runs/:id`: the owner's session and the owner's API keys, a tool-scoped key only for tool calls; another
 //! user's run id is the same `404` as a missing one. No new permission.
 //!
-//! The approval projection (O10), by credential:
+//! The approval view (O10), by credential:
 //! - the owner's SESSION, an API key with the `approvals` flag, and the API key that STARTED the run (`agent_run.api_key_id`, plain,
-//!   approvals-capable or tool-scoped): the owner projection, `GET /v1/approvals/:id`'s object WITH `arguments` and `arguments_sha256`. Arguments
-//!   delivered to a key are audited once per (key, approval) first (`insert_key_argument_read`); if the row cannot be written they are not
-//!   delivered.
-//! - any other key of the user: `404` on the routes, and on the stream the object WITHOUT `arguments` and `arguments_sha256` (the operator
-//!   projection: tool, reasons, state, times).
+//!   approvals-capable or tool-scoped): `GET /v1/approvals/:id`'s object WITH `arguments` and `arguments_sha256`. Arguments delivered to a key
+//!   are audited once per (key, approval) first (`insert_key_argument_read`); if the row cannot be written, or the credential cannot be
+//!   re-validated right then, no approval frame is built at all (it is retried at the next poll): arguments never go to a credential that
+//!   was not checked just before.
+//! - any other key of the user: `404` on the routes and NO approval frame on the stream (only `snapshot` and `run.updated`, whose run object
+//!   shows `status: waiting` and `pending_approval_id` as the plain `GET` does).
 //!
 //! A key without the `approvals` flag never decides: the decision routes are not touched here (D17 of the structured-approvals spec).
 //!
 //! How a run is observed: a run's status exists only in the database (no in-process notification path exists for it; the long-poll re-reads
 //! the row too), so the stream task re-reads the row every [`POLL`], and at once when the approvals journal announces an approval of this
 //! run. It reports observed states, not every transition: a run that parks and resumes within one interval shows neither.
-
-#![allow(clippy::result_large_err)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,10 +44,13 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind};
 use super::approval_api::{owner_object, row_view, to_json};
 use super::error::AdminError;
-use super::sse::{self, Feed, Out, Sequenced, Start, Timing};
+use super::sse::{self, Feed, Out, Sequenced, Timing};
 use super::strict::{AdminPath, NoParams, StrictQuery};
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::turn::approval::ApprovalEvent;
+
+/// Run stream ids are `run-<journal epoch>-<n>`: a distinct namespace, so an id of a run stream is no position on `/v1/approval-events`.
+const EPOCH_PREFIX: &str = "run-";
 
 /// How often a run event stream re-reads its run.
 pub(crate) const POLL: Duration = Duration::from_millis(500);
@@ -78,26 +80,15 @@ pub(crate) fn stream_routes() -> AdminRoutes {
         .get("/v1/tool-calls/:id/events", call_events_route, TOOL_CALLS)
 }
 
-/// What the credential may see of the run's approval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Projection {
-    /// The owner projection, with `arguments` and `arguments_sha256`.
-    Owner,
-    /// The operator projection: no `arguments`, no `arguments_sha256`.
-    Redacted,
-}
-
-/// The projection of `run`'s approval for `credential` (see the module docs).
-fn projection(credential: &Credential, run: &ApiRun) -> Projection {
+/// Whether `credential` may read the approval of `run` (with arguments): the session, a key with the `approvals` flag, and the key that
+/// started the run. Any other key reads none (O10).
+fn reads_approval(credential: &Credential, run: &ApiRun) -> bool {
     match credential {
-        Credential::Session => Projection::Owner,
+        Credential::Session => true,
         Credential::ApiKey {
             approvals: true, ..
-        } => Projection::Owner,
-        Credential::ApiKey { key_id, .. } if run.row.api_key_id == Some(*key_id) => {
-            Projection::Owner
-        }
-        Credential::ApiKey { .. } => Projection::Redacted,
+        } => true,
+        Credential::ApiKey { key_id, .. } => run.row.api_key_id == Some(*key_id),
     }
 }
 
@@ -105,38 +96,34 @@ fn no_pending_approval() -> AdminError {
     AdminError::not_found("the run is not waiting on an approval")
 }
 
-/// The approval object of `approval` for the caller: the owner projection (after the key's argument-delivery audit row, when the credential is
-/// a key; `Err` when that row cannot be written), or the redacted one. `None` when the approval is not readable as the owner.
+/// The approval object of `approval` for a caller that `reads_approval`: with arguments, after the key's argument-delivery audit row when the
+/// credential is a key (`Err` when that row cannot be written: no arguments are then delivered). `None` when the approval is not the owner's.
+#[allow(clippy::result_large_err)]
 async fn approval_for(
     state: &AdminState,
     owner: PrincipalId,
     credential: &Credential,
-    run: &ApiRun,
     approval: Uuid,
 ) -> Result<Option<Value>, AdminError> {
-    let Some(mut object) = owner_object(state, owner, approval).await? else {
+    let Some(object) = owner_object(state, owner, approval).await? else {
         return Ok(None);
     };
-    if projection(credential, run) == Projection::Owner {
-        if let Credential::ApiKey { key_id, .. } = credential {
-            if object.get("arguments").is_some() {
-                kubeclaw_store::audit::insert_key_argument_read(
-                    &state.pool,
-                    owner.0,
-                    *key_id,
-                    approval,
-                )
-                .await
-                .map_err(runs::internal)?;
-            }
+    if let Credential::ApiKey { key_id, .. } = credential {
+        if object.get("arguments").is_some() {
+            kubeclaw_store::audit::insert_key_argument_read(
+                &state.pool,
+                owner.0,
+                *key_id,
+                approval,
+            )
+            .await
+            .map_err(runs::internal)?;
         }
-        return Ok(Some(object));
     }
-    redact(&mut object);
     Ok(Some(object))
 }
 
-/// The operator projection of an approval object.
+/// An approval object without its arguments.
 fn redact(object: &mut Value) {
     if let Some(map) = object.as_object_mut() {
         map.remove("arguments");
@@ -176,7 +163,7 @@ async fn approval(
     let principal = runs::caller(state, authed)?;
     let id = runs::parse_id(id, kind)?;
     let run = runs::load(state, id, principal, kind).await?;
-    if projection(&authed.credential, &run) != Projection::Owner {
+    if !reads_approval(&authed.credential, &run) {
         return Err(no_pending_approval());
     }
     let pending = agent_run::pending_approval_id(&state.pool, run.row.id)
@@ -184,7 +171,7 @@ async fn approval(
         .map_err(runs::internal)?;
     let object = match pending {
         Some(approval_id) => {
-            approval_for(state, principal, &authed.credential, &run, approval_id).await?
+            approval_for(state, principal, &authed.credential, approval_id).await?
         }
         None => None,
     };
@@ -214,6 +201,26 @@ async fn call_events_route(
     events(&state, &authed, &headers, &id, Kind::ToolCall).await
 }
 
+/// What the credential check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cred {
+    Valid,
+    /// 401/403, or another principal: the credential ended.
+    Ended,
+    /// The check itself failed (a transient error): nothing is known.
+    Unsure,
+}
+
+/// The outcome of building an `approval.created` frame.
+enum Built {
+    Frame(Event),
+    /// Not built now (the credential could not be checked, the audit row could not be written, the approval is not readable): the caller
+    /// tries again at the next poll. Fail closed: no arguments leave without a fresh check and a written audit row.
+    Later,
+    /// The credential ended: `session_expired`.
+    Ended,
+}
+
 /// One open run stream.
 struct RunFeed {
     state: Arc<AdminState>,
@@ -225,9 +232,11 @@ struct RunFeed {
     epoch: String,
     /// Frames sent so far: the `n` of the next id `<epoch>-<n>`.
     sent: u64,
+    /// The status and pending approval the last `snapshot` / `run.updated` showed.
     status: String,
-    /// The approval the run waits on, as last sent as `approval.created`.
     pending: Option<Uuid>,
+    /// The approval whose `approval.created` was sent (it is announced after the `run.updated` that shows it, and retried until built).
+    announced: Option<Uuid>,
     /// The run has ended and its final `run.updated` was sent (or is in the frames of this very look).
     done: bool,
 }
@@ -243,38 +252,64 @@ impl RunFeed {
         sse::data(&id, name, body)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn load(&self) -> Result<ApiRun, AdminError> {
         runs::load(&self.state, self.run_id, self.principal, self.kind).await
     }
 
+    #[allow(clippy::result_large_err)]
     async fn view(&self, run: &ApiRun) -> Result<Value, AdminError> {
         let user = runs::owner_ref(&self.state, self.principal).await;
         runs::view_of(&self.state, run, self.kind, &user).await
     }
 
-    /// The `approval.created` frame of the approval the run waits on, as this caller may see it (the arguments only after their audit row).
-    async fn created_frame(&mut self, run: &ApiRun, approval: Uuid) -> Option<Event> {
-        let object = match approval_for(
-            &self.state,
-            self.principal,
-            &self.credential,
-            run,
-            approval,
-        )
-        .await
-        {
-            Ok(o) => o?,
-            // The audit row could not be written: deliver the approval without its arguments.
-            Err(_) => {
-                let mut o = owner_object(&self.state, self.principal, approval)
-                    .await
-                    .ok()
-                    .flatten()?;
-                redact(&mut o);
-                o
+    /// The same check the keepalive makes: is this still the credential, for the same principal.
+    async fn credential(&self) -> Cred {
+        match authenticated_principal_with_kind(&self.state, &self.headers).await {
+            Err(e) if matches!(e.status.as_u16(), 401 | 403) => Cred::Ended,
+            Ok((principal, _)) if principal != self.principal => Cred::Ended,
+            Ok(_) => Cred::Valid,
+            Err(_) => Cred::Unsure,
+        }
+    }
+
+    /// The `approval.created` frame of the approval the run waits on, for a caller that `reads_approval`. The credential is re-validated first.
+    async fn created_frame(&mut self, approval: Uuid) -> Built {
+        match self.credential().await {
+            Cred::Ended => return Built::Ended,
+            Cred::Unsure => return Built::Later,
+            Cred::Valid => {}
+        }
+        match approval_for(&self.state, self.principal, &self.credential, approval).await {
+            Ok(Some(object)) => Built::Frame(self.frame("approval.created", &object)),
+            Ok(None) => Built::Later,
+            Err(e) => {
+                tracing::warn!(code = %e.code, "run event stream could not build its approval frame; trying again");
+                Built::Later
             }
+        }
+    }
+
+    /// Announces the approval the run waits on when it has not been, and the caller may read it. True when the stream must end.
+    async fn announce(&mut self, run: &ApiRun, frames: &mut Vec<Event>) -> bool {
+        let Some(approval) = self.pending.filter(|p| Some(*p) != self.announced) else {
+            return false;
         };
-        Some(self.frame("approval.created", &object))
+        if !reads_approval(&self.credential, run) {
+            return false;
+        }
+        match self.created_frame(approval).await {
+            Built::Frame(f) => {
+                frames.push(f);
+                self.announced = Some(approval);
+            }
+            Built::Later => {}
+            Built::Ended => {
+                frames.push(sse::session_expired());
+                return true;
+            }
+        }
+        false
     }
 
     /// The `approval.resolved` frame of an approval the run no longer waits on: its stored object, never with arguments.
@@ -291,38 +326,34 @@ impl RunFeed {
         Some(self.frame("approval.resolved", &object))
     }
 
-    /// The frames that open (or, after a lag, re-open) the stream: the snapshot, the approval the run waits on, and for a finished run the
+    /// The frames that open the stream: the snapshot, the approval the run waits on (when the caller may read it), and for a finished run the
     /// final `run.updated`.
+    #[allow(clippy::result_large_err)]
     async fn opening(&mut self) -> Result<Out, AdminError> {
         let run = self.load().await?;
         let view = self.view(&run).await?;
         self.status = run.row.status.clone();
-        self.pending = self.pending_of(&run).await;
+        self.pending = self.pending_of(&run).await.map_err(runs::internal)?;
         let mut frames = vec![{
             let id = self.id();
             sse::snapshot(&id, &view)
         }];
-        if let Some(approval) = self.pending {
-            frames.extend(self.created_frame(&run, approval).await);
-        }
+        let mut end = self.announce(&run, &mut frames).await;
         self.done = runs::is_terminal(&run.row);
         if self.done {
             frames.push(self.frame("run.updated", &view));
+            end = true;
         }
-        Ok(Out {
-            frames,
-            end: self.done,
-        })
+        Ok(Out { frames, end })
     }
 
-    async fn pending_of(&self, run: &ApiRun) -> Option<Uuid> {
+    /// The approval the run waits on. An error is an error, not "none": a stream that took a failed read for "no approval" would announce a
+    /// resolution that did not happen.
+    async fn pending_of(&self, run: &ApiRun) -> anyhow::Result<Option<Uuid>> {
         if run.row.status() != Some(kubeclaw_store::agent_run::RunStatus::Waiting) {
-            return None;
+            return Ok(None);
         }
-        agent_run::pending_approval_id(&self.state.pool, run.row.id)
-            .await
-            .ok()
-            .flatten()
+        agent_run::pending_approval_id(&self.state.pool, run.row.id).await
     }
 
     /// Reads the run and says what changed since the last look.
@@ -342,29 +373,30 @@ impl RunFeed {
                 return Out::default();
             }
         };
-        let pending = self.pending_of(&run).await;
-        if run.row.status == self.status && pending == self.pending {
-            return Out::default();
-        }
-        // Rendered before anything is recorded, so a failed read is retried at the next look and reports the whole change.
-        let Ok(view) = self.view(&run).await else {
-            tracing::warn!("run event stream could not render its run; trying again");
+        let Ok(pending) = self.pending_of(&run).await else {
+            tracing::warn!("run event stream could not read its pending approval; trying again");
             return Out::default();
         };
-        let prior = std::mem::replace(&mut self.pending, pending);
-        self.status = run.row.status.clone();
         let mut frames = Vec::new();
-        if let Some(gone) = prior.filter(|p| Some(*p) != pending) {
-            frames.extend(self.resolved_frame(gone).await);
+        if run.row.status != self.status || pending != self.pending {
+            // Rendered before anything is recorded, so a failed read is retried at the next look and reports the whole change.
+            let Ok(view) = self.view(&run).await else {
+                tracing::warn!("run event stream could not render its run; trying again");
+                return Out::default();
+            };
+            if let Some(gone) = self.announced.filter(|a| Some(*a) != pending) {
+                self.announced = None;
+                frames.extend(self.resolved_frame(gone).await);
+            }
+            self.status = run.row.status.clone();
+            self.pending = pending;
+            frames.push(self.frame("run.updated", &view));
+            self.done = runs::is_terminal(&run.row);
         }
-        frames.push(self.frame("run.updated", &view));
-        if let Some(approval) = pending.filter(|p| Some(*p) != prior) {
-            frames.extend(self.created_frame(&run, approval).await);
-        }
-        self.done = runs::is_terminal(&run.row);
+        let end = self.announce(&run, &mut frames).await;
         Out {
             frames,
-            end: self.done,
+            end: end || self.done,
         }
     }
 }
@@ -382,20 +414,14 @@ impl Feed<Item> for RunFeed {
         Out::default()
     }
 
-    /// After a lag: the snapshot of the run as it is now (a run stream keeps no history to replay).
-    async fn resync(&mut self) -> Vec<Event> {
-        match self.opening().await {
-            Ok(out) => out.frames,
-            Err(_) => Vec::new(),
-        }
+    /// The stream subscribes to the process-wide approvals journal, so a lag may be nothing of this run's: look at the row now (it is the
+    /// state that matters, and a run stream keeps no history to replay) instead of a client-visible `reset`.
+    async fn on_lag(&mut self) -> Out {
+        self.observe().await
     }
 
     async fn on_keepalive(&mut self) -> Option<Out> {
-        match authenticated_principal_with_kind(&self.state, &self.headers).await {
-            Err(e) if matches!(e.status.as_u16(), 401 | 403) => None,
-            Ok((principal, _)) if principal != self.principal => None,
-            _ => Some(Out::default()),
-        }
+        (self.credential().await != Cred::Ended).then(Out::default)
     }
 
     async fn on_poll(&mut self) -> Out {
@@ -403,8 +429,24 @@ impl Feed<Item> for RunFeed {
     }
 }
 
+/// How a run stream starts: `Last-Event-ID` is always a `reset` (nothing is kept for replay); the reason says what the id was.
+fn start_of(headers: &HeaderMap, epoch: &str) -> Option<sse::ResetReason> {
+    use sse::{LastId, ResetReason};
+    match sse::last_event_id(headers) {
+        LastId::Absent => None,
+        LastId::Malformed => Some(ResetReason::UnknownId),
+        // An id of this process's run streams: it names a frame of a connection that is gone.
+        LastId::At { epoch: e, .. } if e == epoch => Some(ResetReason::Expired),
+        // An id of another process's run streams.
+        LastId::At { epoch: e, .. } if e.starts_with(EPOCH_PREFIX) => Some(ResetReason::Restart),
+        // Not a run stream id at all (an approvals or activity stream's, say).
+        LastId::At { .. } => Some(ResetReason::UnknownId),
+    }
+}
+
 /// Opens the stream: 401/404 as for the run's `GET`, then the cap (`429`), then `snapshot`. A `Last-Event-ID` is always a `reset`: ids of a
 /// run stream count the frames of one connection and nothing is kept for replay.
+#[allow(clippy::result_large_err)]
 async fn events(
     state: &Arc<AdminState>,
     authed: &Authed,
@@ -421,7 +463,10 @@ async fn events(
         .run_streams
         .acquire(principal)
         .ok_or_else(|| sse::too_many_streams("run"))?;
-    let epoch = state.turns.approvals().journal().epoch().to_string();
+    let epoch = format!(
+        "{EPOCH_PREFIX}{}",
+        state.turns.approvals().journal().epoch()
+    );
     let mut feed = RunFeed {
         state: state.clone(),
         headers: headers.clone(),
@@ -433,18 +478,18 @@ async fn events(
         sent: 0,
         status: String::new(),
         pending: None,
+        announced: None,
         done: false,
     };
-    let start = sse::decide(headers, &epoch, |_| Err::<(), _>(sse::ReplayErr::TooOld));
     let mut first = Vec::new();
-    if let Start::Reset(reason) = start {
+    if let Some(reason) = start_of(headers, &epoch) {
         first.push(sse::reset(reason));
     }
     let opened = feed.opening().await?;
     first.extend(opened.frames);
     let timing = Timing {
-        keepalive: state.approval_keepalive,
         poll: Some(state.run_event_poll),
+        ..Timing::keepalive(state.approval_keepalive)
     };
     if opened.end {
         // Already terminal: the frames, then a normal close.

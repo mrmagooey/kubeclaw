@@ -381,8 +381,8 @@ impl Feed<Wake> for OwnerFeed {
         }
     }
 
-    async fn resync(&mut self) -> Vec<Event> {
-        vec![self.snapshot().await]
+    async fn on_lag(&mut self) -> Out {
+        sse::lagged(vec![self.snapshot().await])
     }
 
     async fn on_keepalive(&mut self) -> Option<Out> {
