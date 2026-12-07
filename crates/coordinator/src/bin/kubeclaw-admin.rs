@@ -607,8 +607,9 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// What can this user do? Their effective permissions with the role and binding each comes from, delegated grants and key counts
-    /// (`GET /admin/users/:username/effective-permissions`). Requires read on admin:roles, admin:users and admin:groups.
+    /// What can this user do? Their effective permissions with the role and binding each comes from, delegated grants (null without
+    /// read on admin:access_grants) and key counts (`GET /admin/users/:username/effective-permissions`). Requires read on admin:roles,
+    /// admin:users and admin:groups. It answers the POLICY question only (see `authz check`).
     Permissions {
         username: String,
         /// Also report the ceiling of this channel instance and what the user may do through it.
@@ -617,9 +618,11 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Who can see this user? The access grants in which they are the target (`GET /admin/access-grants?target=`): by default those in
-    /// force now, `--all` adds revoked, expired and inactive ones. Operators who see every user are found with `role list` and
-    /// `binding list` (docs/ADMIN-API.md, "Who can see a user"). Requires admin:access_grants.
+    /// Who can see this user, in both ways (`GET /admin/users/:username/watchers`): `delegates`, the access grants in which they are the
+    /// target (those in force now; `--all` adds revoked, expired and inactive ones), and `operators`, the active users who see every user
+    /// by role (read or admin on admin:approvals, turns, agent_runs, tasks, usage, audit, conversations, or admin:*), with the role and
+    /// binding each came through and which of the resources they hold. `delegates` is null without read on admin:access_grants. Requires
+    /// read on admin:roles, admin:users and admin:groups (docs/ADMIN-API.md, "Who can see a user").
     Watchers {
         username: String,
         #[arg(long)]
@@ -1108,8 +1111,8 @@ struct AgentProfilesArgs {
 
 #[derive(Subcommand)]
 enum AgentProfilesAction {
-    /// List the agent profiles you may name on the agent-run API, with the tools a run of each would be offered (all pages; the global
-    /// `--limit` caps the rows). A tool-call key is refused (`key_scope`).
+    /// List the agent profiles you may name on the agent-run API, with the registry tools a run of each would be offered (all pages; the
+    /// global `--limit` caps the rows). The tools of a capability are not enumerated here. A tool-call key is refused (`key_scope`).
     Mine(TokenArg),
 }
 
@@ -1122,7 +1125,9 @@ struct AuthzArgs {
 #[derive(Subcommand)]
 enum AuthzAction {
     /// Would this request be allowed, and why? A dry run of the real check: the user's grants (own and groups'), the verb hierarchy,
-    /// the channel instance's ceiling. Writes no audit row and spends no quota.
+    /// the channel instance's ceiling. Writes no audit row and spends no quota. It answers the POLICY question only: `allowed: true`
+    /// does not mean the call will run. The real call can still be refused by tool availability (foreground registry tools only on the
+    /// API), approval gating, argument guards, quotas and caps, the API-enabled switch, and the agent-profile mode and model rules.
     Check {
         #[arg(long)]
         user: String,
@@ -4411,7 +4416,7 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
             }
             UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => user_permissions(&client, &cli.url, &username, channel_instance, &token).await?,
-            UserAction::Watchers { username, all, token: TokenArg { token } } => user_watchers(&client, &cli.url, cli.limit, username, all, &token).await?,
+            UserAction::Watchers { username, all, token: TokenArg { token } } => user_watchers(&client, &cli.url, &username, all, &token).await?,
             UserAction::Disable {
                 username,
                 token: TokenArg { token },
@@ -5999,12 +6004,11 @@ async fn user_permissions(client: &reqwest::Client, base: &str, username: &str, 
     get_item(client, url, token, rbac_error_message).await
 }
 
-/// `user watchers`: the grants onto the user (`GET /admin/access-grants?target=`), those in force unless `all`.
-async fn user_watchers(client: &reqwest::Client, base: &str, limit: Option<u32>, username: String, all: bool, token: &str) -> anyhow::Result<()> {
-    let active = (!all).then(|| "true".to_string());
-    let url = with_query(admin_url(base, &["access-grants"])?, &[("target", &Some(username)), ("active", &active)]);
-    println!("{}", render_manifest_json(&list_all(client, url, token, limit, rbac_error_message).await?));
-    Ok(())
+/// `user watchers`: the report `GET /admin/users/:username/watchers` (delegates and operators), grants in force unless `all`.
+async fn user_watchers(client: &reqwest::Client, base: &str, username: &str, all: bool, token: &str) -> anyhow::Result<()> {
+    let all = all.then(|| "true".to_string());
+    let url = with_query(admin_url(base, &["users", username, "watchers"])?, &[("all", &all)]);
+    get_item(client, url, token, rbac_error_message).await
 }
 
 /// The `POST /admin/authz/check` body (`channel_instance` only when given).

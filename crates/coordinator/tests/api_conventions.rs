@@ -201,6 +201,7 @@ fn session_and_users() -> Vec<R> {
             Report,
         )
         .report(),
+        r("GET", "/admin/users/:username/watchers", Root, Report).report(),
         r("POST", "/admin/authz/check", Root, Item)
             .b(r#"{"user":"alice","verb":"invoke","resource":"tool:x"}"#),
         r("POST", "/admin/users/:username/password", Root, Item)

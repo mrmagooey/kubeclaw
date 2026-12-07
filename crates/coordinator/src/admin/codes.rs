@@ -68,6 +68,11 @@ pub const CODES: &[CodeSpec] = &[
     ),
     c("invalid_request", 400, "the request is malformed"),
     c(
+        "not_supported",
+        501,
+        "the policy engine of this installation cannot answer a dry run (`POST /admin/authz/check`, effective permissions on a channel)",
+    ),
+    c(
         "internal_error",
         500,
         "server side failure; the cause is in the coordinator log",

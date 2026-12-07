@@ -255,6 +255,9 @@ const SECOND_CHECK_ROUTES: &[Route] = &[
     // `read admin:roles` in the table; the handler also needs `read admin:users` and `read admin:groups` (and the two channel reads with a channel).
     ("GET", "/admin/users/:username/effective-permissions"),
     ("POST", "/admin/authz/check"),
+    // Same reads as the effective-permissions report (the answer shows which user holds which role); the delegates part adds an optional
+    // `read admin:access_grants` whose denial is not a refusal.
+    ("GET", "/admin/users/:username/watchers"),
 ];
 
 /// Authenticated routes whose handler enforces a rule of its own.

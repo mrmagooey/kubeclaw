@@ -73,6 +73,7 @@ mod login_limiter;
 mod manifest_error;
 pub mod pagination;
 mod permissions_routes;
+mod watchers_routes;
 pub(crate) mod strict;
 pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
@@ -675,6 +676,7 @@ fn router_routes() -> AdminRoutes {
         .merge(tool_call_api::routes())
         .merge(discovery_routes::routes())
         .merge(permissions_routes::routes())
+        .merge(watchers_routes::routes())
         .merge(run_events::routes())
         .merge(activity_api::routes())
         .merge(access_grant_routes::routes())

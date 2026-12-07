@@ -129,12 +129,12 @@ pub(crate) fn grantor_holds(held: &PermissionSet, scopes: &[Scope]) -> bool {
 /// lookup per distinct creator for the whole request: `held` is the cache (`None`: the creator is disabled or erased) that every batch
 /// of [`fill`] shares; the flag itself is pure over the creator's set and the grant's scopes.
 #[derive(Default)]
-struct Qualifier {
+pub(crate) struct Qualifier {
     held: std::collections::HashMap<Uuid, Option<PermissionSet>>,
 }
 
 impl Qualifier {
-    async fn flags(
+    pub(crate) async fn flags(
         &mut self,
         state: &AdminState,
         grants: &[GrantRow],

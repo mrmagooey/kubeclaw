@@ -599,6 +599,7 @@ mod tests {
             call_sites("require_admin_grant("),
             set(&[
                 ("mod.rs", "require_admin_grant"),
+                ("permissions_routes.rs", "holds_read"),
                 ("permissions_routes.rs", "require_reads"),
                 ("registry_routes.rs", "require_roles_for_mandatory_scope"),
                 ("volume_routes.rs", "may_add_classes"),

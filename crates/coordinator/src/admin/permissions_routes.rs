@@ -10,9 +10,22 @@
 //! derive the effective grants and their sources by hand; that is exactly the access class here (the middleware checks the first, the
 //! handler the other two). With `channel_instance` the ceiling is also derivable from `read admin:channel_instances` (the instance and
 //! its `ceiling_role`) and `read admin:channels` (the type's verification, which decides the trust cap), so those two are required too.
-//! An operator holding only `admin:users` therefore learns no role contents. The decision itself is the policy engine's own
-//! (`PolicyEngine::evaluate`, the code `authorize` records), so the answer can never disagree with the real check; the dry run writes no
-//! `authz_audit` row for the subject (the operator's own gate checks are audited like every admin call) and spends no quota.
+//! An operator holding only `admin:users` therefore learns no role contents. The `delegated` section is a different source: access
+//! grants (counterpart usernames, scopes, expiry), which `GET /admin/access-grants` serves under `read admin:access_grants`. It is
+//! included only for a caller who holds that read (checked like the other handler-level reads); for any other caller the key is
+//! present and `null`, so the report never shows what the grants route would refuse.
+//!
+//! The decision itself is the policy engine's own (`PolicyEngine::evaluate`, the code `authorize` records), so the answer can never
+//! disagree with the real check; the dry run writes no `authz_audit` row for the subject (the operator's own gate checks are audited like
+//! every admin call) and spends no quota. An engine that cannot answer a dry run is `501 not_supported`.
+//!
+//! What a dry run does NOT say: both routes answer the POLICY question only. `allowed: true` does not mean the call will run; the real
+//! call can still be refused by tool availability (only foreground registry tools are offered through the API), approval gating,
+//! argument guards, quotas and caps, the API-enabled switch, and the agent-profile mode and model rules. The schedule self-resource
+//! exemption (a `schedule:<uuid>` the channel's raw ceiling names exactly is exempt from the trust cap) is modelled by
+//! `POST /admin/authz/check` (it decides the one request) but NOT by the effective-permissions report's `ceiling` and
+//! `effective_on_channel`, which list permissions and decide no request: such a grant is missing from that list although the real check
+//! allows it.
 
 #![allow(clippy::result_large_err)]
 
@@ -20,6 +33,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_policy::{AuthzRequest, Evaluation, PermissionSet, ResourceRef, Verb};
 use kubeclaw_store::authz_grants::GrantSource;
@@ -53,8 +67,33 @@ fn internal(what: &str, e: impl std::fmt::Display) -> AdminError {
     AdminError::internal()
 }
 
+/// The error of a policy dry run: `501 not_supported` for an engine that has none, otherwise a logged `500`.
+fn dry_run_error(what: &str, e: anyhow::Error) -> AdminError {
+    if kubeclaw_policy::is_unsupported(&e) {
+        return AdminError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_supported",
+            "the policy engine of this installation cannot answer a dry run",
+        );
+    }
+    internal(what, e)
+}
+
+/// Whether `principal` holds `read <resource>`, by the same audited grant check as [`require_reads`] (a denial is `false`, not an error).
+pub(crate) async fn holds_read(
+    state: &AdminState,
+    principal: PrincipalId,
+    resource: &str,
+) -> Result<bool, AdminError> {
+    match require_admin_grant(state.policy.as_ref(), principal, resource, Verb::Read).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The reads beyond the middleware's `read admin:roles`: users and groups always, the channel's two when a channel is named.
-async fn require_reads(
+pub(crate) async fn require_reads(
     state: &AdminState,
     principal: PrincipalId,
     channel: bool,
@@ -69,15 +108,15 @@ async fn require_reads(
     Ok(())
 }
 
-struct Subject {
-    id: uuid::Uuid,
-    username: String,
-    status: String,
-    integration: bool,
+pub(crate) struct Subject {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) username: String,
+    pub(crate) status: String,
+    pub(crate) integration: bool,
 }
 
 impl Subject {
-    fn reference(&self) -> Value {
+    pub(crate) fn reference(&self) -> Value {
         userref::reference(self.id, &self.username, self.integration)
     }
     fn active(&self) -> bool {
@@ -85,7 +124,7 @@ impl Subject {
     }
 }
 
-async fn subject(
+pub(crate) async fn subject(
     state: &AdminState,
     username: &str,
     field: &'static str,
@@ -118,12 +157,17 @@ async fn channel_id(state: &AdminState, id: &str) -> Result<ChannelInstanceId, A
 
 /// `{role, subject_kind, group}` of each source of one grant; `group` is `null` for a binding to the user itself.
 fn via(sources: &[&GrantSource]) -> Vec<Value> {
-    let mut v: Vec<Value> = sources
+    // Sorted first: `dedup` removes only ADJACENT duplicates, and the sources of one grant arrive ordered by (resource, verb, role, ...),
+    // so the same role reached through two groups would otherwise repeat.
+    let mut v: Vec<(&str, &str, Option<&str>)> = sources
         .iter()
-        .map(|s| json!({"role": s.role, "subject_kind": s.subject_kind, "group": s.group}))
+        .map(|s| (s.role.as_str(), s.subject_kind.as_str(), s.group.as_deref()))
         .collect();
+    v.sort();
     v.dedup();
-    v
+    v.into_iter()
+        .map(|(role, kind, group)| json!({"role": role, "subject_kind": kind, "group": group}))
+        .collect()
 }
 
 /// The sources of each `(verb, resource)` in `sources`.
@@ -193,7 +237,7 @@ async fn channel_part(
         .policy
         .channel_ceiling(&channel)
         .await
-        .map_err(|e| internal("channel ceiling", e))?;
+        .map_err(|e| dry_run_error("channel ceiling", e))?;
     let roles = kubeclaw_store::authz_grants::channel_ceiling_roles(&state.pool, &channel.0)
         .await
         .map_err(|e| internal("ceiling roles", e))?;
@@ -242,9 +286,15 @@ pub(crate) async fn effective_route(
         (Vec::new(), PermissionSet::default(), Vec::new())
     };
     let (ceiling, on_channel) = channel_part(&state, &grants, channel).await?;
-    let delegated = crate::delegation::of_user(&state.pool, user.id)
-        .await
-        .map_err(|e| internal("delegated grants", e))?;
+    // Access grants are served to `read admin:access_grants` only (`GET /admin/access-grants`): without it the key is `null`.
+    let delegated = if holds_read(&state, principal, "admin:access_grants").await? {
+        let of_user = crate::delegation::of_user(&state.pool, user.id)
+            .await
+            .map_err(|e| internal("delegated grants", e))?;
+        delegated_view(&of_user)
+    } else {
+        Value::Null
+    };
     let (count, approvals_count, tool_scoped_count) =
         kubeclaw_store::api_key::usable_counts(&state.pool, user.id)
             .await
@@ -254,7 +304,7 @@ pub(crate) async fn effective_route(
         "status": user.status,
         "permissions": permission_entries(&views, &sources),
         "is_operator": is_operator(&views),
-        "delegated": delegated_view(&delegated),
+        "delegated": delegated,
         "api_keys": {"count": count, "approvals_count": approvals_count, "tool_scoped_count": tool_scoped_count},
         "ceiling": ceiling,
         "effective_on_channel": on_channel,
@@ -317,7 +367,8 @@ fn check_view(
 /// `POST /admin/authz/check` `{user, verb, resource, channel_instance?}`: a dry run. `200` with the engine's own decision for that request
 /// (`PolicyEngine::evaluate`, the computation `authorize` records): `allowed`, `reason` (`allowed`, `user_inactive`, `no_grant`,
 /// `ceiling_denied`, `cap_denied`), `matched` (the user's own or group grant that covers the request, with its sources; `null` when none),
-/// `ceiling` (`null` without a channel) and `user_status`. Writes no `authz_audit` row and spends no quota.
+/// `ceiling` (`null` without a channel) and `user_status`. Writes no `authz_audit` row and spends no quota. It answers the POLICY
+/// question only: `allowed: true` does not mean the call will run (see the module header).
 pub(crate) async fn check_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
@@ -350,7 +401,7 @@ pub(crate) async fn check_route(
             agent_run: None,
         })
         .await
-        .map_err(|e| internal("authorization dry run", e))?;
+        .map_err(|e| dry_run_error("authorization dry run", e))?;
     let sources = kubeclaw_store::authz_grants::user_and_group_grant_sources(
         &state.pool,
         &user.id.to_string(),
