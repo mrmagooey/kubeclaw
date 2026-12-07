@@ -20,6 +20,9 @@ pub enum RegistrationMode {
 }
 
 impl RegistrationMode {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Open, Self::Closed, Self::Approval];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
@@ -398,5 +401,25 @@ mod tests {
         // duplicates collapse BEFORE the bound: 100 copies of one group are one entry
         let dup = vec!["same"; 100];
         assert!(n("open", &dup, &[], 10).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_registrationmode {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `RegistrationMode::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: RegistrationMode) -> usize {
+        match v {
+            RegistrationMode::Open => 0,
+            RegistrationMode::Closed => 1,
+            RegistrationMode::Approval => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = RegistrationMode::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
     }
 }

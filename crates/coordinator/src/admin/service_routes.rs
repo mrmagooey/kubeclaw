@@ -491,7 +491,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .paged()
             .query("user", string(), "Only services owned by this user (username); excludes `operator`.")
             .query("operator", boolean(), "Only operator services (no owner); excludes `user`.")
-            .query("status", enum_of(&["pending", "active", "rejected", "disabled", "deleting"]), "Only services in this status.")
+            .query("status", enum_of(&super::openapi::enums::service_statuses()), "Only services in this status.")
             .ok(200, page(r("Service")))
             .errors(&["conflicting_parameters"]),
         doc("POST", "/admin/services", "Create an operator service, active at once.", "services")

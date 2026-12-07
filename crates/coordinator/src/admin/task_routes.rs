@@ -227,7 +227,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("GET", "/admin/tasks", "List every user's background tasks, newest first (a direct tool call's task withholds description and result).", "tasks")
             .paged()
             .query("user", string(), "Only tasks of this user (username).")
-            .query("status", enum_of(&["running", "completed", "failed", "cancelled", "timed_out"]), "Only tasks in this status.")
+            .query("status", enum_of(&super::openapi::enums::task_statuses()), "Only tasks in this status.")
             .ok(200, page(item())),
         doc("GET", "/admin/tasks/:id", "One task.", "tasks").ok(200, full()),
         doc("POST", "/admin/tasks/:id/cancel", "Cancel a task (200 with the task as it is now; a finished task is unchanged).", "tasks").ok(200, full()),

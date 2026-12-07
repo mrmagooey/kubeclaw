@@ -424,7 +424,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     let check = obj_opt(
         vec![
             ("user", string()),
-            ("verb", enum_of(&["invoke", "read", "admin"])),
+            ("verb", enum_of(&super::openapi::enums::verbs())),
             ("resource", string()),
         ],
         vec![("channel_instance", nullable(string()))],

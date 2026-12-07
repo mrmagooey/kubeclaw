@@ -394,6 +394,9 @@ macro_rules! wire_enum {
         }
 
         impl $name {
+            /// Every variant, generated from the same list as the enum (it cannot drift).
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
+
             pub fn as_str(self) -> &'static str {
                 match self { $($name::$variant => $s),+ }
             }

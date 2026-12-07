@@ -56,7 +56,7 @@ pub enum ResetReason {
 }
 
 impl ResetReason {
-    #[cfg(test)]
+    /// Every reason; the `reset` frame schema of the OpenAPI document is built from it.
     pub const ALL: [ResetReason; 4] = [
         ResetReason::Lagged,
         ResetReason::UnknownId,
@@ -929,5 +929,26 @@ mod tests {
             (429, "too_many_streams")
         );
         assert_eq!(e.retry_after_secs, Some(STREAM_RETRY_AFTER_SECS));
+    }
+}
+
+#[cfg(test)]
+mod all_lists_resetreason {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `ResetReason::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: ResetReason) -> usize {
+        match v {
+            ResetReason::Lagged => 0,
+            ResetReason::UnknownId => 1,
+            ResetReason::Expired => 2,
+            ResetReason::Restart => 3,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = ResetReason::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..4).collect::<Vec<_>>());
     }
 }

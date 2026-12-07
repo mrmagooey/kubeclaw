@@ -682,13 +682,12 @@ async fn events_route(
 
 /// The declarations of these routes (the delegate's view of an approval).
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
-    use super::openapi::components::APPROVAL_STATUSES;
     use super::openapi::doc;
     use super::openapi::schema::*;
     vec![
         doc("GET", "/v1/delegated/approvals", "The granted users' approvals (`approvals_read`); a delegate who may decide sees the arguments of a pending one.", "delegated")
             .query("user", string(), "Only this granted user.")
-            .query("status", enum_of(APPROVAL_STATUSES), "Only approvals in this state.")
+            .query("status", enum_of(&super::openapi::enums::approval_statuses()), "Only approvals in this state.")
             .paged()
             .ok(200, page(r("DelegatedApproval")))
             .errors(&["session_required"]),

@@ -396,7 +396,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ("max_output_tokens", nullable(integer())),
             ("timeout_secs", integer()),
             ("default_deadline_secs", integer()),
-            ("modes", enum_of(&["foreground", "background", "both"])),
+            ("modes", enum_of(&super::openapi::enums::agent_modes())),
             ("thinking_budget_tokens", nullable(integer())),
         ],
     );

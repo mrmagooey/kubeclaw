@@ -8,42 +8,12 @@ use serde_json::{json, Map, Value};
 
 use super::schema::*;
 
-pub const APPROVAL_STATUSES: &[&str] = &["pending", "approved", "denied", "expired", "cancelled"];
-pub const RESOLUTIONS: &[&str] = &[
-    "channel",
-    "api",
-    "admin",
-    "delegate",
-    "timeout",
-    "turn_cancelled",
-    "record_failed",
-    "coordinator_restart",
-];
-pub const RUN_STATUSES: &[&str] = &[
-    "pending",
-    "running",
-    "waiting",
-    "completed",
-    "max_iterations",
-    "context_exhausted",
-    "timed_out",
-    "cancelled",
-    "failed",
-];
-pub const SCOPES: &[&str] = &[
-    "approvals_read",
-    "approvals_decide",
-    "activity",
-    "runs_read",
-    "usage_read",
-    "audit_read",
-];
 
 /// The payload of a `reset` frame.
 pub fn reset_payload() -> Value {
     obj(vec![(
         "reason",
-        enum_of(&["lagged", "unknown_id", "expired", "restart"]),
+        enum_of(&super::enums::reset_reasons()),
     )])
 }
 
@@ -286,7 +256,7 @@ fn audit_row() -> Value {
         ("id", integer()),
         ("user", nullable(r("UserRef"))),
         ("resource", string()),
-        ("verb", enum_of(&["invoke", "read", "admin"])),
+        ("verb", enum_of(&super::enums::verbs())),
         ("verdict", enum_of(&["allow", "deny"])),
         ("reason", string()),
         ("turn_id", nullable(string())),
@@ -330,7 +300,7 @@ fn activity_turn() -> Value {
         ("id", string()),
         (
             "kind",
-            enum_of(&["inbound", "scheduled", "task_result", "agent_run"]),
+            enum_of(&super::enums::entry_kinds()),
         ),
         ("parent_turn_id", nullable(string())),
         ("run", nullable(r("ActivityRun"))),
@@ -339,7 +309,7 @@ fn activity_turn() -> Value {
         ("conversation_ref", string()),
         (
             "conversation_kind",
-            enum_of(&["direct", "group", "unknown"]),
+            enum_of(&super::enums::conversation_kinds()),
         ),
         ("user", r("UserRef")),
         ("model", string()),
@@ -364,7 +334,7 @@ fn activity_turn() -> Value {
         ("open_tools", integer()),
         ("pending_approvals", integer()),
         ("dropped", integer()),
-        ("level", enum_of(&["status", "detail"])),
+        ("level", enum_of(&super::enums::levels())),
     ])
 }
 
@@ -447,9 +417,9 @@ fn activity_event() -> Value {
                 ("code", nullable(string())),
                 (
                     "refused_by",
-                    nullable(enum_of(&["guard", "policy", "approval"])),
+                    nullable(enum_of(&super::enums::refused_by())),
                 ),
-                ("filtered", enum_of(&["none", "redacted", "withheld"])),
+                ("filtered", enum_of(&super::enums::filtered())),
             ],
             vec![("result_text", string()), ("result_truncated", boolean())],
         ),
@@ -509,7 +479,7 @@ fn activity_event() -> Value {
                 ("task_id", uuid()),
                 (
                     "status",
-                    enum_of(&["running", "completed", "failed", "cancelled", "timed_out"]),
+                    enum_of(&super::enums::task_statuses()),
                 ),
             ],
             vec![],
@@ -560,8 +530,8 @@ fn build_schemas() -> Map<String, Value> {
     });
     put("UserRef", user_ref());
     put("ApiKeyLabel", api_key_label());
-    put("ApprovalStatus", enum_of(APPROVAL_STATUSES));
-    put("ApprovalResolution", enum_of(RESOLUTIONS));
+    put("ApprovalStatus", enum_of(&super::enums::approval_statuses()));
+    put("ApprovalResolution", enum_of(&super::enums::resolutions()));
     put("ApprovalSource", approval_source());
     put("ApprovalReason", approval_reason());
     put("ApprovalAgentRun", agent_run_label());
@@ -575,7 +545,7 @@ fn build_schemas() -> Map<String, Value> {
         without(&obj(approval_props()), &["arguments_sha256"]),
     );
     put("DelegatedApproval", delegated_approval());
-    put("RunStatus", enum_of(RUN_STATUSES));
+    put("RunStatus", enum_of(&super::enums::run_statuses()));
     put("AgentRunItem", agent_run_item());
     let full = extend(
         &agent_run_item(),
@@ -609,13 +579,13 @@ fn build_schemas() -> Map<String, Value> {
         "Permission",
         obj(vec![
             ("resource", string()),
-            ("verb", enum_of(&["invoke", "read", "admin"])),
+            ("verb", enum_of(&super::enums::verbs())),
         ]),
     );
     put("SessionCredential", session_credential());
     put("Features", features());
     put("Session", session());
-    put("Scope", enum_of(SCOPES));
+    put("Scope", enum_of(&super::enums::scopes()));
     put("ApiKey", api_key());
     put("ApiKeyCreated", api_key_created());
     put("AccessGrant", access_grant());

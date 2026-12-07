@@ -32,6 +32,9 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Pending, Self::Running, Self::Waiting, Self::Completed, Self::MaxIterations, Self::ContextExhausted, Self::TimedOut, Self::Cancelled, Self::Failed];
+
     pub fn as_str(self) -> &'static str {
         match self {
             RunStatus::Pending => "pending",
@@ -95,6 +98,9 @@ pub enum StartedBy {
 }
 
 impl StartedBy {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Model, Self::Capability, Self::Api];
+
     pub fn as_str(self) -> &'static str {
         match self {
             StartedBy::Model => "model",
@@ -1403,5 +1409,51 @@ mod terminal_tests {
             assert_eq!(TERMINAL_STATUSES.contains(&s), terminal, "{s}");
         }
         assert_eq!(TERMINAL_STATUSES.len(), all.iter().filter(|s| RunStatus::parse(s).unwrap().is_terminal()).count());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_runstatus {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `RunStatus::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: RunStatus) -> usize {
+        match v {
+            RunStatus::Pending => 0,
+            RunStatus::Running => 1,
+            RunStatus::Waiting => 2,
+            RunStatus::Completed => 3,
+            RunStatus::MaxIterations => 4,
+            RunStatus::ContextExhausted => 5,
+            RunStatus::TimedOut => 6,
+            RunStatus::Cancelled => 7,
+            RunStatus::Failed => 8,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = RunStatus::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..9).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_startedby {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `StartedBy::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: StartedBy) -> usize {
+        match v {
+            StartedBy::Model => 0,
+            StartedBy::Capability => 1,
+            StartedBy::Api => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = StartedBy::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
     }
 }

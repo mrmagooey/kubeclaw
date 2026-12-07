@@ -38,7 +38,7 @@ fn erase_report() -> Value {
 
 fn registration() -> Value {
     obj(vec![
-        ("mode", enum_of(&["open", "closed", "approval"])),
+        ("mode", enum_of(&super::enums::registration_modes())),
         ("allowed_groups", array(string())),
         ("allowed_email_domains", array(string())),
         ("pending_max", integer()),
@@ -64,12 +64,11 @@ fn role() -> Value {
     ])
 }
 
-const SUBJECT_KINDS: &[&str] = &["user", "group", "channel_instance"];
 
 fn binding() -> Value {
     obj(vec![
         ("role", string()),
-        ("subject_kind", enum_of(SUBJECT_KINDS)),
+        ("subject_kind", enum_of(&super::enums::budget_subject_kinds())),
         ("subject", string()),
         ("user", nullable(r("UserRef"))),
     ])
@@ -93,7 +92,7 @@ fn via() -> Value {
 
 fn effective_permission() -> Value {
     obj(vec![
-        ("verb", enum_of(&["invoke", "read", "admin"])),
+        ("verb", enum_of(&super::enums::verbs())),
         ("resource", string()),
         ("via", array(r("PermissionVia"))),
     ])
@@ -150,18 +149,12 @@ fn authz_check() -> Value {
         ("allowed", boolean()),
         (
             "reason",
-            enum_of(&[
-                "allowed",
-                "user_inactive",
-                "no_grant",
-                "ceiling_denied",
-                "cap_denied",
-            ]),
+            enum_of(&super::enums::access_reasons()),
         ),
         (
             "matched",
             nullable(obj(vec![
-                ("verb", enum_of(&["invoke", "read", "admin"])),
+                ("verb", enum_of(&super::enums::verbs())),
                 ("resource", string()),
                 ("via", array(r("PermissionVia"))),
             ])),
@@ -222,7 +215,7 @@ fn agent_profile() -> Value {
         ("max_output_tokens", nullable(integer())),
         ("timeout_secs", integer()),
         ("default_deadline_secs", integer()),
-        ("modes", enum_of(&["foreground", "background", "both"])),
+        ("modes", enum_of(&super::enums::agent_modes())),
         ("thinking_budget_tokens", nullable(integer())),
         ("updated_at", ts()),
     ])
@@ -258,7 +251,7 @@ fn op_run_base(kind: &str) -> Vec<(&'static str, Value)> {
         ("parent_tool_use_id", string()),
         ("task_id", nullable(uuid())),
         ("model", nullable(string())),
-        ("started_by", enum_of(&["model", "capability", "api"])),
+        ("started_by", enum_of(&super::enums::started_by())),
         ("started_via", nullable(string())),
     ]
 }
@@ -321,11 +314,11 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("description", string()),
         (
             "status",
-            enum_of(&["running", "completed", "failed", "cancelled", "timed_out"]),
+            enum_of(&super::enums::task_statuses()),
         ),
         (
             "delivery",
-            enum_of(&["none", "pending", "delivered", "undeliverable"]),
+            enum_of(&super::enums::delivery_statuses()),
         ),
         ("delivery_attempts", integer()),
         ("delivery_reason", nullable(string())),
@@ -339,7 +332,7 @@ fn task_props() -> Vec<(&'static str, Value)> {
         ("result_preview", nullable(string())),
         (
             "result_filtered",
-            enum_of(&["none", "redacted", "withheld"]),
+            enum_of(&super::enums::filtered()),
         ),
         ("result_pruned_at", ts_or_null()),
         ("nested_calls", integer()),
@@ -423,7 +416,7 @@ fn health() -> Value {
     obj(vec![
         (
             "status",
-            enum_of(&["unknown", "healthy", "degraded", "unreachable"]),
+            enum_of(&super::enums::health_statuses()),
         ),
         ("consecutive_failures", integer()),
         ("last_ok_at", ts_or_null()),
@@ -439,13 +432,7 @@ fn tool_surface() -> Value {
         ("status", enum_of(&["admitted", "dropped"])),
         (
             "reason",
-            nullable(enum_of(&[
-                "reserved_name",
-                "invalid_name",
-                "duplicate",
-                "not_allowed",
-                "pin_mismatch",
-            ])),
+            nullable(enum_of(&super::enums::drop_reasons())),
         ),
         ("description", string()),
     ]);
@@ -482,7 +469,7 @@ fn service() -> Value {
         ("id", uuid()),
         ("name", string()),
         ("user", nullable(r("UserRef"))),
-        ("scope", enum_of(&["shared", "per_user"])),
+        ("scope", enum_of(&super::enums::service_scopes())),
         ("url", string()),
         ("host", string()),
         ("port", integer()),
@@ -492,7 +479,7 @@ fn service() -> Value {
         ("shared_secret", nullable(string())),
         (
             "status",
-            enum_of(&["pending", "active", "rejected", "disabled", "deleting"]),
+            enum_of(&super::enums::service_statuses()),
         ),
         ("origin_channel_instance", nullable(string())),
         ("origin_conversation", nullable(string())),
@@ -506,7 +493,7 @@ fn shared_secret() -> Value {
     obj(vec![
         ("kind", constant("shared")),
         ("name", string()),
-        ("mode", enum_of(&["managed", "external"])),
+        ("mode", enum_of(&super::enums::secret_modes())),
         ("external_ref", nullable(string())),
         ("version", integer()),
         ("updated_at", ts()),
@@ -540,7 +527,6 @@ fn channel_instance_body() -> Value {
     doc
 }
 
-const USAGE_SOURCES: &[&str] = &["turn", "agent", "compaction", "gateway"];
 
 /// A budget subject document: exactly one of the three keys.
 fn budget_subject() -> Value {
@@ -556,8 +542,8 @@ fn budget() -> Value {
     let amount = || one_of(vec![integer(), string()]);
     obj(vec![
         ("subject", budget_subject()),
-        ("metric", enum_of(&["tokens", "cost_usd"])),
-        ("period", enum_of(&["day", "month"])),
+        ("metric", enum_of(&super::enums::metrics())),
+        ("period", enum_of(&super::enums::periods())),
         ("limit", amount()),
         ("spent", amount()),
         ("unpriced_calls", integer()),
@@ -571,14 +557,7 @@ fn usage_admin_report() -> Value {
         ("to_date", super::components::date()),
         (
             "group_by",
-            enum_of(&[
-                "user",
-                "group",
-                "channel_instance",
-                "model",
-                "day",
-                "source",
-            ]),
+            enum_of(&super::enums::group_bys()),
         ),
         ("rows", array(r("UsageRow"))),
     ])
@@ -593,7 +572,7 @@ fn usage_call() -> Value {
         ("conversation_id", nullable(string())),
         ("turn_id", nullable(string())),
         ("agent_run_id", nullable(string())),
-        ("source", enum_of(USAGE_SOURCES)),
+        ("source", enum_of(&super::enums::usage_sources())),
         ("via", nullable(string())),
         ("model", string()),
         ("input_tokens", integer()),
@@ -616,17 +595,7 @@ fn quota_bucket() -> Value {
         ("subject", quota_subject()),
         (
             "kind",
-            enum_of(&[
-                "llm_turn",
-                "tool_invocation",
-                "schedule_create",
-                "schedule_fire",
-                "llm_call",
-                "embedding_call",
-                "task_create",
-                "attachment_fetch",
-                "agent_run",
-            ]),
+            enum_of(&super::enums::quota_kinds()),
         ),
         ("capacity", number()),
         ("refill_per_second", number()),
@@ -641,7 +610,7 @@ fn volume_class() -> Value {
             ("name", string()),
             (
                 "scope",
-                enum_of(&["deployment", "principal", "conversation"]),
+                enum_of(&kubeclaw_store::volume::SCOPES),
             ),
             ("description", string()),
         ],

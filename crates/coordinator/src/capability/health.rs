@@ -33,6 +33,9 @@ pub enum Status {
 }
 
 impl Status {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Unknown, Self::Healthy, Self::Degraded, Self::Unreachable];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Unknown => "unknown",
@@ -1020,5 +1023,26 @@ mod tests {
             serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11.000Z",
                                "last_checked_at": "2026-10-08T14:02:39.000Z", "last_error": "connect_refused"})
         );
+    }
+}
+
+#[cfg(test)]
+mod all_lists_status {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Status::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Status) -> usize {
+        match v {
+            Status::Unknown => 0,
+            Status::Healthy => 1,
+            Status::Degraded => 2,
+            Status::Unreachable => 3,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Status::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..4).collect::<Vec<_>>());
     }
 }

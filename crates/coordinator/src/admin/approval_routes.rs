@@ -171,7 +171,7 @@ fn deny_body(view: &ApprovalView, users: Result<UserRefs, AdminError>) -> Value 
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    let status = enum_of(super::openapi::components::APPROVAL_STATUSES);
+    let status = enum_of(&super::openapi::enums::approval_statuses());
     vec![
         doc("GET", "/admin/approvals", "List every user's approvals, newest first (never with arguments).", "approvals")
             .paged()

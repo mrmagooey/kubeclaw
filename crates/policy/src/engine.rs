@@ -52,6 +52,9 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Allowed, Self::UserInactive, Self::NoGrant, Self::CeilingDenied, Self::CapDenied];
+
     pub fn as_code(self) -> &'static str {
         match self {
             Outcome::Allowed => "allowed",
@@ -260,5 +263,27 @@ impl PolicyEngine for DryRun<'_> {
     }
     fn audits(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod all_lists_outcome {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Outcome::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Outcome) -> usize {
+        match v {
+            Outcome::Allowed => 0,
+            Outcome::UserInactive => 1,
+            Outcome::NoGrant => 2,
+            Outcome::CeilingDenied => 3,
+            Outcome::CapDenied => 4,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Outcome::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..5).collect::<Vec<_>>());
     }
 }

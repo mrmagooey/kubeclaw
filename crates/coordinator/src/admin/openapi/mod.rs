@@ -22,6 +22,7 @@ pub mod check;
 pub mod components;
 mod components_admin;
 mod declared;
+pub(crate) mod enums;
 pub mod schema;
 mod serve;
 

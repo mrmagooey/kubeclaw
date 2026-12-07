@@ -469,14 +469,7 @@ pub async fn report_route(
     Ok(Json(ReportResponse {
         from_date: from.to_string(),
         to_date: to.to_string(),
-        group_by: match group_by {
-            GroupBy::User => "user",
-            GroupBy::Group => "group",
-            GroupBy::ChannelInstance => "channel_instance",
-            GroupBy::Model => "model",
-            GroupBy::Day => "day",
-            GroupBy::Source => "source",
-        },
+        group_by: group_by.as_str(),
         rows: rows_response(rows),
     }))
 }
@@ -599,11 +592,11 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     };
     let put = obj(vec![
         ("subject", subject()),
-        ("metric", enum_of(&["tokens", "cost_usd"])),
-        ("period", enum_of(&["day", "month"])),
+        ("metric", enum_of(&super::openapi::enums::metrics())),
+        ("period", enum_of(&super::openapi::enums::periods())),
         ("limit", one_of(vec![integer(), string()])),
     ]);
-    let source = enum_of(&["turn", "agent", "compaction", "gateway"]);
+    let source = enum_of(&super::openapi::enums::usage_sources());
     vec![
         doc(
             "PUT",
@@ -663,14 +656,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         )
         .query(
             "group_by",
-            enum_of(&[
-                "user",
-                "group",
-                "channel_instance",
-                "model",
-                "day",
-                "source",
-            ]),
+            enum_of(&super::openapi::enums::group_bys()),
             "Grouping key (default `user`).",
         )
         .query("user", string(), "Only this user (username).")

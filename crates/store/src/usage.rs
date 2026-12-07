@@ -19,6 +19,9 @@ pub enum Source {
 }
 
 impl Source {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Turn, Self::Agent, Self::Compaction, Self::Gateway];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Turn => "turn",
@@ -130,6 +133,9 @@ pub enum Metric {
 }
 
 impl Metric {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Tokens, Self::CostUsd];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Metric::Tokens => "tokens",
@@ -152,6 +158,9 @@ pub enum Period {
 }
 
 impl Period {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Day, Self::Month];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Period::Day => "day",
@@ -191,6 +200,9 @@ pub enum SubjectKind {
 }
 
 impl SubjectKind {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::User, Self::Group, Self::ChannelInstance];
+
     pub fn as_str(self) -> &'static str {
         match self {
             SubjectKind::User => "user",
@@ -523,6 +535,20 @@ pub enum GroupBy {
 }
 
 impl GroupBy {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::User, Self::Group, Self::ChannelInstance, Self::Model, Self::Day, Self::Source];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupBy::User => "user",
+            GroupBy::Group => "group",
+            GroupBy::ChannelInstance => "channel_instance",
+            GroupBy::Model => "model",
+            GroupBy::Day => "day",
+            GroupBy::Source => "source",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "user" => GroupBy::User,
@@ -775,4 +801,106 @@ pub(crate) async fn erase_principal(
         .execute(&mut *tx)
         .await?;
     Ok(ledger + daily)
+}
+
+#[cfg(test)]
+mod all_lists_source {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Source::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Source) -> usize {
+        match v {
+            Source::Turn => 0,
+            Source::Agent => 1,
+            Source::Compaction => 2,
+            Source::Gateway => 3,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Source::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..4).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_metric {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Metric::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Metric) -> usize {
+        match v {
+            Metric::Tokens => 0,
+            Metric::CostUsd => 1,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Metric::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..2).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_period {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Period::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Period) -> usize {
+        match v {
+            Period::Day => 0,
+            Period::Month => 1,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Period::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..2).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_subjectkind {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `SubjectKind::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: SubjectKind) -> usize {
+        match v {
+            SubjectKind::User => 0,
+            SubjectKind::Group => 1,
+            SubjectKind::ChannelInstance => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = SubjectKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_groupby {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `GroupBy::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: GroupBy) -> usize {
+        match v {
+            GroupBy::User => 0,
+            GroupBy::Group => 1,
+            GroupBy::ChannelInstance => 2,
+            GroupBy::Model => 3,
+            GroupBy::Day => 4,
+            GroupBy::Source => 5,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = GroupBy::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..6).collect::<Vec<_>>());
+    }
 }

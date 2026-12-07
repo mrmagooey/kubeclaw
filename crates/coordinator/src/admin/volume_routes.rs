@@ -708,7 +708,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     const CLASS: &[&str] = &["invalid_volume", "name_mismatch", "volume_immutable", "volumes_unavailable"];
     const ORPHANS: &[&str] = &["volumes_unavailable", "kubernetes_unavailable"];
     let class_body = obj_opt(
-        vec![("name", string()), ("scope", enum_of(&["deployment", "principal", "conversation"]))],
+        vec![("name", string()), ("scope", enum_of(&kubeclaw_store::volume::SCOPES))],
         vec![
             ("size_mib", integer()),
             ("storage_class", string()),

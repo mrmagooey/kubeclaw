@@ -16,6 +16,9 @@ pub enum Level {
 }
 
 impl Level {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Status, Self::Detail];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Level::Status => "status",
@@ -274,5 +277,24 @@ mod tests {
             true,
         );
         assert_eq!(level_for(&r, &m), None, "fail closed");
+    }
+}
+
+#[cfg(test)]
+mod all_lists_level {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Level::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Level) -> usize {
+        match v {
+            Level::Status => 0,
+            Level::Detail => 1,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Level::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..2).collect::<Vec<_>>());
     }
 }

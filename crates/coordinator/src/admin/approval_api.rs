@@ -508,11 +508,10 @@ async fn events_route(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    use super::openapi::components::APPROVAL_STATUSES;
     const KEY: &[&str] = &["approvals_key_required"];
     vec![
         doc("GET", "/v1/approvals", "The caller's approvals, newest first (a session or an approvals key).", "approvals")
-            .query("status", enum_of(APPROVAL_STATUSES), "Only approvals in this state.")
+            .query("status", enum_of(&super::openapi::enums::approval_statuses()), "Only approvals in this state.")
             .paged()
             .ok(200, page(r("Approval")))
             .errors(KEY),

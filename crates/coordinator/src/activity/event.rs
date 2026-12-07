@@ -39,6 +39,9 @@ pub enum RefusedBy {
 }
 
 impl RefusedBy {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Guard, Self::Policy, Self::Approval];
+
     pub fn as_str(self) -> &'static str {
         match self {
             RefusedBy::Guard => "guard",
@@ -66,6 +69,9 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Inbound, Self::Scheduled, Self::TaskResult, Self::AgentRun];
+
     pub fn as_str(self) -> &'static str {
         match self {
             EntryKind::Inbound => "inbound",
@@ -85,6 +91,9 @@ pub enum ConversationKind {
 }
 
 impl ConversationKind {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Direct, Self::Group, Self::Unknown];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ConversationKind::Direct => "direct",
@@ -669,5 +678,66 @@ mod tests {
     fn outcome_strings_are_lowercase() {
         assert_eq!(Outcome::TimedOut.as_str(), "timed_out");
         assert_eq!(Outcome::Refused.as_str(), "refused");
+    }
+}
+
+#[cfg(test)]
+mod all_lists_refusedby {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `RefusedBy::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: RefusedBy) -> usize {
+        match v {
+            RefusedBy::Guard => 0,
+            RefusedBy::Policy => 1,
+            RefusedBy::Approval => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = RefusedBy::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_entrykind {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `EntryKind::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: EntryKind) -> usize {
+        match v {
+            EntryKind::Inbound => 0,
+            EntryKind::Scheduled => 1,
+            EntryKind::TaskResult => 2,
+            EntryKind::AgentRun => 3,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = EntryKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..4).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_conversationkind {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `ConversationKind::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: ConversationKind) -> usize {
+        match v {
+            ConversationKind::Direct => 0,
+            ConversationKind::Group => 1,
+            ConversationKind::Unknown => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = ConversationKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
     }
 }
