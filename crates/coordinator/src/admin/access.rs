@@ -608,7 +608,7 @@ mod tests {
                 ("approval_api.rs", "approver"),
                 ("activity_api.rs", "reader"),
                 ("delegated_stream.rs", "session_check"),
-                ("run_events.rs", "on_keepalive"),
+                ("run_events.rs", "credential"),
             ]),
             "update this list AND HANDLER_ENFORCED in tests/admin_access_table.rs"
         );
