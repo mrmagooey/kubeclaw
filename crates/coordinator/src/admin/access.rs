@@ -462,6 +462,8 @@ mod tests {
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
+            ("mod.rs", ".merge(discovery_routes::routes())", 1),
+            ("mod.rs", ".merge(permissions_routes::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(access_grant_routes::routes())", 1),
             ("mod.rs", ".merge(delegated_api::routes())", 1),
@@ -597,6 +599,7 @@ mod tests {
             call_sites("require_admin_grant("),
             set(&[
                 ("mod.rs", "require_admin_grant"),
+                ("permissions_routes.rs", "require_reads"),
                 ("registry_routes.rs", "require_roles_for_mandatory_scope"),
                 ("volume_routes.rs", "may_add_classes"),
             ]),
