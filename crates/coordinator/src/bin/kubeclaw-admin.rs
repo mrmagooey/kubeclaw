@@ -4410,16 +4410,8 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
             }
-            UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => {
-                let url = with_query(admin_url(&cli.url, &["users", &username, "effective-permissions"])?, &[("channel_instance", &channel_instance)]);
-                get_item(&client, url, &token, rbac_error_message).await?;
-            }
-            UserAction::Watchers { username, all, token: TokenArg { token } } => {
-                let active = (!all).then(|| "true".to_string());
-                let url = with_query(admin_url(&cli.url, &["access-grants"])?, &[("target", &Some(username)), ("active", &active)]);
-                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
-                println!("{}", render_manifest_json(&all));
-            }
+            UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => user_permissions(&client, &cli.url, &username, channel_instance, &token).await?,
+            UserAction::Watchers { username, all, token: TokenArg { token } } => user_watchers(&client, &cli.url, cli.limit, username, all, &token).await?,
             UserAction::Disable {
                 username,
                 token: TokenArg { token },
@@ -4935,24 +4927,9 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Run(RunArgs { action }) => run_command(&client, &cli.url, cli.limit, action).await?,
         Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &cli.url, cli.limit, action).await?,
-        Command::Tools(ToolsArgs { action: ToolsAction::Mine { name, token: TokenArg { token } } }) => {
-            let url = with_query(v1_url(&cli.url, &["tools"])?, &[("name", &name)]);
-            println!("{}", render_manifest_json(&list_all(&client, url, &token, cli.limit, rbac_error_message).await?));
-        }
-        Command::AgentProfiles(AgentProfilesArgs { action: AgentProfilesAction::Mine(TokenArg { token }) }) => {
-            let url = v1_url(&cli.url, &["agent-profiles"])?;
-            println!("{}", render_manifest_json(&list_all(&client, url, &token, cli.limit, rbac_error_message).await?));
-        }
-        Command::Authz(AuthzArgs { action: AuthzAction::Check { user, verb, resource, channel_instance, token: TokenArg { token } } }) => {
-            let body = authz_check_body(&user, &verb, &resource, channel_instance.as_deref());
-            let resp = client.post(admin_url(&cli.url, &["authz", "check"])?).bearer_auth(&token).json(&body).send().await?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                anyhow::bail!(rbac_error_message(status, &text));
-            }
-            println!("{}", render_manifest_json(&serde_json::from_str(&text)?));
-        }
+        Command::Tools(ToolsArgs { action }) => tools_command(&client, &cli.url, cli.limit, action).await?,
+        Command::AgentProfiles(AgentProfilesArgs { action }) => agent_profiles_command(&client, &cli.url, cli.limit, action).await?,
+        Command::Authz(AuthzArgs { action }) => authz_command(&client, &cli.url, action).await?,
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -5983,6 +5960,50 @@ async fn run() -> anyhow::Result<()> {
         },
     }
 
+    Ok(())
+}
+
+/// `tools mine`: every page of `GET /v1/tools`.
+async fn tools_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: ToolsAction) -> anyhow::Result<()> {
+    let ToolsAction::Mine { name, token: TokenArg { token } } = action;
+    let url = with_query(v1_url(base, &["tools"])?, &[("name", &name)]);
+    println!("{}", render_manifest_json(&list_all(client, url, &token, limit, rbac_error_message).await?));
+    Ok(())
+}
+
+/// `agent-profiles mine`: every page of `GET /v1/agent-profiles`.
+async fn agent_profiles_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: AgentProfilesAction) -> anyhow::Result<()> {
+    let AgentProfilesAction::Mine(TokenArg { token }) = action;
+    let url = v1_url(base, &["agent-profiles"])?;
+    println!("{}", render_manifest_json(&list_all(client, url, &token, limit, rbac_error_message).await?));
+    Ok(())
+}
+
+/// `authz check`: `POST /admin/authz/check`; prints the answer.
+async fn authz_command(client: &reqwest::Client, base: &str, action: AuthzAction) -> anyhow::Result<()> {
+    let AuthzAction::Check { user, verb, resource, channel_instance, token: TokenArg { token } } = action;
+    let body = authz_check_body(&user, &verb, &resource, channel_instance.as_deref());
+    let resp = client.post(admin_url(base, &["authz", "check"])?).bearer_auth(&token).json(&body).send().await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &text));
+    }
+    println!("{}", render_manifest_json(&serde_json::from_str(&text)?));
+    Ok(())
+}
+
+/// `user permissions`: `GET /admin/users/:username/effective-permissions`.
+async fn user_permissions(client: &reqwest::Client, base: &str, username: &str, channel_instance: Option<String>, token: &str) -> anyhow::Result<()> {
+    let url = with_query(admin_url(base, &["users", username, "effective-permissions"])?, &[("channel_instance", &channel_instance)]);
+    get_item(client, url, token, rbac_error_message).await
+}
+
+/// `user watchers`: the grants onto the user (`GET /admin/access-grants?target=`), those in force unless `all`.
+async fn user_watchers(client: &reqwest::Client, base: &str, limit: Option<u32>, username: String, all: bool, token: &str) -> anyhow::Result<()> {
+    let active = (!all).then(|| "true".to_string());
+    let url = with_query(admin_url(base, &["access-grants"])?, &[("target", &Some(username)), ("active", &active)]);
+    println!("{}", render_manifest_json(&list_all(client, url, token, limit, rbac_error_message).await?));
     Ok(())
 }
 
