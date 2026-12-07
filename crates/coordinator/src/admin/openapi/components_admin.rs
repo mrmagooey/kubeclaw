@@ -1,5 +1,6 @@
 //! The component schemas of the operator (`/admin/*`) API: objects shared by several routes, written once.
 
+use kubeclaw_proto::SchemaKind;
 use serde_json::Value;
 
 use super::schema::*;
@@ -364,6 +365,118 @@ fn schedule() -> Value {
     ])
 }
 
+/// A registry manifest document: the published JSON Schema of its kind (`crates/proto/schemas/`), as is, without its `$schema` and
+/// `title` (they belong to the file, not to a component). Its own open maps stay open.
+fn manifest(kind: SchemaKind) -> Value {
+    let mut doc = kubeclaw_proto::manifest_document(kind).unwrap_or_default();
+    if let Some(m) = doc.as_object_mut() {
+        m.remove("$schema");
+        m.remove("title");
+    }
+    doc
+}
+
+/// The shape a stored manifest is SERVED in: the published schema's structure (keys, types, enums, closed objects) without its value
+/// limits (`pattern`, lengths, bounds, item counts). A manifest stored under an older, looser rule still loads and lists (the write
+/// refuses it only when it is put again), so a read must not be held to the limits of today's write.
+fn read_manifest(kind: SchemaKind) -> Value {
+    fn relax(v: &mut Value) {
+        const LIMITS: &[&str] = &[
+            "pattern",
+            "minLength",
+            "maxLength",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "minItems",
+            "maxItems",
+            "uniqueItems",
+            "minProperties",
+            "maxProperties",
+            "multipleOf",
+            "format",
+        ];
+        match v {
+            Value::Object(m) => {
+                for k in LIMITS {
+                    m.remove(*k);
+                }
+                m.values_mut().for_each(relax);
+            }
+            Value::Array(a) => a.iter_mut().for_each(relax),
+            _ => {}
+        }
+    }
+    let mut doc = manifest(kind);
+    relax(&mut doc);
+    doc
+}
+
+/// `base` with `optional` keys that a response may add to the document (`warnings`).
+fn with_optional(mut base: Value, key: &str, schema: Value) -> Value {
+    base["properties"][key] = schema;
+    base
+}
+
+fn health() -> Value {
+    obj(vec![
+        (
+            "status",
+            enum_of(&["unknown", "healthy", "degraded", "unreachable"]),
+        ),
+        ("consecutive_failures", integer()),
+        ("last_ok_at", ts_or_null()),
+        ("last_checked_at", ts_or_null()),
+        ("last_error", nullable(string())),
+    ])
+}
+
+fn tool_surface() -> Value {
+    let entry = obj(vec![
+        ("name", string()),
+        ("sha256", string()),
+        ("status", enum_of(&["admitted", "dropped"])),
+        (
+            "reason",
+            nullable(enum_of(&[
+                "reserved_name",
+                "invalid_name",
+                "duplicate",
+                "not_allowed",
+                "pin_mismatch",
+            ])),
+        ),
+        ("description", string()),
+    ]);
+    obj(vec![
+        ("checked_at", ts_or_null()),
+        ("changed_at", ts_or_null()),
+        ("partial", boolean()),
+        ("tools", array(entry)),
+    ])
+}
+
+fn tool_output_rule() -> Value {
+    obj(vec![
+        ("name", string()),
+        (
+            "matcher",
+            obj(vec![
+                ("kind", enum_of(&["literal", "regex"])),
+                ("value", string()),
+            ]),
+        ),
+        ("action", enum_of(&["redact", "withhold"])),
+        ("tools", array(string())),
+        ("label", nullable(string())),
+        ("rich", enum_of(&["keep", "drop"])),
+        ("enabled", boolean()),
+        ("created_at", ts()),
+        ("updated_at", ts()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -421,6 +534,68 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
             ]),
         ),
         ("Schedule", schedule()),
+        ("ToolManifest", manifest(SchemaKind::ManifestTool)),
+        ("Tool", read_manifest(SchemaKind::ManifestTool)),
+        (
+            "ToolPut",
+            with_optional(
+                read_manifest(SchemaKind::ManifestTool),
+                "warnings",
+                array(string()),
+            ),
+        ),
+        ("SandboxManifest", manifest(SchemaKind::ManifestSandbox)),
+        ("Sandbox", read_manifest(SchemaKind::ManifestSandbox)),
+        (
+            "SandboxPut",
+            extend(
+                &read_manifest(SchemaKind::ManifestSandbox),
+                vec![("warnings", array(string()))],
+            ),
+        ),
+        (
+            "CapabilityManifest",
+            manifest(SchemaKind::ManifestCapability),
+        ),
+        (
+            "Capability",
+            extend(
+                &read_manifest(SchemaKind::ManifestCapability),
+                vec![("health", r("CapabilityHealth"))],
+            ),
+        ),
+        (
+            "CapabilityPut",
+            with_optional(
+                extend(
+                    &read_manifest(SchemaKind::ManifestCapability),
+                    vec![("health", r("CapabilityHealth"))],
+                ),
+                "warnings",
+                array(string()),
+            ),
+        ),
+        ("CapabilityHealth", health()),
+        ("CapabilityToolSurface", tool_surface()),
+        ("ChannelManifest", manifest(SchemaKind::ManifestChannel)),
+        ("Channel", read_manifest(SchemaKind::ManifestChannel)),
+        (
+            "ChannelPut",
+            with_optional(
+                read_manifest(SchemaKind::ManifestChannel),
+                "warnings",
+                array(string()),
+            ),
+        ),
+        ("ToolOutputRule", tool_output_rule()),
+        (
+            "ToolOutputRuleRead",
+            extend(&tool_output_rule(), vec![("hits", integer())]),
+        ),
+        (
+            "ToolOutputRulePut",
+            extend(&tool_output_rule(), vec![("warnings", array(string()))]),
+        ),
         ("Group", group()),
         (
             "GroupMember",

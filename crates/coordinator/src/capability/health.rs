@@ -208,7 +208,7 @@ impl Entry {
 }
 
 /// What the admin API serves (spec section 12). Built from the TABLE row; `unknown()` is the shape of a capability with no
-/// row. Timestamps are RFC 3339 UTC with seconds.
+/// row. Timestamps are RFC 3339 UTC with milliseconds (convention 9).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HealthView {
     pub status: String,
@@ -219,7 +219,7 @@ pub struct HealthView {
 }
 
 fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::admin::timefmt::rfc3339(t)
 }
 
 impl HealthView {

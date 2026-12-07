@@ -1402,3 +1402,52 @@ mod put_response_tests {
         );
     }
 }
+
+/// The declarations of the tool, capability and channel type routes (the manifests are the published documents of
+/// `crates/proto/schemas/`).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const TOOL: &[&str] = &["invalid_manifest", "invalid_name", "name_mismatch", "invalid_volume", "escalation_refused"];
+    const CAPABILITY: &[&str] = &[
+        "invalid_manifest",
+        "invalid_name",
+        "name_mismatch",
+        "escalation_refused",
+        "mandatory_guard_user_credentials",
+        "workload_taken",
+        "unknown_workload",
+    ];
+    vec![
+        doc("GET", "/admin/registry/tools", "List tool manifests, ordered by name.", "registry").paged().ok(200, page(r("Tool"))),
+        doc("PUT", "/admin/registry/tools/:name", "Create or replace a tool manifest (201 created, 200 replaced; `warnings` rides along when there are any).", "registry")
+            .body(r("ToolManifest"))
+            .ok(201, r("ToolPut"))
+            .ok(200, r("ToolPut"))
+            .errors(TOOL),
+        doc("GET", "/admin/registry/tools/:name", "One tool manifest.", "registry").ok(200, r("Tool")),
+        doc("DELETE", "/admin/registry/tools/:name", "Delete a tool manifest (repeatable).", "registry").no_content(204),
+        doc("GET", "/admin/registry/capabilities", "List capability manifests with their health, ordered by name.", "registry")
+            .paged()
+            .ok(200, page(r("Capability"))),
+        doc("PUT", "/admin/registry/capabilities/:name", "Create or replace a capability manifest (201 created, 200 replaced; `warnings` rides along when there are any).", "registry")
+            .body(r("CapabilityManifest"))
+            .ok(201, r("CapabilityPut"))
+            .ok(200, r("CapabilityPut"))
+            .errors(CAPABILITY),
+        doc("GET", "/admin/registry/capabilities/:name", "One capability manifest with its health.", "registry").ok(200, r("Capability")),
+        doc("DELETE", "/admin/registry/capabilities/:name", "Delete a capability manifest (repeatable).", "registry")
+            .no_content(204)
+            .errors(&["escalation_refused"]),
+        doc("GET", "/admin/registry/channels", "List channel type manifests, ordered by type.", "registry").paged().ok(200, page(r("Channel"))),
+        doc("PUT", "/admin/registry/channels/:name", "Create or replace a channel type manifest (201 created, 200 replaced).", "registry")
+            .body(r("ChannelManifest"))
+            .ok(201, r("ChannelPut"))
+            .ok(200, r("ChannelPut"))
+            .errors(&["invalid_manifest", "invalid_name", "name_mismatch", "reserved_channel"]),
+        doc("GET", "/admin/registry/channels/:name", "One channel type manifest.", "registry").ok(200, r("Channel")),
+        doc("DELETE", "/admin/registry/channels/:name", "Delete a channel type manifest (repeatable; refused while an instance exists).", "registry")
+            .no_content(204)
+            .errors(&["in_use", "reserved_channel"]),
+    ]
+}

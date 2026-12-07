@@ -597,3 +597,19 @@ mod tests {
         }
     }
 }
+
+/// The declarations of these routes (the manifest is the published document of `crates/proto/schemas/manifest-sandbox.schema.json`).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/admin/sandboxes", "List sandboxes, ordered by name.", "sandboxes").paged().ok(200, page(r("Sandbox"))),
+        doc("PUT", "/admin/sandboxes/:name", "Create or replace a sandbox (201 created, 200 replaced; `warnings` always present).", "sandboxes")
+            .body(r("SandboxManifest"))
+            .ok(201, r("SandboxPut"))
+            .ok(200, r("SandboxPut"))
+            .errors(&["invalid_sandbox", "name_mismatch", "invalid_volume", "escalation_refused"]),
+        doc("GET", "/admin/sandboxes/:name", "One sandbox.", "sandboxes").ok(200, r("Sandbox")),
+        doc("DELETE", "/admin/sandboxes/:name", "Delete a sandbox (repeatable).", "sandboxes").no_content(204),
+    ]
+}

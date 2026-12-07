@@ -1099,7 +1099,7 @@ Grant `admin:channels`, admin. `204` (repeatable); `409 in_use` while an instanc
 
 ## Sandboxes
 
-Exec sandboxes the model may run commands in through `kubeclaw/sandbox_exec` (spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; field reference and guard rules in the [tool author guide](tool-author-guide.md#14-sandboxes-model-written-commands)). Grant `admin:sandboxes`: read for `GET`, admin for `PUT` and `DELETE`. This grant is separate from `invoke sandbox:<name>`, which lets a user's turns call a sandbox; neither implies the other. A sandbox is stored as `{name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, created_at, updated_at}` with every default made explicit.
+Exec sandboxes the model may run commands in through `kubeclaw/sandbox_exec` (spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; field reference and guard rules in the [tool author guide](tool-author-guide.md#14-sandboxes-model-written-commands)). Grant `admin:sandboxes`: read for `GET`, admin for `PUT` and `DELETE`. This grant is separate from `invoke sandbox:<name>`, which lets a user's turns call a sandbox; neither implies the other. A sandbox is stored as `{name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes}` (the manifest document; `runtime_class`, `warm`, `run_as` and `volumes` are absent when not set) with every default made explicit. It carries no timestamps.
 
 ### GET /admin/sandboxes
 

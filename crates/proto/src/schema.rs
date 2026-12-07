@@ -139,6 +139,22 @@ static HOOK_ON_TASK_COMPLETE_ARGS: Lazy<jsonschema::Validator> =
 static HOOK_RESULT: Lazy<jsonschema::Validator> = compiled!("hook-result.schema.json");
 static EGRESS_PROFILES: Lazy<jsonschema::Validator> = compiled!("egress-profiles.schema.json");
 
+/// The published JSON Schema document of a manifest kind (the file under `schemas/`), for the machine-readable API reference.
+/// `None` for the kinds that are not manifests.
+pub fn manifest_document(kind: SchemaKind) -> Option<Value> {
+    let text = match kind {
+        SchemaKind::ManifestTool => include_str!("../schemas/manifest-tool.schema.json"),
+        SchemaKind::ManifestSandbox => include_str!("../schemas/manifest-sandbox.schema.json"),
+        SchemaKind::ManifestCapability => include_str!("../schemas/manifest-capability.schema.json"),
+        SchemaKind::ManifestChannel => include_str!("../schemas/manifest-channel.schema.json"),
+        SchemaKind::ManifestChannelInstance => {
+            include_str!("../schemas/manifest-channel-instance.schema.json")
+        }
+        _ => return None,
+    };
+    serde_json::from_str(text).ok()
+}
+
 fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
     match kind {
         SchemaKind::ToolInvocation => &TOOL_INVOCATION,
