@@ -206,3 +206,71 @@ fn usage_range(
 ) -> Result<(chrono::NaiveDate, chrono::NaiveDate), AdminError> {
     report_range_named(from.as_deref(), to.as_deref(), ("from_date", "to_date"))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const RANGE: &[&str] = &["invalid_date", "invalid_range", "range_too_long"];
+    let from = (
+        "from_date",
+        string(),
+        "First UTC day, `YYYY-MM-DD` (default: the first of this month).",
+    );
+    let to = (
+        "to_date",
+        string(),
+        "Last UTC day, inclusive (default: today).",
+    );
+    let target = obj(vec![
+        ("user", r("UserRef")),
+        ("grant_id", uuid()),
+        ("scopes", array(r("Scope"))),
+        ("expires_at", ts_or_null()),
+    ]);
+    vec![
+        doc(
+            "GET",
+            "/v1/access-grants",
+            "The grants under which others may see the caller's data (the caller is the target).",
+            "delegated",
+        )
+        .paged()
+        .ok(200, page(r("AccessGrantTargetView"))),
+        doc(
+            "GET",
+            "/v1/usage",
+            "The caller's own usage, by model and by day.",
+            "usage",
+        )
+        .query(from.0, from.1.clone(), from.2)
+        .query(to.0, to.1.clone(), to.2)
+        .ok(200, r("UsageReport"))
+        .errors(RANGE),
+        doc(
+            "GET",
+            "/v1/delegated/users",
+            "The users the caller holds an active access grant on.",
+            "delegated",
+        )
+        .paged()
+        .ok(200, page(target))
+        .errors(&["session_required"]),
+        doc(
+            "GET",
+            "/v1/delegated/usage",
+            "A granted user's usage (`usage_read`).",
+            "delegated",
+        )
+        .query_required("user", string(), "The username of the target.")
+        .query(from.0, from.1, from.2)
+        .query(to.0, to.1, to.2)
+        .ok(200, r("UsageReport"))
+        .errors(&[
+            "session_required",
+            "invalid_date",
+            "invalid_range",
+            "range_too_long",
+        ]),
+    ]
+}

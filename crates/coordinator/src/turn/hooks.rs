@@ -37,6 +37,9 @@ pub enum HookKind {
 }
 
 impl HookKind {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::OnAttachment, Self::OnTurnPre, Self::OnTurnPost, Self::OnToolResult, Self::OnTurnReply, Self::OnToolCall];
+
     pub fn reserved_name(&self) -> &'static str {
         match self {
             HookKind::OnAttachment => "kubeclaw/on_attachment",
@@ -5227,5 +5230,28 @@ mod tests {
         let mut not_an_object = serde_json::json!("weird");
         prepend_modified_note(&mut not_an_object, "ga");
         assert_eq!(not_an_object, serde_json::json!("weird"), "never panics on a non-object result");
+    }
+}
+
+#[cfg(test)]
+mod all_lists_hookkind {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `HookKind::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: HookKind) -> usize {
+        match v {
+            HookKind::OnAttachment => 0,
+            HookKind::OnTurnPre => 1,
+            HookKind::OnTurnPost => 2,
+            HookKind::OnToolResult => 3,
+            HookKind::OnTurnReply => 4,
+            HookKind::OnToolCall => 5,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = HookKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..6).collect::<Vec<_>>());
     }
 }

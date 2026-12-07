@@ -13,6 +13,9 @@ pub enum SecretMode {
 }
 
 impl SecretMode {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Managed, Self::External];
+
     pub fn as_str(self) -> &'static str {
         match self {
             SecretMode::Managed => "managed",
@@ -273,4 +276,23 @@ pub async fn touch_user_key(
         .bind(key)
         .execute(db)
         .await
+}
+
+#[cfg(test)]
+mod all_lists_secretmode {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `SecretMode::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: SecretMode) -> usize {
+        match v {
+            SecretMode::Managed => 0,
+            SecretMode::External => 1,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = SecretMode::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..2).collect::<Vec<_>>());
+    }
 }

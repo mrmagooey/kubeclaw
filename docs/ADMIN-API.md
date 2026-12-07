@@ -6,10 +6,29 @@ The blob listener (port 9001) is documented last because it takes channel creden
 The routes are declared in one access table (`kubeclaw_coordinator::admin::route_table()`), and `crates/coordinator/tests/docs_admin_api.rs`
 reads it: every route in the table needs a heading of the exact form `### METHOD /path` on this page, every such heading must be a route in the table (or a listed route of another listener), and the section of each grant-gated route must name its `admin:<resource>` grant (or its group's intro must).
 
+**Compatibility:** from the 0.1.0 tag only `/v1/*` is stable; `/admin/*` may change between minor versions. What a client may rely on, what "additive" means and how deprecation works: [API compatibility](API-COMPATIBILITY.md). The machine-readable reference is [`openapi.json`](openapi.json) (also `GET /v1/openapi.json`).
+
 Paths use the router's own `:param` spelling. Percent-encode every path segment; a subject such as the Matrix id
 `@alice:example.org`, or one containing `/`, must be encoded.
 
 ## Conventions
+
+### The twelve conventions
+
+The API follows twelve conventions (the programme spec `docs/specs/2026-12-06-v2-api-consistency.md` section 3 is the normative text; each is pinned by a test over the route table where it can be). The sections below give the detail of each. Recorded exceptions are stated where they apply.
+
+1. **Prefixes.** `/admin/*` needs an `admin:<resource>` grant. `/v1/*` serves the caller's own data, or data delegated to the caller, and never needs an `admin:*` grant. Nothing user-facing lives outside `/v1`. Probes are the only unprefixed routes.
+2. **Paths.** Plural kebab-case nouns; a path parameter is a server-assigned id or an operator-chosen name, named after what it identifies (`:id`, `:turn_id`, `:name`, `:username`, ...); no keyword sits in a parameter position: under one prefix a position holds static segments or one parameter, never both (pinned over the route table by `no_static_path_segment_has_a_sibling_parameter_segment`). There are no recorded exceptions: `/admin/volumes/orphans` became `/admin/volume-orphans` and `POST /admin/identities/clear-relink` became `POST /admin/identity-relinks/clear` in cycle G; a volume class may be named `orphans`. Singletons and uncountable nouns are singular (`/v1/session`, `/v1/password`, `/v1/audit`, `/v1/usage`, `/admin/quota`, `/admin/registration`, `/admin/retention`, `/admin/authz`, `activity`).
+3. **Verbs.** `PUT /x/:name` is an idempotent full replace (`201` created, `200` replaced). `POST /x` creates with a server id (`201`). `POST /x/:id/<action>` is a state transition and returns the resource (`200`, or `202` when it completes later). `DELETE` removes or revokes, answers `204`, and repeating it is `204` (one stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone). Cancel is always `POST .../cancel`. A `DELETE` of something that does not exist answers `204` as well (a hard-deleted row cannot be told from one that never existed); resources that keep their rows (API keys, access grants) answer `404` for an id that never existed. Every `DELETE` of an absent target is logged at `info` (method, route template, the name or id through `strict::echoable`) so a typo is visible to operators; it writes no audit row. Action routes that return a report, not the resource: `POST /admin/users/:username/erase` (and the other `.../erase` routes), `POST /admin/volume-orphans/release`, `POST /admin/identity-relinks/clear` and the dry run `POST /admin/authz/check` (`200`, writes nothing). `POST /admin/secrets` is a named upsert (the name is in the body). A cancel of an ended turn is `404`, because turns are live objects and an ended one is no longer readable. `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously: the count is visible by listing the instances with `status=erasing`. An operator's cancel of a foreground agent run is `409 foreground_run` (the run belongs to its turn: `POST /admin/turns/:turn_id/cancel`).
+4. **Errors.** Every non-2xx of every route, including 404, 405, 408 and extractor failures, is `{"code", "message", "field"?, ...}` as JSON. The bodiless `401` of a failed login is the one deliberate exception (it must not distinguish causes) and is pinned as such. Codes are stable snake_case, one status per code; every 400 has a specific code and a `field` when it concerns one input. Every 429 and retryable 503 carries `Retry-After`. `message` never carries a request value (a name or key is named only in `field`, bounded and with safe characters). A route that takes no body refuses one (`400 unexpected_body`). **Malformed ids:** a malformed id on an operator route, or on a route whose ids the caller owns outright, is `400 invalid_id`; on a route where the existence of another user's object must not be revealed (`/v1/approvals/:id`, `/v1/delegated/**/:id`, and the runs APIs `/v1/agent-runs/:id`, `/v1/tool-calls/:id`) it is the same `404 not_found` as a missing id. The registry (`admin/codes.rs`) is enforced in every build: a code that is unregistered or has another status is logged at error and answered `500 internal_error`.
+5. **Strict input.** Unknown query parameters and unknown JSON fields are `400 unknown_parameter` / `400 unknown_field` (with `field`) on every route.
+6. **Lists.** Every collection GET answers `{"items": [...], "next_cursor": string|null}` and accepts `limit` (1..500, default 100) and `cursor`. A report or snapshot is not a collection and does not use `items`. No list truncates silently. One stated exception: a filter computed at read time (`grantor_qualifies` on `/admin/access-grants`) scans a bounded number of batches per request, so its page may be shorter than `limit`, even empty, with a `next_cursor` positioned at the last row scanned; the client follows `next_cursor` until it is null.
+7. **Filters.** `user=<username>` (unknown: `404`, field `user`; one leniency kept, as built: `subject.user` of a usage budget also accepts a user id), `channel_instance=<id>`, `status=`, `since=`/`until=` (RFC 3339, half-open). Calendar ranges are `from_date`/`to_date`.
+8. **Objects.** A user reference is `{"id", "username", "integration"}` under `user` (or a role name such as `delegate`, `decided_by`). A resource's own id is `id`; its lifecycle is `status`; its creation time is `created_at`. Every key of a view is always present (`null` or `[]` when empty; selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`, and the error envelope are exempt: they are documents the caller sends, not views; so are the registry documents, as built: the manifests of tools, capabilities and channel types, whose PUT answers what the GET answers and adds `warnings` only when there are some, the sandbox manifest, whose unset optional members are absent, and a volume class, whose unset `size_mib`, `storage_class`, `idle_days` and `claim` are absent; and these stated exceptions: the activity event frames, whose `run_id`, `detail_dropped`, `arguments_json`, `rationale` and `result_text` appear only on the events that have them, and the approval sub-documents, `ApprovalDetail.arguments` (only a view that shows arguments has it) and the `ApprovalSource` and `ApprovalReason` variants (each carries the keys of its own kind)). The same resource has the same keys on every route, except that a restricted view omits the keys it withholds (the reference lists them per view; a restricted view is a different projection, never a skipped key). Operators never see the arguments or the output of a direct tool call: the operator views of such a run (`/admin/agent-runs*`, `/admin/tasks*`) name the `tool` and withhold the task text, the result, the attachments and the task description (enforced in `admin/agent_routes.rs` and `admin/task_routes.rs`); a view never renames or retypes a key. Runs carry `kind` and `terminal`. A derived boolean that a client would otherwise have to recompute (`active` on an access grant: in force now, by the rule of the delegated-access spec) is an allowed key next to `status`; it is read-only and never a filter's only spelling.
+9. **Time.** Timestamps are RFC 3339 UTC with `Z` and millisecond precision, from one helper. Durations are integer seconds with the suffix `_secs`. Sizes are `_bytes`. Exceptions: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names; the model-facing `start_agent` argument is `deadline_seconds` while the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds, so a client paging by time uses cursors, never displayed timestamps.
+10. **Streams.** SSE; every data event has `id:`; `Last-Event-ID` resumes, or yields `reset {"reason"}` followed by `snapshot`; the stream stays open after `reset`; `session_expired {}` precedes a server-initiated close; `: keepalive` every 15 s; a cap answers `429 too_many_streams` with `Retry-After`. One event vocabulary across the approvals, activity and run streams.
+11. **Credentials.** `Authorization: Bearer` only; the listener sets and reads no cookie (a browser UI keeps the token in its own backend). A route that needs an interactive login answers `403 session_required`; a tool-scoped key outside its routes answers `403 key_scope`. `GET /v1/session` describes the caller (a tool-scoped key gets a restricted view: `permissions` and `is_operator` are omitted). (The key model stays `approvals` + `tools`; a `scopes` model is not built.)
+12. **Evolution.** From the 0.1.0 tag on, within `/v1`: additions only; clients ignore unknown fields and enum values; a removal needs one release of deprecation, listed under "API" in the CHANGELOG. Before the tag (this programme) routes change without aliases. The statement is `docs/API-COMPATIBILITY.md` (built in cycle G). The reference is an OpenAPI document assembled from the existing `route_table()` (paths, methods, access class) plus request and response schemas declared next to each handler. Two tests keep it honest: every route in the table has schemas, and the route tests send their real requests and responses through a validator against those schemas, so a handler that drifts from its declared shape fails its own tests.
 
 ### Authentication
 
@@ -23,7 +42,7 @@ token (or key) is, until when it lives, what it may do and what this server supp
 - **`/v1/*` is the caller's own surface.** It serves the caller's own data, or data delegated to the caller, and never needs an `admin:*` grant
   (login, logout, `GET /v1/session`, the caller's own keys, password and audit, approvals, activity, runs, tool calls, usage, access grants, delegated
   reads). Only `/v1` is promised stable.
-- Nothing user-facing lives outside `/v1`. The only unprefixed routes are the probes (`/healthz`, which sits outside the access table).
+- Nothing user-facing lives outside `/v1`. The only unprefixed routes are the probes: `/healthz` on this listener (outside the access table), and `/readyz` and `/metrics` on other listeners ([Probes and metrics](#probes-and-metrics)).
 
 `tests/admin_access_table.rs` pins the rule over the route table: every route is under `/admin/` or `/v1/` or is a listed probe, every `/admin/*`
 route's access class is a grant on an `admin:*` resource, and no `/v1/*` route's access class is a grant. There is no exception today.
@@ -64,7 +83,7 @@ The admin listener checks a request in this order: authentication (`401`), then,
 - For an authenticated caller the order on `/v1/approvals*`, `/v1/api-keys*`, `/v1/activity/*` and the session routes is unchanged: the request's own validation, then the route's own rule.
 - An API key's `last_used_at` is updated when the key authenticates, so also for a request then refused with `403`.
 - `/v1/activity*` answers `404 activity_disabled` before any authentication while the feature is off.
-- Because authentication and the grant check run before the request body is read (before this change they ran after it), a request whose body arrives slowly can complete after its sender's session was revoked, the user was disabled or the grant was removed. The window is bounded by the admin listener's request timeout (30 s, not configurable).
+- Because authentication and the grant check run before the request body is read, a request whose body arrives slowly can complete after its sender's session was revoked, the user was disabled or the grant was removed. The window is bounded by the admin listener's request timeout (30 s, not configurable).
 
 ### Errors
 
@@ -209,9 +228,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `tool_not_available` | 403 | - | the tool is not available to the caller |
 | `activity_disabled` | 404 | - | the activity feature is off |
 | `agent_run_api_disabled` | 404 | - | the agent runs API is off |
-| `api_key_not_found` | 404 | - | no such API key |
 | `not_found` | 404 | - | no such resource or route |
-| `user_not_found` | 404 | - | no such user |
 | `method_not_allowed` | 405 | - | the route does not take this method (`Allow` lists the methods) |
 | `request_timeout` | 408 | - | the request did not complete within the 30 second limit |
 | `already_linked` | 409 | - | the identity is already linked |
@@ -347,10 +364,10 @@ parentheses after the message.
 | `volume_immutable` | `PUT /admin/volumes/:name` | an immutable field changes while instances exist (`field` names it) |
 | `volume_in_use` | `DELETE /admin/volumes/:name` | a tool or sandbox manifest names the class |
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
-| `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
-| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
+| `no_hold` | `POST /admin/volume-orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
+| `orphans_changed` | `POST /admin/volume-orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
 | `foreground_run` | `POST /admin/agent-runs/:id/cancel` | the run is a foreground run (it has no task); the body carries `turn_id`: `POST /admin/turns/:turn_id/cancel` |
-| `hold_changed` | `POST /admin/volumes/orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
+| `hold_changed` | `POST /admin/volume-orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
 | `backend_read_only` | `PUT /admin/secrets/:name`, `DELETE /admin/secrets/:name` | the secret backend is the read-only `file` backend |
@@ -373,7 +390,7 @@ server did not issue is a `400` naming `cursor`.
 
 Not every `GET` is a collection. These answer one object or a computed report and never use `items`: `GET /v1/session`,
 `GET /admin/registration`, `GET /admin/users/:username`, `GET /admin/users/:username/effective-permissions`, `GET /admin/usage`, `GET /v1/usage`, `GET /v1/delegated/usage`,
-`GET /admin/volumes/orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
+`GET /admin/volume-orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
 entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
@@ -388,11 +405,11 @@ export. A request that carries an instant (`since`, `until`, `expires_at`) accep
 Calendar days are not instants: they are `YYYY-MM-DD` (UTC). Timestamps inside values that belong to somebody else (a tool's
 arguments or result, a task's text, a manifest, a stored `config`) are never rewritten. A duration is an integer number of
 seconds in a key ending `_secs` (`ttl_secs`, `deadline_secs`, `timeout_secs`, `age_secs`, `expires_in_secs`); a size ends `_bytes`
-(`size_mib` of a volume class is the one operator-chosen exception).
+(`size_mib` of a volume class and the `*_days` of retention settings are operator-chosen units and keep their names).
 The registry manifests of tools, sandboxes, capabilities and channels are documents authored against the published schemas
 (`crates/proto/schemas/`) and keep their own key names (`timeout_seconds`, `background.deadline_seconds`).
 
-Exceptions to these units: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names. The model-facing `start_agent` argument is `deadline_seconds`; the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds: a client paging by time uses cursors, not displayed timestamps. Action routes answer a report, not the resource: `POST .../erase`, `POST /admin/volumes/orphans/release`, `POST /admin/identities/clear-relink`; `POST /admin/secrets` is a named upsert; a cancel of an ended turn is `404` (turns are live objects); `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously (list the instances with `status=erasing` for the count). Every key of a view is present: `warnings` is `[]` and `ceiling`, `credential`, `api_key` are `null` when empty (exempt: selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`; the error envelope; and the registry manifest documents of tools, capabilities and channel types, whose PUT answers what the GET answers and adds `warnings` only when there are some). Body fields: `POST /admin/identities/clear-relink` takes `channel_instance` (CLI `--channel-instance`); a service view names `origin_channel_instance`.
+Exceptions to these units: the registry manifest documents (tool, capability, sandbox) keep their published field names (`timeout_seconds`, `deadline_seconds`, `work_mib`, `max_seconds`, `idle_seconds`); `size_mib` and `*_days` are operator-chosen units and keep their names. The model-facing `start_agent` argument is `deadline_seconds`; the API field is `deadline_secs`. `since` is inclusive and `until` exclusive, compared at the stored (microsecond) precision while responses show milliseconds: a client paging by time uses cursors, not displayed timestamps. Action routes answer a report, not the resource: `POST .../erase`, `POST /admin/volume-orphans/release`, `POST /admin/identity-relinks/clear`; `POST /admin/secrets` is a named upsert; a cancel of an ended turn is `404` (turns are live objects); `DELETE /admin/volumes/:name/instances` answers `204` while the erasure completes asynchronously (list the instances with `status=erasing` for the count). Every key of a view is present: `warnings` is `[]` and `ceiling`, `credential`, `api_key` are `null` when empty (exempt: selector documents echoed back, `SubjectWire` and `QuotaSubjectWire`; the error envelope; and the registry documents: the manifests of tools, capabilities and channel types, whose PUT answers what the GET answers and adds `warnings` only when there are some, the sandbox manifest, whose unset optional members are absent, and a volume class, whose unset `size_mib`, `storage_class`, `idle_days` and `claim` are absent). Body fields: `POST /admin/identity-relinks/clear` takes `channel_instance` (CLI `--channel-instance`); a service view names `origin_channel_instance`.
 
 ### Filters, identifiers and mutations
 
@@ -401,9 +418,13 @@ Exceptions to these units: the registry manifest documents (tool, capability, sa
   ranges. `principal`, `owner`, `instance`, `state`, `from`, `to` and `created_after` are not parameters of any route
   (`400 unknown_parameter`).
 - Per-user filters are `user=<username>`; an unknown username is a `404` naming `user`, on every route that takes one.
-- A user in any role of an object is one reference, `{"id", "username", "integration"}`, under a role key (`user`, `decided_by`, `granted_by`, `delegate`, `target`, `created_by`, `cancelled_by`, `updated_by`). No reference is `null`; a user whose row cannot be read is `{"id": <id>, "username": null, "integration": false}` (the same rule on every route). The user resource itself (`/admin/users*`) carries its own `id` and `username`. A resource's own id is `id`, its lifecycle is `status`, its creation time `created_at`. Write routes take the username.
+- A user in any role of an object is one reference, `{"id", "username", "integration"}`, under a role key (`user`, `decided_by`, `granted_by`, `delegate`, `target`, `created_by`, `cancelled_by`, `updated_by`). No reference is `null`; a user whose row cannot be read is `{"id": <id>, "username": null, "integration": false}` (the same rule on every route). The user resource itself (`/admin/users*`) carries its own `id` and `username`. A resource's own id is `id`, its lifecycle is `status`, its creation time `created_at`. Write routes take the username (the one exception: `subject.user` of a usage budget also accepts a user id, see [Usage and budgets](#usage-and-budgets)).
 - Every resource has an item URL with `GET`. `DELETE` never takes a body.
-- Mutations return the resource they changed. **Verbs (convention 3):** `PUT /x/:name` is an idempotent full replace, `201` when it creates and `200` when it replaces; `POST /x` creates with a server id and answers `201` with the resource (a run start answers `202`: the run finishes later, see `Location`; a minted credential, `POST /admin/channel-tokens` and `POST .../service-token`, is `201`); `POST /x/:id/<action>` is a state transition and answers the resource, `200` (`202` when it completes later); cancel is always `POST .../cancel`. `DELETE` removes or revokes and answers `204`, and repeating it answers `204` again: a thing that is gone and a thing that never existed cannot be told apart where nothing is kept, so both are `204`. A `DELETE` of something that does not exist is `204` as well (a hard-deleted row cannot be told from one that never existed) and is logged at `info` with the route template and the name or id, never audited, so a typo is visible to operators. `404` stays only where the row is kept after the delete and an unknown id can be told (an API key, an access grant: an id that never existed is `404`) and where the parent is missing (`DELETE /admin/volumes/:name/instances` of an unknown class). One stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone.
+- Mutations return the resource they changed, with the exceptions listed under convention 3 above. **Verbs (convention 3):** `PUT /x/:name` is an idempotent full replace, `201` when it creates and `200` when it replaces; `POST /x` creates with a server id and answers `201` with the resource (a run start answers `202`: the run finishes later, see `Location`; a minted credential, `POST /admin/channel-tokens` and `POST .../service-token`, is `201`); `POST /x/:id/<action>` is a state transition and answers the resource, `200` (`202` when it completes later); cancel is always `POST .../cancel`. `DELETE` removes or revokes and answers `204`, and repeating it answers `204` again: a thing that is gone and a thing that never existed cannot be told apart where nothing is kept, so both are `204`. A `DELETE` of something that does not exist is `204` as well (a hard-deleted row cannot be told from one that never existed) and is logged at `info` with the route template and the name or id, never audited, so a typo is visible to operators. `404` stays only where the row is kept after the delete and an unknown id can be told (an API key, an access grant: an id that never existed is `404`) and where the parent is missing (`DELETE /admin/volumes/:name/instances` of an unknown class). One stated exception: a repeated `DELETE /v1/session` is `401`, because the credential that would authenticate it is gone.
+
+### Machine-readable reference
+
+`GET /v1/openapi.json` serves, and `docs/openapi.json` stores, an OpenAPI 3.1 document: every route of the access table with its path, method, request and response schemas (JSON Schema 2020-12; shared objects are `components.schemas`, a restricted view of an object is its own component), query parameters, the error codes it can answer (from the registry above) and `security` (one bearer scheme; a session token or an API key). Two extensions say what OpenAPI cannot: `x-kubeclaw-access` is the access class of the operation (`public`, `authenticated`, or `<verb> <admin:resource>` for the grant the route needs) and `x-kubeclaw-stability` is `stable` for `/v1` (additions only, see the compatibility rule) and `may-change` for `/admin` and the probes. Streams are `text/event-stream` responses whose frames (event name and payload schema) are listed under `x-kubeclaw-events`. The document is generated, not written: `tests/docs_openapi.rs` fails when `docs/openapi.json` differs from the code (regenerate with `cargo test -p kubeclaw-coordinator --test docs_openapi regenerate -- --ignored`), and the traffic of the coordinator's route tests is validated against it (`admin/openapi/check.rs`), so a handler that drifts from its declared shape fails its own test. What is validated: the response bodies by status (the success schema, or the error envelope with a registered `code` of that status that is generic or listed by the route), the SSE frames (event name, `id`, payload) and the NDJSON lines; for an accepted (2xx) request the request body and the query parameter NAMES. What is not: parameter values, requests refused before routing (an unknown path, a refused credential), the cluster e2e suite, and any operation no route test drives (`scripts/openapi-coverage.sh` lists the operations that never saw a validated success; `crates/coordinator/tests/openapi_uncovered.txt` names the ones that legitimately have none and why). The document covers every route of the access table (`tests/openapi.rs` fails when a route has no declaration), with no exceptions: an operation lists its request body, each success status, and the error codes it can answer. The registry manifests (tools, sandboxes, capabilities, channel types and channel instances) are the published JSON Schemas of `crates/proto/schemas/` as request bodies, and the same structure without their value limits as responses (a manifest stored under an older, looser rule is still served). `/admin` routes carry `x-kubeclaw-stability: may-change`.
 
 ### Streams
 
@@ -417,8 +438,6 @@ Every event stream of the listener speaks one server-sent-events protocol (conve
 - **Credential.** The credential is re-checked at each keepalive, so a revoked credential is noticed within one keepalive (up to 15 seconds), with one exception: arguments of an approval are never delivered without a fresh check (and, for a key, the written audit row): a run stream re-validates the credential right before it builds an `approval.created` carrying arguments, ends with `session_expired` if it has ended, and, when the check itself fails, sends no approval frame and tries again at the next poll. When it has ended (logout, a password change, the user disabled or erased, the API key revoked or expired) the server sends `session_expired {}` and closes the stream. A transient error of the check keeps the stream open. A stream whose caller is a delegate also reads the grant before each event and at each keepalive (D13 of the delegated-access spec): a grant that ended does not end the stream; events of that target simply stop and the visible set is reloaded at the next keepalive (the activity form then sends a new `snapshot`).
 - **Caps.** At most 64 streams per coordinator process and 4 per principal, counted apart for the approval streams (owner and delegated), the activity streams and the run streams; at the cap the route answers `429 too_many_streams` with `Retry-After: 5`, before any audit row. Opening a delegated stream writes its read audit rows once, at open; events, keepalives, `reset` snapshots and resumes after the open write none.
 - **Errors before the stream** are the ordinary JSON envelope (`401`, `403`, `404`, `400 unknown_parameter` for any query parameter the route does not take, `429`).
-
-Event names that changed in cycle E: the activity stream's `approval.pending` is `approval.created` (the activity form carries the approval as a restricted view under the key `approval`, see [Activity](#activity)), and its `dropped` is `turn.dropped`; the approvals streams moved from `/v1/approvals/events` and `/v1/delegated/approvals/events` to `/v1/approval-events` and `/v1/delegated/approval-events`. The activity `reset` reasons `malformed` and `epoch` are now `unknown_id` and `restart`.
 
 ### No CORS: use a same-origin proxy
 
@@ -480,7 +499,7 @@ then a `401` everywhere. A missing, unknown or already-revoked token is `401 una
 
 ### GET /v1/session
 
-No grant. Any session or API key, including a tool-call key (with `GET /v1/tools`, the only route besides `/v1/tool-calls*` such a key reaches). No body, no query. Describes the caller:
+No grant. Any session or API key, including a tool-call key (with `GET /v1/tools` and `GET /v1/openapi.json`, the only routes besides `/v1/tool-calls*` such a key reaches). No body, no query. Describes the caller:
 
 ```json
 {
@@ -495,7 +514,7 @@ No grant. Any session or API key, including a tool-call key (with `GET /v1/tools
 ```
 
 - `credential` always has the same keys. `kind` is `session` or `api_key`; `created_at` is the session's issue time or the key's creation time; `id`, `name`, `approvals` (boolean) and `tools` (the tool scope of a tool-call key, `null` for an ordinary key) are the key's own and `null` for a session.
-- A tool-scoped key gets a restricted view: `permissions` and `is_operator` are omitted (the key reaches only `/v1/tool-calls*` and this route). Every other credential, sessions and plain and approvals keys included, gets the full object.
+- A tool-scoped key gets a restricted view: `permissions` and `is_operator` are omitted (the key reaches only `/v1/tool-calls*`, `GET /v1/tools`, `GET /v1/openapi.json` and this route). Every other credential, sessions and plain and approvals keys included, gets the full object.
 - `expires_at` is the instant the credential stops working: the fixed end of the session (one hour after login), or the key's expiry, `null` for a key that never expires.
 - `permissions` are the caller's EFFECTIVE grants as the policy engine computes them for the admin listener: the user's own and their groups', with no channel ceiling (an admin call has no channel). Sorted by resource, then verb, each once: the user's grants BEFORE any channel ceiling, and resources may be wildcards (`tool:*`). A key calling `/v1/agent-runs` or `/v1/tool-calls` is further limited by the API channel's ceiling role and by the key's own `approvals` and `tools`, so the list is what the user holds, not what every route will allow that key. An API key authenticates with exactly its user's grants. `is_operator` is true when the caller holds any grant on an `admin:*` resource.
 - `features` are the optional subsystems a client would otherwise find out by a `404` or `403`: `agent_run_api` (`KUBECLAW_AGENT_RUN_API`; while false a run start is `404 agent_run_api_disabled`), `tool_call_api` (always on), `run_events` (always on: `GET /v1/agent-runs/:id/events` and `GET /v1/tool-calls/:id/events`), `activity` (`KUBECLAW_ACTIVITY`; while false `/v1/activity/*` is `404 activity_disabled`), `delegated_access` (always on), `local_login` (always on) and `oidc_login` (admin OIDC is configured: `KUBECLAW_ADMIN_OIDC_AUDIENCE`). A client ignores keys it does not know. Reading it is not an authorization decision and writes no audit row.
@@ -515,12 +534,31 @@ A wrong current password counts as a failed login for that username and source a
 
 No grant. Session or API key (a tool-call key is `403 key_scope`). The caller's own `authz_audit` rows (principal = the caller), newest first: `{"items": [...], "next_cursor": ...}` with the item shape of [`GET /v1/delegated/audit`](#get-v1delegatedaudit) (`user` is the caller's reference). Query: `verdict` (`allow`|`deny`), `resource` (exact), `since` (inclusive) and `until` (exclusive) as RFC 3339, `limit`, `cursor`; an unknown parameter is `400 unknown_parameter` (so there is no `user` filter). Rows of other users and rows with no principal never appear. Rows written ABOUT the caller by others are shown: a delegate's decision or read (`via: delegate:<uuid>`) and an operator's action on the account; that is intended. Reading one's own audit writes no row. `kubeclaw-admin audit mine`.
 
+### GET /v1/openapi.json
+
+Any valid credential, a tool-scoped key too (it is on the confinement list on purpose: the document is the static shape of the API, the same for every caller, with nothing of the deployment in it). The OpenAPI 3.1 description of the admin listener, built from the route table and the schemas declared next to each handler (see "Machine-readable reference" under Conventions). `ETag` (a digest of the document) and `Cache-Control: private, no-cache` (a client revalidates with the tag every time, so it sees a new document right after an upgrade); a request whose `If-None-Match` lists the current tag (a comma-separated list, weak validators and `*` are accepted) answers `304`. The same document is checked in as `docs/openapi.json`.
+
 ### GET /healthz
 
 No grant, no authentication, no body requirement. `200 ok` while the process serves requests and none of its supervised background
 loops has ended unexpectedly; once one has, `503` with the JSON body `{"status":"loop_ended","loops":["retention"]}` (the loop names, sorted) extended with the error envelope keys, so a client reads it like any other error: `{"code":"not_healthy","message":"a background loop of the coordinator has ended","status":"loop_ended","loops":["retention"]}`. `not_healthy` carries no `Retry-After`: a dead loop does not heal, and the body is what the kubelet's liveness probe turns into a restart. Answered on the admin listener (and on the blob listener) outside the request
 timeout and concurrency limits, so a busy server still answers probes. It does not report Postgres (that is `/readyz` on the blob listener).
 The gateway listener's own `/healthz` stays a constant `200 ok`. Use it for liveness checks.
+
+## Probes and metrics
+
+Three unprefixed routes are for orchestrators and monitoring, not for API clients. They are **not part of the `/v1` compatibility promise** ([API compatibility](API-COMPATIBILITY.md)): their shape is stated here so that probes can be configured, and may change between minor versions. None needs a credential.
+
+| Route | Listener | Answer |
+| --- | --- | --- |
+| `GET /healthz` | the admin listener (9002) and the blob listener (9001) | liveness: `200` `text/plain` `ok`, or `503` JSON `not_healthy` ([above](#get-healthz)) |
+| `GET /readyz` | the blob listener (9001) only | readiness: `200` `text/plain` `ok`, or `503` `text/plain` `database unavailable` |
+| `GET /metrics` | its own opt-in listener, `KUBECLAW_METRICS_BIND` (plain HTTP, unset by default) | Prometheus text exposition, `200` `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store` |
+
+- **`/healthz`** is merged outside the request timeout and concurrency limits, so a busy server still answers. The gateway listener's own `/healthz` is a constant `200 ok` and is not a kubelet probe. A wrong method on the admin listener's `/healthz` is the error envelope (`405 method_not_allowed`).
+- **`/readyz`** answers from state a background checker maintains (a `SELECT 1` every 3 seconds on its own one-connection pool; unready until the first success, after 3 consecutive failures, or when the last check is older than 3 intervals), so it never touches the database itself and a saturated pool never makes the pod unready. It is on the blob listener only. The plain-text bodies are not the error envelope (see "Not built" in the programme spec).
+- **`/metrics`** serves every `kubeclaw_*` family (the catalogue is in INSTALL, "Metrics"). Only `GET` is allowed: any other method is `405` with `Allow: GET`; any other path on that listener is `404`. It is a separate listener so that the metrics port can be exposed to a scraper without exposing the admin API; do not publish it beyond the monitoring network.
+- **Timeouts.** The admin listener cancels a request that has not completed in **30 seconds** (not configurable; `408 request_timeout`, the error envelope; the event streams and the audit export are exempt). The blob listener's whole-request timeout is **120 seconds** (not configurable); its `408` for a stalled upload is plain text (`request did not complete in time`), one of the blob listener's two plain-text refusals. A method a route does not take is `405 method_not_allowed` with `Allow`, answered before authentication.
 
 ## Users
 
@@ -538,7 +576,7 @@ Query filters (compose with `limit`/`cursor`):
 - `status=active|disabled|pending`: only users in that status. Anything else (including an empty or differently cased value) is `400 invalid_status` (field `status`), never an unfiltered list.
 - `since=<RFC 3339>` and `until=<RFC 3339>`: only users whose `created_at` is in `[since, until)` (inclusive start, exclusive end; any offset and precision is accepted). Users with a `null` `created_at` never match. An unparseable value is `400 invalid_since` / `invalid_until` (field `since` / `until`). Percent-encode a `+` offset as `%2B` (a raw `+` arrives as a space and is refused), or use `Z`.
 
-The CLI's `kubeclaw-admin users` (and `users list [--status S] [--created-after T]`) prints this list as a bare JSON array of those
+The CLI's `kubeclaw-admin users` (and `users list [--status S] [--since T] [--until T]`) prints this list as a bare JSON array of those
 items (all pages merged; it is JSON, not tab-separated text, so a script parses it with `jq`). `kubeclaw-admin users approve <username>` calls `POST /admin/users/:username/approve` and prints the returned user as JSON. Every other `kubeclaw-admin` list command prints JSON too.
 
 ### POST /admin/users
@@ -627,7 +665,7 @@ when callers set their own password); API keys are not revoked. `404` for an unk
 ### POST /admin/users/:username/disable
 
 Admin. No body. Disables the user and ends their sessions. Idempotent. `409` when it would disable the last active
-administrator (`409`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
+administrator (`409 last_admin_lockout`) or the caller themself (`409 cannot_disable_self`); `403 escalation_refused` as above. Returns the user. A real status change is announced to capabilities declaring `kubeclaw/on_principal_disabled` (capability author guide section 5m).
 
 On a **pending** user this is the reject: `200`, status `disabled`, no `kubeclaw/on_principal_disabled` (consumers never saw the user enabled), audit reason `disable;from=pending`. Rejecting never trips the last-administrator guard. A later `enable` of the rejected user is allowed and fires `kubeclaw/on_principal_enabled`.
 
@@ -682,7 +720,7 @@ Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. A **grant** lets a named d
 
 A grant is **active** when it is not revoked, not expired, its delegate is enabled, not erased and not an integration user, and its target is enabled and not erased (a grant is inactive while its target is disabled and returns when the target is enabled). Every request reads the grants afresh. Scopes: `approvals_read`, `approvals_decide` (implies `approvals_read`), `activity`, `runs_read`, `usage_read`, `audit_read`; every scope has a delegated route (`audit_read`: [GET /v1/delegated/audit](#get-v1delegatedaudit)).
 
-**The conventions these routes follow** (docs/specs/2026-12-06-v2-api-consistency.md section 3; lists, time and filters hold on every route of the listener, the rest of the conventions on the routes converted so far):
+**The conventions these routes follow** (docs/specs/2026-12-06-v2-api-consistency.md section 3; every convention holds on every route of the listener):
 
 - *Strict input.* An unknown query parameter is `400 unknown_parameter` and an unknown JSON field `400 unknown_field`, each with `field` naming it; a repeated parameter is `400 duplicate_parameter`, a missing required one `400 missing_parameter` or `400 missing_field`, an unparsable one `400 invalid_<name>` (for example `invalid_limit`, `invalid_since`), a body that is not JSON `400 invalid_json`, a wrong type `400 invalid_body`, a missing or non-JSON content type (anything but `application/json` or a `+json` type) `400 invalid_content_type`, a body over the 2 MiB extractor limit `413 body_too_large`. A malformed id in the path is `400 invalid_<parameter>` naming that path parameter (operator routes) or the one `404 not_found` (delegated routes). Every error is `{"code", "message", "field"?}` as JSON; the code is specific (never `bad_request`) and `field` names the one input at fault.
 - *Lists.* Every collection answers `{"items": [...], "next_cursor": string|null}` and takes `limit` (1 to 500, default 100; anything else `400 invalid_limit`) and `cursor` (opaque; one that this server did not issue is `400 invalid_cursor`). Paging is by keyset, never by offset, and nothing is cut off silently: following `next_cursor` until it is `null` reaches every row. A page is full unless it is the last, whatever the filters. `GET /v1/usage` and `GET /v1/delegated/usage` are reports, not collections (`by_model`, `by_day`), and have no `items`.
@@ -817,7 +855,7 @@ verified-email-domain gates). It takes effect on the next never-seen sign-in; ex
 ### GET /admin/registration
 
 Grant `admin:registration`, read. Answers `{"mode", "allowed_groups", "allowed_email_domains", "pending_max", "updated_at", "updated_by"}`
-(`updated_by` is the acting admin's user id, or `null` for the seeded default `open` / `1000`).
+(`updated_by` is a user reference, `{"id", "username", "integration"}`, of the acting admin, or `null` for the seeded default `open` / `1000`).
 
 ### PUT /admin/registration
 
@@ -839,8 +877,7 @@ An invalid value is `422 {"code": "invalid_registration_policy", "field": "<fiel
 | `allowed_email_domains` | an entry is empty, over 253 bytes, has a character outside `a-z0-9.-` (after lowercasing; this covers `@`, wildcards and non-ASCII), starts or ends with `.`, or more than 64 distinct entries |
 | `pending_max` | outside `1..=100000` |
 
-A body that is not a JSON object of the right shape (missing `mode`, a non-numeric `pending_max`, an unknown field) is a `4xx` from the
-generic JSON rejection and nothing is applied. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
+A body that is not a JSON object of the right shape is refused and nothing is applied: a missing `mode` or `pending_max` is `400 missing_field`, a non-numeric `pending_max` `400 invalid_body`, an unknown field `400 unknown_field`. Writes one `authz_audit` row (resource `admin:registration`, verb `admin`, the acting admin
 as principal, reason `mode=..;groups=..;domains=..;pending_max=..`).
 
 ## Conversations
@@ -858,7 +895,7 @@ the usual `limit` and `cursor`. Returns a page of `{id, channel_instance, ref, u
 
 ### GET /admin/conversations/:id
 
-Read. Returns one `{id, instance, ref, owner, created_at, retention_hold}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+Read. Returns one `{id, channel_instance, ref, user, created_at, retention_hold}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
 not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
 
 ### DELETE /admin/conversations/:id
@@ -898,7 +935,7 @@ and an upper bound (the pass also skips busy conversations, open approvals, runn
 
 Admin API keys (`kcak_` followed by 43 base64url characters). Two sets of routes, one set of rules:
 
-- **The caller's own keys, `/v1/api-keys`** (no grant): [`GET /v1/api-keys`](#get-v1api-keys), [`POST /v1/api-keys`](#post-v1api-keys), [`GET /v1/api-keys/:id`](#get-v1api-keysid) and [`DELETE /v1/api-keys/:id`](#delete-v1api-keysid). A session or a key may list, read and revoke; only a session may create. A key of another user is `404 api_key_not_found`, as a missing one.
+- **The caller's own keys, `/v1/api-keys`** (no grant): [`GET /v1/api-keys`](#get-v1api-keys), [`POST /v1/api-keys`](#post-v1api-keys), [`GET /v1/api-keys/:id`](#get-v1api-keysid) and [`DELETE /v1/api-keys/:id`](#delete-v1api-keysid). A session or a key may list, read and revoke; only a session may create. A key of another user is `404 not_found` (field `id`), as a missing one.
 - **An operator acting on a user, `/admin/users/:username/api-keys*`**: needs `admin:users` (`read` for the `GET` routes, `admin` to create or revoke), **even for the operator's own keys**: a caller without the grant gets `403 forbidden` there (before the user's existence is revealed, so also for a user that does not exist), and uses `/v1/api-keys` instead. Creating a key for another user passes the escalation guard; revoking all keys of a user is only here.
 
 Only human users have keys (`400 api_key_unsupported_user` otherwise). The key objects have the same keys on both sets of routes.
@@ -917,20 +954,20 @@ No grant; a session or a key. The caller's keys as a page ordered by `(created_a
 
 ### GET /v1/api-keys/:id
 
-No grant; a session or a key. One of the caller's keys, or `404 api_key_not_found`; a malformed id is `400 invalid_id`.
+No grant; a session or a key. One of the caller's keys, or `404 not_found` (field `id`); a malformed id is `400 invalid_id`.
 
 ### DELETE /v1/api-keys/:id
 
-No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an existing key; `404 api_key_not_found` otherwise. Audited without the key. `kubeclaw-admin api-key revoke --id` without `--username`.
+No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an existing key; `404 not_found` (field `id`) otherwise. Audited without the key. `kubeclaw-admin api-key revoke --id` without `--username`.
 
 ### POST /admin/users/:username/api-keys
 
 Admin on `admin:users`. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
 per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
-expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes, `GET /v1/session` and `GET /v1/tools` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
+expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes, `GET /v1/session`, `GET /v1/tools` and `GET /v1/openapi.json` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
 `400 invalid_name` / `invalid_expiry` / `invalid_tools` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
-the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
+the caller lacks, `409 user_pending` when the user is pending approval, `404 not_found` (field `username`).
 
 ### GET /admin/users/:username/api-keys
 
@@ -938,12 +975,12 @@ Read on `admin:users`. A page of key rows ordered by `(created_at, id)`; takes `
 
 ### GET /admin/users/:username/api-keys/:id
 
-Read on `admin:users`. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
+Read on `admin:users`. One key row, or `404 not_found` (field `id`; also for a key id that belongs to another user).
 
 ### DELETE /admin/users/:username/api-keys/:id
 
 Admin on `admin:users`. Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
-existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
+existing key; `404 not_found` (field `id`) otherwise. Creation and revocation are audited without the key.
 
 ### DELETE /admin/users/:username/api-keys
 
@@ -974,7 +1011,7 @@ Read. One identity row, or `404`.
 
 Admin. Unlinks. `204`, and `204` again when it is not linked; `403 escalation_refused` as for linking.
 
-### POST /admin/identities/clear-relink
+### POST /admin/identity-relinks/clear
 
 Admin. Body `{"channel_instance": "<channel instance id>", "native_identity": "..."}` (`native_identity` optional: omit it to
 clear a whole instance). Clears `needs_relink`, keeps fingerprints, writes one audit row.
@@ -1091,7 +1128,7 @@ Grant `admin:channels`, admin. `204` (repeatable); `409 in_use` while an instanc
 
 ## Sandboxes
 
-Exec sandboxes the model may run commands in through `kubeclaw/sandbox_exec` (spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; field reference and guard rules in the [tool author guide](tool-author-guide.md#14-sandboxes-model-written-commands)). Grant `admin:sandboxes`: read for `GET`, admin for `PUT` and `DELETE`. This grant is separate from `invoke sandbox:<name>`, which lets a user's turns call a sandbox; neither implies the other. A sandbox is stored as `{name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, created_at, updated_at}` with every default made explicit.
+Exec sandboxes the model may run commands in through `kubeclaw/sandbox_exec` (spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; field reference and guard rules in the [tool author guide](tool-author-guide.md#14-sandboxes-model-written-commands)). Grant `admin:sandboxes`: read for `GET`, admin for `PUT` and `DELETE`. This grant is separate from `invoke sandbox:<name>`, which lets a user's turns call a sandbox; neither implies the other. A sandbox is stored as `{name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes}` (the manifest document; `runtime_class`, `warm`, `run_as` and `volumes` are absent when not set) with every default made explicit. It carries no timestamps.
 
 ### GET /admin/sandboxes
 
@@ -1184,21 +1221,13 @@ Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (
 
 Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing, gone, or never existed under that class), `400` for an id that is not a UUID.
 
-### GET /admin/volumes/orphans
+### GET /admin/volume-orphans
 
-Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_secs"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_secs"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `503` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. It is its own path, not a class: a volume class may be named `orphans` like any other.
 
-### POST /admin/volumes/orphans/release
+### POST /admin/volume-orphans/release
 
-Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `503` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
-
-### PUT /admin/volumes/orphans
-
-Grant `admin:volumes`, admin. Always `400` `invalid_volume`: `orphans` is a reserved class name.
-
-### DELETE /admin/volumes/orphans
-
-Grant `admin:volumes`, admin. Deletes a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).
+Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `503` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volume-orphans:release`, `via` `admin`).
 
 ## Channel instances
 
@@ -1219,10 +1248,10 @@ listed is refused with `400`):
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `id` | string, `^[a-z0-9-]+$` | yes | must equal `:id` |
-| `type` | string, `^[a-z0-9-]+$` | yes | a registered channel type; it cannot change once the instance exists (`409 conflict`); an unknown type is `400` |
+| `type` | string, `^[a-z0-9-]+$` | yes | a registered channel type; it cannot change once the instance exists (`409 type_immutable`); an unknown type is `400` |
 | `config` | object | no (stored as `{}`) | adapter configuration; the coordinator stores it and does not interpret it |
 | `ceiling_role` | string, 1 or more characters | no | an existing role that replaces the install-wide trust-cap role for this instance (`400` for an unknown role; INSTALL "Per-instance ceiling role") |
-| `verification_credential`, `verification_namespace` | string, 1 or more characters | no; required (both) when the type is `signed_webhook` (accepted, and stored, for any other type) | the broker catalog entry id of the signing secret, and the expected namespace value; a blank (whitespace-only) value counts as absent; a `verification_credential` already bound to another instance is `409 conflict` |
+| `verification_credential`, `verification_namespace` | string, 1 or more characters | no; required (both) when the type is `signed_webhook` (accepted, and stored, for any other type) | the broker catalog entry id of the signing secret, and the expected namespace value; a blank (whitespace-only) value counts as absent; a `verification_credential` already bound to another instance is `409 verification_credential_in_use` |
 | `oidc` | object `{issuer, audience, jwks_url}`, all non-empty strings | no | per-instance OIDC verifier for an `oidc_jwt` type; `jwks_url` must be an `http` or `https` URL with a host and `audience` must differ from `KUBECLAW_ADMIN_OIDC_AUDIENCE` (`400`) |
 | `system_prompt` | string | no | see below |
 | `group_policy` | `dm_only` (default) or `members` | no | `members` admits group conversations and is `400 group_policy_not_applicable` (field `group_policy`) unless the type's verification is `adapter_attested`; a change is audited as an `admin` row on `channel_instance:<id>:group_policy`; `members` carries the warning `group_policy is members: in group conversations each sender's tool output is visible to every member of the group` |
@@ -1233,7 +1262,7 @@ An optional `system_prompt` (the operator system prompt for the instance's turns
 whitespace-only, no NUL, otherwise `400` naming `system_prompt`. A `PUT` is a full replace, so a `PUT` without `system_prompt` clears it,
 and so does every other optional field (`config`, `ceiling_role`, `verification_*`, `oidc`, `group_policy`, `output`, `conversation_retention_days`) that a `PUT` leaves out: it is cleared or reset to its default, not kept. `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
-`id` that differs from the URL, or a body that fails the schema. `409 conflict` for a type change and for a signing secret another instance already uses (see [409 conflict codes](#409-conflict-codes)). A channel type whose
+`id` that differs from the URL, or a body that fails the schema. `409 type_immutable` for a type change and `409 verification_credential_in_use` for a signing secret another instance already uses (see [409 conflict codes](#409-conflict-codes)). A channel type whose
 verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an
 instance `oidc` override, `matrix_event` without the Matrix settings, `signed_webhook` without the signing
 settings) is `400` with code `verifier_not_configured` and `field: "verification"`; the message names the settings to
@@ -1299,8 +1328,7 @@ Grant `admin:roles`, admin. `204` (repeatable); same dominance guard as `PUT`; p
 
 Grant `admin:roles`, admin. Body `{"role": "...", "subject_kind": "user|group|channel_instance", "subject": "..."}`
 where `subject` is a username, a group name or a channel instance id. `201` with the binding
-`{role, subject_kind, subject, user}` (`user` is the bound user as a reference, `null` unless `subject_kind` is `user`) and, for a channel instance whose trust cap narrows the role, `warnings`
-and `ceiling`. `403 escalation_refused` unless the caller dominates the role.
+`{role, subject_kind, subject, user, warnings, ceiling}` (`user` is the bound user as a reference, `null` unless `subject_kind` is `user`; `warnings` is `[]` and `ceiling` `null` unless the subject is a channel instance whose trust cap narrows the role). `403 escalation_refused` unless the caller dominates the role.
 
 ### GET /admin/bindings
 
@@ -1333,7 +1361,7 @@ Grant `admin:groups`, admin. `204` (repeatable); `409` while a role is bound to 
 
 ### GET /admin/groups/:name/members
 
-Grant `admin:groups`, read. List of `{username, source}` (`source` is `local` or an IdP issuer). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:groups`, read. List of `{user, source}` (`user` is a user reference; `source` is `local` or an IdP issuer). A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### PUT /admin/groups/:name/members/:username
 
@@ -1393,7 +1421,7 @@ A token for `channel_type` `api` or workload `kubeclaw-api` is `409 reserved_cha
 
 ### POST /admin/registry/capabilities/:name/service-token
 
-Grant `admin:capabilities`, admin. Body (optional, may be empty): `{"ttl_secs": n}` (default 30 days, maximum 90).
+Grant `admin:capabilities`, admin. Body (optional, may be empty): `{"ttl_secs": n}` in seconds (default 2592000, 30 days; maximum 7776000, 90 days).
 Response `{"token": "..."}`. `404` for an unknown capability; `409` for a capability that declares `workload` (it
 obtains tokens by exchange) or whose service principal is disabled.
 
@@ -1457,8 +1485,8 @@ Grant `admin:services`, read. The service, or `404`.
 
 ### DELETE /admin/services/:id
 
-Grant `admin:services`, admin. `204` when deleted (and again when it is gone); `202 {"status": "deleting"}` when a backend failure left it for
-the reaper to retry (calling again also retries); `404` unknown.
+Grant `admin:services`, admin. `204` when deleted (and again when it is gone or never existed); `202 {"status": "deleting"}` when a backend failure left it for
+the reaper to retry (calling again also retries).
 
 ### POST /admin/services/:id/approve
 
@@ -1474,7 +1502,7 @@ Grant `admin:services`, admin. `pending` or `active` to `disabled`. `409` from a
 
 ## Schedules, tasks and turns
 
-Cancels are soft and idempotent, and are recorded in the audit log with the operator.
+Cancels are soft and are recorded in the audit log with the operator. Cancelling a task or a schedule that is already over answers its object unchanged; a turn that has ended is no longer readable, so cancelling it is `404`.
 
 ### GET /admin/schedules
 
@@ -1542,8 +1570,8 @@ exactly the principal whose turn raised it.
 - **Audit.** A decision made here writes an `authz_audit` row (resource `approval:<tool>`) with `via` `api`.
 - **Anonymous approvals are invisible here.** An approval owned by the anonymous principal never appears in any of
   these routes and cannot be decided through them; an operator can see and deny it through [Approvals](#approvals).
-- **Object.** `{id, status, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by}` (`decided_by` is the delegate that decided it, as a user reference) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner's own view carries no `user`; the operator and delegated views add `user`, the owner as a user reference. `status` is the lifecycle key (it was `state`); the channel protocol's `Approval.state` is unchanged.
-  `agent_run` is `null` for a call of the turn itself, else `{id, profile, mode}` of the subagent run the request was raised inside (`mode` is `foreground` or `background`; `null` again once the run row is erased). When that run is an API run or a direct tool call that was started with an API key, the object also carries `api_key`: `{id, name}` of that key (the name as it was at the start; never the key), so the person deciding sees which key asked; the member is absent otherwise. `parked` is `true` for a request that a background run parked (set when the run parks and never cleared: while the run is `waiting` on it the request is durable, survives a coordinator restart and is decided from the stored row, and after the run resumes it stays `true` on the decided or expired row), `false` for every foreground request. `announced` is `true` once the request's notice (carrying the code for `/deny`) was delivered in the run's conversation (`KUBECLAW_PARKED_APPROVAL_NOTICES`); it is always `false` for a foreground request, and the code is never part of any view. `decided_by` is `{id, username}` of the delegate who decided the request when `resolution` is `delegate` (see [Delegated access](#delegated-access)), else `null`; it is `null` too once that user's erase cleared it, and the resolution then stays `delegate`.
+- **Object.** `{id, status, resolution, tool, source, reasons, rewritten_by, arguments_sha256, turn_id, channel_instance, conversation_ref, created_at, expires_at, decided_at, rationale}`, and the subagent fields `{agent_run, parked, announced, decided_by}` (`decided_by` is the delegate that decided it, as a user reference) (`source` and `reasons` are JSON values; `resolution`, `rewritten_by`, `decided_at` and `decided_by` are null while pending). Every key is always present. The owner's own view carries no `user`; the operator and delegated views add `user`, the owner as a user reference. `status` is the lifecycle key; the channel protocol's `Approval.state` is unchanged.
+  `agent_run` is `null` for a call of the turn itself, else `{id, profile, mode}` of the subagent run the request was raised inside (`mode` is `foreground` or `background`; `null` again once the run row is erased). When that run is an API run or a direct tool call that was started with an API key, the object also carries `api_key`: `{id, name}` of that key (the name as it was at the start; never the key), so the person deciding sees which key asked; the member is absent otherwise. `parked` is `true` for a request that a background run parked (set when the run parks and never cleared: while the run is `waiting` on it the request is durable, survives a coordinator restart and is decided from the stored row, and after the run resumes it stays `true` on the decided or expired row), `false` for every foreground request. `announced` is `true` once the request's notice (carrying the code for `/deny`) was delivered in the run's conversation (`KUBECLAW_PARKED_APPROVAL_NOTICES`); it is always `false` for a foreground request, and the code is never part of any view. `decided_by` is the user reference of the delegate who decided the request when `resolution` is `delegate` (see [Delegated access](#delegated-access)), else `null`; it is `null` too once that user's erase cleared it, and the resolution then stays `delegate`.
   `status` is `pending`, `approved`, `denied`, `expired` or `cancelled`; `resolution` is `channel`, `api`, `admin`, `delegate`,
   `timeout`, `turn_cancelled`, `record_failed` or `coordinator_restart`. For a command-template (exec) tool `arguments` is the object `{args, command, stdin_sha256}` (see the registry tool manifest). `arguments` appear only on
   the single-approval route and only while the approval is pending.
@@ -1659,12 +1687,12 @@ is the message store and `authz_audit`.
   `status` is the full event timeline with names, outcomes and counts. `detail` adds `rationale`, `arguments_json` (cut at 4096 bytes; empty with `arguments_truncated: true` above that) and `result_text`
   (the guard-vetted result, cut at 4096 bytes on a character boundary, with `result_truncated`) to tool events. These texts are untrusted model and tool output and are **not** scrubbed (INSTALL "Operating
   activity"): `on_tool_result` guards vet results only, so `arguments_json` (the arguments after any `on_tool_call` rewrite, before the result) can be shaped only by an `on_tool_call` rewrite.
-  An instance without `output.activity_detail` never has detail stored. The `approval.created` and `approval.resolved` events of the activity stream (and the same events in a turn's `events`) carry the approval as a RESTRICTED VIEW under the key `approval`: its keys are named and typed exactly as in the approval object of [Approvals](#approvals), a restricted view omits keys (no `arguments`, no digest, no reasons), and its `id` is shown only to the owner. The envelope's own `id` is the event id. (Before this change the approval fields sat at the top level of these events next to the event `id`, and the owner's approval id was `approval_id`.) A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
+  An instance without `output.activity_detail` never has detail stored. The `approval.created` and `approval.resolved` events of the activity stream (and the same events in a turn's `events`) carry the approval as a RESTRICTED VIEW under the key `approval`: its keys are named and typed exactly as in the approval object of [Approvals](#approvals), a restricted view omits keys (no `arguments`, no digest, no reasons), and its `id` is shown only to the owner. The envelope's own `id` is the event id. A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
   decision `allow`, via `admin`); later deliveries of that turn to that admin write none. A failed audit insert is logged, the read is still served and the row is retried at the next delivery.
   Status-level reads by admins are not audited. Conversation roster members come from the rosters adapters report (channel adapter guide section 6d): a report is believed for `KUBECLAW_ROSTER_MAX_AGE_SECS`
   (default 1800 s) after it arrives, and only on an `adapter_attested` instance with `group_policy: members`; an error looking it up means no member access for that read (fail closed). A member sees the turns of the
   conversation that started before they joined (access is decided at read time, not at the turn's start), and sees the tool name of a pending approval in a turn they did not start (never the approval's `id`).
-  Roster members of a group conversation receive the owner's user reference `{id, username, integration}` on the entries they may see (before cycle D the username only): intended, the id is not a secret.
+  Roster members of a group conversation receive the owner's user reference `{id, username, integration}` on the entries they may see: intended, the id is not a secret.
   The stream reloads membership on a roster change and at each keepalive, and sends a fresh `snapshot` when the viewer's set of visible turns changed. A member removed by an adapter report loses access at once;
   worst case, an adapter that stops reporting leaves its members in place for `KUBECLAW_ROSTER_MAX_AGE_SECS`.
 
@@ -1796,7 +1824,7 @@ The approval a parked (`waiting`) run is waiting on, with `arguments` and `argum
 
 ### POST /v1/agent-runs/:id/cancel
 
-Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `task:<id>`, `task cancelled via api`). `202` with the object when this call cancelled it (the status may still read `running` or `waiting`: the run ends within seconds, poll or `wait`); `200` with the object when the task had already ended (idempotent); `204` for an id that is gone, as above.
+Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `task:<id>`, `task cancelled via api`). `202` with the object when this call cancelled it (the status may still read `running` or `waiting`: the run ends within seconds, poll or `wait`); `200` with the object when the task had already ended (idempotent); `404 not_found` for an id that is gone (a cancel is not a delete).
 
 ### DELETE /v1/agent-runs/:id
 
@@ -1806,7 +1834,7 @@ Deletes a run that has ended, with its conversation and stored data; `204`, and 
 
 Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments, with no model in between, and follow it (`docs/specs/2026-12-05-v2-tool-call-api.md`). A tool call is an API run of the reserved profile `kubeclaw-tool-call`, so it takes the same path as a tool call a model makes in a run: the user's grants and the API channel's ceiling, the argument schema, the `tool_invocation` quota, the argument guards, the approval gate, the Job behind the broker, the output rules and the audit. The routes are served on the admin listener, need **no** `admin:*` grant, are owner-only, and share the switch of the agent runs API: unless the coordinator runs with `KUBECLAW_AGENT_RUN_API=true`, a START answers `404 agent_run_api_disabled`; get, list, cancel and delete keep working for the caller's own calls.
 
-- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes, `GET /v1/session` and `GET /v1/tools` (narrowed to its scope), and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
+- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes, `GET /v1/session`, `GET /v1/openapi.json` and `GET /v1/tools` (narrowed to its scope), and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
 - **Authorization.** Only a start is authorized: `invoke api:tool_calls` under the channel instance `kubeclaw-api` (the user's own grant AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role`, as for `api:agent_runs`; neither permission includes the other), else `403 api_not_permitted` with an audit row (`via` `api`). The tool itself must be one the user could be offered in an API run: granted to the user and inside the ceiling, a **foreground registry tool** (not a built-in, a capability tool, the sandbox tool or a background tool), and not approval-gated unless the start said `approvals: true`. Anything else is one answer, `403 tool_not_available` (`tool not available`), which writes and spends nothing.
 - **One answer for foreign ids.** An id that does not exist, another user's call and an agent run's id are one `404 not_found` (and a tool call's id is a `404` on `/v1/agent-runs`).
 - **Object.** `{id, kind, user, tool, arguments, status, terminal, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `kind` is `tool_call`; `terminal` is as on a run; `approvals` is whether the start asked for approvals (a call parks at most once, so there is no count). `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
@@ -1956,7 +1984,7 @@ In full: `attachments` (the files the parent passed: `[{handle, sha256, mime, si
 
 ### POST /admin/agent-runs/:id/cancel
 
-Grant `admin:agent_runs`, admin. The operator's cancel of an agent run, with the semantics of the owner's [`POST /v1/agent-runs/:id/cancel`](#post-v1agent-runsidcancel): the run's task is cancelled and the answer is the run's operator object (as `GET /admin/agent-runs/:id`), `202` while the run settles (its `status` becomes `cancelled` within seconds), `200` and the unchanged object when the run's task already ended. A foreground run has no task: it belongs to its turn, and the answer is `409 foreground_run` (the body carries the `turn_id`; cancel it with [`POST /admin/turns/:turn_id/cancel`](#post-adminturnsturn_idcancel)). `400` for a non-UUID id; `404` when absent. Audited only when a cancel was requested (`202`): `authz_audit` rows under `task:<id>` and `agent_run:<id>` naming the operator, and `cancelled_by = admin:<operator id>` on the task; a `200` or `409` writes none. `admin admin:agent_runs` can therefore cancel background runs (before this change only `admin:tasks` could cancel their tasks). A direct tool call is answered in the operator's restricted view (see [GET /admin/agent-runs](#get-adminagent-runs)). `kubeclaw-admin agent-run cancel <id>`.
+Grant `admin:agent_runs`, admin. The operator's cancel of an agent run, with the semantics of the owner's [`POST /v1/agent-runs/:id/cancel`](#post-v1agent-runsidcancel): the run's task is cancelled and the answer is the run's operator object (as `GET /admin/agent-runs/:id`), `202` while the run settles (its `status` becomes `cancelled` within seconds), `200` and the unchanged object when the run's task already ended. A foreground run has no task: it belongs to its turn, and the answer is `409 foreground_run` (the body carries the `turn_id`; cancel it with [`POST /admin/turns/:turn_id/cancel`](#post-adminturnsturn_idcancel)). `400` for a non-UUID id; `404` when absent. Audited only when a cancel was requested (`202`): `authz_audit` rows under `task:<id>` and `agent_run:<id>` naming the operator, and `cancelled_by = admin:<operator id>` on the task; a `200` or `409` writes none. `admin admin:agent_runs` can therefore cancel background runs. A direct tool call is answered in the operator's restricted view (see [GET /admin/agent-runs](#get-adminagent-runs)). `kubeclaw-admin agent-run cancel <id>`.
 
 ## Audit
 
@@ -1998,7 +2026,7 @@ Model usage accounting and usage budgets (operator guide: [INSTALL.md](INSTALL.m
 (`401`), grant (`403`), request shape (`400`), the price guard of a cost budget (`422`), then the subject lookup and the work (`404` for an unknown subject).
 
 **Subjects.** A budget has exactly one subject, written in a body as `{"user": "<username or id>"}`, `{"group": "<name>"}` or `{"channel_instance": "<id>"}` and in a path as
-`:subject_kind` (`user`, `group` or `channel_instance`) and `:subject`, percent-encoded (`svc:docs` may be written `svc%3Adocs`). Responses show names, never bare ids. The anonymous principal is the user
+`:subject_kind` (`user`, `group` or `channel_instance`) and `:subject`, percent-encoded (`svc:docs` may be written `svc%3Adocs`). Responses show names, never bare ids. The one leniency on input: `subject.user` (and the `:subject` of a `user` path) also accepts the user id; an unknown user is `404 not_found` with field `user`. The anonymous principal is the user
 `anonymous`; a service principal is the user `svc:<capability>`.
 
 **Limits and amounts.** `metric` is `tokens` or `cost_usd`; `period` is `day` or `month` (UTC calendar). A `tokens` limit is a positive JSON integer. A `cost_usd` limit is a JSON **string**
@@ -2075,7 +2103,7 @@ creation time and id). Query filters: `since` (inclusive) and `until` (exclusive
 | --- | --- | --- |
 | `id` | integer | the ledger row id |
 | `created_at` | RFC 3339 | when the call was recorded (at its end) |
-| `user` | string | the username (the principal id as text when the account is gone) |
+| `user` | user reference | the principal that made the call |
 | `channel_instance`, `conversation_id`, `turn_id`, `agent_run_id`, `via` | string or `null` | where the call came from; `via` is the calling capability on a gateway call |
 | `source` | string | `turn`, `agent`, `compaction` or `gateway` |
 | `model` | string | the model id sent upstream |

@@ -722,6 +722,43 @@ pub async fn rotate_channel_instance_credential_route(
     }
 }
 
+/// The declarations of these routes (the document is the published schema `manifest-channel-instance.schema.json`; `config` stays open).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const PUT: &[&str] = &[
+        "invalid_channel_instance",
+        "name_mismatch",
+        "invalid_oidc",
+        "verifier_not_configured",
+        "unknown_channel_type",
+        "type_immutable",
+        "verification_credential_in_use",
+        "reserved_channel",
+        "missing_field",
+        "unknown_role",
+        "group_policy_not_applicable",
+        "verification_required",
+    ];
+    vec![
+        doc("GET", "/admin/channel-instances", "List channel instances, ordered by id.", "channel-instances")
+            .paged()
+            .ok(200, page(r("ChannelInstance"))),
+        doc("PUT", "/admin/channel-instances/:id", "Create or replace a channel instance (201 created with its credential shown once, 200 replaced).", "channel-instances")
+            .body(r("ChannelInstanceManifest"))
+            .ok(201, r("ChannelInstancePut"))
+            .ok(200, r("ChannelInstancePut"))
+            .errors(PUT),
+        doc("GET", "/admin/channel-instances/:id", "One channel instance.", "channel-instances").ok(200, r("ChannelInstance")),
+        doc("DELETE", "/admin/channel-instances/:id", "Delete a channel instance (repeatable; refused while a schedule uses it).", "channel-instances")
+            .no_content(204)
+            .errors(&["in_use", "reserved_channel"]),
+        doc("POST", "/admin/channel-instances/:id/credential", "Rotate an instance's credential (shown once).", "channel-instances")
+            .ok(200, r("ChannelInstancePut"))
+            .errors(&["reserved_channel"]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

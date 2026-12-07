@@ -16,6 +16,9 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Foreground, Self::Background, Self::Both];
+
     pub fn as_str(self) -> &'static str {
         match self {
             AgentMode::Foreground => "foreground",
@@ -189,4 +192,24 @@ pub async fn delete(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
         .await?
         .rows_affected()
         > 0)
+}
+
+#[cfg(test)]
+mod all_lists_agentmode {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `AgentMode::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: AgentMode) -> usize {
+        match v {
+            AgentMode::Foreground => 0,
+            AgentMode::Background => 1,
+            AgentMode::Both => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = AgentMode::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
 }

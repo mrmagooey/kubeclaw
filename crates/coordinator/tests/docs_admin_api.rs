@@ -704,3 +704,21 @@ fn the_open_body_fields_are_the_documented_open_values() {
         "a sandbox's `commands` and a budget's `limit` are closed"
     );
 }
+
+/// The reference restates the twelve conventions (programme spec section 3) and the probes it does not promise (D-17).
+#[test]
+fn the_reference_restates_the_conventions_and_the_probes() {
+    let doc = read("../../docs/ADMIN-API.md");
+    let start = doc.find("### The twelve conventions").expect("the Conventions part has no numbered restatement");
+    let block = &doc[start..];
+    let end = block.find("\n### ").map_or(block.len(), |i| i + 1);
+    let numbered: Vec<&str> = block[..end].lines().filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit())).collect();
+    assert_eq!(numbered.len(), 12, "{numbered:?}");
+    for (i, l) in numbered.iter().enumerate() {
+        assert!(l.starts_with(&format!("{}. **", i + 1)), "{l}");
+    }
+    assert!(doc.lines().any(|l| l == "## Probes and metrics"), "docs/ADMIN-API.md needs the section `## Probes and metrics`");
+    for needle in ["`GET /readyz`", "`GET /metrics`", "KUBECLAW_METRICS_BIND", "not part of the `/v1` compatibility promise", "**30 seconds**", "**120 seconds**"] {
+        assert!(doc.split_whitespace().collect::<Vec<_>>().join(" ").contains(needle), "the probes section lacks `{needle}`");
+    }
+}

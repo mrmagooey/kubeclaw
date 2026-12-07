@@ -7,6 +7,31 @@ pub enum Verb {
     Admin,
 }
 
+impl Verb {
+    /// Every verb (the unit test below ties it to an exhaustive `match`).
+    pub const ALL: &'static [Verb] = &[Verb::Invoke, Verb::Read, Verb::Admin];
+}
+
+#[cfg(test)]
+mod all_lists_verb {
+    use super::*;
+
+    /// Exhaustive on purpose: a new verb stops this compiling until `Verb::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Verb) -> usize {
+        match v {
+            Verb::Invoke => 0,
+            Verb::Read => 1,
+            Verb::Admin => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_verb_once_in_order() {
+        let indexes: Vec<usize> = Verb::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, vec![0, 1, 2]);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub verb: Verb,

@@ -155,3 +155,18 @@ pub async fn list_authz_audit_route(
         vec![r.id.to_string()]
     })))
 }
+
+/// The declaration of the audit list route.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc("GET", "/admin/audit/authz", "List authorization audit rows, newest first.", "audit")
+        .paged()
+        .query("user", string(), "Only rows of this user (username).")
+        .query("verdict", enum_of(&["allow", "deny"]), "Only rows with this verdict.")
+        .query("resource", string(), "Only rows of exactly this resource.")
+        .query("since", r("Timestamp"), "At or after this instant (RFC 3339).")
+        .query("until", r("Timestamp"), "Before this instant (RFC 3339).")
+        .ok(200, page(r("AuditRow")))
+        .errors(&["invalid_verdict"])]
+}

@@ -1,5 +1,5 @@
 //! Identity operator tools: `GET /admin/identities[?needs_relink=true|false][&channel_instance=<id>]` and
-//! `POST /admin/identities/clear-relink`. Both need `admin:users`, exactly like linking and unlinking.
+//! `POST /admin/identity-relinks/clear`. Both need `admin:users`, exactly like linking and unlinking.
 
 use std::sync::Arc;
 
@@ -176,4 +176,37 @@ pub async fn clear_relink_route(
     })?;
     tracing::info!(admin = %principal.0, action = "clear_relink", instance = ?req.channel_instance, count = cleared, "admin cleared needs_relink");
     Ok(Json(json!({ "cleared": cleared })))
+}
+
+/// The declarations of the identity routes (two handlers are registered from `mod.rs`).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let link = obj_opt(
+        vec![("provider", string()), ("subject", string()), ("username", string())],
+        vec![("fingerprint", nullable(string()))],
+    );
+    let clear = obj_opt(
+        vec![("channel_instance", string())],
+        vec![("native_identity", nullable(string()))],
+    );
+    vec![
+        doc("GET", "/admin/identities", "List identity links, ordered by (provider, subject).", "identities")
+            .paged()
+            .query("needs_relink", boolean(), "Only links that do (true) or do not (false) need a relink.")
+            .query("channel_instance", string(), "Only links of this channel instance.")
+            .ok(200, page(r("Identity"))),
+        doc("POST", "/admin/identities", "Link an identity to a user.", "identities")
+            .body(link)
+            .ok(201, r("Identity"))
+            .errors(&["already_linked", "invalid_identity", "escalation_refused", "service_principal_refused"]),
+        doc("GET", "/admin/identities/:provider/:subject", "One identity link.", "identities").ok(200, r("Identity")),
+        doc("DELETE", "/admin/identities/:provider/:subject", "Unlink an identity (also when it is not linked).", "identities")
+            .no_content(204)
+            .errors(&["invalid_identity", "escalation_refused"]),
+        doc("POST", "/admin/identity-relinks/clear", "Clear `needs_relink` of one identity or a whole channel instance.", "identities")
+            .body(clear)
+            .ok(200, obj(vec![("cleared", integer())]))
+            .errors(&["escalation_refused"]),
+    ]
 }

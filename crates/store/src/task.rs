@@ -33,6 +33,9 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Running, Self::Completed, Self::Failed, Self::Cancelled, Self::TimedOut];
+
     pub fn as_str(self) -> &'static str {
         match self {
             TaskStatus::Running => "running",
@@ -64,6 +67,9 @@ pub enum DeliveryStatus {
 }
 
 impl DeliveryStatus {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::None, Self::Pending, Self::Delivered, Self::Undeliverable, Self::Refused];
+
     pub fn as_str(self) -> &'static str {
         match self {
             DeliveryStatus::None => "none",
@@ -197,6 +203,9 @@ pub enum ResultFiltered {
 }
 
 impl ResultFiltered {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::None, Self::Redacted, Self::Withheld];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ResultFiltered::None => "none",
@@ -1644,4 +1653,68 @@ pub async fn lock_status_within_deadline(
         .bind(id.0)
         .fetch_optional(conn)
         .await
+}
+
+#[cfg(test)]
+mod all_lists_taskstatus {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `TaskStatus::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: TaskStatus) -> usize {
+        match v {
+            TaskStatus::Running => 0,
+            TaskStatus::Completed => 1,
+            TaskStatus::Failed => 2,
+            TaskStatus::Cancelled => 3,
+            TaskStatus::TimedOut => 4,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = TaskStatus::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..5).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_deliverystatus {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `DeliveryStatus::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: DeliveryStatus) -> usize {
+        match v {
+            DeliveryStatus::None => 0,
+            DeliveryStatus::Pending => 1,
+            DeliveryStatus::Delivered => 2,
+            DeliveryStatus::Undeliverable => 3,
+            DeliveryStatus::Refused => 4,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = DeliveryStatus::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..5).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_resultfiltered {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `ResultFiltered::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: ResultFiltered) -> usize {
+        match v {
+            ResultFiltered::None => 0,
+            ResultFiltered::Redacted => 1,
+            ResultFiltered::Withheld => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = ResultFiltered::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
 }

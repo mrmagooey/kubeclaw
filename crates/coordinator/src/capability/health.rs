@@ -33,6 +33,14 @@ pub enum Status {
 }
 
 impl Status {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[
+        Self::Unknown,
+        Self::Healthy,
+        Self::Degraded,
+        Self::Unreachable,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Unknown => "unknown",
@@ -208,7 +216,7 @@ impl Entry {
 }
 
 /// What the admin API serves (spec section 12). Built from the TABLE row; `unknown()` is the shape of a capability with no
-/// row. Timestamps are RFC 3339 UTC with seconds.
+/// row. Timestamps are RFC 3339 UTC with milliseconds (convention 9).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HealthView {
     pub status: String,
@@ -219,7 +227,7 @@ pub struct HealthView {
 }
 
 fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::admin::timefmt::rfc3339(t)
 }
 
 impl HealthView {
@@ -1002,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn health_view_renders_rfc3339_utc_with_seconds_and_keeps_the_code() {
+    fn health_view_renders_rfc3339_utc_with_milliseconds_and_keeps_the_code() {
         use chrono::TimeZone;
         let t = Utc.with_ymd_and_hms(2026, 10, 8, 14, 2, 11).unwrap();
         let row = HealthRow {
@@ -1017,8 +1025,29 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(HealthView::from_row(&row)).unwrap(),
-            serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11Z",
-                               "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused"})
+            serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11.000Z",
+                               "last_checked_at": "2026-10-08T14:02:39.000Z", "last_error": "connect_refused"})
         );
+    }
+}
+
+#[cfg(test)]
+mod all_lists_status {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Status::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Status) -> usize {
+        match v {
+            Status::Unknown => 0,
+            Status::Healthy => 1,
+            Status::Degraded => 2,
+            Status::Unreachable => 3,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Status::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..4).collect::<Vec<_>>());
     }
 }

@@ -3045,7 +3045,7 @@ async fn session_show_password_change_audit_mine_and_own_keys_work_through_the_c
 
     // The server's `field` is printed beside the code.
     let unknown = run_cli(&["--url", &url, "api-key", "list", "--username", "ghost", "--token", &op_token], None);
-    assert!(!unknown.status_ok && unknown.stderr.contains("(user_not_found)"), "{}", unknown.stderr);
+    assert!(!unknown.status_ok && unknown.stderr.contains("(not_found, field: username)"), "{}", unknown.stderr);
     let bad = run_cli(&["--url", &url, "audit", "mine", "--verdict", "maybe", "--token", &bob_token], None);
     assert!(!bad.status_ok && bad.stderr.contains("(invalid_verdict, field: verdict)"), "{}", bad.stderr);
 

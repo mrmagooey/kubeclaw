@@ -216,3 +216,20 @@ pub async fn cancel_task_route(
         .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
     Ok(Json(full_view_after_effect(&state, &row).await))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let item = || one_of(vec![r("Task"), r("TaskToolCall")]);
+    let full = || one_of(vec![r("TaskDetail"), r("TaskToolCall")]);
+    vec![
+        doc("GET", "/admin/tasks", "List every user's background tasks, newest first (a direct tool call's task withholds description and result).", "tasks")
+            .paged()
+            .query("user", string(), "Only tasks of this user (username).")
+            .query("status", enum_of(&super::openapi::enums::task_statuses()), "Only tasks in this status.")
+            .ok(200, page(item())),
+        doc("GET", "/admin/tasks/:id", "One task.", "tasks").ok(200, full()),
+        doc("POST", "/admin/tasks/:id/cancel", "Cancel a task (200 with the task as it is now; a finished task is unchanged).", "tasks").ok(200, full()),
+    ]
+}

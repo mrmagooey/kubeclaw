@@ -251,3 +251,30 @@ pub async fn set_conversation_owner_route(
         .with_field("username")),
     }
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/admin/conversations", "List conversations, newest first.", "conversations")
+            .paged()
+            .query("channel_instance", string(), "Only conversations of this channel instance.")
+            .query("user", string(), "Only conversations owned by this user (username); excludes `unowned`.")
+            .query("unowned", boolean(), "Only conversations without an owner; excludes `user`.")
+            .query("ref", string(), "Only the conversation with this external reference.")
+            .ok(200, page(r("Conversation")))
+            .errors(&["conflicting_parameters", "invalid_id"]),
+        doc("GET", "/admin/conversations/:id", "One conversation.", "conversations").ok(200, r("Conversation")),
+        doc("DELETE", "/admin/conversations/:id", "Erase a conversation and its messages (repeatable).", "conversations")
+            .no_content(204)
+            .errors(&["conversation_busy"]),
+        doc("PUT", "/admin/conversations/:id/owner", "Set the owner of an unowned conversation on an oidc_jwt channel instance.", "conversations")
+            .body(obj(vec![("username", string())]))
+            .ok(200, r("Conversation"))
+            .errors(&["conversation_already_owned", "owner_not_allowed"]),
+        doc("PUT", "/admin/conversations/:id/hold", "Set or clear the retention hold of a conversation.", "conversations")
+            .body(obj(vec![("hold", boolean())]))
+            .ok(200, r("Conversation")),
+    ]
+}

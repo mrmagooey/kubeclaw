@@ -442,6 +442,46 @@ async fn events_route(
     Ok(Sse::new(sse::drive(source, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
 
+/// The declarations of these routes (the caller's own and readable activity).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const GATES: &[&str] = &["activity_disabled", "session_required"];
+    let detail = obj(vec![("epoch", string()), ("turn", r("ActivityTurn")), ("events", array(r("ActivityEvent"))), ("dropped", integer())]);
+    vec![
+        doc("GET", "/v1/activity/turns", "The turns the caller may see: live first, then newest first.", "activity")
+            .query("conversation", uuid(), "Only turns of this conversation.")
+            .paged()
+            .ok(200, page_with(r("ActivityTurn"), vec![("epoch", string())]))
+            .errors(GATES),
+        doc("GET", "/v1/activity/turns/:turn_id", "One turn with its retained events.", "activity").ok(200, detail).errors(GATES),
+    ]
+}
+
+/// The activity stream's frames: one per event kind, plus the notices.
+pub(crate) fn event_frames(item: serde_json::Value) -> Vec<(&'static str, serde_json::Value)> {
+    use super::openapi::schema::*;
+    let kinds = [
+        "turn.started", "turn.ended", "model.started", "model.finished", "tool.started", "tool.finished", "approval.created", "approval.resolved",
+        "run.started", "run.ended", "task.started", "task.settled",
+    ];
+    let mut frames: Vec<(&'static str, serde_json::Value)> = kinds.iter().map(|k| (*k, item.clone())).collect();
+    frames.push(("turn.dropped", obj(vec![("turn_id", string()), ("count", integer())])));
+    frames.push(("turn.evicted", obj(vec![("turn_id", string())])));
+    frames
+}
+
+/// `GET /v1/activity/events`.
+pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc("GET", "/v1/activity/events", "Server-sent events of the turns the caller may see.", "activity")
+        .query("turn", string(), "Only this turn.")
+        .header("Last-Event-ID", string(), "Resume after this event id.")
+        .sse(obj(vec![("epoch", string()), ("items", array(r("ActivityTurn")))]), event_frames(r("ActivityEvent")))
+        .errors(&["activity_disabled", "session_required", "too_many_streams"])]
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::gate;

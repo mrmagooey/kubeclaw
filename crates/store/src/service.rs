@@ -52,6 +52,9 @@ pub enum ServiceScope {
 }
 
 impl ServiceScope {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::Shared, Self::PerUser];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ServiceScope::Shared => "shared",
@@ -77,6 +80,15 @@ pub enum ServiceStatus {
 }
 
 impl ServiceStatus {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[
+        Self::Pending,
+        Self::Active,
+        Self::Rejected,
+        Self::Disabled,
+        Self::Deleting,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             ServiceStatus::Pending => "pending",
@@ -402,4 +414,45 @@ pub async fn orphaned_service_ids(
     .bind(limit)
     .fetch_all(db)
     .await
+}
+
+#[cfg(test)]
+mod all_lists_servicescope {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `ServiceScope::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: ServiceScope) -> usize {
+        match v {
+            ServiceScope::Shared => 0,
+            ServiceScope::PerUser => 1,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = ServiceScope::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..2).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod all_lists_servicestatus {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `ServiceStatus::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: ServiceStatus) -> usize {
+        match v {
+            ServiceStatus::Pending => 0,
+            ServiceStatus::Active => 1,
+            ServiceStatus::Rejected => 2,
+            ServiceStatus::Disabled => 3,
+            ServiceStatus::Deleting => 4,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = ServiceStatus::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..5).collect::<Vec<_>>());
+    }
 }

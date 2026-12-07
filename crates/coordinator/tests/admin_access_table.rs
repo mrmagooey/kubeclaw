@@ -147,8 +147,8 @@ fn the_data_governance_routes_carry_their_grants() {
     let table = route_table();
     for (m, p, resource, verb) in [
         ("GET", "/admin/audit/authz/export", "admin:audit", Verb::Read),
-        ("GET", "/admin/volumes/orphans", "admin:volumes", Verb::Read),
-        ("POST", "/admin/volumes/orphans/release", "admin:volumes", Verb::Admin),
+        ("GET", "/admin/volume-orphans", "admin:volumes", Verb::Read),
+        ("POST", "/admin/volume-orphans/release", "admin:volumes", Verb::Admin),
     ] {
         let s = table.iter().find(|s| s.method.as_str() == m && s.path == p).unwrap_or_else(|| panic!("table lacks {m} {p}"));
         assert_eq!(s.access, Access::Grant { resource, verb }, "{m} {p}");
@@ -306,7 +306,7 @@ const HANDLER_ENFORCED: &[Route] = &[
 ];
 
 /// Any valid credential and nothing else.
-const PLAIN_AUTHENTICATED: &[Route] = &[("DELETE", "/v1/session"), ("GET", "/v1/session"), ("GET", "/v1/audit")];
+const PLAIN_AUTHENTICATED: &[Route] = &[("DELETE", "/v1/session"), ("GET", "/v1/session"), ("GET", "/v1/audit"), ("GET", "/v1/openapi.json")];
 
 fn routes_where(f: impl Fn(&Access) -> bool) -> BTreeSet<Route> {
     let table: &'static [RouteSpec] = Box::leak(route_table().into_boxed_slice());

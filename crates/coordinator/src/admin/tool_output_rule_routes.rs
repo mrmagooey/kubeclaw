@@ -174,3 +174,34 @@ pub async fn delete_rule_route(
     tracing::info!(admin = %principal.0, kind = "tool_output_rule", action = "delete", "admin tool output rule delete");
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let body = obj_opt(
+        vec![
+            ("matcher", obj(vec![("kind", enum_of(&["literal", "regex"])), ("value", string())])),
+            ("action", enum_of(&["redact", "withhold"])),
+            ("tools", array(string())),
+        ],
+        vec![
+            ("name", string()),
+            ("label", string()),
+            ("rich", enum_of(&["keep", "drop"])),
+            ("enabled", boolean()),
+        ],
+    );
+    vec![
+        doc("GET", "/admin/tool-output-rules", "List tool output rules, ordered by name, with the matches this replica counted.", "tool-output-rules")
+            .paged()
+            .ok(200, page(r("ToolOutputRuleRead"))),
+        doc("PUT", "/admin/tool-output-rules/:name", "Create or replace a rule (201 created, 200 replaced).", "tool-output-rules")
+            .body(body)
+            .ok(201, r("ToolOutputRulePut"))
+            .ok(200, r("ToolOutputRulePut"))
+            .errors(&["invalid_rule", "too_many_rules"]),
+        doc("GET", "/admin/tool-output-rules/:name", "One rule with its match counter.", "tool-output-rules").ok(200, r("ToolOutputRuleRead")),
+        doc("DELETE", "/admin/tool-output-rules/:name", "Delete a rule (repeatable).", "tool-output-rules").no_content(204),
+    ]
+}

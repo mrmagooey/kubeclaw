@@ -18,15 +18,12 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::manifest_error::name_mismatch;
-use super::strict::{NoBody, AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
+use super::strict::{AdminPath, NoParams, PageParams, StrictJson, StrictPage, StrictQuery, from_value_as};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{require_admin_grant, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
-
-/// A class cannot be named this: `/admin/volumes/orphans` is the post-restore orphan list route, which wins over `/admin/volumes/:name`.
-pub const RESERVED_NAME: &str = "orphans";
 
 /// The default `idle_days` of a principal or conversation class (V3).
 pub const DEFAULT_IDLE_DAYS: u32 = 30;
@@ -253,9 +250,6 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
     if !is_class_name(&c.name) {
         return Err(invalid("name", "name must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit"));
     }
-    if c.name == RESERVED_NAME {
-        return Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")));
-    }
     if !volume::SCOPES.contains(&c.scope.as_str()) {
         return Err(invalid(
             "scope",
@@ -472,26 +466,6 @@ pub async fn delete_volume_route(
 
 // ---------- orphan PVCs and the post-restore hold (docs/specs/2026-12-01-v2-data-governance.md 9.4) ----------
 
-/// `PUT /admin/volumes/orphans`: the static orphan route shadows `/admin/volumes/:name`, so a PUT of the reserved name lands here
-/// and is answered with the same 400 a body naming it gets.
-#[allow(clippy::result_large_err)]
-pub async fn put_reserved_name_route(_: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-    _: NoBody,
-) -> Result<Response, AdminError> {
-    Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
-}
-
-/// `DELETE /admin/volumes/orphans`: a class created under that name before it was reserved must stay deletable.
-#[allow(clippy::result_large_err)]
-pub async fn delete_reserved_name_route(
-    state: State<Arc<AdminState>>,
-    authed: Authed,
-    StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<StatusCode, AdminError> {
-    delete_volume_route(state, authed, AdminPath(RESERVED_NAME.to_string()), StrictQuery(NoParams {})).await
-}
-
 fn volumes_unavailable() -> AdminError {
     AdminError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -529,7 +503,7 @@ async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, 
     })
 }
 
-/// `GET /admin/volumes/orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
+/// `GET /admin/volume-orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
 #[allow(clippy::result_large_err)]
 pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed,
     StrictQuery(_): StrictQuery<NoParams>,
@@ -577,7 +551,7 @@ pub struct ReleaseBody {
     expected_names_sha256: Option<String>,
 }
 
-/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `503 volumes_unavailable`,
+/// `POST /admin/volume-orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `503 volumes_unavailable`,
 /// the listing (`503`: never released blind), `409 orphans_changed` (the count, and the names hash when one was given), then the release
 /// of the marker read at the start only (`409 hold_changed` when a newer restore marker replaced it meanwhile, `409 no_hold` when it was
 /// released meanwhile), one audit row and the gauge.
@@ -620,7 +594,7 @@ pub async fn release_orphans_route(
     crate::turn::volume::set_orphan_sweep_held(false);
     let reason = format!("restore hold released: expected_orphans={}", body.expected_orphans);
     if let Err(e) =
-        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volumes:orphans", "allow", &reason, Some("admin")).await
+        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volume-orphans:release", "allow", &reason, Some("admin")).await
     {
         tracing::error!(error = ?e, "writing the restore hold release audit row failed");
     }
@@ -725,6 +699,47 @@ pub async fn delete_instance_route(
         .map_err(|_| AdminError::internal())?;
     tracing::info!(admin = %principal.0, kind = "volume", name = %name, instance = %id, action = "delete_instance", "admin volume instance erase");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const CLASS: &[&str] = &["invalid_volume", "name_mismatch", "volume_immutable", "volumes_unavailable"];
+    const ORPHANS: &[&str] = &["volumes_unavailable", "kubernetes_unavailable"];
+    let class_body = obj_opt(
+        vec![("name", string()), ("scope", enum_of(&kubeclaw_store::volume::SCOPES))],
+        vec![
+            ("size_mib", integer()),
+            ("storage_class", string()),
+            ("idle_days", integer()),
+            ("claim", string()),
+            ("description", string()),
+        ],
+    );
+    let release = obj_opt(vec![("expected_orphans", integer())], vec![("expected_names_sha256", string())]);
+    vec![
+        doc("GET", "/admin/volumes", "List volume classes, ordered by name.", "volumes").paged().ok(200, page(r("VolumeClass"))),
+        doc("GET", "/admin/volume-orphans", "The post-restore hold on orphan PVC deletion and the orphan candidates (a report).", "volumes")
+            .ok(200, r("VolumeOrphans"))
+            .errors(ORPHANS),
+        doc("POST", "/admin/volume-orphans/release", "Release the restore hold after the operator reviewed the orphans (a report).", "volumes")
+            .body(release)
+            .ok(200, r("VolumeOrphansReleased"))
+            .errors(&["no_hold", "orphans_changed", "hold_changed", "volumes_unavailable", "kubernetes_unavailable"]),
+        doc("PUT", "/admin/volumes/:name", "Create or replace a volume class (201 created, 200 replaced).", "volumes")
+            .body(class_body)
+            .ok(201, r("VolumeClass"))
+            .ok(200, r("VolumeClass"))
+            .errors(CLASS),
+        doc("GET", "/admin/volumes/:name", "One volume class.", "volumes").ok(200, r("VolumeClass")),
+        doc("DELETE", "/admin/volumes/:name", "Delete a volume class (repeatable).", "volumes")
+            .no_content(204)
+            .errors(&["volume_in_use", "volume_has_instances"]),
+        doc("GET", "/admin/volumes/:name/instances", "List the instances of a class.", "volumes").paged().ok(200, page(r("VolumeInstance"))),
+        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204),
+        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204),
+    ]
 }
 
 #[cfg(test)]

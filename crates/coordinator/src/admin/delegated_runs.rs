@@ -161,6 +161,22 @@ async fn full_agent_run(
     Ok(v)
 }
 
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/v1/delegated/runs", "The granted users' agent runs and tool calls (`runs_read`), without task text, arguments or results.", "delegated")
+            .query("user", string(), "Only this granted user.")
+            .paged()
+            .ok(200, page(one_of(vec![r("AgentRunItem"), r("ToolCallItem")])))
+            .errors(&["session_required"]),
+        doc("GET", "/v1/delegated/runs/:id", "One granted run: an agent run with its task and result, or a tool call without arguments or result.", "delegated")
+            .ok(200, one_of(vec![r("DelegatedAgentRun"), r("ToolCallItem")]))
+            .errors(&["session_required"]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

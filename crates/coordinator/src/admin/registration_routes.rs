@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::access::Authed;
+use super::userref::UserRefs;
 use super::{AdminState};
 
 
@@ -21,19 +22,21 @@ pub struct RegistrationView {
     pending_max: i32,
     #[serde(serialize_with = "super::timefmt::ser::dt")]
     updated_at: chrono::DateTime<chrono::Utc>,
-    updated_by: Option<String>,
+    /// A user reference (`null` when no user set the policy yet).
+    updated_by: serde_json::Value,
 }
 
-impl From<RegistrationPolicyRecord> for RegistrationView {
-    fn from(r: RegistrationPolicyRecord) -> Self {
-        Self {
+impl RegistrationView {
+    async fn load(state: &AdminState, r: RegistrationPolicyRecord) -> Result<Self, AdminError> {
+        let users = UserRefs::load(&state.pool, r.updated_by.into_iter().collect()).await?;
+        Ok(Self {
             mode: r.policy.mode.as_str(),
             allowed_groups: r.policy.allowed_groups,
             allowed_email_domains: r.policy.allowed_email_domains,
             pending_max: r.policy.pending_max,
             updated_at: r.updated_at,
-            updated_by: r.updated_by.map(|u| u.to_string()),
-        }
+            updated_by: users.opt(r.updated_by),
+        })
     }
 }
 
@@ -58,7 +61,7 @@ pub async fn get_registration_route(
         tracing::error!(error = %e, "reading the registration policy failed");
         AdminError::internal()
     })?;
-    Ok(Json(rec.into()))
+    Ok(Json(RegistrationView::load(&state, rec).await?))
 }
 
 pub async fn put_registration_route(
@@ -87,5 +90,22 @@ pub async fn put_registration_route(
         AdminError::internal()
     })?;
     tracing::info!(admin = %principal.0, kind = "registration", action = "put", summary = %registration_policy::summary(&policy), "admin registration policy set");
-    Ok(Json(rec.into()))
+    Ok(Json(RegistrationView::load(&state, rec).await?))
+}
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let policy = obj_opt(
+        vec![("mode", enum_of(&super::openapi::enums::registration_modes())), ("pending_max", integer())],
+        vec![("allowed_groups", array(string())), ("allowed_email_domains", array(string()))],
+    );
+    vec![
+        doc("GET", "/admin/registration", "The install-wide registration policy.", "registration").ok(200, r("Registration")),
+        doc("PUT", "/admin/registration", "Replace the registration policy.", "registration")
+            .body(policy)
+            .ok(200, r("Registration"))
+            .errors(&["invalid_registration_policy"]),
+    ]
 }

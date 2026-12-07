@@ -502,3 +502,34 @@ async fn events(
     }
     Ok(Sse::new(sse::drive(rx, feed, first, permit, timing)).into_response())
 }
+
+/// The declarations of the run-approval and run-event routes of both kinds.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    // The approval frame of a run stream: with `arguments` and the digest for the credential that may read them, else redacted (no digest).
+    let approval_frame = || one_of(vec![r("ApprovalDetail"), r("ApprovalRedacted")]);
+    let approval = |path: &'static str, what: &'static str| {
+        doc("GET", path, what, "runs").ok(200, r("ApprovalDetail"))
+    };
+    let events = |path: &'static str, what: &'static str, run: &str| {
+        doc("GET", path, what, "runs")
+            .header("Last-Event-ID", string(), "Resume after this event id.")
+            .sse(
+                r(run),
+                vec![
+                    ("run.updated", r(run)),
+                    ("run.deleted", obj(vec![("id", uuid())])),
+                    ("approval.created", approval_frame()),
+                    ("approval.resolved", approval_frame()),
+                ],
+            )
+            .errors(&["too_many_streams"])
+    };
+    vec![
+        approval("/v1/agent-runs/:id/approval", "The approval a parked agent run waits on (with its arguments, for a credential allowed to read them)."),
+        approval("/v1/tool-calls/:id/approval", "The approval a parked tool call waits on (with its arguments, for a credential allowed to read them)."),
+        events("/v1/agent-runs/:id/events", "Server-sent events of one agent run.", "AgentRun"),
+        events("/v1/tool-calls/:id/events", "Server-sent events of one tool call.", "ToolCall"),
+    ]
+}

@@ -1,0 +1,3 @@
+# Operations that legitimately have no validated 2xx in the coordinator's route tests (scripts/openapi-coverage.sh).
+# One per line: `METHOD /route/:template | one-line reason` (needs Kubernetes, needs a secret backend, always 503 in the test world, ...).
+# A listed operation that a test covers is a stale entry and fails the script. Today every declared operation is covered: the list is empty.

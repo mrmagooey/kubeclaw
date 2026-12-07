@@ -41,6 +41,9 @@ pub enum Filtered {
 }
 
 impl Filtered {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::None, Self::Redacted, Self::Withheld];
+
     /// The stronger of two passes.
     pub fn max(self, o: Self) -> Self {
         std::cmp::max(self, o)
@@ -327,3 +330,23 @@ impl OutputRules {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod all_lists_filtered {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `Filtered::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: Filtered) -> usize {
+        match v {
+            Filtered::None => 0,
+            Filtered::Redacted => 1,
+            Filtered::Withheld => 2,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = Filtered::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..3).collect::<Vec<_>>());
+    }
+}

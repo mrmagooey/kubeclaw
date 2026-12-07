@@ -204,6 +204,24 @@ pub async fn rotate_service_token_route(
     Ok(Json(rotate_reply(token, svc.token_epoch)))
 }
 
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const CODES: &[&str] = &["capability_has_workload", "service_principal_disabled", "invalid_ttl", "invalid_name"];
+    let body = obj_opt(vec![], vec![("ttl_secs", integer())]);
+    vec![
+        doc("POST", "/admin/registry/capabilities/:name/service-token", "Mint a service token for a capability (shown once).", "registry")
+            .body(body.clone())
+            .ok(201, r("ServiceToken"))
+            .errors(CODES),
+        doc("POST", "/admin/registry/capabilities/:name/service-token/rotate", "Rotate a capability's token epoch (a legacy capability gets a new token, a workload capability the new epoch).", "registry")
+            .body(body)
+            .ok(200, r("ServiceTokenRotation"))
+            .errors(CODES),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -77,6 +77,9 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::ReservedName, Self::InvalidName, Self::Duplicate, Self::NotAllowed, Self::PinMismatch];
+
     pub fn as_str(self) -> &'static str {
         match self {
             DropReason::ReservedName => "reserved_name",
@@ -496,5 +499,27 @@ mod tests {
         // Duplicates are skipped on both sides: the first non-duplicate entry is the one compared.
         let with_dup = surf(vec![entry("a", &s2, Some("duplicate")), entry("a", &s1, Some("pin_mismatch"))]);
         assert!(drift_events(Some(&p), Some(&new), &with_dup).is_empty(), "the non-duplicate entry has the prior sha");
+    }
+}
+
+#[cfg(test)]
+mod all_lists_dropreason {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `DropReason::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: DropReason) -> usize {
+        match v {
+            DropReason::ReservedName => 0,
+            DropReason::InvalidName => 1,
+            DropReason::Duplicate => 2,
+            DropReason::NotAllowed => 3,
+            DropReason::PinMismatch => 4,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = DropReason::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..5).collect::<Vec<_>>());
     }
 }

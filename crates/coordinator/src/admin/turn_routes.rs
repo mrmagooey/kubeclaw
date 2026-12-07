@@ -144,3 +144,19 @@ pub async fn cancel_turn_route(
     let users = UserRefs::load_after_effect(&state.pool, vec![turn.principal.0]).await;
     Ok((status, Json(turn_json(&turn, &users))))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/admin/turns", "List the live turns (running and queued) of this replica, oldest first.", "turns")
+            .paged()
+            .query("user", string(), "Only turns of this user (username).")
+            .ok(200, page(r("Turn"))),
+        doc("GET", "/admin/turns/:turn_id", "One live turn.", "turns").ok(200, r("Turn")),
+        doc("POST", "/admin/turns/:turn_id/cancel", "Cancel a live turn (202 requested, 200 when it is already cancelling).", "turns")
+            .ok(202, r("Turn"))
+            .ok(200, r("Turn")),
+    ]
+}

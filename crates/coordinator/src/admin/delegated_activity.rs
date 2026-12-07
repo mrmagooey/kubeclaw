@@ -344,3 +344,40 @@ async fn events_route(
     ))
     .into_response())
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const GATES: &[&str] = &["activity_disabled", "session_required"];
+    vec![
+        doc(
+            "GET",
+            "/v1/delegated/activity/turns",
+            "The granted users' turns (`activity`): live first, then newest first.",
+            "delegated",
+        )
+        .query("user", string(), "Only this granted user.")
+        .query("conversation", uuid(), "Only turns of this conversation.")
+        .paged()
+        .ok(200, page_with(r("ActivityTurn"), vec![("epoch", string())]))
+        .errors(GATES),
+        doc(
+            "GET",
+            "/v1/delegated/activity/events",
+            "Server-sent events of the granted users' turns.",
+            "delegated",
+        )
+        .query("user", string(), "Only this granted user.")
+        .query("turn", string(), "Only this turn.")
+        .header("Last-Event-ID", string(), "Resume after this event id.")
+        .sse(
+            obj(vec![
+                ("epoch", string()),
+                ("items", array(r("ActivityTurn"))),
+            ]),
+            super::activity_api::event_frames(r("DelegatedActivityEvent")),
+        )
+        .errors(&["activity_disabled", "session_required", "too_many_streams"]),
+    ]
+}

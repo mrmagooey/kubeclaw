@@ -469,14 +469,7 @@ pub async fn report_route(
     Ok(Json(ReportResponse {
         from_date: from.to_string(),
         to_date: to.to_string(),
-        group_by: match group_by {
-            GroupBy::User => "user",
-            GroupBy::Group => "group",
-            GroupBy::ChannelInstance => "channel_instance",
-            GroupBy::Model => "model",
-            GroupBy::Day => "day",
-            GroupBy::Source => "source",
-        },
+        group_by: group_by.as_str(),
         rows: rows_response(rows),
     }))
 }
@@ -584,6 +577,121 @@ pub async fn calls_route(
             .collect(),
         next_cursor,
     }))
+}
+
+/// The declarations of the budget, usage report and call routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let subject = || {
+        one_of(vec![
+            obj(vec![("user", string())]),
+            obj(vec![("group", string())]),
+            obj(vec![("channel_instance", string())]),
+        ])
+    };
+    let put = obj(vec![
+        ("subject", subject()),
+        ("metric", enum_of(&super::openapi::enums::metrics())),
+        ("period", enum_of(&super::openapi::enums::periods())),
+        ("limit", one_of(vec![integer(), string()])),
+    ]);
+    let source = enum_of(&super::openapi::enums::usage_sources());
+    vec![
+        doc(
+            "PUT",
+            "/admin/usage/budgets",
+            "Set a budget (201 created, 200 replaced).",
+            "usage",
+        )
+        .body(put)
+        .ok(201, r("Budget"))
+        .ok(200, r("Budget"))
+        .errors(&[
+            "invalid_subject",
+            "invalid_metric",
+            "invalid_period",
+            "invalid_limit",
+            "unpriced_models",
+        ]),
+        doc(
+            "GET",
+            "/admin/usage/budgets",
+            "List budgets with their spend now.",
+            "usage",
+        )
+        .paged()
+        .ok(200, page(r("Budget"))),
+        doc(
+            "GET",
+            "/admin/usage/budgets/:subject_kind/:subject/:metric/:period",
+            "One budget with its spend now.",
+            "usage",
+        )
+        .ok(200, r("Budget"))
+        .errors(&["invalid_subject_kind", "invalid_metric", "invalid_period"]),
+        doc(
+            "DELETE",
+            "/admin/usage/budgets/:subject_kind/:subject/:metric/:period",
+            "Remove a budget (repeatable).",
+            "usage",
+        )
+        .no_content(204)
+        .errors(&["invalid_subject_kind", "invalid_metric", "invalid_period"]),
+        doc(
+            "GET",
+            "/admin/usage",
+            "The usage report of a UTC date range, grouped.",
+            "usage",
+        )
+        .query(
+            "from_date",
+            super::openapi::components::date(),
+            "First day, YYYY-MM-DD (default: the first of this month).",
+        )
+        .query(
+            "to_date",
+            super::openapi::components::date(),
+            "Last day, YYYY-MM-DD (default: today).",
+        )
+        .query(
+            "group_by",
+            enum_of(&super::openapi::enums::group_bys()),
+            "Grouping key (default `user`).",
+        )
+        .query("user", string(), "Only this user (username).")
+        .query("group", string(), "Only this group.")
+        .query("channel_instance", string(), "Only this channel instance.")
+        .query("model", string(), "Only this model.")
+        .query("source", source.clone(), "Only this source of the call.")
+        .ok(200, r("UsageAdminReport"))
+        .errors(&[
+            "invalid_date",
+            "invalid_range",
+            "range_too_long",
+            "invalid_group_by",
+            "invalid_source",
+        ]),
+        doc(
+            "GET",
+            "/admin/usage/calls",
+            "The individual model calls, newest first.",
+            "usage",
+        )
+        .paged()
+        .query(
+            "since",
+            r("Timestamp"),
+            "At or after this instant (RFC 3339).",
+        )
+        .query("until", r("Timestamp"), "Before this instant (RFC 3339).")
+        .query("user", string(), "Only this user (username).")
+        .query("channel_instance", string(), "Only this channel instance.")
+        .query("model", string(), "Only this model.")
+        .query("source", source, "Only this source of the call.")
+        .ok(200, page(r("UsageCall")))
+        .errors(&["invalid_range", "invalid_source"]),
+    ]
 }
 
 #[cfg(test)]

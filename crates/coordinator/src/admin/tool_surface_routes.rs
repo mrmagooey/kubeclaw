@@ -51,3 +51,11 @@ pub async fn get_capability_tools_route(
         .map_err(|_| AdminError::internal())?;
     Ok(Json(tool_surface_view(row)))
 }
+
+/// The declaration of this route.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc("GET", "/admin/registry/capabilities/:name/tools", "The tool surface the health prober last recorded for a capability.", "registry")
+        .ok(200, r("CapabilityToolSurface"))]
+}

@@ -466,7 +466,7 @@ async fn an_api_key_is_described_with_its_own_credential_and_every_kind_works() 
     assert_eq!(e.get("/v1/session", &plain).await.0, 401);
 }
 
-/// A tool-scoped key reaches `/v1/tool-calls*`, `GET /v1/session` and `GET /v1/tools` (cycle F, deliberately) and NOTHING else: every other route of the table, every method, answers
+/// A tool-scoped key reaches `/v1/tool-calls*`, `GET /v1/session`, `GET /v1/tools` (cycle F) and `GET /v1/openapi.json` (cycle G: the static API description), deliberately, and NOTHING else: every other route of the table, every method, answers
 /// `403 key_scope` before the route's own checks (the one public route, login, needs no credential at all).
 #[tokio::test]
 async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
@@ -508,6 +508,7 @@ async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
         reached,
         vec![
             "DELETE /v1/tool-calls/:id".to_string(),
+            "GET /v1/openapi.json".to_string(),
             "GET /v1/session".to_string(),
             "GET /v1/tool-calls".to_string(),
             "GET /v1/tool-calls/:id".to_string(),
@@ -691,7 +692,10 @@ async fn own_keys_are_listed_created_read_and_revoked_and_another_users_key_id_i
     // Another user's key id is the 404 of a missing one, on read and on revoke; it stays untouched.
     for (m, st) in [(Method::GET, 404), (Method::DELETE, 404)] {
         let (s, v) = e.send(m, &format!("/v1/api-keys/{b_id}"), &a, None).await;
-        assert_eq!((s, code(&v)), (st, "api_key_not_found"));
+        assert_eq!(
+            (s, code(&v), v["field"].as_str()),
+            (st, "not_found", Some("id"))
+        );
     }
     assert!(e.get(&format!("/v1/api-keys/{b_id}"), &b).await.1["revoked_at"].is_null());
     // Revoke is repeatable (204), the row stays.
@@ -855,7 +859,10 @@ async fn the_operator_key_routes_refuse_the_self_service_path_without_the_grant_
             Some(json!({"name": "x"})),
         )
         .await;
-    assert_eq!((s, code(&v)), (404, "user_not_found"));
+    assert_eq!(
+        (s, code(&v), v["field"].as_str()),
+        (404, "not_found", Some("username"))
+    );
     // The escalation guard: dave holds a grant alice lacks.
     let (s, v) = e
         .send(

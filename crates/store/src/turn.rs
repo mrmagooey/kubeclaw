@@ -22,6 +22,8 @@ macro_rules! string_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum $name { $($variant),+ }
         impl $name {
+            /// Every variant, generated from the same list as the enum (it cannot drift).
+            pub const ALL: &'static [$name] = &[$($name::$variant),+];
             /// The stored text (the column's CHECK values).
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $s),+ }

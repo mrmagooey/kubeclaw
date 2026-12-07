@@ -311,3 +311,17 @@ pub async fn mint_channel_token_route(
         }),
     ))
 }
+
+/// The declaration of this route.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let body = obj_opt(
+        vec![("channel_type", string()), ("workload", string()), ("principal", string())],
+        vec![("entries", array(string())), ("ttl_secs", integer())],
+    );
+    vec![doc("POST", "/admin/channel-tokens", "Mint a token for a channel adapter (shown once).", "channel-tokens")
+        .body(body)
+        .ok(201, r("ChannelToken"))
+        .errors(&["invalid_ttl", "invalid_principal", "invalid_entries", "no_allowed_entries", "unknown_workload", "unknown_channel_type", "reserved_channel"])]
+}

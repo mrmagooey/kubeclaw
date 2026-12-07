@@ -680,6 +680,47 @@ async fn events_route(
     .into_response())
 }
 
+/// The declarations of these routes (the delegate's view of an approval).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/v1/delegated/approvals", "The granted users' approvals (`approvals_read`); a delegate who may decide sees the arguments of a pending one.", "delegated")
+            .query("user", string(), "Only this granted user.")
+            .query("status", enum_of(&super::openapi::enums::approval_statuses()), "Only approvals in this state.")
+            .paged()
+            .ok(200, page(r("DelegatedApproval")))
+            .errors(&["session_required"]),
+        doc("GET", "/v1/delegated/approvals/:id", "One granted approval.", "delegated").ok(200, r("DelegatedApproval")).errors(&["session_required"]),
+        doc("POST", "/v1/delegated/approvals/:id/decision", "Decide a granted user's pending approval (`approvals_decide`).", "delegated")
+            .body(obj(vec![("decision", enum_of(&["approve", "deny"])), ("arguments_sha256", string())]))
+            .ok(200, r("DelegatedApproval"))
+            .ok(202, r("DelegatedApproval"))
+            .errors(&["session_required", "tool_grant_required", "invalid_decision", "arguments_mismatch", "not_pending"]),
+    ]
+}
+
+/// `GET /v1/delegated/approval-events`.
+pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc(
+        "GET",
+        "/v1/delegated/approval-events",
+        "Server-sent events of the granted users' approvals.",
+        "delegated",
+    )
+    .header("Last-Event-ID", string(), "Resume after this event id.")
+    .sse(
+        obj(vec![("items", array(r("DelegatedApproval")))]),
+        vec![
+            ("approval.created", r("DelegatedApproval")),
+            ("approval.resolved", r("DelegatedApproval")),
+        ],
+    )
+    .errors(&["session_required", "too_many_streams"])]
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::approval_api::to_json;

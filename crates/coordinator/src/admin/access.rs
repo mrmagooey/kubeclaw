@@ -223,11 +223,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
     }
 }
 
-/// The routes a tool-call key may reach: `/v1/tool-calls*`, `GET /v1/session` (so a client can learn what it holds) and `GET /v1/tools`
-/// (the tools it may call, narrowed to its scope). Nothing else:
+/// The routes a tool-call key may reach: `/v1/tool-calls*`, `GET /v1/session` (so a client can learn what it holds), `GET /v1/tools`
+/// (the tools it may call, narrowed to its scope) and `GET /v1/openapi.json` (the static description of the API: the same for everyone,
+/// nothing of the deployment in it). Nothing else:
 /// the test `a_tool_key_reaches_only_its_routes` walks the whole route table.
 pub(crate) fn tool_key_may_reach(method: &Method, template: &str) -> bool {
-    template.starts_with(super::tool_call_api::PATH_PREFIX) || (method == Method::GET && matches!(template, "/v1/session" | "/v1/tools"))
+    template.starts_with(super::tool_call_api::PATH_PREFIX) || (method == Method::GET && matches!(template, "/v1/session" | "/v1/tools" | "/v1/openapi.json"))
 }
 
 /// Fail-closed access middleware; apply with `.route_layer` so unmatched paths stay 404. An unlisted method on a listed path is
@@ -458,6 +459,8 @@ mod tests {
         // The router constructors in mod.rs: each snippet may appear exactly this many times.
         const ALLOWED: Allowed = &[
             ("mod.rs", ".merge(session_routes::routes())", 1),
+            ("mod.rs", ".merge(openapi::routes())", 1),
+            ("mod.rs", ".layer(axum::middleware::from_fn(openapi::check::layer))", 1),
             ("mod.rs", ".merge(api_key_routes::own_routes())", 1),
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),

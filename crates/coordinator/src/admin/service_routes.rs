@@ -477,3 +477,33 @@ pub async fn disable_service_route(
     )
     .await
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let create = obj_opt(
+        vec![("name", string()), ("url", string()), ("auth", string())],
+        vec![("secret", nullable(string())), ("per_user", boolean())],
+    );
+    vec![
+        doc("GET", "/admin/services", "List services (operator and user-created), newest first.", "services")
+            .paged()
+            .query("user", string(), "Only services owned by this user (username); excludes `operator`.")
+            .query("operator", boolean(), "Only operator services (no owner); excludes `user`.")
+            .query("status", enum_of(&super::openapi::enums::service_statuses()), "Only services in this status.")
+            .ok(200, page(r("Service")))
+            .errors(&["conflicting_parameters"]),
+        doc("POST", "/admin/services", "Create an operator service, active at once.", "services")
+            .body(create)
+            .ok(201, r("Service"))
+            .errors(&["invalid_secret_mode", "backend_cannot_store_keys", "invalid_name", "service_name_taken", "invalid_url", "invalid_auth", "unknown_secret"]),
+        doc("GET", "/admin/services/:id", "One service.", "services").ok(200, r("Service")),
+        doc("DELETE", "/admin/services/:id", "Delete a service (repeatable; 202 when a backend failure left it for the reaper).", "services")
+            .no_content(204)
+            .ok(202, obj(vec![("status", constant("deleting"))])),
+        doc("POST", "/admin/services/:id/approve", "Approve a pending or disabled service.", "services").ok(200, r("Service")).errors(&["invalid_service_state"]),
+        doc("POST", "/admin/services/:id/reject", "Reject a pending service.", "services").ok(200, r("Service")).errors(&["invalid_service_state"]),
+        doc("POST", "/admin/services/:id/disable", "Disable a pending or active service.", "services").ok(200, r("Service")).errors(&["invalid_service_state"]),
+    ]
+}

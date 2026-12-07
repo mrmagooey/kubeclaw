@@ -22,6 +22,9 @@ pub enum QuotaKind {
 }
 
 impl QuotaKind {
+    /// Every variant (a unit test ties it to an exhaustive `match`, so a new variant cannot be forgotten).
+    pub const ALL: &'static [Self] = &[Self::LlmTurn, Self::ToolInvocation, Self::ScheduleCreate, Self::ScheduleFire, Self::LlmCall, Self::EmbeddingCall, Self::TaskCreate, Self::AttachmentFetch, Self::AgentRun];
+
     /// Kinds the GATEWAY path charges to the channel instance's bucket as well as the principal's: its model-spend kinds. Only the gateway
     /// consults this; a turn-mode `check_and_consume` charges whatever channel it is handed, whatever the kind (the turn, tool,
     /// schedule, `task_create` and `agent_run` calls of the turn and API paths pass their channel instance).
@@ -406,5 +409,31 @@ mod tests {
             u64::MAX,
             "a bucket that never refills never has a finite retry-after"
         );
+    }
+}
+
+#[cfg(test)]
+mod all_lists_quotakind {
+    use super::*;
+
+    /// Exhaustive on purpose: a new variant stops this compiling until `QuotaKind::ALL` (and so the OpenAPI enum) is updated.
+    fn index(v: QuotaKind) -> usize {
+        match v {
+            QuotaKind::LlmTurn => 0,
+            QuotaKind::ToolInvocation => 1,
+            QuotaKind::ScheduleCreate => 2,
+            QuotaKind::ScheduleFire => 3,
+            QuotaKind::LlmCall => 4,
+            QuotaKind::EmbeddingCall => 5,
+            QuotaKind::TaskCreate => 6,
+            QuotaKind::AttachmentFetch => 7,
+            QuotaKind::AgentRun => 8,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indexes: Vec<usize> = QuotaKind::ALL.iter().map(|v| index(*v)).collect();
+        assert_eq!(indexes, (0..9).collect::<Vec<_>>());
     }
 }

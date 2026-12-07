@@ -128,3 +128,27 @@ async fn list_route(
         v
     })))
 }
+
+/// The declarations of this route.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc(
+        "GET",
+        "/v1/delegated/audit",
+        "A granted user's authorization audit rows (`audit_read`).",
+        "delegated",
+    )
+    .query("user", string(), "Only this granted user.")
+    .query(
+        "verdict",
+        enum_of(&["allow", "deny"]),
+        "Only rows with this verdict.",
+    )
+    .query("resource", string(), "Only rows for this resource.")
+    .query("since", ts(), "Rows at or after this instant (inclusive).")
+    .query("until", ts(), "Rows before this instant (exclusive).")
+    .paged()
+    .ok(200, page(r("AuditRow")))
+    .errors(&["session_required"])]
+}
