@@ -66,6 +66,24 @@ const EXEC_INSTALL_DEST: &str = "/.kubeclaw/exec";
 // 11-argument `build_job_spec` wrapper (tests; passes
 // `DEFAULT_TOOL_SCRATCH_MAX_MIB`) is unchanged. Revisit if a params struct
 // becomes worth it.
+/// How a tool Job's `workspace` emptyDir is sized and filled (only meaningful with `needs_workspace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceSizing {
+    /// No `sizeLimit` and no init container (a background call with no attachments, a warm pod).
+    None,
+    /// `sizeLimit` = `bytes` (the summed decoded size of this call's attachments) + 1 MiB. `unpack` adds the init
+    /// container that receives the attachments; it is false for a foreground call with no attachments, which is bounded
+    /// but has nothing to unpack. A call whose attachments are all zero bytes still unpacks (`bytes: 0, unpack: true`).
+    Sized { bytes: u64, unpack: bool },
+}
+
+impl From<Option<u64>> for WorkspaceSizing {
+    /// The pre-C1 meaning: `Some(total)` is a call with attachments (sized and unpacked), `None` is neither.
+    fn from(total: Option<u64>) -> Self {
+        total.map_or(Self::None, |bytes| Self::Sized { bytes, unpack: true })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_job_json(
     namespace: &str,
@@ -97,15 +115,10 @@ fn build_job_json(
     // `workspace_attachments_total_bytes` is None, so a tool with no
     // attachments this call never references it.
     workspace_init_image: &str,
-    // A7: None when this call has nothing to deliver (no attachments,
-    // or needs_workspace: false) -- the Job spec then has no initContainers
-    // key and no workspace sizeLimit (every spec now also carries the scratch
-    // volume, spec 4.4; this supersedes the old byte-identical-to-today claim).
-    // Some(total) is the SUMMED DECODED byte size of every attachment
-    // this call will feed (already capped by
-    // turn::workspace::build_workspace_attachments before this is
-    // ever called).
-    workspace_attachments_total_bytes: Option<u64>,
+    // A7/C1: see `WorkspaceSizing`. Sized is the SUMMED DECODED byte size of every attachment this call will feed (already
+    // capped by turn::workspace::build_workspace_attachments before this is ever called); `unpack` adds the init
+    // container. `workspace_init_image` is unused unless a call unpacks.
+    workspace_sizing: WorkspaceSizing,
     // Spec §4.6: true when the per-job Secret carries a `delegation` key.
     delegation_mounted: bool,
     // Spec §3.5: true when the per-job Secret carries an `identity` key.
@@ -188,7 +201,7 @@ fn build_job_json(
     }
     if tool.needs_workspace {
         let mut workspace_volume = serde_json::json!({ "name": "workspace", "emptyDir": {} });
-        if let Some(total_bytes) = workspace_attachments_total_bytes {
+        if let WorkspaceSizing::Sized { bytes: total_bytes, unpack } = workspace_sizing {
             // A7: a backstop, not the authoritative bound -- the
             // coordinator's own pre-Job cap (WORKSPACE_MAX_BYTES) is
             // what's actually enforced before any byte is sent; this
@@ -212,26 +225,29 @@ fn build_job_json(
             // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
             // coordinator-binary footprint) has nothing to do with whatever
             // the tool itself declares.
-            init_containers.push(serde_json::json!({
-                "name": super::WORKSPACE_INIT_CONTAINER_NAME,
-                "image": workspace_init_image,
-                "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
-                "stdin": true,
-                "stdinOnce": true,
-                "tty": false,
-                "securityContext": {
-                    "readOnlyRootFilesystem": true,
-                    "allowPrivilegeEscalation": false,
-                    "capabilities": { "drop": ["ALL"] }
-                },
-                "resources": {
-                    "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
-                    "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
-                },
-                "volumeMounts": [
-                    { "name": "workspace", "mountPath": inv.workspace }
-                ]
-            }));
+            // C1: a call with no attachments only sizes the volume; there is nothing to unpack, so no init container.
+            if unpack {
+                init_containers.push(serde_json::json!({
+                    "name": super::WORKSPACE_INIT_CONTAINER_NAME,
+                    "image": workspace_init_image,
+                    "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
+                    "stdin": true,
+                    "stdinOnce": true,
+                    "tty": false,
+                    "securityContext": {
+                        "readOnlyRootFilesystem": true,
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"] }
+                    },
+                    "resources": {
+                        "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
+                        "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
+                    },
+                    "volumeMounts": [
+                        { "name": "workspace", "mountPath": inv.workspace }
+                    ]
+                }));
+            }
         }
         volumes.push(workspace_volume);
         volume_mounts.push(serde_json::json!({ "name": "workspace", "mountPath": inv.workspace }));
@@ -472,9 +488,18 @@ fn build_job_json(
             "kubeclaw.io/tool": tool.name,
         });
         job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
+    } else {
+        apply_foreground_lifecycle(&mut job_json);
     }
 
     Ok(job_json)
+}
+
+/// C1: a foreground Job is labelled so and reaped by the TTL-after-finished controller (the coordinator's own delete is
+/// best-effort).
+fn apply_foreground_lifecycle(job_json: &mut serde_json::Value) {
+    job_json["metadata"]["labels"]["kubeclaw.io/source"] = serde_json::json!("foreground");
+    job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
 }
 
 /// S8/W14: the `work` volume of a sandbox pod.
@@ -498,7 +523,7 @@ pub fn build_job_spec_with(
     base_url_envs: &BTreeMap<String, String>,
     dns_ip: &str,
     workspace_init_image: &str,
-    workspace_attachments_total_bytes: Option<u64>,
+    workspace_sizing: WorkspaceSizing,
     delegation_mounted: bool,
     identity_mounted: bool,
     bg: Option<&BackgroundSpec>,
@@ -516,7 +541,7 @@ pub fn build_job_spec_with(
         base_url_envs,
         dns_ip,
         workspace_init_image,
-        workspace_attachments_total_bytes,
+        workspace_sizing,
         delegation_mounted,
         identity_mounted,
         bg,
@@ -564,7 +589,7 @@ pub fn build_warm_pod(
         &BTreeMap::new(),
         dns_ip,
         workspace_init_image,
-        None,
+        WorkspaceSizing::None,
         false,
         false,
         None,
@@ -622,7 +647,7 @@ pub fn build_job_spec(
         base_url_envs,
         dns_ip,
         workspace_init_image,
-        workspace_attachments_total_bytes,
+        workspace_attachments_total_bytes.into(),
         delegation_mounted,
         identity_mounted,
         None,
@@ -650,21 +675,39 @@ pub(super) fn secret_string_data(
     string_data
 }
 
-/// The token Secret of a background Job: garbage-collected with the Job. NO `blockOwnerDeletion`: it would need
-/// `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
-pub(crate) fn bg_secret_json(
+/// The ownerReference a per-call token Secret carries: garbage-collected with its Job. NO `blockOwnerDeletion`: it would
+/// need `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
+fn owner_reference_json(job: &str, job_uid: &str) -> serde_json::Value {
+    serde_json::json!({"apiVersion": "batch/v1", "kind": "Job", "name": job, "uid": job_uid, "controller": false})
+}
+
+/// The ownerReference naming a Job the apiserver just created (name and uid from the create response). Shared by the
+/// foreground and background paths.
+pub(crate) fn job_owner_reference(job: &K8sJob) -> anyhow::Result<serde_json::Value> {
+    let name = job.metadata.name.as_deref().context("the created Job has no name")?;
+    let uid = job.metadata.uid.as_deref().context("the created Job has no uid")?;
+    Ok(owner_reference_json(name, uid))
+}
+
+/// The token Secret of a Job (foreground and background), owned by it: garbage-collected with the Job.
+pub(crate) fn job_owned_secret_json(
     namespace: &str,
     secret: &str,
-    job: &str,
-    job_uid: &str,
+    job: &K8sJob,
+    string_data: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    Ok(secret_json_owned_by(namespace, secret, job_owner_reference(job)?, string_data))
+}
+
+fn secret_json_owned_by(
+    namespace: &str,
+    secret: &str,
+    owner: serde_json::Value,
     string_data: serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
         "apiVersion": "v1", "kind": "Secret",
-        "metadata": {
-            "name": secret, "namespace": namespace,
-            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": job, "uid": job_uid, "controller": false}]
-        },
+        "metadata": { "name": secret, "namespace": namespace, "ownerReferences": [owner] },
         "stringData": string_data
     })
 }
@@ -1288,7 +1331,7 @@ mod spec_tests {
             envs,
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
-            None,
+            WorkspaceSizing::None,
             false,
             false,
             None,
@@ -1320,7 +1363,7 @@ mod spec_tests {
         };
         let job = build_job_spec_with(
             "ns", "job-1", &t, &inv, "kubeclaw-tool-token-job-1", envs, "10.96.0.53", "kubeclaw-coordinator:e2e",
-            None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            WorkspaceSizing::None, false, false, bg, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             crate::config::DEFAULT_TOOL_SHM_MAX_MIB, proxy, None,
         )
         .unwrap();
@@ -1353,7 +1396,7 @@ mod spec_tests {
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
-            "kubeclaw-coordinator:e2e", attachments, false, false, bg,
+            "kubeclaw-coordinator:e2e", attachments.into(), false, false, bg,
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, egress,
         )
         .unwrap();
@@ -1664,7 +1707,7 @@ mod spec_tests {
         };
         let job = build_job_spec_with(
             "ns", "job-1", t, &inv, "kubeclaw-tool-token-job-1", &BTreeMap::new(), "10.96.0.53",
-            "kubeclaw-coordinator:e2e", None, false, false, None,
+            "kubeclaw-coordinator:e2e", WorkspaceSizing::None, false, false, None,
             crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, shm_ceiling, None, None,
         )
         .unwrap();
@@ -2098,8 +2141,9 @@ mod spec_tests {
     /// `needs_workspace_false_mounts_no_workspace_volume`) never
     /// exercised "needs_workspace: true AND no attachments this call"
     /// at all. This is the common case for any workspace tool called
-    /// on a turn with no attachments, and it must add no initContainers
-    /// key and no workspace sizeLimit (the scratch volume is the only addition).
+    /// on a turn with no attachments, and with `WorkspaceSizing::None` (the pre-C1 `None`: background, `build_job_spec`)
+    /// it must add no initContainers key and no workspace sizeLimit (the scratch volume is the only addition).
+    /// The foreground path sizes such a call instead (`workspace_size_limit_without_attachments_is_one_mib`).
     #[test]
     fn needs_workspace_true_with_no_attachments_adds_no_init_container_and_no_size_limit() {
         let mut t = tool();
@@ -2130,8 +2174,61 @@ mod spec_tests {
             .unwrap();
         assert!(
             workspace_vol["emptyDir"].get("sizeLimit").is_none(),
-            "no sizeLimit without attachments -- byte-identical to today's plain emptyDir: {{}}"
+            "a background (or warm) call with no attachments has no sizeLimit (WorkspaceSizing::None)"
         );
+    }
+
+    /// C1: a foreground Job is reaped by the TTL-after-finished controller and labelled so; background keeps its own.
+    #[test]
+    fn foreground_job_has_ttl_and_source_label() {
+        let job = build_job_spec(
+            "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", None, false, false,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 300);
+        assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "foreground");
+        let bg = BackgroundSpec { task_id: "t".into(), deadline_seconds: 100 };
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::None, false, false, Some(&bg), 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 3600);
+        assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "background");
+    }
+
+    /// C1: a foreground call with no attachments still bounds the workspace, and adds no init container; a call whose
+    /// attachments are all zero bytes still gets the init container (unchanged from before C1).
+    #[test]
+    fn workspace_size_limit_without_attachments_is_one_mib() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::Sized { bytes: 0, unpack: false }, false, false,
+            None, 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let vols = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|vo| vo["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
+        assert!(v["spec"]["template"]["spec"]["initContainers"].is_null(), "nothing to unpack, no init container");
+        // Zero-byte attachments (Some(0), unpack): the init container and the 1 MiB limit, exactly as before.
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", WorkspaceSizing::Sized { bytes: 0, unpack: true }, false, false, None, 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let inits = v["spec"]["template"]["spec"]["initContainers"].as_array().expect("an init container");
+        assert_eq!(inits[0]["name"], super::WORKSPACE_INIT_CONTAINER_NAME);
+        let vols = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|vo| vo["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
     }
 
     /// NetworkPolicy regression guard (A1): adding the init container
@@ -3003,7 +3100,7 @@ pub(super) mod sandbox_tests {
             &BTreeMap::new(),
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
-            None,
+            WorkspaceSizing::None,
             deleg,
             deleg,
             None,
@@ -3151,7 +3248,7 @@ pub(super) mod sandbox_tests {
         t.sandbox.as_mut().unwrap().work_mib = 100_000;
         let limit = |t: &ToolManifestRow, ceiling: u32| {
             let j = build_job_spec_with(
-                "ns", "job-1", t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img", None, false, false, None,
+                "ns", "job-1", t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, None,
                 ceiling, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
             )
             .unwrap();
@@ -3268,13 +3365,13 @@ pub(super) mod sandbox_tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let t = gateway_none_row();
-        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", None, true, true, None, 256, 64, Some("b:1"), None).unwrap();
+        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, true, true, None, 256, 64, Some("b:1"), None).unwrap();
         let s = serde_json::to_string(&j).unwrap();
         assert!(!s.contains("KUBECLAW_") && !s.contains("WEB_BASE_URL"), "{s}");
         // A broker row keeps them.
         let mut b = t.clone();
         b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
-        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", None, false, false, None, 256, 64, None, None).unwrap();
+        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", WorkspaceSizing::None, false, false, None, 256, 64, None, None).unwrap();
         assert!(serde_json::to_string(&j).unwrap().contains("KUBECLAW_GATEWAY_URL"));
     }
 

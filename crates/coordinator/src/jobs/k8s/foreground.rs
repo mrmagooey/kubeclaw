@@ -179,59 +179,6 @@ impl K8sJobRunner {
 
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
-        // Fix round 1 (R-G1-2 #2): constructed BEFORE the Secret `create`
-        // call below, not only after a confirmed success -- this is what
-        // makes a cleanup attempt happen even on the ambiguous outcome
-        // where the client sees this `create` fail but the apiserver
-        // actually processed it (ordinary network-level ambiguity, not
-        // specific to this call). Harmless when nothing was actually
-        // created: deleting a name that was never created is a 404,
-        // discarded the same as every other best-effort reap here. From
-        // here on, every exit path — an early `?`/`Ok(tool_job_failed(..))`
-        // below, a normal return, or this whole future being dropped when
-        // `run()`'s outer timeout elapses — reaps whatever was actually
-        // created; `JobCleanupGuard::drop` is the only place that runs on
-        // all of those, so it owns cleanup from here.
-        let mut guard = JobCleanupGuard {
-            jobs: jobs.clone(),
-            secrets: secrets.clone(),
-            // V7: with a managed mount the guard is armed with the deterministic name BEFORE any create request (an ambiguous
-            // create failure must still end in a Foreground delete). A 409 on a create defuses it (below): the existing object
-            // is not ours.
-            job_name: managed.then(|| job_name_for_log.clone()),
-            secret_name: token.is_some().then(|| secret_name.clone()),
-            foreground: managed,
-        };
-        // Fix round 1 (R-G1-2 #2): the same apiserver Create class as
-        // `jobs.create` below -- creating a Secret object is no more
-        // identity/authz-scoped in its FAILURE MODE than creating a Job
-        // object; both fail for the same ordinary cluster-mutation reasons
-        // (quota, rate-limit, apiserver blip), not a security decision.
-        // Fails only this tool call, consistently with everything from
-        // here on.
-        if let Some(token) = &token {
-            let string_data = secret_string_data(token, delegation, identity);
-            let secret_json = serde_json::json!({
-                "apiVersion": "v1", "kind": "Secret",
-                "metadata": { "name": secret_name, "namespace": self.namespace },
-                "stringData": string_data
-            });
-            if let Err(e) = secrets
-                .create(
-                    &PostParams::default(),
-                    &serde_json::from_value(secret_json)?,
-                )
-                .await
-                .context("creating capability token Secret")
-            {
-                if is_conflict(&e) {
-                    guard.job_name = None;
-                    guard.secret_name = None;
-                }
-                return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
-            }
-        }
-
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
         let job_spec = build_job_spec_with(
             &self.namespace,
@@ -242,11 +189,8 @@ impl K8sJobRunner {
             &base_url_envs,
             &self.dns_ip,
             &self.workspace_init_image,
-            if attachments.is_empty() {
-                None
-            } else {
-                Some(total_bytes)
-            },
+            // C1: always Some -- the workspace is bounded by attachments + 1 MiB even with no attachments.
+            WorkspaceSizing::Sized { bytes: total_bytes, unpack: !attachments.is_empty() },
             delegation.is_some(),
             identity.is_some(),
             None,
@@ -264,27 +208,64 @@ impl K8sJobRunner {
             .name
             .clone()
             .context("Job spec had no name")?;
-        // Task 1: from here on, every failure is ordinary Kubernetes
-        // Job/Pod orchestration mechanics with no real exit code to
-        // report -- fails only this tool call (`tool_job_failed`),
-        // never the whole turn, consistently with `workspace_failed`'s
-        // identical treatment of the init container's own wait/attach
-        // path. The Secret already exists regardless of whether this
-        // `create` succeeds, so `guard` (still armed, `job_name: None`
-        // if this fails) cleans it up either way.
-        if let Err(e) = jobs
+
+        // Fix round 1 (R-G1-2 #2) / C1: the guard is armed with the deterministic Job name BEFORE the Job `create`, so
+        // an ambiguous outcome (the client sees the create fail but the apiserver processed it) still ends in a
+        // delete. Harmless when nothing was created: deleting a name that was never created is a 404, discarded like
+        // every other best-effort reap here. From here on, every exit path -- an early `?`/`Ok(tool_job_failed(..))`,
+        // a normal return, or this whole future being dropped when `run()`'s outer timeout elapses -- reaps whatever
+        // was actually created; `JobCleanupGuard::drop` is the only place that runs on all of those.
+        // The Secret is NOT armed yet: a Job-create 409 (a reused `job_id`) must never delete an earlier call's Secret.
+        // V7: a managed-mount Job is deleted with Foreground propagation (`foreground`), never Background.
+        let mut guard = JobCleanupGuard {
+            jobs: jobs.clone(),
+            secrets: secrets.clone(),
+            job_name: Some(job_name.clone()),
+            secret_name: None,
+            foreground: managed,
+        };
+        // Task 1: every failure from here on is ordinary Kubernetes orchestration mechanics with no real exit code to
+        // report -- fails only this tool call (`tool_job_failed`), never the whole turn.
+        let created = match jobs
             .create(&PostParams::default(), &job_spec)
             .await
             .context("creating tool Job")
         {
-            if is_conflict(&e) {
-                // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it. The Secret was
-                // created by THIS attempt (a pre-existing one would have 409'd above), so the guard still deletes it.
-                guard.job_name = None;
+            Ok(j) => j,
+            Err(e) => {
+                if is_conflict(&e) {
+                    // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it.
+                    guard.job_name = None;
+                }
+                return Ok(tool_job_failed(&job_name, tool, inv, e));
             }
-            return Ok(tool_job_failed(&job_name, tool, inv, e));
+        };
+
+        // C1: the Job FIRST, so the Secret can name it as its owner (the TTL controller then reaps both). The pod waits
+        // in ContainerCreating (the kubelet retries the required Secret mount) until the Secret exists. A coordinator
+        // crash between the two creates is bounded by the Job's activeDeadlineSeconds and the TTL.
+        if let Some(token) = &token {
+            let string_data = secret_string_data(token, delegation, identity);
+            // Armed before the create, for the same ambiguity reason as the Job above.
+            guard.secret_name = Some(secret_name.clone());
+            let secret: Secret = match job_owned_secret_json(&self.namespace, &secret_name, &created, string_data)
+                .and_then(|j| serde_json::from_value(j).map_err(Into::into))
+            {
+                Ok(s) => s,
+                Err(e) => return Ok(tool_job_failed(&job_name, tool, inv, e)),
+            };
+            if let Err(e) = secrets
+                .create(&PostParams::default(), &secret)
+                .await
+                .context("creating capability token Secret")
+            {
+                if is_conflict(&e) {
+                    // That Secret is not ours (a reused `job_id`); our own Job is still deleted by the guard.
+                    guard.secret_name = None;
+                }
+                return Ok(tool_job_failed(&job_name, tool, inv, e));
+            }
         }
-        guard.job_name = Some(job_name.clone());
 
         self.run_and_collect(&job_name, tool, inv, attachments)
             .await
@@ -787,6 +768,17 @@ mod mock_apiserver_tests {
         (client, calls)
     }
 
+    /// The real apiserver assigns a Job its uid on create; the echo does the same (the Secret's ownerReference needs it).
+    fn with_job_uid(body: Bytes) -> Bytes {
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(mut v) if v["kind"] == "Job" => {
+                v["metadata"]["uid"] = serde_json::json!("job-uid-1");
+                Bytes::from(v.to_string())
+            }
+            _ => body,
+        }
+    }
+
     /// Request bodies (in call order) the mock apiserver received.
     type Bodies = Arc<std::sync::Mutex<Vec<Bytes>>>;
 
@@ -812,6 +804,7 @@ mod mock_apiserver_tests {
                             .await
                             .expect("reading the mock request body")
                             .to_bytes();
+                        let bytes = with_job_uid(bytes);
                         bodies_for_svc.lock().unwrap().push(bytes.clone());
                         (200, bytes)
                     }
@@ -905,12 +898,10 @@ mod mock_apiserver_tests {
         );
     }
 
-    /// Covers conversion #2 (fix round 1, R-G1-2): the capability token
-    /// Secret's own `create` failing fails only this tool call -- the
-    /// same apiserver Create class as `jobs.create`, not an
-    /// identity/authz-scoped failure.
+    /// Covers conversion #2 (fix round 1, R-G1-2) for the C1 order: the Job is created FIRST, so its own `create`
+    /// failing is the first apiserver call and fails only this tool call.
     #[tokio::test]
-    async fn secrets_create_error_fails_only_this_tool_call() {
+    async fn jobs_create_error_fails_only_this_tool_call() {
         let (client, calls) = mock_client(vec![MockResponse::Fail(500)]);
         let runner = runner(client);
 
@@ -925,11 +916,9 @@ mod mock_apiserver_tests {
         );
     }
 
-    /// Covers the pre-existing conversion this round's reviewer flagged as
-    /// mutation-untested: `jobs.create` failing fails only this tool call.
-    /// The Secret create (call #0) must succeed first.
+    /// The token Secret's `create` (the second call) failing fails only this tool call, in the same class as the Job's.
     #[tokio::test]
-    async fn jobs_create_error_fails_only_this_tool_call() {
+    async fn secrets_create_error_fails_only_this_tool_call() {
         let (client, calls) = mock_client(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let runner = runner(client);
 
@@ -940,7 +929,7 @@ mod mock_apiserver_tests {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
-            "must reach the Job create (call #2) after the Secret create succeeds"
+            "must reach the Secret create (call #2) after the Job create succeeds"
         );
     }
 
@@ -1004,12 +993,12 @@ mod mock_apiserver_tests {
             .attempt(&t, &invocation(), &principal(), &[], None, Some("itok"))
             .await;
         let bodies = bodies.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 2, "Secret create then Job create");
-        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(bodies.len(), 2, "Job create then Secret create");
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
         assert_eq!(secret["stringData"]["identity"], "itok");
         assert!(secret["stringData"]["token"].is_string());
         assert!(secret["stringData"].get("delegation").is_none());
-        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let job: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
         let mounts = job["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
             .as_array()
             .unwrap()
@@ -1018,7 +1007,7 @@ mod mock_apiserver_tests {
             .iter()
             .any(|m| m["mountPath"] == "/var/run/kubeclaw/identity"));
         assert!(
-            !String::from_utf8_lossy(&bodies[1]).contains("itok"),
+            !String::from_utf8_lossy(&bodies[0]).contains("itok"),
             "the token is only ever in the Secret"
         );
         // positive control: no identity passed -> no key, no mount
@@ -1027,9 +1016,9 @@ mod mock_apiserver_tests {
             .attempt(&tool(), &invocation(), &principal(), &[], None, None)
             .await;
         let bodies = bodies.lock().unwrap().clone();
-        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
         assert!(secret["stringData"].get("identity").is_none());
-        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let job: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
         assert!(
             !job["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
                 .as_array()
@@ -1064,11 +1053,11 @@ mod mock_apiserver_tests {
             )
             .await;
         let bodies = bodies.lock().unwrap().clone();
-        assert_eq!(bodies.len(), 2, "Secret create then Job create");
-        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        assert_eq!(bodies.len(), 2, "Job create then Secret create");
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
         assert_eq!(secret["stringData"]["delegation"], "dtok");
         assert!(secret["stringData"]["token"].is_string());
-        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let job: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
         let container = &job["spec"]["template"]["spec"]["containers"][0];
         let env = container["env"].as_array().unwrap();
         let key = env
@@ -1084,7 +1073,7 @@ mod mock_apiserver_tests {
         assert!(env.iter().any(
             |e| e["name"] == "ANTHROPIC_BASE_URL" && e["value"] == "http://b/kubeclaw-gateway"
         ));
-        assert!(!String::from_utf8_lossy(&bodies[1]).contains("dtok"));
+        assert!(!String::from_utf8_lossy(&bodies[0]).contains("dtok"));
 
         // Positive control: no delegation passed -> no key, no env, no mount.
         let (client, _calls, bodies) = mock_client_recording(script());
@@ -1094,10 +1083,10 @@ mod mock_apiserver_tests {
             .await;
         let bodies = bodies.lock().unwrap().clone();
         assert_eq!(bodies.len(), 2);
-        let secret: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+        let secret: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
         assert!(secret["stringData"].get("delegation").is_none());
         assert!(secret["stringData"]["token"].is_string());
-        let job: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+        let job: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
         let container = &job["spec"]["template"]["spec"]["containers"][0];
         assert!(!container["env"]
             .as_array()
@@ -1226,7 +1215,7 @@ mod mock_apiserver_tests {
         let script = || vec![MockResponse::EchoRequest, MockResponse::EchoRequest, MockResponse::Fail(500)];
         let env_of = |bodies: &Bodies| {
             let b = bodies.lock().unwrap().clone();
-            let job: serde_json::Value = serde_json::from_slice(&b[1]).unwrap();
+            let job: serde_json::Value = serde_json::from_slice(&b[0]).unwrap();
             job["spec"]["template"]["spec"]["containers"][0]["env"].as_array().unwrap().clone()
         };
         let mut with = tool();
@@ -1240,7 +1229,7 @@ mod mock_apiserver_tests {
         assert!(env.iter().any(|e| e["name"] == "KUBECLAW_DELEGATION_TOKEN" && e["valueFrom"]["secretKeyRef"]["key"] == "delegation"));
         assert!(!env.iter().any(|e| ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "KUBECLAW_EMBEDDINGS_BASE_URL", "KUBECLAW_CHAT_BASE_URL"]
             .iter().any(|n| e["name"] == *n)));
-        assert!(!String::from_utf8_lossy(&bodies.lock().unwrap()[1]).contains("dtok"), "token only in the Secret");
+        assert!(!String::from_utf8_lossy(&bodies.lock().unwrap()[0]).contains("dtok"), "token only in the Secret");
         // Control / golden: the identical tool without the flag carries none of it.
         let (client, _calls, bodies) = mock_client_recording(script());
         let _ = runner_with_catalog(client, gateway_catalog())
@@ -1265,7 +1254,7 @@ mod mock_apiserver_tests {
         };
         let env_of = |bodies: &Bodies| {
             let b = bodies.lock().unwrap().clone();
-            let job: serde_json::Value = serde_json::from_slice(&b[1]).unwrap();
+            let job: serde_json::Value = serde_json::from_slice(&b[0]).unwrap();
             job["spec"]["template"]["spec"]["containers"][0]["env"]
                 .as_array()
                 .unwrap()
@@ -1304,7 +1293,7 @@ mod mock_apiserver_tests {
                 .iter()
                 .any(|e| e["name"] == "ANTHROPIC_BASE_URL" || e["name"] == "ANTHROPIC_API_KEY"));
             assert!(
-                !String::from_utf8_lossy(&bodies.lock().unwrap()[1]).contains("dtok"),
+                !String::from_utf8_lossy(&bodies.lock().unwrap()[0]).contains("dtok"),
                 "token only in the Secret"
             );
         }
@@ -1521,7 +1510,7 @@ mod mock_apiserver_tests {
     #[tokio::test]
     async fn the_token_secret_carries_the_descriptors_and_leaves_service_names_out_of_creds() {
         let (client, _calls, bodies) =
-            mock_client_recording(vec![MockResponse::EchoRequest, MockResponse::Fail(500)]);
+            mock_client_recording(vec![MockResponse::EchoRequest, MockResponse::EchoRequest, MockResponse::Fail(500)]);
         let ring = KeyRing::generate("k1");
         let runner = K8sJobRunner::new(
             client,
@@ -1538,8 +1527,8 @@ mod mock_apiserver_tests {
         let result = runner
             .attempt_with(&t, &invocation(), &p, &[], None, None, &a_grant(d.clone()))
             .await;
-        assert_opaque_tool_failure(result); // the Job create is scripted to fail; the Secret create was the first call
-        let secret: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+        assert_opaque_tool_failure(result); // the pod wait is scripted to fail; the Secret create was the second call
+        let secret: serde_json::Value = serde_json::from_slice(&bodies.lock().unwrap()[1]).unwrap();
         let token = secret["stringData"]["token"]
             .as_str()
             .expect("the token Secret carries a token");
@@ -1942,6 +1931,300 @@ mod exec_tests {
     }
 }
 
+/// C1: the Job is created FIRST and the token Secret second, owned by the Job (so the TTL controller reaps both).
+#[cfg(test)]
+mod job_then_secret_tests {
+    use super::*;
+    use crate::jobs::k8s::background::background_tests::{path_of, route_client, runner, status_json, Seen};
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+    use serde_json::{json, Value};
+
+    const JOB_ID: u128 = 0x91;
+
+    fn row(needs_workspace: bool) -> ToolManifestRow {
+        serde_json::from_value(json!({
+            "name": "owned", "image": "example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "description": "d", "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30,
+            "needs_workspace": needs_workspace
+        }))
+        .unwrap()
+    }
+
+    fn inv() -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: None,
+            mounts: Vec::new(),
+            job_id: Some(uuid::Uuid::from_u128(JOB_ID)),
+            tool: "owned".into(),
+            arguments: json!({}),
+            turn_id: "turn-00000001".into(),
+            workspace: "/workspace/turn-00000001".into(),
+        }
+    }
+
+    fn job_name_of(t: &ToolManifestRow) -> String {
+        tool_job_name(&t.name, "turn-00000001", uuid::Uuid::from_u128(JOB_ID))
+    }
+
+    /// Job POST `job_status`/Secret POST `secret_status`; the pod list always fails so the attempt ends right after the creates.
+    /// A `job_status` of 200 answers the Job create WITHOUT a uid (a response the Secret's ownerReference cannot be built from).
+    fn client_with(job_status: u16, secret_status: u16) -> (kube::Client, Seen) {
+        route_client(move |method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => {
+                if job_status == 200 {
+                    (200, String::from_utf8_lossy(body).to_string())
+                } else if job_status == 201 {
+                    let mut j: Value = serde_json::from_slice(body).unwrap();
+                    j["metadata"]["uid"] = json!("job-uid-1");
+                    (201, j.to_string())
+                } else {
+                    (job_status, status_json(job_status))
+                }
+            }
+            ("POST", p) if p.ends_with("/secrets") => {
+                if secret_status == 201 {
+                    (201, String::from_utf8_lossy(body).to_string())
+                } else {
+                    (secret_status, status_json(secret_status))
+                }
+            }
+            ("DELETE", _) => (200, "{}".to_string()),
+            _ => (500, status_json(500)),
+        })
+    }
+
+    async fn attempt(client: kube::Client, t: &ToolManifestRow) -> JobResult {
+        runner(client)
+            .attempt(t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None)
+            .await
+            .expect("a create failure fails only the tool call")
+    }
+
+    /// (method, path) of every request once the guard's detached reap has issued `min_deletes` DELETEs (polled up to a
+    /// deadline, not a fixed sleep); with 0 it only lets a stray delete show up for a short settle time.
+    async fn requests(seen: &Seen, min_deletes: usize) -> Vec<(String, String)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        if min_deletes == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        loop {
+            let reqs: Vec<(String, String)> =
+                seen.lock().unwrap().iter().map(|(m, p, _)| (m.clone(), path_of(p).to_string())).collect();
+            let n = reqs.iter().filter(|(m, _)| m == "DELETE").count();
+            if n >= min_deletes || std::time::Instant::now() > deadline {
+                return reqs;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn deletes(reqs: &[(String, String)]) -> Vec<&str> {
+        reqs.iter().filter(|(m, _)| m == "DELETE").map(|(_, p)| p.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_job_is_created_before_its_secret_and_owns_it() {
+        let t = row(false);
+        let (client, seen) = client_with(201, 201);
+        let _ = attempt(client, &t).await;
+        let reqs = requests(&seen, 0).await;
+        assert_eq!(reqs[0], ("POST".into(), "/apis/batch/v1/namespaces/kubeclaw/jobs".into()));
+        assert_eq!(reqs[1], ("POST".into(), "/api/v1/namespaces/kubeclaw/secrets".into()));
+        let seen = seen.lock().unwrap();
+        let secret: Value = serde_json::from_slice(&seen[1].2).unwrap();
+        assert_eq!(
+            secret["metadata"]["ownerReferences"],
+            json!([{"apiVersion": "batch/v1", "kind": "Job", "name": job_name_of(&t), "uid": "job-uid-1", "controller": false}])
+        );
+        assert!(secret["metadata"]["ownerReferences"][0].get("blockOwnerDeletion").is_none());
+        assert!(secret["stringData"]["token"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_job_create_failure_creates_no_secret() {
+        let t = row(false);
+        let (client, seen) = client_with(500, 201);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 1).await;
+        assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+        // The create may have landed despite the error: the armed guard reaps the deterministic name (404 if not).
+        let d = deletes(&reqs);
+        assert_eq!(d.len(), 1, "{reqs:?}");
+        assert!(d[0].ends_with(&format!("/jobs/{}", job_name_of(&t))), "{d:?}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_create_failure_deletes_the_job() {
+        let t = row(false);
+        let (client, seen) = client_with(201, 500);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 2).await;
+        let d = deletes(&reqs);
+        assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "our Job is deleted: {d:?}");
+        assert!(d.iter().any(|p| p.contains("/secrets/")), "the possibly-landed Secret is reaped too: {d:?}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_conflict_still_deletes_our_job() {
+        let t = row(false);
+        let (client, seen) = client_with(201, 409);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 1).await;
+        let d = deletes(&reqs);
+        assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "our Job is deleted: {d:?}");
+        assert!(!d.iter().any(|p| p.contains("/secrets/")), "the existing Secret is not ours: {d:?}");
+    }
+
+    #[tokio::test]
+    async fn a_job_conflict_deletes_nothing() {
+        let t = row(false);
+        let (client, seen) = client_with(409, 201);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 0).await;
+        assert!(deletes(&reqs).is_empty(), "an earlier call's Job is never deleted: {reqs:?}");
+        assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+    }
+
+    /// The fail-closed branch of the ownerReference: a Job create answer without a uid creates no Secret and the Job is
+    /// deleted (never a token Secret that nothing owns).
+    #[tokio::test]
+    async fn a_job_create_response_without_a_uid_creates_no_secret_and_deletes_the_job() {
+        let t = row(false);
+        let (client, seen) = client_with(200, 201);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 1).await;
+        assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+        assert!(deletes(&reqs).iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "{reqs:?}");
+    }
+
+    /// V7 on the new path: a managed-mount Job whose Secret create fails is deleted with FOREGROUND propagation, and the
+    /// Secret with Background.
+    #[tokio::test]
+    async fn a_secret_failure_deletes_a_managed_mount_job_with_foreground_propagation() {
+        let t = row(false);
+        let id = uuid::Uuid::from_u128(5);
+        let mut i = inv();
+        i.mounts = vec![crate::jobs::VolumeMount {
+            claim: crate::jobs::volume_pvc_name(id),
+            path: "/data".into(),
+            read_only: false,
+            volume_id: Some(id),
+        }];
+        let (client, seen) = client_with(201, 500);
+        let res = runner(client).attempt(&t, &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }));
+        let _ = requests(&seen, 2).await;
+        let seen = seen.lock().unwrap();
+        let policy = |needle: &str| -> Value {
+            let d = seen
+                .iter()
+                .find(|(m, p, _)| m == "DELETE" && path_of(p).contains(needle))
+                .unwrap_or_else(|| panic!("no DELETE of {needle}"));
+            serde_json::from_slice::<Value>(&d.2).unwrap()["propagationPolicy"].clone()
+        };
+        assert_eq!(policy("/jobs/"), "Foreground");
+        assert_eq!(policy("/secrets/"), "Background");
+    }
+
+    /// The pod waits for the Secret mount, so the token volume must stay required: with `optional` the container could
+    /// start without its token.
+    #[tokio::test]
+    async fn the_token_secret_volume_is_not_optional() {
+        let t = row(false);
+        let (client, seen) = client_with(201, 201);
+        let _ = attempt(client, &t).await;
+        let job: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        let vols = job["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let token = vols.iter().find(|v| v["name"] == "token").expect("a token volume");
+        assert!(token["secret"]["secretName"].is_string());
+        assert!(token["secret"]["optional"].is_null(), "{token}");
+    }
+
+    /// A dropped `attempt` future (the outer `run()` timeout) while the Secret create hangs: the guard still reaps the Job
+    /// and the Secret.
+    #[tokio::test]
+    async fn a_dropped_attempt_while_the_secret_create_hangs_reaps_the_job_and_the_secret() {
+        let t = row(false);
+        let seen: Seen = Seen::default();
+        let seen_svc = seen.clone();
+        let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let seen = seen_svc.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let body = http_body_util::BodyExt::collect(req.into_body()).await.expect("body").to_bytes();
+                seen.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+                if method == "POST" && path.ends_with("/secrets") {
+                    std::future::pending::<()>().await;
+                }
+                let text = if method == "POST" {
+                    let mut j: Value = serde_json::from_slice(&body).unwrap();
+                    j["metadata"]["uid"] = json!("job-uid-1");
+                    j.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(if method == "POST" { 201 } else { 200 })
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(bytes::Bytes::from(text)))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = kube::Client::new(svc, "kubeclaw".to_string());
+        let r = runner(client);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let i = inv();
+        let out = tokio::time::timeout(Duration::from_millis(300), r.attempt(&t, &i, &p, &[], None, None)).await;
+        assert!(out.is_err(), "the attempt was still waiting on the Secret create");
+        let reqs = requests(&seen, 2).await;
+        let d = deletes(&reqs);
+        assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "Job reaped: {d:?}");
+        assert!(d.iter().any(|p| p.contains("/secrets/")), "Secret reaped: {d:?}");
+    }
+
+    /// An attachment set of only zero-byte files still gets the init container and is fed (the feed path is the one
+    /// that fails with the workspace text when the pod list fails); no attachments get neither.
+    #[tokio::test]
+    async fn zero_byte_attachments_still_get_the_init_container_and_are_fed() {
+        let t = row(true);
+        let empty = crate::jobs::WorkspaceAttachment { sha256: "s".into(), mime: "text/plain".into(), bytes: Vec::new() };
+        let (client, seen) = client_with(201, 201);
+        let res = runner(client)
+            .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[empty], None, None)
+            .await
+            .unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::WORKSPACE_NOT_PREPARED.to_string() }, "fed");
+        let job: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        let inits = job["spec"]["template"]["spec"]["initContainers"].as_array().expect("an init container");
+        assert_eq!(inits[0]["name"], super::super::WORKSPACE_INIT_CONTAINER_NAME);
+        let vols = job["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|v| v["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
+        // Control: no attachments is not fed (the main-container failure text instead).
+        let (client, _) = client_with(201, 201);
+        let res = attempt(client, &t).await;
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+    }
+
+    #[tokio::test]
+    async fn the_workspace_is_sized_without_attachments() {
+        let t = row(true);
+        let (client, seen) = client_with(201, 201);
+        let _ = attempt(client, &t).await;
+        let seen = seen.lock().unwrap();
+        let job: Value = serde_json::from_slice(&seen[0].2).unwrap();
+        let vols = job["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|v| v["name"] == "workspace").expect("a workspace volume");
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
+        assert!(job["spec"]["template"]["spec"]["initContainers"].is_null(), "nothing to unpack");
+        assert_eq!(job["spec"]["ttlSecondsAfterFinished"], 300);
+        assert_eq!(job["metadata"]["labels"]["kubeclaw.io/source"], "foreground");
+    }
+}
+
 /// The foreground log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`): the error mapping of `log_read_to_result` / `foreground_result`, and the
 /// cap through the real `attempt` path against a local fake apiserver (REST routes plus one attach websocket).
 #[cfg(test)]
@@ -2136,7 +2419,15 @@ mod foreground_cap_tests {
         let mut body = vec![0u8; len];
         tcp.read_exact(&mut body).await.unwrap();
         let (status, text) = if method == "POST" {
-            (201, String::from_utf8_lossy(&body).to_string())
+            // The apiserver assigns a Job its uid on create (the token Secret's ownerReference needs it).
+            let echoed = match serde_json::from_slice::<Value>(&body) {
+                Ok(mut v) if v["kind"] == "Job" => {
+                    v["metadata"]["uid"] = json!("job-uid-1");
+                    v.to_string()
+                }
+                _ => String::from_utf8_lossy(&body).to_string(),
+            };
+            (201, echoed)
         } else {
             handler(&method, &path)
         };
@@ -2324,5 +2615,16 @@ mod foreground_cap_tests {
             assert_eq!(res, too_large(0), "{}", t.name);
             assert!(log_request(&seen).contains("limitBytes=1025"), "{}", t.name);
         }
+    }
+
+    /// C1: a `network: none` sandbox has no token, so the Job is created and no Secret ever is.
+    #[tokio::test]
+    async fn a_no_network_sandbox_creates_a_job_without_a_secret() {
+        let (_, seen) = run(&sandbox_tool(), 200, "x".to_string(), 1024).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let seen = seen.lock().unwrap();
+        let post = |what: &str| seen.iter().any(|(m, p)| m == "POST" && p.split('?').next().unwrap().ends_with(what));
+        assert!(post("/jobs"), "{seen:?}");
+        assert!(!post("/secrets"), "no Secret: {seen:?}");
     }
 }

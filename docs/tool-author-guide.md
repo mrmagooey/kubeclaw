@@ -47,13 +47,13 @@ Every tool call runs in a fresh Job built by `build_job_json` (`crates/coordinat
 | scratch | `/tmp`, a disk-backed emptyDir (no `medium`, so it does not count against memory), `sizeLimit` `scratch_mib` (default 256); `HOME` and `TMPDIR` are `/tmp` | `scratch_mib`, capped by `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048) |
 | shared memory | `/dev/shm` only when `shm_mib` is declared: a `medium: Memory` emptyDir, counted against the memory limit; otherwise the runtime's 64 MiB | `shm_mib`, capped by `KUBECLAW_TOOL_SHM_MAX_MIB` (default 1024) |
 | CPU and memory | exactly the manifest's `resources` object, passed through unchanged (none declared means none set) | `resources` |
-| workspace | an emptyDir `workspace`, present only with `needs_workspace` (filled by an init container when the call has attachments) | `needs_workspace` |
+| workspace | an emptyDir `workspace`, present only with `needs_workspace` (filled by an init container when the call has attachments); its `sizeLimit` is the call's attachment bytes plus 1 MiB, also with no attachments, so write temporary files to `/tmp`, not the workspace | `needs_workspace` |
 | broker token | Secret volume at `/var/run/kubeclaw/token`, mode 0440, read-only | mounted on every Job except a `network: none` or warm sandbox; what the token may reach follows `credentials` |
 | network | the pod is labelled `kubeclaw.io/workload: "true"`, which the shipped NetworkPolicy selects: egress to the broker and to the restricted DNS only (`dnsPolicy: None`, one nameserver) | an egress profile bound by the operator (`dns: cluster` restores cluster DNS, `ping` sets the ping sysctl, `capabilities`, `requires_approval`; section 11) |
 | proxy | `HTTPS_PROXY` and `https_proxy` for `public` and `tcp` credentials, when the operator set `KUBECLAW_BROKER_PROXY_URL` (section 10) | the credential and the operator variable |
 | executor | for an `exec` tool the `kubeclaw-exec-install` init container supplies `/.kubeclaw/exec`, a 16 MiB read-only volume, and runs it as the container command | `exec` |
 | persistent storage | none | `volumes` (section 14, "Managed volumes") |
-| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound | nothing |
+| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound; the Job itself carries `kubeclaw.io/source: foreground` | nothing |
 
 A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no service-account token (no token volume or env) and the label `kubeclaw.io/sandbox: "none"` instead of the workload label; that label is selected by the `kubeclaw-sandbox-deny` NetworkPolicy, so the pod has no egress at all, DNS included (its `dnsConfig` is still set, but unreachable).
 

@@ -16,6 +16,8 @@ pub(super) const PROXY_ENVS: [&str; 4] = [PROXY_TOKEN_ENV, "HTTPS_PROXY", "https
 /// The log read cap (spec §11): 8 MiB deliberately stays under kubelet's default `containerLogMaxSize` (10 Mi).
 pub(crate) const BACKGROUND_LOG_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const BACKGROUND_JOB_TTL_SECONDS: i64 = 3600;
+/// C1: a finished foreground Job (and, by ownerReference, its token Secret) is garbage-collected after this.
+pub(crate) const FOREGROUND_JOB_TTL_SECONDS: i64 = 300;
 /// Set (merge PATCH) on the Job once its invocation was written to stdin. "fed" is exactly the string `true`.
 pub(crate) const FED_ANNOTATION: &str = "kubeclaw.io/fed";
 

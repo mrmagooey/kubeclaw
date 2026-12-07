@@ -117,9 +117,9 @@ impl K8sJobRunner {
             &self.dns_ip,
             &self.workspace_init_image,
             if req.attachments.is_empty() {
-                None
+                WorkspaceSizing::None
             } else {
-                Some(total_bytes)
+                WorkspaceSizing::Sized { bytes: total_bytes, unpack: true }
             },
             req.delegation.is_some(),
             req.identity.is_some(),
@@ -150,21 +150,17 @@ impl K8sJobRunner {
             Ok(j) => j,
             Err(e) => return fail(e),
         };
-        let Some(uid) = created.metadata.uid.clone() else {
+        if created.metadata.uid.is_none() {
             return fail(anyhow::anyhow!("the created Job has no uid"));
-        };
+        }
         if let Some(token) = &token {
             let string_data =
                 secret_string_data(token, req.delegation.as_deref(), req.identity.as_deref());
-            let secret: Secret = match serde_json::from_value(bg_secret_json(
-                &self.namespace,
-                &secret_name,
-                &name,
-                &uid,
-                string_data,
-            )) {
+            let secret: Secret = match job_owned_secret_json(&self.namespace, &secret_name, &created, string_data)
+                .and_then(|j| serde_json::from_value(j).map_err(Into::into))
+            {
                 Ok(s) => s,
-                Err(e) => return fail(e.into()),
+                Err(e) => return fail(e),
             };
             if let Err(e) = secrets
                 .create(&PostParams::default(), &secret)
@@ -303,7 +299,7 @@ pub(super) mod background_tests {
             &BTreeMap::new(),
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
-            None,
+            WorkspaceSizing::None,
             false,
             false,
             bg,
@@ -339,11 +335,11 @@ pub(super) mod background_tests {
                 "boundary {d}"
             );
         }
-        // Positive control: the foreground spec is unchanged (timeout_seconds, no TTL, no Job labels).
+        // Positive control: the foreground spec uses timeout_seconds, the short foreground TTL and its own source label.
         let fg = spec(None);
         assert_eq!(fg["spec"]["activeDeadlineSeconds"], 30);
-        assert!(fg["spec"].get("ttlSecondsAfterFinished").is_none());
-        assert!(fg["metadata"].get("labels").is_none());
+        assert_eq!(fg["spec"]["ttlSecondsAfterFinished"], 300);
+        assert_eq!(fg["metadata"]["labels"], json!({"kubeclaw.io/source": "foreground"}));
     }
 
     #[tokio::test]
@@ -684,13 +680,17 @@ pub(super) mod background_tests {
 
     #[test]
     fn the_token_secret_is_owned_by_the_job_without_block_owner_deletion() {
-        let s = bg_secret_json(
+        let created: K8sJob = serde_json::from_value(
+            json!({"metadata": {"name": bg_job_name(tid()), "uid": "uid-123"}}),
+        )
+        .unwrap();
+        let s = job_owned_secret_json(
             "ns",
             &bg_secret_name(tid()),
-            &bg_job_name(tid()),
-            "uid-123",
+            &created,
             json!({"token": "t"}),
-        );
+        )
+        .unwrap();
         assert_eq!(s["metadata"]["name"], bg_secret_name(tid()));
         assert_eq!(
             s["metadata"]["ownerReferences"],
@@ -1159,7 +1159,7 @@ pub(super) mod background_tests {
     use http_body_util::{BodyExt, Full};
     use std::sync::Arc;
 
-    pub(super) type Seen = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
+    pub(in crate::jobs::k8s) type Seen = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
 
     pub(in crate::jobs::k8s) fn route_client(
         handler: impl Fn(&str, &str, &Bytes) -> (u16, String) + Send + Sync + 'static,
