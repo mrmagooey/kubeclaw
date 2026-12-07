@@ -1,10 +1,11 @@
-//! The listed-tool resolution of `/mcp tools/call` (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 9): the call's tool is
+//! The listed-tool resolution of `/mcp tools/call` (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 7): the call's tool is
 //! resolved against the callee's own listing (the one `tools/list` would show the caller), so its input schema can be checked before any
 //! quota is spent. A listing costs a dial, so unpinned tools read it through a short, bounded, single-flight cache; a PINNED tool always
 //! lists fresh (a pin binds what the server says now).
 use super::error::Reason;
 use super::GatewayState;
-use crate::capability::health::Source;
+use crate::capability::health::{Observation, Source};
+use crate::capability::ErrorClass;
 use crate::capability::mcp::LIST_TOOLS_DEADLINE;
 use crate::capability::tool_policy::admit_capability_tools;
 use crate::capability::{ListReport, McpTool};
@@ -188,12 +189,17 @@ async fn list_once(
         }
         Err(_) => {
             tracing::warn!(capability = ?capability, "gateway tools/call: the listing timed out");
+            state.health.record(
+                capability,
+                epoch,
+                Observation::Failure(ErrorClass::Timeout, None),
+            );
             Err(ResolveFailure::Unverified)
         }
     }
 }
 
-/// N1 step 9: the tool `raw` of `capability`, as the callee's listing shows it under the capability's own policy. A pinned tool bypasses
+/// N1 step 7: the tool `raw` of `capability`, as the callee's listing shows it under the capability's own policy. A pinned tool bypasses
 /// the cache.
 pub(crate) async fn resolve_listed_tool(
     state: &GatewayState,

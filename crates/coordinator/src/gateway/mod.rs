@@ -53,10 +53,12 @@ pub const MAX_IN_FLIGHT: usize = 64;
 /// a whole-request timeout, which would kill SSE streams.
 pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Overall deadline of one `/mcp` request after its body is read (a callee call
-/// timeout plus slack): a hung callee must not pin an in-flight permit.
-pub const MCP_REQUEST_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5);
+/// Overall deadline of one `/mcp` request after its body is read: a callee call timeout, 5 s of slack and two listing deadlines (a
+/// `tools/call` lists its tool first, and the listing may also wait up to `LIST_TOOLS_DEADLINE` for another caller's listing of the
+/// same key). A hung callee must not pin an in-flight permit.
+pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5 + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE.as_secs(),
+);
 
 pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
 pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
@@ -408,7 +410,7 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
-    /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 9); 10 s, single-flight, bounded.
+    /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
     pub(crate) listing_cache: listing::ListingCache,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
@@ -993,7 +995,7 @@ pub(crate) async fn live_uses(
     }
 }
 
-/// Steps 6-9 in one call: `admit_target_check`, then `admit_target_charge`. `charge` is `None` for requests that stop after step 7
+/// The check and charge phases in one call: `admit_target_check`, then `admit_target_charge`. `charge` is `None` for requests that stop after the check
 /// (`/mcp` `tools/list`).
 pub(crate) async fn admit_target(
     state: &GatewayState,
@@ -1020,7 +1022,7 @@ pub(crate) async fn refuse_approval_required(
         principal.0,
         tool,
         "workload_call",
-        claims.turn_id.as_deref(),
+        Some(mcp::gateway_guard_ids(claims).audit_id.as_str()).filter(|id| !id.is_empty()),
         &claims.via,
         // D15: a gateway call has no model, so no rationale.
         None,
@@ -1033,7 +1035,7 @@ pub(crate) async fn refuse_approval_required(
     Reason::ApprovalRequired
 }
 
-/// The check phase, steps 6-7 (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1): declared, target known, `authorize` and the
+/// The check phase, N1 step 4 (docs/specs/2026-12-07-v2-tool-execution-hardening.md): declared, target known, `authorize` and the
 /// task-mode audit row. Spends nothing: no nested budget, no quota.
 pub(crate) async fn admit_target_check(
     state: &GatewayState,
@@ -1109,7 +1111,7 @@ pub(crate) async fn admit_target_check(
     Ok(())
 }
 
-/// The charge phase, steps 8-9: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
+/// The charge phase, N1 step 8: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
 /// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
 /// from step 7 means "authorized", not "served".
 pub(crate) async fn admit_target_charge(
@@ -1267,9 +1269,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds() {
-        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(125));
-        assert_eq!(MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
+    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds_plus_two_listings() {
+        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(133));
+        assert_eq!(
+            MCP_REQUEST_DEADLINE,
+            crate::capability::CAPABILITY_CALL_TIMEOUT
+                + std::time::Duration::from_secs(5)
+                + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE
+        );
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
