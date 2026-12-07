@@ -471,6 +471,8 @@ mod tests {
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
             ("mod.rs", ".merge(delegated_approvals::stream_routes())", 1),
             ("mod.rs", ".merge(delegated_activity::stream_routes())", 1),
+            ("mod.rs", ".merge(run_events::routes())", 1),
+            ("mod.rs", ".merge(run_events::stream_routes())", 1),
             ("mod.rs", ".merge(audit_export::stream_routes())", 1),
             ("mod.rs", ".merge(streams)", 1),
             ("mod.rs", ".merge(crate::net::healthz_router(health))", 1),
@@ -606,6 +608,7 @@ mod tests {
                 ("approval_api.rs", "approver"),
                 ("activity_api.rs", "reader"),
                 ("delegated_stream.rs", "session_check"),
+                ("run_events.rs", "on_keepalive"),
             ]),
             "update this list AND HANDLER_ENFORCED in tests/admin_access_table.rs"
         );
