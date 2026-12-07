@@ -179,7 +179,7 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::NoContent => Err("a body where none is declared".to_string()),
         Resp::Text(t) if body.as_ref() == t.as_bytes() => Ok(()),
         Resp::Text(t) => Err(format!("the body is not the text `{t}`")),
-        Resp::Events => Err("a buffered body where a stream is declared".to_string()),
+        Resp::Events | Resp::Ndjson(_) => Err("a buffered body where a stream is declared".to_string()),
         Resp::Json(schema) => {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|e| format!("a body that is not JSON ({e})"))?;
@@ -280,6 +280,34 @@ fn validated_stream(doc: &'static RouteDoc, status: StatusCode, body: Body) -> B
     Body::from_stream(stream)
 }
 
+/// NDJSON bodies are validated line by line as they are sent: every complete line is one JSON document that must match the declared
+/// row schema (a violation is recorded; the stream cannot be replaced mid-flight).
+fn validated_ndjson(doc: &'static RouteDoc, status: StatusCode, row: Value, body: Body) -> Body {
+    let mut pending = String::new();
+    let stream = body.into_data_stream().map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            pending.push_str(&String::from_utf8_lossy(bytes));
+            while let Some(end) = pending.find('\n') {
+                let line: String = pending.drain(..=end).collect();
+                if let Err(e) = check_ndjson_line(&row, line.trim_end()) {
+                    record(format!("{}: {e}", context(doc, status)));
+                }
+            }
+        }
+        chunk
+    });
+    Body::from_stream(stream)
+}
+
+fn check_ndjson_line(row: &Value, line: &str) -> Result<(), String> {
+    if line.is_empty() {
+        return Ok(());
+    }
+    let value: Value =
+        serde_json::from_str(line).map_err(|e| format!("a line that is not JSON ({e})"))?;
+    validate(row, &value).map_err(|e| format!("line {e}"))
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The layer
 
@@ -348,6 +376,21 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
         let (parts, body) = resp.into_parts();
         return Response::from_parts(parts, validated_stream(doc, status, body));
     }
+    let ndjson_row = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| t.starts_with("application/x-ndjson"))
+        .and_then(|_| {
+            doc.responses.iter().find_map(|(s, r)| match r {
+                Resp::Ndjson(row) if *s == status.as_u16() => Some(row.clone()),
+                _ => None,
+            })
+        });
+    if let Some(row) = ndjson_row {
+        let (parts, body) = resp.into_parts();
+        return Response::from_parts(parts, validated_ndjson(doc, status, row, body));
+    }
     if !is_json_or_text(resp.headers()) {
         return resp;
     }
@@ -386,10 +429,9 @@ pub fn compile_errors() -> Vec<String> {
             .chain(d.query.iter().map(|p| &p.schema))
             .collect();
         schemas.extend(d.responses.iter().filter_map(|(_, r)| {
-            if let Resp::Json(s) = r {
-                Some(s)
-            } else {
-                None
+            match r {
+                Resp::Json(s) | Resp::Ndjson(s) => Some(s),
+                _ => None,
             }
         }));
         for s in schemas {

@@ -2296,9 +2296,18 @@
             ]
           },
           "verb": {
+            "enum": [
+              "invoke",
+              "read",
+              "admin"
+            ],
             "type": "string"
           },
           "verdict": {
+            "enum": [
+              "allow",
+              "deny"
+            ],
             "type": "string"
           },
           "via": {
@@ -12914,19 +12923,454 @@
     },
     "/admin/audit/authz": {
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_audit_authz",
+        "parameters": [
+          {
+            "description": "Page size, 1 to 500 (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only rows of this user (username).",
+            "in": "query",
+            "name": "user",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only rows with this verdict.",
+            "in": "query",
+            "name": "verdict",
+            "required": false,
+            "schema": {
+              "enum": [
+                "allow",
+                "deny"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only rows of exactly this resource.",
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "At or after this instant (RFC 3339).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Timestamp"
+            }
+          },
+          {
+            "description": "Before this instant (RFC 3339).",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Timestamp"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/AuditRow"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "next_cursor"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "List authorization audit rows, newest first.",
+        "tags": [
+          "audit"
+        ],
         "x-kubeclaw-access": "read admin:audit",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },
     "/admin/audit/authz/export": {
       "get": {
-        "responses": {},
-        "summary": "Schema pending.",
+        "operationId": "get_admin_audit_authz_export",
+        "parameters": [
+          {
+            "description": "Only rows of this user (username).",
+            "in": "query",
+            "name": "user",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only rows with this verdict.",
+            "in": "query",
+            "name": "verdict",
+            "required": false,
+            "schema": {
+              "enum": [
+                "allow",
+                "deny"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only rows of exactly this resource.",
+            "in": "query",
+            "name": "resource",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "At or after this instant (RFC 3339).",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Timestamp"
+            }
+          },
+          {
+            "description": "Before this instant (RFC 3339).",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Timestamp"
+            }
+          },
+          {
+            "description": "Only rows with a greater id (resume with the last id received).",
+            "in": "query",
+            "name": "after_id",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-kubeclaw-line-schema": {
+                  "$ref": "#/components/schemas/AuditRow"
+                }
+              }
+            },
+            "description": "A stream of newline-delimited JSON, oldest first; every line matches `x-kubeclaw-line-schema`."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_after_id`, `invalid_id`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unauthorized` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `forbidden`, `key_scope` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `method_not_allowed` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `request_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `export_limit`, `rate_limited` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `internal_error` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `bad_gateway` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `gateway_timeout` (meanings: the error table of docs/ADMIN-API.md)."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Export authorization audit rows as NDJSON, oldest first (resume with `after_id`).",
+        "tags": [
+          "audit"
+        ],
         "x-kubeclaw-access": "read admin:audit",
-        "x-kubeclaw-schema": "pending",
         "x-kubeclaw-stability": "may-change"
       }
     },

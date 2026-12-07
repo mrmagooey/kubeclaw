@@ -78,6 +78,10 @@ fn success_responses(d: &RouteDoc) -> Map<String, Value> {
             Resp::Text(t) => {
                 json!({ "description": format!("Plain text `{t}`."), "content": { "text/plain": { "schema": { "const": t } } } })
             }
+            Resp::Ndjson(row) => json!({
+                "description": "A stream of newline-delimited JSON, oldest first; every line matches `x-kubeclaw-line-schema`.",
+                "content": { "application/x-ndjson": { "schema": { "type": "string" }, "x-kubeclaw-line-schema": row } }
+            }),
             Resp::Events => json!({
                 "description": "A server-sent-events stream (convention 10); the frames are listed under `x-kubeclaw-events`.",
                 "content": { "text/event-stream": { "schema": { "type": "string" } } }

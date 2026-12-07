@@ -49,6 +49,8 @@ pub enum Resp {
     Text(&'static str),
     /// `text/event-stream`; the frames are described by [`RouteDoc::events`].
     Events,
+    /// `application/x-ndjson`: one JSON document per line, each matching the schema (the audit export).
+    Ndjson(Value),
 }
 
 /// The declaration of one route.
@@ -177,6 +179,12 @@ impl RouteDoc {
         self.events.extend(events);
         self.events.push(("reset", components::reset_payload()));
         self.events.push(("session_expired", schema::obj(vec![])));
+        self
+    }
+
+    /// A streamed `application/x-ndjson` success whose every line matches `row`.
+    pub fn ok_ndjson(mut self, status: u16, row: Value) -> Self {
+        self.responses.push((status, Resp::Ndjson(row)));
         self
     }
 

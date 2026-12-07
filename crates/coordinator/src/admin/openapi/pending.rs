@@ -21,6 +21,4 @@ pub const PENDING: &[(&str, &str)] = &[
     ("PUT", "/admin/conversations/:id/owner"),
     ("PUT", "/admin/conversations/:id/hold"),
     ("GET", "/admin/retention/conversations/preview"),
-    ("GET", "/admin/audit/authz"),
-    ("GET", "/admin/audit/authz/export"),
 ];
