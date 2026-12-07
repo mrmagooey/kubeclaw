@@ -25,7 +25,7 @@ use clap::{Args, Parser, Subcommand};
 )]
 struct Cli {
     /// The coordinator's admin base URL, e.g. http://127.0.0.1:9002.
-    #[arg(long, env = "KUBECLAW_ADMIN_URL")]
+    #[arg(long, env = "KUBECLAW_ADMIN_URL", default_value = "")]
     url: String,
 
     /// PEM file of an extra CA to trust for an https:// admin URL (the coordinator's optional
@@ -63,6 +63,9 @@ enum Command {
     Logout(TokenArg),
     /// Print the identity of the caller the given session token belongs to (`id`, `username`; `session show` has the rest).
     Whoami(TokenArg),
+    /// Print the OpenAPI 3.1 document of the API: the running server's (`GET /v1/openapi.json`, any valid credential), or with `--offline` the
+    /// one built into this binary (no server, no credential, no `--url`).
+    Openapi(OpenapiArgs),
     /// The caller's own session: `session show` prints `GET /v1/session` (user, credential, expiry, permissions, features, version).
     Session(SessionArgs),
     /// The caller's own password: `password change` reads the current and the new password from stdin (two lines).
@@ -1704,6 +1707,40 @@ enum GroupAction {
         #[command(flatten)]
         token: TokenArg,
     },
+}
+
+#[derive(Args)]
+struct OpenapiArgs {
+    /// Print the document built into this binary instead of asking the server.
+    #[arg(long)]
+    offline: bool,
+    /// Session token (prefer the KUBECLAW_ADMIN_TOKEN environment variable); not needed with `--offline`.
+    #[arg(long, env = "KUBECLAW_ADMIN_TOKEN")]
+    token: Option<String>,
+    /// Admin API key (prefer KUBECLAW_ADMIN_API_KEY); not needed with `--offline`.
+    #[arg(long, env = "KUBECLAW_ADMIN_API_KEY")]
+    api_key: Option<String>,
+}
+
+/// `openapi`: the server's document, or the built-in one.
+async fn print_openapi(client: &reqwest::Client, base: &str, a: OpenapiArgs) -> anyhow::Result<()> {
+    if a.offline {
+        println!("{}", render_manifest_json(kubeclaw_coordinator::admin::openapi::document()));
+        return Ok(());
+    }
+    let token = a
+        .api_key
+        .or(a.token)
+        .ok_or_else(|| anyhow::anyhow!("one of --token or --api-key is required (or use --offline)"))?;
+    let resp = client.get(join_url(base, "/v1/openapi.json")).bearer_auth(&token).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(authenticated_error_message(status, &body));
+    }
+    let doc: serde_json::Value = resp.json().await?;
+    println!("{}", render_manifest_json(&doc));
+    Ok(())
 }
 
 #[derive(Args)]
@@ -3818,8 +3855,11 @@ async fn run() -> anyhow::Result<()> {
         builder = builder.add_root_certificate(cert);
     }
     let client = builder.build().context("building the HTTP client")?;
+    let offline = matches!(&cli.command, Command::Openapi(OpenapiArgs { offline: true, .. }));
+    anyhow::ensure!(offline || !cli.url.is_empty(), "the following required argument was not provided: --url <URL> (or KUBECLAW_ADMIN_URL)");
 
     match cli.command {
+        Command::Openapi(args) => print_openapi(&client, &cli.url, args).await?,
         Command::Login { username, password } => {
             let password = if password.password_stdin {
                 read_password_stdin()?
@@ -8093,6 +8133,13 @@ mod tests {
         v.extend_from_slice(args);
         v.extend_from_slice(&["--token", "t"]);
         Cli::try_parse_from(v)
+    }
+
+    #[test]
+    fn openapi_parses_with_and_without_a_server() {
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "openapi", "--offline"]).is_ok());
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "openapi", "--token", "t"]).is_ok());
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "openapi", "--bogus"]).is_err());
     }
 
     #[test]

@@ -1513,7 +1513,7 @@ Session lifetime, logout and brute-force protection:
   sends `{"type":"oidc","id_token":...}` to `POST /v1/session` and prints the session token on stdout. It is refused unless the
   coordinator has `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and the token carries that `aud`.
 * `kubeclaw-admin whoami` (`GET /v1/session`, any valid session token or API key, no grant) prints the caller as JSON,
-  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to. `kubeclaw-admin session show` prints the whole
+  `{"id": ..., "username": ...}`; use it to check which account a token belongs to. `kubeclaw-admin session show` prints the whole
   `GET /v1/session` object: the user, the credential (session or key, with the key's name and scope), when it expires, the caller's
   effective permissions and whether they are an operator, the server's feature switches (`agent_run_api`, `activity`, `oidc_login`, ...) and its version.
 * `kubeclaw-admin password change` changes **your own** password (`POST /v1/password`, a login session; the current and the new password are read
@@ -3594,7 +3594,10 @@ described, with the grant it needs (`kubeclaw-admin <group> --help` lists the ve
 | `access-grant` (and `user set-integration`, which needs `admin:users`) | `admin:access_grants` | "Delegated access" |
 | `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
 | `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
-| `run` | none (a start needs `invoke api:agent_runs` and `invoke agent:<profile>`; your own runs only) | "Operating subagents" |
+| `run`, `tool-call`, `tools mine`, `agent-profiles mine` | none (a start needs `invoke api:agent_runs` and `invoke agent:<profile>`, or `invoke tool:<name>` for a direct call; your own runs only) | "Operating subagents", "The agent runs API", "Direct tool calls", "Delegated access" |
+| `authz check`, `user permissions`, `user watchers` | `admin:roles`, `admin:users`, `admin:groups` (read) | "Delegated access" |
+| `retention` | `admin:conversations` | "Conversation retention" |
+| `openapi` | none (`--offline` needs no server) | "Operator CLI": `kubeclaw-admin openapi` prints the OpenAPI document of the running server, or with `--offline` the one built into the binary |
 | `sandbox`, `volume`, `tool-output-rule` | `admin:sandboxes`, `admin:volumes`, `admin:tool_output_rules` | "Operating sandboxes", "Managed volumes", "Tool output defences" |
 | `secret`, `service` | `admin:secrets`, `admin:services` | "Operating secret backends and dynamic services" |
 
