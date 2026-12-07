@@ -280,12 +280,14 @@ async fn a_guard_refusal_and_a_guard_ask_are_counted_in_the_tool_call_metric() {
     let g0 = value(&series("guard_refused"));
     let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(is_error(&v), "{v}");
-    assert_eq!(value(&series("guard_refused")) - g0, 1.0);
+    // `>=`: the series is the callee `echo`'s and other tests of this binary refuse calls to it concurrently; "exactly once" is pinned
+    // with a capability name of its own in gateway_pipeline.rs (`mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once`).
+    assert!(value(&series("guard_refused")) - g0 >= 1.0);
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
     let a0 = value(&series("approval_required"));
     let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(is_error(&v), "{v}");
-    assert_eq!(value(&series("approval_required")) - a0, 1.0);
+    assert!(value(&series("approval_required")) - a0 >= 1.0);
 }
 
 #[tokio::test]
