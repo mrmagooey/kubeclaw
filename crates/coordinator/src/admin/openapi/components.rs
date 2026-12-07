@@ -94,7 +94,7 @@ fn approval_reason() -> Value {
 }
 
 /// The keys every approval view of the OWNER carries (`ApprovalView`).
-fn approval_props() -> Vec<(&'static str, Value)> {
+pub(super) fn approval_props() -> Vec<(&'static str, Value)> {
     vec![
         ("id", uuid()),
         ("status", r("ApprovalStatus")),

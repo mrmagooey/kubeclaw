@@ -203,6 +203,13 @@ fn watchers() -> Value {
     ])
 }
 
+/// The operator's approval view: the owner's object (without `arguments`) plus the owner as `user`.
+fn admin_approval() -> Value {
+    let mut props = super::components::approval_props();
+    props.push(("user", r("UserRef")));
+    obj(props)
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -227,6 +234,7 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         ("EffectivePermissions", effective_permissions()),
         ("AuthzCheck", authz_check()),
         ("Watchers", watchers()),
+        ("AdminApproval", admin_approval()),
         ("Group", group()),
         (
             "GroupMember",
