@@ -5,9 +5,9 @@
 use super::error::Reason;
 use super::GatewayState;
 use crate::capability::health::{Observation, Source};
-use crate::capability::ErrorClass;
 use crate::capability::mcp::LIST_TOOLS_DEADLINE;
 use crate::capability::tool_policy::admit_capability_tools;
+use crate::capability::ErrorClass;
 use crate::capability::{ListReport, McpTool};
 use kubeclaw_broker::DelegationClaims;
 use kubeclaw_store::{registry, PrincipalId};

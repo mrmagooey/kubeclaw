@@ -572,7 +572,7 @@ async fn tools_call_steps(
     let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
     let mut metric = CallMetric::new(&plan.y, started);
-    let out = checked_call(state, claims, headers, principal, &channel, plan, started).await;
+    let out = checked_call(state, claims, headers, principal, &channel, plan).await;
     metric.finish(&out);
     out
 }
@@ -585,7 +585,6 @@ async fn checked_call(
     principal: PrincipalId,
     channel: &Option<kubeclaw_store::ChannelInstanceId>,
     plan: CallPlan,
-    started: std::time::Instant,
 ) -> Result<Value, Early> {
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
