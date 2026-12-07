@@ -25,7 +25,6 @@ crates/coordinator/src/channel/mod.rs::verify_inbound 210
 crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 250
 crates/coordinator/src/gateway/error.rs::Reason::parts 219
 crates/coordinator/src/gateway/exchange.rs::run 235
-crates/coordinator/src/gateway/mcp.rs::tools_call 251
 crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
