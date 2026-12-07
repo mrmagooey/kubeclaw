@@ -116,7 +116,11 @@ impl K8sJobRunner {
             &base_url_envs,
             &self.dns_ip,
             &self.workspace_init_image,
-            Some(total_bytes).filter(|_| !req.attachments.is_empty()).into(),
+            if req.attachments.is_empty() {
+                WorkspaceSizing::None
+            } else {
+                WorkspaceSizing::Sized { bytes: total_bytes, unpack: true }
+            },
             req.delegation.is_some(),
             req.identity.is_some(),
             Some(&bg),
