@@ -8,7 +8,9 @@ mod permission;
 mod resource;
 mod sql;
 
-pub use engine::{AuthzRequest, Decision, PolicyEngine};
+pub use engine::{
+    AuthzRequest, CeilingEvaluation, CeilingReport, Decision, DryRun, Evaluation, Outcome, PolicyEngine,
+};
 pub use permission::{dominates, first_uncovered, Grant, PermissionSet, Verb, SUPERUSER};
 pub use resource::ResourceRef;
 pub use sql::{

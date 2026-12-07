@@ -1,4 +1,4 @@
-use crate::{PermissionSet, ResourceRef, Verb};
+use crate::{Grant, PermissionSet, ResourceRef, Verb};
 use kubeclaw_store::{ChannelInstanceId, PrincipalId};
 
 /// A single authorization question: can `principal` `verb` `resource`,
@@ -51,6 +51,64 @@ pub enum Decision {
 /// `.await` (`turn::tools::visible_tool_list`) cannot be without this.
 /// Fixed once here, at the trait, rather than by re-annotating every
 /// individual call site that happens to hold one across an await point.
+/// Why a decision came out as it did: a stable code for operators and clients (`as_code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Allowed,
+    /// The principal is disabled, erased or unknown.
+    UserInactive,
+    /// The user (own and group grants) holds nothing that covers the request.
+    NoGrant,
+    /// The user holds a covering grant, the channel's own ceiling does not.
+    CeilingDenied,
+    /// The channel's ceiling would permit it, the unverified/attested cap removes it.
+    CapDenied,
+}
+
+impl Outcome {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Outcome::Allowed => "allowed",
+            Outcome::UserInactive => "user_inactive",
+            Outcome::NoGrant => "no_grant",
+            Outcome::CeilingDenied => "ceiling_denied",
+            Outcome::CapDenied => "cap_denied",
+        }
+    }
+}
+
+/// The ceiling's part in one decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CeilingEvaluation {
+    /// Whether the request survives the intersection of the user's grants with the channel's (capped) ceiling.
+    pub allowed: bool,
+    /// The protected cap role applied to this channel, if its trust is not verified.
+    pub cap_role: Option<String>,
+}
+
+/// A decision without its audit row: the one computation `authorize` records and a dry run reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evaluation {
+    pub decision: Decision,
+    pub outcome: Outcome,
+    /// False for a disabled, erased or unknown principal.
+    pub principal_active: bool,
+    /// The user's own or group grant that covers the request, before any ceiling.
+    pub matched: Option<Grant>,
+    /// `None` when the request names no channel.
+    pub ceiling: Option<CeilingEvaluation>,
+}
+
+/// A channel's ceiling as the engine composes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CeilingReport {
+    /// Every permission of a role bound to the channel instance.
+    pub raw: PermissionSet,
+    /// What the engine intersects user grants with: `raw` narrowed by the trust cap.
+    pub capped: PermissionSet,
+    pub cap_role: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait PolicyEngine: Send + Sync {
     async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision>;
@@ -63,4 +121,35 @@ pub trait PolicyEngine: Send + Sync {
     /// `authorize` decision for every single grant. This is a read used by
     /// guards, not an authorization decision: it writes no audit row.
     async fn effective_grants(&self, principal: PrincipalId) -> anyhow::Result<PermissionSet>;
+
+    /// The decision `authorize` would take for `req`, with its reason, and NO audit row: a dry run. An engine that implements both shares
+    /// the decision code between them (`SqlPolicyEngine::decide`). The default is a refusal to answer.
+    async fn evaluate(&self, _req: &AuthzRequest) -> anyhow::Result<Evaluation> {
+        anyhow::bail!("this policy engine has no dry run")
+    }
+
+    /// The channel instance's ceiling as `authorize` composes it. No audit row. The default is a refusal to answer.
+    async fn channel_ceiling(&self, _channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+        anyhow::bail!("this policy engine has no ceiling report")
+    }
+}
+
+/// A view of an engine whose `authorize` is its dry run: the same decision, no audit row. Listing code that asks "would this be allowed"
+/// for many resources at once (caller discovery) takes this, so a read-only GET writes no `authz_audit` row per resource.
+pub struct DryRun<'a>(pub &'a dyn PolicyEngine);
+
+#[async_trait::async_trait]
+impl PolicyEngine for DryRun<'_> {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        Ok(self.0.evaluate(req).await?.decision)
+    }
+    async fn effective_grants(&self, principal: kubeclaw_store::PrincipalId) -> anyhow::Result<PermissionSet> {
+        self.0.effective_grants(principal).await
+    }
+    async fn evaluate(&self, req: &AuthzRequest) -> anyhow::Result<Evaluation> {
+        self.0.evaluate(req).await
+    }
+    async fn channel_ceiling(&self, channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+        self.0.channel_ceiling(channel).await
+    }
 }

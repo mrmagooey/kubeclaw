@@ -1,10 +1,19 @@
-use crate::{
-    engine::Decision, engine::PolicyEngine, AuthzRequest, Grant, PermissionSet, ResourceRef, Verb,
-};
+use crate::engine::{CeilingEvaluation, CeilingReport, Decision, Evaluation, Outcome, PolicyEngine};
+use crate::{AuthzRequest, Grant, PermissionSet, ResourceRef, Verb};
 use sqlx::PgPool;
 
 pub struct SqlPolicyEngine {
     pool: PgPool,
+}
+
+/// A channel's ceiling as `authorize` uses it (see `SqlPolicyEngine::resolve_ceiling`).
+struct ResolvedCeiling {
+    /// Every permission of a role bound to the instance.
+    raw: PermissionSet,
+    /// `raw`, narrowed by the trust cap when one applies.
+    capped: PermissionSet,
+    /// The trust level and the cap role, when the cap applies.
+    cap: Option<(ChannelTrust, String)>,
 }
 
 impl SqlPolicyEngine {
@@ -273,147 +282,128 @@ impl SqlPolicyEngine {
     }
 }
 
-#[async_trait::async_trait]
-impl PolicyEngine for SqlPolicyEngine {
-    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+impl SqlPolicyEngine {
+    /// The channel's ceiling as `authorize` composes it: the raw ceiling (roles bound to the instance), and, for a channel whose trust is
+    /// not verified, the cap role's permissions intersected in. `exempt_for` is the request the schedule self-check exemption is judged
+    /// against (`None` for a report that decides no request: nothing is exempt).
+    async fn resolve_ceiling(
+        &self,
+        channel_id: &str,
+        exempt_for: Option<(Verb, &str)>,
+    ) -> anyhow::Result<ResolvedCeiling> {
+        let raw = self.load_channel_ceiling(channel_id).await?;
+        let verification = self.load_channel_verification(channel_id).await?;
+        // The schedule self-check is exempt from the cap ONLY when the raw channel ceiling holds an EXACT (non-wildcard) grant for THIS
+        // precise `schedule:<uuid>` (see `is_schedule_self_resource`), never merely because the REQUESTED resource looks like one.
+        let exempt = exempt_for.is_some_and(|(verb, resource)| {
+            is_schedule_self_resource(resource) && has_exact_grant(&raw, verb, resource)
+        });
+        let trust = channel_trust(verification.as_deref());
+        match trust.ceiling_role() {
+            Some(install_wide) if !exempt => {
+                // Per-instance override applies exactly where the install-wide cap does (none / adapter_attested); Verified channels
+                // never reach this arm.
+                let role = self
+                    .load_channel_ceiling_override(channel_id)
+                    .await?
+                    .unwrap_or_else(|| install_wide.to_string());
+                let restricted = self.load_ceiling_role(&role).await?;
+                let capped = PermissionSet::effective(&raw, Some(&restricted));
+                Ok(ResolvedCeiling { raw, capped, cap: Some((trust, role)) })
+            }
+            _ => Ok(ResolvedCeiling { capped: raw.clone(), raw, cap: None }),
+        }
+    }
+
+    /// THE decision (no audit row): what `authorize` answers for `req`, and why. `authorize` writes the audit row from this and nothing
+    /// else, so a dry run and a real check cannot disagree.
+    async fn decide(&self, req: &AuthzRequest) -> anyhow::Result<Evaluation> {
         let principal_id = req.principal.0.to_string();
         let resource = req.resource.0.as_str();
 
-        // S3-T4: a disabled (or deleted) principal is denied unconditionally,
-        // before any grant is even loaded -- this is the one chokepoint
-        // every tool invocation, capability, hook, admin route
-        // (`require_admin_grant`), and channel-access check already funnels
-        // through, so gating it here covers all of them with no per-caller
-        // change. Deliberately NOT implemented by zeroing `effective_grants`
-        // for a disabled principal (its own doc comment above explains why:
-        // the admin surface's escalation guards -- set-password, the
-        // disable/enable routes themselves, role/binding/group routes --
-        // call `effective_grants` directly to reason about a target's
-        // NOMINAL permission set regardless of whether they are currently
-        // active. Zeroing it here would make every one of those guards
-        // trivially pass against a disabled target, which is exactly
-        // backwards for `/admin/users/:username/enable`: a narrow admin
-        // re-enabling a disabled superadmin must still fail dominance.
+        // S3-T4: a disabled (or deleted) principal is denied unconditionally, before any grant is even loaded -- this is the one
+        // chokepoint every tool invocation, capability, hook, admin route (`require_admin_grant`), and channel-access check already
+        // funnels through. Deliberately NOT implemented by zeroing `effective_grants` for a disabled principal: the admin surface's
+        // escalation guards (set-password, disable/enable, role/binding/group routes) call `effective_grants` to reason about a target's
+        // NOMINAL permission set regardless of whether they are currently active.
         let active: Option<bool> =
             kubeclaw_store::rbac::user_active_status(&self.pool, &principal_id).await?;
         if active != Some(true) {
-            let reason = "principal is disabled or does not exist".to_string();
-            self.write_audit(
-                req.principal.0,
-                req.verb,
-                resource,
-                "deny",
-                &reason,
-                req.via.as_deref(),
-                // No rationale: a straggler call after an erase must not add model free text for an erased principal.
-                None,
-                req.agent_run,
-            )
-            .await?;
-            return Ok(Decision::Deny { reason });
+            return Ok(Evaluation {
+                decision: Decision::Deny {
+                    reason: "principal is disabled or does not exist".to_string(),
+                },
+                outcome: Outcome::UserInactive,
+                principal_active: false,
+                matched: None,
+                ceiling: None,
+            });
         }
 
         let user_grants = self.effective_grants(req.principal).await?;
 
-        // D4 U1/U2: an unverified channel's ceiling is additionally
-        // capped by role `unverified-ceiling`'s own permissions, computed
-        // right here -- the ONE chokepoint every write path that can
-        // widen a channel's ceiling (a bind, a role PUT after the bind
-        // already exists, or a verification downgrade on the channel
-        // type) funnels through, so none of those routes needs its own
-        // guard (design-input.md §4 option (d)). `capped_from` carries
-        // the PRE-cap channel ceiling only when the cap actually applied,
-        // so the decision branch below can tell U6's distinct reason
-        // apart from the ordinary one. Gate-4 fix: `schedule:<uuid>`
-        // fire-time re-checks are exempt (`is_schedule_self_resource`,
-        // doc comment above has the full reasoning + evidence) -- they
-        // are not a bindable capability, so they are out of U1's scope.
-        // ponytail: `load_channel_ceiling`/`load_channel_verification`/
-        // `load_ceiling_role` below are three separate statements
-        // with no shared snapshot (no transaction), so a concurrent write
-        // between them could see a torn mix of old and new state; accepted
-        // because it self-corrects on the very next `authorize()` call --
-        // add a snapshotting transaction if that window ever needs closing.
-        let (ceiling, capped_from) = if let Some(channel) = &req.channel {
-            let raw = self.load_channel_ceiling(&channel.0).await?;
-            let verification = self.load_channel_verification(&channel.0).await?;
-            // The schedule self-check is exempt from the cap ONLY when the
-            // raw channel ceiling holds an EXACT (non-wildcard) grant for
-            // THIS precise `schedule:<uuid>` -- never merely because the
-            // REQUESTED resource looks like one. `has_exact_grant` is a
-            // literal string comparison, not `resource::matches_pattern`,
-            // so a channel ceiling holding `schedule:*` (a syntactically
-            // valid, ordinary admin-bound permission -- see
-            // `is_schedule_self_resource`'s doc comment) never satisfies
-            // it: that wildcard stays fully capped, exactly like
-            // `tool:*`/`credential:*` would. Only the literal shape
-            // `grant_schedule_invoke` writes -- one exact resource string
-            // per schedule, bound to exactly the creating channel --
-            // exempts.
-            let exempt =
-                is_schedule_self_resource(resource) && has_exact_grant(&raw, req.verb, resource);
-            let trust = channel_trust(verification.as_deref());
-            match trust.ceiling_role() {
-                Some(install_wide) if !exempt => {
-                    // Per-instance override applies exactly where the
-                    // install-wide cap does (none / adapter_attested);
-                    // Verified channels never reach this arm.
-                    let role = self
-                        .load_channel_ceiling_override(&channel.0)
-                        .await?
-                        .unwrap_or_else(|| install_wide.to_string());
-                    let restricted = self.load_ceiling_role(&role).await?;
-                    let capped = PermissionSet::effective(&raw, Some(&restricted));
-                    (Some(capped), Some((raw, trust, role)))
-                }
-                _ => (Some(raw), None),
-            }
-        } else {
-            (None, None)
+        // D4 U1/U2: an unverified channel's ceiling is additionally capped by role `unverified-ceiling`'s own permissions, computed
+        // right here -- the ONE chokepoint every write path that can widen a channel's ceiling funnels through. (ponytail: the loads
+        // inside `resolve_ceiling` are separate statements with no shared snapshot; a torn mix self-corrects on the next call.)
+        let resolved = match &req.channel {
+            Some(channel) => Some(self.resolve_ceiling(&channel.0, Some((req.verb, resource))).await?),
+            None => None,
         };
-
-        let effective = PermissionSet::effective(&user_grants, ceiling.as_ref());
-        let decision = if effective.allows(req.verb, resource) {
-            Decision::Allow
-        } else if !user_grants.allows(req.verb, resource) {
-            Decision::Deny {
-                reason: format!("principal has no grant for {:?} on {resource}", req.verb),
-            }
-        } else if let Some((raw_ceiling, trust, cap_role)) = &capped_from {
-            // U6: distinguish "the channel's OWN ceiling never granted
-            // this" from "the channel's ceiling granted it, but the
-            // unverified-channel cap removed it" -- recompute what the
-            // decision would have been WITHOUT the cap, against the
-            // pre-cap ceiling this branch only has when the cap applied.
-            let pre_cap_effective = PermissionSet::effective(&user_grants, Some(raw_ceiling));
-            if pre_cap_effective.allows(req.verb, resource) {
+        let effective = PermissionSet::effective(&user_grants, resolved.as_ref().map(|r| &r.capped));
+        let user_match = user_grants.matching(req.verb, resource).cloned();
+        let (decision, outcome) = if effective.allows(req.verb, resource) {
+            (
+                Decision::Allow,
+                Outcome::Allowed,
+            )
+        } else if user_match.is_none() {
+            (
                 Decision::Deny {
-                    reason: cap_denial(*trust, cap_role, req.verb, resource),
-                }
-            } else {
-                Decision::Deny {
-                    reason: format!(
-                        "channel ceiling does not permit {:?} on {resource}",
-                        req.verb
-                    ),
-                }
-            }
+                    reason: format!("principal has no grant for {:?} on {resource}", req.verb),
+                },
+                Outcome::NoGrant,
+            )
         } else {
-            Decision::Deny {
-                reason: format!(
-                    "channel ceiling does not permit {:?} on {resource}",
-                    req.verb
+            // U6: distinguish "the channel's OWN ceiling never granted this" from "the channel's ceiling granted it, but the unverified-
+            // channel cap removed it": recompute the decision WITHOUT the cap, against the pre-cap ceiling.
+            let cap_removed = resolved.as_ref().and_then(|r| {
+                let (trust, role) = r.cap.as_ref()?;
+                PermissionSet::effective(&user_grants, Some(&r.raw))
+                    .allows(req.verb, resource)
+                    .then(|| cap_denial(*trust, role, req.verb, resource))
+            });
+            match cap_removed {
+                Some(reason) => (Decision::Deny { reason }, Outcome::CapDenied),
+                None => (
+                    Decision::Deny {
+                        reason: format!("channel ceiling does not permit {:?} on {resource}", req.verb),
+                    },
+                    Outcome::CeilingDenied,
                 ),
             }
         };
+        Ok(Evaluation {
+            decision,
+            outcome,
+            principal_active: true,
+            matched: user_match,
+            ceiling: resolved.map(|r| CeilingEvaluation {
+                allowed: PermissionSet::effective(&user_grants, Some(&r.capped)).allows(req.verb, resource),
+                cap_role: r.cap.map(|(_, role)| role),
+            }),
+        })
+    }
+}
 
-        let (verdict, reason) = match &decision {
+#[async_trait::async_trait]
+impl PolicyEngine for SqlPolicyEngine {
+    async fn authorize(&self, req: &AuthzRequest) -> anyhow::Result<Decision> {
+        let resource = req.resource.0.as_str();
+        let evaluation = self.decide(req).await?;
+        let (verdict, reason) = match &evaluation.decision {
             Decision::Allow => (
                 "allow",
-                format!(
-                    "principal has an effective grant for {:?} on {resource}",
-                    req.verb
-                ),
+                format!("principal has an effective grant for {:?} on {resource}", req.verb),
             ),
             Decision::Deny { reason } => ("deny", reason.clone()),
         };
@@ -424,12 +414,21 @@ impl PolicyEngine for SqlPolicyEngine {
             verdict,
             &reason,
             req.via.as_deref(),
-            req.rationale.as_deref(),
+            // No rationale for an inactive principal: a straggler call after an erase must not add model free text for an erased principal.
+            if evaluation.principal_active { req.rationale.as_deref() } else { None },
             req.agent_run,
         )
         .await?;
+        Ok(evaluation.decision)
+    }
 
-        Ok(decision)
+    async fn evaluate(&self, req: &AuthzRequest) -> anyhow::Result<Evaluation> {
+        self.decide(req).await
+    }
+
+    async fn channel_ceiling(&self, channel: &kubeclaw_store::ChannelInstanceId) -> anyhow::Result<CeilingReport> {
+        let r = self.resolve_ceiling(&channel.0, None).await?;
+        Ok(CeilingReport { raw: r.raw, capped: r.capped, cap_role: r.cap.map(|(_, role)| role) })
     }
 
     /// No audit row: this is a read used by administration guards (A9/A10),
