@@ -11,6 +11,8 @@
 
 mod common;
 
+#[path = "api_conventions/discovery_stub.rs"]
+mod discovery_stub;
 #[path = "api_conventions/seed.rs"]
 mod seed;
 
@@ -192,6 +194,8 @@ fn session_and_users() -> Vec<R> {
         r("POST", "/admin/users", Root, Item)
             .b(r#"{"username":"zz-new","password":"a-long-enough-password"}"#),
         r("GET", "/admin/users/:username", Root, Report).single(),
+        r("GET", "/admin/users/:username/effective-permissions", Root, Report).report(),
+        r("POST", "/admin/authz/check", Root, Item).b(r#"{"user":"alice","verb":"invoke","resource":"tool:x"}"#),
         r("POST", "/admin/users/:username/password", Root, Item)
             .b(r#"{"password":"a-long-enough-password"}"#),
         r("POST", "/admin/users/:username/disable", Root, Item),
@@ -420,6 +424,8 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("GET", "/v1/agent-runs/:id/events", Alice, Stream).stream(),
         r("POST", "/v1/agent-runs/:id/cancel", Alice, Item),
         r("DELETE", "/v1/agent-runs/:id", Alice, Item),
+        r("GET", "/v1/tools", Alice, LIST).collection(),
+        r("GET", "/v1/agent-profiles", Alice, LIST).collection(),
         r("POST", "/v1/tool-calls", Alice, Item).b(r#"{"tool":"zz","arguments":{}}"#),
         r("GET", "/v1/tool-calls", Alice, LIST).collection(),
         r("GET", "/v1/tool-calls/:id", Alice, Item),
@@ -476,7 +482,7 @@ async fn add(aw: &AW, name: &str) -> String {
 /// alice, bob (the delegate), carol and dave, five active grants (three onto alice; bob onto alice, carol and dave with every scope), one
 /// approval and one run per owner, and one live activity entry per owner.
 async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
-    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true)).await;
+    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true).with_agent_run_api(discovery_stub::weak())).await;
     add(&aw, "carol").await;
     add(&aw, "dave").await;
     grant_role(
@@ -2477,6 +2483,7 @@ const POST_ACTIONS: &[&str] = &[
     "/admin/users/:username/enable",
     "/admin/users/:username/approve",
     "/admin/users/:username/erase",
+    "/admin/authz/check",
     "/admin/identities/clear-relink",
     "/admin/channel-instances/:id/credential",
     "/admin/registry/capabilities/:name/service-token/rotate",

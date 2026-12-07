@@ -31,7 +31,7 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::escalation::verb_str;
 use super::session_routes::{effective_permissions, is_operator, permission_views, PermissionView};
-use super::strict::{AdminPath, StrictJson, StrictQuery};
+use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
 use super::{require_admin_grant, timefmt, userref, AdminState};
 
 pub(crate) fn routes() -> AdminRoutes {
@@ -248,6 +248,7 @@ fn check_view(user: &Subject, e: &Evaluation, sources: &[GrantSource], ceiling_r
 pub(crate) async fn check_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<CheckRequest>,
 ) -> Result<Json<Value>, AdminError> {
     require_reads(&state, principal, body.channel_instance.is_some()).await?;
