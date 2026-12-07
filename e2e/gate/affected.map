@@ -279,6 +279,11 @@ crates/coordinator/src/admin/* tool_call_api
 crates/coordinator/src/turn/agent/* tool_call_api
 crates/coordinator/src/llm/* tool_call_api
 crates/store/src/* tool_call_api
+# discovery.rs: GET /v1/tools, GET /v1/agent-profiles, user permissions and authz check (API programme cycle F).
+crates/coordinator/src/admin/* discovery
+crates/coordinator/src/turn/agent/* discovery
+crates/policy/src/* discovery
+crates/store/src/* discovery
 # delegated_access.rs: delegated-access grants, integration users, who-can-see-me and usage (build step 1).
 crates/coordinator/src/admin/* delegated_access
 crates/store/src/* delegated_access
