@@ -568,6 +568,30 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
+/// The query of `GET /v1/tool-calls`: a tool call has no profile to filter by (its own is fixed), so `profile` is an unknown parameter.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolCallListQuery {
+    status: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+fn list_query(uri: &Uri, kind: Kind) -> Result<ListQuery, AdminError> {
+    match kind {
+        Kind::Run => parse_query(uri),
+        Kind::ToolCall => {
+            let q: ToolCallListQuery = parse_query(uri)?;
+            Ok(ListQuery {
+                status: q.status,
+                profile: None,
+                limit: q.limit,
+                cursor: q.cursor,
+            })
+        }
+    }
+}
+
 async fn list_route(State(state): State<Arc<AdminState>>, authed: Authed, uri: Uri) -> Response {
     finish(list(&state, &authed, &uri, Kind::Run).await)
 }
@@ -579,7 +603,7 @@ pub(crate) async fn list(
     kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
-    let q: ListQuery = parse_query(uri)?;
+    let q = list_query(uri, kind)?;
     let status = match q.status.as_deref() {
         None => None,
         Some(s) => Some(RunStatus::parse(s).ok_or_else(|| {
@@ -596,14 +620,7 @@ pub(crate) async fn list(
     }
     .resolve()?;
     let after = parse_ts_id(&page.after)?;
-    // A tool call has no profile to filter by (its own is fixed), and the reserved profile is not a filter of the runs API.
-    if q.profile.is_some() && kind == Kind::ToolCall {
-        return Err(AdminError::bad_request(
-            "unknown_parameter",
-            "`profile` is not a parameter of this route",
-        )
-        .with_field("profile"));
-    }
+    // The reserved profile is not a filter of the runs API.
     if q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE) {
         return Err(
             AdminError::bad_request("invalid_profile", "profile is not a filter here")

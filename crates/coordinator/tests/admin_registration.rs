@@ -29,11 +29,13 @@ async fn get_returns_the_seeded_open_policy_and_put_replaces_it_audited() {
     assert_eq!(s, 200);
     assert_eq!((v["mode"].as_str(), v["pending_max"].as_i64()), (Some("open"), Some(1000)));
     assert_eq!(v["allowed_groups"], json!([]));
+    assert!(v["updated_by"].is_null(), "the seeded default has no author: {v}");
     let (s, v) = put(&c, addr, &t, json!({"mode":"approval","allowed_groups":[" staff ","staff"],"allowed_email_domains":["Corp.COM"],"pending_max":25})).await;
     assert_eq!(s, 200);
     assert_eq!(v["allowed_groups"], json!(["staff"]));
     assert_eq!(v["allowed_email_domains"], json!(["corp.com"]));
-    assert!(v["updated_by"].is_string());
+    assert!(v["updated_by"]["id"].is_string() && v["updated_by"]["username"].is_string(), "{v}");
+    assert!(v["updated_by"]["integration"].is_boolean());
     let (_, g) = get(&c, addr, &t).await;
     assert_eq!(g["mode"], "approval");
     assert_eq!(g["allowed_email_domains"], json!(["corp.com"]), "GET returns the domain lowercased");

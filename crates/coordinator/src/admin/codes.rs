@@ -368,8 +368,6 @@ pub const CODES: &[CodeSpec] = &[
     c("cannot_enable_self", 409, "the caller is the target of `enable` and may not enable their own account"),
     c("cannot_erase_self", 409, "the caller is the target of `erase` and may not erase their own account"),
     // 404.
-    c("user_not_found", 404, "no such user"),
-    c("api_key_not_found", 404, "no such API key"),
     c("activity_disabled", 404, "the activity feature is off"),
     c("agent_run_api_disabled", 404, "the agent runs API is off"),
     // 409.

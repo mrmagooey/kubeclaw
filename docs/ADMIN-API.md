@@ -209,9 +209,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `tool_not_available` | 403 | - | the tool is not available to the caller |
 | `activity_disabled` | 404 | - | the activity feature is off |
 | `agent_run_api_disabled` | 404 | - | the agent runs API is off |
-| `api_key_not_found` | 404 | - | no such API key |
 | `not_found` | 404 | - | no such resource or route |
-| `user_not_found` | 404 | - | no such user |
 | `method_not_allowed` | 405 | - | the route does not take this method (`Allow` lists the methods) |
 | `request_timeout` | 408 | - | the request did not complete within the 30 second limit |
 | `already_linked` | 409 | - | the identity is already linked |
@@ -825,7 +823,7 @@ verified-email-domain gates). It takes effect on the next never-seen sign-in; ex
 ### GET /admin/registration
 
 Grant `admin:registration`, read. Answers `{"mode", "allowed_groups", "allowed_email_domains", "pending_max", "updated_at", "updated_by"}`
-(`updated_by` is the acting admin's user id, or `null` for the seeded default `open` / `1000`).
+(`updated_by` is a user reference, `{"id", "username", "integration"}`, of the acting admin, or `null` for the seeded default `open` / `1000`).
 
 ### PUT /admin/registration
 
@@ -906,7 +904,7 @@ and an upper bound (the pass also skips busy conversations, open approvals, runn
 
 Admin API keys (`kcak_` followed by 43 base64url characters). Two sets of routes, one set of rules:
 
-- **The caller's own keys, `/v1/api-keys`** (no grant): [`GET /v1/api-keys`](#get-v1api-keys), [`POST /v1/api-keys`](#post-v1api-keys), [`GET /v1/api-keys/:id`](#get-v1api-keysid) and [`DELETE /v1/api-keys/:id`](#delete-v1api-keysid). A session or a key may list, read and revoke; only a session may create. A key of another user is `404 api_key_not_found`, as a missing one.
+- **The caller's own keys, `/v1/api-keys`** (no grant): [`GET /v1/api-keys`](#get-v1api-keys), [`POST /v1/api-keys`](#post-v1api-keys), [`GET /v1/api-keys/:id`](#get-v1api-keysid) and [`DELETE /v1/api-keys/:id`](#delete-v1api-keysid). A session or a key may list, read and revoke; only a session may create. A key of another user is `404 not_found` (field `id`), as a missing one.
 - **An operator acting on a user, `/admin/users/:username/api-keys*`**: needs `admin:users` (`read` for the `GET` routes, `admin` to create or revoke), **even for the operator's own keys**: a caller without the grant gets `403 forbidden` there (before the user's existence is revealed, so also for a user that does not exist), and uses `/v1/api-keys` instead. Creating a key for another user passes the escalation guard; revoking all keys of a user is only here.
 
 Only human users have keys (`400 api_key_unsupported_user` otherwise). The key objects have the same keys on both sets of routes.
@@ -925,11 +923,11 @@ No grant; a session or a key. The caller's keys as a page ordered by `(created_a
 
 ### GET /v1/api-keys/:id
 
-No grant; a session or a key. One of the caller's keys, or `404 api_key_not_found`; a malformed id is `400 invalid_id`.
+No grant; a session or a key. One of the caller's keys, or `404 not_found` (field `id`); a malformed id is `400 invalid_id`.
 
 ### DELETE /v1/api-keys/:id
 
-No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an existing key; `404 api_key_not_found` otherwise. Audited without the key. `kubeclaw-admin api-key revoke --id` without `--username`.
+No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an existing key; `404 not_found` (field `id`) otherwise. Audited without the key. `kubeclaw-admin api-key revoke --id` without `--username`.
 
 ### POST /admin/users/:username/api-keys
 
@@ -938,7 +936,7 @@ per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 3
 expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes, `GET /v1/session` and `GET /v1/tools` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
 `400 invalid_name` / `invalid_expiry` / `invalid_tools` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
-the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
+the caller lacks, `409 user_pending` when the user is pending approval, `404 not_found` (field `username`).
 
 ### GET /admin/users/:username/api-keys
 
@@ -946,12 +944,12 @@ Read on `admin:users`. A page of key rows ordered by `(created_at, id)`; takes `
 
 ### GET /admin/users/:username/api-keys/:id
 
-Read on `admin:users`. One key row, or `404 api_key_not_found` (also for a key id that belongs to another user).
+Read on `admin:users`. One key row, or `404 not_found` (field `id`; also for a key id that belongs to another user).
 
 ### DELETE /admin/users/:username/api-keys/:id
 
 Admin on `admin:users`. Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
-existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
+existing key; `404 not_found` (field `id`) otherwise. Creation and revocation are audited without the key.
 
 ### DELETE /admin/users/:username/api-keys
 

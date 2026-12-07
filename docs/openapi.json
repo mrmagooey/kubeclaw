@@ -7142,7 +7142,7 @@
           "updated_by": {
             "oneOf": [
               {
-                "type": "string"
+                "$ref": "#/components/schemas/UserRef"
               },
               {
                 "type": "null"
@@ -30890,7 +30890,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -31079,7 +31079,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -31258,7 +31258,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -31422,7 +31422,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found`, `user_not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -37088,7 +37088,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -37441,7 +37441,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {
@@ -37598,7 +37598,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_not_found`, `not_found` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `not_found` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "405": {
             "content": {

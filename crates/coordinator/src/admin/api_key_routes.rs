@@ -51,7 +51,7 @@ async fn target_by_username(state: &AdminState, caller: PrincipalId, username: &
             "API keys can only be issued to human users",
         )
         .with_field("username")),
-        None => Err(AdminError::new(StatusCode::NOT_FOUND, "user_not_found", "no such user")),
+        None => Err(AdminError::not_found("no such user").with_field("username")),
     }
 }
 
@@ -372,11 +372,7 @@ async fn list_for(state: &AdminState, t: Target, q: PageParams) -> Result<Json<P
 }
 
 fn key_not_found() -> AdminError {
-    AdminError::new(
-        StatusCode::NOT_FOUND,
-        "api_key_not_found",
-        "no such API key",
-    )
+    AdminError::not_found("no such API key").with_field("id")
 }
 
 pub async fn get_api_key_route(
@@ -393,7 +389,7 @@ pub async fn get_api_key_route(
     }
 }
 
-/// `GET /v1/api-keys/:id`: one of the caller's own keys (a key of another user is `404 api_key_not_found`).
+/// `GET /v1/api-keys/:id`: one of the caller's own keys (a key of another user is `404 not_found` (field `id`)).
 pub(crate) async fn get_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
@@ -419,7 +415,7 @@ pub async fn revoke_api_key_route(
     revoke_for(&state, t, &username, id).await
 }
 
-/// `DELETE /v1/api-keys/:id`: revokes one of the caller's own keys (a key of another user is `404 api_key_not_found`).
+/// `DELETE /v1/api-keys/:id`: revokes one of the caller's own keys (a key of another user is `404 not_found` (field `id`)).
 pub(crate) async fn revoke_own_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
@@ -473,7 +469,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::schema::*;
     use super::openapi::doc;
     const CREATE: &[&str] = &["api_key_cannot_mint", "approvals_key_self_only", "invalid_tools", "user_pending", "invalid_name", "invalid_expiry", "api_key_name_taken", "api_key_unsupported_user"];
-    const ONE: &[&str] = &["api_key_not_found", "api_key_unsupported_user"];
+    const ONE: &[&str] = &["api_key_unsupported_user"];
     let create = obj_opt(
         vec![("name", string())],
         vec![("expires_in_secs", int_range(60, 315_360_000)), ("approvals", boolean()), ("tools", array(string()))],
@@ -493,8 +489,8 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
 pub(crate) fn operator_api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::schema::*;
     use super::openapi::doc;
-    const CREATE: &[&str] = &["api_key_cannot_mint", "approvals_key_self_only", "invalid_tools", "user_pending", "invalid_name", "invalid_expiry", "api_key_name_taken", "api_key_unsupported_user", "escalation_refused", "user_not_found"];
-    const ONE: &[&str] = &["api_key_not_found", "api_key_unsupported_user", "user_not_found"];
+    const CREATE: &[&str] = &["api_key_cannot_mint", "approvals_key_self_only", "invalid_tools", "user_pending", "invalid_name", "invalid_expiry", "api_key_name_taken", "api_key_unsupported_user", "escalation_refused"];
+    const ONE: &[&str] = &["api_key_unsupported_user"];
     let create = obj_opt(
         vec![("name", string())],
         vec![("expires_in_secs", int_range(60, 315_360_000)), ("approvals", boolean()), ("tools", array(string()))],
@@ -511,6 +507,6 @@ pub(crate) fn operator_api() -> Vec<super::openapi::RouteDoc> {
         doc("GET", "/admin/users/:username/api-keys/:id", "One API key of a user.", "api-keys").ok(200, r("ApiKey")).errors(ONE),
         doc("DELETE", "/admin/users/:username/api-keys/:id", "Revoke one API key of a user.", "api-keys")
             .no_content(204)
-            .errors(&["api_key_not_found", "api_key_unsupported_user", "user_not_found", "escalation_refused"]),
+            .errors(&["api_key_unsupported_user", "escalation_refused"]),
     ]
 }

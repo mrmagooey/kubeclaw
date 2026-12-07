@@ -772,6 +772,10 @@ const STRING_BY_KEYS: &[(&str, &str)] = &[
         "the origin of a run (`model`, `capability` or `api`), an enumeration and not a user",
     ),
     (
+        "rewritten_by",
+        "the validated name of the capability whose hook rewrote the arguments of a call, not a user",
+    ),
+    (
         "group_by",
         "the dimension of a usage report (`user`, `channel_instance`, ...), a name and not a user",
     ),

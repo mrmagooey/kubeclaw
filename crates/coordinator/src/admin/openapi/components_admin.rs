@@ -43,7 +43,7 @@ fn registration() -> Value {
         ("allowed_email_domains", array(string())),
         ("pending_max", integer()),
         ("updated_at", ts()),
-        ("updated_by", nullable(string())),
+        ("updated_by", nullable(r("UserRef"))),
     ])
 }
 
