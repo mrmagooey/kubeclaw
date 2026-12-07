@@ -181,6 +181,18 @@ async fn create_inner(
     }
 }
 
+/// How many keys of `user_id` are in force (neither revoked nor expired), how many of those carry `approvals`, and how many are
+/// tool-scoped: what an operator's "what can this user do" report says of the user's credentials (never a key, a name or a prefix).
+pub async fn usable_counts(pool: &PgPool, user_id: Uuid) -> anyhow::Result<(i64, i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE approvals), count(*) FILTER (WHERE tool_scope IS NOT NULL) \
+         FROM admin_api_key WHERE user_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn list(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Vec<ApiKeyRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM admin_api_key WHERE user_id = $1 ORDER BY created_at, id"

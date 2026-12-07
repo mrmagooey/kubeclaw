@@ -177,6 +177,19 @@ pub enum ApiStartOutcome {
 #[async_trait::async_trait]
 pub trait ApiRunStarter: Send + Sync {
     async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome;
+
+    /// The tools `principal` could call through `POST /v1/tool-calls` now (`discovery::callable_tools`): no audit row, nothing spent.
+    async fn callable_tools(
+        &self,
+        principal: PrincipalId,
+        filter: &super::discovery::ToolFilter,
+    ) -> anyhow::Result<Vec<super::discovery::ToolOffer>>;
+
+    /// The agent profiles `principal` could name on `POST /v1/agent-runs` now (`discovery::startable_profiles`).
+    async fn startable_profiles(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ProfileOffer>>;
 }
 
 /// `UUIDv5(API_RUN_NAMESPACE, "<principal>\0<key>\0<profile>")`: the run id of an idempotent start. Another user's key never collides with
@@ -207,13 +220,12 @@ pub fn api_context(principal: PrincipalId, run_id: Uuid) -> TurnContext {
 }
 
 /// Step 2: `invoke api:agent_runs` under the channel `kubeclaw-api` with `via` `api` (audited allow or deny).
-async fn authorize_start(
-    deps: &TurnDeps,
+pub(super) async fn authorize_start(
+    policy: &dyn kubeclaw_policy::PolicyEngine,
     principal: PrincipalId,
     resource: &str,
 ) -> anyhow::Result<bool> {
-    let decision = deps
-        .policy
+    let decision = policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
@@ -261,6 +273,8 @@ impl TurnAgentLauncher {
     /// Spec 8.2 steps 1 to 13. `Err` is an internal failure (the caller answers 500); every refusal is a typed outcome.
     pub(crate) async fn start_api(&self, req: ApiStartRequest) -> anyhow::Result<ApiStartOutcome> {
         let deps = &*self.deps;
+        // An action is authorized below: the engine must audit (never the non-auditing dry-run view).
+        kubeclaw_policy::require_auditing(deps.policy.as_ref())?;
         let ApiStartRequest {
             principal,
             idempotency_key,
@@ -292,7 +306,7 @@ impl TurnAgentLauncher {
         } else {
             API_RUNS_RESOURCE
         };
-        if !authorize_start(deps, principal, resource).await? {
+        if !authorize_start(deps.policy.as_ref(), principal, resource).await? {
             return Ok(Refused(ApiRefusal::NotPermitted));
         }
 
@@ -626,6 +640,21 @@ impl ApiRunStarter for TurnAgentLauncher {
                 ApiStartOutcome::Internal
             }
         }
+    }
+
+    async fn callable_tools(
+        &self,
+        principal: PrincipalId,
+        filter: &super::discovery::ToolFilter,
+    ) -> anyhow::Result<Vec<super::discovery::ToolOffer>> {
+        super::discovery::callable_tools(&self.deps, principal, filter).await
+    }
+
+    async fn startable_profiles(
+        &self,
+        principal: PrincipalId,
+    ) -> anyhow::Result<Vec<super::discovery::ProfileOffer>> {
+        super::discovery::startable_profiles(&self.deps, principal).await
     }
 }
 

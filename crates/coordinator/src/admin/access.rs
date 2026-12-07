@@ -223,10 +223,11 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
     }
 }
 
-/// The routes a tool-call key may reach: `/v1/tool-calls*` and `GET /v1/session` (so a client can learn what it holds). Nothing else:
+/// The routes a tool-call key may reach: `/v1/tool-calls*`, `GET /v1/session` (so a client can learn what it holds) and `GET /v1/tools`
+/// (the tools it may call, narrowed to its scope). Nothing else:
 /// the test `a_tool_key_reaches_only_its_routes` walks the whole route table.
 pub(crate) fn tool_key_may_reach(method: &Method, template: &str) -> bool {
-    template.starts_with(super::tool_call_api::PATH_PREFIX) || (method == Method::GET && template == "/v1/session")
+    template.starts_with(super::tool_call_api::PATH_PREFIX) || (method == Method::GET && matches!(template, "/v1/session" | "/v1/tools"))
 }
 
 /// Fail-closed access middleware; apply with `.route_layer` so unmatched paths stay 404. An unlisted method on a listed path is
@@ -461,6 +462,9 @@ mod tests {
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
+            ("mod.rs", ".merge(discovery_routes::routes())", 1),
+            ("mod.rs", ".merge(permissions_routes::routes())", 1),
+            ("mod.rs", ".merge(watchers_routes::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(access_grant_routes::routes())", 1),
             ("mod.rs", ".merge(delegated_api::routes())", 1),
@@ -596,6 +600,8 @@ mod tests {
             call_sites("require_admin_grant("),
             set(&[
                 ("mod.rs", "require_admin_grant"),
+                ("permissions_routes.rs", "holds_read"),
+                ("permissions_routes.rs", "require_reads"),
                 ("registry_routes.rs", "require_roles_for_mandatory_scope"),
                 ("volume_routes.rs", "may_add_classes"),
             ]),

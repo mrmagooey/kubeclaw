@@ -80,9 +80,15 @@ impl PermissionSet {
     /// never `Invoke`), so a read-only operator holds `read admin:x` and an
     /// administrator needs no separate read grant.
     pub fn allows(&self, verb: Verb, resource: &str) -> bool {
+        self.matching(verb, resource).is_some()
+    }
+
+    /// The first grant that makes `allows(verb, resource)` true (the rule of `allows`, which is defined by this), for a report
+    /// that names the grant a decision rested on.
+    pub fn matching(&self, verb: Verb, resource: &str) -> Option<&Grant> {
         self.0
             .iter()
-            .any(|g| verb_covers(g.verb, verb) && g.resource.matches(resource))
+            .find(|g| verb_covers(g.verb, verb) && g.resource.matches(resource))
     }
 
     /// Does any grant covering `verb` name a resource `capability:<capability>/...`? Read-only helper of the

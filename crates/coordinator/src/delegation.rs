@@ -111,6 +111,45 @@ pub async fn watchers(
     access_grant::list_for_target(pool, target.0, after, limit).await
 }
 
+/// The most grants per side [`of_user`] returns.
+pub const OF_USER_MAX: i64 = 200;
+
+/// The grants a user holds on each side, newest first, active and past (`active` says which): as delegate, and as target. For the
+/// operator's per-user report (`GET /admin/users/:username/effective-permissions`); `truncated` is true when either side has more than
+/// [`OF_USER_MAX`] rows (the full list is `GET /admin/access-grants?delegate=` / `?target=`).
+pub struct OfUser {
+    pub as_delegate: Vec<GrantRow>,
+    pub as_target: Vec<GrantRow>,
+    pub truncated: bool,
+}
+
+pub async fn of_user(pool: &PgPool, user: Uuid) -> anyhow::Result<OfUser> {
+    let side = |filter: access_grant::ListFilter| {
+        access_grant::list_page(pool, filter, None, OF_USER_MAX + 1)
+    };
+    let mut as_delegate = side(access_grant::ListFilter {
+        delegate: Some(user),
+        target: None,
+        active: None,
+    })
+    .await?;
+    let mut as_target = side(access_grant::ListFilter {
+        delegate: None,
+        target: Some(user),
+        active: None,
+    })
+    .await?;
+    let max = usize::try_from(OF_USER_MAX).unwrap_or(usize::MAX);
+    let truncated = as_delegate.len() > max || as_target.len() > max;
+    as_delegate.truncate(max);
+    as_target.truncate(max);
+    Ok(OfUser {
+        as_delegate,
+        as_target,
+        truncated,
+    })
+}
+
 /// The active grant of `caller` on `owner` when it covers `scope`; `None` otherwise (no grant, expired, revoked, wrong scope,
 /// integration delegate, erased target: all alike).
 pub async fn can(

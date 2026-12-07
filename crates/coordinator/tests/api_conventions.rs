@@ -11,6 +11,8 @@
 
 mod common;
 
+#[path = "api_conventions/discovery_stub.rs"]
+mod discovery_stub;
 #[path = "api_conventions/seed.rs"]
 mod seed;
 
@@ -192,6 +194,16 @@ fn session_and_users() -> Vec<R> {
         r("POST", "/admin/users", Root, Item)
             .b(r#"{"username":"zz-new","password":"a-long-enough-password"}"#),
         r("GET", "/admin/users/:username", Root, Report).single(),
+        r(
+            "GET",
+            "/admin/users/:username/effective-permissions",
+            Root,
+            Report,
+        )
+        .report(),
+        r("GET", "/admin/users/:username/watchers", Root, Report).report(),
+        r("POST", "/admin/authz/check", Root, Item)
+            .b(r#"{"user":"alice","verb":"invoke","resource":"tool:x"}"#),
         r("POST", "/admin/users/:username/password", Root, Item)
             .b(r#"{"password":"a-long-enough-password"}"#),
         r("POST", "/admin/users/:username/disable", Root, Item),
@@ -420,6 +432,8 @@ fn user_apis_and_delegated() -> Vec<R> {
         r("GET", "/v1/agent-runs/:id/events", Alice, Stream).stream(),
         r("POST", "/v1/agent-runs/:id/cancel", Alice, Item),
         r("DELETE", "/v1/agent-runs/:id", Alice, Item),
+        r("GET", "/v1/tools", Alice, LIST).collection(),
+        r("GET", "/v1/agent-profiles", Alice, LIST).collection(),
         r("POST", "/v1/tool-calls", Alice, Item).b(r#"{"tool":"zz","arguments":{}}"#),
         r("GET", "/v1/tool-calls", Alice, LIST).collection(),
         r("GET", "/v1/tool-calls/:id", Alice, Item),
@@ -476,7 +490,11 @@ async fn add(aw: &AW, name: &str) -> String {
 /// alice, bob (the delegate), carol and dave, five active grants (three onto alice; bob onto alice, carol and dave with every scope), one
 /// approval and one run per owner, and one live activity entry per owner.
 async fn world() -> (World, Vec<kubeclaw_coordinator::activity::ActivityTurn>) {
-    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true)).await;
+    let aw = activity_world::world_with(None, vec![], |s| {
+        s.with_agent_run_api_enabled(true)
+            .with_agent_run_api(discovery_stub::weak())
+    })
+    .await;
     add(&aw, "carol").await;
     add(&aw, "dave").await;
     grant_role(
@@ -2477,6 +2495,7 @@ const POST_ACTIONS: &[&str] = &[
     "/admin/users/:username/enable",
     "/admin/users/:username/approve",
     "/admin/users/:username/erase",
+    "/admin/authz/check",
     "/admin/identities/clear-relink",
     "/admin/channel-instances/:id/credential",
     "/admin/registry/capabilities/:name/service-token/rotate",
@@ -3078,4 +3097,36 @@ fn no_response_type_skips_a_key() {
         offenders.is_empty(),
         "a response type skips a key (emit null or [] instead): {offenders:?}"
     );
+}
+
+/// The conventions world wires a starter (the discovery stub), so its checks no longer reach the "no starter wired" path of the two run
+/// starts. A second, small world without one keeps that path under the conventions: the error envelope, a registered code of its one
+/// status, and `Retry-After`.
+#[tokio::test]
+async fn the_run_starts_without_a_starter_answer_the_conventional_503() {
+    let aw = activity_world::world_with(None, vec![], |s| s.with_agent_run_api_enabled(true)).await;
+    let token = add(&aw, "erin").await;
+    let http = reqwest::Client::new();
+    for (path, body) in [
+        ("/v1/agent-runs", r#"{"profile":"zz","task":"t"}"#),
+        ("/v1/tool-calls", r#"{"tool":"zz","arguments":{}}"#),
+        ("/v1/tools", ""),
+        ("/v1/agent-profiles", ""),
+    ] {
+        let url = format!("http://{}{path}", aw.w.addr);
+        let req = if body.is_empty() {
+            http.get(&url)
+        } else {
+            http.post(&url)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+        };
+        let resp = req.bearer_auth(&token).send().await.unwrap();
+        let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("retry-after").is_some();
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(status, 503, "{path}: {v}");
+        assert_eq!(v["code"], "agent_run_api_unavailable", "{path}");
+        check_error(&v, status, retry_after, path);
+    }
 }

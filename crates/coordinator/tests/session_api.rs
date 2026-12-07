@@ -466,7 +466,7 @@ async fn an_api_key_is_described_with_its_own_credential_and_every_kind_works() 
     assert_eq!(e.get("/v1/session", &plain).await.0, 401);
 }
 
-/// A tool-scoped key reaches `/v1/tool-calls*` and `GET /v1/session` and NOTHING else: every other route of the table, every method, answers
+/// A tool-scoped key reaches `/v1/tool-calls*`, `GET /v1/session` and `GET /v1/tools` (cycle F, deliberately) and NOTHING else: every other route of the table, every method, answers
 /// `403 key_scope` before the route's own checks (the one public route, login, needs no credential at all).
 #[tokio::test]
 async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
@@ -513,6 +513,7 @@ async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
             "GET /v1/tool-calls/:id".to_string(),
             "GET /v1/tool-calls/:id/approval".to_string(),
             "GET /v1/tool-calls/:id/events".to_string(),
+            "GET /v1/tools".to_string(),
             "POST /v1/tool-calls".to_string(),
             "POST /v1/tool-calls/:id/cancel".to_string(),
         ],

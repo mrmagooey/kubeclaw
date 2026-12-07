@@ -44,6 +44,22 @@ async function call(method, path, { body, idempotencyKey, signal } = {}) {
   return json;
 }
 
+// The profiles this key may name (`GET /v1/agent-profiles`), read once per process. Only a diagnostic: the start decides, so a failed or
+// stale listing never blocks a run, and the hard-coded default profile stays "general".
+let profilesListed;
+async function warnIfProfileUnavailable(profile, signal) {
+  profilesListed ??= call("GET", "/v1/agent-profiles?limit=500", { signal }).then((page) => (page?.items ?? []).map((p) => p.name));
+  try {
+    const names = await profilesListed;
+    if (!names.includes(profile)) {
+      console.error(`[kubeclaw-runs] agent profile "${profile}" is not available to this key (available: ${names.join(", ") || "none"}); the start will be refused`);
+    }
+  } catch (err) {
+    profilesListed = undefined; // try again next time
+    console.error(`[kubeclaw-runs] could not list the available agent profiles: ${err.message}`);
+  }
+}
+
 // What the model is given back: the run's outcome, never the key or the URL.
 function view(run) {
   return {
@@ -119,6 +135,7 @@ export default defineToolPlugin({
       async execute({ task, profile, approvals, wait_for_approval, deadline_seconds }, _config, context) {
         const signal = context?.signal;
         const body = { profile: profile ?? "general", task };
+        await warnIfProfileUnavailable(body.profile, signal);
         if (approvals) body.approvals = true;
         if (deadline_seconds) body.deadline_secs = deadline_seconds; // the tool parameter keeps its name; the API body field is `deadline_secs`
         const started = await call("POST", "/v1/agent-runs", { body, idempotencyKey: crypto.randomUUID(), signal });

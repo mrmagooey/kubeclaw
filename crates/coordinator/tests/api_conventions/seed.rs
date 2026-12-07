@@ -46,6 +46,8 @@ pub(super) const MIN_ROWS: &[(&str, usize)] = &[
     ("/v1/activity/turns", 1),
     ("/v1/agent-runs", 3),
     ("/v1/tool-calls", 2),
+    ("/v1/tools", 3),
+    ("/v1/agent-profiles", 3),
     ("/v1/delegated/users", 3),
     ("/v1/delegated/approvals", 3),
     ("/v1/delegated/activity/turns", 3),

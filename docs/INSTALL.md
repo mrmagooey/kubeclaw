@@ -4952,6 +4952,38 @@ kubeclaw-admin user set-integration build-bot on       # flag an integration (bo
 - **Audit.** Each create and revoke writes an `authz_audit` row (verb `admin`, resource `admin:access_grants`) naming the grant id, delegate, target and scopes, next to the access check's own row. `user set-integration` writes one on `admin:users`, in the same transaction as the flag change. Erasing a user deletes the grants on both sides (`access_grants_removed` in the erase answer).
 - **Accepted risk.** Two operators can grant each other access (the grantor may not be the delegate of the same grant, but nothing stops a mirrored pair). The audit rows and the per-scope operator rights bound it: an operator can only hand out reads they hold themselves.
 
+## Answering access questions
+
+Three questions an operator gets, each answered by one command (no route writes anything; all are read-only). They need read access to what the answer is built from: `read admin:roles`, `read admin:users` and `read admin:groups` (and `read admin:channel_instances` and `read admin:channels` when a channel instance is named), so an operator never learns more than the roles, bindings and groups they could already read.
+
+**What can this user do?**
+
+```bash
+kubeclaw-admin user permissions alice
+kubeclaw-admin user permissions alice --channel-instance slack-prod   # also what alice may do THROUGH that channel instance
+```
+
+It prints the user's effective grants (own and groups', as the policy engine computes them), each with the roles and bindings it comes from (`via`: `subject_kind` `user`, or `group` with the group's name), whether the user is an operator (any `admin:*` grant), the access grants they hold as delegate and as target (`null` unless you also hold `read admin:access_grants`), and how many API keys they have (plain, approvals, tool-scoped). A disabled or pending user has no effective grants (every check of theirs is denied): the report says `status` and lists none; `role` and `binding` commands show what they would hold again once enabled. With `--channel-instance` the report adds `ceiling` (the roles bound to the instance, and the protected cap role of an unverified or adapter-attested channel) and `effective_on_channel`, the intersection the engine applies.
+
+**Who can see this user?**
+
+```bash
+kubeclaw-admin user watchers alice          # access grants onto alice in force now; --all adds revoked and expired ones
+```
+
+It prints both parts of the answer (`GET /admin/users/:username/watchers`). `delegates` are the access grants onto alice (`access-grant create`); the key is `null` when you lack `read admin:access_grants`. `operators` are the other way to see a user: every active user who, directly or through a group, holds `read` (or `admin`) on `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations` or `admin:*` sees every user's data of that kind without any grant; each entry names the role and binding it came through (`via`) and which resources it holds (`sees`). Disabled users are not listed. `user permissions <operator>` answers it for one person.
+
+**Why was this denied (or: would this be allowed)?**
+
+```bash
+kubeclaw-admin authz check --user alice --verb invoke --resource tool:web_search
+kubeclaw-admin authz check --user alice --verb invoke --resource tool:web_search --channel-instance slack-prod
+```
+
+A dry run of the policy engine's own decision (the code `authorize` records), writing no audit row and spending no quota. It answers the **policy** question only: `allowed: true` does not mean the call will run. The real call can still be refused by tool availability (only foreground registry tools are offered through the API), approval gating, argument guards, quotas and caps, the API-enabled switch (`KUBECLAW_AGENT_RUN_API`), and the agent-profile mode and model rules; `tools mine` and `agent-profiles mine` (below) apply those too. The schedule self-resource exemption is modelled by `authz check` for a `schedule:<uuid>` resource but not by the `ceiling` and `effective_on_channel` lists of `user permissions --channel-instance`. An engine that cannot answer is `501 not_supported`. `allowed` and a stable `reason`: `allowed`, `user_inactive` (disabled, pending or erased), `no_grant` (nothing alice or her groups hold covers it: check the verb, a wildcard stops at its kind, `read` is covered by `admin` but `invoke` is not), `ceiling_denied` (alice holds it, the channel instance's ceiling does not allow it) or `cap_denied` (the ceiling would allow it but the unverified/attested cap removes it: widen `unverified-ceiling`, section 11 above). `matched` names the grant and the roles that carry it. After the fact, `kubeclaw-admin audit authz --user alice --verdict deny` shows the real decisions; each row's `reason` is the same text and names the cause.
+
+**What may this key's holder call?** A user (or a program with their key) lists it themself: `kubeclaw-admin tools mine` (the tools `tool-call start` accepts, with schemas and whether `--approvals` is needed) and `kubeclaw-admin agent-profiles mine` (the profiles `agent-run start` accepts and the registry tools a run of each is offered; a capability's tools are not enumerated there). Both use the caller's own `--token` or `--api-key`; nothing about the registry's images, resources or exec paths is shown.
+
 ## Operating subagents
 
 Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a model-and-tool loop the coordinator runs for it with a narrowed tool set and a private transcript, through `kubeclaw/run_agent` (foreground: the report is the tool result) and `kubeclaw/start_agent` (background: a task with source `agent`, delivered by the follow-up path and joinable with `kubeclaw/join_tasks`). The author-facing description is capability author guide section 5p; the routes are in `docs/ADMIN-API.md`, "Subagents". Requires migrations `0072_agent.sql` and `0073_agent_hardening.sql` (the latter adds `chain_depth` to `task` and `agent_run`; roll every coordinator before the tools are used) (tables `agent_profile` and `agent_run`, `authz_audit.agent_run_id`, the `agent_run` quota kind, the `agent` task source); roll every coordinator before granting the tools, because an older one does not know the table or the source.
@@ -5155,7 +5187,7 @@ Spec: `docs/specs/2026-12-05-v2-tool-call-api.md`; routes: `docs/ADMIN-API.md`, 
 
 **Enable it.** The switch is the agent runs API's (`KUBECLAW_AGENT_RUN_API=true`, above), and so are the listener, the reverse proxy advice (forward `/v1/tool-calls*` as well) and the credential advice. What is separate is the permission: a start needs `invoke api:tool_calls`, for the user AND in the role bound to `kubeclaw-api` that is its `ceiling_role`, next to `invoke tool:<name>` (and `credential:<id>`) for each tool. `api:agent_runs` does not include it and it does not include `api:agent_runs`, so an install can offer either API without the other. Without the permission every start is `403 api_not_permitted` (audited: `kubeclaw-admin audit authz --resource api:tool_calls`).
 
-**Which tools.** A foreground registry tool the user is granted, inside the ceiling. Built-in tools, capability tools, the sandbox tool and background tools are not callable this way (`403 tool_not_available`, the same answer as an unknown or ungranted tool). A tool with `requires_approval` is callable only with `approvals: true`: the call then waits (`status` `waiting`) until its owner decides on `/v1/approvals`, with a session or an approvals key; the caller's own key cannot decide.
+**Which tools.** (`GET /v1/tools`, `kubeclaw-admin tools mine`, lists them with their argument schemas and `requires_approval`; a tool listed there is startable and one that is not answers `tool_not_available`.) A foreground registry tool the user is granted, inside the ceiling. Built-in tools, capability tools, the sandbox tool and background tools are not callable this way (`403 tool_not_available`, the same answer as an unknown or ungranted tool). A tool with `requires_approval` is callable only with `approvals: true`: the call then waits (`status` `waiting`) until its owner decides on `/v1/approvals`, with a session or an approvals key; the caller's own key cannot decide.
 
 **Tool-call keys.** `kubeclaw-admin api-key create --username <user> --name <label> --tool <name> [--tool <name>...]` makes a key that works only on `/v1/tool-calls` and starts calls only for the named tools (1 to 64). Give an external client such a key instead of an ordinary one: an ordinary key is the whole user on every route that accepts keys. The scope narrows and never grants, cannot be combined with `--approvals`, and is shown as `tools` by `api-key list`. To limit one client to one set of tools without a scope, give it its own user.
 

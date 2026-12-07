@@ -60,6 +60,7 @@ mod delegated_decision;
 pub use delegated_decision::{set_test_pause_before_recheck, PauseHook};
 mod delegated_runs;
 mod delegated_stream;
+mod discovery_routes;
 pub(crate) mod sse;
 mod run_events;
 pub(crate) mod error;
@@ -71,6 +72,8 @@ mod identity_routes;
 mod login_limiter;
 mod manifest_error;
 pub mod pagination;
+mod permissions_routes;
+mod watchers_routes;
 pub(crate) mod strict;
 pub use self::strict::OPEN_BODY_FIELDS;
 pub(crate) mod timefmt;
@@ -671,6 +674,9 @@ fn router_routes() -> AdminRoutes {
         .merge(approval_api::routes())
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
+        .merge(discovery_routes::routes())
+        .merge(permissions_routes::routes())
+        .merge(watchers_routes::routes())
         .merge(run_events::routes())
         .merge(activity_api::routes())
         .merge(access_grant_routes::routes())
@@ -880,6 +886,8 @@ async fn require_admin_grant(
     resource: &str,
     verb: Verb,
 ) -> Result<(), AdminError> {
+    // The access check of an operator action: the engine must audit (never a non-auditing dry-run view).
+    kubeclaw_policy::require_auditing(policy).map_err(|_| AdminError::internal())?;
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
@@ -1165,6 +1173,37 @@ async fn unlink_identity_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An engine that would allow everything but does not audit (what a dry-run view is): the access check refuses to rely on it.
+    struct AllowsWithoutAuditing;
+
+    #[async_trait::async_trait]
+    impl PolicyEngine for AllowsWithoutAuditing {
+        async fn authorize(&self, _req: &AuthzRequest) -> anyhow::Result<Decision> {
+            Ok(Decision::Allow)
+        }
+        async fn effective_grants(
+            &self,
+            _principal: PrincipalId,
+        ) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+            Ok(kubeclaw_policy::PermissionSet(Vec::new()))
+        }
+        fn audits(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn the_admin_access_check_refuses_a_non_auditing_engine() {
+        let r = require_admin_grant(
+            &AllowsWithoutAuditing,
+            PrincipalId(uuid::Uuid::new_v4()),
+            "admin:users",
+            Verb::Read,
+        )
+        .await;
+        assert!(r.is_err(), "a non-auditing engine must never let an admin route proceed");
+    }
 
     /// (S3-T4 fix round 3, code-quality review) `SessionStore::issue` must
     /// read `issued_at` from Postgres, not compute it locally -- proven

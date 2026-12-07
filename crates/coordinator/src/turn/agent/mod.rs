@@ -10,6 +10,7 @@
 //! creates (`agent_run::insert` refuses `pending` without a `task_id`), so that start inserts it.
 
 pub mod api;
+pub mod discovery;
 pub mod launcher;
 pub mod run_metrics;
 mod run;
@@ -342,7 +343,7 @@ fn profile_lines(profiles: &[&AgentProfile]) -> String {
 }
 
 /// Whether a profile's model may run: none (the coordinator's own), the coordinator model, or one the gateway allows.
-fn model_allowed(profile: &AgentProfile, coordinator_model: &str, allowed: &[String]) -> bool {
+pub(crate) fn model_allowed(profile: &AgentProfile, coordinator_model: &str, allowed: &[String]) -> bool {
     profile.model.as_ref().is_none_or(|m| m == coordinator_model || allowed.contains(m))
 }
 
@@ -763,14 +764,41 @@ async fn stored_profile(deps: &TurnDeps, ctx: &TurnContext, name: &str, audit_vi
     Ok(agent_profile::get(&deps.pool, name).await?.ok_or_else(|| not_available().into()))
 }
 
-/// The listing of a direct tool call, or `None` when the caller may not use `tool` here. "May use" is exactly what a run of the one-tool
-/// `profile` would be offered (`effective_tools`): granted to the user and under the channel ceiling, a FOREGROUND REGISTRY tool, and not
-/// approval-gated unless the call asked for approvals. (`api:tool_calls` itself was authorized by the start.)
+/// THE decision "may the caller call `tool` directly": `tool` is a REGISTRY tool of `listed` (the caller's listing: granted to the user and
+/// under the channel ceiling) AND a run of the one-tool `profile` would be offered it (`effective_tools`: foreground, no image-mismatch
+/// gate, and not approval-gated unless `approvals`). The start of a direct call ([`tool_call_listing`]) and caller discovery
+/// (`discovery::callable_tools`) both ask exactly this, so a tool is listed if and only if a start would not refuse it as unavailable.
+pub(crate) fn tool_callable(listed: &[VisibleTool], jobs: &dyn JobRunner, tool: &str, approvals: bool, profile: &AgentProfile) -> bool {
+    let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
+    registry && effective_tools(listed, jobs, profile, EffectiveRules { approval_reachable: approvals, nest: false }).iter().any(|t| t == tool)
+}
+
+/// The names of the registry tools of `listed` that [`tool_callable`] accepts, in ONE pass: `effective_tools` for a profile that selects
+/// every tool, once per rule set. `tool_callable` runs the same function for the one-tool profile, and a tool's membership does not depend
+/// on the other tools of the list (each is judged on its own manifest, its egress gate and the profile's selection), so this set is exactly
+/// the tools `tool_callable(listed, jobs, tool, approvals, ..)` accepts. Caller discovery uses it instead of asking per tool.
+pub(crate) fn callable_registry_names(listed: &[VisibleTool], jobs: &dyn JobRunner, approvals: bool) -> std::collections::HashSet<String> {
+    let all = tool_call_profile("*");
+    let registry: std::collections::HashSet<&str> = listed.iter().filter(|t| matches!(t.source, ToolSource::Registry(_))).map(|t| t.name.as_str()).collect();
+    effective_tools(listed, jobs, &all, EffectiveRules { approval_reachable: approvals, nest: false })
+        .into_iter()
+        .filter(|n| registry.contains(n.as_str()))
+        .collect()
+}
+
+/// The listing of a direct tool call, or `None` when the caller may not use `tool` here ([`tool_callable`]). (`api:tool_calls` itself was
+/// authorized by the start.)
 async fn tool_call_listing(deps: &TurnDeps, ctx: &TurnContext, tool: &str, approvals: bool, profile: &AgentProfile) -> anyhow::Result<Option<Vec<VisibleTool>>> {
     let listed = list_for(deps, ctx, approvals).await?;
-    let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
-    let offered = effective_tools(&listed, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable: approvals, nest: false });
-    Ok((registry && offered.iter().any(|t| t == tool)).then_some(listed))
+    Ok(tool_callable(&listed, deps.jobs.as_ref(), tool, approvals, profile).then_some(listed))
+}
+
+/// Whether `profile` may be started in `mode`.
+pub(crate) fn mode_allowed(profile: &AgentProfile, mode: AgentToolMode) -> bool {
+    match mode {
+        AgentToolMode::Foreground => profile.modes.allows_foreground(),
+        AgentToolMode::Background => profile.modes.allows_background(),
+    }
 }
 
 /// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
@@ -837,11 +865,7 @@ async fn admit_core(
             Err(refused) => return Ok(Err(refused)),
         },
     };
-    let mode_ok = match mode {
-        AgentToolMode::Foreground => profile.modes.allows_foreground(),
-        AgentToolMode::Background => profile.modes.allows_background(),
-    };
-    if !mode_ok {
+    if !mode_allowed(&profile, mode) {
         return Ok(Err(not_available().into()));
     }
     let limits = deps.turn_control.agent_run_limits();

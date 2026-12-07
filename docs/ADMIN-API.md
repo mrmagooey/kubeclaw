@@ -103,6 +103,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `grantor_is_delegate` | 400 | - | an operator cannot grant themselves access to another user's data |
 | `group_policy_not_applicable` | 400 | - | the channel type has no group policy |
 | `invalid_active` | 400 | - | the `active` filter is not a boolean |
+| `invalid_all` | 400 | - | the `all` parameter of a report is not a boolean |
 | `invalid_after_id` | 400 | - | `after_id` is not a valid audit id |
 | `invalid_agent_profile` | 400 | - | the agent profile does not validate |
 | `invalid_approvals` | 400 | - | `approvals` is not a boolean |
@@ -287,6 +288,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `too_many_waiters` | 429 | 1 s | the long-poll cap is reached |
 | `internal_error` | 500 | - | server side failure; the cause is in the coordinator log |
 | `metadata_not_recorded` | 500 | - | the secret was stored but its metadata could not be recorded |
+| `not_supported` | 501 | - | the policy engine of this installation cannot answer a dry run (`POST /admin/authz/check`, effective permissions on a channel) |
 | `admin_oidc_disabled` | 501 | - | admin OIDC login is not enabled |
 | `bad_gateway` | 502 | - | an upstream service answered badly (net-level; no route produces it today) |
 | `broker_refused` | 502 | - | the secret broker refused the write |
@@ -370,7 +372,7 @@ cursor is opaque (keyset position, never an offset). A `limit` outside 1..=500 i
 server did not issue is a `400` naming `cursor`.
 
 Not every `GET` is a collection. These answer one object or a computed report and never use `items`: `GET /v1/session`,
-`GET /admin/registration`, `GET /admin/users/:username`, `GET /admin/usage`, `GET /v1/usage`, `GET /v1/delegated/usage`,
+`GET /admin/registration`, `GET /admin/users/:username`, `GET /admin/users/:username/effective-permissions`, `GET /admin/usage`, `GET /v1/usage`, `GET /v1/delegated/usage`,
 `GET /admin/volumes/orphans`, `GET /admin/retention/conversations/preview` and `GET /admin/registry/capabilities/:name/tools`.
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
@@ -478,7 +480,7 @@ then a `401` everywhere. A missing, unknown or already-revoked token is `401 una
 
 ### GET /v1/session
 
-No grant. Any session or API key, including a tool-call key (the one route besides `/v1/tool-calls*` such a key reaches). No body, no query. Describes the caller:
+No grant. Any session or API key, including a tool-call key (with `GET /v1/tools`, the only route besides `/v1/tool-calls*` such a key reaches). No body, no query. Describes the caller:
 
 ```json
 {
@@ -547,6 +549,73 @@ Admin. Body `{"username": "...", "password": "..."}` (`password` optional: a use
 ### GET /admin/users/:username
 
 Read. The user (same fields as the list items), or `404`.
+
+### GET /admin/users/:username/effective-permissions
+
+Grants `read admin:roles`, `read admin:users` and `read admin:groups` (the route's table entry is `admin:roles`; the handler also requires the other two, and `read admin:channel_instances` and `read admin:channels` when `channel_instance` is given). These are the reads an operator needs to work the answer out by hand (roles and bindings, the user, group memberships; a channel's ceiling and trust), so the route reveals nothing a holder of them cannot already read; an operator with only `admin:users` learns no role contents. Read-only; no audit row for the subject. Query: `channel_instance=<id>` (optional; an unknown id is `404 not_found`, field `channel_instance`).
+
+A report, not a collection:
+
+```json
+{
+  "user": {"id": "<uuid>", "username": "alice", "integration": false},
+  "status": "active",
+  "permissions": [{"verb": "invoke", "resource": "tool:echo", "via": [{"role": "echoers", "subject_kind": "group", "group": "support"}]}],
+  "is_operator": false,
+  "delegated": {"as_delegate": [{"id": "<uuid>", "target": {...}, "scopes": ["approvals_read"], "expires_at": null, "active": true}],
+                "as_target": [{"id": "<uuid>", "delegate": {...}, "scopes": ["usage_read"], "expires_at": null, "active": true}], "truncated": false},   // null without read admin:access_grants
+  "api_keys": {"count": 2, "approvals_count": 1, "tool_scoped_count": 0},
+  "ceiling": null,
+  "effective_on_channel": null
+}
+```
+
+- `permissions` are the user's EFFECTIVE grants exactly as the policy engine computes them for the admin listener (`effective_grants`: the user's own and their groups', no ceiling), sorted by resource then verb. Each carries `via`: every role that holds the grant and the binding that reaches the user (`subject_kind` `user` with `group` `null`, or `group` with the group's name). The set of `(verb, resource)` equals the engine's set (a test pins it).
+- A user who is not `active` (`disabled`, `pending`; an erased user keeps its row and shows `disabled`) is denied everything by `authorize`, so `permissions` is empty and `is_operator` false; `status` says why. The roles and bindings routes show what such a user would hold again once enabled.
+- `is_operator` is true when an effective grant is on an `admin:*` resource. Operators holding `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit` or `admin:conversations` see every user's data: [Who can see a user](#who-can-see-a-user) lists them.
+- `delegated` lists the access grants of the user as delegate (`target`) and as target (`delegate`), active and past, newest first, at most 200 per side (`truncated` is true when a side has more: use `GET /admin/access-grants?delegate=` or `?target=`). Access grants are what `GET /admin/access-grants` serves under `read admin:access_grants`, so the section is included **only for a caller who holds that read**; for any other caller the key is present and `null`, because the report must not show counterpart usernames, scopes and expiry that the grants route would refuse (the equivalence rule above covers roles, bindings, users and groups, not grants). `api_keys` counts the keys in force (not revoked, not expired) and how many of them are approvals keys and tool-scoped keys; never a key or a name.
+- With `channel_instance`: `ceiling` is `{channel_instance, roles, cap_role, permissions}` (the roles bound to the instance, the protected cap role of an unverified or attested channel or `null`, and the engine's ceiling: those roles' permissions narrowed by the cap) and `effective_on_channel` is `[{verb, resource}]`, the engine's own intersection of the user's grants with it (what the user may do through that channel instance). Both are `null` without it.
+
+**The policy question only.** The report (like `POST /admin/authz/check`) says what the POLICY allows, not what a call would do: see [What a dry run does not say](#what-a-dry-run-does-not-say). The schedule self-resource exemption (a `schedule:<uuid>` that the channel's raw ceiling names exactly is exempt from the unverified or attested cap) is not modelled by `ceiling` and `effective_on_channel`, which list permissions and decide no request: such a grant is missing from that list although the real check allows it; `POST /admin/authz/check` with that resource models it. An engine without a dry run answers `501 not_supported` for the channel part.
+
+`kubeclaw-admin user permissions <username> [--channel-instance <id>]`.
+
+### GET /admin/users/:username/watchers
+
+Who can see this user, answered completely: [Who can see a user](#who-can-see-a-user). Grants `read admin:roles` (the table entry), plus `read admin:users` and `read admin:groups` in the handler, the same reads as effective-permissions, because the answer shows which user holds which role. Query (strict): `all=true|false` (optional; include revoked, expired and inactive grants in `delegates`). `404 not_found` (field `username`) for an unknown user.
+
+A report, not a collection:
+
+```json
+{
+  "user": {"id": "<uuid>", "username": "alice", "integration": false},
+  "delegates": [{"id": "<uuid>", "delegate": {...}, "target": {...}, "scopes": ["approvals_read"], "reason": "...", "granted_by": {...}, "created_at": "...", "expires_at": null, "revoked_at": null, "active": true, "grantor_qualifies": true}],
+  "operators": [{"user": {"id": "<uuid>", "username": "ops", "integration": false},
+                 "via": [{"role": "auditors", "subject_kind": "group", "group": "audit-team"}],
+                 "sees": ["audit", "usage"]}],
+  "truncated": false
+}
+```
+
+- `delegates` are the access grants whose target is the user, as `GET /admin/access-grants?target=` shows them (in force now; with `all=true` every grant), newest first. It is `null` (the key is present) when the caller lacks `read admin:access_grants`, the grant that route needs: the report never shows what the grants route would refuse.
+- `operators` are the **active** users (disabled, pending and erased users are left out) who see every user's data of some kind by role: bound, directly or through a group, to roles that grant `read` (or `admin`) on at least one of `admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit`, `admin:conversations`, or on `admin:*` (the policy engine's own matching decides, so the wildcard covers all seven). `sees` names which of the seven the operator holds (without the `admin:` prefix, in that order); `via` is each role and binding that carries one of them (`subject_kind` `user` with `group` `null`, or `group` with its name), sorted, each once. Ordered by username.
+- `truncated` is true when more than 500 operators or delegates existed; the lists hold the first 500. The operators part is one query over role permissions, bindings and memberships.
+
+`kubeclaw-admin user watchers <username> [--all]`.
+
+### POST /admin/authz/check
+
+A dry run of the policy engine: would this request be allowed, and why. Grants as for effective-permissions (`read admin:roles` in the table, plus `read admin:users`, `read admin:groups`, and the two channel reads when `channel_instance` is given). Body (strict): `{"user": "<username>", "verb": "invoke"|"read"|"admin", "resource": "<kind>:<name>", "channel_instance": "<id>"?}`. Errors: `400 invalid_verb` (field `verb`), `400 invalid_resource` (field `resource`), `404 not_found` with field `user` or `channel_instance`.
+
+`200` with
+`{"user": {...}, "allowed": bool, "reason": "<code>", "matched": {"verb", "resource", "via": [...]}|null, "ceiling": {"roles": [...], "cap_role": ...|null, "allowed": bool}|null, "user_status": "active"|"disabled"|"pending"}`.
+`reason` is one of `allowed`, `user_inactive` (disabled, pending or erased), `no_grant` (nothing the user or their groups hold covers the request: the verb hierarchy, wildcards and capability tool coverage apply as in the real check), `ceiling_denied` (the user holds a covering grant but the channel instance's ceiling does not permit it) and `cap_denied` (the ceiling would permit it but the protected unverified/attested cap role removes it). `matched` is the user's covering grant with its sources, `null` when there is none (it is present for `ceiling_denied` and `cap_denied`, so the answer reads "alice holds it, the channel stops it"). `ceiling` is `null` without `channel_instance` or for an inactive user.
+
+The decision is the policy engine's own: `authorize` is the dry run plus one audit row, so they cannot disagree (a test drives both over a matrix: disabled users, wildcards, the capability hierarchy, group grants, ceilings and caps, the superuser grant). The dry run writes **no** `authz_audit` row for the subject, takes no quota and changes nothing (the operator's own access to this route is audited like any admin call). After the fact, `GET /admin/audit/authz?user=&verdict=deny` shows the same verdicts of real decisions: its `reason` is the engine's text (`principal has no grant for ...`, `channel ceiling does not permit ...`, `channel is unverified; unverified-ceiling does not permit ...`, `principal is disabled or does not exist`), which names the cause. `kubeclaw-admin authz check --user U --verb V --resource R [--channel-instance I]`.
+
+#### What a dry run does not say
+
+`POST /admin/authz/check` and the effective-permissions report answer the **policy** question only. `allowed: true` does not mean the call will run: the real call can still be refused by tool availability (only foreground registry tools are offered through the API), approval gating, argument guards, quotas and caps, the API-enabled switch (`KUBECLAW_AGENT_RUN_API`), and the agent-profile mode and model rules. The converse holds too: `allowed: false` is final for that request. To learn what a user could actually start, the user (or their key) lists it with `GET /v1/tools` and `GET /v1/agent-profiles`, which apply those further checks. A policy engine that cannot answer a dry run (`PolicyEngine::evaluate` is not implemented) is `501 not_supported`, never a `500`.
 
 ### POST /admin/users/:username/password
 
@@ -624,6 +693,15 @@ A grant is **active** when it is not revoked, not expired, its delegate is enabl
 **Every delegated read is audited.** Every request to a `/v1/delegated/*` GET route writes, before it returns any data, one `authz_audit` row per TARGET whose data the response covers: principal the target, verb `read`, resource `delegated:<surface>` with surface `users` (the people list: one row per target on the returned page), `usage`, `approvals`, `activity`, `runs` or `audit`, verdict `allow`, `via` `delegate:<uuid>`, reason `delegated read (grant <grant id>)`. A list over several targets writes one row per target in the visible selection used for the query, even when a target contributed no items; a read of one object (`/approvals/:id`, `/runs/:id`) writes the row of that object's owner. Opening a stream (`/approval-events`, `/activity/events`) is one request: rows for the targets visible at open, none per event or keepalive, none when a `reset` re-sends a snapshot. Requests that return nothing of a target (a `404`, a `400`, a caller with no visible target) write nothing, and `GET /v1/access-grants` and `GET /v1/usage` are the caller's own data and write nothing. If the rows cannot be written the read is `500` and returns no data. The argument-delivery row (`approval:<id>`) and the decision rows are written as before. Because the target is the principal, an auditor's reads of a target appear in that target's audit, and `GET /v1/delegated/audit` returns its own just-written `delegated:audit` row on page 1 (the row is written first, then the query runs; later pages are keyset-stable because newer rows have larger ids).
 
 A delegated object carries `user`: `{"id", "username", "integration"}`. A `?user=<username>` parameter names a target by username; an unknown name and a name the caller cannot see answer the same `404 not_found` (field `user`).
+
+### Who can see a user
+
+"Who can see user X" has two parts, and `GET /admin/users/:username/watchers` ([above](#get-adminusersusernamewatchers)) answers both in one report:
+
+- **Delegates** (a person granted access to X's data): the access grants onto X, in force now (`all=true`: every grant). They are the same objects as `GET /admin/access-grants?target=<X>&active=true` (`delegate`, `scopes`, `reason`, `granted_by`, `created_at`, `expires_at`, `active`, `grantor_qualifies`). The key is `null` for a caller without `read admin:access_grants`. There is no separate alias route for the grants themselves: that query is the grants route.
+- **Operators**: a holder of `read admin:approvals`, `admin:turns`, `admin:agent_runs`, `admin:tasks`, `admin:usage`, `admin:audit` or `admin:conversations` (or `admin:*`) sees every user's data of that kind without any grant. The report lists the active users who hold one, with the role and binding each came through and which resources they hold. `GET /admin/users/:username/effective-permissions` answers the same for one operator (`is_operator`, and the roles that give each grant).
+
+`kubeclaw-admin user watchers <X>` prints both parts.
 
 ### The grant object
 
@@ -849,7 +927,7 @@ No grant; a session or a key. Revokes the caller's key: `204`, repeatable for an
 
 Admin on `admin:users`. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
 per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
-expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes and `GET /v1/session` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
+expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes, `GET /v1/session` and `GET /v1/tools` (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
 `400 invalid_name` / `invalid_expiry` / `invalid_tools` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
 the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
@@ -1680,6 +1758,12 @@ Routes under `/v1/agent-runs` let a user start a background subagent run and fol
 - **Headers.** Every response carries `Cache-Control: no-store`.
 - **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
 
+### GET /v1/agent-profiles
+
+The agent profiles this caller could name on [`POST /v1/agent-runs`](#post-v1agent-runs) right now. No `admin:*` grant. Session, plain key or approvals key; a tool-call key is `403 key_scope` (it cannot start agent runs). Query: `limit`, `cursor`. `{"items": [...], "next_cursor": ...}` sorted by name. The same gates as a start (`401`, `404 agent_run_api_disabled`, `503 agent_run_api_unavailable`).
+
+An item: `name`, `description`, `default_deadline_secs` and `tools` (the **registry** tools a run of that profile would be offered for this caller: the profile's tool list intersected with what the caller is granted under the API channel's ceiling, for a start without `approvals`; names only). The tools of a capability are known only by asking the capability, and this route contacts no capability and mints no token, so the tools a run is offered from a capability are **not enumerated here** (the run still offers them to its model). A profile appears when the start's own checks pass: the caller holds `invoke agent:<name>` (and `invoke api:agent_runs`) under the API ceiling, the profile allows background runs and its model is allowed. The reserved direct-call profile `kubeclaw-tool-call` never appears. Computed by the start's code under a non-auditing policy view (no audit row, no quota). **Not shown**: the system prompt, the model, the thinking budget, iteration and token limits, the timeout (operator configuration; the run object shows only the profile's name). `kubeclaw-admin agent-profiles mine`.
+
 ### POST /v1/agent-runs
 
 Starts a background run as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters). Body, a strict JSON object (an unknown key is `400 unknown_field`; the body needs `Content-Type: application/json`): `profile` (string, an agent profile name that allows background mode), `task` (string, 1 to 16000 characters), `deadline_secs` (optional integer `30..=86400`, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, the profile's default when absent) and `approvals` (optional boolean, default `false`: `false` leaves every approval-gated tool out of the run, `true` lets a gated call park the run for a decision on `/v1/approvals`). `attachments` is refused (`400 invalid_attachments`, field `attachments`: `attachments are not supported by this API`).
@@ -1722,13 +1806,23 @@ Deletes a run that has ended, with its conversation and stored data; `204`, and 
 
 Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments, with no model in between, and follow it (`docs/specs/2026-12-05-v2-tool-call-api.md`). A tool call is an API run of the reserved profile `kubeclaw-tool-call`, so it takes the same path as a tool call a model makes in a run: the user's grants and the API channel's ceiling, the argument schema, the `tool_invocation` quota, the argument guards, the approval gate, the Job behind the broker, the output rules and the audit. The routes are served on the admin listener, need **no** `admin:*` grant, are owner-only, and share the switch of the agent runs API: unless the coordinator runs with `KUBECLAW_AGENT_RUN_API=true`, a START answers `404 agent_run_api_disabled`; get, list, cancel and delete keep working for the caller's own calls.
 
-- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes and `GET /v1/session`, and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
+- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes, `GET /v1/session` and `GET /v1/tools` (narrowed to its scope), and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
 - **Authorization.** Only a start is authorized: `invoke api:tool_calls` under the channel instance `kubeclaw-api` (the user's own grant AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role`, as for `api:agent_runs`; neither permission includes the other), else `403 api_not_permitted` with an audit row (`via` `api`). The tool itself must be one the user could be offered in an API run: granted to the user and inside the ceiling, a **foreground registry tool** (not a built-in, a capability tool, the sandbox tool or a background tool), and not approval-gated unless the start said `approvals: true`. Anything else is one answer, `403 tool_not_available` (`tool not available`), which writes and spends nothing.
 - **One answer for foreign ids.** An id that does not exist, another user's call and an agent run's id are one `404 not_found` (and a tool call's id is a `404` on `/v1/agent-runs`).
 - **Object.** `{id, kind, user, tool, arguments, status, terminal, created_at, started_at, ended_at, deadline_at, approvals, api_key, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `api_key` is `{id, name}` of the API key that started it (the name as it was at the start, so it stays after the key is revoked; never the key), or `null` for a start with a session. The approval of a parked call carries the same object as `agent_run.api_key`, so the person deciding sees which key asked. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `kind` is `tool_call`; `terminal` is as on a run; `approvals` is whether the start asked for approvals (a call parks at most once, so there is no count). `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
 - **Limits.** `tool` and `arguments` together are at most 16000 characters. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, and it is listed under [GET /admin/agent-runs](#get-adminagent-runs) with profile `kubeclaw-tool-call`. It makes no model request and records no tokens, but a usage budget that is already spent refuses it like any run.
 - **Headers.** Every response carries `Cache-Control: no-store`.
 - **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_content_type` / `invalid_json` / `invalid_body` / `unknown_field` / `invalid_<field>` (`invalid_profile`, `invalid_task`, `invalid_deadline_secs`, `invalid_approvals`, `invalid_attachments`; `field` names it) / `unknown_parameter` / `unexpected_body` (cancel) / `invalid_wait` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+
+### GET /v1/tools
+
+What this caller could call through [`POST /v1/tool-calls`](#post-v1tool-calls) right now. No `admin:*` grant. Session, plain key, approvals key or a tool-call key (the key's scope narrows the list: a tool the key does not name never appears). Query: `name=<exact name>` (optional), `limit`, `cursor`; anything else is `400 unknown_parameter`. `{"items": [...], "next_cursor": ...}` sorted by name. The same gates as a start: `401`, `404 agent_run_api_disabled` while `KUBECLAW_AGENT_RUN_API` is off, `503 agent_run_api_unavailable`. `?name=` and a tool-call key's scope narrow the registry before anything is decided.
+
+An item: `name`, `description`, `args_json_schema` (the argument schema as registered) and `requires_approval` (true when a call is gated: the start must say `approvals: true` and the owner decides on `/v1/approvals`; a gated tool is listed because a start with approvals would accept it). **The rule for gated tools is the same for every credential**: `approvals: true` on `POST /v1/tool-calls` is accepted from a login session, a plain key, an approvals key and a tool-call key alike (the call parks until its owner decides, through a session or an approvals key; whether the key may itself decide is the approvals flag and never part of starting), so a gated tool is listed with `requires_approval: true` for each of them, subject to the same grants, ceiling and a tool-call key's scope. A test starts every listed and unlisted tool with and without `approvals` under every credential kind.
+
+**One decision with the start.** The list is computed by the code that decides a start (the user's grants intersected with the API channel's ceiling, foreground registry tools only, approval-gated tools only with `approvals`), under a non-auditing view of the policy engine that loads the caller's grants and the API channel's ceiling once per request (the decision is the engine's own, so the listing costs a bounded number of queries whatever the size of the registry): a listing writes no `authz_audit` row, spends no quota and takes no slot. A tool listed here is startable and a tool not listed answers `403 tool_not_available`, except for a race (a grant or the registry changing between the two requests). A caller without `invoke api:tool_calls` (user or ceiling) gets an empty page; its start answers `403 api_not_permitted`.
+
+**Not shown**: images, resources, exec, volumes, the credentials a tool uses (the caller cannot learn credential names elsewhere), timeouts and every other operator-side manifest field. `kubeclaw-admin tools mine`.
 
 ### POST /v1/tool-calls
 
