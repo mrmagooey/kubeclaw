@@ -1002,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn health_view_renders_rfc3339_utc_with_seconds_and_keeps_the_code() {
+    fn health_view_renders_rfc3339_utc_with_milliseconds_and_keeps_the_code() {
         use chrono::TimeZone;
         let t = Utc.with_ymd_and_hms(2026, 10, 8, 14, 2, 11).unwrap();
         let row = HealthRow {
@@ -1017,8 +1017,8 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(HealthView::from_row(&row)).unwrap(),
-            serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11Z",
-                               "last_checked_at": "2026-10-08T14:02:39Z", "last_error": "connect_refused"})
+            serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11.000Z",
+                               "last_checked_at": "2026-10-08T14:02:39.000Z", "last_error": "connect_refused"})
         );
     }
 }
