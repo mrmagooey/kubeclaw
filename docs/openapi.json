@@ -2573,99 +2573,162 @@
         "type": "object"
       },
       "Budget": {
-        "additionalProperties": false,
-        "properties": {
-          "limit": {
-            "oneOf": [
-              {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
                 "type": "integer"
               },
-              {
+              "metric": {
+                "const": "tokens"
+              },
+              "period": {
+                "enum": [
+                  "day",
+                  "month"
+                ],
                 "type": "string"
-              }
-            ]
-          },
-          "metric": {
-            "enum": [
-              "tokens",
-              "cost_usd"
-            ],
-            "type": "string"
-          },
-          "period": {
-            "enum": [
-              "day",
-              "month"
-            ],
-            "type": "string"
-          },
-          "resets_at": {
-            "$ref": "#/components/schemas/Timestamp"
-          },
-          "spent": {
-            "oneOf": [
-              {
+              },
+              "resets_at": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "spent": {
                 "type": "integer"
               },
-              {
+              "subject": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "user": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "user"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "group": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "group"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "channel_instance": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "channel_instance"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "unpriced_calls": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "subject",
+              "metric",
+              "period",
+              "limit",
+              "spent",
+              "unpriced_calls",
+              "resets_at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
                 "type": "string"
-              }
-            ]
-          },
-          "subject": {
-            "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "user": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "user"
-                ],
-                "type": "object"
               },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "group": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "group"
-                ],
-                "type": "object"
+              "metric": {
+                "const": "cost_usd"
               },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "channel_instance": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel_instance"
+              "period": {
+                "enum": [
+                  "day",
+                  "month"
                 ],
-                "type": "object"
+                "type": "string"
+              },
+              "resets_at": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "spent": {
+                "type": "string"
+              },
+              "subject": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "user": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "user"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "group": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "group"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "channel_instance": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "channel_instance"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "unpriced_calls": {
+                "type": "integer"
               }
-            ]
-          },
-          "unpriced_calls": {
-            "type": "integer"
+            },
+            "required": [
+              "subject",
+              "metric",
+              "period",
+              "limit",
+              "spent",
+              "unpriced_calls",
+              "resets_at"
+            ],
+            "type": "object"
           }
-        },
-        "required": [
-          "subject",
-          "metric",
-          "period",
-          "limit",
-          "spent",
-          "unpriced_calls",
-          "resets_at"
-        ],
-        "type": "object"
+        ]
       },
       "Capability": {
         "additionalProperties": false,
@@ -6098,7 +6161,44 @@
           "approvals": {
             "type": "boolean"
           },
-          "attachments": {},
+          "attachments": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "handle": {
+                  "type": "string"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "name": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "handle",
+                "sha256",
+                "mime",
+                "size",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "channel_instance": {
             "type": "string"
           },
@@ -6125,7 +6225,12 @@
               }
             ]
           },
-          "effective_tools": {},
+          "effective_tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "ended_at": {
             "oneOf": [
               {
@@ -6585,7 +6690,12 @@
               }
             ]
           },
-          "effective_tools": {},
+          "effective_tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "ended_at": {
             "oneOf": [
               {
@@ -7085,17 +7195,32 @@
             "type": "number"
           },
           "subject": {
-            "additionalProperties": false,
-            "properties": {
-              "channel_instance": {
-                "type": "string"
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "user": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "user"
+                ],
+                "type": "object"
               },
-              "user": {
-                "type": "string"
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "channel_instance": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel_instance"
+                ],
+                "type": "object"
               }
-            },
-            "required": [],
-            "type": "object"
+            ]
           },
           "tokens": {
             "type": "number"
@@ -7952,7 +8077,93 @@
           "port": {
             "type": "integer"
           },
-          "position": {},
+          "position": {
+            "oneOf": [
+              {
+                "const": "header"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "body"
+                  }
+                },
+                "required": [
+                  "type",
+                  "field"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "basic"
+                  },
+                  "username_field": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "username_field"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "header"
+                  }
+                },
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "param": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "query"
+                  }
+                },
+                "required": [
+                  "type",
+                  "param"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "field": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "json_body"
+                  }
+                },
+                "required": [
+                  "type",
+                  "field"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "scope": {
             "enum": [
               "shared",
@@ -8308,7 +8519,8 @@
               "none",
               "pending",
               "delivered",
-              "undeliverable"
+              "undeliverable",
+              "refused"
             ],
             "type": "string"
           },
@@ -8487,7 +8699,8 @@
               "none",
               "pending",
               "delivered",
-              "undeliverable"
+              "undeliverable",
+              "refused"
             ],
             "type": "string"
           },
@@ -8668,7 +8881,8 @@
               "none",
               "pending",
               "delivered",
-              "undeliverable"
+              "undeliverable",
+              "refused"
             ],
             "type": "string"
           },
@@ -10822,7 +11036,7 @@
     }
   },
   "info": {
-    "description": "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility (docs/API-COMPATIBILITY.md): from the 0.1.0 tag, `/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); within `/v1` fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one minor release of deprecation (`deprecated: true`, and the CHANGELOG under \"API\"). `/admin` may change between minor versions. `x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). See docs/ADMIN-API.md for the prose reference.",
+    "description": "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility (docs/API-COMPATIBILITY.md): from the 0.1.0 tag, `/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); within `/v1` fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one minor release of deprecation (`deprecated: true`, and the CHANGELOG under \"API\"). `/admin` may change between minor versions. `x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). The response schemas are CLOSED IN THIS VERSION of the document (`additionalProperties: false` describes exactly what this server version emits); clients and generated code must still ignore unknown keys, as the compatibility rules say, and must not be configured to reject additions. See docs/ADMIN-API.md for the prose reference.",
     "title": "KubeClaw admin API",
     "version": "0.1.0"
   },
@@ -10931,7 +11145,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_active`, `invalid_cursor`, `invalid_grantor_qualifies`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_active`, `invalid_cursor`, `invalid_grantor_qualifies`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -11122,7 +11336,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `delegate_is_integration`, `duplicate_parameter`, `empty_reason`, `expiry_in_past`, `expiry_too_long`, `grantor_is_delegate`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `no_scopes`, `same_user`, `unknown_field`, `unknown_parameter`, `unknown_scope` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `delegate_is_integration`, `empty_reason`, `expiry_in_past`, `expiry_too_long`, `grantor_is_delegate`, `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `missing_field`, `no_scopes`, `same_user`, `unknown_field`, `unknown_parameter`, `unknown_scope` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -11293,7 +11507,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -11486,7 +11700,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -11637,7 +11851,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -11793,7 +12007,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -12039,7 +12253,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_agent_profile`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_agent_profile`, `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -12296,7 +12510,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -12461,7 +12675,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -12643,7 +12857,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -12861,7 +13075,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -13019,7 +13233,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -13187,7 +13401,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -13429,7 +13643,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -13640,7 +13854,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_after_id`, `invalid_id`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_after_id`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -13831,7 +14045,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `invalid_resource`, `invalid_verb`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `invalid_resource`, `invalid_verb`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14072,7 +14286,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_subject`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_subject`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14251,7 +14465,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `invalid_subject_kind`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `invalid_subject_kind`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14438,7 +14652,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_subject`, `invalid_subject_kind`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14610,7 +14824,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_subject`, `invalid_subject_kind`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14803,7 +15017,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -14954,7 +15168,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -15110,7 +15324,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -15286,7 +15500,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `group_policy_not_applicable`, `invalid_body`, `invalid_channel_instance`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_oidc`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_channel_type`, `unknown_field`, `unknown_parameter`, `unknown_role`, `verification_required`, `verifier_not_configured` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `group_policy_not_applicable`, `invalid_body`, `invalid_channel_instance`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_oidc`, `invalid_request`, `missing_field`, `name_mismatch`, `unknown_channel_type`, `unknown_field`, `unknown_parameter`, `unknown_role`, `verification_required`, `verifier_not_configured` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -15464,7 +15678,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -15649,7 +15863,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_entries`, `invalid_id`, `invalid_json`, `invalid_principal`, `invalid_query`, `invalid_request`, `invalid_ttl`, `missing_field`, `missing_parameter`, `no_allowed_entries`, `unknown_channel_type`, `unknown_field`, `unknown_parameter`, `unknown_workload` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_entries`, `invalid_json`, `invalid_principal`, `invalid_request`, `invalid_ttl`, `missing_field`, `no_allowed_entries`, `unknown_channel_type`, `unknown_field`, `unknown_parameter`, `unknown_workload` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -15898,7 +16112,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `conflicting_parameters`, `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_unowned`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `conflicting_parameters`, `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_unowned`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16049,7 +16263,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16205,7 +16419,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16382,7 +16596,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16579,7 +16793,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16802,7 +17016,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -16968,7 +17182,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_group_name`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_group_name`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -17139,7 +17353,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -17295,7 +17509,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -17496,7 +17710,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_name`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -17655,7 +17869,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -17829,7 +18043,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `invalid_username`, `missing_parameter`, `service_principal_refused`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `invalid_username`, `service_principal_refused`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18040,7 +18254,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_needs_relink`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_limit`, `invalid_needs_relink`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18224,7 +18438,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_identity`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `service_principal_refused`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_identity`, `invalid_json`, `invalid_request`, `missing_field`, `service_principal_refused`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18403,7 +18617,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_identity`, `invalid_query`, `invalid_subject`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_identity`, `invalid_subject`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18567,7 +18781,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_subject`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_subject`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18754,7 +18968,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -18967,7 +19181,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -19165,7 +19379,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_capacity`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_kind`, `invalid_query`, `invalid_refill`, `invalid_request`, `invalid_subject`, `invalid_subject_kind`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_capacity`, `invalid_content_type`, `invalid_json`, `invalid_kind`, `invalid_refill`, `invalid_request`, `invalid_subject`, `invalid_subject_kind`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -19352,7 +19566,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_capacity`, `invalid_id`, `invalid_kind`, `invalid_query`, `invalid_refill`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_capacity`, `invalid_kind`, `invalid_refill`, `invalid_subject`, `invalid_subject_kind`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -19524,7 +19738,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_capacity`, `invalid_id`, `invalid_kind`, `invalid_query`, `invalid_refill`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_capacity`, `invalid_kind`, `invalid_refill`, `invalid_subject`, `invalid_subject_kind`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -19673,7 +19887,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -19860,7 +20074,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20083,7 +20297,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20234,7 +20448,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20390,7 +20604,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20566,7 +20780,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_query`, `invalid_request`, `mandatory_guard_user_credentials`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_field`, `unknown_parameter`, `unknown_workload` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_request`, `mandatory_guard_user_credentials`, `missing_field`, `name_mismatch`, `unknown_field`, `unknown_parameter`, `unknown_workload` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20761,7 +20975,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_ttl`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_ttl`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -20956,7 +21170,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_ttl`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_ttl`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -21134,7 +21348,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -21327,7 +21541,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -21478,7 +21692,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -21634,7 +21848,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -21810,7 +22024,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_request`, `missing_field`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22023,7 +22237,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22174,7 +22388,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22330,7 +22544,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22506,7 +22720,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_volume`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_manifest`, `invalid_name`, `invalid_request`, `invalid_volume`, `missing_field`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22696,7 +22910,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_days`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_days`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -22889,7 +23103,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23040,7 +23254,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23196,7 +23410,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23384,7 +23598,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_permission`, `invalid_query`, `invalid_request`, `invalid_resource`, `invalid_role_name`, `invalid_verb`, `missing_field`, `missing_parameter`, `unknown_admin_resource`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_permission`, `invalid_request`, `invalid_resource`, `invalid_role_name`, `invalid_verb`, `missing_field`, `unknown_admin_resource`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23597,7 +23811,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23748,7 +23962,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -23904,7 +24118,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -24080,7 +24294,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_sandbox`, `invalid_volume`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_sandbox`, `invalid_volume`, `missing_field`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -24311,7 +24525,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_include_cancelled`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_include_cancelled`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -24469,7 +24683,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -24627,7 +24841,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -24840,7 +25054,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_kind`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_kind`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25020,7 +25234,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_external_ref`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_external_ref`, `invalid_json`, `invalid_name`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25191,7 +25405,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25347,7 +25561,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25532,7 +25746,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_value`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_value`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25779,7 +25993,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `conflicting_parameters`, `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_operator`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `conflicting_parameters`, `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_operator`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -25966,7 +26180,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_auth`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_secret_mode`, `invalid_url`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter`, `unknown_secret` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_auth`, `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_secret_mode`, `invalid_url`, `missing_field`, `unknown_field`, `unknown_parameter`, `unknown_secret` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -26156,7 +26370,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -26312,7 +26526,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -26470,7 +26684,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -26628,7 +26842,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -26786,7 +27000,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27011,7 +27225,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27176,7 +27390,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27341,7 +27555,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27534,7 +27748,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27685,7 +27899,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -27841,7 +28055,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -28074,7 +28288,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_rule`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_rule`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -28296,7 +28510,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -28454,7 +28668,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_turn_id`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_turn_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -28622,7 +28836,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_turn_id`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_turn_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -28860,7 +29074,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_date`, `invalid_group_by`, `invalid_id`, `invalid_query`, `invalid_range`, `invalid_source`, `missing_parameter`, `range_too_long`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_date`, `invalid_group_by`, `invalid_query`, `invalid_range`, `invalid_source`, `range_too_long`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -29053,7 +29267,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -29293,7 +29507,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_limit`, `invalid_metric`, `invalid_period`, `invalid_query`, `invalid_request`, `invalid_subject`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_limit`, `invalid_metric`, `invalid_period`, `invalid_request`, `invalid_subject`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -29498,7 +29712,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_metric`, `invalid_period`, `invalid_query`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_metric`, `invalid_period`, `invalid_subject`, `invalid_subject_kind`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -29678,7 +29892,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_metric`, `invalid_period`, `invalid_query`, `invalid_subject`, `invalid_subject_kind`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_metric`, `invalid_period`, `invalid_subject`, `invalid_subject_kind`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -29931,7 +30145,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_range`, `invalid_since`, `invalid_source`, `invalid_until`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_range`, `invalid_since`, `invalid_source`, `invalid_until`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -30156,7 +30370,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_since`, `invalid_status`, `invalid_until`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_since`, `invalid_status`, `invalid_until`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -30332,7 +30546,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_password`, `invalid_query`, `invalid_request`, `invalid_username`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_password`, `invalid_request`, `invalid_username`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -30510,7 +30724,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -30661,7 +30875,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -30860,7 +31074,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_username`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31049,7 +31263,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_expiry`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_tools`, `invalid_username`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_body`, `invalid_content_type`, `invalid_expiry`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_tools`, `invalid_username`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31228,7 +31442,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_id`, `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31392,7 +31606,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_id`, `invalid_username`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31550,7 +31764,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31708,7 +31922,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -31875,7 +32089,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_channel_instance`, `invalid_query`, `invalid_username`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32043,7 +32257,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32201,7 +32415,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_username`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32388,7 +32602,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `invalid_username`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `invalid_username`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32585,7 +32799,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_password`, `invalid_query`, `invalid_request`, `invalid_username`, `missing_field`, `missing_parameter`, `service_principal_refused`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_password`, `invalid_request`, `invalid_username`, `missing_field`, `service_principal_refused`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32772,7 +32986,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_all`, `invalid_id`, `invalid_query`, `invalid_username`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_all`, `invalid_query`, `invalid_username`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -32921,7 +33135,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33092,7 +33306,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33305,7 +33519,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33456,7 +33670,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33612,7 +33826,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33821,7 +34035,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_volume`, `missing_field`, `missing_parameter`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_volume`, `missing_field`, `name_mismatch`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -33992,7 +34206,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -34191,7 +34405,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_name`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -34350,7 +34564,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `invalid_name`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -34499,7 +34713,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -34667,7 +34881,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -34836,7 +35050,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -35153,7 +35367,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -35336,7 +35550,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_turn_id`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_turn_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -35554,7 +35768,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -35766,7 +35980,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_profile`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -35963,7 +36177,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_id`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_query`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -36135,7 +36349,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -36303,7 +36517,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_wait`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_wait`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -36462,7 +36676,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -36631,7 +36845,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -36799,7 +37013,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37058,7 +37272,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37239,7 +37453,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_expiry`, `invalid_id`, `invalid_json`, `invalid_name`, `invalid_query`, `invalid_request`, `invalid_tools`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_body`, `invalid_content_type`, `invalid_expiry`, `invalid_json`, `invalid_name`, `invalid_request`, `invalid_tools`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37411,7 +37625,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37568,7 +37782,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `api_key_unsupported_user`, `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `api_key_unsupported_user`, `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37728,7 +37942,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -37985,7 +38199,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -38144,7 +38358,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -38340,7 +38554,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_decision`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_decision`, `invalid_id`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -38594,7 +38808,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -38771,7 +38985,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -39097,7 +39311,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_conversation`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -39257,7 +39471,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -39523,7 +39737,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -39682,7 +39896,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -39878,7 +40092,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_decision`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_decision`, `invalid_id`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -40141,7 +40355,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_resource`, `invalid_since`, `invalid_until`, `invalid_verdict`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -40351,7 +40565,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -40517,7 +40731,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -40695,7 +40909,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_date`, `invalid_id`, `invalid_query`, `invalid_range`, `missing_parameter`, `range_too_long`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_date`, `invalid_query`, `invalid_range`, `missing_parameter`, `range_too_long`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -40921,7 +41135,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -41067,6 +41281,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "description": "The OpenAPI 3.1 document of this server version (the same text as `docs/openapi.json` of its release); only its top-level keys are declared here.",
                   "required": [
                     "openapi",
                     "info",
@@ -41090,7 +41305,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -41255,7 +41470,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_password`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `password_unchanged`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_password`, `invalid_request`, `missing_field`, `password_unchanged`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -41418,7 +41633,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -41565,7 +41780,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -41779,7 +41994,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_body`, `invalid_content_type`, `invalid_id`, `invalid_json`, `invalid_query`, `invalid_request`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_body`, `invalid_content_type`, `invalid_json`, `invalid_request`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "404": {
             "content": {
@@ -41986,7 +42201,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_query`, `invalid_status`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_query`, `invalid_status`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -42185,7 +42400,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_id`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_query`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `missing_parameter`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_approvals`, `invalid_arguments`, `invalid_attachments`, `invalid_body`, `invalid_content_type`, `invalid_deadline_secs`, `invalid_idempotency_key`, `invalid_json`, `invalid_profile`, `invalid_request`, `invalid_task`, `invalid_tool`, `missing_field`, `unknown_field`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -42357,7 +42572,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -42525,7 +42740,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_wait`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `invalid_wait`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -42684,7 +42899,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -42853,7 +43068,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -43021,7 +43236,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_id`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `invalid_id`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -43308,7 +43523,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_id`, `invalid_limit`, `invalid_name`, `invalid_query`, `missing_parameter`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_cursor`, `invalid_limit`, `invalid_name`, `invalid_query`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {
@@ -43477,7 +43692,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_date`, `invalid_id`, `invalid_query`, `invalid_range`, `missing_parameter`, `range_too_long`, `unexpected_body`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `duplicate_parameter`, `invalid_date`, `invalid_query`, `invalid_range`, `range_too_long`, `unknown_parameter` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "401": {
             "content": {

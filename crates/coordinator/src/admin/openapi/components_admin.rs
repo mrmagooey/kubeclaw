@@ -549,14 +549,14 @@ fn budget_subject() -> Value {
     ])
 }
 
-/// The stored auth position (`kubeclaw_broker::CredentialPosition`): the bare string `header` (`Authorization: Bearer`) or a tagged object.
+/// The stored service position (`kubeclaw_broker::token::ServicePosition`, serialized with `type` as its tag).
 fn credential_position() -> Value {
     let tagged = |kind: &str, key: &'static str| obj(vec![("type", constant(kind)), (key, string())]);
     one_of(vec![
-        constant("header"),
-        tagged("body", "field"),
-        tagged("basic", "username_field"),
+        obj(vec![("type", constant("bearer"))]),
         tagged("header", "name"),
+        tagged("basic", "username"),
+        tagged("body", "field"),
         tagged("query", "param"),
         tagged("json_body", "field"),
     ])
