@@ -838,6 +838,73 @@ mod tests {
     }
 
     #[test]
+    fn the_keepalive_default_is_fifteen_seconds_and_a_stalled_write_is_bounded() {
+        assert_eq!(KEEPALIVE, Duration::from_secs(15));
+        assert_eq!(WRITE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(Timing::keepalive(KEEPALIVE).write_timeout, WRITE_TIMEOUT);
+    }
+
+    /// A client that stops reading (its stream is held but never polled) must not hold a permit forever: the keepalives fill the outbox,
+    /// the next write waits the write timeout, and the stream task ends and frees the permit.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_loses_its_stream_after_the_write_timeout() {
+        let streams = Streams::default();
+        let held = streams.acquire(PrincipalId(Uuid::new_v4())).unwrap();
+        let (tx, rx) = broadcast::channel::<u32>(2);
+        let timing = Timing {
+            write_timeout: Duration::from_millis(50),
+            ..Timing::keepalive(Duration::from_millis(5))
+        };
+        let _unread = drive(
+            rx,
+            Probe {
+                keepalives: 0,
+                expire_after: u32::MAX,
+            },
+            vec![],
+            held,
+            timing,
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while streams.open() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled stream was ended and its permit freed");
+        drop(tx);
+    }
+
+    /// The shutdown arm ends a stream that is otherwise idle (nothing wakes it: no item, a long keepalive, no poll).
+    #[tokio::test]
+    async fn a_stream_ends_when_the_process_shuts_down() {
+        let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
+        let (tx, rx) = broadcast::channel::<u32>(2);
+        let (out, _client) = tokio::sync::mpsc::channel(8);
+        let writer = Writer {
+            tx: out,
+            timeout: WRITE_TIMEOUT,
+        };
+        let task = tokio::spawn(run(
+            rx,
+            Probe {
+                keepalives: 0,
+                expire_after: u32::MAX,
+            },
+            vec![],
+            Timing::keepalive(Duration::from_secs(3600)),
+            writer,
+            Some(shutdown),
+        ));
+        trigger.fire();
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("the stream ended on the shutdown signal")
+            .unwrap();
+        drop(tx);
+    }
+
+    #[test]
     fn stream_permits_cap_per_principal_and_per_process_and_free_on_drop() {
         let streams = Streams::with_caps(3, 2);
         let (a, b) = (
