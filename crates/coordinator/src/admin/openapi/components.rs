@@ -537,8 +537,13 @@ fn extend_optional(v: &Value, key: &str, schema: Value) -> Value {
     out
 }
 
-/// Every component schema, by name.
-pub fn schemas() -> Map<String, Value> {
+/// Every component schema, by name (built once per process).
+pub fn schemas() -> &'static Map<String, Value> {
+    static SCHEMAS: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(build_schemas)
+}
+
+fn build_schemas() -> Map<String, Value> {
     let mut m = Map::new();
     let mut put = |name: &str, v: Value| {
         m.insert(name.to_string(), v);

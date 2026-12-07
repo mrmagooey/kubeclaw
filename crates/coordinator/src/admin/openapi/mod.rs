@@ -294,12 +294,6 @@ const ENVELOPE: &[&str] = &[
     "gateway_timeout",
 ];
 const AUTH: &[&str] = &["unauthorized", "forbidden", "key_scope"];
-const QUERY: &[&str] = &[
-    "unknown_parameter",
-    "duplicate_parameter",
-    "missing_parameter",
-    "invalid_query",
-];
 const PAGED: &[&str] = &["invalid_limit", "invalid_cursor"];
 const BODY: &[&str] = &[
     "body_too_large",
@@ -313,25 +307,38 @@ const BODY: &[&str] = &[
 ];
 const NO_BODY: &[&str] = &["unexpected_body"];
 
-/// Every error code the route may answer: the generic ones of its access class (`public`: no credential), those of its inputs (a
-/// declared query parameter `x` may answer `invalid_x`, a path parameter likewise) and the route's own.
+/// Every error code the route may answer. The generic ones only where they can occur: `unknown_parameter` everywhere; the other query
+/// codes where the route declares parameters (`missing_parameter` where one is required); the paging codes on paged routes; the body
+/// codes on body routes; `unexpected_body` on a bodiless route that is not a `GET`; the authentication codes unless the route is public.
+/// Then the codes of the inputs (a declared query parameter or path parameter `x` may answer `invalid_x`: `invalid_id` needs an `:id`)
+/// and the route's own.
 pub fn codes_for(d: &RouteDoc, public: bool) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = ENVELOPE.to_vec();
     if !public {
         out.extend(AUTH);
     }
-    out.extend(QUERY);
+    out.push("unknown_parameter");
+    if !d.query.is_empty() {
+        out.extend(["duplicate_parameter", "invalid_query"]);
+    }
+    if d.query.iter().any(|p| p.required) {
+        out.push("missing_parameter");
+    }
     if d.paged {
         out.extend(PAGED);
     }
-    out.extend(if d.body.is_some() { BODY } else { NO_BODY });
+    if d.body.is_some() {
+        out.extend(BODY);
+    } else if d.method != "GET" {
+        out.extend(NO_BODY);
+    }
     out.extend(d.errors);
     let params = d
         .path
         .split('/')
         .filter_map(|s| s.strip_prefix(':'))
         .chain(d.query.iter().map(|p| p.name));
-    for name in params.chain(["id"]) {
+    for name in params {
         if let Some(spec) = super::codes::CODES
             .iter()
             .find(|c| c.code == format!("invalid_{name}"))
@@ -344,12 +351,25 @@ pub fn codes_for(d: &RouteDoc, public: bool) -> Vec<&'static str> {
     out
 }
 
+/// The access class of a declared route (`Public` for a probe outside the table); built once from the route table.
+pub(crate) fn access_of(d: &RouteDoc) -> Option<super::access::Access> {
+    static ACCESS: OnceLock<std::collections::HashMap<(String, &'static str), super::access::Access>> =
+        OnceLock::new();
+    if d.probe {
+        return Some(super::access::Access::Public);
+    }
+    ACCESS
+        .get_or_init(|| {
+            super::route_table()
+                .into_iter()
+                .map(|s| ((s.method.to_string(), s.path), s.access))
+                .collect()
+        })
+        .get(&(d.method.to_string(), d.path))
+        .copied()
+}
+
 /// Whether the route needs no credential (login, the probes).
 pub fn is_public(d: &RouteDoc) -> bool {
-    d.probe
-        || super::route_table().iter().any(|s| {
-            s.method.as_str() == d.method
-                && s.path == d.path
-                && s.access == super::access::Access::Public
-        })
+    access_of(d) == Some(super::access::Access::Public)
 }

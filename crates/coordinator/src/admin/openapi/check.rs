@@ -12,9 +12,12 @@
 //! A violation CANNOT be ignored, twice over: the response is replaced by a `500` with the body `{"code": "openapi_violation", ...}`
 //! naming the route, the status and the JSON pointer (so a test that checks any status or body fails), and the message is pushed to a
 //! process-wide list that an `atexit` hook turns into exit status 101 for the whole test binary (so a test that swallowed the 500, or a
-//! stream that cannot be replaced mid-flight, still fails the run). A route without a declaration cannot exist (`tests/openapi.rs` pins that every route of the table is declared); the layer skips what it cannot match.
+//! stream that cannot be replaced mid-flight, still fails the run). Every validated success (`method route-template status`) is also
+//! appended to `target/openapi-coverage/<binary>-<pid>.txt`, which `scripts/openapi-coverage.sh` aggregates to list the declared
+//! operations that no test ever saw succeed. A route without a declaration cannot exist (`tests/openapi.rs` pins that every route of the table is declared); the layer skips what it cannot match.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::{Body, Bytes};
@@ -40,21 +43,26 @@ pub fn violations() -> Vec<String> {
         .clone()
 }
 
-/// Fails (panics) when a violation was recorded; tests may call it at their end.
-pub fn assert_clean() {
-    let v = violations();
-    assert!(v.is_empty(), "OpenAPI violations:\n{}", v.join("\n"));
-}
-
 extern "C" fn fail_on_violations() {
-    let v = violations();
-    if !v.is_empty() {
-        eprintln!(
-            "\nOpenAPI traffic validation failed ({} violation(s)):\n{}",
-            v.len(),
-            v.join("\n")
+    // No panic may escape an `extern "C"` function (`eprintln!` panics on a closed stderr): write, ignore failures, never unwrap.
+    let count = match VIOLATIONS.try_lock() {
+        Ok(v) => v.len(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().len(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "openapi traffic validation failed: the violations list was locked at exit; treated as failure"
+            );
+            // SAFETY: `_exit` ends the process at once; it is the way an `atexit` hook sets the status.
+            unsafe { libc::_exit(101) }
+        }
+    };
+    if count > 0 {
+        let _ = writeln!(
+            std::io::stderr(),
+            "openapi traffic validation failed: {count} violation(s); see above"
         );
-        // SAFETY: `_exit` ends the process at once without running further handlers; it is the way an `atexit` hook sets the status.
+        // SAFETY: as above.
         unsafe { libc::_exit(101) }
     }
 }
@@ -66,7 +74,7 @@ fn record(message: String) {
             libc::atexit(fail_on_violations);
         }
     });
-    eprintln!("OpenAPI violation: {message}");
+    let _ = writeln!(std::io::stderr(), "OpenAPI violation: {message}");
     VIOLATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -78,9 +86,13 @@ fn record(message: String) {
 
 type Compiled = Arc<jsonschema::Validator>;
 
-fn compile(schema: &Value) -> Result<Compiled, String> {
+/// What a schema validates, as the cache key: (method, route template, status, kind), e.g. `("GET", "/v1/x", 200, "response")`.
+/// Components are keyed `("", name, 0, "component")`.
+type Key<'a> = (&'a str, &'a str, u16, &'a str);
+
+fn compile(key: Key, schema: &Value) -> Result<Compiled, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, Compiled>>> = OnceLock::new();
-    let key = schema.to_string();
+    let key = format!("{} {} {} {}", key.0, key.1, key.2, key.3);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(v) = cache
         .lock()
@@ -104,8 +116,8 @@ fn compile(schema: &Value) -> Result<Compiled, String> {
 }
 
 /// `Err` names the first mismatches as `pointer: message`.
-fn validate(schema: &Value, instance: &Value) -> Result<(), String> {
-    let validator = compile(schema)?;
+fn validate(key: Key, schema: &Value, instance: &Value) -> Result<(), String> {
+    let validator = compile(key, schema)?;
     let errors: Vec<String> = validator
         .iter_errors(instance)
         .take(3)
@@ -127,6 +139,8 @@ fn validate(schema: &Value, instance: &Value) -> Result<(), String> {
         Err(errors.join("; "))
     }
 }
+
+const ERROR_KEY: Key = ("", "Error", 0, "component");
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Checks of one exchange
@@ -152,7 +166,7 @@ fn check_error(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Result<(), S
     }
     let value: Value = serde_json::from_slice(body)
         .map_err(|e| format!("an error body that is not JSON ({e})"))?;
-    validate(&json!({ "$ref": "#/components/schemas/Error" }), &value)?;
+    validate(ERROR_KEY, &json!({ "$ref": "#/components/schemas/Error" }), &value)?;
     let code = value["code"].as_str().unwrap_or_default();
     match super::super::codes::status_of(code) {
         None => return Err(format!("code `{code}` is not registered")),
@@ -185,7 +199,7 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::Json(schema) => {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|e| format!("a body that is not JSON ({e})"))?;
-            validate(schema, &value)
+            validate((doc.method, doc.path, status.as_u16(), "response"), schema, &value)
         }
     }
 }
@@ -199,7 +213,8 @@ fn check_request(ex: &Exchange) -> Result<(), String> {
         (Some(schema), false) => {
             let value: Value = serde_json::from_slice(ex.request)
                 .map_err(|e| format!("the accepted request body is not JSON ({e})"))?;
-            validate(schema, &value).map_err(|e| format!("request body {e}"))
+            validate((ex.doc.method, ex.doc.path, 0, "request"), schema, &value)
+                .map_err(|e| format!("request body {e}"))
         }
         (None, false) => {
             Err("the accepted request has a body the route does not declare".to_string())
@@ -219,14 +234,60 @@ fn check_exchange(ex: &Exchange, response_body: &Bytes) -> Result<(), String> {
     Ok(())
 }
 
-fn violation_response(doc: &RouteDoc, status: StatusCode, message: &str) -> Response {
-    let text = format!("{}: {message}", context(doc, status));
+/// The first 512 bytes of the original body, for the message of a violation.
+fn excerpt(body: &[u8]) -> String {
+    String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned()
+}
+
+fn violation_response(doc: &RouteDoc, status: StatusCode, message: &str, original: &[u8]) -> Response {
+    let text = format!(
+        "{}: {message} (original status {}, body starts: {})",
+        context(doc, status),
+        status.as_u16(),
+        excerpt(original)
+    );
     record(text.clone());
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         axum::Json(json!({ "code": "openapi_violation", "message": text })),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Coverage: which operations ever answered a validated success
+
+static COVERED: Mutex<Option<HashSet<(&'static str, &'static str, u16)>>> = Mutex::new(None);
+
+/// `<target>/openapi-coverage/<binary>-<pid>.txt`; the target directory is the ancestor of the test binary that holds `CACHEDIR.TAG`.
+fn coverage_file() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let target = exe.ancestors().find(|d| d.join("CACHEDIR.TAG").is_file())?;
+    let name = exe.file_stem()?.to_string_lossy().into_owned();
+    Some(
+        target
+            .join("openapi-coverage")
+            .join(format!("{name}-{}.txt", std::process::id())),
+    )
+}
+
+/// Appends `method route-template status` (once per process) to this process's coverage file. Never fails a test: a file that cannot be
+/// written is skipped.
+fn record_success(doc: &'static RouteDoc, status: StatusCode) {
+    if !status.is_success() {
+        return;
+    }
+    let key = (doc.method, doc.path, status.as_u16());
+    let mut guard = COVERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.get_or_insert_with(HashSet::new).insert(key) {
+        return;
+    }
+    let _ = (|| -> std::io::Result<()> {
+        let path = coverage_file().ok_or(std::io::ErrorKind::NotFound)?;
+        std::fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::NotFound)?)?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(f, "{} {} {}", key.0, key.1, key.2)
+    })();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -262,10 +323,12 @@ fn check_frame(doc: &RouteDoc, frame: &str) -> Result<(), String> {
     }
     let value: Value = serde_json::from_str(&data)
         .map_err(|e| format!("the payload of `{name}` is not JSON ({e})"))?;
-    validate(schema, &value).map_err(|e| format!("event `{name}` {e}"))
+    validate((doc.method, doc.path, 0, &format!("event:{name}")), schema, &value)
+        .map_err(|e| format!("event `{name}` {e}"))
 }
 
 fn validated_stream(doc: &'static RouteDoc, status: StatusCode, body: Body) -> Body {
+    record_success(doc, status);
     let mut pending = String::new();
     let stream = body.into_data_stream().map(move |chunk| {
         if let Ok(bytes) = &chunk {
@@ -285,13 +348,14 @@ fn validated_stream(doc: &'static RouteDoc, status: StatusCode, body: Body) -> B
 /// NDJSON bodies are validated line by line as they are sent: every complete line is one JSON document that must match the declared
 /// row schema (a violation is recorded; the stream cannot be replaced mid-flight).
 fn validated_ndjson(doc: &'static RouteDoc, status: StatusCode, row: Value, body: Body) -> Body {
+    record_success(doc, status);
     let mut pending = String::new();
     let stream = body.into_data_stream().map(move |chunk| {
         if let Ok(bytes) = &chunk {
             pending.push_str(&String::from_utf8_lossy(bytes));
             while let Some(end) = pending.find('\n') {
                 let line: String = pending.drain(..=end).collect();
-                if let Err(e) = check_ndjson_line(&row, line.trim_end()) {
+                if let Err(e) = check_ndjson_line(doc, status, &row, line.trim_end()) {
                     record(format!("{}: {e}", context(doc, status)));
                 }
             }
@@ -301,13 +365,14 @@ fn validated_ndjson(doc: &'static RouteDoc, status: StatusCode, row: Value, body
     Body::from_stream(stream)
 }
 
-fn check_ndjson_line(row: &Value, line: &str) -> Result<(), String> {
+fn check_ndjson_line(doc: &RouteDoc, status: StatusCode, row: &Value, line: &str) -> Result<(), String> {
     if line.is_empty() {
         return Ok(());
     }
     let value: Value =
         serde_json::from_str(line).map_err(|e| format!("a line that is not JSON ({e})"))?;
-    validate(row, &value).map_err(|e| format!("line {e}"))
+    validate((doc.method, doc.path, status.as_u16(), "line"), row, &value)
+        .map_err(|e| format!("line {e}"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -397,8 +462,12 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
         return resp;
     }
     let (parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_BUFFERED).await else {
-        return Response::from_parts(parts, Body::empty());
+    let bytes = match axum::body::to_bytes(body, MAX_BUFFERED).await {
+        Ok(b) => b,
+        Err(e) => {
+            let message = format!("the response body could not be read in full (over {MAX_BUFFERED} bytes, or a read error: {e})");
+            return violation_response(doc, status, &message, b"");
+        }
     };
     let ex = Exchange {
         doc,
@@ -407,8 +476,11 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
         request: &request,
     };
     match check_exchange(&ex, &bytes) {
-        Ok(()) => Response::from_parts(parts, Body::from(bytes)),
-        Err(message) => violation_response(doc, status, &message),
+        Ok(()) => {
+            record_success(doc, status);
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(message) => violation_response(doc, status, &message, &bytes),
     }
 }
 
@@ -416,26 +488,25 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
 pub fn compile_errors() -> Vec<String> {
     let mut out = Vec::new();
     for (name, schema) in components::schemas() {
-        if let Err(e) = compile(&json!({ "$ref": format!("#/components/schemas/{name}") }))
-            .map(|_| ())
-            .and(compile(&schema).map(|_| ()))
-        {
+        if let Err(e) = compile(("", name, 0, "component"), schema) {
             out.push(format!("component {name}: {e}"));
         }
     }
     for d in super::declared() {
-        let mut schemas: Vec<&Value> = d
+        let mut schemas: Vec<(u16, &str, &Value)> = d
             .body
             .iter()
-            .chain(d.events.iter().map(|(_, s)| s))
-            .chain(d.query.iter().map(|p| &p.schema))
+            .map(|s| (0, "request", s))
+            .chain(d.events.iter().map(|(n, s)| (1, *n, s)))
+            .chain(d.query.iter().map(|p| (2, p.name, &p.schema)))
             .collect();
-        schemas.extend(d.responses.iter().filter_map(|(_, r)| match r {
-            Resp::Json(s) | Resp::Ndjson(s) => Some(s),
+        schemas.extend(d.responses.iter().filter_map(|(st, r)| match r {
+            Resp::Json(s) => Some((*st, "response", s)),
+            Resp::Ndjson(s) => Some((*st, "line", s)),
             _ => None,
         }));
-        for s in schemas {
-            if let Err(e) = compile(s) {
+        for (n, kind, s) in schemas {
+            if let Err(e) = compile((d.method, d.path, n, &format!("compile:{kind}")), s) {
                 out.push(format!("{} {}: {e}", d.method, d.path));
             }
         }

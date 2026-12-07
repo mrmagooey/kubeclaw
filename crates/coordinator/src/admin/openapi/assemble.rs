@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use super::{codes_for, components, declared, openapi_path, Param, Resp, RouteDoc};
 use crate::admin::access::Access;
-use crate::admin::{codes, route_table};
+use crate::admin::codes;
 
 const DESCRIPTION: &str = "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility (docs/API-COMPATIBILITY.md): from the 0.1.0 tag, \
 `/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); \
@@ -63,16 +63,6 @@ fn error_responses(d: &RouteDoc) -> Map<String, Value> {
         .collect()
 }
 
-fn find_access(d: &RouteDoc) -> Option<Access> {
-    if d.probe {
-        return Some(Access::Public);
-    }
-    route_table()
-        .into_iter()
-        .find(|s| s.method.as_str() == d.method && s.path == d.path)
-        .map(|s| s.access)
-}
-
 fn success_responses(d: &RouteDoc) -> Map<String, Value> {
     let mut out = Map::new();
     for (status, resp) in &d.responses {
@@ -99,7 +89,7 @@ fn success_responses(d: &RouteDoc) -> Map<String, Value> {
 }
 
 pub(super) fn operation(d: &RouteDoc) -> Value {
-    let access = find_access(d);
+    let access = super::access_of(d);
     let mut parameters = path_params(d.path);
     parameters.extend(d.query.iter().map(|p| param_json(p, "query")));
     parameters.extend(d.headers.iter().map(|p| param_json(p, "header")));
@@ -168,7 +158,7 @@ pub(super) fn build() -> Value {
         "tags": tags.iter().map(|t| json!({ "name": t })).collect::<Vec<_>>(),
         "paths": Value::Object(paths),
         "components": {
-            "schemas": Value::Object(components::schemas()),
+            "schemas": Value::Object(components::schemas().clone()),
             "securitySchemes": components::security_schemes(),
         },
     })
