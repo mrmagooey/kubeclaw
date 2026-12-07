@@ -187,7 +187,7 @@ impl RouteDoc {
         self.responses.push((200, Resp::Events));
         self.events.push(("snapshot", snapshot));
         self.events.extend(events);
-        self.events.push(("reset", components::reset_payload()));
+        self.events.push(("reset", schema::r("ResetPayload")));
         self.events.push(("session_expired", schema::obj(vec![])));
         self
     }

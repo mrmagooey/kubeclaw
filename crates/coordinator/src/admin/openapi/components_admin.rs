@@ -796,7 +796,6 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
                 array(string()),
             ),
         ),
-        ("ToolOutputRule", tool_output_rule()),
         (
             "ToolOutputRuleRead",
             extend(&tool_output_rule(), vec![("hits", integer())]),
