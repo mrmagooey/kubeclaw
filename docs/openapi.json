@@ -10822,7 +10822,7 @@
     }
   },
   "info": {
-    "description": "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility: within `/v1`, fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one release of deprecation, listed under \"API\" in the CHANGELOG. `/admin` may change between minor versions (`x-kubeclaw-stability` says which applies to an operation). See docs/ADMIN-API.md for the prose reference.",
+    "description": "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility (docs/API-COMPATIBILITY.md): from the 0.1.0 tag, `/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); within `/v1` fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one minor release of deprecation (`deprecated: true`, and the CHANGELOG under \"API\"). `/admin` may change between minor versions. `x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). See docs/ADMIN-API.md for the prose reference.",
     "title": "KubeClaw admin API",
     "version": "0.1.0"
   },

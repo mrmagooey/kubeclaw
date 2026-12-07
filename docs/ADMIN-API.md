@@ -6,6 +6,8 @@ The blob listener (port 9001) is documented last because it takes channel creden
 The routes are declared in one access table (`kubeclaw_coordinator::admin::route_table()`), and `crates/coordinator/tests/docs_admin_api.rs`
 reads it: every route in the table needs a heading of the exact form `### METHOD /path` on this page, every such heading must be a route in the table (or a listed route of another listener), and the section of each grant-gated route must name its `admin:<resource>` grant (or its group's intro must).
 
+**Compatibility:** from the 0.1.0 tag only `/v1/*` is stable; `/admin/*` may change between minor versions. What a client may rely on, what "additive" means and how deprecation works: [API compatibility](API-COMPATIBILITY.md). The machine-readable reference is [`openapi.json`](openapi.json) (also `GET /v1/openapi.json`).
+
 Paths use the router's own `:param` spelling. Percent-encode every path segment; a subject such as the Matrix id
 `@alice:example.org`, or one containing `/`, must be encoded.
 

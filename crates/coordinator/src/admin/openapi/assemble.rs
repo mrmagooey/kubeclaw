@@ -6,10 +6,11 @@ use super::{codes_for, components, declared, openapi_path, Param, Resp, RouteDoc
 use crate::admin::access::Access;
 use crate::admin::{codes, route_table};
 
-const DESCRIPTION: &str = "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility: within `/v1`, fields and enum values may be added \
-but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one release of deprecation, \
-listed under \"API\" in the CHANGELOG. `/admin` may change between minor versions (`x-kubeclaw-stability` says which applies to an operation). \
-See docs/ADMIN-API.md for the prose reference.";
+const DESCRIPTION: &str = "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility (docs/API-COMPATIBILITY.md): from the 0.1.0 tag, \
+`/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); \
+within `/v1` fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; \
+a removal needs one minor release of deprecation (`deprecated: true`, and the CHANGELOG under \"API\"). `/admin` may change between minor versions. \
+`x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). See docs/ADMIN-API.md for the prose reference.";
 
 fn access_label(a: &Access) -> String {
     match a {
@@ -22,7 +23,12 @@ fn access_label(a: &Access) -> String {
 }
 
 fn param_json(p: &Param, location: &str) -> Value {
-    json!({ "name": p.name, "in": location, "required": p.required, "description": p.doc, "schema": p.schema })
+    let mut v = json!({ "name": p.name, "in": location, "required": p.required, "description": p.doc, "schema": p.schema });
+    if let Some(note) = p.deprecated {
+        v["deprecated"] = json!(true);
+        v["description"] = json!(format!("{} Deprecated {note}", p.doc));
+    }
+    v
 }
 
 fn path_params(template: &str) -> Vec<Value> {
@@ -92,7 +98,7 @@ fn success_responses(d: &RouteDoc) -> Map<String, Value> {
     out
 }
 
-fn operation(d: &RouteDoc) -> Value {
+pub(super) fn operation(d: &RouteDoc) -> Value {
     let access = find_access(d);
     let mut parameters = path_params(d.path);
     parameters.extend(d.query.iter().map(|p| param_json(p, "query")));
@@ -108,6 +114,10 @@ fn operation(d: &RouteDoc) -> Value {
         "x-kubeclaw-access": access.as_ref().map_or_else(|| "public".to_string(), access_label),
         "x-kubeclaw-stability": d.stability(),
     });
+    if let Some(note) = d.deprecated {
+        op["deprecated"] = json!(true);
+        op["description"] = json!(format!("Deprecated {note}"));
+    }
     if let Some(Access::Authenticated {
         handler_enforced: Some(rule),
     }) = access
@@ -162,4 +172,41 @@ pub(super) fn build() -> Value {
             "securitySchemes": components::security_schemes(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{doc, schema};
+    use super::*;
+
+    #[test]
+    fn a_deprecated_route_parameter_and_key_say_so() {
+        let plain = operation(&doc("GET", "/v1/session", "x", "session").query("a", schema::string(), "A."));
+        assert!(plain.get("deprecated").is_none());
+        assert!(plain["parameters"][0].get("deprecated").is_none());
+
+        let d = doc("GET", "/v1/session", "x", "session")
+            .query("a", schema::string(), "A.")
+            .query("b", schema::string(), "B.")
+            .deprecate_param("b", "since 0.2: use `a`")
+            .deprecated("since 0.3: use `GET /v1/other`");
+        let op = operation(&d);
+        assert_eq!(op["deprecated"], true);
+        assert_eq!(op["description"], "Deprecated since 0.3: use `GET /v1/other`");
+        let params = op["parameters"].as_array().unwrap();
+        let by = |n: &str| params.iter().find(|p| p["name"] == n).unwrap();
+        assert!(by("a").get("deprecated").is_none());
+        assert_eq!(by("b")["deprecated"], true);
+        assert!(by("b")["description"].as_str().unwrap().contains("since 0.2: use `a`"));
+
+        let key = schema::deprecated(schema::string(), "since 0.2: use `name`");
+        assert_eq!(key["deprecated"], true);
+        assert_eq!(key["type"], "string");
+    }
+
+    #[test]
+    #[should_panic(expected = "declares no parameter")]
+    fn deprecating_an_undeclared_parameter_is_a_declaration_bug() {
+        let _ = doc("GET", "/v1/session", "x", "session").deprecate_param("zz", "since 0.2");
+    }
 }

@@ -137,3 +137,14 @@ pub fn page_with(item: Value, extra: Vec<(&str, Value)>) -> Value {
 pub fn one_of(variants: Vec<Value>) -> Value {
     json!({ "oneOf": variants })
 }
+
+/// A key (or any schema) marked deprecated: `deprecated: true` and the note (`"since 0.x: use ..."`) as its description. Keeps accepting
+/// and emitting the old form (docs/API-COMPATIBILITY.md: a removal needs one minor release of deprecation).
+pub fn deprecated(schema: Value, note: &str) -> Value {
+    let mut out = schema;
+    if let Value::Object(m) = &mut out {
+        m.insert("deprecated".to_string(), Value::Bool(true));
+        m.insert("description".to_string(), Value::String(format!("Deprecated {note}")));
+    }
+    out
+}

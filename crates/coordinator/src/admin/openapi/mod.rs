@@ -35,6 +35,8 @@ pub struct Param {
     pub schema: Value,
     pub required: bool,
     pub doc: &'static str,
+    /// Set by [`RouteDoc::deprecate_param`]: `"since 0.x: use ..."`.
+    pub deprecated: Option<&'static str>,
 }
 
 /// What a declared status answers.
@@ -69,6 +71,8 @@ pub struct RouteDoc {
     pub events: Vec<(&'static str, Value)>,
     /// A route a client reaches without a credential declares it here when the table does not (probes outside the table).
     pub probe: bool,
+    /// Set by [`RouteDoc::deprecated`]: `"since 0.x: use ..."`. Emitted as `deprecated: true` (docs/API-COMPATIBILITY.md).
+    pub deprecated: Option<&'static str>,
 }
 
 /// Starts the declaration of `method path`.
@@ -91,6 +95,7 @@ pub fn doc(
         errors: &[],
         events: Vec::new(),
         probe: false,
+        deprecated: None,
     }
 }
 
@@ -102,6 +107,7 @@ impl RouteDoc {
             schema,
             required: false,
             doc,
+            deprecated: None,
         });
         self
     }
@@ -113,6 +119,7 @@ impl RouteDoc {
             schema,
             required: true,
             doc,
+            deprecated: None,
         });
         self
     }
@@ -125,12 +132,14 @@ impl RouteDoc {
             schema: schema::int_range(1, 500),
             required: false,
             doc: "Page size, 1 to 500 (default 100).",
+            deprecated: None,
         });
         self.query.push(Param {
             name: "cursor",
             schema: schema::string(),
             required: false,
             doc: "The `next_cursor` of the previous page.",
+            deprecated: None,
         });
         self
     }
@@ -142,6 +151,7 @@ impl RouteDoc {
             schema,
             required: false,
             doc,
+            deprecated: None,
         });
         self
     }
@@ -190,6 +200,25 @@ impl RouteDoc {
     /// A `text/plain` success with exactly this body.
     pub fn ok_text(mut self, status: u16, text: &'static str) -> Self {
         self.responses.push((status, Resp::Text(text)));
+        self
+    }
+
+    /// Marks the whole operation deprecated (`note` is `"since 0.x: use ..."`). A `/v1` removal or incompatible change needs one minor
+    /// release in which the old form still works and says so here, in the CHANGELOG and in the reference (docs/API-COMPATIBILITY.md).
+    pub fn deprecated(mut self, note: &'static str) -> Self {
+        self.deprecated = Some(note);
+        self
+    }
+
+    /// Marks one declared query parameter or header deprecated. Panics for a name the route does not declare (a declaration bug).
+    pub fn deprecate_param(mut self, name: &str, note: &'static str) -> Self {
+        let p = self
+            .query
+            .iter_mut()
+            .chain(self.headers.iter_mut())
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{} {} declares no parameter `{name}`", self.method, self.path));
+        p.deprecated = Some(note);
         self
     }
 

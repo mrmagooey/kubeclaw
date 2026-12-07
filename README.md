@@ -66,6 +66,8 @@ the maintainer's act. The tag-time checklist is `docs/RELEASING.md`. Until then,
 |---|---|
 | `docs/INSTALL.md` | Production install runbook and operations reference (catalog, seeding, upgrades, backup, retention, metrics, env vars, operating each feature) |
 | `docs/ADMIN-API.md` | Admin REST API reference (port 9002) |
+| `docs/API-COMPATIBILITY.md` | What a client may rely on: `/v1` is stable from 0.1.0, `/admin` may change, deprecation, feature detection |
+| `docs/openapi.json` | The OpenAPI 3.1 document of the admin listener (also `GET /v1/openapi.json`) |
 | `docs/channel-adapter-guide.md` | Writing a channel adapter: the gRPC protocol, auth, conformance, consuming the contract (section 17) |
 | `docs/capability-server-guide.md` | Writing a capability, the MCP server side |
 | `docs/capability-author-guide.md` | Using the LLM and other capabilities from a capability or tool |
