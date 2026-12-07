@@ -70,7 +70,10 @@ pub struct ToolFilter {
 impl ToolFilter {
     fn admits(&self, tool: &str) -> bool {
         self.name.as_deref().is_none_or(|n| n == tool)
-            && self.scope.as_ref().is_none_or(|s| s.iter().any(|t| t == tool))
+            && self
+                .scope
+                .as_ref()
+                .is_none_or(|s| s.iter().any(|t| t == tool))
     }
 }
 

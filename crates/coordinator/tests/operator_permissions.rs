@@ -467,8 +467,14 @@ async fn delegated_grants_and_key_counts_are_reported() {
     let r = report(&w, "reader", "alice", "").await.body;
     assert!(r.as_object().unwrap().contains_key("delegated"));
     assert_eq!(r["delegated"], Value::Null);
-    assert!(!r.to_string().contains("carol"), "no counterpart name leaks: {r}");
-    assert_eq!(r["api_keys"]["count"], 3, "the rest of the report is served");
+    assert!(
+        !r.to_string().contains("carol"),
+        "no counterpart name leaks: {r}"
+    );
+    assert_eq!(
+        r["api_keys"]["count"], 3,
+        "the rest of the report is served"
+    );
     let r = report(&w, "root", "alice", "").await.body;
     let twin = {
         grant_role(
@@ -892,7 +898,9 @@ async fn group(w: &W, name: &str, members: &[Uuid]) -> String {
     id.to_string()
 }
 
-fn operators_by_name(body: &Value) -> HashMap<String, (Vec<String>, Vec<(String, String, Option<String>)>)> {
+type Via = Vec<(String, String, Option<String>)>;
+
+fn operators_by_name(body: &Value) -> HashMap<String, (Vec<String>, Via)> {
     body["operators"]
         .as_array()
         .unwrap()
@@ -916,7 +924,10 @@ fn operators_by_name(body: &Value) -> HashMap<String, (Vec<String>, Vec<(String,
                     )
                 })
                 .collect();
-            (o["user"]["username"].as_str().unwrap().to_string(), (sees, via))
+            (
+                o["user"]["username"].as_str().unwrap().to_string(),
+                (sees, via),
+            )
         })
         .collect()
 }
@@ -926,7 +937,12 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
     let w = world().await;
     // Direct binding, one resource.
     let direct = operator_user(&w, "op-direct", "active").await;
-    role(&w.pool, "turns-reader", &[("read", "admin:turns"), ("invoke", "tool:x")]).await;
+    role(
+        &w.pool,
+        "turns-reader",
+        &[("read", "admin:turns"), ("invoke", "tool:x")],
+    )
+    .await;
     bind(&w.pool, "turns-reader", "user", &direct.to_string()).await;
     // Group binding; `admin` on audit counts as read.
     let viagroup = operator_user(&w, "op-group", "active").await;
@@ -937,8 +953,17 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
     let multi = operator_user(&w, "op-multi", "active").await;
     let g1 = group(&w, "g-one", &[multi]).await;
     let g2 = group(&w, "g-two", &[multi]).await;
-    role(&w.pool, "usage-reader", &[("read", "admin:usage"), ("read", "admin:tasks")]).await;
-    for (kind, subject) in [("group", g2.as_str()), ("group", g1.as_str()), ("user", &multi.to_string())] {
+    role(
+        &w.pool,
+        "usage-reader",
+        &[("read", "admin:usage"), ("read", "admin:tasks")],
+    )
+    .await;
+    for (kind, subject) in [
+        ("group", g2.as_str()),
+        ("group", g1.as_str()),
+        ("user", &multi.to_string()),
+    ] {
         bind(&w.pool, "usage-reader", kind, subject).await;
     }
     // Disabled, and a role that grants none of the resources: not listed.
@@ -946,7 +971,12 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
     role(&w.pool, "convs", &[("read", "admin:conversations")]).await;
     bind(&w.pool, "convs", "user", &off.to_string()).await;
     let other = operator_user(&w, "not-an-operator", "active").await;
-    role(&w.pool, "users-only", &[("read", "admin:users"), ("invoke", "tool:audit")]).await;
+    role(
+        &w.pool,
+        "users-only",
+        &[("read", "admin:users"), ("invoke", "tool:audit")],
+    )
+    .await;
     bind(&w.pool, "users-only", "user", &other.to_string()).await;
 
     let r = watchers(&w, "reader", "nobody", "").await;
@@ -954,36 +984,68 @@ async fn watchers_lists_the_operators_who_see_every_user_by_role_and_how() {
     assert_eq!(r.body["user"]["username"], "nobody");
     assert_eq!(r.body["truncated"], false);
     let ops = operators_by_name(&r.body);
-    let seven = ["approvals", "turns", "agent_runs", "tasks", "usage", "audit", "conversations"];
+    let seven = [
+        "approvals",
+        "turns",
+        "agent_runs",
+        "tasks",
+        "usage",
+        "audit",
+        "conversations",
+    ];
     // The superuser sees everything (wildcard); alice's `read admin:users` is not one of the resources.
     assert_eq!(ops["root"].0, seven);
-    assert_eq!(ops["op-direct"], (vec!["turns".to_string()], vec![("turns-reader".to_string(), "user".to_string(), None)]));
+    assert_eq!(
+        ops["op-direct"],
+        (
+            vec!["turns".to_string()],
+            vec![("turns-reader".to_string(), "user".to_string(), None)]
+        )
+    );
     assert_eq!(
         ops["op-group"],
         (
             vec!["audit".to_string()],
-            vec![("audit-admin".to_string(), "group".to_string(), Some("auditors".to_string()))]
+            vec![(
+                "audit-admin".to_string(),
+                "group".to_string(),
+                Some("auditors".to_string())
+            )]
         )
     );
     assert_eq!(ops["op-multi"].0, ["tasks", "usage"]);
     assert_eq!(
         ops["op-multi"].1,
         [
-            ("usage-reader".to_string(), "group".to_string(), Some("g-one".to_string())),
-            ("usage-reader".to_string(), "group".to_string(), Some("g-two".to_string())),
+            (
+                "usage-reader".to_string(),
+                "group".to_string(),
+                Some("g-one".to_string())
+            ),
+            (
+                "usage-reader".to_string(),
+                "group".to_string(),
+                Some("g-two".to_string())
+            ),
             ("usage-reader".to_string(), "user".to_string(), None),
         ],
         "sorted, each source once"
     );
     for absent in ["op-off", "not-an-operator", "alice", "reader", "nobody"] {
-        assert!(!ops.contains_key(absent), "{absent} is not an operator by role");
+        assert!(
+            !ops.contains_key(absent),
+            "{absent} is not an operator by role"
+        );
     }
     // The user asked about is listed when they are one.
     let r = watchers(&w, "reader", "op-direct", "").await;
     assert!(operators_by_name(&r.body).contains_key("op-direct"));
     // Each operator entry has exactly these keys.
     let first = r.body["operators"][0].as_object().unwrap();
-    assert_eq!(first.keys().cloned().collect::<BTreeSet<_>>(), ["sees", "user", "via"].map(String::from).into());
+    assert_eq!(
+        first.keys().cloned().collect::<BTreeSet<_>>(),
+        ["sees", "user", "via"].map(String::from).into()
+    );
 }
 
 #[tokio::test]
@@ -999,19 +1061,39 @@ async fn watchers_shows_the_delegates_only_to_a_caller_who_may_read_access_grant
     assert!(r.body.as_object().unwrap().contains_key("delegates"));
     assert_eq!(r.body["delegates"], Value::Null);
     assert!(!r.body.to_string().contains("carol"), "{}", r.body);
-    assert!(r.body["operators"].as_array().unwrap().len() >= 1);
+    assert!(!r.body["operators"].as_array().unwrap().is_empty());
     // The superuser: the grants in force, as `GET /admin/access-grants?target=` shows them; `all=true` adds the revoked one.
     let r = watchers(&w, "root", "alice", "").await.body;
     let items = r["delegates"].as_array().unwrap();
     assert_eq!(items.len(), 1);
-    assert_eq!((&items[0]["id"], &items[0]["delegate"]["username"]), (&json!(active), &json!("carol")));
-    let listed = send(&w, "root", Method::GET, "/admin/access-grants?target=alice&active=true", None).await;
-    assert_eq!(listed.body["items"], r["delegates"], "the same objects as the grants route");
+    assert_eq!(
+        (&items[0]["id"], &items[0]["delegate"]["username"]),
+        (&json!(active), &json!("carol"))
+    );
+    let listed = send(
+        &w,
+        "root",
+        Method::GET,
+        "/admin/access-grants?target=alice&active=true",
+        None,
+    )
+    .await;
+    assert_eq!(
+        listed.body["items"], r["delegates"],
+        "the same objects as the grants route"
+    );
     let r = watchers(&w, "root", "alice", "?all=true").await.body;
     assert_eq!(r["delegates"].as_array().unwrap().len(), 2);
     assert_eq!(r["truncated"], false);
     // Twin: the reader holding the grants read gets them.
-    grant_role(&w.pool, "user", &w.ids["reader"].0.to_string(), "read", "admin:access_grants").await;
+    grant_role(
+        &w.pool,
+        "user",
+        &w.ids["reader"].0.to_string(),
+        "read",
+        "admin:access_grants",
+    )
+    .await;
     let r = watchers(&w, "reader", "alice", "").await.body;
     assert_eq!(r["delegates"].as_array().unwrap().len(), 1);
 }
@@ -1028,11 +1110,20 @@ async fn watchers_needs_the_roles_users_and_groups_reads_and_validates() {
         );
     }
     let r = watchers(&w, "usersonly", "alice", "").await;
-    assert_eq!((r.status, r.body["required_permission"].clone()), (403, json!("admin:roles")));
+    assert_eq!(
+        (r.status, r.body["required_permission"].clone()),
+        (403, json!("admin:roles"))
+    );
     let r = watchers(&w, "reader", "no-such-user", "").await;
-    assert_eq!((r.status, r.body["field"].clone()), (404, json!("username")));
+    assert_eq!(
+        (r.status, r.body["field"].clone()),
+        (404, json!("username"))
+    );
     let r = watchers(&w, "reader", "alice", "?bogus=1").await;
-    assert_eq!((r.status, r.body["code"].clone()), (400, json!("unknown_parameter")));
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (400, json!("unknown_parameter"))
+    );
 }
 
 /// An engine that decides and audits like the real one but has no dry run (the trait defaults).
@@ -1067,11 +1158,21 @@ async fn an_engine_without_a_dry_run_answers_501_not_supported() {
         Some(json!({"user": "alice", "verb": "invoke", "resource": "tool:a"})),
     )
     .await;
-    assert_eq!((r.status, r.body["code"].clone()), (501, json!("not_supported")), "{}", r.body);
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (501, json!("not_supported")),
+        "{}",
+        r.body
+    );
     // The report without a channel does not need a dry run; with one it does.
     assert_eq!(report(&w, "root", "alice", "").await.status, 200);
     let r = report(&w, "root", "alice", "?channel_instance=chan-ok").await;
-    assert_eq!((r.status, r.body["code"].clone()), (501, json!("not_supported")), "{}", r.body);
+    assert_eq!(
+        (r.status, r.body["code"].clone()),
+        (501, json!("not_supported")),
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test]
@@ -1086,6 +1187,9 @@ async fn a_role_reached_through_two_groups_names_each_group_once_in_order() {
     let r = report(&w, "reader", "twice", "").await.body;
     assert_eq!(
         via_of(&r, "invoke", "tool:shared"),
-        [("shared", "group", Some("aa-group")), ("shared", "group", Some("zz-group"))]
+        [
+            ("shared", "group", Some("aa-group")),
+            ("shared", "group", Some("zz-group"))
+        ]
     );
 }

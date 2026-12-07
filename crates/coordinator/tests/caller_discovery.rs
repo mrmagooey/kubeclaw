@@ -828,9 +828,18 @@ async fn a_listing_never_dials_a_capability_and_mints_no_token() {
 async fn name_and_scope_narrow_before_any_decision_and_the_listing_writes_no_audit_row() {
     let w = world().await;
     let before = audit_rows(&w.pool).await;
-    assert_eq!(get(&w, "ann", "/v1/tools?name=plain").await.names(), ["plain"]);
-    assert!(get(&w, "ann", "/v1/tools?name=nosuch").await.names().is_empty());
-    assert_eq!(get(&w, "ann-scoped-gated", "/v1/tools").await.names(), ["gated"]);
+    assert_eq!(
+        get(&w, "ann", "/v1/tools?name=plain").await.names(),
+        ["plain"]
+    );
+    assert!(get(&w, "ann", "/v1/tools?name=nosuch")
+        .await
+        .names()
+        .is_empty());
+    assert_eq!(
+        get(&w, "ann-scoped-gated", "/v1/tools").await.names(),
+        ["gated"]
+    );
     assert_eq!(audit_rows(&w.pool).await, before);
 }
 
@@ -856,7 +865,10 @@ async fn a_non_auditing_engine_cannot_gate_a_start() {
         .unwrap();
     assert_eq!(runs, 0);
     // Listing is a dry run and still answers.
-    assert_eq!(get(&w, "ann", "/v1/tools").await.names(), ["gated", "leaky", "plain"]);
+    assert_eq!(
+        get(&w, "ann", "/v1/tools").await.names(),
+        ["gated", "leaky", "plain"]
+    );
 }
 
 #[tokio::test]

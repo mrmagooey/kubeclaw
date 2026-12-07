@@ -177,12 +177,13 @@ async fn watchers_route(
 ) -> Result<Json<Value>, AdminError> {
     require_reads(&state, principal, false).await?;
     let user = subject(&state, &username, "username").await?;
-    let (delegates, delegates_truncated) = if holds_read(&state, principal, "admin:access_grants").await? {
-        let (items, truncated) = delegates(&state, user.id, q.all.unwrap_or(false)).await?;
-        (Value::from(items), truncated)
-    } else {
-        (Value::Null, false)
-    };
+    let (delegates, delegates_truncated) =
+        if holds_read(&state, principal, "admin:access_grants").await? {
+            let (items, truncated) = delegates(&state, user.id, q.all.unwrap_or(false)).await?;
+            (Value::from(items), truncated)
+        } else {
+            (Value::Null, false)
+        };
     let rows = holders_of(&state.pool, &patterns())
         .await
         .map_err(|e| internal("operator lookup", e))?;
