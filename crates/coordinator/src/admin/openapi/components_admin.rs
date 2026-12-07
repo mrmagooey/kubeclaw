@@ -522,6 +522,24 @@ fn user_secret_count() -> Value {
     ])
 }
 
+/// A channel instance as served: the document plus the settings that are always present (`group_policy`, `output`).
+fn channel_instance_read() -> Value {
+    let base = read_manifest(SchemaKind::ManifestChannelInstance);
+    let gp = base["properties"]["group_policy"].clone();
+    let output = base["properties"]["output"].clone();
+    extend(&base, vec![("group_policy", gp), ("output", output)])
+}
+
+/// The body of a channel instance PUT: the document; `output` and `conversation_retention_days` may be `null` (reset).
+fn channel_instance_body() -> Value {
+    let mut doc = manifest(SchemaKind::ManifestChannelInstance);
+    for key in ["output", "conversation_retention_days"] {
+        let inner = doc["properties"][key].clone();
+        doc["properties"][key] = nullable(inner);
+    }
+    doc
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -651,6 +669,22 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
                 obj(vec![("token", string())]),
                 obj(vec![("rotated", boolean()), ("epoch", integer())]),
             ]),
+        ),
+        ("ChannelInstanceManifest", channel_instance_body()),
+        ("ChannelInstance", channel_instance_read()),
+        (
+            "ChannelInstancePut",
+            extend(
+                &channel_instance_read(),
+                vec![
+                    ("credential", nullable(string())),
+                    ("warnings", array(string())),
+                ],
+            ),
+        ),
+        (
+            "ChannelToken",
+            obj(vec![("token", string()), ("expires_at", ts())]),
         ),
         ("Group", group()),
         (
