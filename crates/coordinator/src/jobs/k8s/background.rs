@@ -116,10 +116,10 @@ impl K8sJobRunner {
             &base_url_envs,
             &self.dns_ip,
             &self.workspace_init_image,
-            if has_workspace_payload(&req.attachments) {
-                Some(total_bytes)
-            } else {
+            if req.attachments.is_empty() {
                 None
+            } else {
+                Some(total_bytes)
             },
             req.delegation.is_some(),
             req.identity.is_some(),
@@ -170,7 +170,7 @@ impl K8sJobRunner {
                 return fail(e); // the Job is left for the reaper (the row goes failed)
             }
         }
-        if has_workspace_payload(&req.attachments) {
+        if !req.attachments.is_empty() {
             if let Some(failure) = self
                 .feed_workspace(&pods, &name, tool, inv, &req.attachments)
                 .await

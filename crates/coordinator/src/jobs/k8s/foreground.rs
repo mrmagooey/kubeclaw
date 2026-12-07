@@ -180,7 +180,7 @@ impl K8sJobRunner {
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
-        let job_spec = build_job_spec_with(
+        let job_spec = build_job_spec_unpack(
             &self.namespace,
             &job_id,
             tool,
@@ -191,6 +191,7 @@ impl K8sJobRunner {
             &self.workspace_init_image,
             // C1: always Some -- the workspace is bounded by attachments + 1 MiB even with no attachments.
             Some(total_bytes),
+            !attachments.is_empty(),
             delegation.is_some(),
             identity.is_some(),
             None,
@@ -288,7 +289,7 @@ impl K8sJobRunner {
     ) -> anyhow::Result<JobResult> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
 
-        if has_workspace_payload(attachments) {
+        if !attachments.is_empty() {
             if let Some(failure) = self
                 .feed_workspace(&pods, job_name, tool, inv, attachments)
                 .await
@@ -2068,6 +2069,30 @@ mod job_then_secret_tests {
         let reqs = requests(&seen).await;
         assert!(deletes(&reqs).is_empty(), "an earlier call's Job is never deleted: {reqs:?}");
         assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+    }
+
+    /// An attachment set of only zero-byte files still gets the init container and is fed (the feed path is the one
+    /// that fails with the workspace text when the pod list fails); no attachments get neither.
+    #[tokio::test]
+    async fn zero_byte_attachments_still_get_the_init_container_and_are_fed() {
+        let t = row(true);
+        let empty = crate::jobs::WorkspaceAttachment { sha256: "s".into(), mime: "text/plain".into(), bytes: Vec::new() };
+        let (client, seen) = client_with(201, 201);
+        let res = runner(client)
+            .attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[empty], None, None)
+            .await
+            .unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::WORKSPACE_NOT_PREPARED.to_string() }, "fed");
+        let job: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        let inits = job["spec"]["template"]["spec"]["initContainers"].as_array().expect("an init container");
+        assert_eq!(inits[0]["name"], super::super::WORKSPACE_INIT_CONTAINER_NAME);
+        let vols = job["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|v| v["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
+        // Control: no attachments is not fed (the main-container failure text instead).
+        let (client, _) = client_with(201, 201);
+        let res = attempt(client, &t).await;
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
     }
 
     #[tokio::test]

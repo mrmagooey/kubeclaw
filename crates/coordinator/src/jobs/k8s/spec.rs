@@ -106,6 +106,9 @@ fn build_job_json(
     // turn::workspace::build_workspace_attachments before this is
     // ever called).
     workspace_attachments_total_bytes: Option<u64>,
+    // C1: true when the call has attachments to unpack (the init container is added). False with `Some(0)` only sizes
+    // the workspace volume (a foreground call with no attachments). Zero-byte attachments still unpack.
+    workspace_unpack: bool,
     // Spec §4.6: true when the per-job Secret carries a `delegation` key.
     delegation_mounted: bool,
     // Spec §3.5: true when the per-job Secret carries an `identity` key.
@@ -212,8 +215,8 @@ fn build_job_json(
             // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
             // coordinator-binary footprint) has nothing to do with whatever
             // the tool itself declares.
-            // C1: `Some(0)` (no attachments) only sizes the volume; there is nothing to unpack, so no init container.
-            if total_bytes > 0 {
+            // C1: a call with no attachments only sizes the volume; there is nothing to unpack, so no init container.
+            if workspace_unpack {
                 init_containers.push(serde_json::json!({
                     "name": super::WORKSPACE_INIT_CONTAINER_NAME,
                     "image": workspace_init_image,
@@ -495,6 +498,7 @@ fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> serde_json
 }
 
 /// The per-call Job spec (foreground or background): `build_job_json` as a typed `Job`, `/work` an emptyDir.
+/// `Some(total)` means the call has attachments to unpack (init container) and sizes the workspace.
 #[allow(clippy::too_many_arguments)]
 pub fn build_job_spec_with(
     namespace: &str,
@@ -514,6 +518,36 @@ pub fn build_job_spec_with(
     broker_proxy: Option<&str>,
     egress: Option<&crate::egress::Profile>,
 ) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
+    let unpack = workspace_attachments_total_bytes.is_some();
+    build_job_spec_unpack(
+        namespace, job_id, tool, inv, token_secret_name, base_url_envs, dns_ip, workspace_init_image,
+        workspace_attachments_total_bytes, unpack, delegation_mounted, identity_mounted, bg, scratch_max_mib,
+        shm_max_mib, broker_proxy, egress,
+    )
+}
+
+/// `build_job_spec_with` with an explicit `workspace_unpack`: the foreground path passes `Some(total)` always (the workspace
+/// is bounded by the attachment bytes plus 1 MiB) and `workspace_unpack = !attachments.is_empty()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_job_spec_unpack(
+    namespace: &str,
+    job_id: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    token_secret_name: &str,
+    base_url_envs: &BTreeMap<String, String>,
+    dns_ip: &str,
+    workspace_init_image: &str,
+    workspace_attachments_total_bytes: Option<u64>,
+    workspace_unpack: bool,
+    delegation_mounted: bool,
+    identity_mounted: bool,
+    bg: Option<&BackgroundSpec>,
+    scratch_max_mib: u32,
+    shm_max_mib: u32,
+    broker_proxy: Option<&str>,
+    egress: Option<&crate::egress::Profile>,
+) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
     let json = build_job_json(
         namespace,
         job_id,
@@ -524,6 +558,7 @@ pub fn build_job_spec_with(
         dns_ip,
         workspace_init_image,
         workspace_attachments_total_bytes,
+        workspace_unpack,
         delegation_mounted,
         identity_mounted,
         bg,
@@ -572,6 +607,7 @@ pub fn build_warm_pod(
         dns_ip,
         workspace_init_image,
         None,
+        false,
         false,
         false,
         None,
@@ -692,11 +728,6 @@ fn secret_json_owned_by(
         "metadata": { "name": secret, "namespace": namespace, "ownerReferences": [owner] },
         "stringData": string_data
     })
-}
-
-/// True when there are bytes to push into the workspace init container (the spec adds that container only then).
-pub(crate) fn has_workspace_payload(attachments: &[crate::jobs::WorkspaceAttachment]) -> bool {
-    attachments.iter().any(|a| !a.bytes.is_empty())
 }
 
 #[cfg(test)]
@@ -2186,14 +2217,15 @@ mod spec_tests {
         assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "background");
     }
 
-    /// C1: `Some(0)` (a foreground call with no attachments) still bounds the workspace, and adds no init container.
+    /// C1: a foreground call with no attachments still bounds the workspace, and adds no init container; a call whose
+    /// attachments are all zero bytes still gets the init container (unchanged from before C1).
     #[test]
     fn workspace_size_limit_without_attachments_is_one_mib() {
         let mut t = tool();
         t.needs_workspace = true;
-        let job = build_job_spec_with(
+        let job = build_job_spec_unpack(
             "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
-            "10.96.0.53", "kubeclaw-coordinator:e2e", Some(0), false, false, None, 256, 128, None, None,
+            "10.96.0.53", "kubeclaw-coordinator:e2e", Some(0), false, false, false, None, 256, 128, None, None,
         )
         .expect("valid spec");
         let v = as_json(&job);
@@ -2201,6 +2233,18 @@ mod spec_tests {
         let ws = vols.iter().find(|vo| vo["name"] == "workspace").unwrap();
         assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
         assert!(v["spec"]["template"]["spec"]["initContainers"].is_null(), "nothing to unpack, no init container");
+        // Zero-byte attachments (Some(0), unpack): the init container and the 1 MiB limit, exactly as before.
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", Some(0), false, false, None, 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let inits = v["spec"]["template"]["spec"]["initContainers"].as_array().expect("an init container");
+        assert_eq!(inits[0]["name"], super::WORKSPACE_INIT_CONTAINER_NAME);
+        let vols = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|vo| vo["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
     }
 
     /// NetworkPolicy regression guard (A1): adding the init container
