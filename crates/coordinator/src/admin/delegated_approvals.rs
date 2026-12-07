@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use super::access::AdminRoutes;
 use super::approval_api::{
-    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view,
+    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view, Reflected,
 };
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
@@ -416,9 +416,7 @@ struct Feed {
     caller: PrincipalId,
     epoch: String,
     candidates: Candidates,
-    in_snapshot: HashSet<Uuid>,
-    /// Events at or below this seq were replayed or are reflected in the snapshot.
-    high_water: u64,
+    shown: Reflected,
 }
 
 type Item = Arc<Sequenced<ApprovalEvent>>;
@@ -437,7 +435,7 @@ impl Feed {
         if !self.candidates.knows(view.principal.0) {
             return None;
         }
-        if name == "approval.created" && self.in_snapshot.contains(&view.id) {
+        if self.shown.snapshot_shows(ev) {
             return None;
         }
         Some((name, view))
@@ -525,7 +523,7 @@ impl Feed {
             .map_err(internal)?;
         let items = self.items(&visible).await?;
         self.candidates = Candidates::of(&all);
-        self.high_water = head;
+        self.shown.high_water = head;
         Ok(sse::snapshot(
             &sse::event_id(&self.epoch, head),
             &json!({ "items": items }),
@@ -536,7 +534,7 @@ impl Feed {
     async fn snapshot_for(&mut self, visible: &[Target]) -> Result<Event, AdminError> {
         let items = self.items(visible).await?;
         Ok(sse::snapshot(
-            &sse::event_id(&self.epoch, self.high_water),
+            &sse::event_id(&self.epoch, self.shown.high_water),
             &json!({ "items": items }),
         ))
     }
@@ -568,7 +566,7 @@ impl Feed {
                 .await,
             );
         }
-        self.in_snapshot = pending.iter().map(|v| v.id).collect();
+        self.shown.in_snapshot = pending.iter().map(|v| v.id).collect();
         Ok(items)
     }
 }
@@ -576,7 +574,7 @@ impl Feed {
 #[async_trait]
 impl sse::Feed<Item> for Feed {
     async fn on_item(&mut self, ev: Item) -> Out {
-        if ev.seq <= self.high_water {
+        if self.shown.covers(&ev) {
             return Out::default();
         }
         Out::frames(self.on_event(&ev).await.into_iter().collect())
@@ -589,10 +587,10 @@ impl sse::Feed<Item> for Feed {
             Ok(frame) => vec![frame],
             Err(_) => {
                 self.candidates = Candidates::default();
-                self.in_snapshot.clear();
-                self.high_water = self.state.turns.approvals().journal().head();
+                self.shown.in_snapshot.clear();
+                self.shown.high_water = self.state.turns.approvals().journal().head();
                 vec![sse::snapshot(
-                    &sse::event_id(&self.epoch, self.high_water),
+                    &sse::event_id(&self.epoch, self.shown.high_water),
                     &json!({ "items": [] }),
                 )]
             }
@@ -650,8 +648,10 @@ async fn events_route(
         caller,
         epoch: epoch.clone(),
         candidates: Candidates::of(&all),
-        in_snapshot: HashSet::new(),
-        high_water: head,
+        shown: Reflected {
+            in_snapshot: HashSet::new(),
+            high_water: head,
+        },
     };
     let start = sse::decide(&headers, &epoch, |after| {
         state.turns.approvals().journal().replay_after(after)
@@ -664,7 +664,7 @@ async fn events_route(
             ]
         }
         Start::Replay(events, after) => {
-            feed.high_water = events.last().map_or(after, |e| e.seq);
+            feed.shown.high_water = events.last().map_or(after, |e| e.seq);
             feed.replay(&events).await
         }
         Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot_for(&visible).await?],

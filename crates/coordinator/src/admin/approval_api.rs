@@ -403,15 +403,34 @@ pub(crate) async fn decide_and_await(
     await_decision(state, id, Some(owner.0), decided, acked).await
 }
 
+/// What a stream's snapshot already showed: the pending approvals in it and the journal position it reflects. Shared by the owner and the
+/// delegated approval feeds.
+#[derive(Default)]
+pub(crate) struct Reflected {
+    pub(crate) in_snapshot: HashSet<Uuid>,
+    /// Events at or below this seq were replayed or are reflected in the snapshot.
+    pub(crate) high_water: u64,
+}
+
+impl Reflected {
+    /// A `created` event of an approval the snapshot lists (it was created between the subscription and the read).
+    pub(crate) fn snapshot_shows(&self, ev: &Sequenced<ApprovalEvent>) -> bool {
+        matches!(&ev.item, ApprovalEvent::Created(v) if self.in_snapshot.contains(&v.id))
+    }
+
+    /// A live event the snapshot or the replay already covers.
+    pub(crate) fn covers(&self, ev: &Sequenced<ApprovalEvent>) -> bool {
+        ev.seq <= self.high_water || self.snapshot_shows(ev)
+    }
+}
+
 /// The state of one owner stream: who reads, what the snapshot showed, and the journal position it reflects.
 struct OwnerFeed {
     state: Arc<AdminState>,
     headers: HeaderMap,
     principal: PrincipalId,
     epoch: String,
-    in_snapshot: HashSet<Uuid>,
-    /// Events at or below this seq were replayed or are reflected in the snapshot.
-    high_water: u64,
+    shown: Reflected,
 }
 
 type Item = Arc<Sequenced<ApprovalEvent>>;
@@ -422,8 +441,8 @@ impl OwnerFeed {
     async fn snapshot(&mut self) -> Result<Event, AdminError> {
         let head = self.state.turns.approvals().journal().head();
         let views = merged(self.state.turns.approvals().pending_for(self.principal), parked_views(&self.state, self.principal).await?);
-        self.in_snapshot = views.iter().map(|v| v.id).collect();
-        self.high_water = head;
+        self.shown.in_snapshot = views.iter().map(|v| v.id).collect();
+        self.shown.high_water = head;
         let items: Vec<Value> = views.iter().map(to_json).collect();
         Ok(sse::snapshot(&sse::event_id(&self.epoch, head), &json!({ "items": items })))
     }
@@ -440,11 +459,7 @@ impl OwnerFeed {
 #[async_trait]
 impl Feed<Item> for OwnerFeed {
     async fn on_item(&mut self, ev: Item) -> Out {
-        if ev.seq <= self.high_water {
-            return Out::default();
-        }
-        // Already in the snapshot: it was created between the subscription and the read.
-        if matches!(&ev.item, ApprovalEvent::Created(v) if self.in_snapshot.contains(&v.id)) {
+        if self.shown.covers(&ev) {
             return Out::default();
         }
         Out::frames(self.frame(&ev).into_iter().collect())
@@ -476,11 +491,11 @@ async fn events_route(
     // Subscribe before reading anything, so nothing emitted in between is missed.
     let (rx, head) = state.turns.approvals().journal().subscribe();
     let epoch = state.turns.approvals().journal().epoch().to_string();
-    let mut feed = OwnerFeed { state: state.clone(), headers: headers.clone(), principal, epoch: epoch.clone(), in_snapshot: HashSet::new(), high_water: head };
+    let mut feed = OwnerFeed { state: state.clone(), headers: headers.clone(), principal, epoch: epoch.clone(), shown: Reflected { in_snapshot: HashSet::new(), high_water: head } };
     let start = sse::decide(&headers, &epoch, |after| state.turns.approvals().journal().replay_after(after));
     let first = match start {
         Start::Replay(events, after) => {
-            feed.high_water = events.last().map_or(after, |e| e.seq);
+            feed.shown.high_water = events.last().map_or(after, |e| e.seq);
             events.iter().filter_map(|e| feed.frame(e)).collect()
         }
         Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot().await?],
