@@ -79,7 +79,7 @@ struct W {
     _g: kubeclaw_test_support::Guard,
 }
 
-async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>) -> (std::net::SocketAddr, Arc<LiveTurns>) {
+async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>) -> (std::net::SocketAddr, Arc<LiveTurns>) {
     let live = Arc::new(LiveTurns::default());
     let state = GatewayState::try_new(
         pool.clone(),
@@ -91,6 +91,10 @@ async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing,
     )
     .unwrap()
     .with_capabilities(fake);
+    let state = match deadline {
+        Some(d) => state.with_mcp_deadline(d),
+        None => state,
+    };
     state.set_activity(hub);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -129,6 +133,10 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
 }
 
 async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) -> W {
+    world_with_deadline(None, guards, fake, grant_callee).await
+}
+
+async fn world_with_deadline(deadline: Option<Duration>, guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     common::insert_channel(&pool, CHAN).await;
     let user = common::insert_user(&pool, "u").await.0;
@@ -189,7 +197,7 @@ async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) ->
         detail_allowed: true,
         members_allowed: false,
     });
-    let (addr, live) = start_gateway(&pool, fake.clone(), &ring, hub.clone()).await;
+    let (addr, live) = start_gateway(&pool, fake.clone(), &ring, hub.clone(), deadline).await;
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&claims(user, DelegationMode::Turn));
@@ -511,7 +519,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, deny()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default())).await;
+    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -601,7 +609,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, ask()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default())).await;
+    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -795,6 +803,21 @@ async fn nested_refusals_finish_with_their_refused_by() {
         assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
         assert_eq!((ev[1].1["ok"].clone(), ev[1].1["refused_by"].as_str()), (json!(false), Some(by)), "{ev:?}");
     }
+}
+
+/// A handler future dropped mid-call (the request deadline) still closes the started row: one finish, with `via`, code `cancelled`.
+#[tokio::test]
+async fn a_dropped_nested_call_finishes_once_with_via_and_cancelled() {
+    let w = world_with_deadline(Some(Duration::from_millis(300)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
+    give_quota(&w).await;
+    let (_, ev) = tool_events(&w, async {
+        let _ = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await;
+    assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+    let f = &ev[1].1;
+    assert_eq!((f["ok"].clone(), f["code"].as_str(), f["via"].as_str(), f["call_id"].clone()), (json!(false), Some("cancelled"), Some("capability:summarise"), ev[0].1["call_id"].clone()), "{f}");
 }
 
 #[tokio::test]

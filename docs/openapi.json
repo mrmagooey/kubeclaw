@@ -379,6 +379,7 @@
                 "type": "string"
               },
               "via": {
+                "description": "The capability that made a nested gateway call. Absent on model-initiated calls; calls under a service-mode delegation, or a task-mode delegation without a turn id, publish no activity events.",
                 "type": "string"
               }
             },
@@ -415,6 +416,7 @@
               "code": {
                 "oneOf": [
                   {
+                    "description": "Open-ended: a failure code for a model-initiated tool call; the gateway outcome (`callee_error`, `cancelled`, `guard_refused`, `approval_required`, or a gateway reason code) for a nested call.",
                     "type": "string"
                   },
                   {
@@ -474,6 +476,7 @@
                 "type": "string"
               },
               "via": {
+                "description": "As on `tool.started`.",
                 "type": "string"
               }
             },
@@ -5057,6 +5060,7 @@
                 "$ref": "#/components/schemas/UserRef"
               },
               "via": {
+                "description": "The capability that made a nested gateway call. Absent on model-initiated calls; calls under a service-mode delegation, or a task-mode delegation without a turn id, publish no activity events.",
                 "type": "string"
               }
             },
@@ -5093,6 +5097,7 @@
               "code": {
                 "oneOf": [
                   {
+                    "description": "Open-ended: a failure code for a model-initiated tool call; the gateway outcome (`callee_error`, `cancelled`, `guard_refused`, `approval_required`, or a gateway reason code) for a nested call.",
                     "type": "string"
                   },
                   {
@@ -5155,6 +5160,7 @@
                 "$ref": "#/components/schemas/UserRef"
               },
               "via": {
+                "description": "As on `tool.started`.",
                 "type": "string"
               }
             },

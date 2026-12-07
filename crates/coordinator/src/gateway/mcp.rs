@@ -514,6 +514,11 @@ const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
 const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
 /// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 8).
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
+/// The `code` of a nested call's `tool.finished` (open-ended: model-call codes are FailureCodes, these are gateway outcomes).
+const CODE_CALLEE_ERROR: &str = "callee_error";
+const CODE_CANCELLED: &str = "cancelled";
+const CODE_GUARD_REFUSED: &str = "guard_refused";
+const CODE_APPROVAL_REQUIRED: &str = "approval_required";
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
 enum Early {
@@ -588,7 +593,7 @@ async fn tools_call_steps(
     out
 }
 
-/// Steps 11-13 after the charge: the static gate, the guards, the dial.
+/// After the charge: step 12 (static half) the static gate, then step 11 the guards, then step 13 the dial.
 async fn after_charge(
     state: &Arc<GatewayState>,
     claims: &DelegationClaims,
@@ -622,6 +627,7 @@ struct NestedActivity {
     call_id: String,
     tool: String,
     via: String,
+    done: bool,
 }
 
 impl NestedActivity {
@@ -634,6 +640,7 @@ impl NestedActivity {
             call_id: format!("gw-{}", uuid::Uuid::new_v4()),
             tool: crate::turn::failure::sanitize_tool_name(&plan.name),
             via: claims.via.clone(),
+            done: false,
         };
         let body = EventBody::ToolStarted {
             call_id: a.call_id.clone(),
@@ -646,30 +653,45 @@ impl NestedActivity {
         Some(a)
     }
 
+    fn publish_finished(&mut self, ok: bool, code: Option<&str>, refused_by: Option<RefusedBy>, text: &str) {
+        self.done = true;
+        let body = EventBody::ToolFinished {
+            call_id: self.call_id.clone(),
+            call_index: None,
+            tool: self.tool.clone(),
+            ok,
+            code: code.map(str::to_string),
+            refused_by,
+            filtered: crate::output_rules::Filtered::None,
+            via: Some(self.via.clone()),
+            detail: Some(ToolFinishedDetail::new(text)),
+        };
+        self.hub.publish(&self.turn_id, self.run_id, body);
+    }
+
     /// One `tool.finished` for every exit after the charge.
-    fn finished(self, out: &Result<Value, Early>) {
+    fn finished(mut self, out: &Result<Value, Early>) {
         let (ok, code, refused_by, text) = match out {
-            Ok(v) if v["isError"] == true => (false, Some("callee_error"), None, result_text(v)),
+            Ok(v) if v["isError"] == true => (false, Some(CODE_CALLEE_ERROR), None, result_text(v)),
             Ok(v) => (true, None, None, result_text(v)),
-            Err(Early::Result(v)) => (false, Some("callee_error"), None, result_text(v)),
+            Err(Early::Result(v)) => (false, Some(CODE_CALLEE_ERROR), None, result_text(v)),
             Err(Early::Tagged { value, code, by }) => (false, Some(*code), *by, result_text(value)),
+            // A typed gateway refusal has no result text; only `ApprovalRequired` (the static gate) is an approval refusal.
             Err(Early::Reason(r)) => {
                 let by = matches!(r, Reason::ApprovalRequired).then_some(RefusedBy::Approval);
                 (false, Some(r.code()), by, String::new())
             }
         };
-        let body = EventBody::ToolFinished {
-            call_id: self.call_id,
-            call_index: None,
-            tool: self.tool,
-            ok,
-            code: code.map(str::to_string),
-            refused_by,
-            filtered: crate::output_rules::Filtered::None,
-            via: Some(self.via),
-            detail: Some(ToolFinishedDetail::new(&text)),
-        };
-        self.hub.publish(&self.turn_id, self.run_id, body);
+        self.publish_finished(ok, code, refused_by, &text);
+    }
+}
+
+/// A handler future dropped mid-call (the request deadline, a client disconnect) still closes its `tool.started`.
+impl Drop for NestedActivity {
+    fn drop(&mut self) {
+        if !self.done {
+            self.publish_finished(false, Some(CODE_CANCELLED), None, "");
+        }
     }
 }
 
@@ -845,7 +867,7 @@ async fn guard_phase(
             guard_note = Some(by);
         }
         ToolCallVerdict::Refused(text) => {
-            return Err(Early::Tagged { value: is_error_result(&text), code: "guard_refused", by: Some(RefusedBy::Guard) })
+            return Err(Early::Tagged { value: is_error_result(&text), code: CODE_GUARD_REFUSED, by: Some(RefusedBy::Guard) })
         }
     }
     // A guard asked for the user's approval and no human is present: refuse, audited like the static gate. The guard's own
@@ -868,7 +890,7 @@ async fn guard_phase(
             tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
         }
         let value = is_error_result(&workload_ask_refusal(&first.capability));
-        return Err(Early::Tagged { value, code: "approval_required", by: Some(RefusedBy::Approval) });
+        return Err(Early::Tagged { value, code: CODE_APPROVAL_REQUIRED, by: Some(RefusedBy::Approval) });
     }
     Ok(guard_note)
 }
@@ -964,7 +986,7 @@ async fn dial_call(
     };
     // Step 13: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
     let Some(called) = dial_until_end(state, claims, dial).await else {
-        return Err(tool_exit(state, claims, principal, &plan, "cancelled", TEXT_CALL_CANCELLED, started).await);
+        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CALL_CANCELLED, started).await);
     };
     record_dial(state, y, epoch, &called, dial_started); // spec 9.1 site 5 + the tool-call metric
     Ok(match called {
