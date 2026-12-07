@@ -24,7 +24,7 @@ const USER_PW: &str = "discovery-user-password-1";
 const SEED_INSTANCE: &str = "discovery-seed";
 const API_INSTANCE: &str = "kubeclaw-api";
 const ROLE: &str = "discovery-api-caller";
-const PROFILE: &str = "discovery-profile";
+const PROFILE: &str = "discovery_profile";
 const GATED: &str = "discovery_gated";
 const UNGRANTED: &str = "discovery_ungranted";
 /// Granted to the user, but not in the API channel's ceiling.
