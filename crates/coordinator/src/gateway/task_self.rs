@@ -50,7 +50,12 @@ impl IntoResponse for SelfRefusal {
         match self {
             SelfRefusal::Reason(r) => r.into_response(),
             SelfRefusal::Empty404 => StatusCode::NOT_FOUND.into_response(),
-            SelfRefusal::Json(status, body) => (status, Json(body)).into_response(),
+            SelfRefusal::Json(status, body) => {
+                let outcome = if body["code"] == "already_finished" { "already_finished" } else { super::metrics::outcome_for_status(status.as_u16()) };
+                let mut resp = (status, Json(body)).into_response();
+                resp.extensions_mut().insert(super::metrics::GatewayOutcome(outcome));
+                resp
+            }
         }
     }
 }

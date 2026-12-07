@@ -8,7 +8,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 
 ### Added
 
-- Coordinator: workload gateway metrics `kubeclaw_gateway_requests_total{route,outcome}`, `kubeclaw_gateway_request_seconds{route}`, `kubeclaw_gateway_in_flight{pool}`, `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}` (see `docs/INSTALL.md`, Metrics).
+- Coordinator: workload gateway metrics `kubeclaw_gateway_requests_total{route,outcome}`, `kubeclaw_gateway_request_seconds{route}`, `kubeclaw_gateway_in_flight{pool}`, `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}` (see `docs/INSTALL.md`, Metrics). Request outcome and latency reflect the response head; `client_closed` counts requests dropped before one.
 
 ## [0.1.0] - unreleased
 

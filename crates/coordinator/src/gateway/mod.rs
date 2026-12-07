@@ -1320,13 +1320,30 @@ mod tests {
             assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
             assert!(series(route, outcome) >= before + 1.0, "{route}: one {outcome} outcome");
         }
-        // The exchange route (no bearer token) and the unmatched paths.
+        // The exchange route has no bearer token: whatever it answers is recorded once under its own label.
+        let total = |route: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_request_seconds_count{{route=\"{route}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let before = total("exchange");
         let req = axum::http::Request::builder().method("POST").uri("/v1/service-token").body(axum::body::Body::from("not json")).unwrap();
         let _ = app.clone().oneshot(req).await.unwrap();
+        assert!(total("exchange") >= before + 1.0, "exchange recorded");
+        // A wrong method on a routed path records method_not_allowed.
+        let before = series("mcp", "method_not_allowed");
+        let req = axum::http::Request::builder().method("GET").uri("/mcp").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 405);
+        assert!(series("mcp", "method_not_allowed") >= before + 1.0);
+        // An unknown path (and /healthz) is not a route: the family rendering gains no such label.
+        for path in ["/nope", "/healthz"] {
+            let req = axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+            let _ = app.clone().oneshot(req).await.unwrap();
+        }
         let mut t = String::new();
         metrics::render(&mut t);
-        assert!(t.contains("route=\"exchange\""), "exchange route recorded: {t}");
-        assert!(!t.contains("route=\"healthz\""), "{t}");
+        assert!(!t.contains("route=\"nope\"") && !t.contains("route=\"healthz\"") && !t.contains("route=\"\""), "{t}");
     }
 
     #[tokio::test]

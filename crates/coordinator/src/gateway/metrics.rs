@@ -8,9 +8,10 @@
 //!   one observation per `/mcp tools/call` exit (`record_tool_call`).
 //!
 //! `outcome` is a `Reason::code()` or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
-//! `tool_unknown`, `tool_unverified`, `invalid_arguments`.
+//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, plus `client_closed` (request dropped before its response head).
+//! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
 
-use kubeclaw_metrics::{CounterVec, GaugeVec, HistogramVec};
+use kubeclaw_metrics::{CounterVec, GaugeHandle, GaugeVec, HistogramVec};
 use std::time::Duration;
 
 /// Same shape as `kubeclaw_turn_seconds`, starting lower: a gateway request is usually much shorter than a turn.
@@ -37,18 +38,18 @@ pub struct GatewayOutcome(pub &'static str);
 
 static REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_requests_total",
-    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, or the refusal's wire code).",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
     &["route", "outcome"],
 );
 static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
     "kubeclaw_gateway_request_seconds",
-    "Duration of a workload gateway request in seconds, from the request reaching the router to its response being produced, by route; a streamed body is not included.",
+    "Duration of a workload gateway request in seconds, from the request reaching the router to its response head, by route; a streamed body's duration is not included, so this reflects the response head only.",
     &["route"],
     BUCKETS,
 );
 static IN_FLIGHT: GaugeVec = GaugeVec::new(
     "kubeclaw_gateway_in_flight",
-    "Workload gateway requests currently holding an in-flight permit, by permit pool (all).",
+    "Workload gateway requests currently holding an in-flight permit, by permit pool (all); a streamed response holds it for the stream's lifetime.",
     &["pool"],
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
@@ -95,20 +96,33 @@ impl InFlight {
     }
 
     fn enter_into(gauge: &'static GaugeVec, pool: &'static str) -> InFlightGuard {
-        gauge.with(&[pool]).inc();
-        InFlightGuard { gauge, pool }
+        let handle = gauge.with(&[pool]);
+        handle.inc();
+        InFlightGuard(handle)
     }
 }
 
 #[derive(Debug)]
-pub struct InFlightGuard {
-    gauge: &'static GaugeVec,
-    pool: &'static str,
-}
+pub struct InFlightGuard(GaugeHandle);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.gauge.with(&[self.pool]).dec();
+        self.0.dec();
+    }
+}
+
+/// Records `client_closed` when dropped armed: the request future was dropped before a response head.
+struct ClosedGuard {
+    route: &'static str,
+    started: std::time::Instant,
+    armed: bool,
+}
+
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            record_request(self.route, "client_closed", self.started.elapsed());
+        }
     }
 }
 
@@ -153,13 +167,18 @@ pub async fn middleware(
     let Some(route) = route_label(req.uri().path()) else {
         return next.run(req).await;
     };
-    let started = std::time::Instant::now();
+    let mut closed = ClosedGuard {
+        route,
+        started: std::time::Instant::now(),
+        armed: true,
+    };
     let resp = next.run(req).await;
+    closed.armed = false;
     let outcome = resp
         .extensions()
         .get::<GatewayOutcome>()
         .map_or_else(|| outcome_for_status(resp.status().as_u16()), |o| o.0);
-    record_request(route, outcome, started.elapsed());
+    record_request(route, outcome, closed.started.elapsed());
     resp
 }
 
@@ -294,6 +313,31 @@ mod tests {
         assert_eq!(read(), 1.0);
         drop(b);
         assert_eq!(read(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_before_its_head_records_client_closed() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(std::future::pending::<&'static str>),
+            )
+            .layer(axum::middleware::from_fn(middleware));
+        let read = || {
+            value(
+                &rendered(),
+                "kubeclaw_gateway_requests_total{route=\"mcp\",outcome=\"client_closed\"}",
+            )
+        };
+        let before = read();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(50), app.oneshot(req)).await;
+        assert!(read() >= before + 1.0);
     }
 
     #[test]
