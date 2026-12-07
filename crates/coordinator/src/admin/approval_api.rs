@@ -503,3 +503,39 @@ async fn events_route(
     };
     Ok(Sse::new(sse::drive(rx, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
+
+/// The declarations of these routes (the approvals of the caller's own user).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    use super::openapi::components::APPROVAL_STATUSES;
+    const KEY: &[&str] = &["approvals_key_required"];
+    vec![
+        doc("GET", "/v1/approvals", "The caller's approvals, newest first (a session or an approvals key).", "approvals")
+            .query("status", enum_of(APPROVAL_STATUSES), "Only approvals in this state.")
+            .paged()
+            .ok(200, page(r("Approval")))
+            .errors(KEY),
+        doc("GET", "/v1/approvals/:id", "One approval; a pending one shows its arguments to its owner.", "approvals")
+            .ok(200, r("ApprovalDetail"))
+            .errors(KEY),
+        doc("POST", "/v1/approvals/:id/decision", "Approve or deny a pending approval (the digest of its arguments must match).", "approvals")
+            .body(obj(vec![("decision", enum_of(&["approve", "deny"])), ("arguments_sha256", string())]))
+            .ok(200, r("Approval"))
+            .ok(202, r("Approval"))
+            .errors(&["approvals_key_required", "invalid_decision", "arguments_mismatch", "not_pending"]),
+    ]
+}
+
+/// The stream of the caller's approvals (`GET /v1/approval-events`).
+pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![doc("GET", "/v1/approval-events", "Server-sent events of the caller's approvals.", "approvals")
+        .header("Last-Event-ID", string(), "Resume after this event id.")
+        .sse(
+            obj(vec![("items", array(r("Approval")))]),
+            vec![("approval.created", r("Approval")), ("approval.resolved", r("Approval"))],
+        )
+        .errors(&["approvals_key_required", "too_many_streams"])]
+}

@@ -145,3 +145,23 @@ async fn profiles(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Resp
 fn to_value(page: Page<Value>) -> Value {
     json!({"items": page.items, "next_cursor": page.next_cursor})
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const GATES: &[&str] = &["agent_run_api_disabled", "agent_run_api_unavailable"];
+    let tool = obj(vec![("name", string()), ("description", string()), ("args_json_schema", any()), ("requires_approval", boolean())]);
+    let profile = obj(vec![("name", string()), ("description", string()), ("default_deadline_secs", integer()), ("tools", array(string()))]);
+    vec![
+        doc("GET", "/v1/tools", "The tools the caller may call through `/v1/tool-calls` now.", "discovery")
+            .query("name", string(), "Only the tool of this exact name.")
+            .paged()
+            .ok(200, page(tool))
+            .errors(GATES),
+        doc("GET", "/v1/agent-profiles", "The agent profiles the caller may start through `/v1/agent-runs` now.", "discovery")
+            .paged()
+            .ok(200, page(profile))
+            .errors(GATES),
+    ]
+}

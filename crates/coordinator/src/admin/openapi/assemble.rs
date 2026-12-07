@@ -1,0 +1,154 @@
+//! Assembles the OpenAPI 3.1 document from the route table, the declarations and the component schemas.
+
+use serde_json::{json, Map, Value};
+
+use super::{codes_for, components, declared, openapi_path, Param, Resp, RouteDoc};
+use crate::admin::access::Access;
+use crate::admin::{codes, route_table};
+
+const DESCRIPTION: &str = "The HTTP API of the KubeClaw coordinator's admin listener. Compatibility: within `/v1`, fields and enum values may be added \
+but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; a removal needs one release of deprecation, \
+listed under \"API\" in the CHANGELOG. `/admin` may change between minor versions (`x-kubeclaw-stability` says which applies to an operation). \
+See docs/ADMIN-API.md for the prose reference.";
+
+fn access_label(a: &Access) -> String {
+    match a {
+        Access::Public => "public".to_string(),
+        Access::Authenticated { .. } => "authenticated".to_string(),
+        Access::Grant { resource, verb } => format!("{} {}", crate::admin::escalation::verb_str(*verb), resource),
+    }
+}
+
+fn param_json(p: &Param, location: &str) -> Value {
+    json!({ "name": p.name, "in": location, "required": p.required, "description": p.doc, "schema": p.schema })
+}
+
+fn path_params(template: &str) -> Vec<Value> {
+    template
+        .split('/')
+        .filter_map(|s| s.strip_prefix(':'))
+        .map(|n| json!({ "name": n, "in": "path", "required": true, "schema": { "type": "string" } }))
+        .collect()
+}
+
+fn error_responses(d: &RouteDoc) -> Map<String, Value> {
+    let mut by_status: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
+    for code in codes_for(d, super::is_public(d)) {
+        if let Some(spec) = codes::CODES.iter().find(|c| c.code == code) {
+            by_status.entry(spec.status).or_default().push(format!("`{}`: {}", spec.code, spec.meaning));
+        }
+    }
+    by_status
+        .into_iter()
+        .map(|(status, lines)| {
+            (
+                status.to_string(),
+                json!({
+                    "description": lines.join("\n"),
+                    "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+                }),
+            )
+        })
+        .collect()
+}
+
+fn find_access(d: &RouteDoc) -> Option<Access> {
+    if d.probe {
+        return Some(Access::Public);
+    }
+    route_table().into_iter().find(|s| s.method.as_str() == d.method && s.path == d.path).map(|s| s.access)
+}
+
+fn success_responses(d: &RouteDoc) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (status, resp) in &d.responses {
+        let v = match resp {
+            Resp::Json(s) => json!({ "description": "Success.", "content": { "application/json": { "schema": s } } }),
+            Resp::NoContent => json!({ "description": "Success, no body." }),
+            Resp::Text(t) => json!({ "description": format!("Plain text `{t}`."), "content": { "text/plain": { "schema": { "const": t } } } }),
+            Resp::Events => json!({
+                "description": "A server-sent-events stream (convention 10); the frames are listed under `x-kubeclaw-events`.",
+                "content": { "text/event-stream": { "schema": { "type": "string" } } }
+            }),
+        };
+        out.insert(status.to_string(), v);
+    }
+    out
+}
+
+fn operation(d: &RouteDoc) -> Value {
+    let access = find_access(d);
+    let mut parameters = path_params(d.path);
+    parameters.extend(d.query.iter().map(|p| param_json(p, "query")));
+    parameters.extend(d.headers.iter().map(|p| param_json(p, "header")));
+    let mut responses = success_responses(d);
+    responses.extend(error_responses(d));
+    let mut op = json!({
+        "operationId": format!("{}_{}", d.method.to_lowercase(), openapi_path(d.path).trim_matches('/').replace(['/', '{', '}', '-'], "_")),
+        "summary": d.summary,
+        "tags": [d.tag],
+        "parameters": parameters,
+        "responses": responses,
+        "x-kubeclaw-access": access.as_ref().map_or_else(|| "public".to_string(), access_label),
+        "x-kubeclaw-stability": d.stability(),
+    });
+    if let Some(Access::Authenticated { handler_enforced: Some(rule) }) = access {
+        op["x-kubeclaw-handler-rule"] = json!(rule);
+    }
+    if !matches!(access, Some(Access::Public)) {
+        op["security"] = json!([{ "bearer": [] }]);
+    }
+    if let Some(body) = &d.body {
+        op["requestBody"] = json!({ "required": true, "content": { "application/json": { "schema": body } } });
+    }
+    if !d.events.is_empty() {
+        let events: Map<String, Value> = d.events.iter().map(|(n, s)| (n.to_string(), s.clone())).collect();
+        op["x-kubeclaw-events"] = Value::Object(events);
+    }
+    op
+}
+
+fn stub(spec: &crate::admin::RouteSpec) -> Value {
+    json!({
+        "summary": "Schema pending.",
+        "responses": {},
+        "x-kubeclaw-access": access_label(&spec.access),
+        "x-kubeclaw-stability": if spec.path.starts_with("/v1/") { "stable" } else { "may-change" },
+        "x-kubeclaw-schema": "pending",
+    })
+}
+
+pub(super) fn build() -> Value {
+    let mut paths: Map<String, Value> = Map::new();
+    let mut put = |path: &str, method: &str, op: Value| {
+        let item = paths.entry(openapi_path(path)).or_insert_with(|| json!({}));
+        item.as_object_mut().expect("a path item is an object").insert(method.to_lowercase(), op);
+    };
+    let docs = declared();
+    for spec in route_table() {
+        match docs.iter().find(|d| d.method == spec.method.as_str() && d.path == spec.path) {
+            Some(d) => put(d.path, d.method, operation(d)),
+            None => put(spec.path, spec.method.as_str(), stub(&spec)),
+        }
+    }
+    for d in docs.iter().filter(|d| d.probe) {
+        put(d.path, d.method, operation(d));
+    }
+    let mut tags: Vec<&str> = docs.iter().map(|d| d.tag).collect();
+    tags.sort_unstable();
+    tags.dedup();
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "KubeClaw admin API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": DESCRIPTION,
+        },
+        "tags": tags.iter().map(|t| json!({ "name": t })).collect::<Vec<_>>(),
+        "paths": Value::Object(paths),
+        "components": {
+            "schemas": Value::Object(components::schemas()),
+            "securitySchemes": components::security_schemes(),
+        },
+    })
+}

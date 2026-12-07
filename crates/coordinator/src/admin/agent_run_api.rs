@@ -855,6 +855,69 @@ pub(crate) async fn delete(
     }
 }
 
+/// The error codes of a start (a run or a direct tool call).
+pub(crate) const START_ERRORS: &[&str] = &[
+    "agent_run_api_disabled",
+    "agent_run_api_unavailable",
+    "invalid_idempotency_key",
+    "api_not_permitted",
+    "idempotency_key_used",
+    "agent_not_available",
+    "tool_not_available",
+    "too_many_runs",
+    "quota_exceeded",
+    "capacity_reached",
+    "request_in_progress",
+    "start_busy",
+    "invalid_profile",
+    "invalid_task",
+    "invalid_tool",
+    "invalid_arguments",
+    "invalid_deadline_secs",
+    "invalid_approvals",
+    "invalid_attachments",
+];
+
+/// The `Idempotency-Key` header of a start.
+pub(crate) fn idempotency_header() -> (&'static str, serde_json::Value, &'static str) {
+    ("Idempotency-Key", super::openapi::schema::string(), "1 to 128 visible ASCII characters: a repeat of the same start answers the existing run (200).")
+}
+
+/// The declarations of the agent-run routes; the tool-call routes are declared in `tool_call_api` with the same shape.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let key = idempotency_header();
+    let start = obj_opt(
+        vec![("profile", string()), ("task", string())],
+        vec![("deadline_secs", integer()), ("approvals", boolean())],
+    );
+    vec![
+        doc("POST", "/v1/agent-runs", "Start a background agent run (202; 200 for a replay of the same Idempotency-Key).", "agent-runs")
+            .header(key.0, key.1, key.2)
+            .body(start)
+            .ok(202, r("AgentRun"))
+            .ok(200, r("AgentRun"))
+            .errors(START_ERRORS),
+        doc("GET", "/v1/agent-runs", "The caller's agent runs, newest first.", "agent-runs")
+            .query("status", r("RunStatus"), "Only runs in this status.")
+            .query("profile", string(), "Only runs of this profile.")
+            .paged()
+            .ok(200, page(r("AgentRunItem")))
+            .errors(&["invalid_profile"]),
+        doc("GET", "/v1/agent-runs/:id", "One agent run; `wait` long-polls up to that many seconds for it to end.", "agent-runs")
+            .query("wait", int_range(0, 25), "Seconds to wait for the run to end (0 to 25).")
+            .ok(200, r("AgentRun"))
+            .errors(&["too_many_waiters"]),
+        doc("POST", "/v1/agent-runs/:id/cancel", "Cancel a run (202 when it was running; 200 when it had already ended).", "agent-runs")
+            .ok(202, r("AgentRun"))
+            .ok(200, r("AgentRun")),
+        doc("DELETE", "/v1/agent-runs/:id", "Delete an ended run (repeating it is 204).", "agent-runs")
+            .no_content(204)
+            .errors(&["run_not_terminal"]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

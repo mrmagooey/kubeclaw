@@ -30,6 +30,7 @@ use crate::channel::registry::ConnectionRegistry;
 pub mod access;
 pub mod codes;
 pub(crate) mod envelope;
+pub mod openapi;
 pub use access::RouteSpec;
 mod access_grant_routes;
 pub mod activity_api;
@@ -632,7 +633,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
     let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
     // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
     let streams = stream_routes().finish().0.route_layer(layer()).with_state(state.clone());
-    router_routes()
+    let app = router_routes()
         .finish()
         .0
         .route_layer(layer())
@@ -644,7 +645,11 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .merge(streams)
         .merge(crate::net::healthz_router(health))
         // The net under every handler: no non-2xx answer leaves the listener without the JSON envelope (`envelope.rs`).
-        .layer(axum::middleware::from_fn(envelope::seal))
+        .layer(axum::middleware::from_fn(envelope::seal));
+    // Tests and the `test-hooks` feature only: every exchange is validated against the route's OpenAPI declaration (`openapi/check.rs`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    let app = app.layer(axum::middleware::from_fn(openapi::check::layer));
+    app
 }
 
 /// Any valid credential and nothing else (`DELETE`/`GET /v1/session`, `GET /v1/audit`).
@@ -654,6 +659,7 @@ const AUTHED: Access = Access::Authenticated { handler_enforced: None };
 fn router_routes() -> AdminRoutes {
     AdminRoutes::new()
         .merge(session_routes::routes())
+        .merge(openapi::routes())
         .get("/admin/users", list_users, Access::read("admin:users"))
         .post("/admin/users", user_routes::create_user_route, Access::admin("admin:users"))
         .get("/admin/users/:username", user_routes::get_user_route, Access::read("admin:users"))

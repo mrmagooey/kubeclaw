@@ -26,6 +26,7 @@ use super::delegated_audit::{check_verdict, instant};
 use super::error::AdminError;
 use super::escalation::verb_str;
 use super::pagination::{exactly, invalid_cursor, Page};
+use super::openapi;
 use super::strict::{strict_page, NoBody, NoParams, StrictJson, StrictPage, StrictQuery};
 use super::{bearer_token, timefmt, AdminState, Credential, AUTHED};
 use crate::auth::{Credentials, Principal};
@@ -45,6 +46,37 @@ pub(crate) fn routes() -> AdminRoutes {
         .get("/v1/session", describe_route, AUTHED)
         .post("/v1/password", password_route, SESSION_ONLY)
         .get("/v1/audit", own_audit_route, AUTHED)
+}
+
+/// The declarations of these routes (the worked example of `admin/openapi`: one `doc(...)` per route, next to its registration).
+pub(crate) fn api() -> Vec<openapi::RouteDoc> {
+    use openapi::schema::*;
+    let login_body = one_of(vec![
+        obj(vec![("type", constant("local")), ("username", string()), ("password", string())]),
+        obj(vec![("type", constant("oidc")), ("id_token", string())]),
+    ]);
+    vec![
+        openapi::doc("POST", "/v1/session", "Log in; the response carries the bearer token and the session object.", "session")
+            .body(login_body)
+            .ok(201, obj(vec![("token", string()), ("session", nullable(r("Session")))]))
+            .errors(&["login_throttled", "admin_oidc_disabled"]),
+        openapi::doc("DELETE", "/v1/session", "Log out: revoke the bearer session token.", "session")
+            .no_content(204)
+            .errors(&["session_required"]),
+        openapi::doc("GET", "/v1/session", "Describe the caller: user, credential, expiry, permissions, features, version.", "session")
+            .ok(200, r("Session")),
+        openapi::doc("POST", "/v1/password", "Change the caller's own password; every session of the user ends.", "session")
+            .body(obj(vec![("current_password", string()), ("new_password", string())]))
+            .no_content(204)
+            .errors(&["session_required", "no_local_password", "invalid_password", "wrong_password", "login_throttled", "password_unchanged", "password_changed"]),
+        openapi::doc("GET", "/v1/audit", "The caller's own authorization audit rows, newest first.", "audit")
+            .query("verdict", enum_of(&["allow", "deny"]), "Only rows with this verdict.")
+            .query("resource", string(), "Only rows for this resource.")
+            .query("since", ts(), "Rows at or after this instant (inclusive).")
+            .query("until", ts(), "Rows before this instant (exclusive).")
+            .paged()
+            .ok(200, page(r("AuditRow"))),
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

@@ -1,0 +1,35 @@
+//! The declarations of every documented route, collected from the route modules.
+
+use std::sync::OnceLock;
+
+use super::super::{
+    activity_api, agent_run_api, api_key_routes, approval_api, delegated_activity, delegated_api, delegated_approvals, delegated_audit,
+    delegated_runs, discovery_routes, run_events, session_routes, tool_call_api,
+};
+use super::RouteDoc;
+
+pub fn declared() -> &'static [RouteDoc] {
+    static DOCS: OnceLock<Vec<RouteDoc>> = OnceLock::new();
+    DOCS.get_or_init(|| {
+        let mut docs = Vec::new();
+        docs.extend(session_routes::api());
+        docs.extend(api_key_routes::api());
+        docs.extend(delegated_api::api());
+        docs.extend(discovery_routes::api());
+        docs.extend(approval_api::api());
+        docs.extend(approval_api::stream_api());
+        docs.extend(activity_api::api());
+        docs.extend(activity_api::stream_api());
+        docs.extend(agent_run_api::api());
+        docs.extend(tool_call_api::api());
+        docs.extend(run_events::api());
+        docs.extend(delegated_activity::api());
+        docs.extend(delegated_approvals::api());
+        docs.extend(delegated_approvals::stream_api());
+        docs.extend(delegated_audit::api());
+        docs.extend(delegated_runs::api());
+        docs.extend(super::serve::api());
+        docs.push(crate::net::healthz_doc());
+        docs
+    })
+}

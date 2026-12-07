@@ -9,9 +9,12 @@ version.workspace = true
 # Off by default; the integration suites get it through the self dev-dependency below.
 test-fakes = []
 # Hooks that let tests slow a step down (`approval_row::set_test_insert_delay`); never on in a shipped binary. The self dev-dependency enables it.
-test-hooks = []
+test-hooks = ["dep:jsonschema", "dep:libc"]
 
 [dependencies]
+# Traffic validation against the OpenAPI declarations (`admin/openapi/check.rs`); present only with `test-hooks`, never in a shipped binary.
+jsonschema = { version = "0.26", default-features = false, optional = true }
+libc = { version = "0.2", optional = true }
 kubeclaw-proto = { path = "../proto" }
 # Only used by src/ids.rs, which re-exports ConversationId/ScheduleId
 # defined in Task 2's crates/store. Declared now so this manifest is not

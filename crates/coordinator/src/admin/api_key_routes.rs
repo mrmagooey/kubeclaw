@@ -467,3 +467,24 @@ pub async fn revoke_all_api_keys_route(
         })?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// The declarations of the caller's own key routes (`/v1/api-keys*`); the operator routes are declared with `/admin`.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::schema::*;
+    use super::openapi::doc;
+    const CREATE: &[&str] = &["api_key_cannot_mint", "approvals_key_self_only", "invalid_tools", "user_pending", "invalid_name", "invalid_expiry", "api_key_name_taken", "api_key_unsupported_user"];
+    const ONE: &[&str] = &["api_key_not_found", "api_key_unsupported_user"];
+    let create = obj_opt(
+        vec![("name", string())],
+        vec![("expires_in_secs", int_range(60, 315_360_000)), ("approvals", boolean()), ("tools", array(string()))],
+    );
+    vec![
+        doc("GET", "/v1/api-keys", "List the caller's own API keys.", "api-keys").paged().ok(200, page(r("ApiKey"))).errors(ONE),
+        doc("POST", "/v1/api-keys", "Create an API key for the caller (a session only; the key is shown once).", "api-keys")
+            .body(create)
+            .ok(201, r("ApiKeyCreated"))
+            .errors(CREATE),
+        doc("GET", "/v1/api-keys/:id", "One of the caller's API keys.", "api-keys").ok(200, r("ApiKey")).errors(ONE),
+        doc("DELETE", "/v1/api-keys/:id", "Revoke one of the caller's API keys.", "api-keys").no_content(204).errors(ONE),
+    ]
+}

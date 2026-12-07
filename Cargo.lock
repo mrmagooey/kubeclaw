@@ -2191,6 +2191,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jsonschema",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
