@@ -12,6 +12,10 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     for n in 445..=448 {
         assert_risk_exists(n);
     }
+    // 481-493: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps).
+    for n in 481..=493 {
+        assert_risk_exists(n);
+    }
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
