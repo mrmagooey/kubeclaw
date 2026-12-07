@@ -200,7 +200,16 @@ async fn watchers_route(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    vec![doc("GET", "/admin/users/:username/watchers", "Who can see this user: delegates by access grant and operators by role (a report).", "users")
-        .query("all", boolean(), "Include revoked, expired and inactive grants in `delegates`.")
-        .ok(200, r("Watchers"))]
+    vec![doc(
+        "GET",
+        "/admin/users/:username/watchers",
+        "Who can see this user: delegates by access grant and operators by role (a report).",
+        "users",
+    )
+    .query(
+        "all",
+        boolean(),
+        "Include revoked, expired and inactive grants in `delegates`.",
+    )
+    .ok(200, r("Watchers"))]
 }

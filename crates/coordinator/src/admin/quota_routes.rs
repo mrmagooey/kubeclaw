@@ -312,28 +312,6 @@ pub async fn delete_quota_route(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_subject_maps_the_two_kinds_and_refuses_anything_else() {
-        let u = path_subject("user", "alice".into()).unwrap();
-        assert_eq!(
-            (u.user.as_deref(), u.channel_instance.as_deref()),
-            (Some("alice"), None)
-        );
-        let c = path_subject("channel_instance", "irc-1".into()).unwrap();
-        assert_eq!(
-            (c.user.as_deref(), c.channel_instance.as_deref()),
-            (None, Some("irc-1"))
-        );
-        for bad in ["", "User", "group", "principal"] {
-            assert!(path_subject(bad, "x".into()).is_err(), "{bad:?}");
-        }
-    }
-}
-
 /// The declarations of these routes.
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
@@ -356,4 +334,26 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         doc("GET", "/admin/quota/:subject_kind/:subject/:kind", "One quota bucket.", "quota").ok(200, r("QuotaBucket")).errors(CODES),
         doc("DELETE", "/admin/quota/:subject_kind/:subject/:kind", "Delete a quota bucket (repeatable).", "quota").no_content(204).errors(CODES),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_subject_maps_the_two_kinds_and_refuses_anything_else() {
+        let u = path_subject("user", "alice".into()).unwrap();
+        assert_eq!(
+            (u.user.as_deref(), u.channel_instance.as_deref()),
+            (Some("alice"), None)
+        );
+        let c = path_subject("channel_instance", "irc-1".into()).unwrap();
+        assert_eq!(
+            (c.user.as_deref(), c.channel_instance.as_deref()),
+            (None, Some("irc-1"))
+        );
+        for bad in ["", "User", "group", "principal"] {
+            assert!(path_subject(bad, "x".into()).is_err(), "{bad:?}");
+        }
+    }
 }

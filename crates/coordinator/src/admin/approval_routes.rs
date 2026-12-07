@@ -167,6 +167,25 @@ fn deny_body(view: &ApprovalView, users: Result<UserRefs, AdminError>) -> Value 
     admin_json(view, &users)
 }
 
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let status = enum_of(super::openapi::components::APPROVAL_STATUSES);
+    vec![
+        doc("GET", "/admin/approvals", "List every user's approvals, newest first (never with arguments).", "approvals")
+            .paged()
+            .query("user", string(), "Only approvals of this user (username).")
+            .query("status", status, "Only approvals in this status.")
+            .ok(200, page(r("AdminApproval"))),
+        doc("GET", "/admin/approvals/:id", "One approval (never with arguments).", "approvals").ok(200, r("AdminApproval")),
+        doc("POST", "/admin/approvals/:id/deny", "Refuse a pending approval as an operator (200 recorded, 202 when the gate has not acknowledged yet).", "approvals")
+            .ok(200, r("AdminApproval"))
+            .ok(202, r("AdminApproval"))
+            .errors(&["not_pending", "arguments_mismatch"]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,23 +232,4 @@ mod tests {
         assert_eq!(body["user"]["username"], serde_json::Value::Null);
         assert_eq!(body["id"], v.id.to_string());
     }
-}
-
-/// The declarations of these routes.
-pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
-    use super::openapi::doc;
-    use super::openapi::schema::*;
-    let status = enum_of(super::openapi::components::APPROVAL_STATUSES);
-    vec![
-        doc("GET", "/admin/approvals", "List every user's approvals, newest first (never with arguments).", "approvals")
-            .paged()
-            .query("user", string(), "Only approvals of this user (username).")
-            .query("status", status, "Only approvals in this status.")
-            .ok(200, page(r("AdminApproval"))),
-        doc("GET", "/admin/approvals/:id", "One approval (never with arguments).", "approvals").ok(200, r("AdminApproval")),
-        doc("POST", "/admin/approvals/:id/deny", "Refuse a pending approval as an operator (200 recorded, 202 when the gate has not acknowledged yet).", "approvals")
-            .ok(200, r("AdminApproval"))
-            .ok(202, r("AdminApproval"))
-            .errors(&["not_pending", "arguments_mismatch"]),
-    ]
 }

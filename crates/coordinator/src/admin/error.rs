@@ -218,7 +218,8 @@ impl AdminError {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(names) = &self.expected_parameters {
             if let Ok(v) = axum::http::HeaderValue::from_str(&names.join(",")) {
-                resp.headers_mut().insert("x-kubeclaw-expected-parameters", v);
+                resp.headers_mut()
+                    .insert("x-kubeclaw-expected-parameters", v);
             }
         }
         resp

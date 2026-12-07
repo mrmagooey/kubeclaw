@@ -78,9 +78,18 @@ pub async fn preview_conversations_route(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    vec![doc("GET", "/admin/retention/conversations/preview", "How many conversations a retention sweep would delete now (a report; an upper bound).", "conversations")
-        .query("days", int_range(1, 3650), "Idle days to preview (default: the instance's or the deployment's policy).")
-        .query("channel_instance", string(), "Only this channel instance.")
-        .ok(200, r("RetentionPreview"))
-        .errors(&["invalid_days"])]
+    vec![doc(
+        "GET",
+        "/admin/retention/conversations/preview",
+        "How many conversations a retention sweep would delete now (a report; an upper bound).",
+        "conversations",
+    )
+    .query(
+        "days",
+        int_range(1, 3650),
+        "Idle days to preview (default: the instance's or the deployment's policy).",
+    )
+    .query("channel_instance", string(), "Only this channel instance.")
+    .ok(200, r("RetentionPreview"))
+    .errors(&["invalid_days"])]
 }

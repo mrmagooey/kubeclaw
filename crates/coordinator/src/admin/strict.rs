@@ -98,7 +98,12 @@ fn classify(msg: &str) -> Fault {
 #[cfg(any(test, feature = "test-hooks"))]
 fn with_expected(e: AdminError, msg: &str) -> AdminError {
     let tail = msg.split_once("expected").map_or("", |(_, t)| t);
-    let names = tail.split('`').skip(1).step_by(2).map(str::to_string).collect();
+    let names = tail
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect();
     e.with_expected_parameters(names)
 }
 

@@ -426,13 +426,30 @@ async fn produce(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    vec![doc("GET", "/admin/audit/authz/export", "Export authorization audit rows as NDJSON, oldest first (resume with `after_id`).", "audit")
-        .query("user", string(), "Only rows of this user (username).")
-        .query("verdict", enum_of(&["allow", "deny"]), "Only rows with this verdict.")
-        .query("resource", string(), "Only rows of exactly this resource.")
-        .query("since", r("Timestamp"), "At or after this instant (RFC 3339).")
-        .query("until", r("Timestamp"), "Before this instant (RFC 3339).")
-        .query("after_id", integer(), "Only rows with a greater id (resume with the last id received).")
-        .ok_ndjson(200, r("AuditRow"))
-        .errors(&["invalid_verdict", "invalid_after_id", "export_limit"])]
+    vec![doc(
+        "GET",
+        "/admin/audit/authz/export",
+        "Export authorization audit rows as NDJSON, oldest first (resume with `after_id`).",
+        "audit",
+    )
+    .query("user", string(), "Only rows of this user (username).")
+    .query(
+        "verdict",
+        enum_of(&["allow", "deny"]),
+        "Only rows with this verdict.",
+    )
+    .query("resource", string(), "Only rows of exactly this resource.")
+    .query(
+        "since",
+        r("Timestamp"),
+        "At or after this instant (RFC 3339).",
+    )
+    .query("until", r("Timestamp"), "Before this instant (RFC 3339).")
+    .query(
+        "after_id",
+        integer(),
+        "Only rows with a greater id (resume with the last id received).",
+    )
+    .ok_ndjson(200, r("AuditRow"))
+    .errors(&["invalid_verdict", "invalid_after_id", "export_limit"])]
 }
