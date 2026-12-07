@@ -15,16 +15,27 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// How long a FAILED listing (an error or a timeout) is remembered, so a burst against a dead callee does not re-dial once per caller.
+pub(crate) const LISTING_FAILURE_TTL: Duration = Duration::from_secs(2);
+/// How long a caller waits for another caller's listing of the same key before giving up as unverified.
+pub(crate) const LISTING_LOCK_WAIT: Duration = LIST_TOOLS_DEADLINE;
 /// How long a listing is reused.
 pub(crate) const LISTING_TTL: Duration = Duration::from_secs(10);
 /// The most listings held at once; the oldest is evicted past it.
 pub(crate) const LISTING_MAX_ENTRIES: usize = 1024;
 
-/// (capability, principal, health epoch). The principal is part of the key because the listing is taken with that principal's
+/// (capability, principal, health epoch). The key deliberately omits the endpoint and the channel context: an endpoint edit may be served a
+/// listing up to `LISTING_TTL` old, exactly as `tools/list` is stale for the duration of its own dial. The principal is part of the key because the listing is taken with that principal's
 /// identity; the epoch, so a health transition never serves a listing taken before it.
 pub(crate) type ListingKey = (String, PrincipalId, u64);
 
-type Cell = tokio::sync::Mutex<Option<(Instant, Arc<ListReport>)>>;
+/// What a cell remembers: a listing, or (briefly) that listing failed.
+enum Slot {
+    Listed(Instant, Arc<ListReport>),
+    Failed(Instant),
+}
+
+type Cell = tokio::sync::Mutex<Option<Slot>>;
 
 #[derive(Default)]
 struct Cells {
@@ -35,6 +46,8 @@ struct Cells {
 /// Single-flight, TTL-bounded, size-bounded cache of capability listings.
 pub(crate) struct ListingCache {
     ttl: Duration,
+    failure_ttl: Duration,
+    lock_wait: Duration,
     max: usize,
     cells: Mutex<Cells>,
 }
@@ -49,6 +62,8 @@ impl ListingCache {
     pub(crate) fn with_limits(ttl: Duration, max: usize) -> Self {
         ListingCache {
             ttl,
+            failure_ttl: LISTING_FAILURE_TTL,
+            lock_wait: LISTING_LOCK_WAIT,
             max,
             cells: Mutex::new(Cells::default()),
         }
@@ -78,11 +93,20 @@ impl ListingCache {
         cell
     }
 
-    /// The fresh listing of `key`, or the result of `list` (run by ONE caller; concurrent misses wait for it). A failed listing is not
-    /// cached.
+    #[cfg(test)]
+    fn with_waits(mut self, failure_ttl: Duration, lock_wait: Duration) -> Self {
+        self.failure_ttl = failure_ttl;
+        self.lock_wait = lock_wait;
+        self
+    }
+
+    /// The fresh listing of `key`, or the result of `list` (run by ONE caller; concurrent misses wait for it, at most `lock_wait`). A
+    /// FAILED listing is remembered for `failure_ttl`: callers in that window get `unavailable` at once instead of re-dialling, and so
+    /// does a caller that waited out `lock_wait`. A caller dropped mid-listing releases the key to the next waiter.
     pub(crate) async fn get_or_list<E, F, Fut>(
         &self,
         key: ListingKey,
+        unavailable: E,
         list: F,
     ) -> Result<Arc<ListReport>, E>
     where
@@ -90,15 +114,25 @@ impl ListingCache {
         Fut: Future<Output = Result<ListReport, E>>,
     {
         let cell = self.cell(&key);
-        let mut slot = cell.lock().await;
-        if let Some((at, report)) = slot.as_ref() {
-            if at.elapsed() < self.ttl {
-                return Ok(report.clone());
+        let Ok(mut slot) = tokio::time::timeout(self.lock_wait, cell.lock()).await else {
+            return Err(unavailable);
+        };
+        match slot.as_ref() {
+            Some(Slot::Listed(at, report)) if at.elapsed() < self.ttl => return Ok(report.clone()),
+            Some(Slot::Failed(at)) if at.elapsed() < self.failure_ttl => return Err(unavailable),
+            _ => {}
+        }
+        match list().await {
+            Ok(report) => {
+                let report = Arc::new(report);
+                *slot = Some(Slot::Listed(Instant::now(), report.clone()));
+                Ok(report)
+            }
+            Err(e) => {
+                *slot = Some(Slot::Failed(Instant::now()));
+                Err(e)
             }
         }
-        let report = Arc::new(list().await?);
-        *slot = Some((Instant::now(), report.clone()));
-        Ok(report)
     }
 
     #[cfg(test)]
@@ -187,10 +221,14 @@ pub(crate) async fn resolve_listed_tool(
         );
         state
             .listing_cache
-            .get_or_list(key, || list_once(state, claims, capability, cap))
+            .get_or_list(key, ResolveFailure::Unverified, || {
+                list_once(state, claims, capability, cap)
+            })
             .await?
     };
     let complete = report.complete;
+    // The whole listing goes through the admission rule: it drops duplicate and invalid names across the list, so the one tool cannot be
+    // judged alone.
     let admitted = admit_capability_tools(capability, cap.tools.as_ref(), report.tools.clone());
     match admitted.kept.into_iter().find(|(_, t)| t.name == raw) {
         Some((_, tool)) => Ok(tool),
@@ -231,7 +269,7 @@ mod tests {
     }
     async fn count_list(cache: &ListingCache, k: ListingKey, n: &AtomicUsize) {
         cache
-            .get_or_list(k, || async {
+            .get_or_list(k, (), || async {
                 n.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, ()>(report())
             })
@@ -272,16 +310,114 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 4, "control: the same key hits");
     }
 
+    async fn failing_list(
+        cache: &ListingCache,
+        n: &AtomicUsize,
+        take: Duration,
+    ) -> Result<Arc<ListReport>, &'static str> {
+        cache
+            .get_or_list(key("mail", 1, 0), "unavailable", || async {
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(take).await;
+                Err::<ListReport, _>("down")
+            })
+            .await
+    }
+
     #[tokio::test]
-    async fn a_failed_listing_is_not_cached() {
+    async fn a_failure_is_served_from_the_negative_cache_and_re_dialled_after_it() {
+        let cache =
+            ListingCache::default().with_waits(Duration::from_millis(200), Duration::from_secs(4));
+        let n = AtomicUsize::new(0);
+        assert_eq!(
+            failing_list(&cache, &n, Duration::ZERO).await.unwrap_err(),
+            "down"
+        );
+        assert_eq!(
+            failing_list(&cache, &n, Duration::ZERO).await.unwrap_err(),
+            "unavailable"
+        );
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            1,
+            "the second caller did not dial"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            failing_list(&cache, &n, Duration::ZERO).await.unwrap_err(),
+            "down"
+        );
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            2,
+            "after the failure TTL it dials again"
+        );
+        // a failure of one key never poisons another
+        let ok = AtomicUsize::new(0);
+        count_list(&cache, key("other", 1, 0), &ok).await;
+        assert_eq!(ok.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_burst_against_a_failing_callee_dials_once_and_finishes_at_once() {
+        let cache =
+            ListingCache::default().with_waits(Duration::from_secs(2), Duration::from_secs(4));
+        let n = AtomicUsize::new(0);
+        let started = Instant::now();
+        let results = futures::future::join_all(
+            (0..30).map(|_| failing_list(&cache, &n, Duration::from_millis(300))),
+        )
+        .await;
+        assert!(results.iter().all(|r| r.is_err()));
+        assert_eq!(n.load(Ordering::SeqCst), 1, "30 callers, one dial");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiter_gives_up_after_the_lock_wait() {
+        let cache =
+            ListingCache::default().with_waits(Duration::from_secs(2), Duration::from_millis(80));
+        let slow = cache.get_or_list(key("mail", 1, 0), "unavailable", || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok::<_, &str>(report())
+        });
+        let started = Instant::now();
+        let waiter = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cache
+                .get_or_list(key("mail", 1, 0), "unavailable", || async {
+                    Ok::<_, &str>(report())
+                })
+                .await
+        };
+        let (leader, waited) = tokio::join!(slow, waiter);
+        assert!(leader.is_ok());
+        assert_eq!(waited.unwrap_err(), "unavailable");
+        assert!(started.elapsed() < Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_leader_releases_its_waiters() {
         let cache = ListingCache::default();
         let n = AtomicUsize::new(0);
-        let failed = cache
-            .get_or_list(key("mail", 1, 0), || async { Err::<ListReport, _>("down") })
-            .await;
-        assert!(failed.is_err());
-        count_list(&cache, key("mail", 1, 0), &n).await;
-        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let leader = cache.get_or_list(key("mail", 1, 0), (), || async {
+            std::future::pending::<()>().await;
+            Ok::<_, ()>(report())
+        });
+        let waiter = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            count_list(&cache, key("mail", 1, 0), &n).await;
+        };
+        // the leader is dropped mid-listing when the timeout fires; the waiter queued behind it then lists itself
+        let (_, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(100), leader),
+            waiter
+        );
+        assert_eq!(n.load(Ordering::SeqCst), 1, "the waiter became the leader");
     }
 
     #[tokio::test]
@@ -290,7 +426,7 @@ mod tests {
         let n = AtomicUsize::new(0);
         let one = || async {
             cache
-                .get_or_list(key("mail", 1, 0), || async {
+                .get_or_list(key("mail", 1, 0), (), || async {
                     n.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     Ok::<_, ()>(report())

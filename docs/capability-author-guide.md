@@ -354,25 +354,31 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   it is not charged against quota or the nested budget. `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
-- Each `tools/call` is checked, in this order: the session (token, depth, turn
-  or task still live); your live `uses`; the name (a reserved `kubeclaw/` hook
+- Each `tools/call` is checked, in this order: the session (token, depth, and
+  the turn or task still live: an ended turn is refused before anything is
+  listed or dialled); your live `uses`; the name (a reserved `kubeclaw/` hook
   name and a tool outside the callee's `allow` list are refused); your `uses`,
   the callee being registered, and the user's grants (and the channel ceiling in
   turn mode); then the callee's tool definition is fetched and your `arguments`
   are checked against its `inputSchema`; only then are the turn's nested-call
   budget (shared with `/v1/messages`) and the `tool_invocation` quota of the
-  charged principal spent; then the `on_tool_call` guards run (a rewrite is
-  checked against the schema again); then a tool the callee gates behind
-  `approval_tools` is refused; then the callee is dialled. A refusal before the
-  spend costs no quota and no nested budget; a guard denial, a rewrite that
-  breaks the schema and an `approval_tools` refusal come after it and have
-  cost both.
+  charged principal spent; then a tool the callee gates behind `approval_tools`
+  is refused (no `on_tool_call` guard sees it: a workload cannot be prompted);
+  then the `on_tool_call` guards run (a rewrite is checked against the schema
+  again; a guard that asks for approval is refused); then the callee is dialled.
+  A refusal before the spend costs no quota and no nested budget; the
+  `approval_tools` refusal, a guard denial or ask and a rewrite that breaks the
+  schema come after it and have cost both. A guard denial is returned as an
+  `isError` result naming the guard, and the guard runner writes its own audit
+  row. One case still lists before the charge refuses: a live turn whose nested
+  budget is already used up (accepted: the listing is cached for 10 seconds).
 - The tool definition is fetched with one listing of the callee per call
   (with the identity `tools/list` would use), kept for 10 seconds per
   (callee, user, health state) and shared by concurrent calls, so a burst of
   calls to one callee costs one listing. A tool you pin in `tools.pins` is
   always listed fresh. A listing that fails, times out (4 s) or is cut short
-  never reads as "unknown tool".
+  never reads as "unknown tool", and a failed listing is remembered for 2 s so a
+  burst of calls against an unreachable callee fails at once instead of queueing.
 - These refusals are `isError: true` results (HTTP 200) with a fixed text, each
   also written as an audit row (`deny`, reason in brackets) and counted in
   `kubeclaw_gateway_tool_calls_total`: `unknown tool` (`tool_unknown`: the

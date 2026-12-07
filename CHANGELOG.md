@@ -9,7 +9,12 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 ### Added
 
 - Coordinator: workload gateway metrics `kubeclaw_gateway_requests_total{route,outcome}`, `kubeclaw_gateway_request_seconds{route}`, `kubeclaw_gateway_in_flight{pool}`, `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}` (see `docs/INSTALL.md`, Metrics). Request outcome and latency reflect the response head; `client_closed` counts requests dropped before one.
-- Coordinator: gateway `/mcp tools/call` now follows one fixed order (spec 2026-12-07 N1): the callee's tool definition is fetched (one listing per call, cached 10 s per callee, user and health state, single-flight, bounded to 1024 entries; a pinned tool always lists fresh) and the arguments are checked against its `inputSchema` BEFORE the nested budget and `tool_invocation` quota are spent. New `isError` results (HTTP 200, audited, counted in `kubeclaw_gateway_tool_calls_total`): `unknown tool` (`tool_unknown`), `could not verify the tool definition` (`tool_unverified`) and the schema violations (`invalid_arguments`, also re-checked after a guard rewrite). A statically `approval_tools`-gated tool is now refused AFTER the quota is spent and the guards ran (still `approval_required`, audited `workload_call`). A pinned tool whose listing fails is still 403 `tool_pin_unverified`, but no longer costs a quota unit. JSON-RPC error answers on `/mcp` are now the metric outcomes `method_not_found` and `invalid_request` instead of `ok`.
+- Coordinator: gateway `/mcp tools/call` now follows one fixed order (spec 2026-12-07 N1). The callee's tool definition is fetched and the arguments are checked against its `inputSchema` BEFORE the nested budget and `tool_invocation` quota are spent.
+  - Listing: one per call, cached 10 s per callee, user and health state, single-flight, bounded to 1024 entries; a failed listing is remembered for 2 s; a pinned tool always lists fresh.
+  - New `isError` results (HTTP 200, audited, counted in `kubeclaw_gateway_tool_calls_total`): `unknown tool` (`tool_unknown`), `could not verify the tool definition` (`tool_unverified`), and the schema violations (`invalid_arguments`, also re-checked after a guard rewrite).
+  - A statically `approval_tools`-gated tool is now refused AFTER the quota is spent (still before the guards; `approval_required`, audited `workload_call`).
+  - A pinned tool whose listing fails is still 403 `tool_pin_unverified`, but no longer costs a quota unit.
+  - JSON-RPC error answers on `/mcp` are now the metric outcomes `method_not_found` and `invalid_request` instead of `ok`.
 
 ## [0.1.0] - unreleased
 

@@ -568,14 +568,16 @@ async fn tools_call_steps(
     check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
     // Step 10: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, &channel, Some(QuotaKind::ToolInvocation)).await?;
-    // Step 11: the `on_tool_call` guards, then the schema check again after a rewrite.
+    // N1 (amended 2026-12-07): the static gate is refused before the guards while no prompt is possible; C7 moves it after the guards when a prompt can be shown.
+    // Step 12 (static half): a tool its capability gates behind /approve cannot be called by a workload (nobody to ask). Still after the charge.
+    if registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw) {
+        return Err(super::refuse_approval_required(state, claims, principal, &format!("{}__{}", plan.y, plan.raw)).await.into());
+    }
+    // Step 11: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase), then the schema check
+    // again after a rewrite.
     let guard_note = guard_phase(state, headers, claims, principal, &mut plan).await?;
     if guard_note.is_some() {
         check_arguments(state, claims, principal, &plan, &tool, &check, started).await?;
-    }
-    // Step 12: a tool its capability gates behind /approve cannot be called by a workload (nobody to ask).
-    if registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw) {
-        return Err(super::refuse_approval_required(state, claims, principal, &format!("{}__{}", plan.y, plan.raw)).await.into());
     }
     // Step 13: the dial.
     dial_call(state, claims, headers, principal, plan, guard_note).await

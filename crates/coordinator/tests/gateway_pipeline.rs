@@ -2677,6 +2677,7 @@ async fn a_policy_denied_caller_of_a_gated_tool_gets_not_permitted_not_approval(
     assert_eq!((s, msg_code(&v).as_str()), (403, "not_permitted"), "{v}");
     assert!(approval_rows(&gw.pool, svc).await.is_empty());
     assert_eq!(rec.calls().len(), 0);
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "a refusal in the check phase lists nothing (N1 step 9 comes later)");
 }
 
 /// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` NULL.
@@ -2988,6 +2989,7 @@ async fn a_registered_but_undeclared_target_is_not_declared_and_audited_while_un
     let (s, v) = call(&gw, &tok, "secret__x").await;
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "not_declared lists nothing");
     assert_eq!(
         audit_count(
             &gw.pool,
@@ -6506,4 +6508,44 @@ async fn mcp_invalid_arguments_are_refused_before_quota() {
     assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
     assert_eq!(rec.calls().len(), 1);
     assert!(quota_tokens(&gw.pool, user).await < before);
+}
+
+/// Liveness is checked by `admit_session` (N1 step 1) before anything is listed or dialled.
+#[tokio::test]
+async fn ended_turn_call_is_refused_before_any_listing_dial() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    // The turn `t1` is never registered live: it has ended.
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "turn_ended"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "nothing listed");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(quota_tokens(&gw.pool, user).await, before);
+}
+
+/// The value of the series `series` (`name{labels}`) in the process-wide metrics, 0 when absent.
+fn metric_value(series: &str) -> f64 {
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(series).and_then(|r| r.trim().parse::<f64>().ok()))
+        .unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn mcp_metrics_count_method_not_found_and_tool_unknown() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let nf = r#"kubeclaw_gateway_requests_total{route="mcp",outcome="method_not_found"}"#;
+    let tu = r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="tool_unknown"}"#;
+    let (nf0, tu0) = (metric_value(nf), metric_value(tu));
+    let (s, v) = rpc(&gw, &tok, "bogus/method", json!({})).await;
+    assert_eq!((s, v["error"]["code"].as_i64()), (200, Some(-32601)), "{v}");
+    let (s, v) = call(&gw, &tok, "mail__ghost").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("unknown tool")), "{v}");
+    assert_eq!(metric_value(nf) - nf0, 1.0, "method_not_found is counted, not ok");
+    assert_eq!(metric_value(tu) - tu0, 1.0);
 }
