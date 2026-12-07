@@ -7,7 +7,7 @@
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
-//! `outcome` is a `Reason::code()` or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
+//! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
 //! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
 //! and `client_closed` (request dropped before its response head).
 //! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
@@ -55,7 +55,7 @@ static IN_FLIGHT: GaugeVec = GaugeVec::new(
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_tool_calls_total",
-    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code); every exit from the check phase on is counted once.",
+    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code such as outside_run_scope or outside_key_scope); every exit from the check phase on is counted once.",
     &["capability", "outcome"],
 );
 static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(

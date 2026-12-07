@@ -340,6 +340,7 @@ mod tests {
 
     fn cfg() -> GatewayConfig {
         GatewayConfig {
+            run_scope: Default::default(),
             allowed_models: vec![],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 1,

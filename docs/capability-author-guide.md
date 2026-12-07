@@ -372,6 +372,15 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   `isError` result naming the guard, and the guard runner writes its own audit
   row. One case still lists before the charge refuses: a live turn whose nested
   budget is already used up (accepted: the listing is cached for 10 seconds).
+- Run and key scope: when the call is made inside an agent run (a subagent or background run whose model called your capability, or a
+  direct tool call from the API), the qualified tool `<Y>__<tool>` must be one of the run's `effective_tools`, otherwise it is refused
+  403 `outside_run_scope` ("the tool is outside this run's tools"; a direct tool-call run is exempt from this check). If the run was
+  started with a tool-scoped API key, the tool must also be in the key's scope, otherwise 403 `outside_key_scope` ("the tool is
+  outside the API key's tool scope"; exact names, no globs). Both come after the permission check and before the breaker, the listing
+  and the charge, so they cost nothing; `tools/list` inside a run omits the tools the run could not call. So when your capability
+  composes another, an operator must select a tool of the callee in the profile (`<Y>__*`, `*` or an exact name), and selecting a tool
+  for nesting also makes it visible to the model in that run. An ordinary turn is not checked. The operator can set
+  `KUBECLAW_GATEWAY_RUN_SCOPE=audit` to allow such calls while migrating; each one is then audited as `outside_run_scope_audit`.
 - The tool definition is fetched with one listing of the callee per call
   (with the identity `tools/list` would use), kept for 10 seconds per
   (callee, user, health state) and shared by concurrent calls, so a burst of
@@ -414,7 +423,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 Refusals use the same HTTP error shape as section 6: 400 for an unknown tool
 name or an ambiguous one; 403 `not_declared` (a registered capability you did
 not declare), `not_permitted`, `hook_not_callable`, `target_unknown`,
-`depth_exceeded`; 429 for quota or the nested budget.
+`depth_exceeded`, `outside_run_scope`, `outside_key_scope`; 429 for quota or the nested budget.
 
 **Worked example** (what `reference/capability-summarise` `summarise_via_echo`
 sends; `x-kubeclaw-delegation` is the inbound token):
@@ -2682,6 +2691,8 @@ Common causes:
 | 403 `not_declared` on `/mcp` | a registered capability that is not in the caller's `uses.capabilities`: add it (audit `--resource capability:<Y>`) |
 | 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
 | 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
+| 403 `outside_run_scope` on `/mcp` | the call is made inside an agent run whose profile did not select the tool: add `<Y>__*` (or the exact tool) to the profile's `tools` (audit `--resource capability:<Y>`; no quota consumed) |
+| 403 `outside_key_scope` on `/mcp` | the run was started with an API key whose `tool_scope` omits the nested tool: add it to the key's scope (audit `--resource capability:<Y>`; no quota consumed) |
 | 403 `tool_not_allowed` on `/mcp` | the capability's `tools.allow` omits the tool (audit `--resource capability:<Y>`; no quota consumed) |
 | 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; no quota is spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |

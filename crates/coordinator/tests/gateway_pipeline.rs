@@ -149,6 +149,7 @@ static LOG_LOCK: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
 
 fn cfg() -> GatewayConfig {
     GatewayConfig {
+        run_scope: Default::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -6803,4 +6804,182 @@ async fn service_mode_call_is_not_watched() {
     assert_eq!(v["result"]["content"][0]["text"], "called");
     assert_eq!(rec.calls().len(), 1);
     assert_eq!(cancelled_rows(&gw.pool, svc).await, 0);
+}
+
+// ---- C3: run and API-key scope on nested /mcp calls (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 5) ----
+
+/// An agent run row of `profile` with `effective` tools (optionally a child of `parent`, optionally started by API key `key`), and a
+/// turn token for `user` minted inside it.
+async fn scoped_run(
+    gw: &Gw,
+    user: Uuid,
+    profile: &str,
+    effective: &[&str],
+    parent: Option<Uuid>,
+    key: Option<Uuid>,
+) -> (Uuid, String) {
+    use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ('chan', $1, $2) RETURNING id")
+        .bind(Uuid::new_v4().to_string()).bind(user).fetch_one(&gw.pool).await.unwrap();
+    let run = agent_run::insert(
+        &gw.pool,
+        &NewRun {
+            id: None,
+            profile: profile.into(),
+            mode: "foreground".into(),
+            principal: user,
+            conversation_id: conv,
+            channel_instance_id: "chan".into(),
+            conversation_ref: "conv".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu1".into(),
+            task_id: None,
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": profile}),
+            effective_tools: json!(effective),
+            model: None,
+            task_text: "do".into(),
+            chain_depth: 0,
+            attachments: vec![],
+            started_by: StartedBy::Model,
+            started_via: None,
+            approval_reachable: false,
+            run_depth: i32::from(parent.is_some()),
+            parent_run_id: parent,
+        },
+        Uuid::new_v4(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    if let Some(k) = key {
+        agent_run::set_api_key(&gw.pool, run, k, "k").await.unwrap();
+    }
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(run.to_string());
+    (run, mint(&gw.ring, &claims))
+}
+
+async fn run_audit_rows(pool: &PgPool, run: Uuid, verdict: &str, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE agent_run_id = $1 AND verb = 'invoke' AND verdict = $2 AND reason = $3 AND resource = 'capability:mail'")
+        .bind(run).bind(verdict).bind(reason).fetch_one(pool).await.unwrap()
+}
+
+fn register_turn(gw: &Gw) -> kubeclaw_coordinator::turn::live::LiveTurnGuard {
+    gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()
+}
+
+#[tokio::test]
+async fn nested_call_outside_the_runs_effective_tools_is_refused_and_audited() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(msg(&v), "outside_run_scope: the tool is outside this run's tools");
+    assert_eq!(v["error"]["type"], "permission_error");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota spent");
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 1);
+}
+
+#[tokio::test]
+async fn nested_call_inside_effective_tools_proceeds() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 0);
+}
+
+#[tokio::test]
+async fn child_run_cannot_reach_what_its_parent_could_not_see() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (parent, _) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    // The child's effective tools are the parent's, narrowed: `mail__send` was never visible to the parent.
+    let (child, tok) = scoped_run(&gw, user, "general", &["mail__list"], Some(parent), None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, child, "deny", "outside_run_scope").await, 1);
+}
+
+#[tokio::test]
+async fn tool_call_run_with_scoped_key_refuses_nested_tool_outside_scope() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    // The reserved tool-call profile is exempt from the run check; its effective tools are not consulted.
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &["summarise__go"], None, Some(key)).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    assert_eq!(msg(&v), "outside_key_scope: the tool is outside the API key's tool scope");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_key_scope").await, 1);
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "twin: the key's scope holds it: {v}");
+}
+
+#[tokio::test]
+async fn ordinary_turn_delegation_is_not_scope_checked() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    // Break the run tables: an unscoped turn must not read them at all.
+    sqlx::query("ALTER TABLE agent_run RENAME TO agent_run_hidden").execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert!(quota_tokens(&gw.pool, user).await < 5.0);
+}
+
+#[tokio::test]
+async fn audit_mode_allows_and_writes_one_audit_row_and_does_not_filter_tools_list() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let config = GatewayConfig { run_scope: kubeclaw_coordinator::gateway::scope::ScopeMode::Audit, ..cfg() };
+    let (gw, rec) = start_mcp(config, rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1, "the call went through");
+    assert_eq!(run_audit_rows(&gw.pool, run, "allow", "outside_run_scope_audit").await, 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 0);
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["mail__list", "mail__send"], "audit mode hides nothing");
+}
+
+#[tokio::test]
+async fn enforce_mode_tools_list_hides_out_of_scope_tools() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["mail__list"]);
+    for reason in ["outside_run_scope", "outside_run_scope_audit"] {
+        assert_eq!(run_audit_rows(&gw.pool, run, "deny", reason).await + run_audit_rows(&gw.pool, run, "allow", reason).await, 0, "listing is not a call: no {reason} row");
+    }
 }

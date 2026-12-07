@@ -284,6 +284,7 @@ async fn launcher_unset_or_dropped_is_unavailable_and_a_second_set_fails() {
         Some(kubeclaw_broker::KeyRing::generate("k1")),
         Arc::new(LiveTurns::default()),
         GatewayConfig {
+            run_scope: Default::default(),
             allowed_models: vec!["m".into()],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 32,

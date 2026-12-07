@@ -948,6 +948,7 @@ struct Gw {
 
 fn gw_cfg() -> GatewayConfig {
     GatewayConfig {
+        run_scope: Default::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,

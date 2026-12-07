@@ -23,7 +23,7 @@ crates/coordinator/src/channel/mod.rs::handle_connection_body 332
 crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
 crates/coordinator/src/channel/mod.rs::verify_inbound 210
 crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 250
-crates/coordinator/src/gateway/error.rs::Reason::parts 219
+crates/coordinator/src/gateway/error.rs::Reason::parts 209
 crates/coordinator/src/gateway/exchange.rs::run 235
 crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409

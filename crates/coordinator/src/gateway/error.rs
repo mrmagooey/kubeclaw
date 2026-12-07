@@ -23,6 +23,10 @@ pub enum Reason {
     /// The tool is pinned and the call-time listing could not confirm it still matches the pin (changed, absent, or the listing
     /// failed or timed out).
     ToolPinUnverified,
+    /// C3: the qualified tool is not among the calling run's `effective_tools`.
+    OutsideRunScope,
+    /// C3: the run was started with an API key whose `tool_scope` does not list the qualified tool.
+    OutsideKeyScope,
     /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
     ApprovalRequired,
     WrongKind,
@@ -90,6 +94,39 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The `/mcp` tool-gate refusals (all 403 `permission_error`), split out of `parts`.
+    fn tool_gate_parts(self) -> (StatusCode, &'static str, &'static str) {
+        use StatusCode as S;
+        match self {
+            Reason::ToolNotAllowed => (
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_not_allowed: the capability does not expose this tool",
+            ),
+            Reason::ToolPinUnverified => (
+                S::FORBIDDEN,
+                "permission_error",
+                "tool_pin_unverified: the tool's listing could not be verified against its pin",
+            ),
+            Reason::OutsideRunScope => (
+                S::FORBIDDEN,
+                "permission_error",
+                "outside_run_scope: the tool is outside this run's tools",
+            ),
+            Reason::OutsideKeyScope => (
+                S::FORBIDDEN,
+                "permission_error",
+                "outside_key_scope: the tool is outside the API key's tool scope",
+            ),
+            Reason::ApprovalRequired => (
+                S::FORBIDDEN,
+                "permission_error",
+                "approval_required: this tool requires user approval and cannot be called by a workload",
+            ),
+            _ => unreachable!("not a tool-gate reason"),
+        }
+    }
+
     fn parts(self) -> (StatusCode, &'static str, &'static str) {
         use StatusCode as S;
         match self {
@@ -154,21 +191,11 @@ impl Reason {
                 "permission_error",
                 "hook_not_callable: reserved hook names cannot be called",
             ),
-            Reason::ToolNotAllowed => (
-                S::FORBIDDEN,
-                "permission_error",
-                "tool_not_allowed: the capability does not expose this tool",
-            ),
-            Reason::ToolPinUnverified => (
-                S::FORBIDDEN,
-                "permission_error",
-                "tool_pin_unverified: the tool's listing could not be verified against its pin",
-            ),
-            Reason::ApprovalRequired => (
-                S::FORBIDDEN,
-                "permission_error",
-                "approval_required: this tool requires user approval and cannot be called by a workload",
-            ),
+            Reason::ToolNotAllowed
+            | Reason::ToolPinUnverified
+            | Reason::OutsideRunScope
+            | Reason::OutsideKeyScope
+            | Reason::ApprovalRequired => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -348,7 +375,7 @@ impl Reason {
             | TaskNotRunning
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | ToolNotAllowed | ToolPinUnverified | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
+            | HookNotCallable | ToolNotAllowed | ToolPinUnverified | OutsideRunScope | OutsideKeyScope | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
             | NoConversation => {
                 "permission_error"
             }
@@ -561,6 +588,8 @@ mod tests {
             (Reason::HookNotCallable, S::FORBIDDEN, "permission_error"),
             (Reason::ToolNotAllowed, S::FORBIDDEN, "permission_error"),
             (Reason::ToolPinUnverified, S::FORBIDDEN, "permission_error"),
+            (Reason::OutsideRunScope, S::FORBIDDEN, "permission_error"),
+            (Reason::OutsideKeyScope, S::FORBIDDEN, "permission_error"),
             (Reason::ApprovalRequired, S::FORBIDDEN, "permission_error"),
             (Reason::WrongKind, S::FORBIDDEN, "permission_error"),
             (Reason::AnonymousDenied, S::FORBIDDEN, "permission_error"),
@@ -790,6 +819,8 @@ mod tests {
                 "permission_error",
                 "tool_pin_unverified",
             ),
+            (Reason::OutsideRunScope, S::FORBIDDEN, "permission_error", "outside_run_scope"),
+            (Reason::OutsideKeyScope, S::FORBIDDEN, "permission_error", "outside_key_scope"),
             (
                 Reason::ApprovalRequired,
                 S::FORBIDDEN,
@@ -959,12 +990,14 @@ mod tests {
             Reason::ToolNotAllowed => 42,
             Reason::ToolPinUnverified => 43,
             Reason::UsageBudgetExceeded { .. } => 44,
+            Reason::OutsideRunScope => 45,
+            Reason::OutsideKeyScope => 46,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..45).collect::<Vec<_>>(),
+            (0..47).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
