@@ -220,7 +220,7 @@ async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approv
     );
     // Several more reads, a snapshot among them: still ONE delivery row.
     let _ = d.get(&d.bob, "/v1/delegated/approvals").await;
-    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     let snap = sse.next().await;
@@ -381,7 +381,7 @@ async fn without_the_tool_grant_the_approval_is_read_only_and_the_decision_is_40
         .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
         .await;
     assert_read_only(&one, &sha);
-    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     assert_read_only(&items(&sse.next().await.data)[0], &sha);
@@ -748,7 +748,7 @@ async fn the_stream_carries_the_arguments_per_delivery_and_stops_when_the_tool_g
         common::done(),
     ])
     .await;
-    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
     assert_eq!(sse.next().await.name, "snapshot");
@@ -1143,10 +1143,10 @@ async fn every_delegate_decision_has_its_delivery_row_and_is_refused_without_it(
 async fn the_stream_shows_decided_by_only_to_the_deciding_delegate() {
     let (d, _g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
     d.grant("carol", "alice", &[Scope::ApprovalsRead]).await;
-    let mut bobs = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+    let mut bobs = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approval-events")
         .await
         .unwrap();
-    let mut carols = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approvals/events")
+    let mut carols = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approval-events")
         .await
         .unwrap();
     for s in [&mut bobs, &mut carols] {
@@ -1158,7 +1158,7 @@ async fn the_stream_shows_decided_by_only_to_the_deciding_delegate() {
     assert_eq!(bobs.next().await.name, "approval.created");
     assert_eq!(carols.next().await.name, "approval.created");
     // A snapshot opened while the approval is pending carries `decided_by` null for everyone.
-    let mut late = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approvals/events")
+    let mut late = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approval-events")
         .await
         .unwrap();
     let snap = late.next().await;

@@ -1,5 +1,7 @@
 # Direct tool calls and tool-call API keys
 
+> **Extended (API programme, cycle E):** `GET /v1/tool-calls/:id/events` and `GET /v1/tool-calls/:id/approval` follow a call and show the key that started it (a tool-scoped key included) the approval it is parked on, arguments included (`docs/specs/2026-12-06-v2-api-consistency.md` O10, `docs/ADMIN-API.md`). A tool-scoped key is confined to `/v1/tool-calls*` plus `GET /v1/session` (every other route answers `403 key_scope`); it starts calls only for the tools it names, and its reads, cancels, deletes, events and approval reads cover all of the user's calls.
+
 Date: 2026-12-05. Status: built (branch `feat/tool-call-api`). Related: `2026-12-02-v2-agent-run-api.md` (the API this extends),
 `2026-11-24-v2-agent-run-approvals.md` (parking), `2026-11-20-v2-structured-approvals.md` (API keys and approvals).
 

@@ -2,12 +2,11 @@
 //! `GET /v1/activity/turns/:turn_id` and the `GET /v1/activity/events` stream. The credential is a session token (an API key is
 //! refused); what a caller sees of an entry is decided per read by `activity::access::level_for`.
 
-use std::collections::HashMap;
-use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
+use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -21,16 +20,13 @@ use uuid::Uuid;
 
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
+use super::sse::{self, Feed, Out, Recv, ReplayErr, Start, Timing};
 use super::strict::{AdminPath, NoParams, StrictQuery};
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader, Viewer};
 use crate::activity::event::{project, summary_json};
-use crate::activity::{EntryMeta, PublishedItem, Replay, StoredEvent};
+use crate::activity::{EntryMeta, Published, PublishedItem, Replay, StoredEvent};
 
-/// Event streams open at once in this process.
-pub const MAX_STREAMS: usize = 64;
-/// Event streams open at once for one principal.
-pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 /// A login session (never an API key); the handlers scope every answer to the caller's own activity.
 const ACTIVITY: Access = Access::Authenticated {
     handler_enforced: Some("own activity only"),
@@ -46,70 +42,6 @@ pub(crate) fn routes() -> AdminRoutes {
 /// The event stream route, merged outside the request timeout.
 pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/activity/events", events_route, ACTIVITY)
-}
-
-/// Counts open event streams, in total and per principal.
-#[derive(Clone)]
-pub struct ActivityStreams {
-    inner: Arc<StreamsInner>,
-}
-
-struct StreamsInner {
-    global_cap: usize,
-    per_principal_cap: usize,
-    open: Mutex<(usize, HashMap<Uuid, usize>)>,
-}
-
-impl Default for ActivityStreams {
-    fn default() -> Self {
-        Self::with_caps(MAX_STREAMS, MAX_STREAMS_PER_PRINCIPAL)
-    }
-}
-
-impl ActivityStreams {
-    pub fn with_caps(global: usize, per_principal: usize) -> Self {
-        Self {
-            inner: Arc::new(StreamsInner {
-                global_cap: global,
-                per_principal_cap: per_principal,
-                open: Mutex::new((0, HashMap::new())),
-            }),
-        }
-    }
-
-    /// A permit for one more stream, or `None` at either cap.
-    pub(crate) fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
-        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = open.1.get(&principal.0).copied().unwrap_or(0);
-        if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
-            return None;
-        }
-        open.0 += 1;
-        open.1.insert(principal.0, mine + 1);
-        Some(StreamPermit {
-            inner: self.inner.clone(),
-            principal: principal.0,
-        })
-    }
-}
-
-/// Held by a stream for its whole life; dropping it frees the slot.
-pub(crate) struct StreamPermit {
-    inner: Arc<StreamsInner>,
-    principal: Uuid,
-}
-
-impl Drop for StreamPermit {
-    fn drop(&mut self) {
-        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.0 = open.0.saturating_sub(1);
-        if let Some(n) = open.1.get_mut(&self.principal) {
-            *n -= 1;
-            if *n == 0 {
-                open.1.remove(&self.principal);
-            }
-        }
-    }
 }
 
 /// 404 `activity_disabled` while the hub is off, before any authentication.
@@ -308,57 +240,76 @@ struct EventsQuery {
     turn: Option<String>,
 }
 
-fn sse_event(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
-}
-
-fn reset(reason: &str) -> Event {
-    sse_event("reset", &json!({ "reason": reason }))
-}
-
-/// A stored event as its SSE frame, projected for the reader's level.
+/// A stored event as its data frame, projected for the reader's level.
 fn event_frame(epoch: &str, ev: &StoredEvent, level: Level, is_owner: bool) -> Event {
-    Event::default()
-        .id(format!("{epoch}-{}", ev.seq))
-        .event(ev.body.kind())
-        .data(project(ev, epoch, level, is_owner).to_string())
+    sse::data(&sse::event_id(epoch, ev.seq), ev.body.kind(), &project(ev, epoch, level, is_owner))
 }
 
-/// How a stream starts: replaying buffered events (with the seq the client has now seen up to), or a snapshot (after a `reset` with
-/// this reason when the client's `Last-Event-ID` could not be honoured).
-pub(crate) enum Start {
-    Replay(Vec<(Arc<EntryMeta>, Arc<StoredEvent>)>, u64),
-    Snapshot(Option<&'static str>),
+/// The frame of a published item that is not a stored event: `turn.dropped` and `turn.evicted` carry the seq of the newest stored event at
+/// that moment (they are hints; a replay does not repeat them).
+pub(crate) fn notice_frame(epoch: &str, p: &Published) -> Option<Event> {
+    let (name, body) = match &p.item {
+        PublishedItem::Event(_) => return None,
+        PublishedItem::Dropped { count } => ("turn.dropped", json!({ "turn_id": p.meta.turn_id, "count": count })),
+        PublishedItem::Evicted => ("turn.evicted", json!({ "turn_id": p.meta.turn_id })),
+    };
+    Some(sse::data(&sse::event_id(epoch, p.seq), name, &body))
 }
 
-/// Reads a `Last-Event-ID` (`<epoch>-<seq>`) against the hub: replay iff it has the current epoch and a replayable seq.
-pub(crate) fn start_for(
-    state: &AdminState,
-    headers: &HeaderMap,
-    reader: &impl Viewer,
-    turn: Option<&str>,
-) -> Start {
-    let Some(raw) = headers.get("last-event-id") else {
-        return Start::Snapshot(None);
-    };
-    let hub = state.turns.activity();
-    let Some((epoch, seq)) = raw.to_str().ok().and_then(|v| v.rsplit_once('-')) else {
-        return Start::Snapshot(Some("malformed"));
-    };
-    if epoch != hub.epoch() {
-        return Start::Snapshot(Some("epoch"));
-    }
-    let Ok(after) = seq.parse::<u64>() else {
-        return Start::Snapshot(Some("malformed"));
-    };
-    match hub.replay_after(reader, after, turn) {
-        Replay::Events(events) => {
-            let high_water = events.iter().map(|(_, e)| e.seq).max().unwrap_or(0).max(after);
-            Start::Replay(events, high_water)
+/// What the activity hub's broadcasts wake a stream with: a published item, or a roster change (the member set may have changed).
+pub(crate) enum Wake {
+    Published(Arc<Published>),
+    Roster,
+}
+
+/// The activity hub's two broadcasts (items and, for the owner stream, roster changes) as one [`sse::Source`].
+pub(crate) struct ActivitySource {
+    pub rx: tokio::sync::broadcast::Receiver<Arc<Published>>,
+    pub roster_rx: Option<tokio::sync::broadcast::Receiver<Uuid>>,
+}
+
+#[async_trait]
+impl sse::Source for ActivitySource {
+    type Item = Wake;
+
+    async fn recv(&mut self) -> Recv<Wake> {
+        let roster = async {
+            match self.roster_rx.as_mut() {
+                Some(r) => r.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = self.rx.recv() => match m {
+                Ok(p) => Recv::Item(Wake::Published(p)),
+                Err(RecvError::Lagged(_)) => Recv::Lagged,
+                Err(RecvError::Closed) => Recv::Closed,
+            },
+            // A lagged roster receiver missed some conversation ids: reloading the whole set covers any of them.
+            r = roster => match r {
+                Ok(_) | Err(RecvError::Lagged(_)) => Recv::Item(Wake::Roster),
+                Err(RecvError::Closed) => { self.roster_rx = None; Recv::Item(Wake::Roster) }
+            },
         }
-        Replay::TooOld => Start::Snapshot(Some("expired")),
-        Replay::Future => Start::Snapshot(Some("malformed")),
     }
+}
+
+/// The reader's start (replayed events, or a reset reason and a snapshot) from `Last-Event-ID`: replay iff it has the current epoch and a
+/// replayable seq.
+pub(crate) type ActivityStart = Start<Vec<(Arc<EntryMeta>, Arc<StoredEvent>)>>;
+
+pub(crate) fn start_for(state: &AdminState, headers: &HeaderMap, reader: &impl Viewer, turn: Option<&str>) -> ActivityStart {
+    let hub = state.turns.activity();
+    sse::decide(headers, hub.epoch(), |after| match hub.replay_after(reader, after, turn) {
+        Replay::Events(events) => Ok(events),
+        Replay::TooOld => Err(ReplayErr::TooOld),
+        Replay::Future => Err(ReplayErr::Future),
+    })
+}
+
+/// The seq a replay reflects: the newest event it carried, never below the id the client sent.
+pub(crate) fn replay_high_water(events: &[(Arc<EntryMeta>, Arc<StoredEvent>)], after: u64) -> u64 {
+    events.iter().map(|(_, e)| e.seq).max().unwrap_or(0).max(after)
 }
 
 /// The `snapshot` frame for the reader and the seq it reflects. Entries first shown at detail to a non-owner admin are audited.
@@ -371,12 +322,89 @@ async fn snapshot_frame(state: &AdminState, reader: &Reader, turn: Option<&str>)
         }
     }
     let items: Vec<Value> = entries.iter().map(|(s, _)| summary_json(s)).collect();
-    (high_water, sse_event("snapshot", &json!({ "epoch": hub.epoch(), "items": items })))
+    let frame = sse::snapshot(&sse::event_id(hub.epoch(), high_water), &json!({ "epoch": hub.epoch(), "items": items }));
+    (high_water, frame)
+}
+
+struct OwnerFeed {
+    state: Arc<AdminState>,
+    headers: HeaderMap,
+    principal: PrincipalId,
+    reader: Reader,
+    turn: Option<String>,
+    /// Events at or below this seq were replayed, or are reflected in the snapshot just sent.
+    high_water: u64,
+}
+
+impl OwnerFeed {
+    async fn snapshot(&mut self) -> Event {
+        let (hw, frame) = snapshot_frame(&self.state, &self.reader, self.turn.as_deref()).await;
+        self.high_water = hw;
+        frame
+    }
+
+    async fn frames_for(&self, p: &Published) -> Option<Event> {
+        let hub = self.state.turns.activity();
+        if self.turn.as_deref().is_some_and(|t| t != p.meta.turn_id) {
+            return None;
+        }
+        let level = level_for(&self.reader, &p.meta)?;
+        match &p.item {
+            PublishedItem::Event(ev) => {
+                if ev.seq <= self.high_water {
+                    return None;
+                }
+                let owner = self.reader.is_owner(&p.meta);
+                if level == Level::Detail && !owner {
+                    audit_detail(&self.state, &p.meta.turn_id, self.principal).await;
+                }
+                Some(event_frame(hub.epoch(), ev, level, owner))
+            }
+            // `turn.dropped` and `turn.evicted` carry the seq of the newest event when they were published: at or below the snapshot's
+            // position they happened before it and its summaries already show them.
+            _ => (p.seq > self.high_water).then(|| notice_frame(hub.epoch(), p)).flatten(),
+        }
+    }
+}
+
+#[async_trait]
+impl Feed<Wake> for OwnerFeed {
+    async fn on_item(&mut self, wake: Wake) -> Out {
+        match wake {
+            Wake::Roster => {
+                if reload_members(&self.state, self.principal, &mut self.reader).await {
+                    return Out::one(self.snapshot().await);
+                }
+                Out::default()
+            }
+            Wake::Published(p) => Out::frames(self.frames_for(&p).await.into_iter().collect()),
+        }
+    }
+
+    async fn on_lag(&mut self) -> Out {
+        sse::lagged(vec![self.snapshot().await])
+    }
+
+    async fn on_keepalive(&mut self) -> Option<Out> {
+        let mut members_changed = false;
+        match reader(&self.state, &self.headers).await {
+            Ok((_, fresh)) => {
+                members_changed = fresh.members != self.reader.members;
+                self.reader = fresh;
+            }
+            // Only a failed authentication ends the stream; a grants or database failure keeps the last reader.
+            Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => return None,
+            Err(e) => {
+                tracing::warn!(code = %e.code, "activity stream credential re-check failed; keeping the previous levels");
+            }
+        }
+        Some(if members_changed { Out::one(self.snapshot().await) } else { Out::default() })
+    }
 }
 
 /// `GET /v1/activity/events`: a `snapshot` (or, with a usable `Last-Event-ID`, the missed events), then every event of an entry
-/// visible to the caller. The credential and the caller's levels are re-checked at every keepalive; the stream ends with
-/// `session_expired` when the credential fails.
+/// visible to the caller. Ids are `<epoch>-<seq>` of the hub; replay is bounded by each entry's event buffer. The credential and the
+/// caller's levels are re-checked at every keepalive; the stream ends with `session_expired` when the credential fails.
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -386,115 +414,32 @@ async fn events_route(
     // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
-    let mut rx = state.turns.activity().subscribe();
-    let mut roster_rx = state.turns.activity().subscribe_roster();
-    let (principal, mut reader) = reader_for(&state, principal, credential).await?;
+    let rx = state.turns.activity().subscribe();
+    let roster_rx = state.turns.activity().subscribe_roster();
+    let (principal, reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
-    let permit = state.activity_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("activity"))?;
-    let turn = q.turn;
-    let start = start_for(&state, &headers, &reader, turn.as_deref());
-    let keepalive = state.approval_keepalive;
-    let stream = async_stream::stream! {
-        let _permit = permit;
-        let hub = state.turns.activity().clone();
-        // Events at or below this seq were replayed, or are reflected in the snapshot just sent.
-        let mut high_water;
-        match start {
-            Start::Replay(events, hw) => {
-                high_water = hw;
-                for (meta, ev) in events {
-                    let Some(level) = level_for(&reader, &meta) else { continue };
-                    let owner = reader.is_owner(&meta);
-                    if level == Level::Detail && !owner {
-                        audit_detail(&state, &meta.turn_id, principal).await;
-                    }
-                    yield Ok::<_, Infallible>(event_frame(hub.epoch(), &ev, level, owner));
+    let permit = state.activity_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("activity"))?;
+    let start = start_for(&state, &headers, &reader, q.turn.as_deref());
+    let mut feed = OwnerFeed { state: state.clone(), headers, principal, reader, turn: q.turn, high_water: 0 };
+    let first = match start {
+        Start::Replay(events, after) => {
+            feed.high_water = replay_high_water(&events, after);
+            let mut frames = Vec::new();
+            for (meta, ev) in events {
+                let Some(level) = level_for(&feed.reader, &meta) else { continue };
+                let owner = feed.reader.is_owner(&meta);
+                if level == Level::Detail && !owner {
+                    audit_detail(&state, &meta.turn_id, principal).await;
                 }
+                frames.push(event_frame(state.turns.activity().epoch(), &ev, level, owner));
             }
-            Start::Snapshot(reason) => {
-                if let Some(reason) = reason {
-                    yield Ok(reset(reason));
-                }
-                let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
-                high_water = hw;
-                yield Ok(frame);
-            }
+            frames
         }
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
-        let mut roster_open = true;
-        loop {
-            tokio::select! {
-                r = roster_rx.recv(), if roster_open => match r {
-                    // A lagged receiver missed some conversation ids: reloading the whole set covers any of them.
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if reload_members(&state, principal, &mut reader).await {
-                            let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
-                            high_water = hw;
-                            yield Ok(frame);
-                        }
-                    }
-                    Err(RecvError::Closed) => roster_open = false,
-                },
-                msg = rx.recv() => match msg {
-                    Ok(p) => {
-                        if turn.as_deref().is_some_and(|t| t != p.meta.turn_id) {
-                            continue;
-                        }
-                        let Some(level) = level_for(&reader, &p.meta) else { continue };
-                        match &p.item {
-                            PublishedItem::Event(ev) => {
-                                if ev.seq <= high_water {
-                                    continue;
-                                }
-                                let owner = reader.is_owner(&p.meta);
-                                if level == Level::Detail && !owner {
-                                    audit_detail(&state, &p.meta.turn_id, principal).await;
-                                }
-                                yield Ok(event_frame(hub.epoch(), ev, level, owner));
-                            }
-                            PublishedItem::Dropped { count } => {
-                                yield Ok(sse_event("dropped", &json!({ "turn_id": p.meta.turn_id, "count": count })));
-                            }
-                            PublishedItem::Evicted => {
-                                yield Ok(sse_event("turn.evicted", &json!({ "turn_id": p.meta.turn_id })));
-                            }
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        yield Ok(reset("lagged"));
-                        let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
-                        high_water = hw;
-                        yield Ok(frame);
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                _ = tick.tick() => {
-                    let mut members_changed = false;
-                    match self::reader(&state, &headers).await {
-                        Ok((_, fresh)) => {
-                            members_changed = fresh.members != reader.members;
-                            reader = fresh;
-                        }
-                        // Only a failed authentication ends the stream; a grants or database failure keeps the last reader.
-                        Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
-                            yield Ok(sse_event("session_expired", &json!({})));
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(code = %e.code, "activity stream credential re-check failed; keeping the previous levels");
-                        }
-                    }
-                    yield Ok(Event::default().comment("keepalive"));
-                    if members_changed {
-                        let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
-                        high_water = hw;
-                        yield Ok(frame);
-                    }
-                }
-            }
-        }
+        Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot().await],
+        Start::Fresh => vec![feed.snapshot().await],
     };
-    Ok(Sse::new(stream).into_response())
+    let source = ActivitySource { rx, roster_rx: Some(roster_rx) };
+    Ok(Sse::new(sse::drive(source, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
 
 #[cfg(test)]
@@ -503,7 +448,7 @@ mod gate_tests {
 
     #[test]
     fn the_pre_auth_gate_only_ever_refuses_activity_templates_while_the_hub_is_off() {
-        for template in ["/admin/users", "/v1/approvals", "/v1/approvals/events", "/v1/activityx", "/healthz"] {
+        for template in ["/admin/users", "/v1/approvals", "/v1/approval-events", "/v1/activityx", "/healthz"] {
             assert!(gate(false, template).is_none(), "{template} must not consult the activity switch");
         }
         for template in ["/v1/activity/turns", "/v1/activity/turns/:turn_id", "/v1/activity/events"] {

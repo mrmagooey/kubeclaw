@@ -117,6 +117,11 @@ impl Drop for MarkShuttingDownOnDrop {
     }
 }
 
+/// The process's shutdown handle, once the binary installed it (`None` in tests): long-lived streams end when it fires.
+pub fn shutdown_handle() -> Option<kubeclaw_broker::shutdown::Shutdown> {
+    SHUTDOWN.get().cloned()
+}
+
 pub fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::SeqCst) || SHUTDOWN.get().is_some_and(|s| s.is_triggered())
 }

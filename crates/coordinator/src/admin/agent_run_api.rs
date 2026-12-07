@@ -167,7 +167,7 @@ pub(crate) enum Kind {
     ToolCall,
 }
 
-fn not_found(kind: Kind) -> AdminError {
+pub(crate) fn not_found(kind: Kind) -> AdminError {
     AdminError::not_found(match kind {
         Kind::Run => "no such agent run",
         Kind::ToolCall => "no such tool call",
@@ -175,7 +175,7 @@ fn not_found(kind: Kind) -> AdminError {
 }
 
 /// The full view of a run for the API it is served on.
-async fn view_of(
+pub(crate) async fn view_of(
     state: &AdminState,
     run: &ApiRun,
     kind: Kind,
@@ -430,7 +430,7 @@ pub fn fresh_view(run: &ApiRun, user: &Value) -> Value {
     Value::Object(v)
 }
 
-async fn load(
+pub(crate) async fn load(
     state: &AdminState,
     id: Uuid,
     principal: PrincipalId,

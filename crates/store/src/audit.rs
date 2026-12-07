@@ -338,6 +338,33 @@ pub async fn insert_delegate_argument_read(
     Ok(true)
 }
 
+/// Cycle E (O10): the audit row of the first delivery of an approval's arguments to an API key through the run routes
+/// (`GET /v1/agent-runs/:id/approval`, `GET /v1/tool-calls/:id/approval`, the `approval.created` of a run's event stream): principal the
+/// owner, verb `read`, resource `approval:<id>`, `via` `api_key:<key id>`. Once per (key, approval), durable, under one advisory lock
+/// (the check and the insert), like [`insert_delegate_argument_read`]. An error means the row may be missing: the caller must not deliver.
+pub async fn insert_key_argument_read(pool: &PgPool, owner: Uuid, key_id: Uuid, approval_id: Uuid) -> anyhow::Result<bool> {
+    let (resource, via) = (format!("approval:{approval_id}"), format!("api_key:{key_id}"));
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("key_argument_read:{resource}:{via}"))
+        .execute(&mut *tx)
+        .await?;
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authz_audit WHERE resource = $1 AND verb = 'read' AND via = $2 AND principal = $3)",
+    )
+    .bind(&resource)
+    .bind(&via)
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if seen {
+        return Ok(false);
+    }
+    insert_audit(&mut *tx, owner, "read", &resource, "allow", "API key read the arguments of a pending approval of a run", Some(&via)).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// O6: one row per `(target, grant)` for a delegate's read of `resource` (`delegated:<surface>`): principal the target, verb `read`,
 /// verdict `allow`, `via` `delegate:<uuid>`, reason naming the grant. One statement, so the rows of one request are written together
 /// or not at all. No rows for an empty `reads`.

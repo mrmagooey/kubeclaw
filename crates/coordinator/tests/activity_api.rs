@@ -318,16 +318,22 @@ async fn approval_id_owner_only() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["kind"] == "approval.pending")
+            .find(|e| e["kind"] == "approval.created")
             .cloned()
-            .expect("approval.pending")
+            .expect("approval.created")
     };
     let (_, owner) = get_as(&aw, &aw.w.token, &path).await;
-    assert_eq!(pending(&owner)["approval_id"], id.to_string());
+    assert_eq!(pending(&owner)["approval"]["id"], id.to_string());
+    for k in ["approval_id", "tool", "parked", "expires_at"] {
+        assert!(pending(&owner).get(k).is_none(), "{k} is nested under approval: {}", pending(&owner));
+    }
+    assert_eq!(pending(&owner)["approval"]["status"], "pending");
+    assert!(pending(&owner)["approval"]["tool"].is_string() && pending(&owner)["approval"]["parked"].is_boolean());
     let (status, admin) = get_as(&aw, &aw.admin_token, &path).await;
     assert_eq!(status, 200);
     assert_eq!(admin["turn"]["level"], "detail");
     assert!(pending(&admin).get("approval_id").is_none());
+    assert!(pending(&admin)["approval"].get("id").is_none() && pending(&admin)["approval"]["tool"].is_string());
     assert_eq!(decide(&aw.w, id, "approve", &sha).await.0, 200);
     finish(&aw.w, run).await;
 }
@@ -344,10 +350,10 @@ async fn approval_pending_resolved_pair() {
     finish(&aw.w, run).await;
     let (_, v) = get_as(&aw, &aw.w.token, &path).await;
     let k = kinds(&v["events"]);
-    let pending = k.iter().position(|k| k == "approval.pending").unwrap();
+    let pending = k.iter().position(|k| k == "approval.created").unwrap();
     let resolved = k.iter().position(|k| k == "approval.resolved").unwrap();
     assert!(pending < resolved, "{k:?}");
-    let ev = &v["events"][resolved];
+    let ev = &v["events"][resolved]["approval"];
     assert_eq!((ev["status"].as_str(), ev["resolution"].as_str()), (Some("approved"), Some("api")));
     assert_eq!(v["turn"]["pending_approvals"], 0);
 }
@@ -567,10 +573,10 @@ async fn bad_last_event_id_variants() {
     t.tap().tool_started("a", None, "echo__a", None, &json!({}));
     let epoch = aw.hub.epoch().to_string();
     let cases = [
-        ("deadbeefdeadbeef-1".to_string(), "epoch"),
-        ("garbage".to_string(), "malformed"),
-        (format!("{epoch}-notanumber"), "malformed"),
-        (format!("{epoch}-"), "malformed"),
+        ("deadbeefdeadbeef-1".to_string(), "restart"),
+        ("garbage".to_string(), "unknown_id"),
+        (format!("{epoch}-notanumber"), "unknown_id"),
+        (format!("{epoch}-"), "unknown_id"),
     ];
     for (header, reason) in cases {
         let mut sse = Sse::open(&aw, &aw.w.token, "", Some(&header)).await.unwrap();
@@ -587,14 +593,14 @@ async fn bad_last_event_id_variants() {
 }
 
 #[tokio::test]
-async fn future_seq_is_malformed() {
+async fn future_seq_is_an_unknown_id() {
     let aw = world().await;
     let t = open_entry(&aw, "t1", aw.w.alice, Uuid::new_v4(), false, false);
     t.tap().tool_started("a", None, "echo__a", None, &json!({}));
     let header = format!("{}-9999", aw.hub.epoch());
     let mut sse = Sse::open(&aw, &aw.w.token, "", Some(&header)).await.unwrap();
     let (name, data) = sse.event().await;
-    assert_eq!((name.as_str(), data["reason"].as_str()), ("reset", Some("malformed")));
+    assert_eq!((name.as_str(), data["reason"].as_str()), ("reset", Some("unknown_id")));
     assert_eq!(sse.event().await.0, "snapshot");
 }
 
@@ -684,8 +690,8 @@ async fn dropped_and_evicted_announced_only_for_visible_entries() {
     }
     let of = |n: &str| seen.iter().filter(|(k, _)| k == n).cloned().collect::<Vec<_>>();
     assert_eq!(of("turn.evicted"), [("turn.evicted".to_string(), "a-old".to_string())]);
-    assert!(!of("dropped").is_empty());
-    assert!(of("dropped").iter().all(|(_, t)| t == "a-new"), "{seen:?}");
+    assert!(!of("turn.dropped").is_empty());
+    assert!(of("turn.dropped").iter().all(|(_, t)| t == "a-new"), "{seen:?}");
     assert!(seen.iter().all(|(_, t)| t != "b-new" && t != "b-old"), "{seen:?}");
 }
 
@@ -709,7 +715,7 @@ async fn caps_429_too_many_streams() {
         let r = aw
             .w
             .http
-            .get(url(&aw, "/v1/approvals/events"))
+            .get(url(&aw, "/v1/approval-events"))
             .bearer_auth(&aw.w.token)
             .send()
             .await
@@ -720,7 +726,7 @@ async fn caps_429_too_many_streams() {
     let r = aw
         .w
         .http
-        .get(url(&aw, "/v1/approvals/events"))
+        .get(url(&aw, "/v1/approval-events"))
         .bearer_auth(&aw.w.token)
         .send()
         .await
@@ -839,13 +845,14 @@ async fn approval_id_owner_only_on_stream() {
     for (sse, is_owner) in [(&mut owner, true), (&mut admin, false)] {
         let pending = loop {
             let f = sse.next().await;
-            if f.name == "approval.pending" {
+            if f.name == "approval.created" {
                 break f.data;
             }
         };
-        assert_eq!(pending.get("approval_id").is_some(), is_owner, "replay owner={is_owner}");
+        assert!(pending.get("approval_id").is_none(), "no top-level approval fields: {pending}");
+        assert_eq!(pending["approval"].get("id").is_some(), is_owner, "replay owner={is_owner}");
         if is_owner {
-            assert_eq!(pending["approval_id"], id.to_string());
+            assert_eq!(pending["approval"]["id"], id.to_string());
         }
     }
     // Live: the resolution reaches both streams.
@@ -857,7 +864,8 @@ async fn approval_id_owner_only_on_stream() {
                 break f.data;
             }
         };
-        assert_eq!(resolved.get("approval_id").is_some(), is_owner, "live owner={is_owner}");
+        assert_eq!(resolved["approval"].get("id").is_some(), is_owner, "live owner={is_owner}");
+        assert!(resolved.get("approval_id").is_none() && resolved.get("status").is_none() && resolved["approval"]["status"].is_string(), "{resolved}");
     }
     finish(&aw.w, run).await;
 }

@@ -939,7 +939,7 @@ async fn parked_background_approval_goes_to_the_run_entry() {
     assert_eq!(ended_of(&v, run).0, "waiting");
     assert_eq!(outcome(&v), Outcome::Completed);
     let at = |kind: &str| k.iter().position(|x| *x == kind).unwrap();
-    assert!(at("approval.pending") < at("run.ended"), "{k:?}");
+    assert!(at("approval.created") < at("run.ended"), "{k:?}");
     // Not in the parent's entry.
     let pv = view(&w, &parent);
     assert!(
@@ -1036,7 +1036,7 @@ async fn resumed_background_run_reuses_nothing_stale() {
     assert_eq!(ended_of(&nv, new.run.as_ref().unwrap().id).0, "completed");
     assert_eq!(outcome(&nv), Outcome::Completed);
     assert!(
-        !k.contains(&"approval.pending"),
+        !k.contains(&"approval.created"),
         "the old approval is not repeated in the new entry: {k:?}"
     );
 }

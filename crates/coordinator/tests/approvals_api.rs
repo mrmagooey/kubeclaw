@@ -232,7 +232,7 @@ async fn ordinary_api_key_is_refused() {
     let w = world(vec![batch("c1"), done()]).await;
     let (r, id, sha) = start(&w, "c1").await;
     let (_, ordinary) = mint_key(&w, "plain", false).await;
-    for (path, status_code) in [("/v1/approvals", 403), (&format!("/v1/approvals/{id}") as &str, 403), ("/v1/approvals/events", 403)] {
+    for (path, status_code) in [("/v1/approvals", 403), (&format!("/v1/approvals/{id}") as &str, 403), ("/v1/approval-events", 403)] {
         let (status, v) = get_as(&w, &ordinary, path).await;
         assert_eq!((status, v["code"].as_str()), (status_code, Some("approvals_key_required")), "{path}");
     }
@@ -327,7 +327,7 @@ struct Sse {
 
 impl Sse {
     async fn open(w: &W, bearer: &str) -> Result<Sse, (u16, Value)> {
-        let resp = w.http.get(url(w, "/v1/approvals/events")).bearer_auth(bearer).send().await.unwrap();
+        let resp = w.http.get(url(w, "/v1/approval-events")).bearer_auth(bearer).send().await.unwrap();
         if resp.status() != 200 {
             let status = resp.status().as_u16();
             return Err((status, resp.json().await.unwrap_or(Value::Null)));

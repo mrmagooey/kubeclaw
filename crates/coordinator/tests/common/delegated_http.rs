@@ -40,6 +40,16 @@ pub async fn grant(
     }
 }
 
+/// The id of the active grant from `target` to `delegate`.
+pub async fn grant_id_of(pool: &PgPool, delegate: &str, target: &str) -> Uuid {
+    sqlx::query_scalar("SELECT id FROM access_grant WHERE delegate_id = $1 AND target_id = $2 AND revoked_at IS NULL")
+        .bind(uid(pool, delegate).await)
+        .bind(uid(pool, target).await)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 pub async fn revoke(pool: &PgPool, id: Uuid, by: &str) {
     assert!(access_grant::revoke(pool, id, uid(pool, by).await)
         .await
@@ -202,6 +212,8 @@ enum Raw {
 pub struct Frame {
     pub name: String,
     pub data: Value,
+    /// The frame's `id:` (data frames have one, control frames do not).
+    pub id: Option<String>,
 }
 
 impl Sse {
@@ -220,11 +232,24 @@ impl Sse {
         path: &str,
         last_event_id: Option<&str>,
     ) -> Result<Sse, (u16, Value)> {
+        Sse::open_from_bytes(addr, token, path, last_event_id.map(str::as_bytes)).await
+    }
+
+    /// [`Sse::open_from`] with a `Last-Event-ID` of arbitrary bytes (a crafted header: non-ASCII, huge).
+    pub async fn open_from_bytes(
+        addr: std::net::SocketAddr,
+        token: &str,
+        path: &str,
+        last_event_id: Option<&[u8]>,
+    ) -> Result<Sse, (u16, Value)> {
         let mut req = reqwest::Client::new()
             .get(format!("http://{addr}{path}"))
             .bearer_auth(token);
         if let Some(id) = last_event_id {
-            req = req.header("Last-Event-ID", id);
+            req = req.header(
+                "Last-Event-ID",
+                reqwest::header::HeaderValue::from_bytes(id).expect("a header value"),
+            );
         }
         let resp = req.send().await.unwrap();
         if resp.status() != 200 {
@@ -274,6 +299,7 @@ impl Sse {
             let data = field("data:").unwrap_or_default();
             return Next::Frame(Frame {
                 name: field("event:").unwrap_or_default(),
+                id: field("id:"),
                 data: serde_json::from_str(&data).unwrap(),
             });
         }

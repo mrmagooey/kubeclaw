@@ -278,7 +278,7 @@ fn user_api_decides_and_stream_sees_created_then_resolved() -> Result<()> {
     let token = resp.json::<Value>()?["token"].as_str().context("no token in /v1/session")?.to_string();
 
     let events = SseCollector::start(
-        http.get(format!("{}/v1/approvals/events", admin.addr))
+        http.get(format!("{}/v1/approval-events", admin.addr))
             .bearer_auth(&token)
             .timeout(Duration::from_secs(240)),
     );

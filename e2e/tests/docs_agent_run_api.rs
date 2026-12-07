@@ -70,8 +70,8 @@ fn install_has_the_agent_runs_api_section_with_the_two_operator_steps() {
             "**Upgrading to the agent runs API (migration 0096).**",
             "check constraint on `agent_run.started_by`",
             // The commands (each `run` path).
-            "`kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`",
-            "`kubeclaw-admin run list [--status <s>] [--profile <p>] [--cursor <c>]`",
+            "`kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-secs <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`",
+            "`kubeclaw-admin run list [--status <s>] [--profile <p>]`",
             "`kubeclaw-admin run get <id> [--wait <0-25>]`",
             "`kubeclaw-admin run wait <id> [--timeout <seconds>]`",
             "`kubeclaw-admin run cancel <id>`",

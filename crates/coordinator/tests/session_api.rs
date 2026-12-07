@@ -511,6 +511,8 @@ async fn a_tool_scoped_key_reaches_only_its_routes_and_get_session() {
             "GET /v1/session".to_string(),
             "GET /v1/tool-calls".to_string(),
             "GET /v1/tool-calls/:id".to_string(),
+            "GET /v1/tool-calls/:id/approval".to_string(),
+            "GET /v1/tool-calls/:id/events".to_string(),
             "POST /v1/tool-calls".to_string(),
             "POST /v1/tool-calls/:id/cancel".to_string(),
         ],
@@ -627,6 +629,7 @@ async fn features_follow_the_switches_of_the_coordinator() {
         json!({
             "agent_run_api": false,
             "tool_call_api": true,
+            "run_events": true,
             "activity": true,
             "delegated_access": true,
             "local_login": true,

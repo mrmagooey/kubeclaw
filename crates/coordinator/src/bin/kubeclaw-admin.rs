@@ -1022,6 +1022,23 @@ enum RunAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Follow a run (`GET /v1/agent-runs/:id/events`): prints every frame as one line of JSON (`{"event", "id", "data"}`, NDJSON) until the
+    /// run ends (its final `run.updated` has `terminal` true) and exits 0; 1 when the stream ends before the run does or the credential
+    /// ends. `reset` frames are printed too and the stream continues. Frames: `snapshot`, `run.updated`, `approval.created`,
+    /// `approval.resolved`. A parked run's `approval.created` carries the arguments only for the key that started the run, an
+    /// approvals key and the owner's session.
+    Events {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show the approval a parked run waits on (`GET /v1/agent-runs/:id/approval`), with its arguments: for the key that started the run,
+    /// an approvals key and the owner's session; any other key gets 404. Deciding needs an approvals key or a session (`approval decide`).
+    Approval {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Cancel a run (`POST /v1/agent-runs/:id/cancel`); idempotent. Prints the view (the status settles within seconds).
     Cancel {
         id: uuid::Uuid,
@@ -1080,6 +1097,23 @@ enum ToolCallAction {
         id: uuid::Uuid,
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
         wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Follow a tool call (`GET /v1/tool-calls/:id/events`): prints every frame as one line of JSON (`{"event", "id", "data"}`, NDJSON) until the
+    /// call ends (its final `run.updated` has `terminal` true) and exits 0; 1 when the stream ends before the run does or the credential
+    /// ends. `reset` frames are printed too and the stream continues. Frames: `snapshot`, `run.updated`, `approval.created`,
+    /// `approval.resolved`. A parked call's `approval.created` carries the arguments only for the key that started the call, an
+    /// approvals key and the owner's session.
+    Events {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show the approval a parked call waits on (`GET /v1/tool-calls/:id/approval`), with its arguments: for the key that started the call,
+    /// an approvals key and the owner's session; any other key gets 404. Deciding needs an approvals key or a session (`approval decide`).
+    Approval {
+        id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -3456,6 +3490,81 @@ async fn main() {
     }
 }
 
+/// One server-sent event of a run stream.
+#[derive(Debug, PartialEq)]
+struct SseFrame {
+    id: Option<String>,
+    event: String,
+    data: serde_json::Value,
+}
+
+/// The most bytes of one incomplete frame the follower holds: a larger frame ends the command with an error.
+const SSE_FRAME_MAX: usize = 1 << 20;
+
+/// Accumulates the BYTES of an SSE body and yields its complete frames (comments such as `: keepalive` and frames without data are skipped).
+/// Bytes, not text: a multi-byte character split across two chunks is only decoded once its frame is complete.
+#[derive(Default)]
+struct SseBuffer(Vec<u8>);
+
+impl SseBuffer {
+    fn push(&mut self, chunk: &[u8]) -> anyhow::Result<Vec<SseFrame>> {
+        // A CR is never part of a UTF-8 multi-byte sequence, so CRLF line ends are normalised on the raw bytes.
+        self.0.extend(chunk.iter().filter(|b| **b != b'\r'));
+        let mut frames = Vec::new();
+        while let Some(at) = self.0.windows(2).position(|w| w == b"\n\n") {
+            let raw: Vec<u8> = self.0.drain(..at + 2).collect();
+            let block = String::from_utf8_lossy(&raw);
+            let field = |name: &str| block.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
+            let Some(data) = field("data:") else { continue };
+            let data = serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data));
+            frames.push(SseFrame { id: field("id:"), event: field("event:").unwrap_or_default(), data });
+        }
+        anyhow::ensure!(self.0.len() <= SSE_FRAME_MAX, "a stream frame is larger than {SSE_FRAME_MAX} bytes; giving up");
+        Ok(frames)
+    }
+}
+
+/// The NDJSON line of a frame.
+fn frame_line(f: &SseFrame) -> String {
+    serde_json::json!({"event": f.event, "id": f.id, "data": f.data}).to_string()
+}
+
+/// How a followed stream ends, if this frame ends it: `Some(true)` the run is over (its final `run.updated`, or `run.deleted`),
+/// `Some(false)` the credential ended; `None` it goes on.
+fn frame_ends(f: &SseFrame) -> Option<bool> {
+    match f.event.as_str() {
+        "run.updated" if run_is_terminal(&f.data) => Some(true),
+        "run.deleted" => Some(true),
+        "session_expired" => Some(false),
+        _ => None,
+    }
+}
+
+/// `run events` / `tool-call events`: writes every frame of the stream at `url` to `out` as one line of JSON until the run ends. An error
+/// when the stream ends first, or the credential does.
+async fn follow_events(client: &reqwest::Client, url: reqwest::Url, token: &str, out: &mut impl std::io::Write) -> anyhow::Result<()> {
+    // The client's request timeout is for short calls; a run may take hours.
+    let mut resp = client.get(url).bearer_auth(token).timeout(std::time::Duration::from_secs(7 * 86_400)).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(RunHttpError { status, message: rbac_error_message(status, &text) }.into());
+    }
+    let mut buffer = SseBuffer::default();
+    while let Some(chunk) = resp.chunk().await? {
+        for frame in buffer.push(&chunk)? {
+            writeln!(out, "{}", frame_line(&frame))?;
+            out.flush()?;
+            match frame_ends(&frame) {
+                Some(true) => return Ok(()),
+                Some(false) => anyhow::bail!("the credential ended; the stream was closed by the server"),
+                None => {}
+            }
+        }
+    }
+    anyhow::bail!("the stream ended before the run did (follow it again with the same command)")
+}
+
 /// The `run` commands (`/v1/agent-runs`): each prints the JSON view of the run.
 async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: RunAction) -> anyhow::Result<()> {
     match action {
@@ -3533,6 +3642,14 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
                 std::process::exit(1);
             }
         }
+        RunAction::Events { id, token: TokenArg { token } } => {
+            follow_events(client, v1_url(base, &["agent-runs", &id.to_string(), "events"])?, &token, &mut std::io::stdout()).await?;
+        }
+        RunAction::Approval { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["agent-runs", &id.to_string(), "approval"])?;
+            let (_, view) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
         RunAction::Cancel { id, token: TokenArg { token } } => {
             let url = v1_url(base, &["agent-runs", &id.to_string(), "cancel"])?;
             let (_, view) = run_request(client, reqwest::Method::POST, url, &token, None, None).await?;
@@ -3573,6 +3690,14 @@ async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u
         }
         ToolCallAction::Get { id, wait, token: TokenArg { token } } => {
             let url = tool_call_get_url(base, &id, wait.unwrap_or(0))?;
+            let (_, view) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
+        ToolCallAction::Events { id, token: TokenArg { token } } => {
+            follow_events(client, v1_url(base, &["tool-calls", &id.to_string(), "events"])?, &token, &mut std::io::stdout()).await?;
+        }
+        ToolCallAction::Approval { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["tool-calls", &id.to_string(), "approval"])?;
             let (_, view) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
             println!("{}", render_manifest_json(&view));
         }
@@ -5963,7 +6088,7 @@ mod tests {
             "http://x",
             "identity",
             "clear-relink",
-            "--instance",
+            "--channel-instance",
             "dev",
             "--token",
             "t"
@@ -8073,7 +8198,9 @@ mod tests {
         assert!(matches!(parse_run(&["cancel", ID]), RunAction::Cancel { .. }));
         assert!(matches!(parse_run(&["delete", ID]), RunAction::Delete { .. }));
         assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", "not-a-uuid", "--token", "t"]).is_err());
-        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "events", ID, "--token", "t"]).is_err(), "no events command");
+        assert!(matches!(parse_run(&["events", ID]), RunAction::Events { .. }));
+        assert!(matches!(parse_run(&["approval", ID]), RunAction::Approval { .. }));
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "events", "not-a-uuid", "--token", "t"]).is_err());
     }
 
     #[test]
@@ -8081,6 +8208,48 @@ mod tests {
         let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", ID, "--api-key", "kcak_abc"]).unwrap();
         let Command::Run(RunArgs { action: RunAction::Get { token, .. } }) = cli.command else { panic!("not run get") };
         assert_eq!(token.token, "kcak_abc");
+    }
+
+    #[test]
+    fn the_event_follower_reads_frames_across_chunks_skips_comments_and_stops_at_the_end() {
+        let mut buf = SseBuffer::default();
+        assert!(buf.push(b": keepalive\n\nid: e-1\nevent: snap").unwrap().is_empty(), "an incomplete frame waits");
+        let frames = buf.push(b"shot\ndata: {\"id\":\"r\",\"terminal\":false}\n\nevent: reset\ndata: {\"reason\":\"lagged\"}\r\n\r\n").unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].id.as_deref(), frames[0].event.as_str()), (Some("e-1"), "snapshot"));
+        assert_eq!(frames[1].id, None, "a control frame has no id");
+        assert_eq!(frame_line(&frames[1]), r#"{"data":{"reason":"lagged"},"event":"reset","id":null}"#);
+        assert_eq!(frame_ends(&frames[0]), None);
+        let end = |event: &str, data: serde_json::Value| frame_ends(&SseFrame { id: None, event: event.into(), data });
+        assert_eq!(end("run.updated", serde_json::json!({"terminal": false})), None);
+        assert_eq!(end("run.updated", serde_json::json!({"terminal": true})), Some(true));
+        assert_eq!(end("run.deleted", serde_json::json!({})), Some(true));
+        assert_eq!(end("session_expired", serde_json::json!({})), Some(false));
+        assert_eq!(end("approval.created", serde_json::json!({"terminal": true})), None, "only a run update ends it");
+    }
+
+    #[test]
+    fn a_multi_byte_character_split_across_chunks_is_not_corrupted_and_a_huge_frame_is_refused() {
+        let frame = "event: run.updated\ndata: {\"note\":\"caf\u{e9} \u{1f600}\"}\n\n".as_bytes();
+        // Split inside the two-byte e-acute and inside the four-byte emoji.
+        let e = frame.iter().position(|b| *b == 0xC3).unwrap();
+        let smile = frame.iter().position(|b| *b == 0xF0).unwrap();
+        let mut buf = SseBuffer::default();
+        let mut got = Vec::new();
+        for part in [&frame[..e + 1], &frame[e + 1..smile + 2], &frame[smile + 2..]] {
+            got.extend(buf.push(part).unwrap());
+        }
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data["note"], "caf\u{e9} \u{1f600}");
+        let mut huge = SseBuffer::default();
+        let err = huge.push(&vec![b'a'; SSE_FRAME_MAX + 1]).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn run_and_tool_call_events_and_approval_parse() {
+        assert!(matches!(parse_tool_call(&["events", ID]), ToolCallAction::Events { .. }));
+        assert!(matches!(parse_tool_call(&["approval", ID]), ToolCallAction::Approval { .. }));
     }
 
     // ---- `tool-call` (direct tool calls) and tool-call keys ----

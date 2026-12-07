@@ -470,16 +470,56 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
             && asked_by != narrow_key_id,
         "the approval names the key that asked: {pending}"
     );
-    let (status, decided) = approvals_api(
-        &owner_key,
-        reqwest::Method::POST,
-        &format!("/v1/approvals/{approval}/decision"),
-        Some(json!({"decision": "approve", "arguments_sha256": pending["arguments_sha256"]})),
-    )?;
+    // The key that STARTED the call reads the parked request with its arguments (cycle E, O10); another key of the user gets 404.
+    let (ok, out, err) = cli(&wide_key, &["tool-call", "approval", &call_id])?;
+    ensure!(ok, "tool-call approval by the starting key: {err}");
+    let mine: Value = serde_json::from_str(&out).context("tool-call approval output")?;
+    ensure!(
+        mine["id"] == approval.as_str()
+            && mine["status"] == "pending"
+            && mine["arguments"].to_string().contains("tc-approved-5"),
+        "the starting key reads the arguments of its parked call: {mine}"
+    );
+    let (ok, out, _) = cli(&narrow_key, &["tool-call", "approval", &call_id])?;
+    ensure!(
+        !ok && !out.contains("tc-approved-5"),
+        "another key of the user does not read them: {out}"
+    );
+    // It follows the call to its end on the event stream while the owner decides.
+    let (follow, decided_by_owner) = std::thread::scope(|scope| -> Result<_> {
+        let follower = scope.spawn(|| cli(&wide_key, &["tool-call", "events", &call_id]));
+        let (status, decided) = approvals_api(
+            &owner_key,
+            reqwest::Method::POST,
+            &format!("/v1/approvals/{approval}/decision"),
+            Some(json!({"decision": "approve", "arguments_sha256": pending["arguments_sha256"]})),
+        )?;
+        let follow = follower
+            .join()
+            .map_err(|_| anyhow::anyhow!("the event follower panicked"))??;
+        Ok((follow, (status, decided)))
+    })?;
+    let (status, decided) = decided_by_owner;
     ensure!(
         status == 200 && decided["status"] == "approved",
         "decision: HTTP {status} {decided}"
     );
+    let (ok, out, err) = follow;
+    ensure!(ok, "tool-call events ended with an error: {err}");
+    let frames: Vec<Value> = out
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()
+        .context("tool-call events prints NDJSON")?;
+    let last = frames.last().context("no frame")?;
+    ensure!(
+        frames[0]["event"] == "snapshot"
+            && last["event"] == "run.updated"
+            && last["data"]["terminal"] == true
+            && last["data"]["status"] == "completed",
+        "the stream runs from a snapshot to the terminal update: {out}"
+    );
+    // (Whether the follower saw the approval resolve or only the run afterwards depends on when it connected: both are valid.)
     let done = wait_status(&wide_key, &call_id, &["completed"])?;
     ensure!(
         done["is_error"] == false

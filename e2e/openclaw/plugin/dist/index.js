@@ -55,10 +55,27 @@ function view(run) {
   };
 }
 
+// The run started with this plugin's key, so the key may read the approval it is parked on (`GET /v1/agent-runs/:id/approval`): the log
+// says what is waiting for approval: the tool and the arguments' digest, never the arguments themselves (a log is not where a call's data belongs).
+// Never fatal, never given to the model.
+async function logParkedApproval(id, approvalId, signal) {
+  try {
+    const a = await call("GET", `/v1/agent-runs/${id}/approval`, { signal });
+    console.error(`[kubeclaw-runs] run ${id} waits for approval ${approvalId}: tool ${a.tool}, arguments digest ${a.arguments_sha256}`);
+  } catch (e) {
+    console.error(`[kubeclaw-runs] run ${id} waits for approval ${approvalId} (its details are not readable: ${e.message})`);
+  }
+}
+
 async function follow(id, { waitForApproval, signal }) {
+  let logged = "";
   for (;;) {
     signal?.throwIfAborted();
     const run = await call("GET", `/v1/agent-runs/${id}?wait=20`, { signal });
+    if (run.status === "waiting" && run.pending_approval_id && run.pending_approval_id !== logged) {
+      logged = run.pending_approval_id;
+      await logParkedApproval(id, logged, signal);
+    }
     // `terminal` is the server's word for "has ended": a new final status needs no change here.
     if (run.terminal) return view(run);
     if (run.status === "waiting" && !waitForApproval) return view(run);

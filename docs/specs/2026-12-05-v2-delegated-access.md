@@ -1,5 +1,7 @@
 # Delegated access: one user seeing and deciding another user's data
 
+> **Superseded in part (API programme, cycle E):** the delegated streams are `GET /v1/delegated/approval-events` and `GET /v1/delegated/activity/events` on the shared stream protocol (`docs/ADMIN-API.md` "Streams"): ids and resume (replay judged by the grants of the moment), `reset {reason}` + `snapshot` after a lag without closing, `session_expired` before a close. D13 (the grant is re-read before each event) and O6 (one read audit row at open) are unchanged.
+
 Date: 2026-12-05. Status: in progress (branch `feat/delegated-access`). Related: `2026-11-20-v2-structured-approvals.md`
 (approvals, D17, "no delegated approver" is lifted by this spec), `2026-11-27-v2-activity.md` (levels),
 `2026-12-02-v2-agent-run-api.md`, `2026-12-05-v2-tool-call-api.md`, `2026-11-29-v2-central-admin-authz.md`.

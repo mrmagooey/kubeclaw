@@ -805,13 +805,15 @@ impl Inner {
 pub struct ApprovalRegistry {
     inner: Mutex<Inner>,
     events: broadcast::Sender<ApprovalEvent>,
+    /// The same events numbered and kept for replay: what the approval event streams resume from (`admin::sse`).
+    journal: crate::admin::sse::Journal<ApprovalEvent>,
     /// The activity hub that sees every event before subscribers do (docs/specs/2026-11-27-v2-activity.md E2).
     activity: Option<std::sync::Arc<crate::activity::ActivityHub>>,
 }
 
 impl Default for ApprovalRegistry {
     fn default() -> Self {
-        ApprovalRegistry { inner: Mutex::default(), events: broadcast::channel(EVENT_CAPACITY).0, activity: None }
+        ApprovalRegistry { inner: Mutex::default(), events: broadcast::channel(EVENT_CAPACITY).0, journal: Default::default(), activity: None }
     }
 }
 
@@ -1076,11 +1078,17 @@ impl ApprovalRegistry {
         self.events.subscribe()
     }
 
+    /// The numbered, replayable form of the events: the source of the approval event streams (ids, `Last-Event-ID`, lag handling).
+    pub fn journal(&self) -> &crate::admin::sse::Journal<ApprovalEvent> {
+        &self.journal
+    }
+
     /// No subscribers is not an error.
     pub fn emit(&self, ev: ApprovalEvent) {
         if let Some(hub) = &self.activity {
             hub.approval_event(&ev);
         }
+        self.journal.publish(ev.clone());
         let _ = self.events.send(ev);
     }
 
