@@ -1,7 +1,7 @@
 //! C3 (docs/specs/2026-12-07-v2-tool-execution-hardening.md, N1 step 5): the run and API-key scope of a nested `/mcp` call.
 //! Only a turn-mode delegation minted inside an agent run is scoped; an ordinary turn is never read from the database here.
 
-use kubeclaw_store::{agent_run, api_key};
+use kubeclaw_store::agent_run;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -60,16 +60,21 @@ impl RunScope {
     }
 }
 
-/// `None` = no such run row (the caller fails closed).
+/// `None` = no such run row, or a run of another principal than `principal` (the caller fails closed). One statement; the key's scope is read live. A run whose API key row is gone
+/// gets an empty key scope: every nested call is refused.
 pub(crate) async fn load_run_scope(
     pool: &PgPool,
     run: Uuid,
+    principal: Uuid,
 ) -> Result<Option<RunScope>, anyhow::Error> {
-    let Some(row) = agent_run::get(pool, run).await? else {
+    let Some(r) = agent_run::scope_inputs(pool, run).await? else {
         return Ok(None);
     };
-    let effective = (row.profile != agent_run::TOOL_CALL_PROFILE).then(|| {
-        row.effective_tools
+    if r.principal != principal {
+        return Ok(None); // a token naming another principal's run: fail closed
+    }
+    let effective = (r.profile != agent_run::TOOL_CALL_PROFILE).then(|| {
+        r.effective_tools
             .as_array()
             .map(|a| {
                 a.iter()
@@ -78,9 +83,10 @@ pub(crate) async fn load_run_scope(
             })
             .unwrap_or_default()
     });
-    let key_scope = match row.api_key_id {
-        Some(key) => api_key::tool_scope(pool, key).await?,
-        None => None,
+    let key_scope = match (r.api_key_id, r.key_row_present) {
+        (Some(_), false) => Some(Vec::new()),
+        (Some(_), true) => r.key_scope,
+        (None, _) => None,
     };
     Ok(Some(RunScope {
         effective,

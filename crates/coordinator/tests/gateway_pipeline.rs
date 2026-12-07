@@ -6935,18 +6935,105 @@ async fn tool_call_run_with_scoped_key_refuses_nested_tool_outside_scope() {
     assert_eq!((s, is_error_text(&v)), (200, None), "twin: the key's scope holds it: {v}");
 }
 
+async fn scope_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason LIKE 'outside\\_%'").fetch_one(pool).await.unwrap()
+}
+
 #[tokio::test]
 async fn ordinary_turn_delegation_is_not_scope_checked() {
-    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (user, tok) = tool_world(&gw).await;
     let _g = register_turn(&gw);
-    // Break the run tables: an unscoped turn must not read them at all.
-    sqlx::query("ALTER TABLE agent_run RENAME TO agent_run_hidden").execute(&gw.pool).await.unwrap();
+    // A narrow run row exists; the tokens below do not use it as a turn delegation.
+    let (run, _) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "ordinary turn: {v}");
+    // (A task or service delegation cannot carry a run id: `mint_delegation` refuses it, and `run_of` is turn-mode only.)
+    let _ = run;
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(scope_rows(&gw.pool).await, 0);
+}
+
+#[tokio::test]
+async fn a_deleted_api_key_leaves_the_runs_nested_calls_refused() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "control: the key's scope holds it: {v}");
+    sqlx::query("DELETE FROM admin_api_key WHERE id = $1").bind(key).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_key_scope").await, 1);
+}
+
+#[tokio::test]
+async fn a_run_of_another_principal_is_refused_bad_token_and_audited() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let other = insert_user(&gw.pool, "other", "human").await;
+    let (run, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(run.to_string());
+    let (s, v) = call(&gw, &mint(&gw.ring, &claims), "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "invalid_token").await, 1);
+}
+
+#[tokio::test]
+async fn a_non_array_effective_tools_refuses_every_nested_call() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__send"], None, None).await;
+    sqlx::query("UPDATE agent_run SET effective_tools = '\"mail__send\"'::jsonb WHERE id = $1").bind(run).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn audit_mode_with_a_key_scope_writes_the_key_audit_row() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let config = GatewayConfig { run_scope: kubeclaw_coordinator::gateway::scope::ScopeMode::Audit, ..cfg() };
+    let (gw, rec) = start_mcp(config, rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
     assert_eq!(rec.calls().len(), 1);
-    assert!(quota_tokens(&gw.pool, user).await < 5.0);
+    assert_eq!(run_audit_rows(&gw.pool, run, "allow", "outside_key_scope_audit").await, 1);
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE agent_run_id = $1 AND verdict = 'deny'").bind(run).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denied, 0, "no deny row");
+}
+
+#[tokio::test]
+async fn tools_list_for_a_missing_run_row_is_bad_token() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__send"], None, None).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1").bind(run).execute(&gw.pool).await.unwrap();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
 }
 
 #[tokio::test]

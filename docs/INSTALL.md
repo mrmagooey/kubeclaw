@@ -1622,7 +1622,7 @@ A call to the workload gateway's `/mcp` made inside an agent run (a subagent, a 
 - the qualified tool `<capability>__<tool>` must be one of the run's `effective_tools`, unless the run is a direct tool call (the reserved `kubeclaw-tool-call` profile, exempt from this bound only); otherwise 403 `outside_run_scope`;
 - if the run was started with an API key that has a `tool_scope`, the qualified tool must be in that scope by exact match; otherwise 403 `outside_key_scope`.
 
-Both are audited as deny rows with the run id and counted in `kubeclaw_gateway_tool_calls_total` under their codes. `tools/list` inside a run lists only the tools the run could call (no audit rows: a listing is not a call). A turn with no agent run is not checked and costs no extra read.
+The key's scope is read live on every call, so editing it takes effect for runs in flight, and a run whose key was deleted (or erased with its principal) has every nested call refused `outside_key_scope`. A token whose run row is missing or belongs to another principal is refused `invalid_token`. Both are audited as deny rows with the run id and counted in `kubeclaw_gateway_tool_calls_total` under their codes. `tools/list` inside a run lists only the tools the run could call (no audit rows: a listing is not a call). A turn with no agent run is not checked and costs no extra read.
 
 `KUBECLAW_GATEWAY_RUN_SCOPE` (`enforce` by default; `audit`; anything else is a startup error) is the rollout switch. In `audit` mode a would-be refusal is allowed and writes exactly one allow audit row with the reason `outside_run_scope_audit` or `outside_key_scope_audit`, and `tools/list` hides nothing.
 

@@ -457,7 +457,7 @@ async fn list_scope(
     let Some(run) = run_of(claims).filter(|_| state.config.run_scope == super::scope::ScopeMode::Enforce) else {
         return Ok(None);
     };
-    match super::scope::load_run_scope(&state.pool, run).await {
+    match super::scope::load_run_scope(&state.pool, run, principal.0).await {
         Ok(Some(s)) => Ok(Some(s)),
         Ok(None) => Err(refuse(state, principal, &claims.via, "mcp:tools/list", Reason::BadToken, Some(run)).await),
         Err(e) => {
@@ -659,7 +659,7 @@ async fn check_run_scope(
     let Some(run) = run_of(claims) else {
         return Ok(());
     };
-    let scope = match super::scope::load_run_scope(&state.pool, run).await {
+    let scope = match super::scope::load_run_scope(&state.pool, run, principal.0).await {
         Ok(Some(s)) => s,
         Ok(None) => return Err(Early::Reason(refuse(state, principal, &claims.via, &plan.resource, Reason::BadToken, Some(run)).await)),
         Err(e) => {

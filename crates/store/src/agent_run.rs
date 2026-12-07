@@ -828,6 +828,38 @@ pub async fn ended_runs_with_running_task(pool: &PgPool, grace: Duration, limit:
     .await?)
 }
 
+/// What the gateway's run scope check reads about a run, in one statement (C3).
+#[derive(Debug, Clone)]
+pub struct ScopeInputs {
+    pub principal: Uuid,
+    pub profile: String,
+    pub effective_tools: Value,
+    pub api_key_id: Option<Uuid>,
+    /// False when `api_key_id` names a key row that no longer exists (the column has no foreign key; erasing a principal deletes its keys).
+    pub key_row_present: bool,
+    pub key_scope: Option<Vec<String>>,
+}
+
+/// The scope inputs of run `id` (its key's scope read live), `None` for no such run.
+pub async fn scope_inputs(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ScopeInputs>> {
+    let row = sqlx::query(
+        "SELECT r.principal, r.profile, r.effective_tools, r.api_key_id, (k.id IS NOT NULL) AS key_row_present, k.tool_scope \
+         FROM agent_run r LEFT JOIN admin_api_key k ON k.id = r.api_key_id WHERE r.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(ScopeInputs {
+        principal: row.try_get("principal")?,
+        profile: row.try_get("profile")?,
+        effective_tools: row.try_get("effective_tools")?,
+        api_key_id: row.try_get("api_key_id")?,
+        key_row_present: row.try_get("key_row_present")?,
+        key_scope: row.try_get("tool_scope")?,
+    }))
+}
+
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<RunRow>> {
     Ok(sqlx::query_as(&format!("SELECT {COLUMNS} FROM agent_run WHERE id = $1"))
         .bind(id)
