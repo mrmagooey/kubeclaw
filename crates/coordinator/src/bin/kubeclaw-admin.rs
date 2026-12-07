@@ -25,8 +25,9 @@ use clap::{Args, Parser, Subcommand};
 )]
 struct Cli {
     /// The coordinator's admin base URL, e.g. http://127.0.0.1:9002.
-    #[arg(long, env = "KUBECLAW_ADMIN_URL", default_value = "")]
-    url: String,
+    /// Required for every command except `openapi --offline`.
+    #[arg(long, env = "KUBECLAW_ADMIN_URL")]
+    url: Option<String>,
 
     /// PEM file of an extra CA to trust for an https:// admin URL (the coordinator's optional
     /// listener TLS with a private CA). Without it the built-in web roots apply.
@@ -3844,8 +3845,23 @@ async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u
     Ok(())
 }
 
+/// `--url` is required for every command except `openapi --offline` (which gets an empty one it never uses).
+fn require_url(url: Option<String>, offline: bool) -> Result<String, clap::Error> {
+    match url {
+        Some(u) if !u.is_empty() => Ok(u),
+        _ if offline => Ok(String::new()),
+        _ => Err(<Cli as clap::CommandFactory>::command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "the following required argument was not provided: --url <URL> (or KUBECLAW_ADMIN_URL)",
+        )),
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // A usage error (exit 2, clap's message) before any client or CA setup.
+    let offline = matches!(&cli.command, Command::Openapi(OpenapiArgs { offline: true, .. }));
+    let url = require_url(cli.url.clone(), offline).unwrap_or_else(|e| e.exit());
     let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
     if let Some(path) = &cli.ca_file {
         let pem = std::fs::read(path)
@@ -3855,11 +3871,9 @@ async fn run() -> anyhow::Result<()> {
         builder = builder.add_root_certificate(cert);
     }
     let client = builder.build().context("building the HTTP client")?;
-    let offline = matches!(&cli.command, Command::Openapi(OpenapiArgs { offline: true, .. }));
-    anyhow::ensure!(offline || !cli.url.is_empty(), "the following required argument was not provided: --url <URL> (or KUBECLAW_ADMIN_URL)");
 
     match cli.command {
-        Command::Openapi(args) => print_openapi(&client, &cli.url, args).await?,
+        Command::Openapi(args) => print_openapi(&client, &url, args).await?,
         Command::Login { username, password } => {
             let password = if password.password_stdin {
                 read_password_stdin()?
@@ -3869,16 +3883,16 @@ async fn run() -> anyhow::Result<()> {
                     .expect("clap's required ArgGroup guarantees exactly one password source")
             };
             let body = local_credentials(&username, &password);
-            login(&client, &cli.url, &body).await?;
+            login(&client, &url, &body).await?;
         }
         Command::LoginOidc => {
             let id_token = read_id_token_stdin()?;
             let body = oidc_credentials(&id_token);
-            login(&client, &cli.url, &body).await?;
+            login(&client, &url, &body).await?;
         }
         Command::Logout(TokenArg { token }) => {
             let resp = client
-                .delete(join_url(&cli.url, "/v1/session"))
+                .delete(join_url(&url, "/v1/session"))
                 .bearer_auth(&token)
                 .send()
                 .await?;
@@ -3890,19 +3904,19 @@ async fn run() -> anyhow::Result<()> {
             println!("logged out");
         }
         Command::Whoami(TokenArg { token }) => {
-            let session = get_session(&client, &cli.url, &token).await?;
+            let session = get_session(&client, &url, &token).await?;
             // The short form `{"id","username"}` of the session's `user`; `session show` prints the whole object.
             let who = serde_json::json!({"id": session["user"]["id"], "username": session["user"]["username"]});
             println!("{}", render_manifest_json(&who));
         }
         Command::Session(SessionArgs { action: SessionAction::Show { token: TokenArg { token } } }) => {
-            let session = get_session(&client, &cli.url, &token).await?;
+            let session = get_session(&client, &url, &token).await?;
             println!("{}", render_manifest_json(&session));
         }
         Command::Password(PasswordArgs { action: PasswordAction::Change { token: TokenArg { token } } }) => {
             let (current, new) = read_two_passwords_stdin()?;
             let resp = client
-                .post(join_url(&cli.url, "/v1/password"))
+                .post(join_url(&url, "/v1/password"))
                 .bearer_auth(&token)
                 .json(&serde_json::json!({"current_password": current, "new_password": new}))
                 .send()
@@ -3923,8 +3937,8 @@ async fn run() -> anyhow::Result<()> {
                 let token = api_key
                     .or(token)
                     .ok_or_else(|| anyhow::anyhow!("one of --token or --api-key is required"))?;
-                let url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
-                    .with_context(|| format!("parsing --url {:?}", cli.url))?;
+                let url = reqwest::Url::parse(&join_url(&url, "/admin/users"))
+                    .with_context(|| format!("parsing --url {:?}", url))?;
                 let all =
                     list_all(&client, url, &token, cli.limit, authenticated_error_message).await?;
                 println!("{}", render_manifest_json(&all));
@@ -3935,8 +3949,8 @@ async fn run() -> anyhow::Result<()> {
                 until,
                 token: TokenArg { token },
             }) => {
-                let mut url = reqwest::Url::parse(&join_url(&cli.url, "/admin/users"))
-                    .with_context(|| format!("parsing --url {:?}", cli.url))?;
+                let mut url = reqwest::Url::parse(&join_url(&url, "/admin/users"))
+                    .with_context(|| format!("parsing --url {:?}", url))?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(s) = &status {
@@ -3958,7 +3972,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "approve"])?)
+                    .post(admin_url(&url, &["users", &username, "approve"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -3978,7 +3992,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["registration"])?,
+                    admin_url(&url, &["registration"])?,
                     &token,
                     rbac_error_message,
                 )
@@ -3992,7 +4006,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .put(admin_url(&cli.url, &["registration"])?)
+                    .put(admin_url(&url, &["registration"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({
                         "mode": mode,
@@ -4028,7 +4042,7 @@ async fn run() -> anyhow::Result<()> {
                 body["fingerprint"] = fp.into();
             }
             let resp = client
-                .post(join_url(&cli.url, "/admin/identities"))
+                .post(join_url(&url, "/admin/identities"))
                 .bearer_auth(&token)
                 .json(&body)
                 .send()
@@ -4045,7 +4059,7 @@ async fn run() -> anyhow::Result<()> {
             token: TokenArg { token },
         }) => {
             let resp = client
-                .delete(admin_url(&cli.url, &["identities", &provider, &subject])?)
+                .delete(admin_url(&url, &["identities", &provider, &subject])?)
                 .bearer_auth(&token)
                 .send()
                 .await?;
@@ -4066,7 +4080,7 @@ async fn run() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("sandbox file has no string \"name\" field"))?
                     .to_string();
                 let resp = client
-                    .put(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .put(admin_url(&url, &["sandboxes", &name])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4082,7 +4096,7 @@ async fn run() -> anyhow::Result<()> {
             }
             SandboxAction::Get(SandboxNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .get(admin_url(&url, &["sandboxes", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4098,7 +4112,7 @@ async fn run() -> anyhow::Result<()> {
             SandboxAction::List(SandboxListArgs { token: TokenArg { token } }) => {
                 let parsed = list_all(
                     &client,
-                    admin_url(&cli.url, &["sandboxes"])?,
+                    admin_url(&url, &["sandboxes"])?,
                     &token,
                     cli.limit,
                     registry_error_message,
@@ -4108,7 +4122,7 @@ async fn run() -> anyhow::Result<()> {
             }
             SandboxAction::Delete(SandboxNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .delete(admin_url(&url, &["sandboxes", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4122,7 +4136,7 @@ async fn run() -> anyhow::Result<()> {
         Command::Volume(VolumeArgs { action }) => match action {
             VolumeAction::Orphans(VolumeOrphansArgs { action }) => match action {
                 VolumeOrphansAction::List(VolumeListArgs { token: TokenArg { token } }) => {
-                    let resp = client.get(admin_url(&cli.url, &["volume-orphans"])?).bearer_auth(&token).send().await?;
+                    let resp = client.get(admin_url(&url, &["volume-orphans"])?).bearer_auth(&token).send().await?;
                     let status = resp.status();
                     let response_body = resp.text().await.unwrap_or_default();
                     if !status.is_success() {
@@ -4137,7 +4151,7 @@ async fn run() -> anyhow::Result<()> {
                         release_body["expected_names_sha256"] = serde_json::Value::String(h);
                     }
                     let resp = client
-                        .post(admin_url(&cli.url, &["volume-orphans", "release"])?)
+                        .post(admin_url(&url, &["volume-orphans", "release"])?)
                         .bearer_auth(&token)
                         .json(&release_body)
                         .send()
@@ -4160,7 +4174,7 @@ async fn run() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("volume class file has no string \"name\" field"))?
                     .to_string();
                 let resp = client
-                    .put(admin_url(&cli.url, &["volumes", &name])?)
+                    .put(admin_url(&url, &["volumes", &name])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4173,7 +4187,7 @@ async fn run() -> anyhow::Result<()> {
             }
             VolumeAction::Get(VolumeNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["volumes", &name])?)
+                    .get(admin_url(&url, &["volumes", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4187,12 +4201,12 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&parsed));
             }
             VolumeAction::List(VolumeListArgs { token: TokenArg { token } }) => {
-                let parsed = list_all(&client, admin_url(&cli.url, &["volumes"])?, &token, cli.limit, registry_error_message).await?;
+                let parsed = list_all(&client, admin_url(&url, &["volumes"])?, &token, cli.limit, registry_error_message).await?;
                 println!("{}", render_manifest_json(&parsed));
             }
             VolumeAction::Delete(VolumeNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["volumes", &name])?)
+                    .delete(admin_url(&url, &["volumes", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4205,7 +4219,7 @@ async fn run() -> anyhow::Result<()> {
             VolumeAction::Instances(VolumeInstancesArgs { name, erase, erase_all, token: TokenArg { token } }) => {
                 if let Some(id) = erase {
                     let resp = client
-                        .delete(admin_url(&cli.url, &["volumes", &name, "instances", &id])?)
+                        .delete(admin_url(&url, &["volumes", &name, "instances", &id])?)
                         .bearer_auth(&token)
                         .send()
                         .await?;
@@ -4216,7 +4230,7 @@ async fn run() -> anyhow::Result<()> {
                     }
                 } else if erase_all {
                     let resp = client
-                        .delete(admin_url(&cli.url, &["volumes", &name, "instances"])?)
+                        .delete(admin_url(&url, &["volumes", &name, "instances"])?)
                         .bearer_auth(&token)
                         .send()
                         .await?;
@@ -4228,7 +4242,7 @@ async fn run() -> anyhow::Result<()> {
                 } else {
                     let parsed = list_all(
                         &client,
-                        admin_url(&cli.url, &["volumes", &name, "instances"])?,
+                        admin_url(&url, &["volumes", &name, "instances"])?,
                         &token,
                         cli.limit,
                         registry_error_message,
@@ -4249,7 +4263,7 @@ async fn run() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("tool output rule file has no string \"name\" field"))?
                     .to_string();
                 let resp = client
-                    .put(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .put(admin_url(&url, &["tool-output-rules", &name])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4265,7 +4279,7 @@ async fn run() -> anyhow::Result<()> {
             }
             ToolOutputRuleAction::Get(ToolOutputRuleNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .get(admin_url(&url, &["tool-output-rules", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4281,7 +4295,7 @@ async fn run() -> anyhow::Result<()> {
             ToolOutputRuleAction::Ls(ToolOutputRuleListArgs { token: TokenArg { token } }) => {
                 let parsed = list_all(
                     &client,
-                    admin_url(&cli.url, &["tool-output-rules"])?,
+                    admin_url(&url, &["tool-output-rules"])?,
                     &token,
                     cli.limit,
                     registry_error_message,
@@ -4291,7 +4305,7 @@ async fn run() -> anyhow::Result<()> {
             }
             ToolOutputRuleAction::Delete(ToolOutputRuleNameArgs { name, token: TokenArg { token } }) => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .delete(admin_url(&url, &["tool-output-rules", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4320,7 +4334,7 @@ async fn run() -> anyhow::Result<()> {
                     })?
                     .to_string();
                 let resp = client
-                    .put(registry_url(&cli.url, kind.url_segment(), Some(&id))?)
+                    .put(registry_url(&url, kind.url_segment(), Some(&id))?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4341,7 +4355,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .get(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
+                    .get(registry_url(&url, kind.url_segment(), Some(&name))?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4360,7 +4374,7 @@ async fn run() -> anyhow::Result<()> {
             }) => {
                 let parsed = list_all(
                     &client,
-                    registry_url(&cli.url, kind.url_segment(), None)?,
+                    registry_url(&url, kind.url_segment(), None)?,
                     &token,
                     cli.limit,
                     registry_error_message,
@@ -4374,7 +4388,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .delete(registry_url(&cli.url, kind.url_segment(), Some(&name))?)
+                    .delete(registry_url(&url, kind.url_segment(), Some(&name))?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4389,7 +4403,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             }) => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["registry", "capabilities", &name, "tools"])?)
+                    .get(admin_url(&url, &["registry", "capabilities", &name, "tools"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4415,7 +4429,7 @@ async fn run() -> anyhow::Result<()> {
                     None
                 };
                 let resp = client
-                    .post(admin_url(&cli.url, &["users"])?)
+                    .post(admin_url(&url, &["users"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "username": username, "password": password }))
                     .send()
@@ -4432,7 +4446,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let password = read_password_stdin()?;
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "password"])?)
+                    .post(admin_url(&url, &["users", &username, "password"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "password": password }))
                     .send()
@@ -4449,20 +4463,20 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["users", &username])?,
+                    admin_url(&url, &["users", &username])?,
                     &token,
                     rbac_error_message,
                 )
                 .await?;
             }
-            UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => user_permissions(&client, &cli.url, &username, channel_instance, &token).await?,
-            UserAction::Watchers { username, all, token: TokenArg { token } } => user_watchers(&client, &cli.url, &username, all, &token).await?,
+            UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => user_permissions(&client, &url, &username, channel_instance, &token).await?,
+            UserAction::Watchers { username, all, token: TokenArg { token } } => user_watchers(&client, &url, &username, all, &token).await?,
             UserAction::Disable {
                 username,
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "disable"])?)
+                    .post(admin_url(&url, &["users", &username, "disable"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4477,7 +4491,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "enable"])?)
+                    .post(admin_url(&url, &["users", &username, "enable"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4488,14 +4502,14 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
             UserAction::SetIntegration { username, state, token: TokenArg { token } } => {
-                set_integration(&client, &cli.url, &username, matches!(state, OnOff::On), &token).await?
+                set_integration(&client, &url, &username, matches!(state, OnOff::On), &token).await?
             }
             UserAction::Erase {
                 username,
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["users", &username, "erase"])?)
+                    .post(admin_url(&url, &["users", &username, "erase"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4521,7 +4535,7 @@ async fn run() -> anyhow::Result<()> {
                 let body: serde_json::Value = serde_json::from_str(&raw)
                     .with_context(|| format!("{} was not valid JSON", file.display()))?;
                 let resp = client
-                    .put(admin_url(&cli.url, &["roles", &name])?)
+                    .put(admin_url(&url, &["roles", &name])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4537,7 +4551,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["roles", &name])?)
+                    .get(admin_url(&url, &["roles", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4551,7 +4565,7 @@ async fn run() -> anyhow::Result<()> {
             RoleAction::List(TokenArg { token }) => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["roles"])?,
+                    admin_url(&url, &["roles"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -4564,7 +4578,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["roles", &name])?)
+                    .delete(admin_url(&url, &["roles", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4583,7 +4597,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["bindings"])?)
+                    .post(admin_url(&url, &["bindings"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({
                         "role": role, "subject_kind": subject_kind, "subject": subject
@@ -4616,7 +4630,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["bindings", &role, &subject_kind, &subject])?,
+                    admin_url(&url, &["bindings", &role, &subject_kind, &subject])?,
                     &token,
                     rbac_error_message,
                 )
@@ -4630,7 +4644,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let resp = client
                     .delete(admin_url(
-                        &cli.url,
+                        &url,
                         &["bindings", &role, &subject_kind, &subject],
                     )?)
                     .bearer_auth(&token)
@@ -4647,7 +4661,7 @@ async fn run() -> anyhow::Result<()> {
                 subject,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["bindings"])?;
+                let mut url = admin_url(&url, &["bindings"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(r) = &role {
@@ -4678,7 +4692,7 @@ async fn run() -> anyhow::Result<()> {
                     })?
                     .to_string();
                 let resp = client
-                    .put(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .put(admin_url(&url, &["channel-instances", &id])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4711,7 +4725,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .get(admin_url(&url, &["channel-instances", &id])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4725,7 +4739,7 @@ async fn run() -> anyhow::Result<()> {
             ChannelInstanceAction::List(TokenArg { token }) => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["channel-instances"])?,
+                    admin_url(&url, &["channel-instances"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -4738,7 +4752,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["channel-instances", &id])?)
+                    .delete(admin_url(&url, &["channel-instances", &id])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4755,7 +4769,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let resp = client
                     .post(admin_url(
-                        &cli.url,
+                        &url,
                         &["channel-instances", &id, "credential"],
                     )?)
                     .bearer_auth(&token)
@@ -4787,7 +4801,7 @@ async fn run() -> anyhow::Result<()> {
                 let request =
                     channel_token_request(&channel_type, &workload, &principal, &entries, ttl_secs);
                 let resp = client
-                    .post(admin_url(&cli.url, &["channel-tokens"])?)
+                    .post(admin_url(&url, &["channel-tokens"])?)
                     .bearer_auth(&token)
                     .json(&request)
                     .send()
@@ -4832,7 +4846,7 @@ async fn run() -> anyhow::Result<()> {
                 segments.push("rotate");
             }
             let resp = client
-                .post(admin_url(&cli.url, &segments)?)
+                .post(admin_url(&url, &segments)?)
                 .bearer_auth(&token)
                 .json(&service_token_request(ttl_secs))
                 .send()
@@ -4860,7 +4874,7 @@ async fn run() -> anyhow::Result<()> {
                 let body: serde_json::Value = serde_json::from_str(&raw)
                     .with_context(|| format!("{} was not valid JSON", file.display()))?;
                 let resp = client
-                    .put(admin_url(&cli.url, &["agent-profiles", &name])?)
+                    .put(admin_url(&url, &["agent-profiles", &name])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -4883,7 +4897,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["agent-profiles", &name])?,
+                    admin_url(&url, &["agent-profiles", &name])?,
                     &token,
                     rbac_error_message,
                 )
@@ -4892,7 +4906,7 @@ async fn run() -> anyhow::Result<()> {
             AgentProfileAction::List(TokenArg { token }) => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["agent-profiles"])?,
+                    admin_url(&url, &["agent-profiles"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -4905,7 +4919,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["agent-profiles", &name])?)
+                    .delete(admin_url(&url, &["agent-profiles", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4924,7 +4938,7 @@ async fn run() -> anyhow::Result<()> {
                 profile,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["agent-runs"])?;
+                let mut url = admin_url(&url, &["agent-runs"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     for (k, v) in [
@@ -4947,7 +4961,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["agent-runs", &id.to_string()])?,
+                    admin_url(&url, &["agent-runs", &id.to_string()])?,
                     &token,
                     rbac_error_message,
                 )
@@ -4958,7 +4972,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["agent-runs", &id.to_string(), "cancel"])?)
+                    .post(admin_url(&url, &["agent-runs", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -4970,11 +4984,11 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
             }
         },
-        Command::Run(RunArgs { action }) => run_command(&client, &cli.url, cli.limit, action).await?,
-        Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &cli.url, cli.limit, action).await?,
-        Command::Tools(ToolsArgs { action }) => tools_command(&client, &cli.url, cli.limit, action).await?,
-        Command::AgentProfiles(AgentProfilesArgs { action }) => agent_profiles_command(&client, &cli.url, cli.limit, action).await?,
-        Command::Authz(AuthzArgs { action }) => authz_command(&client, &cli.url, action).await?,
+        Command::Run(RunArgs { action }) => run_command(&client, &url, cli.limit, action).await?,
+        Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &url, cli.limit, action).await?,
+        Command::Tools(ToolsArgs { action }) => tools_command(&client, &url, cli.limit, action).await?,
+        Command::AgentProfiles(AgentProfilesArgs { action }) => agent_profiles_command(&client, &url, cli.limit, action).await?,
+        Command::Authz(AuthzArgs { action }) => authz_command(&client, &url, action).await?,
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -4984,7 +4998,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .put(admin_url(&cli.url, &["quota"])?)
+                    .put(admin_url(&url, &["quota"])?)
                     .bearer_auth(&token)
                     .json(&quota_subject_request(
                         &subject,
@@ -5003,7 +5017,7 @@ async fn run() -> anyhow::Result<()> {
             QuotaAction::List(TokenArg { token }) => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["quota"])?,
+                    admin_url(&url, &["quota"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -5019,7 +5033,7 @@ async fn run() -> anyhow::Result<()> {
                 let [sk, s, k] = quota_item_segments(&subject, &kind);
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["quota", &sk, &s, &k])?,
+                    admin_url(&url, &["quota", &sk, &s, &k])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5032,7 +5046,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let [sk, s, k] = quota_item_segments(&subject, &kind);
                 let resp = client
-                    .delete(admin_url(&cli.url, &["quota", &sk, &s, &k])?)
+                    .delete(admin_url(&url, &["quota", &sk, &s, &k])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5058,7 +5072,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let group_by = Some(group_by.wire().to_string());
                 let url = with_query(
-                    admin_url(&cli.url, &["usage"])?,
+                    admin_url(&url, &["usage"])?,
                     &[
                         ("from_date", &from_date),
                         ("to_date", &to_date),
@@ -5088,7 +5102,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let url = with_query(
-                    admin_url(&cli.url, &["usage", "calls"])?,
+                    admin_url(&url, &["usage", "calls"])?,
                     &[
                         ("since", &since),
                         ("until", &until),
@@ -5122,7 +5136,7 @@ async fn run() -> anyhow::Result<()> {
                     token: TokenArg { token },
                 } => {
                     let resp = client
-                        .put(admin_url(&cli.url, &["usage", "budgets"])?)
+                        .put(admin_url(&url, &["usage", "budgets"])?)
                         .bearer_auth(&token)
                         .json(&usage_budget_body(&subject, metric, period, &max)?)
                         .send()
@@ -5149,7 +5163,7 @@ async fn run() -> anyhow::Result<()> {
                 } => {
                     let all = list_all(
                         &client,
-                        admin_url(&cli.url, &["usage", "budgets"])?,
+                        admin_url(&url, &["usage", "budgets"])?,
                         &token,
                         cli.limit,
                         rbac_error_message,
@@ -5175,7 +5189,7 @@ async fn run() -> anyhow::Result<()> {
                 } => {
                     let (kind, name) = usage_subject(&subject);
                     let url = admin_url(
-                        &cli.url,
+                        &url,
                         &[
                             "usage",
                             "budgets",
@@ -5201,7 +5215,7 @@ async fn run() -> anyhow::Result<()> {
                     let (kind, name) = usage_subject(&subject);
                     let resp = client
                         .delete(admin_url(
-                            &cli.url,
+                            &url,
                             &[
                                 "usage",
                                 "budgets",
@@ -5230,7 +5244,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let value = read_secret_value(&source)?;
                 let resp = client
-                    .put(admin_url(&cli.url, &["secrets", &name])?)
+                    .put(admin_url(&url, &["secrets", &name])?)
                     .bearer_auth(&token)
                     .json(&SecretValueBody {
                         value: value.as_str(),
@@ -5251,7 +5265,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["secrets"])?)
+                    .post(admin_url(&url, &["secrets"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "name": name, "external_ref": external_ref }))
                     .send()
@@ -5268,7 +5282,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["secrets", &name])?)
+                    .delete(admin_url(&url, &["secrets", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5284,7 +5298,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["secrets", &name])?,
+                    admin_url(&url, &["secrets", &name])?,
                     &token,
                     secret_error_message,
                 )
@@ -5294,7 +5308,7 @@ async fn run() -> anyhow::Result<()> {
                 kind,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["secrets"])?;
+                let mut url = admin_url(&url, &["secrets"])?;
                 if let Some(kind) = &kind {
                     url.query_pairs_mut().append_pair("kind", kind);
                 }
@@ -5311,7 +5325,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["services"])?)
+                    .post(admin_url(&url, &["services"])?)
                     .bearer_auth(&token)
                     .json(&service_add_request(
                         &name,
@@ -5335,7 +5349,7 @@ async fn run() -> anyhow::Result<()> {
                 status,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["services"])?;
+                let mut url = admin_url(&url, &["services"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(u) = &user {
@@ -5357,7 +5371,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["services", &id.to_string()])?,
+                    admin_url(&url, &["services", &id.to_string()])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5368,7 +5382,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["services", &id.to_string()])?)
+                    .delete(admin_url(&url, &["services", &id.to_string()])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5386,19 +5400,19 @@ async fn run() -> anyhow::Result<()> {
                 id,
                 token: TokenArg { token },
             } => {
-                service_transition(&client, &cli.url, &token, id, "approve").await?;
+                service_transition(&client, &url, &token, id, "approve").await?;
             }
             ServiceAction::Reject {
                 id,
                 token: TokenArg { token },
             } => {
-                service_transition(&client, &cli.url, &token, id, "reject").await?;
+                service_transition(&client, &url, &token, id, "reject").await?;
             }
             ServiceAction::Disable {
                 id,
                 token: TokenArg { token },
             } => {
-                service_transition(&client, &cli.url, &token, id, "disable").await?;
+                service_transition(&client, &url, &token, id, "disable").await?;
             }
         },
         Command::Group(GroupArgs { action }) => match action {
@@ -5407,7 +5421,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["groups"])?)
+                    .post(admin_url(&url, &["groups"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "name": name }))
                     .send()
@@ -5421,7 +5435,7 @@ async fn run() -> anyhow::Result<()> {
             GroupAction::List(TokenArg { token }) => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["groups"])?,
+                    admin_url(&url, &["groups"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -5435,7 +5449,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["groups", &name])?,
+                    admin_url(&url, &["groups", &name])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5446,7 +5460,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["groups", &name])?)
+                    .delete(admin_url(&url, &["groups", &name])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5462,7 +5476,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let all = list_all(
                     &client,
-                    admin_url(&cli.url, &["groups", &name, "members"])?,
+                    admin_url(&url, &["groups", &name, "members"])?,
                     &token,
                     cli.limit,
                     rbac_error_message,
@@ -5477,7 +5491,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let resp = client
                     .put(admin_url(
-                        &cli.url,
+                        &url,
                         &["groups", &group, "members", &username],
                     )?)
                     .bearer_auth(&token)
@@ -5496,7 +5510,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 let resp = client
                     .delete(admin_url(
-                        &cli.url,
+                        &url,
                         &["groups", &group, "members", &username],
                     )?)
                     .bearer_auth(&token)
@@ -5518,7 +5532,7 @@ async fn run() -> anyhow::Result<()> {
                 until,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["audit", "authz"])?;
+                let mut url = admin_url(&url, &["audit", "authz"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(u) = &user {
@@ -5541,7 +5555,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&all));
             }
             AuditAction::Mine { verdict, resource, since, until, token: TokenArg { token } } => {
-                let mut url = v1_url(&cli.url, &["audit"])?;
+                let mut url = v1_url(&url, &["audit"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     for (k, v) in [("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
@@ -5554,7 +5568,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("{}", render_manifest_json(&all));
             }
             AuditAction::Export { user, verdict, resource, since, until, after_id, token: TokenArg { token } } => {
-                let mut url = admin_url(&cli.url, &["audit", "authz", "export"])?;
+                let mut url = admin_url(&url, &["audit", "authz", "export"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     for (k, v) in [("user", &user), ("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
@@ -5608,7 +5622,7 @@ async fn run() -> anyhow::Result<()> {
                     body["tools"] = serde_json::json!(tool);
                 }
                 let resp = client
-                    .post(api_key_url(&cli.url, username.as_deref(), &[])?)
+                    .post(api_key_url(&url, username.as_deref(), &[])?)
                     .bearer_auth(&token)
                     .json(&body)
                     .send()
@@ -5633,7 +5647,7 @@ async fn run() -> anyhow::Result<()> {
                 username,
                 token: TokenArg { token },
             } => {
-                let url = api_key_url(&cli.url, username.as_deref(), &[])?;
+                let url = api_key_url(&url, username.as_deref(), &[])?;
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
@@ -5643,7 +5657,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(api_key_url(&cli.url, username.as_deref(), &[&id.to_string()])?)
+                    .delete(api_key_url(&url, username.as_deref(), &[&id.to_string()])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5659,7 +5673,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .delete(admin_url(&url, &["users", &username, "api-keys"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5677,7 +5691,7 @@ async fn run() -> anyhow::Result<()> {
                 include_cancelled,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["schedules"])?;
+                let mut url = admin_url(&url, &["schedules"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(u) = &user {
@@ -5696,7 +5710,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["schedules", &id.to_string()])?,
+                    admin_url(&url, &["schedules", &id.to_string()])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5707,7 +5721,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["schedules", &id.to_string(), "cancel"])?)
+                    .post(admin_url(&url, &["schedules", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5725,7 +5739,7 @@ async fn run() -> anyhow::Result<()> {
                 channel_instance,
                 token: TokenArg { token },
             } => {
-                let url = identity_list_url(&cli.url, needs_relink, channel_instance.as_deref())?;
+                let url = identity_list_url(&url, needs_relink, channel_instance.as_deref())?;
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
             }
@@ -5736,7 +5750,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["identities", &provider, &subject])?,
+                    admin_url(&url, &["identities", &provider, &subject])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5752,7 +5766,7 @@ async fn run() -> anyhow::Result<()> {
                     req["native_identity"] = n.into();
                 }
                 let resp = client
-                    .post(admin_url(&cli.url, &["identity-relinks", "clear"])?)
+                    .post(admin_url(&url, &["identity-relinks", "clear"])?)
                     .bearer_auth(&token)
                     .json(&req)
                     .send()
@@ -5774,7 +5788,7 @@ async fn run() -> anyhow::Result<()> {
             } => {
                 get_item(
                     &client,
-                    admin_url(&cli.url, &["turns", &id.to_string()])?,
+                    admin_url(&url, &["turns", &id.to_string()])?,
                     &token,
                     rbac_error_message,
                 )
@@ -5784,7 +5798,7 @@ async fn run() -> anyhow::Result<()> {
                 user,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["turns"])?;
+                let mut url = admin_url(&url, &["turns"])?;
                 if let Some(u) = &user {
                     url.query_pairs_mut().append_pair("user", u);
                 }
@@ -5796,7 +5810,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["turns", &id.to_string(), "cancel"])?)
+                    .post(admin_url(&url, &["turns", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5814,7 +5828,7 @@ async fn run() -> anyhow::Result<()> {
                 status,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["tasks"])?;
+                let mut url = admin_url(&url, &["tasks"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(u) = &user {
@@ -5832,7 +5846,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["tasks", &id.to_string()])?)
+                    .get(admin_url(&url, &["tasks", &id.to_string()])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5848,7 +5862,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["tasks", &id.to_string(), "cancel"])?)
+                    .post(admin_url(&url, &["tasks", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5866,7 +5880,7 @@ async fn run() -> anyhow::Result<()> {
                 status,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["approvals"])?;
+                let mut url = admin_url(&url, &["approvals"])?;
                 {
                     let mut q = url.query_pairs_mut();
                     if let Some(u) = &user {
@@ -5884,7 +5898,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["approvals", &id.to_string()])?)
+                    .get(admin_url(&url, &["approvals", &id.to_string()])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5900,7 +5914,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .post(admin_url(&cli.url, &["approvals", &id.to_string(), "deny"])?)
+                    .post(admin_url(&url, &["approvals", &id.to_string(), "deny"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5920,7 +5934,7 @@ async fn run() -> anyhow::Result<()> {
                 conversation_ref,
                 token: TokenArg { token },
             } => {
-                let mut url = admin_url(&cli.url, &["conversations"])?;
+                let mut url = admin_url(&url, &["conversations"])?;
                 let q = conversation_ls_query(
                     channel_instance.as_deref(),
                     user.as_deref(),
@@ -5942,7 +5956,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .get(admin_url(&cli.url, &["conversations", &id])?)
+                    .get(admin_url(&url, &["conversations", &id])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5959,7 +5973,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["conversations", &id])?)
+                    .delete(admin_url(&url, &["conversations", &id])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5976,7 +5990,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .put(admin_url(&cli.url, &["conversations", &id, "owner"])?)
+                    .put(admin_url(&url, &["conversations", &id, "owner"])?)
                     .bearer_auth(&token)
                     .json(&serde_json::json!({ "username": username }))
                     .send()
@@ -5988,15 +6002,15 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("conversation {id} is now owned by {username}");
             }
-            ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
-            ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
+            ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &url, &id, true, &token).await?,
+            ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &url, &id, false, &token).await?,
         },
-        Command::AccessGrant(args) => access_grant_command(&client, &cli.url, cli.limit, args).await?,
+        Command::AccessGrant(args) => access_grant_command(&client, &url, cli.limit, args).await?,
         Command::Retention(RetentionArgs { action }) => match action {
             RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
                 let days = days.map(|d| d.to_string());
                 let url = with_query(
-                    admin_url(&cli.url, &["retention", "conversations", "preview"])?,
+                    admin_url(&url, &["retention", "conversations", "preview"])?,
                     &[("days", &days), ("channel_instance", &channel_instance)],
                 );
                 let body = get_json(&client, url, &token).await?;

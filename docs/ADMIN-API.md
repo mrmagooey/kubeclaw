@@ -536,7 +536,7 @@ No grant. Session or API key (a tool-call key is `403 key_scope`). The caller's 
 
 ### GET /v1/openapi.json
 
-Any valid credential, a tool-scoped key too (it is on the confinement list on purpose: the document is the static shape of the API, the same for every caller, with nothing of the deployment in it). The OpenAPI 3.1 description of the admin listener, built from the route table and the schemas declared next to each handler (see "Machine-readable reference" under Conventions). `ETag` (a digest of the document) and `Cache-Control: private, max-age=3600`; a request with `If-None-Match` of the current tag answers `304`. The same document is checked in as `docs/openapi.json`.
+Any valid credential, a tool-scoped key too (it is on the confinement list on purpose: the document is the static shape of the API, the same for every caller, with nothing of the deployment in it). The OpenAPI 3.1 description of the admin listener, built from the route table and the schemas declared next to each handler (see "Machine-readable reference" under Conventions). `ETag` (a digest of the document) and `Cache-Control: private, no-cache` (a client revalidates with the tag every time, so it sees a new document right after an upgrade); a request whose `If-None-Match` lists the current tag (a comma-separated list, weak validators and `*` are accepted) answers `304`. The same document is checked in as `docs/openapi.json`.
 
 ### GET /healthz
 
@@ -1227,7 +1227,7 @@ Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and th
 
 ### POST /admin/volume-orphans/release
 
-Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `503` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
+Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `503` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volume-orphans:release`, `via` `admin`).
 
 ## Channel instances
 

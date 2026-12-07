@@ -348,7 +348,7 @@ cannot touch PVCs (RBAC component missing, no runner), `503 kubernetes_unavailab
 Order: auth and grant, body, `409 no_hold` (nothing is held), `409 volumes_unavailable`, the orphan listing (`503 kubernetes_unavailable`
 on error: the hold is NOT released), `409 orphans_changed` (`{"current": n}`) when the count differs, then
 `volume::release_restore_hold(pool, actor)` (`UPDATE ... WHERE id = (SELECT max(id)) AND released_at IS NULL`, sets `released_at` and
-`released_by`; zero rows -> `409 no_hold`), one audit row (principal = caller, verb `admin`, resource `volumes:orphans`, `via` `'admin'`,
+`released_by`; zero rows -> `409 no_hold`), one audit row (principal = caller, verb `admin`, resource `volume-orphans:release`, `via` `'admin'`,
 reason `restore hold released: expected_orphans=N`), gauge 0. `200 {"released": true, "orphans": N}`. The count guard compares the number,
 not the set: a different set of the same size passes, and an orphan that ages past the grace after release is deleted by the next sweep
 (risk 427). The class name `orphans` is reserved (`PUT /admin/volumes/orphans` -> `400 invalid_volume`; the static route wins over
@@ -386,7 +386,7 @@ All rows are `authz_audit`; `user:<uuid>` carries the UUID only, never the usern
 | audit export starts | caller | read | `audit:export` | `admin` |
 | self-erase requested, confirmed, refused | the user | admin | `user:<uuid>` | `self` |
 | self-erase erases (principal rows, owned conversations, fallback) | the user | admin | `user:<uuid>`, `conversation:<uuid>` | `self` |
-| restore hold released | caller | admin | `volumes:orphans` | `admin` |
+| restore hold released | caller | admin | `volume-orphans:release` | `admin` |
 
 The admin erase keeps `via` `'admin'`; its rows are unchanged.
 

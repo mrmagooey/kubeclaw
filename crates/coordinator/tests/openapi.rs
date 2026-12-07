@@ -508,3 +508,35 @@ async fn a_route_accepts_exactly_the_query_parameters_it_declares() {
         "routes whose query parameters could not be probed"
     );
 }
+
+#[tokio::test]
+async fn the_document_route_serves_the_document_with_validators() {
+    let e = env().await;
+    let token = e.root().await;
+    let url = format!("http://{}/v1/openapi.json", e.addr);
+    let get = |inm: Option<&str>| {
+        let mut r = e.http.get(&url).bearer_auth(&token);
+        if let Some(v) = inm {
+            r = r.header("If-None-Match", v);
+        }
+        r.send()
+    };
+    let first = get(None).await.unwrap();
+    assert_eq!(first.status(), 200);
+    let tag = first.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(first.headers()["cache-control"], "private, no-cache");
+    let body: Value = first.json().await.unwrap();
+    assert_eq!(&body, openapi::document());
+    for inm in [
+        tag.clone(),
+        format!("W/{tag}"),
+        format!("\"other\", {tag}"),
+        "*".to_string(),
+    ] {
+        let r = get(Some(&inm)).await.unwrap();
+        assert_eq!(r.status(), 304, "If-None-Match: {inm}");
+        assert_eq!(r.headers()["etag"].to_str().unwrap(), tag);
+    }
+    let r = get(Some("\"other\"")).await.unwrap();
+    assert_eq!(r.status(), 200);
+}

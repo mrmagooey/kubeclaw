@@ -594,7 +594,7 @@ pub async fn release_orphans_route(
     crate::turn::volume::set_orphan_sweep_held(false);
     let reason = format!("restore hold released: expected_orphans={}", body.expected_orphans);
     if let Err(e) =
-        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volumes:orphans", "allow", &reason, Some("admin")).await
+        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volume-orphans:release", "allow", &reason, Some("admin")).await
     {
         tracing::error!(error = ?e, "writing the restore hold release audit row failed");
     }

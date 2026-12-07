@@ -26,32 +26,49 @@ pub(crate) fn api() -> Vec<RouteDoc> {
         .no_content(304)]
 }
 
-fn etag() -> &'static str {
-    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TAG.get_or_init(|| {
-        let digest = Sha256::digest(document().to_string().as_bytes());
+/// The document serialized once per process, with its `ETag`: it changes only with the binary.
+fn cached() -> &'static (bytes::Bytes, String) {
+    static CACHE: std::sync::OnceLock<(bytes::Bytes, String)> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let bytes = serde_json::to_vec(document()).expect("the document serializes");
+        let digest = Sha256::digest(&bytes);
         let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        format!("\"{hex}\"")
+        (bytes::Bytes::from(bytes), format!("\"{hex}\""))
     })
 }
 
+/// `If-None-Match` per RFC 9110: `*`, or a comma-separated list of entity tags compared weakly (a `W/` prefix is ignored).
+fn matches_tag(header: &str, tag: &str) -> bool {
+    header
+        .split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
+}
+
 async fn openapi_route(headers: HeaderMap, StrictQuery(_): StrictQuery<NoParams>) -> Response {
-    let tag = etag();
-    let mut resp = if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        == Some(tag)
-    {
+    let (bytes, tag) = cached();
+    let fresh = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| matches_tag(v, tag));
+    let mut resp = if fresh {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        axum::Json(document()).into_response()
+        let mut r = bytes.clone().into_response();
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        r
     };
     let h = resp.headers_mut();
     h.insert(header::ETAG, HeaderValue::from_str(tag).expect("hex"));
-    // The document changes only with the binary; the response is for an authenticated caller, so it is `private`.
+    // The document changes with the binary and the response is for an authenticated caller: `private`; `no-cache` makes a client
+    // revalidate with the ETag every time, so it sees a new document right after an upgrade.
     h.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
+        HeaderValue::from_static("private, no-cache"),
     );
     resp
 }

@@ -143,7 +143,7 @@ fn a_restore_marker_holds_the_orphan_sweep_until_the_operator_releases_it() -> R
         "t"
     );
     assert!(
-        psql_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'volumes:orphans' AND via = 'admin' AND reason LIKE 'restore hold released: expected_orphans=%' AND created_at > now() - interval '5 minutes'")?
+        psql_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'volume-orphans:release' AND via = 'admin' AND reason LIKE 'restore hold released: expected_orphans=%' AND created_at > now() - interval '5 minutes'")?
             .parse::<i64>()?
             >= 1,
         "the release wrote its audit row"

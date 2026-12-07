@@ -212,7 +212,7 @@ async fn an_orphan_is_kept_while_held_and_deleted_after_release_and_the_other_st
     // One audit row for the release, naming the caller and the count.
     type AuditRow = (Option<Uuid>, String, String, Option<String>, String);
     let rows: Vec<AuditRow> = sqlx::query_as(
-        "SELECT principal, verb, verdict, via, reason FROM authz_audit WHERE resource = 'volumes:orphans'",
+        "SELECT principal, verb, verdict, via, reason FROM authz_audit WHERE resource = 'volume-orphans:release'",
     )
     .fetch_all(&w.pool)
     .await
