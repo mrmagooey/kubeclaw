@@ -58,6 +58,9 @@ use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
 
+/// The most events of visible-candidate owners a reconnect replays; more gets `reset` and a snapshot.
+const REPLAY_MAX: usize = 256;
+
 pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/delegated/approvals", list_route, DELEGATED)
@@ -421,21 +424,30 @@ struct Feed {
 type Item = Arc<Sequenced<ApprovalEvent>>;
 
 impl Feed {
-    /// The frame for `ev` when its owner is still visible (the grant is read now), else nothing. A replayed event goes through here too,
-    /// so it is judged by the grants as they are at replay time.
-    async fn on_event(&mut self, ev: &Sequenced<ApprovalEvent>) -> Option<Event> {
+    /// The owner and event name of `ev`, when it is worth a grant check at all (a candidate owner; a `created` the snapshot already showed
+    /// is not).
+    fn worth_checking<'e>(
+        &self,
+        ev: &'e Sequenced<ApprovalEvent>,
+    ) -> Option<(&'static str, &'e ApprovalView)> {
         let (name, view) = match &ev.item {
             ApprovalEvent::Created(v) => ("approval.created", v),
             ApprovalEvent::Resolved(v) => ("approval.resolved", v),
         };
-        let owner = view.principal.0;
-        if !self.candidates.knows(owner) {
+        if !self.candidates.knows(view.principal.0) {
             return None;
         }
         if name == "approval.created" && self.in_snapshot.contains(&view.id) {
             return None;
         }
-        // A failed lookup delivers nothing (fail closed).
+        Some((name, view))
+    }
+
+    /// The frame for a live `ev` when its owner is still visible (the grant is read now), else nothing. Fresh per event: the grant and the
+    /// caller's effective grants (a new `Delegate`) are read now, not at snapshot time. A failed lookup delivers nothing (fail closed).
+    async fn on_event(&mut self, ev: &Sequenced<ApprovalEvent>) -> Option<Event> {
+        let (name, view) = self.worth_checking(ev)?;
+        let owner = view.principal.0;
         let grant = delegation::can(&self.state.pool, self.caller, SCOPE, owner)
             .await
             .ok()
@@ -444,18 +456,61 @@ impl Feed {
             self.candidates.labels.remove(&owner);
             return None;
         };
-        // Fresh per event: the grant above and the caller's effective grants (a new `Delegate`) are read now, not at snapshot time.
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);
+        Some(self.frame_for(ev.seq, name, view, &grant, &who).await)
+    }
+
+    async fn frame_for(
+        &self,
+        seq: u64,
+        name: &str,
+        view: &ApprovalView,
+        grant: &GrantRow,
+        who: &Delegate<'_>,
+    ) -> Event {
         let body = project(
             &self.state,
-            &who,
-            Some(&grant),
+            who,
+            Some(grant),
             view,
-            &Target::from_grant(&grant).label(),
+            &Target::from_grant(grant).label(),
             None,
         )
         .await;
-        Some(sse::data(&sse::event_id(&self.epoch, ev.seq), name, &body))
+        sse::data(&sse::event_id(&self.epoch, seq), name, &body)
+    }
+
+    /// More events to examine than a reconnect may cost: the client gets `reset` (`expired`) and a snapshot instead.
+    fn too_much_to_replay(&self, events: &[Arc<Sequenced<ApprovalEvent>>]) -> bool {
+        events
+            .iter()
+            .filter(|e| self.worth_checking(e).is_some())
+            .count()
+            > REPLAY_MAX
+    }
+
+    /// The frames of a replay batch. Replay applies the grants as they are NOW (D13): they are read ONCE for the whole batch (one query for
+    /// the caller's active grants, one `Delegate` for the effective grants) instead of per event, so a reconnect costs a constant number of
+    /// reads before the first byte. One check per batch still satisfies "current visibility": the batch is judged at one moment, which is the
+    /// moment of the reconnect, and every event after it goes through the per-event live check of `on_event`. A failed read delivers nothing.
+    async fn replay(&mut self, events: &[Arc<Sequenced<ApprovalEvent>>]) -> Vec<Event> {
+        let Ok(grants) = active_grants(&self.state, self.caller).await else {
+            return Vec::new();
+        };
+        let who = Delegate::new(self.state.policy.as_ref(), self.caller);
+        let mut frames = Vec::new();
+        for ev in events {
+            let Some((name, view)) = self.worth_checking(ev) else {
+                continue;
+            };
+            match grants.get(&view.principal.0).filter(|g| g.covers(SCOPE)) {
+                Some(grant) => frames.push(self.frame_for(ev.seq, name, view, grant, &who).await),
+                None => {
+                    self.candidates.labels.remove(&view.principal.0);
+                }
+            }
+        }
+        frames
     }
 
     /// The `snapshot` of the visible pending approvals, read now. The id is the journal head read BEFORE the reads. Reloads the
@@ -602,13 +657,15 @@ async fn events_route(
         state.turns.approvals().journal().replay_after(after)
     });
     let first = match start {
+        Start::Replay(events, _) if feed.too_much_to_replay(&events) => {
+            vec![
+                sse::reset(sse::ResetReason::Expired),
+                feed.snapshot_for(&visible).await?,
+            ]
+        }
         Start::Replay(events, after) => {
             feed.high_water = events.last().map_or(after, |e| e.seq);
-            let mut frames = Vec::new();
-            for e in &events {
-                frames.extend(feed.on_event(e).await);
-            }
-            frames
+            feed.replay(&events).await
         }
         Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot_for(&visible).await?],
         Start::Fresh => vec![feed.snapshot_for(&visible).await?],
