@@ -159,3 +159,18 @@ pub async fn cancel_schedule_route(
     let users = UserRefs::load_after_effect(&state.pool, ids).await;
     Ok(Json(schedule_json(&row, &users)))
 }
+
+/// The declarations of these routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    vec![
+        doc("GET", "/admin/schedules", "List every user's schedules, newest first.", "schedules")
+            .paged()
+            .query("user", string(), "Only schedules of this user (username).")
+            .query("include_cancelled", boolean(), "Also cancelled schedules.")
+            .ok(200, page(r("Schedule"))),
+        doc("GET", "/admin/schedules/:id", "One schedule.", "schedules").ok(200, r("Schedule")),
+        doc("POST", "/admin/schedules/:id/cancel", "Cancel a schedule (repeatable).", "schedules").ok(200, r("Schedule")),
+    ]
+}

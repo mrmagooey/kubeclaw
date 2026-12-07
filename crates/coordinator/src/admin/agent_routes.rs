@@ -382,3 +382,47 @@ fn foreground_run_refusal(run: &RunRow) -> Response {
     )
     .into_response_with_turn(&run.parent_turn_id)
 }
+
+/// The declarations of the agent profile and operator agent run routes.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    let put = obj_opt(
+        vec![("description", string()), ("system_prompt", string()), ("tools", array(string()))],
+        vec![
+            ("name", string()),
+            ("model", nullable(string())),
+            ("max_iterations", integer()),
+            ("max_output_tokens", nullable(integer())),
+            ("timeout_secs", integer()),
+            ("default_deadline_secs", integer()),
+            ("modes", enum_of(&["foreground", "background", "both"])),
+            ("thinking_budget_tokens", nullable(integer())),
+        ],
+    );
+    let item = || one_of(vec![r("OperatorAgentRunItem"), r("OperatorToolCallItem")]);
+    let full = || one_of(vec![r("OperatorAgentRun"), r("OperatorToolCall")]);
+    vec![
+        doc("GET", "/admin/agent-profiles", "List agent profiles, ordered by name.", "agent-profiles").paged().ok(200, page(r("AgentProfile"))),
+        doc("PUT", "/admin/agent-profiles/:name", "Create or replace an agent profile (201 created, 200 replaced).", "agent-profiles")
+            .body(put)
+            .ok(201, r("AgentProfilePut"))
+            .ok(200, r("AgentProfilePut"))
+            .errors(&["invalid_agent_profile", "limit_reached"]),
+        doc("GET", "/admin/agent-profiles/:name", "One agent profile.", "agent-profiles").ok(200, r("AgentProfile")),
+        doc("DELETE", "/admin/agent-profiles/:name", "Delete an agent profile (repeatable).", "agent-profiles").no_content(204),
+        doc("GET", "/admin/agent-runs", "List every user's API-started runs and direct tool calls, newest first (a tool call withholds task and result).", "agent-runs")
+            .paged()
+            .query("user", string(), "Only runs of this user (username).")
+            .query("conversation", uuid(), "Only runs of this conversation.")
+            .query("status", r("RunStatus"), "Only runs in this status.")
+            .query("profile", string(), "Only runs of this agent profile.")
+            .ok(200, page(item()))
+            .errors(&["invalid_id"]),
+        doc("GET", "/admin/agent-runs/:id", "One run (an agent run or a direct tool call).", "agent-runs").ok(200, full()),
+        doc("POST", "/admin/agent-runs/:id/cancel", "Cancel a background run (202 requested, 200 when its task already ended).", "agent-runs")
+            .ok(202, full())
+            .ok(200, full())
+            .errors(&["foreground_run"]),
+    ]
+}
