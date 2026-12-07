@@ -764,7 +764,6 @@ async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapsho
     }
 }
 
-
 // ------------------------------------------------------------------------------------------------------ replay isolation, crafted ids, caps
 
 #[tokio::test]
@@ -788,7 +787,10 @@ async fn an_owners_replay_never_contains_another_users_events() {
     let mut got = Vec::new();
     while got.len() < mine.len() {
         let f = replay.next().await;
-        assert_eq!(f.name, "approval.created", "a replay has no snapshot or reset");
+        assert_eq!(
+            f.name, "approval.created",
+            "a replay has no snapshot or reset"
+        );
         got.push(f.data["id"].as_str().unwrap().to_string());
     }
     assert_eq!(got, mine, "exactly alice's events, in order, none of bob's");
@@ -800,7 +802,8 @@ async fn an_owners_replay_never_contains_another_users_events() {
 }
 
 #[tokio::test]
-async fn a_crafted_last_event_id_is_a_reset_and_a_snapshot_on_every_stream_never_an_error_or_a_hang() {
+async fn a_crafted_last_event_id_is_a_reset_and_a_snapshot_on_every_stream_never_an_error_or_a_hang(
+) {
     let c = ctx().await;
     for s in ALL {
         let epoch = epoch_of(&c.open(s).await.next().await);
@@ -809,12 +812,26 @@ async fn a_crafted_last_event_id_is_a_reset_and_a_snapshot_on_every_stream_never
             // Parses, but names an event never issued.
             (
                 format!("{epoch}-18446744073709551615").into_bytes(),
-                if RESUMABLE.contains(&s) { "unknown_id" } else { "expired" },
+                if RESUMABLE.contains(&s) {
+                    "unknown_id"
+                } else {
+                    "expired"
+                },
             ),
             // Overflows a u64, is a very long digit string, a very long epoch.
-            (format!("{epoch}-18446744073709551616").into_bytes(), "unknown_id"),
+            (
+                format!("{epoch}-18446744073709551616").into_bytes(),
+                "unknown_id",
+            ),
             (format!("{epoch}-{huge}").into_bytes(), "unknown_id"),
-            (format!("{}-1", "a".repeat(4000)).into_bytes(), if RESUMABLE.contains(&s) { "restart" } else { "unknown_id" }),
+            (
+                format!("{}-1", "a".repeat(4000)).into_bytes(),
+                if RESUMABLE.contains(&s) {
+                    "restart"
+                } else {
+                    "unknown_id"
+                },
+            ),
             // Not ASCII at all (obs-text bytes are legal in a header value).
             (b"\xff\xfe\xfd-1".to_vec(), "unknown_id"),
             (format!("{epoch}-\u{e9}").into_bytes(), "unknown_id"),
@@ -831,7 +848,8 @@ async fn a_crafted_last_event_id_is_a_reset_and_a_snapshot_on_every_stream_never
 }
 
 #[tokio::test]
-async fn the_global_cap_of_a_family_answers_429_with_retry_after_while_the_per_principal_cap_has_room() {
+async fn the_global_cap_of_a_family_answers_429_with_retry_after_while_the_per_principal_cap_has_room(
+) {
     let c = ctx_with(|s| {
         s.with_approval_stream_caps(1, 4)
             .with_activity_stream_caps(1, 4)
@@ -858,7 +876,10 @@ async fn the_global_cap_of_a_family_answers_429_with_retry_after_while_the_per_p
                 .await
                 .unwrap();
         assert_eq!(refused.status(), 429, "{s:?}");
-        assert!(refused.headers().get("retry-after").is_some(), "{s:?}: Retry-After");
+        assert!(
+            refused.headers().get("retry-after").is_some(),
+            "{s:?}: Retry-After"
+        );
         let v: Value = refused.json().await.unwrap();
         assert_eq!(v["code"], "too_many_streams", "{s:?}");
         drop(held);
