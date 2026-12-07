@@ -137,7 +137,9 @@ fn every_declared_schema_compiles_and_every_reference_resolves() {
                 && !["Timestamp"].contains(&k.as_str())
         })
         .collect();
-    assert!(unused.len() < components.len(), "{unused:?}");
+    // Every component is referenced (the one exception, `Timestamp`, is the named type of `ts()`, which inlines it); a new unused one is a
+    // dead declaration.
+    assert!(unused.is_empty(), "components nothing references: {unused:?}");
 }
 
 #[test]

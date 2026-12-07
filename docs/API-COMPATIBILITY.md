@@ -24,7 +24,9 @@ Within `/v1` the following do not change incompatibly:
 
 A minor release may add to `/v1`. A client must therefore:
 
-- ignore response keys it does not know;
+- ignore response keys it does not know. The response schemas of the OpenAPI document are CLOSED IN THIS VERSION of the document
+  (`additionalProperties: false` describes exactly what that server version emits): a code generator must not be configured to reject
+  additions, and a client built from the document of one release must still tolerate the keys of the next;
 - treat an unknown value of an enumeration generically: a new `status`, a new event name on a stream, a new `kind`, a new
   `reason`; for an event name that means ignoring the frame, for a status showing it as is;
 - expect new error codes within a status class (a new `409` code beside the known ones: handle it as a `409`, and read `code` only
@@ -37,7 +39,7 @@ document, and must not rely on a parameter that it has seen only in an OpenAPI d
 
 ## What is not covered
 
-- **`/admin/*`.** The operator surface may change between minor versions. Every such change is listed under "API" in the CHANGELOG.
+- **`/admin/*`.** The operator surface may change between minor versions. Changes to `/admin` are listed under "API" in the CHANGELOG (the intention of the maintainers, not a guarantee that a test enforces).
 - The `message` text of an error (read `code`, and `field`), and the order of keys in a JSON object or of frames that carry no ordering guarantee in the reference.
 - Behaviour the reference does not document, including timing, and which of two valid errors a request with two faults gets.
 - The test-only hooks (the `test-hooks` feature of the coordinator, the traffic validator and anything a test binary sets).

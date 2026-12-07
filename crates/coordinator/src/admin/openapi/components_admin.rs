@@ -272,8 +272,10 @@ fn op_tool_call_item() -> Value {
 
 fn op_run_detail(mut p: Vec<(&'static str, Value)>) -> Value {
     p.extend([
+        // The profile as it was when the run was admitted: a stored copy of an operator document (the agent profile), kept open on purpose.
         ("profile_snapshot", any()),
-        ("effective_tools", any()),
+        // The qualified names of the tools the run may call (`effective_tools`).
+        ("effective_tools", array(string())),
         ("owner_instance", nullable(uuid())),
         ("lease_until", ts_or_null()),
         ("resume_count", integer()),
@@ -285,12 +287,23 @@ fn op_run_detail(mut p: Vec<(&'static str, Value)>) -> Value {
     obj(p)
 }
 
+/// `kubeclaw_store::agent_run::RunAttachment`: the summary of an attachment handle at admission, no bytes.
+fn run_attachment() -> Value {
+    obj(vec![
+        ("handle", string()),
+        ("sha256", string()),
+        ("mime", string()),
+        ("size", integer()),
+        ("name", nullable(string())),
+    ])
+}
+
 fn op_agent_run() -> Value {
     let mut p = op_run_base("agent_run");
     p.extend([
         ("result_preview", string()),
         ("task", string()),
-        ("attachments", any()),
+        ("attachments", array(run_attachment())),
     ]);
     op_run_detail(p)
 }
@@ -474,8 +487,7 @@ fn service() -> Value {
         ("host", string()),
         ("port", integer()),
         ("path_prefix", string()),
-        // The auth position document (`bearer`, `header:<Name>`, ...), as stored.
-        ("position", any()),
+        ("position", credential_position()),
         ("shared_secret", nullable(string())),
         (
             "status",
@@ -537,18 +549,34 @@ fn budget_subject() -> Value {
     ])
 }
 
-fn budget() -> Value {
-    // `limit` and `spent` are a token count (integer) or a decimal dollar string, by `metric`.
-    let amount = || one_of(vec![integer(), string()]);
-    obj(vec![
-        ("subject", budget_subject()),
-        ("metric", enum_of(&super::enums::metrics())),
-        ("period", enum_of(&super::enums::periods())),
-        ("limit", amount()),
-        ("spent", amount()),
-        ("unpriced_calls", integer()),
-        ("resets_at", ts()),
+/// The stored auth position (`kubeclaw_broker::CredentialPosition`): the bare string `header` (`Authorization: Bearer`) or a tagged object.
+fn credential_position() -> Value {
+    let tagged = |kind: &str, key: &'static str| obj(vec![("type", constant(kind)), (key, string())]);
+    one_of(vec![
+        constant("header"),
+        tagged("body", "field"),
+        tagged("basic", "username_field"),
+        tagged("header", "name"),
+        tagged("query", "param"),
+        tagged("json_body", "field"),
     ])
+}
+
+/// A budget is one of two closed shapes, discriminated by `metric`: a `tokens` budget counts in integers, a `cost_usd` budget in decimal
+/// dollar strings (`"25.50"`), for `limit` and `spent` alike.
+fn budget() -> Value {
+    let shape = |metric: &str, amount: Value| {
+        obj(vec![
+            ("subject", budget_subject()),
+            ("metric", constant(metric)),
+            ("period", enum_of(&super::enums::periods())),
+            ("limit", amount.clone()),
+            ("spent", amount),
+            ("unpriced_calls", integer()),
+            ("resets_at", ts()),
+        ])
+    };
+    one_of(vec![shape("tokens", integer()), shape("cost_usd", string())])
 }
 
 fn usage_admin_report() -> Value {
@@ -583,11 +611,12 @@ fn usage_call() -> Value {
     ])
 }
 
+/// Exactly one of `user` and `channel_instance` (there is no global bucket): `validation::quota_subject_error` refuses anything else.
 fn quota_subject() -> Value {
-    obj_opt(
-        vec![],
-        vec![("user", string()), ("channel_instance", string())],
-    )
+    one_of(vec![
+        obj(vec![("user", string())]),
+        obj(vec![("channel_instance", string())]),
+    ])
 }
 
 fn quota_bucket() -> Value {

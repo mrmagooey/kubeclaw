@@ -94,17 +94,22 @@ fn classify(msg: &str) -> Fault {
     }
 }
 
-/// Test builds: the names serde lists after `expected` (`unknown field `x`, expected one of `a`, `b``; none for an empty struct).
+/// The names serde lists after `expected` (`unknown field `x`, expected one of `a`, `b``; `expected `a`` for one field; none for an empty
+/// struct). Parsed from serde's message text: `expected_names_parse_serdes_real_messages` pins the wording against the real errors.
 #[cfg(any(test, feature = "test-hooks"))]
-fn with_expected(e: AdminError, msg: &str) -> AdminError {
+fn expected_names(msg: &str) -> Vec<String> {
     let tail = msg.split_once("expected").map_or("", |(_, t)| t);
-    let names = tail
-        .split('`')
+    tail.split('`')
         .skip(1)
         .step_by(2)
         .map(str::to_string)
-        .collect();
-    e.with_expected_parameters(names)
+        .collect()
+}
+
+/// Test builds: the names the strict query struct takes, for the `x-kubeclaw-expected-parameters` header.
+#[cfg(any(test, feature = "test-hooks"))]
+fn with_expected(e: AdminError, msg: &str) -> AdminError {
+    e.with_expected_parameters(expected_names(msg))
 }
 
 #[cfg(not(any(test, feature = "test-hooks")))]
@@ -474,6 +479,42 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// A struct with several fields, then one with a single field, then an empty one: the real serde error of an unknown parameter
+    /// must parse to exactly the fields. A serde upgrade that rewords the message fails here, not silently in the probe test.
+    #[test]
+    fn expected_names_parse_serdes_real_messages() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Several {
+            alpha: Option<String>,
+            beta_two: Option<String>,
+            gamma: Option<u32>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct One {
+            only: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Empty {}
+        fn message<T: serde::de::DeserializeOwned>() -> String {
+            let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(b"zz_unknown=1"));
+            serde_path_to_error::deserialize::<_, T>(de)
+                .err()
+                .expect("an unknown parameter is refused")
+                .inner()
+                .to_string()
+        }
+        let several = expected_names(&message::<Several>());
+        assert!(!several.is_empty(), "serde's wording changed: {}", message::<Several>());
+        assert_eq!(several, ["alpha", "beta_two", "gamma"]);
+        assert_eq!(expected_names(&message::<One>()), ["only"]);
+        assert!(expected_names(&message::<Empty>()).is_empty());
+    }
+
     /// Types under `admin/` that derive `Deserialize` without `deny_unknown_fields`, and why each is allowed: none is a request body or a
     /// query struct (those must refuse what they do not know; convention 5).
     const OPEN_BY_DESIGN: &[(&str, &str)] = &[(

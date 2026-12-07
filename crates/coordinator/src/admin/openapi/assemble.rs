@@ -10,7 +10,10 @@ const DESCRIPTION: &str = "The HTTP API of the KubeClaw coordinator's admin list
 `/v1` is stable (paths, methods, documented parameters, response keys and their types, error codes and their statuses, stream event names and payload keys); \
 within `/v1` fields and enum values may be added but never removed or retyped, so a client must ignore unknown fields and treat unknown enum values generically; \
 a removal needs one minor release of deprecation (`deprecated: true`, and the CHANGELOG under \"API\"). `/admin` may change between minor versions. \
-`x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). See docs/ADMIN-API.md for the prose reference.";
+`x-kubeclaw-stability` says which applies to an operation (`stable` or `may-change`). \
+The response schemas are CLOSED IN THIS VERSION of the document (`additionalProperties: false` describes exactly what this server version emits); \
+clients and generated code must still ignore unknown keys, as the compatibility rules say, and must not be configured to reject additions. \
+See docs/ADMIN-API.md for the prose reference.";
 
 fn access_label(a: &Access) -> String {
     match a {

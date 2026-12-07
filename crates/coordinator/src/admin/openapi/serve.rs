@@ -22,7 +22,11 @@ pub(crate) fn routes() -> AdminRoutes {
 pub(crate) fn api() -> Vec<RouteDoc> {
     vec![doc("GET", "/v1/openapi.json", "The OpenAPI 3.1 description of this API.", "meta")
         .header("If-None-Match", super::schema::string(), "The `ETag` of a copy the client holds.")
-        .ok(200, serde_json::json!({ "type": "object", "required": ["openapi", "info", "paths", "components"] }))
+        .ok(200, serde_json::json!({
+            "type": "object",
+            "required": ["openapi", "info", "paths", "components"],
+            "description": "The OpenAPI 3.1 document of this server version (the same text as `docs/openapi.json` of its release); only its top-level keys are declared here."
+        }))
         .no_content(304)]
 }
 
