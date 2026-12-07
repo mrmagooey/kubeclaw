@@ -784,6 +784,30 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         ("UsageAdminReport", usage_admin_report()),
         ("UsageCall", usage_call()),
         ("QuotaBucket", quota_bucket()),
+        (
+            "Conversation",
+            obj(vec![
+                ("id", uuid()),
+                ("channel_instance", string()),
+                ("ref", string()),
+                ("user", nullable(r("UserRef"))),
+                ("created_at", ts()),
+                ("retention_hold", boolean()),
+            ]),
+        ),
+        (
+            "RetentionPreview",
+            obj(vec![
+                ("days", nullable(integer())),
+                ("channel_instance", nullable(string())),
+                ("total", integer()),
+                ("held", integer()),
+                ("would_delete", integer()),
+                ("oldest_last_activity", ts_or_null()),
+                ("newest_last_activity", ts_or_null()),
+                ("upper_bound", boolean()),
+            ]),
+        ),
         ("Group", group()),
         (
             "GroupMember",

@@ -15,10 +15,4 @@ pub const PENDING: &[(&str, &str)] = &[
     ("GET", "/admin/volumes/:name/instances"),
     ("DELETE", "/admin/volumes/:name/instances"),
     ("DELETE", "/admin/volumes/:name/instances/:id"),
-    ("GET", "/admin/conversations"),
-    ("GET", "/admin/conversations/:id"),
-    ("DELETE", "/admin/conversations/:id"),
-    ("PUT", "/admin/conversations/:id/owner"),
-    ("PUT", "/admin/conversations/:id/hold"),
-    ("GET", "/admin/retention/conversations/preview"),
 ];
