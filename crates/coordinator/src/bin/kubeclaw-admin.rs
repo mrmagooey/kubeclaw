@@ -144,6 +144,14 @@ enum Command {
     /// API, KUBECLAW_AGENT_RUN_API). Needs `invoke api:tool_calls` and the tool's own grant, for you and in the API channel's ceiling.
     /// A tool-call key (`api-key create --tool`) can use only these commands. Each command prints the JSON view of the call.
     ToolCall(ToolCallArgs),
+    /// The tools you may call through `tool-call start` (`GET /v1/tools`): needs no admin grant.
+    Tools(ToolsArgs),
+    /// The agent profiles you may name on `agent-run start` (`GET /v1/agent-profiles`): needs no admin grant.
+    AgentProfiles(AgentProfilesArgs),
+    /// Ask the policy engine a question without changing anything (`POST /admin/authz/check`). Requires read on admin:roles, admin:users
+    /// and admin:groups.
+    Authz(AuthzArgs),
+
     /// Create, list, delete a local group, or manage its membership (S3-T2).
     /// Requires admin:groups. Both `add-member` and `remove-member` are
     /// escalation-guarded (A9's group analogue): the actor must dominate
@@ -599,6 +607,26 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// What can this user do? Their effective permissions with the role and binding each comes from, delegated grants and key counts
+    /// (`GET /admin/users/:username/effective-permissions`). Requires read on admin:roles, admin:users and admin:groups.
+    Permissions {
+        username: String,
+        /// Also report the ceiling of this channel instance and what the user may do through it.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Who can see this user? The access grants in which they are the target (`GET /admin/access-grants?target=`): by default those in
+    /// force now, `--all` adds revoked, expired and inactive ones. Operators who see every user are found with `role list` and
+    /// `binding list` (docs/ADMIN-API.md, "Who can see a user"). Requires admin:access_grants.
+    Watchers {
+        username: String,
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
     /// Disable a local user (S3-T4): denies every authorize() decision for
     /// them (tool/capability/hook/admin/channel-access), refuses local and
     /// OIDC login, kills any admin session already issued to them, and
@@ -1048,6 +1076,65 @@ enum RunAction {
     /// Delete a finished run and its stored data (`DELETE /v1/agent-runs/:id`); a run that has not ended is refused (cancel it first). Repeating it, or an id that never existed, also succeeds: the output `{"id", "exists": false}` says the run is not there now, not that this call removed it.
     Delete {
         id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct ToolsArgs {
+    #[command(subcommand)]
+    action: ToolsAction,
+}
+
+#[derive(Subcommand)]
+enum ToolsAction {
+    /// List the tools you may call through the tool-call API, with their argument schemas and whether a call needs `--approvals`
+    /// (all pages; the global `--limit` caps the rows). A tool-call key sees its scope only.
+    Mine {
+        /// Only this exact tool name.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct AgentProfilesArgs {
+    #[command(subcommand)]
+    action: AgentProfilesAction,
+}
+
+#[derive(Subcommand)]
+enum AgentProfilesAction {
+    /// List the agent profiles you may name on the agent-run API, with the tools a run of each would be offered (all pages; the global
+    /// `--limit` caps the rows). A tool-call key is refused (`key_scope`).
+    Mine(TokenArg),
+}
+
+#[derive(Args)]
+struct AuthzArgs {
+    #[command(subcommand)]
+    action: AuthzAction,
+}
+
+#[derive(Subcommand)]
+enum AuthzAction {
+    /// Would this request be allowed, and why? A dry run of the real check: the user's grants (own and groups'), the verb hierarchy,
+    /// the channel instance's ceiling. Writes no audit row and spends no quota.
+    Check {
+        #[arg(long)]
+        user: String,
+        /// invoke, read or admin.
+        #[arg(long)]
+        verb: String,
+        /// `<kind>:<name>`, e.g. tool:web_search or admin:users.
+        #[arg(long)]
+        resource: String,
+        /// Check through this channel instance's ceiling.
+        #[arg(long)]
+        channel_instance: Option<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -4323,6 +4410,16 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
             }
+            UserAction::Permissions { username, channel_instance, token: TokenArg { token } } => {
+                let url = with_query(admin_url(&cli.url, &["users", &username, "effective-permissions"])?, &[("channel_instance", &channel_instance)]);
+                get_item(&client, url, &token, rbac_error_message).await?;
+            }
+            UserAction::Watchers { username, all, token: TokenArg { token } } => {
+                let active = (!all).then(|| "true".to_string());
+                let url = with_query(admin_url(&cli.url, &["access-grants"])?, &[("target", &Some(username)), ("active", &active)]);
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
             UserAction::Disable {
                 username,
                 token: TokenArg { token },
@@ -4838,6 +4935,24 @@ async fn run() -> anyhow::Result<()> {
         },
         Command::Run(RunArgs { action }) => run_command(&client, &cli.url, cli.limit, action).await?,
         Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &cli.url, cli.limit, action).await?,
+        Command::Tools(ToolsArgs { action: ToolsAction::Mine { name, token: TokenArg { token } } }) => {
+            let url = with_query(v1_url(&cli.url, &["tools"])?, &[("name", &name)]);
+            println!("{}", render_manifest_json(&list_all(&client, url, &token, cli.limit, rbac_error_message).await?));
+        }
+        Command::AgentProfiles(AgentProfilesArgs { action: AgentProfilesAction::Mine(TokenArg { token }) }) => {
+            let url = v1_url(&cli.url, &["agent-profiles"])?;
+            println!("{}", render_manifest_json(&list_all(&client, url, &token, cli.limit, rbac_error_message).await?));
+        }
+        Command::Authz(AuthzArgs { action: AuthzAction::Check { user, verb, resource, channel_instance, token: TokenArg { token } } }) => {
+            let body = authz_check_body(&user, &verb, &resource, channel_instance.as_deref());
+            let resp = client.post(admin_url(&cli.url, &["authz", "check"])?).bearer_auth(&token).json(&body).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                anyhow::bail!(rbac_error_message(status, &text));
+            }
+            println!("{}", render_manifest_json(&serde_json::from_str(&text)?));
+        }
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -5869,6 +5984,15 @@ async fn run() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// The `POST /admin/authz/check` body (`channel_instance` only when given).
+fn authz_check_body(user: &str, verb: &str, resource: &str, channel_instance: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "user": user, "verb": verb, "resource": resource });
+    if let Some(c) = channel_instance {
+        body["channel_instance"] = serde_json::json!(c);
+    }
+    body
 }
 
 /// The `POST /admin/access-grants` body. `expires` is validated as RFC 3339 here (failing before the request); `ttl_hours` counts from `now`.
@@ -8431,6 +8555,25 @@ mod tests {
         assert!(matches!(parse(&["access-grant", "list", "--all", "--delegate", "a"]).unwrap().command, Command::AccessGrant(AccessGrantArgs { action: AccessGrantAction::List { all: true, .. } })));
         assert!(parse(&["access-grant", "revoke", "not-a-uuid"]).is_err());
         assert!(parse(&["access-grant", "revoke", "00000000-0000-0000-0000-000000000000"]).is_ok());
+    }
+
+    #[test]
+    fn discovery_and_permission_commands_parse() {
+        assert!(matches!(parse(&["tools", "mine"]).unwrap().command, Command::Tools(ToolsArgs { action: ToolsAction::Mine { name: None, .. } })));
+        assert!(matches!(parse(&["tools", "mine", "--name", "echo"]).unwrap().command, Command::Tools(ToolsArgs { action: ToolsAction::Mine { name: Some(_), .. } })));
+        assert!(matches!(parse(&["agent-profiles", "mine"]).unwrap().command, Command::AgentProfiles(_)));
+        let cli = parse(&["user", "permissions", "alice", "--channel-instance", "chan-1"]).unwrap();
+        let Command::User(UserArgs { action: UserAction::Permissions { username, channel_instance, .. } }) = cli.command else { panic!() };
+        assert_eq!((username.as_str(), channel_instance.as_deref()), ("alice", Some("chan-1")));
+        assert!(matches!(parse(&["user", "watchers", "alice", "--all"]).unwrap().command, Command::User(UserArgs { action: UserAction::Watchers { all: true, .. } })));
+        assert!(parse(&["authz", "check", "--user", "a", "--verb", "invoke"]).is_err(), "a resource is required");
+        let cli = parse(&["authz", "check", "--user", "a", "--verb", "invoke", "--resource", "tool:x", "--channel-instance", "c"]).unwrap();
+        let Command::Authz(AuthzArgs { action: AuthzAction::Check { user, verb, resource, channel_instance, .. } }) = cli.command else { panic!() };
+        assert_eq!(
+            authz_check_body(&user, &verb, &resource, channel_instance.as_deref()),
+            serde_json::json!({"user": "a", "verb": "invoke", "resource": "tool:x", "channel_instance": "c"})
+        );
+        assert!(authz_check_body("a", "read", "admin:users", None).get("channel_instance").is_none());
     }
 
     #[test]
