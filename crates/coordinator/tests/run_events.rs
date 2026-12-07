@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::activity_world::{world_with, AW};
-use common::delegated_http::{self as dh, Frame, Sse};
+use common::delegated_http::{self as dh, Frame, Next, Sse};
 use common::runs_world::{insert_run, park, set_status, unpark, RunKind};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -367,8 +367,20 @@ async fn the_pending_approval_with_arguments_goes_to_the_starting_key_the_owner_
     assert_eq!(anon.status(), 401);
 }
 
+/// Reads every frame until the server closes the stream (the caller ended the run first, so the close is the sentinel).
+async fn until_closed(sse: &mut Sse) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    loop {
+        match sse.poll_next(Duration::from_secs(30)).await {
+            Next::Frame(f) => frames.push(f),
+            Next::Closed => return frames,
+            Next::Timeout => panic!("the stream neither sent a frame nor closed within 30 s"),
+        }
+    }
+}
+
 #[tokio::test]
-async fn another_key_of_the_user_sees_the_approval_event_without_its_arguments() {
+async fn a_key_that_did_not_start_the_run_gets_no_approval_frames_at_all() {
     let w = world().await;
     let run = insert_run(
         w.pool(),
@@ -380,28 +392,235 @@ async fn another_key_of_the_user_sees_the_approval_event_without_its_arguments()
     let mut other = w
         .open(&w.other.1, &format!("/v1/agent-runs/{run}/events"))
         .await;
-    let mut starter = w
+    assert_eq!(other.next().await.name, "snapshot");
+    let approval = park(w.pool(), run, "alice", "TOOL-MARK-5521", MARKER).await;
+    sqlx::query("UPDATE approval_request SET rationale = 'RATIONALE-MARK-5521', reasons = '[\"REASON-MARK-5521\"]' WHERE id = $1")
+        .bind(approval)
+        .execute(w.pool())
+        .await
+        .unwrap();
+    // The run object shows the plain GET's view of a waiting run.
+    let waiting = other.next().await;
+    assert_eq!(
+        (waiting.name.as_str(), waiting.data["status"].as_str()),
+        ("run.updated", Some("waiting"))
+    );
+    assert_eq!(waiting.data["pending_approval_id"], approval.to_string());
+    // Sentinel: the run ends, the stream closes; everything in between is what this key was sent.
+    unpark(w.pool(), run, approval).await;
+    set_status(w.pool(), run, "completed").await;
+    let rest = until_closed(&mut other).await;
+    let names: Vec<_> = rest.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.iter().all(|n| *n == "run.updated"),
+        "only snapshot and run.updated reach a key that did not start the run: {names:?}"
+    );
+    for f in &rest {
+        let text = f.data.to_string();
+        for m in [
+            MARKER,
+            "TOOL-MARK-5521",
+            "RATIONALE-MARK-5521",
+            "REASON-MARK-5521",
+        ] {
+            assert!(!text.contains(m), "{m} reached the key: {text}");
+        }
+    }
+    // The route stays a 404 for it.
+    assert_eq!(
+        w.get(&w.other.1, &format!("/v1/agent-runs/{run}/approval"))
+            .await
+            .0,
+        404
+    );
+}
+
+/// A world whose keepalive never fires in a test, so only the check before an approval frame can end a stream.
+async fn world_slow_keepalive() -> World {
+    let aw = world_with(None, vec![], |s| {
+        s.with_agent_run_api_enabled(true)
+            .with_run_event_poll(Duration::from_millis(40))
+            .with_approval_keepalive(Duration::from_secs(3600))
+    })
+    .await;
+    let starter = mint(&aw, json!({"name": "starter"})).await;
+    World {
+        aw,
+        other: starter.clone(),
+        approver: starter.clone(),
+        scoped: starter.clone(),
+        starter,
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_key_is_sent_no_arguments_and_its_stream_ends_with_session_expired() {
+    let w = world_slow_keepalive().await;
+    let run = insert_run(
+        w.pool(),
+        "alice",
+        RunKind::Agent,
+        Some((w.starter.0, "starter")),
+    )
+    .await;
+    let mut sse = w
         .open(&w.starter.1, &format!("/v1/agent-runs/{run}/events"))
         .await;
-    assert_eq!(other.next().await.name, "snapshot");
-    assert_eq!(starter.next().await.name, "snapshot");
+    assert_eq!(sse.next().await.name, "snapshot");
+    let r =
+        w.aw.w
+            .http
+            .delete(format!(
+                "http://{}/v1/api-keys/{}",
+                w.aw.w.addr, w.starter.0
+            ))
+            .bearer_auth(&w.aw.w.token)
+            .send()
+            .await
+            .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    // Only now does the run park; the keepalive is an hour away, so the check before the approval frame is what notices.
     let approval = park(w.pool(), run, "alice", "mail__send", MARKER).await;
-    let (_, seen) = until(&mut other, "approval.created").await;
+    let rest = until_closed(&mut sse).await;
+    let names: Vec<_> = rest.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(
-        (seen.data["id"].as_str(), seen.data["tool"].as_str()),
-        (Some(approval.to_string().as_str()), Some("mail__send"))
+        names.last(),
+        Some(&"session_expired"),
+        "the stream ends with session_expired: {names:?}"
     );
-    assert!(seen.data["reasons"].is_array());
-    let text = seen.data.to_string();
+    assert!(!names.contains(&"approval.created"), "{names:?}");
     assert!(
-        !text.contains(MARKER)
-            && seen.data.get("arguments").is_none()
-            && seen.data.get("arguments_sha256").is_none(),
-        "{text}"
+        rest.iter().all(|f| !f.data.to_string().contains(MARKER)),
+        "no arguments reached the dead key"
     );
-    let (_, full) = until(&mut starter, "approval.created").await;
-    assert!(full.data["arguments"].to_string().contains(MARKER));
-    assert_eq!(full.data["arguments_sha256"], "ef".repeat(32));
+    assert!(
+        rows_for(&w, approval).await.is_empty(),
+        "no audit row names the dead key"
+    );
+}
+
+async fn block_key_argument_audit(w: &World) {
+    sqlx::query(
+        "CREATE FUNCTION refuse_key_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+    )
+    .execute(w.pool())
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_key_audit BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'api_key:%' AND NEW.resource LIKE 'approval:%') EXECUTE FUNCTION refuse_key_audit()")
+        .execute(w.pool())
+        .await
+        .unwrap();
+}
+
+async fn allow_key_argument_audit(w: &World) {
+    sqlx::query("DROP TRIGGER refuse_key_audit ON authz_audit")
+        .execute(w.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn while_the_argument_audit_row_cannot_be_written_no_arguments_are_delivered_and_they_follow_once_it_can(
+) {
+    let w = world().await;
+    block_key_argument_audit(&w).await;
+    // Parked before the stream opens: the route and the opening snapshot.
+    let (run, _) = w.parked(RunKind::Agent, Some(&w.starter)).await;
+    let (status, v) = w
+        .get(&w.starter.1, &format!("/v1/agent-runs/{run}/approval"))
+        .await;
+    assert!(status >= 500, "{status} {v}");
+    assert!(!v.to_string().contains(MARKER));
+    let mut opened = w
+        .open(&w.starter.1, &format!("/v1/agent-runs/{run}/events"))
+        .await;
+    // Parked after the stream opens: the live `approval.created`.
+    let live = insert_run(
+        w.pool(),
+        "alice",
+        RunKind::Agent,
+        Some((w.starter.0, "starter")),
+    )
+    .await;
+    let mut during = w
+        .open(&w.starter.1, &format!("/v1/agent-runs/{live}/events"))
+        .await;
+    assert_eq!(during.next().await.name, "snapshot");
+    park(w.pool(), live, "alice", "mail__send", MARKER).await;
+    // Sentinel: the runs end and the streams close; the frames in between are all there was.
+    for (r, sse) in [(run, &mut opened), (live, &mut during)] {
+        assert_eq!(
+            sse.next().await.name,
+            if r == run { "snapshot" } else { "run.updated" }
+        );
+        set_status(w.pool(), r, "completed").await;
+        let rest = until_closed(sse).await;
+        for f in &rest {
+            assert!(
+                f.name != "approval.created" && !f.data.to_string().contains(MARKER),
+                "{}: {}",
+                f.name,
+                f.data
+            );
+        }
+    }
+    // Once the row can be written, a stream that is waiting gets the frame (retried at the next poll).
+    let (again, approval) = w.parked(RunKind::Agent, Some(&w.starter)).await;
+    let mut sse = w
+        .open(&w.starter.1, &format!("/v1/agent-runs/{again}/events"))
+        .await;
+    assert_eq!(sse.next().await.name, "snapshot");
+    allow_key_argument_audit(&w).await;
+    let (_, created) = until(&mut sse, "approval.created").await;
+    assert_eq!(created.data["id"], approval.to_string());
+    assert!(created.data["arguments"].to_string().contains(MARKER));
+}
+
+#[tokio::test]
+async fn run_stream_ids_are_a_namespace_of_their_own_and_a_resume_is_a_reset_with_a_reason() {
+    let w = world().await;
+    let run = insert_run(w.pool(), "alice", RunKind::Agent, None).await;
+    let path = format!("/v1/agent-runs/{run}/events");
+    let mut fresh = w.open(&w.aw.w.token, &path).await;
+    let snap = fresh.next().await;
+    let id = snap.id.clone().unwrap();
+    assert!(id.starts_with("run-"), "{id}");
+    // The approvals stream's epoch is another one: a run stream id is no position there.
+    let mut approvals = w.open(&w.aw.w.token, "/v1/approval-events").await;
+    let a_snap = approvals.next().await;
+    assert!(!a_snap.id.clone().unwrap().starts_with("run-"));
+    let mut cross = Sse::open_from(w.aw.w.addr, &w.aw.w.token, "/v1/approval-events", Some(&id))
+        .await
+        .unwrap();
+    let (reset, snapshot) = (cross.next().await, cross.next().await);
+    assert_eq!(
+        (
+            reset.name.as_str(),
+            reset.data["reason"].as_str(),
+            snapshot.name.as_str()
+        ),
+        ("reset", Some("restart"), "snapshot")
+    );
+    // On a run stream: its own earlier id is `expired`, another process's `restart`, an approvals id or a future-looking junk `unknown_id`.
+    let epoch = id.rsplit_once('-').unwrap().0.to_string();
+    for (last, reason) in [
+        (id.clone(), "expired"),
+        (format!("{epoch}-99999"), "expired"),
+        ("run-0000000000000000-1".to_string(), "restart"),
+        (a_snap.id.clone().unwrap(), "unknown_id"),
+        ("garbage".to_string(), "unknown_id"),
+    ] {
+        let mut s = Sse::open_from(w.aw.w.addr, &w.aw.w.token, &path, Some(&last))
+            .await
+            .unwrap();
+        let (reset, snapshot) = (s.next().await, s.next().await);
+        assert_eq!(
+            (reset.name.as_str(), reset.data["reason"].as_str()),
+            ("reset", Some(reason)),
+            "{last}"
+        );
+        assert_eq!(snapshot.name, "snapshot", "{last}");
+    }
 }
 
 async fn rows_for(w: &World, approval: Uuid) -> Vec<(Uuid, String, String)> {
