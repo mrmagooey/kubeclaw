@@ -205,6 +205,8 @@ pub enum EventBody {
         call_id: String,
         call_index: Option<u32>,
         tool: String,
+        /// The capability a nested gateway call was made by (`claims.via`); serialized only when present.
+        via: Option<String>,
         detail: Option<ToolStartedDetail>,
     },
     ToolFinished {
@@ -216,6 +218,8 @@ pub enum EventBody {
         refused_by: Option<RefusedBy>,
         /// What the tool output rules did to the result (`none`, `redacted`, `withheld`): a status field, no content, rule or count.
         filtered: crate::output_rules::Filtered,
+        /// As on `ToolStarted`.
+        via: Option<String>,
         detail: Option<ToolFinishedDetail>,
     },
     ApprovalPending {
@@ -445,11 +449,15 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             call_id,
             call_index,
             tool,
+            via,
             detail: d,
         } => {
             put("call_id", json!(call_id));
             put("call_index", json!(call_index));
             put("tool", json!(tool));
+            if let Some(via) = via {
+                put("via", json!(via));
+            }
             if let (true, Some(d)) = (detail, d) {
                 put("rationale", json!(d.rationale));
                 put("arguments_json", json!(d.arguments_json));
@@ -464,11 +472,15 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             code,
             refused_by,
             filtered,
+            via,
             detail: d,
         } => {
             put("call_id", json!(call_id));
             put("call_index", json!(call_index));
             put("tool", json!(tool));
+            if let Some(via) = via {
+                put("via", json!(via));
+            }
             put("ok", json!(ok));
             put("code", json!(code));
             put("refused_by", json!(refused_by.map(RefusedBy::as_str)));
@@ -570,6 +582,7 @@ mod tests {
             call_id: "c1".into(),
             call_index: Some(1),
             tool: "x/y".into(),
+            via: None,
             detail: Some(ToolStartedDetail::new(Some("because"), &json!({"a": 1}))),
         })
     }
@@ -583,8 +596,28 @@ mod tests {
             code: None,
             refused_by: None,
             filtered: crate::output_rules::Filtered::None,
+            via: None,
             detail: Some(ToolFinishedDetail::new("hello")),
         })
+    }
+
+    #[test]
+    fn via_is_serialized_only_when_present() {
+        let with_via = |mut e: StoredEvent, v: Option<&str>| {
+            match &mut e.body {
+                EventBody::ToolStarted { via, .. } | EventBody::ToolFinished { via, .. } => {
+                    *via = v.map(str::to_string)
+                }
+                _ => unreachable!(),
+            }
+            project(&e, "ep", Level::Status, true)
+        };
+        for mk in [detail_started as fn() -> StoredEvent, detail_finished] {
+            let none = with_via(mk(), None);
+            assert!(none.get("via").is_none(), "{none}");
+            let some = with_via(mk(), Some("capability:x"));
+            assert_eq!(some["via"], "capability:x", "{some}");
+        }
     }
 
     #[test]

@@ -13,7 +13,9 @@ pub mod credentials;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod listing;
 pub mod mcp;
+pub mod metrics;
 pub mod messages;
 pub mod operation;
 pub mod task_self;
@@ -37,6 +39,13 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+/// The shared in-flight permit plus its gauge guard (`GatewayState::take_permit`); both release on drop.
+#[derive(Debug)]
+pub(crate) struct GatewayPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _gauge: metrics::InFlightGuard,
+}
+
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IN_FLIGHT: usize = 64;
 /// Pre-auth body read deadline: the in-flight permit is held while the body
@@ -44,10 +53,12 @@ pub const MAX_IN_FLIGHT: usize = 64;
 /// a whole-request timeout, which would kill SSE streams.
 pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Overall deadline of one `/mcp` request after its body is read (a callee call
-/// timeout plus slack): a hung callee must not pin an in-flight permit.
-pub const MCP_REQUEST_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5);
+/// Overall deadline of one `/mcp` request after its body is read: a callee call timeout, 5 s of slack and two listing deadlines (a
+/// `tools/call` lists its tool first, and the listing may also wait up to `LIST_TOOLS_DEADLINE` for another caller's listing of the
+/// same key). A hung callee must not pin an in-flight permit.
+pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5 + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE.as_secs(),
+);
 
 pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
 pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
@@ -399,6 +410,8 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
+    /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
+    pub(crate) listing_cache: listing::ListingCache,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
     /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
@@ -408,6 +421,8 @@ pub struct GatewayState {
     pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
+    /// How often a nested call polls its task's liveness (production 5 s).
+    pub(crate) task_poll_interval: std::time::Duration,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
@@ -508,6 +523,7 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
+            listing_cache: listing::ListingCache::default(),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
@@ -515,6 +531,7 @@ impl GatewayState {
             probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
+            task_poll_interval: std::time::Duration::from_secs(5),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
@@ -587,6 +604,13 @@ impl GatewayState {
         self
     }
 
+    /// Takes the shared in-flight permit (try-acquire, never queued) and raises
+    /// `kubeclaw_gateway_in_flight{pool="all"}` until the returned permit is dropped.
+    pub(crate) fn take_permit(&self) -> Result<GatewayPermit, Reason> {
+        let permit = self.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+        Ok(GatewayPermit { _permit: permit, _gauge: metrics::InFlight::enter("all") })
+    }
+
     /// Test hook: free in-flight permits right now (a test waits until the server holds one).
     #[doc(hidden)]
     pub fn permits_available(&self) -> usize {
@@ -615,6 +639,12 @@ impl GatewayState {
     /// Test hook (the production value is `MCP_REQUEST_DEADLINE`).
     pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
         self.mcp_deadline = d;
+        self
+    }
+
+    /// Test hook (the production value is 5 s).
+    pub fn with_task_poll_interval(mut self, d: std::time::Duration) -> Self {
+        self.task_poll_interval = d;
         self
     }
 
@@ -965,7 +995,7 @@ pub(crate) async fn live_uses(
     }
 }
 
-/// Steps 6-9. `charge` is `None` for requests that stop after step 7
+/// The check and charge phases in one call: `admit_target_check`, then `admit_target_charge`. `charge` is `None` for requests that stop after the check
 /// (`/mcp` `tools/list`).
 pub(crate) async fn admit_target(
     state: &GatewayState,
@@ -975,20 +1005,44 @@ pub(crate) async fn admit_target(
     target: &Target,
     charge: Option<QuotaKind>,
 ) -> Result<(), Reason> {
-    admit_target_gated(state, claims, principal, channel, target, charge, None).await
+    admit_target_check(state, claims, principal, channel, target).await?;
+    admit_target_charge(state, claims, principal, channel, charge).await
 }
 
-/// `admit_target`, plus an approval gate: with `approval_gated_tool` (the qualified tool) set, an AUTHORIZED caller is
-/// refused `ApprovalRequired` (audited `workload_call`) before any budget or quota is consumed. A caller the policy
-/// denies gets the ordinary `NotPermitted` first.
-pub(crate) async fn admit_target_gated(
+/// The refusal of a tool its capability gates behind /approve (or a guard asked to hold): a workload has no human to ask (spec 4.7).
+/// Writes the `workload_call` approval audit row for `tool` (the qualified name); if the row cannot be written the refusal still stands.
+pub(crate) async fn refuse_approval_required(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    tool: &str,
+) -> Reason {
+    if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+        &state.pool,
+        principal.0,
+        tool,
+        "workload_call",
+        Some(mcp::gateway_guard_ids(claims).audit_id.as_str()).filter(|id| !id.is_empty()),
+        &claims.via,
+        // D15: a gateway call has no model, so no rationale.
+        None,
+        run_of(claims),
+    )
+    .await
+    {
+        tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+    }
+    Reason::ApprovalRequired
+}
+
+/// The check phase, N1 step 4 (docs/specs/2026-12-07-v2-tool-execution-hardening.md): declared, target known, `authorize` and the
+/// task-mode audit row. Spends nothing: no nested budget, no quota.
+pub(crate) async fn admit_target_check(
     state: &GatewayState,
     claims: &DelegationClaims,
     principal: PrincipalId,
     channel: &Option<ChannelInstanceId>,
     target: &Target,
-    charge: Option<QuotaKind>,
-    approval_gated_tool: Option<&str>,
 ) -> Result<(), Reason> {
     let resource = target.resource();
     let via = claims.via.clone();
@@ -1036,26 +1090,6 @@ pub(crate) async fn admit_target_gated(
         return Err(Reason::NotPermitted);
     }
 
-    // No human is present on this path (spec 4.7). If the audit row cannot be written the refusal still stands.
-    if let Some(tool) = approval_gated_tool {
-        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
-            &state.pool,
-            principal.0,
-            tool,
-            "workload_call",
-            claims.turn_id.as_deref(),
-            &via,
-            // D15: a gateway call has no model, so no rationale.
-            None,
-            run_of(claims),
-        )
-        .await
-        {
-            tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
-        }
-        return Err(Reason::ApprovalRequired);
-    }
-
     // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
     if claims.mode == DelegationMode::Task {
         if let Some(task_id) = task_id_of(claims) {
@@ -1074,11 +1108,20 @@ pub(crate) async fn admit_target_gated(
             }
         }
     }
+    Ok(())
+}
 
+/// The charge phase, N1 step 8: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
+/// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
+/// from step 7 means "authorized", not "served".
+pub(crate) async fn admit_target_charge(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    charge: Option<QuotaKind>,
+) -> Result<(), Reason> {
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
-    // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
-    // already consumed nested budget, and its `allow` audit row from step 7
-    // means "authorized", not "served".
     if claims.mode == DelegationMode::Turn && charge.is_some() {
         let turn_id = claims.turn_id.as_deref().unwrap_or_default();
         let max = state.config.max_nested_calls_per_turn;
@@ -1217,6 +1260,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(metrics::middleware))
         .with_state(state)
 }
 
@@ -1225,9 +1269,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds() {
-        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(125));
-        assert_eq!(MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
+    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds_plus_two_listings() {
+        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(133));
+        assert_eq!(
+            MCP_REQUEST_DEADLINE,
+            crate::capability::CAPABILITY_CALL_TIMEOUT
+                + std::time::Duration::from_secs(5)
+                + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE
+        );
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1269,6 +1318,65 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_route_records_one_request_outcome() {
+        use tower::ServiceExt;
+        let series = |route: &str, outcome: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_requests_total{{route=\"{route}\",outcome=\"{outcome}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let app = router(Arc::new(bare_state().await));
+        for (route, method, path) in [
+            ("mcp", "POST", "/mcp"),
+            ("messages", "POST", "/v1/messages"),
+            ("chat", "POST", "/v1/chat/completions"),
+            ("embeddings", "POST", "/v1/embeddings"),
+            ("attachments", "GET", "/v1/attachments/h"),
+            ("tasks", "POST", "/v1/tasks/t1/complete"),
+            ("task_self", "POST", "/v1/tasks/self/progress"),
+            ("agent_runs", "POST", "/v1/agent-runs"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", "not-a-token")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            // An operation nobody configured answers before authentication (spec R8).
+            let outcome = if matches!(route, "chat" | "embeddings") { "operation_not_configured" } else { "invalid_token" };
+            let before = series(route, outcome);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+            assert!(series(route, outcome) >= before + 1.0, "{route}: one {outcome} outcome");
+        }
+        // The exchange route has no bearer token: whatever it answers is recorded once under its own label.
+        let total = |route: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_request_seconds_count{{route=\"{route}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let before = total("exchange");
+        let req = axum::http::Request::builder().method("POST").uri("/v1/service-token").body(axum::body::Body::from("not json")).unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+        assert!(total("exchange") >= before + 1.0, "exchange recorded");
+        // A wrong method on a routed path records method_not_allowed.
+        let before = series("mcp", "method_not_allowed");
+        let req = axum::http::Request::builder().method("GET").uri("/mcp").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 405);
+        assert!(series("mcp", "method_not_allowed") >= before + 1.0);
+        // An unknown path (and /healthz) is not a route: the family rendering gains no such label.
+        for path in ["/nope", "/healthz"] {
+            let req = axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+            let _ = app.clone().oneshot(req).await.unwrap();
+        }
+        let mut t = String::new();
+        metrics::render(&mut t);
+        assert!(!t.contains("route=\"nope\"") && !t.contains("route=\"healthz\"") && !t.contains("route=\"\""), "{t}");
     }
 
     #[tokio::test]

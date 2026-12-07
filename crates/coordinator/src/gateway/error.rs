@@ -414,6 +414,7 @@ impl Reason {
         if matches!(self, Reason::OutputBusy) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
+        resp.extensions_mut().insert(super::metrics::GatewayOutcome(self.code()));
         resp
     }
 }

@@ -353,9 +353,14 @@ async fn the_exchanged_token_drives_the_g5b_task_routes() {
 #[tokio::test]
 async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_the_principal_is_disabled(
 ) {
-    use kubeclaw_coordinator::{CallResult, FakeCapability};
+    use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
+    // N1 step 9: the callee's tool is resolved against its listing, so `x` must be listed.
     let fake = Arc::new(FakeCapability::new(
-        vec![],
+        vec![McpTool {
+            name: "x".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+        }],
         std::collections::HashMap::from([(
             "x".to_string(),
             CallResult {
@@ -413,7 +418,12 @@ async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_th
         text.contains("peer-ok") && !text.contains("isError\":true"),
         "{text}"
     );
-    let calls = fake.calls_with_delegation();
+    // The fake also records the listing (tool name empty) that N1 step 9 takes before the call.
+    let calls: Vec<_> = fake
+        .calls_with_delegation()
+        .into_iter()
+        .filter(|(c, _)| !c.2.is_empty())
+        .collect();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let child = w
         .ring
@@ -435,7 +445,11 @@ async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_th
         (403, "principal_disabled"),
         "{text}"
     );
-    assert_eq!(fake.calls().len(), 1, "and the callee is not dialled again");
+    assert_eq!(
+        fake.calls().iter().filter(|c| !c.2.is_empty()).count(),
+        1,
+        "and the callee is not dialled again"
+    );
 }
 
 #[tokio::test]

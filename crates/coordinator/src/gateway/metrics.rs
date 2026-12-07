@@ -1,0 +1,365 @@
+//! Gateway metrics (spec 2026-12-07 C2-5): five hand-rolled Prometheus families, process-global.
+//! Labels are fixed words or registry-bounded capability names; never a user, a rule or an argument.
+//!
+//! - `kubeclaw_gateway_requests_total{route,outcome}` and `kubeclaw_gateway_request_seconds{route}`:
+//!   one observation per routed request, made by the `router()` middleware (`record_request`).
+//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit (single pool `all`).
+//! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
+//!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
+//!
+//! `outcome` is a `Reason::code()` or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
+//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
+//! and `client_closed` (request dropped before its response head).
+//! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
+
+use kubeclaw_metrics::{CounterVec, GaugeHandle, GaugeVec, HistogramVec};
+use std::time::Duration;
+
+/// Same shape as `kubeclaw_turn_seconds`, starting lower: a gateway request is usually much shorter than a turn.
+const BUCKETS: &[f64] = &[
+    0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+/// The `route` label values.
+pub const ROUTES: [&str; 9] = [
+    "mcp",
+    "messages",
+    "chat",
+    "embeddings",
+    "attachments",
+    "exchange",
+    "tasks",
+    "task_self",
+    "agent_runs",
+];
+
+/// Response extension a handler (or `Reason::render`) sets: the request's outcome for the metrics middleware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayOutcome(pub &'static str);
+
+static REQUESTS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_requests_total",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
+    &["route", "outcome"],
+);
+static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
+    "kubeclaw_gateway_request_seconds",
+    "Duration of a workload gateway request in seconds, from the request reaching the router to its response head, by route; a streamed body's duration is not included, so this reflects the response head only.",
+    &["route"],
+    BUCKETS,
+);
+static IN_FLIGHT: GaugeVec = GaugeVec::new(
+    "kubeclaw_gateway_in_flight",
+    "Workload gateway requests currently holding an in-flight permit, by permit pool (all); a streamed response holds it for the stream's lifetime.",
+    &["pool"],
+);
+static TOOL_CALLS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_tool_calls_total",
+    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code); every exit from the check phase on is counted once.",
+    &["capability", "outcome"],
+);
+static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(
+    "kubeclaw_gateway_tool_call_seconds",
+    "Duration of a gateway /mcp tool call in seconds by callee capability, from admission to the result.",
+    &["capability"],
+    BUCKETS,
+);
+
+/// Records one request. `route` is one of `ROUTES`.
+pub fn record_request(route: &'static str, outcome: &str, elapsed: Duration) {
+    record_request_into(&REQUESTS, &REQUEST_SECONDS, route, outcome, elapsed);
+}
+
+fn record_request_into(
+    counts: &CounterVec,
+    seconds: &HistogramVec,
+    route: &str,
+    outcome: &str,
+    elapsed: Duration,
+) {
+    counts.inc(&[route, outcome]);
+    seconds.observe(&[route], elapsed.as_secs_f64());
+}
+
+/// Records one `/mcp tools/call` exit for `capability` (a registry name).
+pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
+    TOOL_CALLS.inc(&[capability, outcome]);
+    TOOL_CALL_SECONDS.observe(&[capability], elapsed.as_secs_f64());
+}
+
+/// Entry point of the in-flight gauge.
+pub struct InFlight;
+
+impl InFlight {
+    /// Raises `kubeclaw_gateway_in_flight{pool}`; the guard lowers it on drop (every exit path).
+    pub fn enter(pool: &'static str) -> InFlightGuard {
+        Self::enter_into(&IN_FLIGHT, pool)
+    }
+
+    fn enter_into(gauge: &'static GaugeVec, pool: &'static str) -> InFlightGuard {
+        let handle = gauge.with(&[pool]);
+        handle.inc();
+        InFlightGuard(handle)
+    }
+}
+
+#[derive(Debug)]
+pub struct InFlightGuard(GaugeHandle);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
+
+/// Records `client_closed` when dropped armed: the request future was dropped before a response head.
+struct ClosedGuard {
+    route: &'static str,
+    started: std::time::Instant,
+    armed: bool,
+}
+
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            record_request(self.route, "client_closed", self.started.elapsed());
+        }
+    }
+}
+
+/// The `route` label of a request path, `None` for `/healthz` and unknown paths (not recorded: unbounded paths).
+pub fn route_label(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "/mcp" => "mcp",
+        "/v1/messages" => "messages",
+        "/v1/chat/completions" => "chat",
+        "/v1/embeddings" => "embeddings",
+        "/v1/service-token" => "exchange",
+        "/v1/agent-runs" => "agent_runs",
+        p if p.starts_with("/v1/attachments/") => "attachments",
+        p if p.starts_with("/v1/tasks/self/") => "task_self",
+        p if p.starts_with("/v1/tasks/") => "tasks",
+        _ => return None,
+    })
+}
+
+/// The outcome of a response no handler labelled: `ok` for 2xx, else the `Reason` code of its status.
+pub fn outcome_for_status(status: u16) -> &'static str {
+    match status {
+        200..=299 => "ok",
+        401 => "invalid_token",
+        403 => "not_permitted",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        413 => "request_too_large",
+        429 => "concurrency_cap",
+        502 => "upstream_unavailable",
+        504 => "gateway_timeout",
+        400..=499 => "invalid_request_error",
+        _ => "internal_error",
+    }
+}
+
+/// The `router()` middleware: records one request per routed path.
+pub async fn middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let Some(route) = route_label(req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let mut closed = ClosedGuard {
+        route,
+        started: std::time::Instant::now(),
+        armed: true,
+    };
+    let resp = next.run(req).await;
+    closed.armed = false;
+    let outcome = resp
+        .extensions()
+        .get::<GatewayOutcome>()
+        .map_or_else(|| outcome_for_status(resp.status().as_u16()), |o| o.0);
+    record_request(route, outcome, closed.started.elapsed());
+    resp
+}
+
+/// Appends the five families.
+pub fn render(out: &mut String) {
+    // The single pool exists from the start so the gauge is scrapeable at 0.
+    IN_FLIGHT.with(&["all"]);
+    REQUESTS.render(out);
+    REQUEST_SECONDS.render(out);
+    IN_FLIGHT.render(out);
+    TOOL_CALLS.render(out);
+    TOOL_CALL_SECONDS.render(out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(text: &str, series: &str) -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+            .map_or(0.0, |v| v.parse().unwrap())
+    }
+
+    fn rendered() -> String {
+        let mut s = String::new();
+        render(&mut s);
+        s
+    }
+
+    #[test]
+    fn render_lists_the_five_families_with_help_and_type() {
+        let text = rendered();
+        for (name, kind) in [
+            ("kubeclaw_gateway_requests_total", "counter"),
+            ("kubeclaw_gateway_request_seconds", "histogram"),
+            ("kubeclaw_gateway_in_flight", "gauge"),
+            ("kubeclaw_gateway_tool_calls_total", "counter"),
+            ("kubeclaw_gateway_tool_call_seconds", "histogram"),
+        ] {
+            assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
+            assert!(
+                text.contains(&format!("# TYPE {name} {kind}\n")),
+                "{name}: {text}"
+            );
+        }
+        assert!(
+            text.contains("kubeclaw_gateway_in_flight{pool=\"all\"} "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn request_counter_and_histogram_accumulate_per_route_and_outcome() {
+        // Distinct, test-only label values: the statics are process-global.
+        static C: CounterVec = CounterVec::new("t_requests_total", "h", &["route", "outcome"]);
+        static H: HistogramVec = HistogramVec::new("t_request_seconds", "h", &["route"], BUCKETS);
+        record_request_into(&C, &H, "mcp", "ok", Duration::from_millis(30));
+        record_request_into(&C, &H, "mcp", "ok", Duration::from_secs(3));
+        record_request_into(&C, &H, "mcp", "invalid_token", Duration::from_millis(1));
+        record_request_into(&C, &H, "chat", "ok", Duration::from_millis(1));
+        let mut t = String::new();
+        C.render(&mut t);
+        H.render(&mut t);
+        assert_eq!(
+            value(&t, "t_requests_total{route=\"mcp\",outcome=\"ok\"}"),
+            2.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(
+                &t,
+                "t_requests_total{route=\"mcp\",outcome=\"invalid_token\"}"
+            ),
+            1.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(&t, "t_requests_total{route=\"chat\",outcome=\"ok\"}"),
+            1.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(&t, "t_request_seconds_count{route=\"mcp\"}"),
+            3.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(&t, "t_request_seconds_bucket{route=\"mcp\",le=\"0.05\"}"),
+            2.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(&t, "t_request_seconds_count{route=\"chat\"}"),
+            1.0,
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn tool_call_families_accumulate_per_capability_and_outcome() {
+        record_tool_call("zz_test_cap", "callee_error", Duration::from_millis(20));
+        record_tool_call("zz_test_cap", "callee_error", Duration::from_millis(20));
+        let t = rendered();
+        assert_eq!(
+            value(&t, "kubeclaw_gateway_tool_calls_total{capability=\"zz_test_cap\",outcome=\"callee_error\"}"),
+            2.0,
+            "{t}"
+        );
+        assert_eq!(
+            value(
+                &t,
+                "kubeclaw_gateway_tool_call_seconds_count{capability=\"zz_test_cap\"}"
+            ),
+            2.0,
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn in_flight_gauge_rises_and_falls_with_the_guard() {
+        static G: GaugeVec = GaugeVec::new("t_in_flight", "h", &["pool"]);
+        let read = || {
+            let mut t = String::new();
+            G.render(&mut t);
+            value(&t, "t_in_flight{pool=\"all\"}")
+        };
+        let a = InFlight::enter_into(&G, "all");
+        let b = InFlight::enter_into(&G, "all");
+        assert_eq!(read(), 2.0);
+        drop(a);
+        assert_eq!(read(), 1.0);
+        drop(b);
+        assert_eq!(read(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_before_its_head_records_client_closed() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(std::future::pending::<&'static str>),
+            )
+            .layer(axum::middleware::from_fn(middleware));
+        let read = || {
+            value(
+                &rendered(),
+                "kubeclaw_gateway_requests_total{route=\"mcp\",outcome=\"client_closed\"}",
+            )
+        };
+        let before = read();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_millis(50), app.oneshot(req)).await;
+        assert!(read() >= before + 1.0);
+    }
+
+    #[test]
+    fn routes_and_statuses_map_to_the_closed_label_sets() {
+        for (p, r) in [
+            ("/mcp", "mcp"),
+            ("/v1/messages", "messages"),
+            ("/v1/chat/completions", "chat"),
+            ("/v1/embeddings", "embeddings"),
+            ("/v1/attachments/abc", "attachments"),
+            ("/v1/service-token", "exchange"),
+            ("/v1/tasks/x/complete", "tasks"),
+            ("/v1/tasks/self/output", "task_self"),
+            ("/v1/agent-runs", "agent_runs"),
+        ] {
+            assert_eq!(route_label(p), Some(r));
+            assert!(ROUTES.contains(&r));
+        }
+        assert_eq!(route_label("/healthz"), None);
+        assert_eq!(route_label("/nope"), None);
+        assert_eq!(outcome_for_status(204), "ok");
+        assert_eq!(outcome_for_status(500), "internal_error");
+    }
+}

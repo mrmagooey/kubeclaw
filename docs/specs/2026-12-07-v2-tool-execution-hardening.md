@@ -50,6 +50,14 @@ The decision log below (the record of the coherence review) is normative. Number
 
 Refusals before step 8 spend no quota and no nested budget. Refusals from step 9 on spend both, as on the turn path.
 
+Amended 2026-12-07, during C2:
+- **When no prompt is possible**, the static approval gate is refused right after the charge (step 8) and before the guards (step
+  9), so guard capabilities never see the arguments of a call that cannot run. That covers every call before C7, and after C7
+  every call that is not in a turn with a user present. A guard ask is still decided after the guards.
+- **A live turn whose nested budget is spent** may still trigger one cached listing (step 7) before the charge refuses it.
+- **Listing failures** are remembered for 2 s, and a wait for another caller's listing is bounded by the 4 s listing deadline
+  (C2-3).
+
 ### C1 — foreground Job hygiene
 | # | Decision |
 |---|---|

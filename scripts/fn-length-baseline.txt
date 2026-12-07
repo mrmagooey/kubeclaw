@@ -24,8 +24,7 @@ crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
 crates/coordinator/src/channel/mod.rs::verify_inbound 210
 crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 250
 crates/coordinator/src/gateway/error.rs::Reason::parts 219
-crates/coordinator/src/gateway/exchange.rs::run 239
-crates/coordinator/src/gateway/mcp.rs::tools_call 251
+crates/coordinator/src/gateway/exchange.rs::run 235
 crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
@@ -39,7 +38,7 @@ crates/coordinator/src/turn/body.rs::run_turn_body 367
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
 crates/coordinator/src/turn/mod.rs::approval_gate 334
-crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 425
+crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 419
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 214
 crates/coordinator/src/turn/warm.rs::dispatch 206
 crates/store/src/conversation.rs::erase_attempt 390

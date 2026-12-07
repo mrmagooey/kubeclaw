@@ -555,10 +555,11 @@ async fn a_job_delegation_cannot_complete_or_mint_anything_and_the_row_is_left_b
     };
     let (_, b) = mcp("slow__x").await; // a REGISTERED capability (step ii) that the tool does not declare
     assert_eq!(gateway_code(&b), "not_declared", "{b}");
-    let (_, b) = mcp("y__x").await; // y is declared: admission passes (the dial to http://y:8080 then fails upstream)
-                                    // Admitted past steps 4-9; the ONLY failure is the callee dial (http://y:8080 is unreachable), a fixed isError result.
+    let (_, b) = mcp("y__x").await; // y is declared: admission passes (the listing of http://y:8080 then fails upstream)
+                                    // Admitted past the check phase; N1 step 9 resolves the tool against the callee's listing first, and
+                                    // http://y:8080 is unreachable: a fixed isError result, before any dial of the call itself.
     assert!(
-        b.contains(r#""isError":true"#) && b.contains("capability call failed"),
+        b.contains(r#""isError":true"#) && b.contains("could not verify the tool definition"),
         "{b}"
     );
     let allowed: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'capability:y' AND via = 'tool:slow' AND verdict = 'allow'")

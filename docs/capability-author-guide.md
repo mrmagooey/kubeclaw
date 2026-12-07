@@ -354,9 +354,43 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   it is not charged against quota or the nested budget. `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
-- Each `tools/call` is checked against your `uses`, the user's grants (and the
-  channel ceiling in turn mode), the turn's nested-call budget (shared with
-  `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- Each `tools/call` is checked, in this order: the session (token, depth, and
+  the turn or task still live: an ended turn is refused before anything is
+  listed or dialled); your live `uses`; the name (a reserved `kubeclaw/` hook
+  name and a tool outside the callee's `allow` list are refused); your `uses`,
+  the callee being registered, and the user's grants (and the channel ceiling in
+  turn mode); then the callee's tool definition is fetched and your `arguments`
+  are checked against its `inputSchema`; only then are the turn's nested-call
+  budget (shared with `/v1/messages`) and the `tool_invocation` quota of the
+  charged principal spent; then a tool the callee gates behind `approval_tools`
+  is refused (no `on_tool_call` guard sees it: a workload cannot be prompted);
+  then the `on_tool_call` guards run (a rewrite is checked against the schema
+  again; a guard that asks for approval is refused); then the callee is dialled.
+  A refusal before the spend costs no quota and no nested budget; the
+  `approval_tools` refusal, a guard denial or ask and a rewrite that breaks the
+  schema come after it and have cost both. A guard denial is returned as an
+  `isError` result naming the guard, and the guard runner writes its own audit
+  row. One case still lists before the charge refuses: a live turn whose nested
+  budget is already used up (accepted: the listing is cached for 10 seconds).
+- The tool definition is fetched with one listing of the callee per call
+  (with the identity `tools/list` would use), kept for 10 seconds per
+  (callee, user, health state) and shared by concurrent calls, so a burst of
+  calls to one callee costs one listing. A tool you pin in `tools.pins` is
+  always listed fresh. A listing that fails, times out (4 s) or is cut short
+  never reads as "unknown tool", and a failed listing is remembered for 2 s so a
+  burst of calls against an unreachable callee fails at once instead of queueing.
+- These refusals are `isError: true` results (HTTP 200) with a fixed text, each
+  also written as an audit row (`deny`, reason in brackets) and counted in
+  `kubeclaw_gateway_tool_calls_total`: `unknown tool` (`tool_unknown`: the
+  callee's complete listing does not contain the tool),
+  `could not verify the tool definition` (`tool_unverified`: the listing failed,
+  timed out or was incomplete), and `arguments for tool <Y>__<tool> do not match
+  its input schema: ...` (`invalid_arguments`: at most five violations, argument
+  values are never echoed). A schema that does not compile cannot validate and
+  lets the call through. A pinned tool whose fresh listing no longer matches its
+  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A call
+  refused at the charge (quota or nested budget) publishes no activity row: the
+  `tool.started` / `tool.finished` pair starts after the charge.
 - `initialize` echoes the protocol version you ask for when it is one of
   `2025-06-18`, `2025-03-26`, `2024-11-05` (otherwise `2025-06-18`) and
   returns `capabilities: {"tools": {}}` and `serverInfo` `kubeclaw-gateway`.
@@ -371,7 +405,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
-- Limits: each request has a 125 s deadline (504 `timeout_error`); callee
+- Limits: each request has a 133 s deadline (504 `timeout_error`); callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object
@@ -408,8 +442,9 @@ x-kubeclaw-delegation: <inbound token>
 **How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
 is 4xx/5xx in the Anthropic error shape of section 6, and there is no JSON-RPC
 body to read. (2) A JSON-RPC `error` object (for example `-32601` for an
-unknown method). (3) `result.isError`: true means the callee failed; the text
-is fixed and the callee's own error is not relayed.
+unknown method). (3) `result.isError`: true means the call failed; the text
+is fixed (or, for `invalid_arguments`, names the schema violations) and the
+callee's own error is not relayed.
 
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
@@ -1433,6 +1468,8 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
   5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
   refused or broken connection on a call does.
+- **An `unreachable` capability is not called at all.** A `tools/call` from a turn that was already running, or from another capability through the gateway, is refused before the dial (the caller sees `capability unavailable`; nothing reaches you). On the gateway no quota is spent; on a turn the refusal comes at dispatch, after the call was admitted, so its quota unit and any `on_tool_call` guard or approval prompt have already happened. The first successful probe lifts the refusal.
+- **A nested call is cancelled when the caller's turn or task ends.** A `tools/call` that reaches you through the gateway is dropped, and you receive MCP `notifications/cancelled` for it, when the turn it belongs to (an agent run included) ends; the caller sees `capability call cancelled: the turn ended`. For a background task the gateway checks the task every 5 seconds, so a call can run up to 5 seconds past the task's end. A service-mode call (no turn, no task) is never cancelled this way. `notifications/cancelled` is best effort: you may already have completed a side effect when the caller is told the call was cancelled. Honour the notification: stop the work and send no result.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
 - **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
   the turn's system prompt, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
@@ -1733,8 +1770,9 @@ dropped before policy), `allow`, pin, description override. Drop reasons in the 
 `tools/list`, and the prober. A successful listing is healthy whatever was dropped. The gateway `/mcp` `tools/call` refuses a tool outside
 `allow` with `403` `tool_not_allowed` (audited, before the approval gate, no quota consumed); for a tool named in `pins` it makes one extra listing with the caller's
 identity and refuses `403` `tool_pin_unverified` unless the tool still matches. A failed listing, and a listing that takes longer than 4 seconds
-(a pinned call to an unreachable capability, for example), is also `tool_pin_unverified`; the quota unit was already spent. Unpinned tools pay
-nothing. A turn needs no call-time check: it calls only tools it listed under the policy that turn.
+(a slow callee, for example), is also `tool_pin_unverified`; it is refused before the charge, so no quota unit is spent. Every call lists the tool
+(an unpinned tool through a 10-second cache, a pinned tool fresh), so an unpinned tool pays one listing at most every 10 seconds. A turn needs no
+call-time check: it calls only tools it listed under the policy that turn.
 
 **The admin view** is the prober's record (the probe identity's listing; a server that lists different tools per user may differ),
 as fresh as the last successful probe. It is never used for enforcement. A drift in a pinned tool writes a `capability.tool_drift` audit
@@ -1747,7 +1785,7 @@ this release, because an older replica ignores the stored member and would offer
 - Any manifest-changing PUT clears the recorded surface, so the next probe re-audits a still-wrong pin once (a second `capability.tool_drift` row for the same drift).
 - The gateway pin check verifies the first entry of that name in the listing as fetched; an incomplete (partial) listing is not distinguished.
 - The server can change between the verifying listing and the call (time-of-check to time-of-use).
-- A `tool_pin_unverified` refusal still consumes one unit of quota, because quota is taken before verification.
+- A `tool_pin_unverified` refusal consumes no quota: verification comes before the charge.
 - If writing the drift audit row fails after the surface is stored, that audit is lost (failures only log).
 - Collisions between capabilities are not shown in the admin view; `reserved_name` entries are.
 - During a rolling upgrade or with several coordinator replicas, another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit.
@@ -2612,7 +2650,7 @@ through verbatim.
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
-| 504 `timeout_error` | a `/mcp` request did not complete within its 125 s deadline, which covers the whole request after the 30 s body-read window |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 133 s deadline, which covers the whole request after the 30 s body-read window |
 
 ## 7. Diagnosing a refusal
 
@@ -2645,10 +2683,10 @@ Common causes:
 | 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
 | 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
 | 403 `tool_not_allowed` on `/mcp` | the capability's `tools.allow` omits the tool (audit `--resource capability:<Y>`; no quota consumed) |
-| 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; the quota unit was spent (audit `--resource capability:<Y>`) |
+| 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; no quota is spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
-| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 125 s |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 133 s |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |

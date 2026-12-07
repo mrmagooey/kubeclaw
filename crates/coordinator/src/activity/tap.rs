@@ -68,6 +68,7 @@ impl ActivityTap {
             call_id: call_id.to_string(),
             call_index,
             tool: sanitize_tool_name(tool),
+            via: None,
             detail: Some(ToolStartedDetail::new(rationale, arguments)),
         });
     }
@@ -93,6 +94,7 @@ impl ActivityTap {
             code: failure.map(|f| f.code().to_string()),
             refused_by,
             filtered,
+            via: None,
             detail: Some(ToolFinishedDetail::new(result_text)),
         });
     }
