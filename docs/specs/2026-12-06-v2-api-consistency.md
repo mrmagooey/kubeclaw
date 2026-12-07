@@ -1,6 +1,6 @@
 # API consistency, RBAC follow-ups and caller features (programme)
 
-Date: 2026-12-06. Status: in progress. Inputs: `docs/reviews/2026-12-06-api-review.md` (findings C-nn, D-nn, F-nn),
+Date: 2026-12-06. Status: built (cycles A to G, 2026-12-07; see section 6). Inputs: `docs/reviews/2026-12-06-api-review.md` (findings C-nn, D-nn, F-nn),
 `docs/reviews/2026-12-06-rbac-review.md` and its triage (findings F1-F14 there are written here as R-F1...), and the owner's answers of
 2026-12-06. Related: `2026-12-05-v2-delegated-access.md`, `2026-12-05-v2-tool-call-api.md`, `2026-12-02-v2-agent-run-api.md`,
 `2026-11-27-v2-activity.md`, `2026-11-20-v2-structured-approvals.md`.
@@ -64,7 +64,32 @@ Each cycle: plan, build with tests at unit, integration and e2e level, spec revi
 
 ## 5. Not built
 
-A `scopes` key model (C-22); a renaming of CLI verbs (A10); ETag/If-Match (F-07); `/v1/limits` (F-12); webhooks (F-05); HTTP access to conversation messages; a
-four-eyes rule; narrowing tool-scoped keys.
+- A `scopes` key model (C-22): the key model stays `approvals` + `tools`; narrowing tool-scoped keys.
+- A renaming of CLI verbs (A10): `list`/`ls`, `delete`/`rm`/`revoke`, `get`/`show`, `--principal`/`--user`/`--username` are as they were; only the commands of new and moved routes were added.
+- ETag/If-Match on writes (F-07); `/v1/limits` (F-12); webhooks (F-05).
+- HTTP access to conversation messages (no transcript over HTTP is a stated privacy position, not a gap).
+- A four-eyes rule: one operator holding user, role, approvals and access-grant rights can approve through a second account (O1).
+- A separate unauthenticated `GET /v1/meta` (F-01): `features` and `version` are on `GET /v1/session`, which needs a credential.
+- Capability tools are not enumerated in `GET /v1/agent-profiles` (the route contacts no capability), and credential names are not listed in `GET /v1/tools`.
+- The one leniency left in the write routes: `subject.user` of a usage budget (and `:subject` of a `user` budget path) also accepts a user id.
 
 Not covered by convention 4 in cycle B (other listeners, not the admin listener): the blob listener's plain-text `408` for a stalled upload (and its other plain-text refusals), and the gateway listener's `/healthz` and `/readyz` (constant `ok`, `database unavailable`). They answer probes and uploads of a different protocol; converting them is a separate change. `GET /healthz` on the admin listener and on the blob listener answers `503 not_healthy` as the envelope plus its probe keys.
+
+## 6. As built
+
+What landed per cycle, and every place where the built API differs from the text above (the plans `docs/superpowers/plans/2026-12-06-api-programme-cycle*.md` hold the detail; the CHANGELOG, "API" under 0.1.0, lists every renamed route, key and code).
+
+**Cycle A (delegated routes, O2 to O7).** Conventions 2 to 9 on the unmerged routes; `GET /v1/access-grants` (was `/mine`), `GET /v1/delegated/activity/turns`; `required_resources` on the approval (O3); `grantor_qualifies` (O4); `DELETE /admin/users/:username/api-keys` (O2); one read-audit row per delegated read (O6). Deviations: a malformed id is `400 invalid_id` on operator routes but the one `404 not_found` on the delegated and owner-object routes (convention 4 states this rule; the first text said `404` everywhere); access grants carry a boolean `active` next to their own `revoked_at` (convention 8 allows it); delegated `decided_by` is `{id, username, integration}`.
+
+**Cycle B (errors and strict input).** The registry of codes (`admin/codes.rs`), the router-level envelope, strict extractors, `Retry-After`. Deviations: the blob listener's plain-text `408` and its other plain-text refusals and the gateway listener's `/healthz`/`/readyz` stay as they were (section 5, "Not covered by convention 4"); `GET /healthz` answers the envelope plus its probe keys on `503`; the registry also holds the net-level codes (`forbidden`, `unexpected_conflict`, `rate_limited`, `bad_gateway`, `service_unavailable`, `gateway_timeout`) that no route produces today.
+
+**Cycle C (prefixes, session, self-service).** `POST/DELETE/GET /v1/session`, `/v1/api-keys`, `POST /v1/password`, `GET /v1/audit`. Deviations: `GET /v1/api-keys/:id` was added (the spec listed three key routes); `POST /v1/session` answers `201 {token, session}` and `session` is `null` when it cannot be built (the client calls `GET /v1/session`); a tool-scoped key reaches `GET /v1/session`, `GET /v1/tools` and `GET /v1/openapi.json` besides `/v1/tool-calls*`; `kubeclaw-admin whoami` stays and prints `{id, username}`.
+
+**Cycle D (verbs, objects, time, filters, lists).** One timestamp helper, `_secs` durations, `user`/`status`/`since`/`until`/`channel_instance` filters, cancel verbs, the user reference, `kind`/`terminal` on runs. Deviations: the registry manifest documents keep their published names (`timeout_seconds`, `deadline_seconds`, `work_mib`, ...); `size_mib` and `*_days` keep their names; the registry documents (manifests, sandbox, volume class) are exempt from "every key always present" (convention 8 as amended); a `DELETE` of something that does not exist is `204`, a `404` stays only where the row is kept (API keys, access grants) or a parent is missing; `GET /admin/conversations` takes `unowned=true` where the review proposed none; the channel protocol's `Approval.state` and the blob listener's renewal answer (unix `expires_at`) are unchanged; the stored run columns (`approvals` count, `approval_reachable`) are not renamed.
+
+**Cycle E (streams, own-run view).** `admin/sse.rs`: one protocol for six streams. Deviations: run streams use ids `run-<epoch>-<n>` in their own namespace and never resume (every `Last-Event-ID` there is `reset` + `snapshot`); run status is observed by polling every 500 ms, so a stream reports the states it observes, not every transition; `GET /v1/approvals/events` and its delegated form became `.../approval-events`, the activity streams kept their paths.
+
+**Cycle F (discovery, operator answers).** `GET /v1/tools`, `GET /v1/agent-profiles`, `GET /admin/users/:username/effective-permissions`, `POST /admin/authz/check`, `GET /admin/users/:username/watchers`. Deviations: the watchers route was first planned as a documented query of the grants route and built after all (a report joining grants and operators by role); discovery lists use a non-auditing policy view (`PolicyEngine::evaluate`), so a GET writes no audit row; capability tools and credential names are not listed (section 5).
+
+**Cycle G (reference).** `GET /v1/openapi.json` and `docs/openapi.json` for all 178 operations, declared next to each handler, with the traffic validator over every route test (`500 openapi_violation`); `x-kubeclaw-stability` per operation; `docs/API-COMPATIBILITY.md` and the `deprecated` machinery (unused in 0.1.0); `kubeclaw-admin openapi [--offline]`; the two static siblings renamed (`/admin/volume-orphans`, `/admin/identity-relinks/clear`, no aliases) and the reserved class name `orphans` released; convention 2 amended: path parameters keep their descriptive names (`:id`, `:turn_id`, `:name`, `:username`, ...) and a test forbids a static segment beside a parameter; the leftovers of the schema audit (operator API-key `404`s are `not_found` with `field`, `user_not_found` and `api_key_not_found` retired; registration `updated_by` is a user reference; `GET /v1/tool-calls` has its own query struct); `docs/ADMIN-API.md` restates the twelve conventions, has a "Probes and metrics" section and was read through for contradictions. Deviations: the review's D-nn mismatches were fixed in the cycle that changed the behaviour, the last (D-17) here; the `Location` header of `POST /x` is sent only by the run starts; `rewritten_by` (a capability name) and `started_by`/`group_by` (enumerations) are the `*_by` keys that are not user references.
+
