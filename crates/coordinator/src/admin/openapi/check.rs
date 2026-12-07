@@ -179,7 +179,9 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::NoContent => Err("a body where none is declared".to_string()),
         Resp::Text(t) if body.as_ref() == t.as_bytes() => Ok(()),
         Resp::Text(t) => Err(format!("the body is not the text `{t}`")),
-        Resp::Events | Resp::Ndjson(_) => Err("a buffered body where a stream is declared".to_string()),
+        Resp::Events | Resp::Ndjson(_) => {
+            Err("a buffered body where a stream is declared".to_string())
+        }
         Resp::Json(schema) => {
             let value: Value = serde_json::from_slice(body)
                 .map_err(|e| format!("a body that is not JSON ({e})"))?;
@@ -428,11 +430,9 @@ pub fn compile_errors() -> Vec<String> {
             .chain(d.events.iter().map(|(_, s)| s))
             .chain(d.query.iter().map(|p| &p.schema))
             .collect();
-        schemas.extend(d.responses.iter().filter_map(|(_, r)| {
-            match r {
-                Resp::Json(s) | Resp::Ndjson(s) => Some(s),
-                _ => None,
-            }
+        schemas.extend(d.responses.iter().filter_map(|(_, r)| match r {
+            Resp::Json(s) | Resp::Ndjson(s) => Some(s),
+            _ => None,
         }));
         for s in schemas {
             if let Err(e) = compile(s) {

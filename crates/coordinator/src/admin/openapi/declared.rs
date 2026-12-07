@@ -11,7 +11,7 @@ use super::super::{
     retention_routes, role_routes, run_events, sandbox_routes, schedule_routes, secret_routes,
     service_routes, service_token_routes, session_routes, task_routes, tool_call_api,
     tool_output_rule_routes, tool_surface_routes, turn_routes, usage_routes, user_routes,
-    watchers_routes,
+    volume_routes, watchers_routes,
 };
 use super::RouteDoc;
 
@@ -65,6 +65,7 @@ pub fn declared() -> &'static [RouteDoc] {
         docs.extend(audit_export::api());
         docs.extend(conversation_routes::api());
         docs.extend(retention_routes::api());
+        docs.extend(volume_routes::api());
         docs.extend(super::serve::api());
         docs.push(crate::net::healthz_doc());
         docs

@@ -877,3 +877,51 @@ mod tests {
         }
     }
 }
+
+/// The declarations of these routes. `/admin/volumes/orphans` is the one static sibling of `/admin/volumes/:name`: in OpenAPI the
+/// literal path wins over the templated one, as in the router, and `orphans` is a reserved class name (`PUT` answers `400`).
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const CLASS: &[&str] = &["invalid_volume", "name_mismatch", "volume_immutable", "volumes_unavailable"];
+    const ORPHANS: &[&str] = &["volumes_unavailable", "kubernetes_unavailable"];
+    let class_body = obj_opt(
+        vec![("name", string()), ("scope", enum_of(&["deployment", "principal", "conversation"]))],
+        vec![
+            ("size_mib", integer()),
+            ("storage_class", string()),
+            ("idle_days", integer()),
+            ("claim", string()),
+            ("description", string()),
+        ],
+    );
+    let release = obj_opt(vec![("expected_orphans", integer())], vec![("expected_names_sha256", string())]);
+    vec![
+        doc("GET", "/admin/volumes", "List volume classes, ordered by name.", "volumes").paged().ok(200, page(r("VolumeClass"))),
+        doc("GET", "/admin/volumes/orphans", "The post-restore hold on orphan PVC deletion and the orphan candidates (a report).", "volumes")
+            .ok(200, r("VolumeOrphans"))
+            .errors(ORPHANS),
+        doc("POST", "/admin/volumes/orphans/release", "Release the restore hold after the operator reviewed the orphans (a report).", "volumes")
+            .body(release)
+            .ok(200, r("VolumeOrphansReleased"))
+            .errors(&["no_hold", "orphans_changed", "hold_changed", "volumes_unavailable", "kubernetes_unavailable"]),
+        doc("PUT", "/admin/volumes/orphans", "Always `400 invalid_volume`: `orphans` is a reserved class name.", "volumes")
+            .always_refuses()
+            .errors(&["invalid_volume"]),
+        doc("DELETE", "/admin/volumes/orphans", "Delete a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).", "volumes")
+            .no_content(204)
+            .errors(&["volume_in_use", "volume_has_instances"]),
+        doc("PUT", "/admin/volumes/:name", "Create or replace a volume class (201 created, 200 replaced).", "volumes")
+            .body(class_body)
+            .ok(201, r("VolumeClass"))
+            .ok(200, r("VolumeClass"))
+            .errors(CLASS),
+        doc("GET", "/admin/volumes/:name", "One volume class.", "volumes").ok(200, r("VolumeClass")),
+        doc("DELETE", "/admin/volumes/:name", "Delete a volume class (repeatable).", "volumes")
+            .no_content(204)
+            .errors(&["volume_in_use", "volume_has_instances"]),
+        doc("GET", "/admin/volumes/:name/instances", "List the instances of a class.", "volumes").paged().ok(200, page(r("VolumeInstance"))),
+        doc("DELETE", "/admin/volumes/:name/instances", "Mark every live instance of the class erasing (204; the coordinator deletes the PVCs).", "volumes").no_content(204),
+        doc("DELETE", "/admin/volumes/:name/instances/:id", "Mark one instance erasing.", "volumes").no_content(204),
+    ]
+}

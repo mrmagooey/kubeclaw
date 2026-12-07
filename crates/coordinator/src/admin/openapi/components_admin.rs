@@ -634,6 +634,60 @@ fn quota_bucket() -> Value {
     ])
 }
 
+fn volume_class() -> Value {
+    // A document like the manifests: keys that are not set are absent (the PUT answers what the body said).
+    obj_opt(
+        vec![
+            ("name", string()),
+            (
+                "scope",
+                enum_of(&["deployment", "principal", "conversation"]),
+            ),
+            ("description", string()),
+        ],
+        vec![
+            ("size_mib", integer()),
+            ("storage_class", string()),
+            ("idle_days", integer()),
+            ("claim", string()),
+        ],
+    )
+}
+
+fn volume_instance() -> Value {
+    obj(vec![
+        ("id", uuid()),
+        ("class", string()),
+        ("scope", enum_of(&["principal", "conversation"])),
+        ("user", r("UserRef")),
+        ("conversation_id", nullable(uuid())),
+        ("pvc_name", string()),
+        ("size_mib", integer()),
+        ("status", enum_of(&["ready", "busy", "erasing"])),
+        ("stop_reason", nullable(string())),
+        ("created_at", ts()),
+        ("last_used_at", ts()),
+    ])
+}
+
+fn volume_orphans() -> Value {
+    let orphan = obj(vec![
+        ("name", string()),
+        ("volume_id", nullable(string())),
+        ("class", nullable(string())),
+        ("size", nullable(string())),
+        ("created_at", ts()),
+        ("age_secs", integer()),
+    ]);
+    obj(vec![
+        ("held", boolean()),
+        ("restored_at", ts_or_null()),
+        ("dump", nullable(string())),
+        ("orphans", array(orphan)),
+        ("names_sha256", string()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -807,6 +861,13 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
                 ("newest_last_activity", ts_or_null()),
                 ("upper_bound", boolean()),
             ]),
+        ),
+        ("VolumeClass", volume_class()),
+        ("VolumeInstance", volume_instance()),
+        ("VolumeOrphans", volume_orphans()),
+        (
+            "VolumeOrphansReleased",
+            obj(vec![("released", boolean()), ("orphans", integer())]),
         ),
         ("Group", group()),
         (

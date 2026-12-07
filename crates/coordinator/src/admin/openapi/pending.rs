@@ -3,16 +3,4 @@
 //! cannot hide. A `/v1/*` route is never listed. (Regenerate with `cargo test -p kubeclaw-coordinator --test openapi print_pending --
 //! --ignored --nocapture`.)
 
-pub const PENDING: &[(&str, &str)] = &[
-    ("GET", "/admin/volumes"),
-    ("GET", "/admin/volumes/orphans"),
-    ("POST", "/admin/volumes/orphans/release"),
-    ("PUT", "/admin/volumes/orphans"),
-    ("DELETE", "/admin/volumes/orphans"),
-    ("PUT", "/admin/volumes/:name"),
-    ("GET", "/admin/volumes/:name"),
-    ("DELETE", "/admin/volumes/:name"),
-    ("GET", "/admin/volumes/:name/instances"),
-    ("DELETE", "/admin/volumes/:name/instances"),
-    ("DELETE", "/admin/volumes/:name/instances/:id"),
-];
+pub const PENDING: &[(&str, &str)] = &[];
