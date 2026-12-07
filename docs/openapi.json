@@ -423,6 +423,11 @@
                 "type": "boolean"
               },
               "filtered": {
+                "enum": [
+                  "none",
+                  "redacted",
+                  "withheld"
+                ],
                 "type": "string"
               },
               "id": {
@@ -554,7 +559,7 @@
                   "resolution": {
                     "oneOf": [
                       {
-                        "type": "string"
+                        "$ref": "#/components/schemas/ApprovalResolution"
                       },
                       {
                         "type": "null"
@@ -680,7 +685,7 @@
                 "type": "string"
               },
               "status": {
-                "type": "string"
+                "$ref": "#/components/schemas/RunStatus"
               },
               "tool_calls": {
                 "type": "integer"
@@ -722,9 +727,17 @@
                 "type": "string"
               },
               "source": {
+                "enum": [
+                  "agent",
+                  "job",
+                  "capability"
+                ],
                 "type": "string"
               },
-              "task_id": {},
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "tool": {
                 "oneOf": [
                   {
@@ -770,9 +783,19 @@
                 "type": "string"
               },
               "status": {
+                "enum": [
+                  "running",
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "timed_out"
+                ],
                 "type": "string"
               },
-              "task_id": {},
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "turn_id": {
                 "type": "string"
               }
@@ -2032,6 +2055,13 @@
             "type": "string"
           },
           "kind": {
+            "enum": [
+              "requires_approval",
+              "approval_tools",
+              "egress_profile",
+              "sandbox_approval",
+              "guard_ask"
+            ],
             "type": "string"
           },
           "message": {
@@ -2219,6 +2249,12 @@
             "type": "string"
           },
           "kind": {
+            "enum": [
+              "capability",
+              "registry",
+              "sandbox",
+              "agent"
+            ],
             "type": "string"
           },
           "profile": {
@@ -4996,6 +5032,11 @@
                 "type": "boolean"
               },
               "filtered": {
+                "enum": [
+                  "none",
+                  "redacted",
+                  "withheld"
+                ],
                 "type": "string"
               },
               "id": {
@@ -5133,7 +5174,7 @@
                   "resolution": {
                     "oneOf": [
                       {
-                        "type": "string"
+                        "$ref": "#/components/schemas/ApprovalResolution"
                       },
                       {
                         "type": "null"
@@ -5265,7 +5306,7 @@
                 "type": "string"
               },
               "status": {
-                "type": "string"
+                "$ref": "#/components/schemas/RunStatus"
               },
               "tool_calls": {
                 "type": "integer"
@@ -5310,9 +5351,17 @@
                 "type": "string"
               },
               "source": {
+                "enum": [
+                  "agent",
+                  "job",
+                  "capability"
+                ],
                 "type": "string"
               },
-              "task_id": {},
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "tool": {
                 "oneOf": [
                   {
@@ -5361,9 +5410,19 @@
                 "type": "string"
               },
               "status": {
+                "enum": [
+                  "running",
+                  "completed",
+                  "failed",
+                  "cancelled",
+                  "timed_out"
+                ],
                 "type": "string"
               },
-              "task_id": {},
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
               "turn_id": {
                 "type": "string"
               },

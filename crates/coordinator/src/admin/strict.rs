@@ -94,14 +94,30 @@ fn classify(msg: &str) -> Fault {
     }
 }
 
+/// Test builds: the names serde lists after `expected` (`unknown field `x`, expected one of `a`, `b``; none for an empty struct).
+#[cfg(any(test, feature = "test-hooks"))]
+fn with_expected(e: AdminError, msg: &str) -> AdminError {
+    let tail = msg.split_once("expected").map_or("", |(_, t)| t);
+    let names = tail.split('`').skip(1).step_by(2).map(str::to_string).collect();
+    e.with_expected_parameters(names)
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+fn with_expected(e: AdminError, _msg: &str) -> AdminError {
+    e
+}
+
 /// The 400 for a query string that does not deserialize into the route's parameters.
 fn query_error(path: &str, msg: &str) -> AdminError {
     match classify(msg) {
-        Fault::Unknown(n) => AdminError::bad_request(
-            "unknown_parameter",
-            "the request has a parameter this route does not take",
-        )
-        .with_field(echoable(&n)),
+        Fault::Unknown(n) => with_expected(
+            AdminError::bad_request(
+                "unknown_parameter",
+                "the request has a parameter this route does not take",
+            )
+            .with_field(echoable(&n)),
+            msg,
+        ),
         Fault::Missing(n) => {
             AdminError::bad_request("missing_parameter", "a required parameter is missing")
                 .with_field(echoable(&n))

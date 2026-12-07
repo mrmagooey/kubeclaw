@@ -1,18 +1,15 @@
 //! Convention 12 (docs/specs/2026-12-06-v2-api-consistency.md): the OpenAPI declarations are complete and honest.
 //!
-//! - Completeness: every route of `route_table()` is declared, or listed in `openapi::pending::PENDING` (`/admin/*` only; cycle G part 2
-//!   empties it), and a declaration has a success response, a request body where the route reads one, and query parameters that the
-//!   route accepts.
+//! - Completeness: EVERY route of `route_table()` is declared (there is no list of exceptions), and a declaration has a success
+//!   response, a request body where the route reads one, and query parameters that the route accepts.
 //! - The traffic half of the convention is `admin::openapi::check`, a layer inside `admin::router` (tests and `test-hooks` only): every
 //!   request and response of every test in this crate is validated against its declaration, and a violation fails the test binary.
-//!
-//! `cargo test -p kubeclaw-coordinator --test openapi print_pending -- --ignored --nocapture` prints the `PENDING` list.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use kubeclaw_broker::{Catalog, KeyRing};
-use kubeclaw_coordinator::admin::openapi::{self, pending::PENDING, Resp};
+use kubeclaw_coordinator::admin::openapi::{self, Resp};
 use kubeclaw_coordinator::admin::route_table;
 use kubeclaw_coordinator::auth::Authenticator;
 use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
@@ -30,25 +27,22 @@ fn table() -> BTreeSet<(String, String)> {
 }
 
 #[test]
-fn every_route_is_declared_or_pending_and_pending_is_never_v1() {
-    let undeclared: BTreeSet<(String, String)> = openapi::undeclared().into_iter().collect();
-    let pending: BTreeSet<(String, String)> = PENDING
-        .iter()
-        .map(|(m, p)| (m.to_string(), p.to_string()))
-        .collect();
-    assert_eq!(pending.len(), PENDING.len(), "PENDING lists a route twice");
-    let missing: Vec<_> = undeclared.difference(&pending).collect();
+fn every_route_of_the_table_is_declared() {
+    let undeclared = openapi::undeclared();
     assert!(
-        missing.is_empty(),
-        "routes with no declaration (declare them in their module's `api()`): {missing:?}"
+        undeclared.is_empty(),
+        "routes with no declaration (declare them in their module's `api()` and add it to `openapi/declared.rs`): {undeclared:?}"
     );
-    let stale: Vec<_> = pending.difference(&undeclared).collect();
-    assert!(stale.is_empty(), "routes listed in PENDING that are declared (remove them) or are not in the table: {stale:?}");
-    let v1: Vec<_> = pending
+    let declared: BTreeSet<(String, String)> = openapi::declared()
         .iter()
-        .filter(|(_, p)| p.starts_with("/v1/"))
+        .filter(|d| !d.probe)
+        .map(|d| (d.method.to_string(), d.path.to_string()))
         .collect();
-    assert!(v1.is_empty(), "a /v1 route cannot be pending: {v1:?}");
+    assert_eq!(
+        declared,
+        table(),
+        "the declarations and the route table differ"
+    );
 }
 
 #[test]
@@ -325,6 +319,39 @@ impl Env {
     }
 }
 
+impl Env {
+    /// The parameters a route's strict query accepts, as the route reports them on an `unknown_parameter` answer (test builds send them in
+    /// `x-kubeclaw-expected-parameters`); `None` when the route answered something else first (a gate, a missing resource, a stream).
+    async fn accepted_parameters(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+    ) -> Option<Vec<String>> {
+        let url = format!("http://{}{}?zz_not_a_parameter=1", self.addr, path);
+        let resp = self
+            .http
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        let header = resp
+            .headers()
+            .get("x-kubeclaw-expected-parameters")?
+            .to_str()
+            .ok()?
+            .to_string();
+        Some(
+            header
+                .split(',')
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+}
+
 fn concrete(path: &str, id: &Uuid) -> String {
     path.split('/')
         .map(|s| {
@@ -426,10 +453,58 @@ async fn declared_query_parameters_are_accepted_by_the_route() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-#[test]
-#[ignore = "prints the PENDING list of openapi/pending.rs"]
-fn print_pending() {
-    for (m, p) in openapi::undeclared() {
-        println!("    (\"{m}\", \"{p}\"),");
+/// The reverse of the test above: a route accepts EXACTLY the query parameters its declaration lists. In test builds a route answers
+/// `unknown_parameter` with the names its strict query struct takes (`x-kubeclaw-expected-parameters`); they must equal the declared
+/// ones. Routes that answer something else first (a feature gate, a stream, a missing resource) are listed in `UNPROBED`; the
+/// traffic layer still checks them wherever a test sends a parameter, and the test above sends each declared name.
+#[tokio::test]
+async fn a_route_accepts_exactly_the_query_parameters_it_declares() {
+    // Both answer `503 agent_run_api_unavailable` before they read their query while no run launcher is wired (this environment has none);
+    // `caller_discovery` exercises them with one, and the traffic layer rejects an undeclared parameter on any 2xx exchange there.
+    const UNPROBED: &[&str] = &["GET /v1/tools", "GET /v1/agent-profiles"];
+    let e = env().await;
+    let token = e.root().await;
+    let id = Uuid::new_v4();
+    let (mut wrong, mut unprobed) = (Vec::new(), Vec::new());
+    for d in openapi::declared().iter().filter(|d| !d.probe) {
+        let Some(mut accepted) = e
+            .accepted_parameters(d.method, &concrete(d.path, &id), &token)
+            .await
+        else {
+            unprobed.push(format!("{} {}", d.method, d.path));
+            continue;
+        };
+        let mut declared: Vec<String> = d.query.iter().map(|p| p.name.to_string()).collect();
+        accepted.sort();
+        declared.sort();
+        // A struct shared with another route may list a name this route refuses itself (`profile` on `GET /v1/tool-calls`): it is
+        // undeclared and refused as `unknown_parameter`, which is the contract.
+        let mut extra = Vec::new();
+        for name in accepted.iter().filter(|n| !declared.contains(n)) {
+            let (_, v) = e
+                .call(
+                    d.method,
+                    &concrete(d.path, &id),
+                    &format!("?{name}=1"),
+                    &token,
+                    None,
+                )
+                .await;
+            if v["code"] != "unknown_parameter" {
+                extra.push(name.clone());
+            }
+        }
+        accepted.retain(|n| declared.contains(n) || extra.contains(n));
+        if accepted != declared {
+            wrong.push(format!(
+                "{} {}: the route takes {accepted:?}, the declaration lists {declared:?}",
+                d.method, d.path
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(
+        unprobed, UNPROBED,
+        "routes whose query parameters could not be probed"
+    );
 }

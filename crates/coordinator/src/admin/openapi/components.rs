@@ -70,7 +70,10 @@ fn agent_run_label() -> Value {
 
 fn approval_source() -> Value {
     obj_opt(
-        vec![("kind", string())],
+        vec![(
+            "kind",
+            enum_of(&["capability", "registry", "sandbox", "agent"]),
+        )],
         vec![
             ("capability", string()),
             ("profile", string()),
@@ -88,7 +91,16 @@ fn approval_source() -> Value {
 
 fn approval_reason() -> Value {
     obj_opt(
-        vec![("kind", string())],
+        vec![(
+            "kind",
+            enum_of(&[
+                "requires_approval",
+                "approval_tools",
+                "egress_profile",
+                "sandbox_approval",
+                "guard_ask",
+            ]),
+        )],
         vec![("guard", string()), ("message", string())],
     )
 }
@@ -437,7 +449,7 @@ fn activity_event() -> Value {
                     "refused_by",
                     nullable(enum_of(&["guard", "policy", "approval"])),
                 ),
-                ("filtered", string()),
+                ("filtered", enum_of(&["none", "redacted", "withheld"])),
             ],
             vec![("result_text", string()), ("result_truncated", boolean())],
         ),
@@ -458,7 +470,7 @@ fn activity_event() -> Value {
                 "approval",
                 approval_ref(
                     r("ApprovalStatus"),
-                    vec![("resolution", nullable(string()))],
+                    vec![("resolution", nullable(r("ApprovalResolution")))],
                 ),
             )],
             vec![],
@@ -474,7 +486,7 @@ fn activity_event() -> Value {
         event(
             "run.ended",
             vec![
-                ("status", string()),
+                ("status", r("RunStatus")),
                 ("model_calls", integer()),
                 ("tool_calls", integer()),
                 ("input_tokens", integer()),
@@ -485,15 +497,21 @@ fn activity_event() -> Value {
         event(
             "task.started",
             vec![
-                ("task_id", any()),
-                ("source", string()),
+                ("task_id", uuid()),
+                ("source", enum_of(&["agent", "job", "capability"])),
                 ("tool", nullable(string())),
             ],
             vec![],
         ),
         event(
             "task.settled",
-            vec![("task_id", any()), ("status", string())],
+            vec![
+                ("task_id", uuid()),
+                (
+                    "status",
+                    enum_of(&["running", "completed", "failed", "cancelled", "timed_out"]),
+                ),
+            ],
             vec![],
         ),
     ])

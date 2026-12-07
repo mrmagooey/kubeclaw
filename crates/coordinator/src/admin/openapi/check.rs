@@ -12,7 +12,7 @@
 //! A violation CANNOT be ignored, twice over: the response is replaced by a `500` with the body `{"code": "openapi_violation", ...}`
 //! naming the route, the status and the JSON pointer (so a test that checks any status or body fails), and the message is pushed to a
 //! process-wide list that an `atexit` hook turns into exit status 101 for the whole test binary (so a test that swallowed the 500, or a
-//! stream that cannot be replaced mid-flight, still fails the run). Routes without a declaration (`pending::PENDING`) are skipped.
+//! stream that cannot be replaced mid-flight, still fails the run). A route without a declaration cannot exist (`tests/openapi.rs` pins that every route of the table is declared); the layer skips what it cannot match.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

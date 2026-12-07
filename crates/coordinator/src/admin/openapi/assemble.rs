@@ -132,16 +132,6 @@ fn operation(d: &RouteDoc) -> Value {
     op
 }
 
-fn stub(spec: &crate::admin::RouteSpec) -> Value {
-    json!({
-        "summary": "Schema pending.",
-        "responses": {},
-        "x-kubeclaw-access": access_label(&spec.access),
-        "x-kubeclaw-stability": if spec.path.starts_with("/v1/") { "stable" } else { "may-change" },
-        "x-kubeclaw-schema": "pending",
-    })
-}
-
 pub(super) fn build() -> Value {
     let mut paths: Map<String, Value> = Map::new();
     let mut put = |path: &str, method: &str, op: Value| {
@@ -151,16 +141,8 @@ pub(super) fn build() -> Value {
             .insert(method.to_lowercase(), op);
     };
     let docs = declared();
-    for spec in route_table() {
-        match docs
-            .iter()
-            .find(|d| d.method == spec.method.as_str() && d.path == spec.path)
-        {
-            Some(d) => put(d.path, d.method, operation(d)),
-            None => put(spec.path, spec.method.as_str(), stub(&spec)),
-        }
-    }
-    for d in docs.iter().filter(|d| d.probe) {
+    // Every route of the table is declared (`tests/openapi.rs` pins it), so the declarations are the whole document.
+    for d in docs {
         put(d.path, d.method, operation(d));
     }
     let mut tags: Vec<&str> = docs.iter().map(|d| d.tag).collect();

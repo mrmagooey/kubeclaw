@@ -30,6 +30,10 @@ pub struct AdminError {
     pub state: Option<String>,
     /// Seconds for the `Retry-After` header of a 429 or a retryable 503.
     pub retry_after_secs: Option<u32>,
+    /// Test builds only: the parameters a route's strict query accepts, sent as `x-kubeclaw-expected-parameters` on an
+    /// `unknown_parameter` answer so a test can compare them with the declarations (`tests/openapi.rs`). Never in a shipped binary.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub expected_parameters: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -68,7 +72,16 @@ impl AdminError {
             required_verb: None,
             state: None,
             retry_after_secs: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            expected_parameters: None,
         }
+    }
+
+    /// Test builds only: records the accepted parameters on the error (see the field).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_expected_parameters(mut self, names: Vec<String>) -> Self {
+        self.expected_parameters = Some(names);
+        self
     }
 
     /// Adds the `Retry-After` header (seconds).
@@ -201,6 +214,12 @@ impl AdminError {
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from(secs),
             );
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(names) = &self.expected_parameters {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&names.join(",")) {
+                resp.headers_mut().insert("x-kubeclaw-expected-parameters", v);
+            }
         }
         resp
     }

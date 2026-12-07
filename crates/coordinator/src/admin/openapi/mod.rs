@@ -22,7 +22,6 @@ pub mod check;
 pub mod components;
 mod components_admin;
 mod declared;
-pub mod pending;
 pub mod schema;
 mod serve;
 
@@ -219,7 +218,7 @@ impl RouteDoc {
     }
 }
 
-/// The routes of the table without a declaration (the test pins that this is exactly [`pending::PENDING`]).
+/// The routes of the table without a declaration (the test pins that there are none).
 pub fn undeclared() -> Vec<(String, String)> {
     let docs = declared();
     super::route_table()
