@@ -109,7 +109,7 @@ mod warm_tests {
             &BTreeMap::new(),
             "10.96.0.53",
             "img:init",
-            None,
+            WorkspaceSizing::None,
             false,
             false,
             None,

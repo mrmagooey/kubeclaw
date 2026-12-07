@@ -180,7 +180,7 @@ impl K8sJobRunner {
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
-        let job_spec = build_job_spec_unpack(
+        let job_spec = build_job_spec_with(
             &self.namespace,
             &job_id,
             tool,
@@ -190,8 +190,7 @@ impl K8sJobRunner {
             &self.dns_ip,
             &self.workspace_init_image,
             // C1: always Some -- the workspace is bounded by attachments + 1 MiB even with no attachments.
-            Some(total_bytes),
-            !attachments.is_empty(),
+            WorkspaceSizing::Sized { bytes: total_bytes, unpack: !attachments.is_empty() },
             delegation.is_some(),
             identity.is_some(),
             None,
@@ -1968,10 +1967,13 @@ mod job_then_secret_tests {
     }
 
     /// Job POST `job_status`/Secret POST `secret_status`; the pod list always fails so the attempt ends right after the creates.
+    /// A `job_status` of 200 answers the Job create WITHOUT a uid (a response the Secret's ownerReference cannot be built from).
     fn client_with(job_status: u16, secret_status: u16) -> (kube::Client, Seen) {
         route_client(move |method, path, body| match (method, path_of(path)) {
             ("POST", p) if p.ends_with("/jobs") => {
-                if job_status == 201 {
+                if job_status == 200 {
+                    (200, String::from_utf8_lossy(body).to_string())
+                } else if job_status == 201 {
                     let mut j: Value = serde_json::from_slice(body).unwrap();
                     j["metadata"]["uid"] = json!("job-uid-1");
                     (201, j.to_string())
@@ -1998,10 +2000,22 @@ mod job_then_secret_tests {
             .expect("a create failure fails only the tool call")
     }
 
-    /// (method, path) of every request, after giving the guard's detached reap a moment to run.
-    async fn requests(seen: &Seen) -> Vec<(String, String)> {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        seen.lock().unwrap().iter().map(|(m, p, _)| (m.clone(), path_of(p).to_string())).collect()
+    /// (method, path) of every request once the guard's detached reap has issued `min_deletes` DELETEs (polled up to a
+    /// deadline, not a fixed sleep); with 0 it only lets a stray delete show up for a short settle time.
+    async fn requests(seen: &Seen, min_deletes: usize) -> Vec<(String, String)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        if min_deletes == 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        loop {
+            let reqs: Vec<(String, String)> =
+                seen.lock().unwrap().iter().map(|(m, p, _)| (m.clone(), path_of(p).to_string())).collect();
+            let n = reqs.iter().filter(|(m, _)| m == "DELETE").count();
+            if n >= min_deletes || std::time::Instant::now() > deadline {
+                return reqs;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     fn deletes(reqs: &[(String, String)]) -> Vec<&str> {
@@ -2013,7 +2027,7 @@ mod job_then_secret_tests {
         let t = row(false);
         let (client, seen) = client_with(201, 201);
         let _ = attempt(client, &t).await;
-        let reqs = requests(&seen).await;
+        let reqs = requests(&seen, 0).await;
         assert_eq!(reqs[0], ("POST".into(), "/apis/batch/v1/namespaces/kubeclaw/jobs".into()));
         assert_eq!(reqs[1], ("POST".into(), "/api/v1/namespaces/kubeclaw/secrets".into()));
         let seen = seen.lock().unwrap();
@@ -2031,7 +2045,7 @@ mod job_then_secret_tests {
         let t = row(false);
         let (client, seen) = client_with(500, 201);
         assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
-        let reqs = requests(&seen).await;
+        let reqs = requests(&seen, 1).await;
         assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
         // The create may have landed despite the error: the armed guard reaps the deterministic name (404 if not).
         let d = deletes(&reqs);
@@ -2044,7 +2058,7 @@ mod job_then_secret_tests {
         let t = row(false);
         let (client, seen) = client_with(201, 500);
         assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
-        let reqs = requests(&seen).await;
+        let reqs = requests(&seen, 2).await;
         let d = deletes(&reqs);
         assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "our Job is deleted: {d:?}");
         assert!(d.iter().any(|p| p.contains("/secrets/")), "the possibly-landed Secret is reaped too: {d:?}");
@@ -2055,7 +2069,7 @@ mod job_then_secret_tests {
         let t = row(false);
         let (client, seen) = client_with(201, 409);
         assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
-        let reqs = requests(&seen).await;
+        let reqs = requests(&seen, 1).await;
         let d = deletes(&reqs);
         assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "our Job is deleted: {d:?}");
         assert!(!d.iter().any(|p| p.contains("/secrets/")), "the existing Secret is not ours: {d:?}");
@@ -2066,9 +2080,109 @@ mod job_then_secret_tests {
         let t = row(false);
         let (client, seen) = client_with(409, 201);
         assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
-        let reqs = requests(&seen).await;
+        let reqs = requests(&seen, 0).await;
         assert!(deletes(&reqs).is_empty(), "an earlier call's Job is never deleted: {reqs:?}");
         assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+    }
+
+    /// The fail-closed branch of the ownerReference: a Job create answer without a uid creates no Secret and the Job is
+    /// deleted (never a token Secret that nothing owns).
+    #[tokio::test]
+    async fn a_job_create_response_without_a_uid_creates_no_secret_and_deletes_the_job() {
+        let t = row(false);
+        let (client, seen) = client_with(200, 201);
+        assert!(matches!(attempt(client, &t).await, JobResult::Error { .. }));
+        let reqs = requests(&seen, 1).await;
+        assert!(!reqs.iter().any(|(m, p)| m == "POST" && p.ends_with("/secrets")), "{reqs:?}");
+        assert!(deletes(&reqs).iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "{reqs:?}");
+    }
+
+    /// V7 on the new path: a managed-mount Job whose Secret create fails is deleted with FOREGROUND propagation, and the
+    /// Secret with Background.
+    #[tokio::test]
+    async fn a_secret_failure_deletes_a_managed_mount_job_with_foreground_propagation() {
+        let t = row(false);
+        let id = uuid::Uuid::from_u128(5);
+        let mut i = inv();
+        i.mounts = vec![crate::jobs::VolumeMount {
+            claim: crate::jobs::volume_pvc_name(id),
+            path: "/data".into(),
+            read_only: false,
+            volume_id: Some(id),
+        }];
+        let (client, seen) = client_with(201, 500);
+        let res = runner(client).attempt(&t, &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }));
+        let _ = requests(&seen, 2).await;
+        let seen = seen.lock().unwrap();
+        let policy = |needle: &str| -> Value {
+            let d = seen
+                .iter()
+                .find(|(m, p, _)| m == "DELETE" && path_of(p).contains(needle))
+                .unwrap_or_else(|| panic!("no DELETE of {needle}"));
+            serde_json::from_slice::<Value>(&d.2).unwrap()["propagationPolicy"].clone()
+        };
+        assert_eq!(policy("/jobs/"), "Foreground");
+        assert_eq!(policy("/secrets/"), "Background");
+    }
+
+    /// The pod waits for the Secret mount, so the token volume must stay required: with `optional` the container could
+    /// start without its token.
+    #[tokio::test]
+    async fn the_token_secret_volume_is_not_optional() {
+        let t = row(false);
+        let (client, seen) = client_with(201, 201);
+        let _ = attempt(client, &t).await;
+        let job: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        let vols = job["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let token = vols.iter().find(|v| v["name"] == "token").expect("a token volume");
+        assert!(token["secret"]["secretName"].is_string());
+        assert!(token["secret"]["optional"].is_null(), "{token}");
+    }
+
+    /// A dropped `attempt` future (the outer `run()` timeout) while the Secret create hangs: the guard still reaps the Job
+    /// and the Secret.
+    #[tokio::test]
+    async fn a_dropped_attempt_while_the_secret_create_hangs_reaps_the_job_and_the_secret() {
+        let t = row(false);
+        let seen: Seen = Seen::default();
+        let seen_svc = seen.clone();
+        let svc = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let seen = seen_svc.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let body = http_body_util::BodyExt::collect(req.into_body()).await.expect("body").to_bytes();
+                seen.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+                if method == "POST" && path.ends_with("/secrets") {
+                    std::future::pending::<()>().await;
+                }
+                let text = if method == "POST" {
+                    let mut j: Value = serde_json::from_slice(&body).unwrap();
+                    j["metadata"]["uid"] = json!("job-uid-1");
+                    j.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(if method == "POST" { 201 } else { 200 })
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(bytes::Bytes::from(text)))
+                        .unwrap(),
+                )
+            }
+        });
+        let client = kube::Client::new(svc, "kubeclaw".to_string());
+        let r = runner(client);
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let i = inv();
+        let out = tokio::time::timeout(Duration::from_millis(300), r.attempt(&t, &i, &p, &[], None, None)).await;
+        assert!(out.is_err(), "the attempt was still waiting on the Secret create");
+        let reqs = requests(&seen, 2).await;
+        let d = deletes(&reqs);
+        assert!(d.iter().any(|p| p.ends_with(&format!("/jobs/{}", job_name_of(&t)))), "Job reaped: {d:?}");
+        assert!(d.iter().any(|p| p.contains("/secrets/")), "Secret reaped: {d:?}");
     }
 
     /// An attachment set of only zero-byte files still gets the init container and is fed (the feed path is the one

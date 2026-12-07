@@ -116,11 +116,7 @@ impl K8sJobRunner {
             &base_url_envs,
             &self.dns_ip,
             &self.workspace_init_image,
-            if req.attachments.is_empty() {
-                None
-            } else {
-                Some(total_bytes)
-            },
+            Some(total_bytes).filter(|_| !req.attachments.is_empty()).into(),
             req.delegation.is_some(),
             req.identity.is_some(),
             Some(&bg),
@@ -299,7 +295,7 @@ pub(super) mod background_tests {
             &BTreeMap::new(),
             "10.96.0.53",
             "kubeclaw-coordinator:e2e",
-            None,
+            WorkspaceSizing::None,
             false,
             false,
             bg,
