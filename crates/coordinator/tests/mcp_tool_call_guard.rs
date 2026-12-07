@@ -383,17 +383,88 @@ async fn a_refused_mcp_call_is_never_shown_to_a_guard() {
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(refused(s, &v), "{s} {v}");
     assert_eq!(guard_dials(&w, "ga"), 0, "an unauthorized call is not shown to a guard");
-    // (b) granted, but the tool is approval-gated: refused before any quota or guard
+    // (b) granted, but the tool is approval-gated: N1 step 12 puts the static gate AFTER the guards, so the guard now sees this call
+    // (N1 step 11); it is still refused and never dialled.
     common::grant_both(&w.pool, &PrincipalId(w.user), CHAN, "capability:echo").await;
     sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(refused(s, &v), "{s} {v}");
-    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (0, 0));
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0));
     // (c) positive control: ungated and authorized, the call reaches the guard and the callee
     sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '[]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(!refused(s, &v), "{s} {v}");
-    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 1));
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (2, 1));
+}
+
+async fn tool_invocation_tokens(w: &W) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+async fn give_quota(w: &W) {
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
+        .bind(w.user)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+/// A callee whose `echo` requires a string `text`.
+fn strict_callee() -> FakeCapability {
+    FakeCapability::new(
+        vec![McpTool {
+            name: "echo".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
+        }],
+        HashMap::from([("echo".to_string(), text("echoed"))]),
+    )
+}
+async fn audit_reason_rows(w: &W, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND resource = 'capability:echo' AND reason = $2")
+        .bind(w.user)
+        .bind(reason)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// N1 step 11: a rewrite is checked against the schema again; by then the quota (step 10) is spent and the guard has seen the call.
+#[tokio::test]
+async fn mcp_guard_rewrite_to_invalid_arguments_is_refused_after_quota() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(strict_callee(), "ga", rewrite(json!({"text": 5}))), true).await;
+    give_quota(&w).await;
+    let before = tool_invocation_tokens(&w).await;
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("arguments for tool echo__echo do not match its input schema: "), "{text}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0), "the guard saw the call; the callee was never dialled");
+    assert!(tool_invocation_tokens(&w).await < before, "the quota was already spent");
+    assert_eq!(audit_reason_rows(&w, "invalid_arguments").await, 1, "audited invalid_arguments");
+}
+
+/// N1 steps 10-12: the static gate is refused AFTER the charge and the guards (still `approval_required`, audited `workload_call`).
+#[tokio::test]
+async fn mcp_gated_tool_is_refused_after_the_guards() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
+    give_quota(&w).await;
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
+    let before = tool_invocation_tokens(&w).await;
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(v["error"]["message"], "approval_required: this tool requires user approval and cannot be called by a workload");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0), "the guard saw the call; the callee was never dialled");
+    assert!(tool_invocation_tokens(&w).await < before, "the quota is consumed");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = 'approval:echo__echo' AND reason = 'workload_call'")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
 }
 
 #[tokio::test]
