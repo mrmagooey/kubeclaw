@@ -1615,6 +1615,14 @@ Two defences sit between a tool and everything that reads its result (spec `docs
 
 **Non-goals (recorded residuals).** No prompt-injection or semantic detection; files, images, audio, documents, attachments, blob (binary) resources and a spilled output file are never scanned (only the delivery preview text is; text `resource` blocks and a `resource_link`'s `uri`, `title` and `name` are scanned like text blocks, a text resource's `uri` too; a resource is binary only when its `blob` is a string); a secret split across two text blocks is not matched; credentials the broker injected and a tool echoed back are not detected; the approval UI does not yet show the flag; capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged (use `on_turn_reply` guards); results already stored are not rescanned; the other size caps are unchanged. A capability's `progress_note` text (what `task_status` and `list_tasks` show, and task events) is not filtered by rules: a capability that may echo secrets in progress notes must not do so.
 
+### Foreground tool Job cleanup
+
+A foreground tool Job is created before its token Secret, and the Secret carries an `ownerReference` to the Job (`controller: false`, no `blockOwnerDeletion`). The Job has `ttlSecondsAfterFinished: 300` and the label `kubeclaw.io/source: foreground`; background Jobs keep `3600` and `kubeclaw.io/source: background`. The coordinator deletes the Job (and the Secret by name) when the call ends, but that delete is best-effort. Cleanup of a Job it missed, and of the Secret with it, relies on the cluster's TTL-after-finished controller (on by default since Kubernetes 1.23); a cluster that disabled it keeps finished foreground Jobs until something else deletes them. The coordinator runs no startup sweep: several coordinator replicas may run at once, and an unconditional sweep would delete another replica's live Job. Risk 494 lists the residuals:
+
+- A coordinator crash between the Job create and the Secret create leaves a pod waiting on the missing Secret mount (`ContainerCreating`) until the Job's `activeDeadlineSeconds` ends it, and the TTL then removes the Job.
+- A Job stuck terminating (a finalizer that never clears, an unreachable node) is a cluster fault. No coordinator sweep fixes it.
+- The workspace volume of a tool with `needs_workspace` has a `sizeLimit` of the call's attachment bytes plus 1 MiB, also when there are no attachments. A tool that writes more to the workspace is evicted; temporary files belong in `/tmp` (the scratch volume).
+
 ### Reply hooks
 
 A *reply hook* is a capability that serves `kubeclaw.on_turn_reply`: it sees the model's whole reply before the user does and may pass, deny or replace it. The author guide, section 5n-2, has the contract.
@@ -3912,6 +3920,7 @@ Running Jobs keep the posture they were spawned with, and in-flight Jobs run to 
 - `dns: cluster` reopens DNS tunnelling and lets the pod enumerate cluster Services by name.
 - Tag bindings are only as strong as the registry's tag immutability; pin a digest.
 - An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
+- Foreground tool Jobs are reaped by the TTL-after-finished controller after a missed delete; a crash between the Job and its Secret leaves a pod waiting until `activeDeadlineSeconds` (risk 494, "Foreground tool Job cleanup").
 - Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that); foreground Job logs have their own cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, default 8 MiB, see "Tool output defences"), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
 ## Operating quota buckets

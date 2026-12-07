@@ -130,6 +130,9 @@
     "apiVersion": "batch/v1",
     "kind": "Job",
     "metadata": {
+      "labels": {
+        "kubeclaw.io/source": "foreground"
+      },
       "name": "kubeclaw-tool-http-get-turn1-job1",
       "namespace": "ns"
     },
@@ -244,13 +247,17 @@
             }
           ]
         }
-      }
+      },
+      "ttlSecondsAfterFinished": 300
     }
   },
   "fg_plain": {
     "apiVersion": "batch/v1",
     "kind": "Job",
     "metadata": {
+      "labels": {
+        "kubeclaw.io/source": "foreground"
+      },
       "name": "kubeclaw-tool-http-get-turn1-job1",
       "namespace": "ns"
     },
@@ -340,7 +347,8 @@
             }
           ]
         }
-      }
+      },
+      "ttlSecondsAfterFinished": 300
     }
   }
 }

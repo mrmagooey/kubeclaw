@@ -522,11 +522,12 @@ mod volume_tests {
     }
 
     #[tokio::test]
-    async fn a_job_without_a_managed_mount_keeps_the_background_reap_and_is_not_armed_before_create() {
+    async fn a_job_without_a_managed_mount_is_reaped_with_a_background_delete_even_when_create_fails() {
+        // C1: the guard is armed with the deterministic name before the Job create (the create may have landed).
         let (_, body) = failed_create_delete_body(vec![deployment("/ref")]).await;
-        assert_eq!(body, Value::Null, "create failed, the guard was never given a name: no Job delete at all");
+        assert_eq!(body["propagationPolicy"], "Background");
         let (_, body) = failed_create_delete_body(vec![]).await;
-        assert_eq!(body, Value::Null);
+        assert_eq!(body["propagationPolicy"], "Background");
     }
 
     #[test]
@@ -543,7 +544,7 @@ mod volume_tests {
     }
 
     #[tokio::test]
-    async fn a_409_on_job_create_never_deletes_the_existing_job_but_deletes_its_own_secret() {
+    async fn a_409_on_job_create_deletes_nothing_and_creates_no_secret() {
         let job_id = uuid::Uuid::from_u128(0x78);
         let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
             ("POST", p) if p.ends_with("/secrets") => (201, "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{}}".to_string()),
@@ -557,8 +558,10 @@ mod volume_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let seen = seen.lock().unwrap();
         let deletes: Vec<_> = seen.iter().filter(|(m, _, _)| m == "DELETE").map(|(_, p, _)| path_of(p).to_string()).collect();
-        assert!(deletes.iter().all(|p| p.contains("/secrets/")), "no Job DELETE: {deletes:?}");
-        assert_eq!(deletes.len(), 1, "exactly our own Secret is deleted: {deletes:?}");
+        // C1: the Job comes first, so a conflict means the Secret was never attempted; the existing Job and any
+        // Secret of the earlier call are not ours to delete.
+        assert!(deletes.is_empty(), "nothing is deleted: {deletes:?}");
+        assert!(!seen.iter().any(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets")), "no Secret create");
     }
 
     #[tokio::test]

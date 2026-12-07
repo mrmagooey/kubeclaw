@@ -212,26 +212,29 @@ fn build_job_json(
             // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
             // coordinator-binary footprint) has nothing to do with whatever
             // the tool itself declares.
-            init_containers.push(serde_json::json!({
-                "name": super::WORKSPACE_INIT_CONTAINER_NAME,
-                "image": workspace_init_image,
-                "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
-                "stdin": true,
-                "stdinOnce": true,
-                "tty": false,
-                "securityContext": {
-                    "readOnlyRootFilesystem": true,
-                    "allowPrivilegeEscalation": false,
-                    "capabilities": { "drop": ["ALL"] }
-                },
-                "resources": {
-                    "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
-                    "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
-                },
-                "volumeMounts": [
-                    { "name": "workspace", "mountPath": inv.workspace }
-                ]
-            }));
+            // C1: `Some(0)` (no attachments) only sizes the volume; there is nothing to unpack, so no init container.
+            if total_bytes > 0 {
+                init_containers.push(serde_json::json!({
+                    "name": super::WORKSPACE_INIT_CONTAINER_NAME,
+                    "image": workspace_init_image,
+                    "args": ["unpack-workspace", format!("{}/attachments", inv.workspace)],
+                    "stdin": true,
+                    "stdinOnce": true,
+                    "tty": false,
+                    "securityContext": {
+                        "readOnlyRootFilesystem": true,
+                        "allowPrivilegeEscalation": false,
+                        "capabilities": { "drop": ["ALL"] }
+                    },
+                    "resources": {
+                        "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
+                        "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
+                    },
+                    "volumeMounts": [
+                        { "name": "workspace", "mountPath": inv.workspace }
+                    ]
+                }));
+            }
         }
         volumes.push(workspace_volume);
         volume_mounts.push(serde_json::json!({ "name": "workspace", "mountPath": inv.workspace }));
@@ -472,6 +475,10 @@ fn build_job_json(
             "kubeclaw.io/tool": tool.name,
         });
         job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
+    } else {
+        // C1: a finished foreground Job is reaped by the TTL-after-finished controller (the guard's delete is best-effort).
+        job_json["metadata"]["labels"]["kubeclaw.io/source"] = serde_json::json!("foreground");
+        job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
     }
 
     Ok(job_json)
@@ -650,23 +657,46 @@ pub(super) fn secret_string_data(
     string_data
 }
 
-/// The token Secret of a background Job: garbage-collected with the Job. NO `blockOwnerDeletion`: it would need
-/// `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
-pub(crate) fn bg_secret_json(
+/// The ownerReference a per-call token Secret carries: garbage-collected with its Job. NO `blockOwnerDeletion`: it would
+/// need `jobs/finalizers` permission under OwnerReferencesPermissionEnforcement (SD7).
+fn owner_reference_json(job: &str, job_uid: &str) -> serde_json::Value {
+    serde_json::json!({"apiVersion": "batch/v1", "kind": "Job", "name": job, "uid": job_uid, "controller": false})
+}
+
+/// The ownerReference naming a Job the apiserver just created (name and uid from the create response). Shared by the
+/// foreground and background paths.
+pub(crate) fn job_owner_reference(job: &K8sJob) -> anyhow::Result<serde_json::Value> {
+    let name = job.metadata.name.as_deref().context("the created Job has no name")?;
+    let uid = job.metadata.uid.as_deref().context("the created Job has no uid")?;
+    Ok(owner_reference_json(name, uid))
+}
+
+/// The token Secret of a Job (foreground and background), owned by it: garbage-collected with the Job.
+pub(crate) fn job_owned_secret_json(
     namespace: &str,
     secret: &str,
-    job: &str,
-    job_uid: &str,
+    job: &K8sJob,
+    string_data: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    Ok(secret_json_owned_by(namespace, secret, job_owner_reference(job)?, string_data))
+}
+
+fn secret_json_owned_by(
+    namespace: &str,
+    secret: &str,
+    owner: serde_json::Value,
     string_data: serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
         "apiVersion": "v1", "kind": "Secret",
-        "metadata": {
-            "name": secret, "namespace": namespace,
-            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": job, "uid": job_uid, "controller": false}]
-        },
+        "metadata": { "name": secret, "namespace": namespace, "ownerReferences": [owner] },
         "stringData": string_data
     })
+}
+
+/// True when there are bytes to push into the workspace init container (the spec adds that container only then).
+pub(crate) fn has_workspace_payload(attachments: &[crate::jobs::WorkspaceAttachment]) -> bool {
+    attachments.iter().any(|a| !a.bytes.is_empty())
 }
 
 #[cfg(test)]
@@ -2132,6 +2162,45 @@ mod spec_tests {
             workspace_vol["emptyDir"].get("sizeLimit").is_none(),
             "no sizeLimit without attachments -- byte-identical to today's plain emptyDir: {{}}"
         );
+    }
+
+    /// C1: a foreground Job is reaped by the TTL-after-finished controller and labelled so; background keeps its own.
+    #[test]
+    fn foreground_job_has_ttl_and_source_label() {
+        let job = build_job_spec(
+            "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", None, false, false,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 300);
+        assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "foreground");
+        let bg = BackgroundSpec { task_id: "t".into(), deadline_seconds: 100 };
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", None, false, false, Some(&bg), 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 3600);
+        assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "background");
+    }
+
+    /// C1: `Some(0)` (a foreground call with no attachments) still bounds the workspace, and adds no init container.
+    #[test]
+    fn workspace_size_limit_without_attachments_is_one_mib() {
+        let mut t = tool();
+        t.needs_workspace = true;
+        let job = build_job_spec_with(
+            "kubeclaw", "job-1", &t, &invocation(), "job-1-token", &BTreeMap::new(),
+            "10.96.0.53", "kubeclaw-coordinator:e2e", Some(0), false, false, None, 256, 128, None, None,
+        )
+        .expect("valid spec");
+        let v = as_json(&job);
+        let vols = v["spec"]["template"]["spec"]["volumes"].as_array().unwrap();
+        let ws = vols.iter().find(|vo| vo["name"] == "workspace").unwrap();
+        assert_eq!(ws["emptyDir"]["sizeLimit"], "1048576");
+        assert!(v["spec"]["template"]["spec"]["initContainers"].is_null(), "nothing to unpack, no init container");
     }
 
     /// NetworkPolicy regression guard (A1): adding the init container
