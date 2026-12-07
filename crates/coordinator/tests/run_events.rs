@@ -737,3 +737,35 @@ async fn every_frame_of_a_run_stream_is_an_object_with_canonical_instants() {
     }
     assert_eq!(snap.data["user"]["username"], "alice");
 }
+
+#[tokio::test]
+async fn a_tool_scoped_key_that_is_revoked_gets_session_expired_on_a_tool_call_stream() {
+    let w = world().await;
+    let call = insert_run(
+        w.pool(),
+        "alice",
+        RunKind::ToolCall,
+        Some((w.scoped.0, "scoped")),
+    )
+    .await;
+    let mut sse = w
+        .open(&w.scoped.1, &format!("/v1/tool-calls/{call}/events"))
+        .await;
+    assert_eq!(sse.next().await.name, "snapshot");
+    let r =
+        w.aw.w
+            .http
+            .delete(format!("http://{}/v1/api-keys/{}", w.aw.w.addr, w.scoped.0))
+            .bearer_auth(&w.aw.w.token)
+            .send()
+            .await
+            .unwrap();
+    assert!(r.status().is_success());
+    let rest = until_closed(&mut sse).await;
+    assert_eq!(
+        rest.last().map(|f| f.name.as_str()),
+        Some("session_expired"),
+        "{:?}",
+        rest.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+}

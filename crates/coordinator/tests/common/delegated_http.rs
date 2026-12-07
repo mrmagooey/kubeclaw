@@ -232,11 +232,24 @@ impl Sse {
         path: &str,
         last_event_id: Option<&str>,
     ) -> Result<Sse, (u16, Value)> {
+        Sse::open_from_bytes(addr, token, path, last_event_id.map(str::as_bytes)).await
+    }
+
+    /// [`Sse::open_from`] with a `Last-Event-ID` of arbitrary bytes (a crafted header: non-ASCII, huge).
+    pub async fn open_from_bytes(
+        addr: std::net::SocketAddr,
+        token: &str,
+        path: &str,
+        last_event_id: Option<&[u8]>,
+    ) -> Result<Sse, (u16, Value)> {
         let mut req = reqwest::Client::new()
             .get(format!("http://{addr}{path}"))
             .bearer_auth(token);
         if let Some(id) = last_event_id {
-            req = req.header("Last-Event-ID", id);
+            req = req.header(
+                "Last-Event-ID",
+                reqwest::header::HeaderValue::from_bytes(id).expect("a header value"),
+            );
         }
         let resp = req.send().await.unwrap();
         if resp.status() != 200 {

@@ -381,11 +381,19 @@ async fn an_id_the_server_cannot_honour_is_a_reset_then_a_snapshot_and_the_strea
     let c = ctx().await;
     for s in ALL {
         let epoch = epoch_of(&c.open(s).await.next().await);
+        let run_stream = !RESUMABLE.contains(&s);
         let mut cases = vec![
             ("garbage".to_string(), "unknown_id"),
             (format!("{epoch}-notanumber"), "unknown_id"),
-            ("deadbeefdeadbeef-1".to_string(), "restart"),
+            // Another process's id; on a run stream an id that is not of the run namespace is simply not one of its ids.
+            (
+                "deadbeefdeadbeef-1".to_string(),
+                if run_stream { "unknown_id" } else { "restart" },
+            ),
         ];
+        if run_stream {
+            cases.push(("run-deadbeefdeadbeef-1".to_string(), "restart"));
+        }
         // An id the server never issued: in the future where it keeps events, simply gone where it keeps none.
         cases.push((
             format!("{epoch}-999999999"),
@@ -412,7 +420,15 @@ async fn a_forced_lag_is_a_reset_then_a_snapshot_never_a_close() {
         let mut sse = c.open(s).await;
         assert_eq!(sse.next().await.name, "snapshot");
         c.flood(s).await;
-        assert_reset_then_snapshot(&c, s, &mut sse, "lagged").await;
+        if RESUMABLE.contains(&s) {
+            assert_reset_then_snapshot(&c, s, &mut sse, "lagged").await;
+        } else {
+            // A run stream listens to the process-wide approvals journal, so a lag may be nothing of its run's: it looks at its run
+            // again instead of telling the client to reset. The event after the flood is the next frame (a reset would come first).
+            c.emit(s).await;
+            let next = sse.next().await;
+            assert_data(s, &next, "run.updated");
+        }
     }
 }
 
@@ -745,5 +761,106 @@ async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapsho
         let mut reset = c.open_with(s, &c.token(s), Some("garbage")).await;
         assert_eq!(reset.next().await.name, "reset");
         assert_eq!(audit_rows(&c, resource).await, before + 3, "{s:?}");
+    }
+}
+
+
+// ------------------------------------------------------------------------------------------------------ replay isolation, crafted ids, caps
+
+#[tokio::test]
+async fn an_owners_replay_never_contains_another_users_events() {
+    let c = ctx().await;
+    let mut first = c.open(OwnerApprovals).await;
+    let snap = first.next().await;
+    let resume = format!("{}-{}", epoch_of(&snap), seq_of(&snap));
+    let mut mine = Vec::new();
+    for owner in ["alice", "bob", "alice", "bob", "alice"] {
+        let row = c.approval_row_of(owner).await;
+        if owner == "alice" {
+            mine.push(row.id.to_string());
+        }
+        c.approval_event(&row);
+    }
+    let mut replay = c
+        .open_with(OwnerApprovals, &c.token(OwnerApprovals), Some(&resume))
+        .await;
+    // The last of alice's three is the sentinel: everything replayed arrives before it.
+    let mut got = Vec::new();
+    while got.len() < mine.len() {
+        let f = replay.next().await;
+        assert_eq!(f.name, "approval.created", "a replay has no snapshot or reset");
+        got.push(f.data["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(got, mine, "exactly alice's events, in order, none of bob's");
+    // Live too: bob's event is not delivered, alice's next one is the very next frame.
+    c.approval_event(&c.approval_row_of("bob").await);
+    let live = c.approval_row_of("alice").await;
+    c.approval_event(&live);
+    assert_eq!(replay.next().await.data["id"], live.id.to_string());
+}
+
+#[tokio::test]
+async fn a_crafted_last_event_id_is_a_reset_and_a_snapshot_on_every_stream_never_an_error_or_a_hang() {
+    let c = ctx().await;
+    for s in ALL {
+        let epoch = epoch_of(&c.open(s).await.next().await);
+        let huge = "9".repeat(4000);
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            // Parses, but names an event never issued.
+            (
+                format!("{epoch}-18446744073709551615").into_bytes(),
+                if RESUMABLE.contains(&s) { "unknown_id" } else { "expired" },
+            ),
+            // Overflows a u64, is a very long digit string, a very long epoch.
+            (format!("{epoch}-18446744073709551616").into_bytes(), "unknown_id"),
+            (format!("{epoch}-{huge}").into_bytes(), "unknown_id"),
+            (format!("{}-1", "a".repeat(4000)).into_bytes(), if RESUMABLE.contains(&s) { "restart" } else { "unknown_id" }),
+            // Not ASCII at all (obs-text bytes are legal in a header value).
+            (b"\xff\xfe\xfd-1".to_vec(), "unknown_id"),
+            (format!("{epoch}-\u{e9}").into_bytes(), "unknown_id"),
+            (b"-".to_vec(), "unknown_id"),
+            (b"".to_vec(), "unknown_id"),
+        ];
+        for (header, reason) in cases {
+            let mut sse = Sse::open_from_bytes(c.aw.w.addr, &c.token(s), &c.path(s), Some(&header))
+                .await
+                .unwrap_or_else(|e| panic!("{s:?} {header:?}: {e:?}"));
+            assert_reset_then_snapshot(&c, s, &mut sse, reason).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_global_cap_of_a_family_answers_429_with_retry_after_while_the_per_principal_cap_has_room() {
+    let c = ctx_with(|s| {
+        s.with_approval_stream_caps(1, 4)
+            .with_activity_stream_caps(1, 4)
+            .with_run_stream_caps(1, 4)
+    })
+    .await;
+    for s in ALL {
+        // The previous stream of a shared family may still be closing: wait for a free slot.
+        let mut held = None;
+        for _ in 0..100 {
+            if let Ok(sse) = Sse::open(c.aw.w.addr, &c.token(s), &c.path(s)).await {
+                held = Some(sse);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let held = held.unwrap_or_else(|| panic!("{s:?}: no slot freed"));
+        let refused =
+            c.aw.w
+                .http
+                .get(format!("http://{}{}", c.aw.w.addr, c.path(s)))
+                .bearer_auth(c.token(s))
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(refused.status(), 429, "{s:?}");
+        assert!(refused.headers().get("retry-after").is_some(), "{s:?}: Retry-After");
+        let v: Value = refused.json().await.unwrap();
+        assert_eq!(v["code"], "too_many_streams", "{s:?}");
+        drop(held);
     }
 }
