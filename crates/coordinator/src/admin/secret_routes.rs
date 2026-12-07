@@ -519,3 +519,31 @@ mod tests {
         }
     }
 }
+
+/// The declarations of these routes. No route returns a value.
+pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::doc;
+    use super::openapi::schema::*;
+    const WRITE: &[&str] = &["invalid_name", "invalid_value", "external_name", "backend_read_only", "secret_store_unavailable", "metadata_not_recorded", "broker_refused"];
+    vec![
+        doc("GET", "/admin/secrets", "List secret metadata: shared secrets by name, then one count per user who holds per-user keys.", "secrets")
+            .paged()
+            .query("kind", enum_of(&["shared", "per_user"]), "Only entries of this kind.")
+            .ok(200, page(one_of(vec![r("SharedSecret"), r("UserSecretCount")])))
+            .errors(&["invalid_kind"]),
+        doc("POST", "/admin/secrets", "Register (or update) a pointer to a secret held elsewhere.", "secrets")
+            .body(obj(vec![("name", string()), ("external_ref", string())]))
+            .ok(201, r("SharedSecret"))
+            .ok(200, r("SharedSecret"))
+            .errors(&["invalid_name", "invalid_external_ref", "managed_name"]),
+        doc("GET", "/admin/secrets/:name", "One shared secret's metadata.", "secrets").ok(200, r("SharedSecret")),
+        doc("PUT", "/admin/secrets/:name", "Store a managed secret value (201 created, 200 replaced).", "secrets")
+            .body(obj(vec![("value", string())]))
+            .ok(201, r("SharedSecret"))
+            .ok(200, r("SharedSecret"))
+            .errors(WRITE),
+        doc("DELETE", "/admin/secrets/:name", "Delete a secret (repeatable; refused while a service references it).", "secrets")
+            .no_content(204)
+            .errors(&["secret_referenced", "raced_with_service", "backend_read_only", "secret_store_unavailable", "broker_refused"]),
+    ]
+}

@@ -477,6 +477,51 @@ fn tool_output_rule() -> Value {
     ])
 }
 
+fn service() -> Value {
+    obj(vec![
+        ("id", uuid()),
+        ("name", string()),
+        ("user", nullable(r("UserRef"))),
+        ("scope", enum_of(&["shared", "per_user"])),
+        ("url", string()),
+        ("host", string()),
+        ("port", integer()),
+        ("path_prefix", string()),
+        // The auth position document (`bearer`, `header:<Name>`, ...), as stored.
+        ("position", any()),
+        ("shared_secret", nullable(string())),
+        (
+            "status",
+            enum_of(&["pending", "active", "rejected", "disabled", "deleting"]),
+        ),
+        ("origin_channel_instance", nullable(string())),
+        ("origin_conversation", nullable(string())),
+        ("created_by", nullable(r("UserRef"))),
+        ("created_at", ts()),
+        ("keys", integer()),
+    ])
+}
+
+fn shared_secret() -> Value {
+    obj(vec![
+        ("kind", constant("shared")),
+        ("name", string()),
+        ("mode", enum_of(&["managed", "external"])),
+        ("external_ref", nullable(string())),
+        ("version", integer()),
+        ("updated_at", ts()),
+        ("updated_by", nullable(r("UserRef"))),
+    ])
+}
+
+fn user_secret_count() -> Value {
+    obj(vec![
+        ("kind", constant("per_user")),
+        ("user", r("UserRef")),
+        ("count", integer()),
+    ])
+}
+
 /// The operator components, by name.
 pub fn schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -595,6 +640,17 @@ pub fn schemas() -> Vec<(&'static str, Value)> {
         (
             "ToolOutputRulePut",
             extend(&tool_output_rule(), vec![("warnings", array(string()))]),
+        ),
+        ("Service", service()),
+        ("SharedSecret", shared_secret()),
+        ("UserSecretCount", user_secret_count()),
+        ("ServiceToken", obj(vec![("token", string())])),
+        (
+            "ServiceTokenRotation",
+            one_of(vec![
+                obj(vec![("token", string())]),
+                obj(vec![("rotated", boolean()), ("epoch", integer())]),
+            ]),
         ),
         ("Group", group()),
         (
