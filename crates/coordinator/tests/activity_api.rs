@@ -353,7 +353,7 @@ async fn approval_pending_resolved_pair() {
     let pending = k.iter().position(|k| k == "approval.created").unwrap();
     let resolved = k.iter().position(|k| k == "approval.resolved").unwrap();
     assert!(pending < resolved, "{k:?}");
-    let ev = &v["events"][resolved];
+    let ev = &v["events"][resolved]["approval"];
     assert_eq!((ev["status"].as_str(), ev["resolution"].as_str()), (Some("approved"), Some("api")));
     assert_eq!(v["turn"]["pending_approvals"], 0);
 }
