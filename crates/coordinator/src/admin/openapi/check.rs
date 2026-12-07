@@ -34,7 +34,10 @@ static EXIT_HOOK: std::sync::Once = std::sync::Once::new();
 
 /// The violations recorded so far in this process.
 pub fn violations() -> Vec<String> {
-    VIOLATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    VIOLATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Fails (panics) when a violation was recorded; tests may call it at their end.
@@ -46,7 +49,11 @@ pub fn assert_clean() {
 extern "C" fn fail_on_violations() {
     let v = violations();
     if !v.is_empty() {
-        eprintln!("\nOpenAPI traffic validation failed ({} violation(s)):\n{}", v.len(), v.join("\n"));
+        eprintln!(
+            "\nOpenAPI traffic validation failed ({} violation(s)):\n{}",
+            v.len(),
+            v.join("\n")
+        );
         // SAFETY: `_exit` ends the process at once without running further handlers; it is the way an `atexit` hook sets the status.
         unsafe { libc::_exit(101) }
     }
@@ -60,7 +67,10 @@ fn record(message: String) {
         }
     });
     eprintln!("OpenAPI violation: {message}");
-    VIOLATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(message);
+    VIOLATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(message);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -72,15 +82,24 @@ fn compile(schema: &Value) -> Result<Compiled, String> {
     static CACHE: OnceLock<Mutex<HashMap<String, Compiled>>> = OnceLock::new();
     let key = schema.to_string();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some(v) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+    if let Some(v) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
         return Ok(v.clone());
     }
     let mut root = schema.clone();
     root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     root["components"] = json!({ "schemas": components::schemas() });
-    let validator = jsonschema::options().build(&root).map_err(|e| format!("the declared schema does not compile: {e}"))?;
+    let validator = jsonschema::options()
+        .build(&root)
+        .map_err(|e| format!("the declared schema does not compile: {e}"))?;
     let validator = Arc::new(validator);
-    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, validator.clone());
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, validator.clone());
     Ok(validator)
 }
 
@@ -90,7 +109,17 @@ fn validate(schema: &Value, instance: &Value) -> Result<(), String> {
     let errors: Vec<String> = validator
         .iter_errors(instance)
         .take(3)
-        .map(|e| format!("{}: {}", if e.instance_path.to_string().is_empty() { "(root)".to_string() } else { e.instance_path.to_string() }, e))
+        .map(|e| {
+            format!(
+                "{}: {}",
+                if e.instance_path.to_string().is_empty() {
+                    "(root)".to_string()
+                } else {
+                    e.instance_path.to_string()
+                },
+                e
+            )
+        })
         .collect();
     if errors.is_empty() {
         Ok(())
@@ -114,20 +143,29 @@ fn context(doc: &RouteDoc, status: StatusCode) -> String {
 }
 
 fn check_error(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Result<(), String> {
-    if body.is_empty() && doc.method == "POST" && doc.path == "/v1/session" && status == StatusCode::UNAUTHORIZED {
+    if body.is_empty()
+        && doc.method == "POST"
+        && doc.path == "/v1/session"
+        && status == StatusCode::UNAUTHORIZED
+    {
         return Ok(()); // the one bodiless error: a failed login must not distinguish its causes (convention 4)
     }
-    let value: Value = serde_json::from_slice(body).map_err(|e| format!("an error body that is not JSON ({e})"))?;
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("an error body that is not JSON ({e})"))?;
     validate(&json!({ "$ref": "#/components/schemas/Error" }), &value)?;
     let code = value["code"].as_str().unwrap_or_default();
     match super::super::codes::status_of(code) {
         None => return Err(format!("code `{code}` is not registered")),
-        Some(s) if s != status.as_u16() => return Err(format!("code `{code}` is registered with status {s}")),
+        Some(s) if s != status.as_u16() => {
+            return Err(format!("code `{code}` is registered with status {s}"))
+        }
         Some(_) => {}
     }
     let public = super::is_public(doc);
     if !super::codes_for(doc, public).contains(&code) {
-        return Err(format!("code `{code}` is neither generic nor declared by the route (`.errors(&[..])`)"));
+        return Err(format!(
+            "code `{code}` is neither generic nor declared by the route (`.errors(&[..])`)"
+        ));
     }
     Ok(())
 }
@@ -143,7 +181,8 @@ fn check_success_body(doc: &RouteDoc, status: StatusCode, body: &Bytes) -> Resul
         Resp::Text(t) => Err(format!("the body is not the text `{t}`")),
         Resp::Events => Err("a buffered body where a stream is declared".to_string()),
         Resp::Json(schema) => {
-            let value: Value = serde_json::from_slice(body).map_err(|e| format!("a body that is not JSON ({e})"))?;
+            let value: Value = serde_json::from_slice(body)
+                .map_err(|e| format!("a body that is not JSON ({e})"))?;
             validate(schema, &value)
         }
     }
@@ -156,10 +195,13 @@ fn check_request(ex: &Exchange) -> Result<(), String> {
     }
     match (&ex.doc.body, ex.request.is_empty()) {
         (Some(schema), false) => {
-            let value: Value = serde_json::from_slice(ex.request).map_err(|e| format!("the accepted request body is not JSON ({e})"))?;
+            let value: Value = serde_json::from_slice(ex.request)
+                .map_err(|e| format!("the accepted request body is not JSON ({e})"))?;
             validate(schema, &value).map_err(|e| format!("request body {e}"))
         }
-        (None, false) => Err("the accepted request has a body the route does not declare".to_string()),
+        (None, false) => {
+            Err("the accepted request has a body the route does not declare".to_string())
+        }
         _ => Ok(()),
     }
 }
@@ -178,7 +220,11 @@ fn check_exchange(ex: &Exchange, response_body: &Bytes) -> Result<(), String> {
 fn violation_response(doc: &RouteDoc, status: StatusCode, message: &str) -> Response {
     let text = format!("{}: {message}", context(doc, status));
     record(text.clone());
-    (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "code": "openapi_violation", "message": text }))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(json!({ "code": "openapi_violation", "message": text })),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -208,9 +254,12 @@ fn check_frame(doc: &RouteDoc, frame: &str) -> Result<(), String> {
     };
     let control = matches!(name.as_str(), "reset" | "session_expired");
     if !control && id.is_none() {
-        return Err(format!("the data event `{name}` has no `id:` (convention 10)"));
+        return Err(format!(
+            "the data event `{name}` has no `id:` (convention 10)"
+        ));
     }
-    let value: Value = serde_json::from_str(&data).map_err(|e| format!("the payload of `{name}` is not JSON ({e})"))?;
+    let value: Value = serde_json::from_str(&data)
+        .map_err(|e| format!("the payload of `{name}` is not JSON ({e})"))?;
     validate(schema, &value).map_err(|e| format!("event `{name}` {e}"))
 }
 
@@ -252,8 +301,14 @@ fn is_json_or_text(headers: &HeaderMap) -> bool {
 
 /// The traffic validation layer; see the module comment.
 pub(crate) async fn layer(req: Request, next: Next) -> Response {
-    let matched = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string());
-    let doc = matched.as_deref().filter(|_| req.method() != Method::HEAD).and_then(|p| find(req.method().as_str(), p));
+    let matched = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    let doc = matched
+        .as_deref()
+        .filter(|_| req.method() != Method::HEAD)
+        .and_then(|p| find(req.method().as_str(), p));
     let Some(doc) = doc else {
         return next.run(req).await;
     };
@@ -265,7 +320,9 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
         let seen = seen.clone();
         body.into_data_stream().map(move |chunk| {
             if let Ok(b) = &chunk {
-                let mut s = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut s = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if s.len() < MAX_BUFFERED {
                     s.extend_from_slice(b);
                 }
@@ -273,10 +330,21 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
             chunk
         })
     };
-    let resp = next.run(Request::from_parts(parts, Body::from_stream(tee))).await;
-    let request = Bytes::from(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+    let resp = next
+        .run(Request::from_parts(parts, Body::from_stream(tee)))
+        .await;
+    let request = Bytes::from(
+        seen.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    );
     let status = resp.status();
-    if resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream")) {
+    if resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("text/event-stream"))
+    {
         let (parts, body) = resp.into_parts();
         return Response::from_parts(parts, validated_stream(doc, status, body));
     }
@@ -287,7 +355,12 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
     let Ok(bytes) = axum::body::to_bytes(body, MAX_BUFFERED).await else {
         return Response::from_parts(parts, Body::empty());
     };
-    let ex = Exchange { doc, status, query: &query, request: &request };
+    let ex = Exchange {
+        doc,
+        status,
+        query: &query,
+        request: &request,
+    };
     match check_exchange(&ex, &bytes) {
         Ok(()) => Response::from_parts(parts, Body::from(bytes)),
         Err(message) => violation_response(doc, status, &message),
@@ -298,13 +371,27 @@ pub(crate) async fn layer(req: Request, next: Next) -> Response {
 pub fn compile_errors() -> Vec<String> {
     let mut out = Vec::new();
     for (name, schema) in components::schemas() {
-        if let Err(e) = compile(&json!({ "$ref": format!("#/components/schemas/{name}") })).map(|_| ()).and(compile(&schema).map(|_| ())) {
+        if let Err(e) = compile(&json!({ "$ref": format!("#/components/schemas/{name}") }))
+            .map(|_| ())
+            .and(compile(&schema).map(|_| ()))
+        {
             out.push(format!("component {name}: {e}"));
         }
     }
     for d in super::declared() {
-        let mut schemas: Vec<&Value> = d.body.iter().chain(d.events.iter().map(|(_, s)| s)).chain(d.query.iter().map(|p| &p.schema)).collect();
-        schemas.extend(d.responses.iter().filter_map(|(_, r)| if let Resp::Json(s) = r { Some(s) } else { None }));
+        let mut schemas: Vec<&Value> = d
+            .body
+            .iter()
+            .chain(d.events.iter().map(|(_, s)| s))
+            .chain(d.query.iter().map(|p| &p.schema))
+            .collect();
+        schemas.extend(d.responses.iter().filter_map(|(_, r)| {
+            if let Resp::Json(s) = r {
+                Some(s)
+            } else {
+                None
+            }
+        }));
         for s in schemas {
             if let Err(e) = compile(s) {
                 out.push(format!("{} {}: {e}", d.method, d.path));

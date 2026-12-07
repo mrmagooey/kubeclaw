@@ -15,7 +15,9 @@ fn access_label(a: &Access) -> String {
     match a {
         Access::Public => "public".to_string(),
         Access::Authenticated { .. } => "authenticated".to_string(),
-        Access::Grant { resource, verb } => format!("{} {}", crate::admin::escalation::verb_str(*verb), resource),
+        Access::Grant { resource, verb } => {
+            format!("{} {}", crate::admin::escalation::verb_str(*verb), resource)
+        }
     }
 }
 
@@ -35,7 +37,10 @@ fn error_responses(d: &RouteDoc) -> Map<String, Value> {
     let mut by_status: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
     for code in codes_for(d, super::is_public(d)) {
         if let Some(spec) = codes::CODES.iter().find(|c| c.code == code) {
-            by_status.entry(spec.status).or_default().push(format!("`{}`", spec.code));
+            by_status
+                .entry(spec.status)
+                .or_default()
+                .push(format!("`{}`", spec.code));
         }
     }
     by_status
@@ -56,16 +61,23 @@ fn find_access(d: &RouteDoc) -> Option<Access> {
     if d.probe {
         return Some(Access::Public);
     }
-    route_table().into_iter().find(|s| s.method.as_str() == d.method && s.path == d.path).map(|s| s.access)
+    route_table()
+        .into_iter()
+        .find(|s| s.method.as_str() == d.method && s.path == d.path)
+        .map(|s| s.access)
 }
 
 fn success_responses(d: &RouteDoc) -> Map<String, Value> {
     let mut out = Map::new();
     for (status, resp) in &d.responses {
         let v = match resp {
-            Resp::Json(s) => json!({ "description": "Success.", "content": { "application/json": { "schema": s } } }),
+            Resp::Json(s) => {
+                json!({ "description": "Success.", "content": { "application/json": { "schema": s } } })
+            }
             Resp::NoContent => json!({ "description": "Success, no body." }),
-            Resp::Text(t) => json!({ "description": format!("Plain text `{t}`."), "content": { "text/plain": { "schema": { "const": t } } } }),
+            Resp::Text(t) => {
+                json!({ "description": format!("Plain text `{t}`."), "content": { "text/plain": { "schema": { "const": t } } } })
+            }
             Resp::Events => json!({
                 "description": "A server-sent-events stream (convention 10); the frames are listed under `x-kubeclaw-events`.",
                 "content": { "text/event-stream": { "schema": { "type": "string" } } }
@@ -92,17 +104,25 @@ fn operation(d: &RouteDoc) -> Value {
         "x-kubeclaw-access": access.as_ref().map_or_else(|| "public".to_string(), access_label),
         "x-kubeclaw-stability": d.stability(),
     });
-    if let Some(Access::Authenticated { handler_enforced: Some(rule) }) = access {
+    if let Some(Access::Authenticated {
+        handler_enforced: Some(rule),
+    }) = access
+    {
         op["x-kubeclaw-handler-rule"] = json!(rule);
     }
     if !matches!(access, Some(Access::Public)) {
         op["security"] = json!([{ "bearer": [] }]);
     }
     if let Some(body) = &d.body {
-        op["requestBody"] = json!({ "required": true, "content": { "application/json": { "schema": body } } });
+        op["requestBody"] =
+            json!({ "required": true, "content": { "application/json": { "schema": body } } });
     }
     if !d.events.is_empty() {
-        let events: Map<String, Value> = d.events.iter().map(|(n, s)| (n.to_string(), s.clone())).collect();
+        let events: Map<String, Value> = d
+            .events
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.clone()))
+            .collect();
         op["x-kubeclaw-events"] = Value::Object(events);
     }
     op
@@ -122,11 +142,16 @@ pub(super) fn build() -> Value {
     let mut paths: Map<String, Value> = Map::new();
     let mut put = |path: &str, method: &str, op: Value| {
         let item = paths.entry(openapi_path(path)).or_insert_with(|| json!({}));
-        item.as_object_mut().expect("a path item is an object").insert(method.to_lowercase(), op);
+        item.as_object_mut()
+            .expect("a path item is an object")
+            .insert(method.to_lowercase(), op);
     };
     let docs = declared();
     for spec in route_table() {
-        match docs.iter().find(|d| d.method == spec.method.as_str() && d.path == spec.path) {
+        match docs
+            .iter()
+            .find(|d| d.method == spec.method.as_str() && d.path == spec.path)
+        {
             Some(d) => put(d.path, d.method, operation(d)),
             None => put(spec.path, spec.method.as_str(), stub(&spec)),
         }

@@ -23,19 +23,31 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 fn table() -> BTreeSet<(String, String)> {
-    route_table().into_iter().map(|s| (s.method.to_string(), s.path.to_string())).collect()
+    route_table()
+        .into_iter()
+        .map(|s| (s.method.to_string(), s.path.to_string()))
+        .collect()
 }
 
 #[test]
 fn every_route_is_declared_or_pending_and_pending_is_never_v1() {
     let undeclared: BTreeSet<(String, String)> = openapi::undeclared().into_iter().collect();
-    let pending: BTreeSet<(String, String)> = PENDING.iter().map(|(m, p)| (m.to_string(), p.to_string())).collect();
+    let pending: BTreeSet<(String, String)> = PENDING
+        .iter()
+        .map(|(m, p)| (m.to_string(), p.to_string()))
+        .collect();
     assert_eq!(pending.len(), PENDING.len(), "PENDING lists a route twice");
     let missing: Vec<_> = undeclared.difference(&pending).collect();
-    assert!(missing.is_empty(), "routes with no declaration (declare them in their module's `api()`): {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "routes with no declaration (declare them in their module's `api()`): {missing:?}"
+    );
     let stale: Vec<_> = pending.difference(&undeclared).collect();
     assert!(stale.is_empty(), "routes listed in PENDING that are declared (remove them) or are not in the table: {stale:?}");
-    let v1: Vec<_> = pending.iter().filter(|(_, p)| p.starts_with("/v1/")).collect();
+    let v1: Vec<_> = pending
+        .iter()
+        .filter(|(_, p)| p.starts_with("/v1/"))
+        .collect();
     assert!(v1.is_empty(), "a /v1 route cannot be pending: {v1:?}");
 }
 
@@ -45,19 +57,60 @@ fn declarations_match_the_table_and_are_well_formed() {
     let mut seen = BTreeSet::new();
     for d in openapi::declared() {
         let key = (d.method.to_string(), d.path.to_string());
-        assert!(seen.insert(key.clone()), "{} {} is declared twice", d.method, d.path);
-        assert!(d.probe || table.contains(&key), "{} {} is declared but is not in route_table()", d.method, d.path);
-        assert!(!d.summary.is_empty() && !d.tag.is_empty(), "{} {} needs a summary and a tag", d.method, d.path);
-        assert!(!d.responses.is_empty(), "{} {} declares no success response", d.method, d.path);
-        assert!(d.responses.iter().all(|(s, _)| (200..400).contains(s)), "{} {}: success statuses only", d.method, d.path);
+        assert!(
+            seen.insert(key.clone()),
+            "{} {} is declared twice",
+            d.method,
+            d.path
+        );
+        assert!(
+            d.probe || table.contains(&key),
+            "{} {} is declared but is not in route_table()",
+            d.method,
+            d.path
+        );
+        assert!(
+            !d.summary.is_empty() && !d.tag.is_empty(),
+            "{} {} needs a summary and a tag",
+            d.method,
+            d.path
+        );
+        assert!(
+            !d.responses.is_empty(),
+            "{} {} declares no success response",
+            d.method,
+            d.path
+        );
+        assert!(
+            d.responses.iter().all(|(s, _)| (200..400).contains(s)),
+            "{} {}: success statuses only",
+            d.method,
+            d.path
+        );
         let streams = d.responses.iter().any(|(_, r)| matches!(r, Resp::Events));
-        assert_eq!(streams, !d.events.is_empty(), "{} {}: events and the stream response go together", d.method, d.path);
+        assert_eq!(
+            streams,
+            !d.events.is_empty(),
+            "{} {}: events and the stream response go together",
+            d.method,
+            d.path
+        );
         if d.paged {
             let names: Vec<_> = d.query.iter().map(|p| p.name).collect();
-            assert!(names.contains(&"limit") && names.contains(&"cursor"), "{} {}", d.method, d.path);
+            assert!(
+                names.contains(&"limit") && names.contains(&"cursor"),
+                "{} {}",
+                d.method,
+                d.path
+            );
         }
         for code in d.errors {
-            assert!(kubeclaw_coordinator::admin::codes::status_of(code).is_some(), "{} {}: `{code}` is not a registered code", d.method, d.path);
+            assert!(
+                kubeclaw_coordinator::admin::codes::status_of(code).is_some(),
+                "{} {}: `{code}` is not a registered code",
+                d.method,
+                d.path
+            );
         }
     }
 }
@@ -71,13 +124,25 @@ fn every_declared_schema_compiles_and_every_reference_resolves() {
     let text = doc.to_string();
     let mut dangling = BTreeSet::new();
     for part in text.split("#/components/schemas/").skip(1) {
-        let name: String = part.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
         if !components.contains_key(&name) {
             dangling.insert(name);
         }
     }
-    assert!(dangling.is_empty(), "references to components that do not exist: {dangling:?}");
-    let unused: Vec<_> = components.keys().filter(|k| !text.contains(&format!("#/components/schemas/{k}\"")) && !["Timestamp"].contains(&k.as_str())).collect();
+    assert!(
+        dangling.is_empty(),
+        "references to components that do not exist: {dangling:?}"
+    );
+    let unused: Vec<_> = components
+        .keys()
+        .filter(|k| {
+            !text.contains(&format!("#/components/schemas/{k}\""))
+                && !["Timestamp"].contains(&k.as_str())
+        })
+        .collect();
     assert!(unused.len() < components.len(), "{unused:?}");
 }
 
@@ -90,18 +155,42 @@ fn the_document_has_the_extensions_and_unique_operation_ids() {
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (method, op) in item.as_object().unwrap() {
             let stability = op["x-kubeclaw-stability"].as_str().unwrap();
-            assert_eq!(stability, if path.starts_with("/v1/") { "stable" } else { "may-change" }, "{method} {path}");
+            assert_eq!(
+                stability,
+                if path.starts_with("/v1/") {
+                    "stable"
+                } else {
+                    "may-change"
+                },
+                "{method} {path}"
+            );
             assert!(op["x-kubeclaw-access"].is_string(), "{method} {path}");
             if op.get("x-kubeclaw-schema").is_none() {
-                assert!(ids.insert(op["operationId"].as_str().unwrap().to_string()), "{method} {path}: duplicate operationId");
-                assert!(op["responses"].as_object().unwrap().len() > 1, "{method} {path}");
+                assert!(
+                    ids.insert(op["operationId"].as_str().unwrap().to_string()),
+                    "{method} {path}: duplicate operationId"
+                );
+                assert!(
+                    op["responses"].as_object().unwrap().len() > 1,
+                    "{method} {path}"
+                );
             }
             v1 += usize::from(path.starts_with("/v1/"));
         }
     }
-    assert!(v1 >= 40, "the document should describe the /v1 surface, found {v1} operations");
-    for stream in ["/v1/approval-events", "/v1/activity/events", "/v1/agent-runs/{id}/events"] {
-        assert!(doc["paths"][stream]["get"]["x-kubeclaw-events"]["snapshot"].is_object(), "{stream}");
+    assert!(
+        v1 >= 40,
+        "the document should describe the /v1 surface, found {v1} operations"
+    );
+    for stream in [
+        "/v1/approval-events",
+        "/v1/activity/events",
+        "/v1/agent-runs/{id}/events",
+    ] {
+        assert!(
+            doc["paths"][stream]["get"]["x-kubeclaw-events"]["snapshot"].is_object(),
+            "{stream}"
+        );
     }
 }
 
@@ -133,24 +222,42 @@ async fn env() -> Env {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
-    Env { addr, http: reqwest::Client::new(), _guard: guard, pool }
+    Env {
+        addr,
+        http: reqwest::Client::new(),
+        _guard: guard,
+        pool,
+    }
 }
 
 impl Env {
     /// A session of an operator (`admin:*`).
     async fn root(&self) -> String {
-        kubeclaw_store::rbac::create_user(&self.pool, "root", Some("correct horse battery")).await.unwrap();
+        kubeclaw_store::rbac::create_user(&self.pool, "root", Some("correct horse battery"))
+            .await
+            .unwrap();
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'everything')").bind(id).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'everything')")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         for verb in ["read", "admin", "invoke"] {
-            sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, '*')")
-                .bind(id)
-                .bind(verb)
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, $2, '*')",
+            )
+            .bind(id)
+            .bind(verb)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         }
         sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', 'root')")
             .bind(id)
@@ -160,32 +267,62 @@ impl Env {
         let r = self
             .http
             .post(format!("http://{}/v1/session", self.addr))
-            .json(&json!({"type": "local", "username": "root", "password": "correct horse battery"}))
+            .json(
+                &json!({"type": "local", "username": "root", "password": "correct horse battery"}),
+            )
             .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 201);
-        r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string()
+        r.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
-    async fn call(&self, method: &str, path: &str, query: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let url = format!("http://{}{}{}", self.addr, path, query);
-        let mut r = self.http.request(Method::from_bytes(method.as_bytes()).unwrap(), url).bearer_auth(token);
+        let mut r = self
+            .http
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), url)
+            .bearer_auth(token);
         if let Some(b) = body {
             r = r.json(&b);
         }
         let resp = r.send().await.unwrap();
         let status = resp.status().as_u16();
-        let is_stream = resp.headers().get("content-type").is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/event-stream"));
+        let is_stream = resp
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.to_str().unwrap_or("").starts_with("text/event-stream"));
         if is_stream {
             return (status, Value::Null);
         }
-        (status, serde_json::from_str(&resp.text().await.unwrap()).unwrap_or(Value::Null))
+        (
+            status,
+            serde_json::from_str(&resp.text().await.unwrap()).unwrap_or(Value::Null),
+        )
     }
 }
 
 fn concrete(path: &str, id: &Uuid) -> String {
-    path.split('/').map(|s| if s.starts_with(':') { id.to_string() } else { s.to_string() }).collect::<Vec<_>>().join("/")
+    path.split('/')
+        .map(|s| {
+            if s.starts_with(':') {
+                id.to_string()
+            } else {
+                s.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// A route declared without a request body must refuse one (`400 unexpected_body`): otherwise the declaration is missing its body.
@@ -195,12 +332,27 @@ async fn a_route_declared_without_a_body_refuses_one_and_one_with_a_body_reads_i
     let token = e.root().await;
     let id = Uuid::new_v4();
     let mut wrong = Vec::new();
-    for d in openapi::declared().iter().filter(|d| !d.probe && matches!(d.method, "POST" | "PUT" | "PATCH") && d.path != "/v1/session") {
-        let (status, v) = e.call(d.method, &concrete(d.path, &id), "", &token, Some(json!({"zz_not_a_field": 1}))).await;
+    for d in openapi::declared().iter().filter(|d| {
+        !d.probe && matches!(d.method, "POST" | "PUT" | "PATCH") && d.path != "/v1/session"
+    }) {
+        let (status, v) = e
+            .call(
+                d.method,
+                &concrete(d.path, &id),
+                "",
+                &token,
+                Some(json!({"zz_not_a_field": 1})),
+            )
+            .await;
         let code = v["code"].as_str().unwrap_or_default();
         let refused_body = code == "unexpected_body";
         if d.body.is_none() != refused_body {
-            wrong.push(format!("{} {} -> {status} {code} (declared body: {})", d.method, d.path, d.body.is_some()));
+            wrong.push(format!(
+                "{} {} -> {status} {code} (declared body: {})",
+                d.method,
+                d.path,
+                d.body.is_some()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -214,18 +366,47 @@ async fn declared_query_parameters_are_accepted_by_the_route() {
     let token = e.root().await;
     let id = Uuid::new_v4();
     let mut wrong = Vec::new();
-    for d in openapi::declared().iter().filter(|d| !d.probe && d.method == "GET" && d.events.is_empty()) {
+    for d in openapi::declared()
+        .iter()
+        .filter(|d| !d.probe && d.method == "GET" && d.events.is_empty())
+    {
         for p in &d.query {
-            let (status, v) = e.call("GET", &concrete(d.path, &id), &format!("?{}=1", p.name), &token, None).await;
+            let (status, v) = e
+                .call(
+                    "GET",
+                    &concrete(d.path, &id),
+                    &format!("?{}=1", p.name),
+                    &token,
+                    None,
+                )
+                .await;
             if v["code"] == "unknown_parameter" {
-                wrong.push(format!("GET {}?{}= -> {status} unknown_parameter", d.path, p.name));
+                wrong.push(format!(
+                    "GET {}?{}= -> {status} unknown_parameter",
+                    d.path, p.name
+                ));
             }
         }
-        let (_, v) = e.call("GET", &concrete(d.path, &id), "?zz_not_a_parameter=1", &token, None).await;
-        let gated = matches!(v["code"].as_str(), Some("activity_disabled" | "agent_run_api_disabled"));
+        let (_, v) = e
+            .call(
+                "GET",
+                &concrete(d.path, &id),
+                "?zz_not_a_parameter=1",
+                &token,
+                None,
+            )
+            .await;
+        let gated = matches!(
+            v["code"].as_str(),
+            Some("activity_disabled" | "agent_run_api_disabled")
+        );
         if !gated && v["code"] != "unknown_parameter" && d.path != "/v1/session" {
             // a route answering before it reads its query (a missing resource) is fine; a 2xx would mean it ignores unknown parameters
-            assert!(v["code"].is_string(), "GET {} accepted an unknown parameter", d.path);
+            assert!(
+                v["code"].is_string(),
+                "GET {} accepted an unknown parameter",
+                d.path
+            );
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

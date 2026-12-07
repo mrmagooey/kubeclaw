@@ -15,7 +15,8 @@ fn rendered() -> String {
 
 #[test]
 fn the_checked_in_document_is_the_generated_one() {
-    let on_disk = std::fs::read_to_string(path()).expect("docs/openapi.json is missing: regenerate it (see this file's header)");
+    let on_disk = std::fs::read_to_string(path())
+        .expect("docs/openapi.json is missing: regenerate it (see this file's header)");
     assert!(on_disk == rendered(), "docs/openapi.json differs from admin::openapi::document(): regenerate it (see this file's header)");
 }
 

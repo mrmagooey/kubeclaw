@@ -3,8 +3,9 @@
 use std::sync::OnceLock;
 
 use super::super::{
-    activity_api, agent_run_api, api_key_routes, approval_api, delegated_activity, delegated_api, delegated_approvals, delegated_audit,
-    delegated_runs, discovery_routes, run_events, session_routes, tool_call_api,
+    activity_api, agent_run_api, api_key_routes, approval_api, delegated_activity, delegated_api,
+    delegated_approvals, delegated_audit, delegated_runs, discovery_routes, run_events,
+    session_routes, tool_call_api,
 };
 use super::RouteDoc;
 

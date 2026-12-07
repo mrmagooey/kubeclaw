@@ -55,10 +55,15 @@ pub fn healthz_router(health: LoopHealth) -> Router {
 
 /// The declaration of `GET /healthz` for the OpenAPI document (the probe is not in the admin route table).
 pub(crate) fn healthz_doc() -> crate::admin::openapi::RouteDoc {
-    crate::admin::openapi::doc("GET", "/healthz", "Liveness probe: `ok`, or 503 `not_healthy` when a background loop has ended.", "probes")
-        .probe()
-        .ok_text(200, "ok")
-        .errors(&["not_healthy"])
+    crate::admin::openapi::doc(
+        "GET",
+        "/healthz",
+        "Liveness probe: `ok`, or 503 `not_healthy` when a background loop has ended.",
+        "probes",
+    )
+    .probe()
+    .ok_text(200, "ok")
+    .errors(&["not_healthy"])
 }
 
 /// `GET /readyz`: 200 "ok" while the readiness state says the database is reachable, else 503 "database unavailable". No auth and no

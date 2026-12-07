@@ -70,7 +70,12 @@ pub struct RouteDoc {
 }
 
 /// Starts the declaration of `method path`.
-pub fn doc(method: &'static str, path: &'static str, summary: &'static str, tag: &'static str) -> RouteDoc {
+pub fn doc(
+    method: &'static str,
+    path: &'static str,
+    summary: &'static str,
+    tag: &'static str,
+) -> RouteDoc {
     RouteDoc {
         method,
         path,
@@ -90,27 +95,52 @@ pub fn doc(method: &'static str, path: &'static str, summary: &'static str, tag:
 impl RouteDoc {
     /// An optional query parameter.
     pub fn query(mut self, name: &'static str, schema: Value, doc: &'static str) -> Self {
-        self.query.push(Param { name, schema, required: false, doc });
+        self.query.push(Param {
+            name,
+            schema,
+            required: false,
+            doc,
+        });
         self
     }
 
     /// A required query parameter.
     pub fn query_required(mut self, name: &'static str, schema: Value, doc: &'static str) -> Self {
-        self.query.push(Param { name, schema, required: true, doc });
+        self.query.push(Param {
+            name,
+            schema,
+            required: true,
+            doc,
+        });
         self
     }
 
     /// `limit` and `cursor` (convention 6).
     pub fn paged(mut self) -> Self {
         self.paged = true;
-        self.query.push(Param { name: "limit", schema: schema::int_range(1, 500), required: false, doc: "Page size, 1 to 500 (default 100)." });
-        self.query.push(Param { name: "cursor", schema: schema::string(), required: false, doc: "The `next_cursor` of the previous page." });
+        self.query.push(Param {
+            name: "limit",
+            schema: schema::int_range(1, 500),
+            required: false,
+            doc: "Page size, 1 to 500 (default 100).",
+        });
+        self.query.push(Param {
+            name: "cursor",
+            schema: schema::string(),
+            required: false,
+            doc: "The `next_cursor` of the previous page.",
+        });
         self
     }
 
     /// An optional request header.
     pub fn header(mut self, name: &'static str, schema: Value, doc: &'static str) -> Self {
-        self.headers.push(Param { name, schema, required: false, doc });
+        self.headers.push(Param {
+            name,
+            schema,
+            required: false,
+            doc,
+        });
         self
     }
 
@@ -163,7 +193,11 @@ impl RouteDoc {
 
     /// `/v1` is stable, everything else may change between minor versions.
     pub fn stability(&self) -> &'static str {
-        if self.path.starts_with("/v1/") { "stable" } else { "may-change" }
+        if self.path.starts_with("/v1/") {
+            "stable"
+        } else {
+            "may-change"
+        }
     }
 }
 
@@ -172,14 +206,20 @@ pub fn undeclared() -> Vec<(String, String)> {
     let docs = declared();
     super::route_table()
         .into_iter()
-        .filter(|s| !docs.iter().any(|d| d.method == s.method.as_str() && d.path == s.path))
+        .filter(|s| {
+            !docs
+                .iter()
+                .any(|d| d.method == s.method.as_str() && d.path == s.path)
+        })
         .map(|s| (s.method.to_string(), s.path.to_string()))
         .collect()
 }
 
 /// The declaration of `method path`, if any.
 pub fn find(method: &str, path: &str) -> Option<&'static RouteDoc> {
-    declared().iter().find(|d| d.method == method && d.path == path)
+    declared()
+        .iter()
+        .find(|d| d.method == method && d.path == path)
 }
 
 /// The OpenAPI document (built once).
@@ -212,9 +252,23 @@ const ENVELOPE: &[&str] = &[
     "gateway_timeout",
 ];
 const AUTH: &[&str] = &["unauthorized", "forbidden", "key_scope"];
-const QUERY: &[&str] = &["unknown_parameter", "duplicate_parameter", "missing_parameter", "invalid_query"];
+const QUERY: &[&str] = &[
+    "unknown_parameter",
+    "duplicate_parameter",
+    "missing_parameter",
+    "invalid_query",
+];
 const PAGED: &[&str] = &["invalid_limit", "invalid_cursor"];
-const BODY: &[&str] = &["body_too_large", "unsupported_media_type", "unknown_field", "missing_field", "invalid_json", "invalid_body", "invalid_content_type", "invalid_request"];
+const BODY: &[&str] = &[
+    "body_too_large",
+    "unsupported_media_type",
+    "unknown_field",
+    "missing_field",
+    "invalid_json",
+    "invalid_body",
+    "invalid_content_type",
+    "invalid_request",
+];
 const NO_BODY: &[&str] = &["unexpected_body"];
 
 /// Every error code the route may answer: the generic ones of its access class (`public`: no credential), those of its inputs (a
@@ -230,9 +284,16 @@ pub fn codes_for(d: &RouteDoc, public: bool) -> Vec<&'static str> {
     }
     out.extend(if d.body.is_some() { BODY } else { NO_BODY });
     out.extend(d.errors);
-    let params = d.path.split('/').filter_map(|s| s.strip_prefix(':')).chain(d.query.iter().map(|p| p.name));
+    let params = d
+        .path
+        .split('/')
+        .filter_map(|s| s.strip_prefix(':'))
+        .chain(d.query.iter().map(|p| p.name));
     for name in params.chain(["id"]) {
-        if let Some(spec) = super::codes::CODES.iter().find(|c| c.code == format!("invalid_{name}")) {
+        if let Some(spec) = super::codes::CODES
+            .iter()
+            .find(|c| c.code == format!("invalid_{name}"))
+        {
             out.push(spec.code);
         }
     }
@@ -244,7 +305,9 @@ pub fn codes_for(d: &RouteDoc, public: bool) -> Vec<&'static str> {
 /// Whether the route needs no credential (login, the probes).
 pub fn is_public(d: &RouteDoc) -> bool {
     d.probe
-        || super::route_table()
-            .iter()
-            .any(|s| s.method.as_str() == d.method && s.path == d.path && s.access == super::access::Access::Public)
+        || super::route_table().iter().any(|s| {
+            s.method.as_str() == d.method
+                && s.path == d.path
+                && s.access == super::access::Access::Public
+        })
 }

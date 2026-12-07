@@ -893,28 +893,57 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
         vec![("deadline_secs", integer()), ("approvals", boolean())],
     );
     vec![
-        doc("POST", "/v1/agent-runs", "Start a background agent run (202; 200 for a replay of the same Idempotency-Key).", "agent-runs")
-            .header(key.0, key.1, key.2)
-            .body(start)
-            .ok(202, r("AgentRun"))
-            .ok(200, r("AgentRun"))
-            .errors(START_ERRORS),
-        doc("GET", "/v1/agent-runs", "The caller's agent runs, newest first.", "agent-runs")
-            .query("status", r("RunStatus"), "Only runs in this status.")
-            .query("profile", string(), "Only runs of this profile.")
-            .paged()
-            .ok(200, page(r("AgentRunItem")))
-            .errors(&["invalid_profile"]),
-        doc("GET", "/v1/agent-runs/:id", "One agent run; `wait` long-polls up to that many seconds for it to end.", "agent-runs")
-            .query("wait", int_range(0, 25), "Seconds to wait for the run to end (0 to 25).")
-            .ok(200, r("AgentRun"))
-            .errors(&["too_many_waiters"]),
-        doc("POST", "/v1/agent-runs/:id/cancel", "Cancel a run (202 when it was running; 200 when it had already ended).", "agent-runs")
-            .ok(202, r("AgentRun"))
-            .ok(200, r("AgentRun")),
-        doc("DELETE", "/v1/agent-runs/:id", "Delete an ended run (repeating it is 204).", "agent-runs")
-            .no_content(204)
-            .errors(&["run_not_terminal"]),
+        doc(
+            "POST",
+            "/v1/agent-runs",
+            "Start a background agent run (202; 200 for a replay of the same Idempotency-Key).",
+            "agent-runs",
+        )
+        .header(key.0, key.1, key.2)
+        .body(start)
+        .ok(202, r("AgentRun"))
+        .ok(200, r("AgentRun"))
+        .errors(START_ERRORS),
+        doc(
+            "GET",
+            "/v1/agent-runs",
+            "The caller's agent runs, newest first.",
+            "agent-runs",
+        )
+        .query("status", r("RunStatus"), "Only runs in this status.")
+        .query("profile", string(), "Only runs of this profile.")
+        .paged()
+        .ok(200, page(r("AgentRunItem")))
+        .errors(&["invalid_profile"]),
+        doc(
+            "GET",
+            "/v1/agent-runs/:id",
+            "One agent run; `wait` long-polls up to that many seconds for it to end.",
+            "agent-runs",
+        )
+        .query(
+            "wait",
+            int_range(0, 25),
+            "Seconds to wait for the run to end (0 to 25).",
+        )
+        .ok(200, r("AgentRun"))
+        .errors(&["too_many_waiters"]),
+        doc(
+            "POST",
+            "/v1/agent-runs/:id/cancel",
+            "Cancel a run (202 when it was running; 200 when it had already ended).",
+            "agent-runs",
+        )
+        .ok(202, r("AgentRun"))
+        .ok(200, r("AgentRun")),
+        doc(
+            "DELETE",
+            "/v1/agent-runs/:id",
+            "Delete an ended run (repeating it is 204).",
+            "agent-runs",
+        )
+        .no_content(204)
+        .errors(&["run_not_terminal"]),
     ]
 }
 

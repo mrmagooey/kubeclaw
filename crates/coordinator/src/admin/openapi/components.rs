@@ -9,17 +9,50 @@ use serde_json::{json, Map, Value};
 use super::schema::*;
 
 pub const APPROVAL_STATUSES: &[&str] = &["pending", "approved", "denied", "expired", "cancelled"];
-pub const RESOLUTIONS: &[&str] = &["channel", "api", "admin", "delegate", "timeout", "turn_cancelled", "record_failed", "coordinator_restart"];
-pub const RUN_STATUSES: &[&str] = &["pending", "running", "waiting", "completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
-pub const SCOPES: &[&str] = &["approvals_read", "approvals_decide", "activity", "runs_read", "usage_read", "audit_read"];
+pub const RESOLUTIONS: &[&str] = &[
+    "channel",
+    "api",
+    "admin",
+    "delegate",
+    "timeout",
+    "turn_cancelled",
+    "record_failed",
+    "coordinator_restart",
+];
+pub const RUN_STATUSES: &[&str] = &[
+    "pending",
+    "running",
+    "waiting",
+    "completed",
+    "max_iterations",
+    "context_exhausted",
+    "timed_out",
+    "cancelled",
+    "failed",
+];
+pub const SCOPES: &[&str] = &[
+    "approvals_read",
+    "approvals_decide",
+    "activity",
+    "runs_read",
+    "usage_read",
+    "audit_read",
+];
 
 /// The payload of a `reset` frame.
 pub fn reset_payload() -> Value {
-    obj(vec![("reason", enum_of(&["lagged", "unknown_id", "expired", "restart"]))])
+    obj(vec![(
+        "reason",
+        enum_of(&["lagged", "unknown_id", "expired", "restart"]),
+    )])
 }
 
 fn user_ref() -> Value {
-    obj(vec![("id", uuid()), ("username", nullable(string())), ("integration", boolean())])
+    obj(vec![
+        ("id", uuid()),
+        ("username", nullable(string())),
+        ("integration", boolean()),
+    ])
 }
 
 fn api_key_label() -> Value {
@@ -41,13 +74,23 @@ fn approval_source() -> Value {
         vec![
             ("capability", string()),
             ("profile", string()),
-            ("attachments", array(obj(vec![("name", nullable(string())), ("mime", string()), ("size", integer())]))),
+            (
+                "attachments",
+                array(obj(vec![
+                    ("name", nullable(string())),
+                    ("mime", string()),
+                    ("size", integer()),
+                ])),
+            ),
         ],
     )
 }
 
 fn approval_reason() -> Value {
-    obj_opt(vec![("kind", string())], vec![("guard", string()), ("message", string())])
+    obj_opt(
+        vec![("kind", string())],
+        vec![("guard", string()), ("message", string())],
+    )
 }
 
 /// The keys every approval view of the OWNER carries (`ApprovalView`).
@@ -77,10 +120,16 @@ fn approval_props() -> Vec<(&'static str, Value)> {
 
 /// The delegate's view of an approval: no `arguments_sha256` unless the delegate can decide, plus the owner as `user` and `can_decide`.
 fn delegated_approval() -> Value {
-    let mut props: Vec<(&str, Value)> = approval_props().into_iter().filter(|(k, _)| *k != "arguments_sha256").collect();
+    let mut props: Vec<(&str, Value)> = approval_props()
+        .into_iter()
+        .filter(|(k, _)| *k != "arguments_sha256")
+        .collect();
     props.push(("user", r("UserRef")));
     props.push(("can_decide", boolean()));
-    obj_opt(props, vec![("arguments", any()), ("arguments_sha256", string())])
+    obj_opt(
+        props,
+        vec![("arguments", any()), ("arguments_sha256", string())],
+    )
 }
 
 fn run_base() -> Vec<(&'static str, Value)> {
@@ -132,7 +181,15 @@ fn session_credential() -> Value {
 }
 
 fn features() -> Value {
-    let keys = ["agent_run_api", "tool_call_api", "run_events", "activity", "delegated_access", "local_login", "oidc_login"];
+    let keys = [
+        "agent_run_api",
+        "tool_call_api",
+        "run_events",
+        "activity",
+        "delegated_access",
+        "local_login",
+        "oidc_login",
+    ];
     let mut v = map_of(boolean());
     v["required"] = json!(keys);
     v
@@ -167,13 +224,22 @@ fn key_props() -> Vec<(&'static str, Value)> {
 
 fn api_key() -> Value {
     let mut p = key_props();
-    p.extend([("last_used_at", ts_or_null()), ("revoked_at", ts_or_null()), ("approvals", boolean()), ("tools", nullable(array(string())))]);
+    p.extend([
+        ("last_used_at", ts_or_null()),
+        ("revoked_at", ts_or_null()),
+        ("approvals", boolean()),
+        ("tools", nullable(array(string()))),
+    ]);
     obj(p)
 }
 
 fn api_key_created() -> Value {
     let mut p = key_props();
-    p.extend([("key", string()), ("approvals", boolean()), ("tools", nullable(array(string())))]);
+    p.extend([
+        ("key", string()),
+        ("approvals", boolean()),
+        ("tools", nullable(array(string()))),
+    ]);
     obj(p)
 }
 
@@ -250,17 +316,32 @@ fn usage_report() -> Value {
 fn activity_turn() -> Value {
     obj(vec![
         ("id", string()),
-        ("kind", enum_of(&["inbound", "scheduled", "task_result", "agent_run"])),
+        (
+            "kind",
+            enum_of(&["inbound", "scheduled", "task_result", "agent_run"]),
+        ),
         ("parent_turn_id", nullable(string())),
         ("run", nullable(r("ActivityRun"))),
         ("channel_instance", string()),
         ("conversation_id", uuid()),
         ("conversation_ref", string()),
-        ("conversation_kind", enum_of(&["direct", "group", "unknown"])),
+        (
+            "conversation_kind",
+            enum_of(&["direct", "group", "unknown"]),
+        ),
         ("user", r("UserRef")),
         ("model", string()),
         ("status", enum_of(&["running", "ended"])),
-        ("outcome", nullable(enum_of(&["completed", "failed", "refused", "cancelled", "timed_out"]))),
+        (
+            "outcome",
+            nullable(enum_of(&[
+                "completed",
+                "failed",
+                "refused",
+                "cancelled",
+                "timed_out",
+            ])),
+        ),
         ("started_at", ts()),
         ("ended_at", ts_or_null()),
         ("model_calls", integer()),
@@ -276,12 +357,21 @@ fn activity_turn() -> Value {
 }
 
 fn activity_run() -> Value {
-    obj(vec![("id", uuid()), ("profile", string()), ("mode", enum_of(&["foreground", "background"]))])
+    obj(vec![
+        ("id", uuid()),
+        ("profile", string()),
+        ("mode", enum_of(&["foreground", "background"])),
+    ])
 }
 
 /// One variant of the activity event union: the common keys, the `kind` constant, the kind's own keys.
 fn event(kind: &str, required: Vec<(&str, Value)>, optional: Vec<(&str, Value)>) -> Value {
-    let mut req = vec![("id", string()), ("turn_id", string()), ("at", ts()), ("kind", constant(kind))];
+    let mut req = vec![
+        ("id", string()),
+        ("turn_id", string()),
+        ("at", ts()),
+        ("kind", constant(kind)),
+    ];
     req.extend(required);
     let mut opt = vec![("run_id", uuid()), ("detail_dropped", boolean())];
     opt.extend(optional);
@@ -298,19 +388,42 @@ fn activity_event() -> Value {
         event("turn.started", vec![("turn", r("ActivityTurn"))], vec![]),
         event(
             "turn.ended",
-            vec![("outcome", string()), ("ended_at", ts()), ("model_calls", integer()), ("input_tokens", integer()), ("output_tokens", integer())],
+            vec![
+                ("outcome", string()),
+                ("ended_at", ts()),
+                ("model_calls", integer()),
+                ("input_tokens", integer()),
+                ("output_tokens", integer()),
+            ],
             vec![],
         ),
-        event("model.started", vec![("model_call", integer()), ("model", string())], vec![]),
+        event(
+            "model.started",
+            vec![("model_call", integer()), ("model", string())],
+            vec![],
+        ),
         event(
             "model.finished",
-            vec![("model_call", integer()), ("input_tokens", nullable(integer())), ("output_tokens", nullable(integer())), ("stop_reason", nullable(string()))],
+            vec![
+                ("model_call", integer()),
+                ("input_tokens", nullable(integer())),
+                ("output_tokens", nullable(integer())),
+                ("stop_reason", nullable(string())),
+            ],
             vec![],
         ),
         event(
             "tool.started",
-            vec![("call_id", string()), ("call_index", nullable(integer())), ("tool", string())],
-            vec![("rationale", nullable(string())), ("arguments_json", string()), ("arguments_truncated", boolean())],
+            vec![
+                ("call_id", string()),
+                ("call_index", nullable(integer())),
+                ("tool", string()),
+            ],
+            vec![
+                ("rationale", nullable(string())),
+                ("arguments_json", string()),
+                ("arguments_truncated", boolean()),
+            ],
         ),
         event(
             "tool.finished",
@@ -320,29 +433,69 @@ fn activity_event() -> Value {
                 ("tool", string()),
                 ("ok", boolean()),
                 ("code", nullable(string())),
-                ("refused_by", nullable(enum_of(&["guard", "policy", "approval"]))),
+                (
+                    "refused_by",
+                    nullable(enum_of(&["guard", "policy", "approval"])),
+                ),
                 ("filtered", string()),
             ],
             vec![("result_text", string()), ("result_truncated", boolean())],
         ),
         event(
             "approval.created",
-            vec![("approval", approval_ref(constant("pending"), vec![("expires_at", ts()), ("parked", boolean())]))],
+            vec![(
+                "approval",
+                approval_ref(
+                    constant("pending"),
+                    vec![("expires_at", ts()), ("parked", boolean())],
+                ),
+            )],
             vec![],
         ),
         event(
             "approval.resolved",
-            vec![("approval", approval_ref(r("ApprovalStatus"), vec![("resolution", nullable(string()))]))],
+            vec![(
+                "approval",
+                approval_ref(
+                    r("ApprovalStatus"),
+                    vec![("resolution", nullable(string()))],
+                ),
+            )],
             vec![],
         ),
-        event("run.started", vec![("run", r("ActivityRun")), ("parent_run_id", nullable(uuid()))], vec![]),
+        event(
+            "run.started",
+            vec![
+                ("run", r("ActivityRun")),
+                ("parent_run_id", nullable(uuid())),
+            ],
+            vec![],
+        ),
         event(
             "run.ended",
-            vec![("status", string()), ("model_calls", integer()), ("tool_calls", integer()), ("input_tokens", integer()), ("output_tokens", integer())],
+            vec![
+                ("status", string()),
+                ("model_calls", integer()),
+                ("tool_calls", integer()),
+                ("input_tokens", integer()),
+                ("output_tokens", integer()),
+            ],
             vec![],
         ),
-        event("task.started", vec![("task_id", any()), ("source", string()), ("tool", nullable(string()))], vec![]),
-        event("task.settled", vec![("task_id", any()), ("status", string())], vec![]),
+        event(
+            "task.started",
+            vec![
+                ("task_id", any()),
+                ("source", string()),
+                ("tool", nullable(string())),
+            ],
+            vec![],
+        ),
+        event(
+            "task.settled",
+            vec![("task_id", any()), ("status", string())],
+            vec![],
+        ),
     ])
 }
 
@@ -351,7 +504,11 @@ fn with_user(base: &Value) -> Value {
     one_of(
         base["oneOf"]
             .as_array()
-            .map(|vs| vs.iter().map(|v| extend_optional(v, "user", r("UserRef"))).collect())
+            .map(|vs| {
+                vs.iter()
+                    .map(|v| extend_optional(v, "user", r("UserRef")))
+                    .collect()
+            })
             .unwrap_or_default(),
     )
 }
@@ -368,7 +525,10 @@ pub fn schemas() -> Map<String, Value> {
     let mut put = |name: &str, v: Value| {
         m.insert(name.to_string(), v);
     };
-    put("Timestamp", json!({ "type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", "description": "RFC 3339 UTC, millisecond precision (convention 9)." }));
+    put(
+        "Timestamp",
+        json!({ "type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", "description": "RFC 3339 UTC, millisecond precision (convention 9)." }),
+    );
     put("Error", {
         let mut e = open_obj(vec![("code", string()), ("message", string())]);
         e["properties"]["field"] = string();
@@ -383,23 +543,52 @@ pub fn schemas() -> Map<String, Value> {
     put("ApprovalReason", approval_reason());
     put("ApprovalAgentRun", agent_run_label());
     put("Approval", obj(approval_props()));
-    put("ApprovalDetail", obj_opt(approval_props(), vec![("arguments", any())]));
-    put("ApprovalRedacted", without(&obj(approval_props()), &["arguments_sha256"]));
+    put(
+        "ApprovalDetail",
+        obj_opt(approval_props(), vec![("arguments", any())]),
+    );
+    put(
+        "ApprovalRedacted",
+        without(&obj(approval_props()), &["arguments_sha256"]),
+    );
     put("DelegatedApproval", delegated_approval());
     put("RunStatus", enum_of(RUN_STATUSES));
     put("AgentRunItem", agent_run_item());
-    let full = extend(&agent_run_item(), vec![("task", string()), ("pending_approval_id", nullable(uuid())), ("result", nullable(string())), ("result_source", nullable(enum_of(&["task", "preview"])))]);
-    put("DelegatedAgentRun", without(&full, &["pending_approval_id"]));
+    let full = extend(
+        &agent_run_item(),
+        vec![
+            ("task", string()),
+            ("pending_approval_id", nullable(uuid())),
+            ("result", nullable(string())),
+            ("result_source", nullable(enum_of(&["task", "preview"]))),
+        ],
+    );
+    put(
+        "DelegatedAgentRun",
+        without(&full, &["pending_approval_id"]),
+    );
     put("AgentRun", full);
     put("ToolCallItem", tool_call_item());
     put(
         "ToolCall",
         extend(
             &tool_call_item(),
-            vec![("arguments", any()), ("pending_approval_id", nullable(uuid())), ("is_error", nullable(boolean())), ("result", nullable(string())), ("truncated", boolean())],
+            vec![
+                ("arguments", any()),
+                ("pending_approval_id", nullable(uuid())),
+                ("is_error", nullable(boolean())),
+                ("result", nullable(string())),
+                ("truncated", boolean()),
+            ],
         ),
     );
-    put("Permission", obj(vec![("resource", string()), ("verb", enum_of(&["invoke", "read", "admin"]))]));
+    put(
+        "Permission",
+        obj(vec![
+            ("resource", string()),
+            ("verb", enum_of(&["invoke", "read", "admin"])),
+        ]),
+    );
     put("SessionCredential", session_credential());
     put("Features", features());
     put("Session", session());

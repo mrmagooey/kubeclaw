@@ -442,32 +442,6 @@ async fn events_route(
     Ok(Sse::new(sse::drive(source, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
 
-#[cfg(test)]
-mod gate_tests {
-    use super::gate;
-
-    #[test]
-    fn the_pre_auth_gate_only_ever_refuses_activity_templates_while_the_hub_is_off() {
-        for template in ["/admin/users", "/v1/approvals", "/v1/approval-events", "/v1/activityx", "/healthz"] {
-            assert!(gate(false, template).is_none(), "{template} must not consult the activity switch");
-        }
-        for template in ["/v1/activity/turns", "/v1/activity/turns/:turn_id", "/v1/activity/events"] {
-            assert!(gate(true, template).is_none(), "{template}: enabled hub");
-            let e = gate(false, template).expect("disabled hub refuses");
-            assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
-        }
-    }
-
-    #[test]
-    fn every_activity_route_in_the_table_is_covered_by_the_gate_prefix() {
-        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity") && !s.path.starts_with("/v1/delegated/")).collect();
-        assert_eq!(activity.len(), 3);
-        for s in activity {
-            assert!(s.path.starts_with("/v1/activity/"), "{}", s.path);
-        }
-    }
-}
-
 /// The declarations of these routes (the caller's own and readable activity).
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
@@ -506,4 +480,30 @@ pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
         .header("Last-Event-ID", string(), "Resume after this event id.")
         .sse(obj(vec![("epoch", string()), ("items", array(r("ActivityTurn")))]), event_frames(r("ActivityEvent")))
         .errors(&["activity_disabled", "session_required", "too_many_streams"])]
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::gate;
+
+    #[test]
+    fn the_pre_auth_gate_only_ever_refuses_activity_templates_while_the_hub_is_off() {
+        for template in ["/admin/users", "/v1/approvals", "/v1/approval-events", "/v1/activityx", "/healthz"] {
+            assert!(gate(false, template).is_none(), "{template} must not consult the activity switch");
+        }
+        for template in ["/v1/activity/turns", "/v1/activity/turns/:turn_id", "/v1/activity/events"] {
+            assert!(gate(true, template).is_none(), "{template}: enabled hub");
+            let e = gate(false, template).expect("disabled hub refuses");
+            assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn every_activity_route_in_the_table_is_covered_by_the_gate_prefix() {
+        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity") && !s.path.starts_with("/v1/delegated/")).collect();
+        assert_eq!(activity.len(), 3);
+        for s in activity {
+            assert!(s.path.starts_with("/v1/activity/"), "{}", s.path);
+        }
+    }
 }

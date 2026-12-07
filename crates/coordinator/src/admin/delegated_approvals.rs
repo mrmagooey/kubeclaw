@@ -682,9 +682,9 @@ async fn events_route(
 
 /// The declarations of these routes (the delegate's view of an approval).
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
+    use super::openapi::components::APPROVAL_STATUSES;
     use super::openapi::doc;
     use super::openapi::schema::*;
-    use super::openapi::components::APPROVAL_STATUSES;
     vec![
         doc("GET", "/v1/delegated/approvals", "The granted users' approvals (`approvals_read`); a delegate who may decide sees the arguments of a pending one.", "delegated")
             .query("user", string(), "Only this granted user.")
@@ -705,13 +705,21 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
 pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
-    vec![doc("GET", "/v1/delegated/approval-events", "Server-sent events of the granted users' approvals.", "delegated")
-        .header("Last-Event-ID", string(), "Resume after this event id.")
-        .sse(
-            obj(vec![("items", array(r("DelegatedApproval")))]),
-            vec![("approval.created", r("DelegatedApproval")), ("approval.resolved", r("DelegatedApproval"))],
-        )
-        .errors(&["session_required", "too_many_streams"])]
+    vec![doc(
+        "GET",
+        "/v1/delegated/approval-events",
+        "Server-sent events of the granted users' approvals.",
+        "delegated",
+    )
+    .header("Last-Event-ID", string(), "Resume after this event id.")
+    .sse(
+        obj(vec![("items", array(r("DelegatedApproval")))]),
+        vec![
+            ("approval.created", r("DelegatedApproval")),
+            ("approval.resolved", r("DelegatedApproval")),
+        ],
+    )
+    .errors(&["session_required", "too_many_streams"])]
 }
 
 #[cfg(test)]

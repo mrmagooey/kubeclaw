@@ -1,8 +1,8 @@
 //! `GET /v1/openapi.json`: the static API description.
 
+use axum::http::HeaderMap;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::http::HeaderMap;
 use sha2::{Digest, Sha256};
 
 use super::{doc, document, RouteDoc};
@@ -11,7 +11,9 @@ use crate::admin::strict::{NoParams, StrictQuery};
 
 /// Any valid credential, a tool-scoped key too: the document is the static shape of the API, the same for everyone, and reveals nothing
 /// of the deployment (no registry contents, no names). The confinement list of `access::tool_key_may_reach` names it on purpose.
-const OPEN: Access = Access::Authenticated { handler_enforced: None };
+const OPEN: Access = Access::Authenticated {
+    handler_enforced: None,
+};
 
 pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/openapi.json", openapi_route, OPEN)
@@ -35,7 +37,11 @@ fn etag() -> &'static str {
 
 async fn openapi_route(headers: HeaderMap, StrictQuery(_): StrictQuery<NoParams>) -> Response {
     let tag = etag();
-    let mut resp = if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(tag) {
+    let mut resp = if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        == Some(tag)
+    {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         axum::Json(document()).into_response()
@@ -43,6 +49,9 @@ async fn openapi_route(headers: HeaderMap, StrictQuery(_): StrictQuery<NoParams>
     let h = resp.headers_mut();
     h.insert(header::ETAG, HeaderValue::from_str(tag).expect("hex"));
     // The document changes only with the binary; the response is for an authenticated caller, so it is `private`.
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
     resp
 }

@@ -282,29 +282,62 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     let key = super::agent_run_api::idempotency_header();
     let start = obj_opt(
         vec![("tool", string())],
-        vec![("arguments", open_obj(vec![])), ("deadline_secs", integer()), ("approvals", boolean())],
+        vec![
+            ("arguments", open_obj(vec![])),
+            ("deadline_secs", integer()),
+            ("approvals", boolean()),
+        ],
     );
     vec![
-        doc("POST", "/v1/tool-calls", "Call one tool directly (202; 200 for a replay of the same Idempotency-Key).", "tool-calls")
-            .header(key.0, key.1, key.2)
-            .body(start)
-            .ok(202, r("ToolCall"))
-            .ok(200, r("ToolCall"))
-            .errors(super::agent_run_api::START_ERRORS),
-        doc("GET", "/v1/tool-calls", "The caller's direct tool calls, newest first.", "tool-calls")
-            .query("status", r("RunStatus"), "Only calls in this status.")
-            .paged()
-            .ok(200, page(r("ToolCallItem"))),
-        doc("GET", "/v1/tool-calls/:id", "One tool call; `wait` long-polls up to that many seconds for it to end.", "tool-calls")
-            .query("wait", int_range(0, 25), "Seconds to wait for the call to end (0 to 25).")
-            .ok(200, r("ToolCall"))
-            .errors(&["too_many_waiters"]),
-        doc("POST", "/v1/tool-calls/:id/cancel", "Cancel a call (202 when it was running; 200 when it had already ended).", "tool-calls")
-            .ok(202, r("ToolCall"))
-            .ok(200, r("ToolCall")),
-        doc("DELETE", "/v1/tool-calls/:id", "Delete an ended call (repeating it is 204).", "tool-calls")
-            .no_content(204)
-            .errors(&["run_not_terminal"]),
+        doc(
+            "POST",
+            "/v1/tool-calls",
+            "Call one tool directly (202; 200 for a replay of the same Idempotency-Key).",
+            "tool-calls",
+        )
+        .header(key.0, key.1, key.2)
+        .body(start)
+        .ok(202, r("ToolCall"))
+        .ok(200, r("ToolCall"))
+        .errors(super::agent_run_api::START_ERRORS),
+        doc(
+            "GET",
+            "/v1/tool-calls",
+            "The caller's direct tool calls, newest first.",
+            "tool-calls",
+        )
+        .query("status", r("RunStatus"), "Only calls in this status.")
+        .paged()
+        .ok(200, page(r("ToolCallItem"))),
+        doc(
+            "GET",
+            "/v1/tool-calls/:id",
+            "One tool call; `wait` long-polls up to that many seconds for it to end.",
+            "tool-calls",
+        )
+        .query(
+            "wait",
+            int_range(0, 25),
+            "Seconds to wait for the call to end (0 to 25).",
+        )
+        .ok(200, r("ToolCall"))
+        .errors(&["too_many_waiters"]),
+        doc(
+            "POST",
+            "/v1/tool-calls/:id/cancel",
+            "Cancel a call (202 when it was running; 200 when it had already ended).",
+            "tool-calls",
+        )
+        .ok(202, r("ToolCall"))
+        .ok(200, r("ToolCall")),
+        doc(
+            "DELETE",
+            "/v1/tool-calls/:id",
+            "Delete an ended call (repeating it is 204).",
+            "tool-calls",
+        )
+        .no_content(204)
+        .errors(&["run_not_terminal"]),
     ]
 }
 
