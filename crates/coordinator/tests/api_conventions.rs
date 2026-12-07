@@ -186,6 +186,7 @@ fn session_and_users() -> Vec<R> {
         r("GET", "/v1/session", Root, Report).single(),
         r("POST", "/v1/password", Root, Item).b(r#"{"current_password":"zz","new_password":"zz"}"#),
         r("GET", "/v1/audit", Root, GROW).collection(),
+        r("GET", "/v1/openapi.json", Root, Report).single(),
         r("GET", "/v1/api-keys", Root, LIST).collection(),
         r("POST", "/v1/api-keys", Root, Item).b(r#"{"name":"k"}"#),
         r("GET", "/v1/api-keys/:id", Root, Item),
@@ -806,6 +807,11 @@ const NOT_A_REFERENCE: &[(&str, &str, &str)] = &[(
 /// Every object of `v` follows convention 8: a user-reference key is `null` or `{id, username, integration}`, and no object carries a
 /// removed key. Open values (documents of the caller's, the model's or the operator's own) are not entered.
 fn check_object_keys(v: &Value, ctx: &str) {
+    // `GET /v1/openapi.json` DESCRIBES objects (its keys are property names such as `delegate`), it is not one; its schemas are checked
+    // against the same conventions by the traffic validation of every other route.
+    if ctx.contains("/v1/openapi.json") {
+        return;
+    }
     walk_object_keys(v, "", ctx);
 }
 

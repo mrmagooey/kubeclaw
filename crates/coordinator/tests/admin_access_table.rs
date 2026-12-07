@@ -306,7 +306,7 @@ const HANDLER_ENFORCED: &[Route] = &[
 ];
 
 /// Any valid credential and nothing else.
-const PLAIN_AUTHENTICATED: &[Route] = &[("DELETE", "/v1/session"), ("GET", "/v1/session"), ("GET", "/v1/audit")];
+const PLAIN_AUTHENTICATED: &[Route] = &[("DELETE", "/v1/session"), ("GET", "/v1/session"), ("GET", "/v1/audit"), ("GET", "/v1/openapi.json")];
 
 fn routes_where(f: impl Fn(&Access) -> bool) -> BTreeSet<Route> {
     let table: &'static [RouteSpec] = Box::leak(route_table().into_boxed_slice());

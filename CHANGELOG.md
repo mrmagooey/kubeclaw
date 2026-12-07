@@ -133,6 +133,8 @@ Cycle F (caller discovery and operator answers; O9, findings F-02 and F-06). New
 - **Review fixes.** The effective-permissions `delegated` section is `null` (key present) without `read admin:access_grants`. A policy engine without a dry run answers `501 not_supported` (new code). The dry run is documented as the policy question only (`allowed: true` does not mean the call will run). `GET /v1/tools` and `GET /v1/agent-profiles` evaluate the caller's grants and the API ceiling once per request, narrow by `name` and key scope before evaluating, and the profiles listing contacts no capability: a profile's `tools` are registry tools (a capability's tools are not enumerated). Internal: a non-auditing policy view is refused wherever an action is authorized.
 - **CLI.** `kubeclaw-admin tools mine`, `agent-profiles mine`, `user permissions <username> [--channel-instance]`, `user watchers <username> [--all]`, `authz check --user --verb --resource [--channel-instance]`.
 
+- **Machine-readable reference (cycle G, convention 12).** `GET /v1/openapi.json` (any valid credential, a tool-scoped key too) serves an OpenAPI 3.1 document assembled from the route table and the request and response schemas declared next to each handler; the same document is checked in as `docs/openapi.json` (a test pins it). Every `/v1` route, `GET /healthz` and the streams' frames are described (`x-kubeclaw-access`, `x-kubeclaw-stability`, `x-kubeclaw-events`); the `/admin` schemas follow. The route tests send every request and response through a validator against these schemas.
+
 ### Operator changes
 
 What changed in the coordinator, broker, store and deploy manifests. None of it affects an adapter or capability that follows the contract above, except where an entry says so.

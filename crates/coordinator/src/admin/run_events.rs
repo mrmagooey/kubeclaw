@@ -507,6 +507,8 @@ async fn events(
 pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
+    // The approval frame of a run stream: with `arguments` and the digest for the credential that may read them, else redacted (no digest).
+    let approval_frame = || one_of(vec![r("ApprovalDetail"), r("ApprovalRedacted")]);
     let approval = |path: &'static str, what: &'static str| {
         doc("GET", path, what, "runs").ok(200, r("ApprovalDetail"))
     };
@@ -518,8 +520,8 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
                 vec![
                     ("run.updated", r(run)),
                     ("run.deleted", obj(vec![("id", uuid())])),
-                    ("approval.created", r("Approval")),
-                    ("approval.resolved", r("Approval")),
+                    ("approval.created", approval_frame()),
+                    ("approval.resolved", approval_frame()),
                 ],
             )
             .errors(&["too_many_streams"])

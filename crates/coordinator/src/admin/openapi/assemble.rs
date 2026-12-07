@@ -35,7 +35,7 @@ fn error_responses(d: &RouteDoc) -> Map<String, Value> {
     let mut by_status: std::collections::BTreeMap<u16, Vec<String>> = Default::default();
     for code in codes_for(d, super::is_public(d)) {
         if let Some(spec) = codes::CODES.iter().find(|c| c.code == code) {
-            by_status.entry(spec.status).or_default().push(format!("`{}`: {}", spec.code, spec.meaning));
+            by_status.entry(spec.status).or_default().push(format!("`{}`", spec.code));
         }
     }
     by_status
@@ -44,7 +44,7 @@ fn error_responses(d: &RouteDoc) -> Map<String, Value> {
             (
                 status.to_string(),
                 json!({
-                    "description": lines.join("\n"),
+                    "description": format!("The error envelope; codes: {} (meanings: the error table of docs/ADMIN-API.md).", lines.join(", ")),
                     "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
                 }),
             )

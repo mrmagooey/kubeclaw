@@ -304,7 +304,7 @@ fn activity_event() -> Value {
         event("model.started", vec![("model_call", integer()), ("model", string())], vec![]),
         event(
             "model.finished",
-            vec![("model_call", integer()), ("input_tokens", integer()), ("output_tokens", integer()), ("stop_reason", nullable(string()))],
+            vec![("model_call", integer()), ("input_tokens", nullable(integer())), ("output_tokens", nullable(integer())), ("stop_reason", nullable(string()))],
             vec![],
         ),
         event(
@@ -384,6 +384,7 @@ pub fn schemas() -> Map<String, Value> {
     put("ApprovalAgentRun", agent_run_label());
     put("Approval", obj(approval_props()));
     put("ApprovalDetail", obj_opt(approval_props(), vec![("arguments", any())]));
+    put("ApprovalRedacted", without(&obj(approval_props()), &["arguments_sha256"]));
     put("DelegatedApproval", delegated_approval());
     put("RunStatus", enum_of(RUN_STATUSES));
     put("AgentRunItem", agent_run_item());
