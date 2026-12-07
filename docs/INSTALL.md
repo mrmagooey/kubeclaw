@@ -5358,7 +5358,7 @@ probes". Spec: [2026-10-08-v2-capability-health.md](specs/2026-10-08-v2-capabili
 | `degraded` | one or two consecutive failures | yes |
 | `unreachable` | three consecutive failures | **no**: its tools are absent from the turn's tool list and from `/mcp` `tools/list`, and a call to it is refused without a dial |
 
-A call to an `unreachable` capability is refused too, before any dial and before any quota is spent: on the turn path (a capability that went `unreachable` mid-turn) the tool result is a `capability_unavailable` failure, and on the workload gateway's `/mcp` it is the `isError` result `capability unavailable`. Both write an `authz_audit` row with reason `capability_unavailable`, and the gateway counts `kubeclaw_gateway_tool_calls_total{outcome="capability_unavailable"}`. A refused call does not feed the state machine; the prober heals it.
+A call to an `unreachable` capability is refused too, before any dial. On the gateway's `/mcp` it is also before any quota is spent; on the turn path (a capability that went `unreachable` mid-turn) the refusal comes at dispatch, after admission has charged the quota and run the guards and any approval prompt. On the turn path the tool result is a `capability_unavailable` failure, and on the workload gateway's `/mcp` it is the `isError` result `capability unavailable`. Both write an `authz_audit` row with reason `capability_unavailable`, and the gateway counts `kubeclaw_gateway_tool_calls_total{outcome="capability_unavailable"}`. A refused call does not feed the state machine; the prober heals it.
 
 Any success returns a capability to `healthy` (failures reset to 0), from any state. A re-`put` that changes nothing (the
 idempotent helm re-apply) does not reset the state.

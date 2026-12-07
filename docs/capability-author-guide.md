@@ -1466,7 +1466,7 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
   5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
   refused or broken connection on a call does.
-- **An `unreachable` capability is not called at all.** A `tools/call` from a turn that was already running, or from another capability through the gateway, is refused before the dial (the caller sees `capability unavailable`; nothing reaches you and no quota is spent). The first successful probe lifts the refusal.
+- **An `unreachable` capability is not called at all.** A `tools/call` from a turn that was already running, or from another capability through the gateway, is refused before the dial (the caller sees `capability unavailable`; nothing reaches you). On the gateway no quota is spent; on a turn the refusal comes at dispatch, after the call was admitted, so its quota unit and any `on_tool_call` guard or approval prompt have already happened. The first successful probe lifts the refusal.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
 - **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
   the turn's system prompt, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
@@ -1767,7 +1767,7 @@ dropped before policy), `allow`, pin, description override. Drop reasons in the 
 `tools/list`, and the prober. A successful listing is healthy whatever was dropped. The gateway `/mcp` `tools/call` refuses a tool outside
 `allow` with `403` `tool_not_allowed` (audited, before the approval gate, no quota consumed); for a tool named in `pins` it makes one extra listing with the caller's
 identity and refuses `403` `tool_pin_unverified` unless the tool still matches. A failed listing, and a listing that takes longer than 4 seconds
-(a pinned call to an unreachable capability, for example), is also `tool_pin_unverified`; the quota unit was already spent. Unpinned tools pay
+(a slow callee, for example), is also `tool_pin_unverified`; the quota unit was already spent. Unpinned tools pay
 nothing. A turn needs no call-time check: it calls only tools it listed under the policy that turn.
 
 **The admin view** is the prober's record (the probe identity's listing; a server that lists different tools per user may differ),

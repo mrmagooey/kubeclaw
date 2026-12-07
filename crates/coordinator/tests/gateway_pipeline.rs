@@ -6513,6 +6513,8 @@ async fn mcp_call_to_an_unreachable_capability_is_refused_without_quota_or_dial(
     let after_control = quota_tokens(&gw.pool, user).await;
     assert!(after_control < before);
     let calls_before = rec.calls().len();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="capability_unavailable"}"#;
+    let m0 = metric_value(series);
     let e = health.epoch("mail");
     for _ in 0..3 {
         health.record("mail", e, Observation::Failure(kubeclaw_coordinator::capability::ErrorClass::Timeout, None));
@@ -6523,6 +6525,7 @@ async fn mcp_call_to_an_unreachable_capability_is_refused_without_quota_or_dial(
     assert_eq!(rec.calls().len(), calls_before, "nothing dialled, not even a listing");
     assert_eq!(quota_tokens(&gw.pool, user).await, after_control, "no quota consumed");
     assert_eq!(deny_rows(&gw.pool, user, "capability_unavailable").await, 1, "audited capability_unavailable");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as capability_unavailable");
 }
 
 #[tokio::test]

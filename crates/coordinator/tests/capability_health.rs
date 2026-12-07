@@ -958,6 +958,8 @@ async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
     deps.capabilities = fake.clone();
     deps.llm = Arc::new(FakeLlm::scripted(script));
     deps.health = health.clone();
+    let sink = Arc::new(common::RecordingSink::default());
+    deps.outbound = sink.clone();
     let ctx = turn_ctx(&pool, principal, "chan", "thread-1").await;
     tokio::time::timeout(Duration::from_secs(10), run_turn(&deps, ctx, Some("hi".to_string()), Vec::new()))
         .await
@@ -966,6 +968,20 @@ async fn a_capability_that_becomes_unreachable_mid_turn_is_not_dialled() {
     assert!(health.is_unreachable("rag"), "three failed calls hide it");
     let dials = fake.calls().iter().filter(|(_, _, t)| t == "search").count();
     assert_eq!(dials, 3, "the fourth call was refused before the dial");
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, "chan", "thread-1").await.unwrap();
+    let blocks: Vec<Value> = kubeclaw_store::conversation::load_context(&pool, conv)
+        .await
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role, kubeclaw_store::conversation::Role::Tool))
+        .flat_map(|m| m.content.as_array().cloned().unwrap_or_default())
+        .collect();
+    let codes: Vec<String> = sink.last_end().rich.tool_failures.iter().map(|f| f.code.clone()).collect();
+    assert_eq!(codes.last().map(String::as_str), Some("capability_unavailable"), "typed failure on the refused call: {codes:?}");
+    let fourth = blocks.last().expect("a stored tool result").to_string();
+    assert!(fourth.contains("capability tool rag__search could not be called: capability unavailable"), "{fourth}");
+    assert!(!fourth.contains("rag.acme") && !fourth.contains("http://"), "no endpoint in the model text: {fourth}");
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'capability_unavailable' AND principal = $1")
         .bind(principal.0)
         .fetch_one(&pool)
