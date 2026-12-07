@@ -8,7 +8,8 @@
 //!   one observation per `/mcp tools/call` exit (`record_tool_call`).
 //!
 //! `outcome` is a `Reason::code()` or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
-//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, plus `client_closed` (request dropped before its response head).
+//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
+//! and `client_closed` (request dropped before its response head).
 //! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
 
 use kubeclaw_metrics::{CounterVec, GaugeHandle, GaugeVec, HistogramVec};
@@ -38,7 +39,7 @@ pub struct GatewayOutcome(pub &'static str);
 
 static REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_requests_total",
-    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
     &["route", "outcome"],
 );
 static REQUEST_SECONDS: HistogramVec = HistogramVec::new(

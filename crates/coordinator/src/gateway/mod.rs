@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod listing;
 pub mod mcp;
 pub mod metrics;
 pub mod messages;
@@ -407,6 +408,8 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
+    /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 9); 10 s, single-flight, bounded.
+    pub(crate) listing_cache: listing::ListingCache,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) completion_permits: Arc<Semaphore>,
     /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
@@ -516,6 +519,7 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
+            listing_cache: listing::ListingCache::default(),
             permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
@@ -980,7 +984,7 @@ pub(crate) async fn live_uses(
     }
 }
 
-/// Steps 6-9. `charge` is `None` for requests that stop after step 7
+/// Steps 6-9 in one call: `admit_target_check`, then `admit_target_charge`. `charge` is `None` for requests that stop after step 7
 /// (`/mcp` `tools/list`).
 pub(crate) async fn admit_target(
     state: &GatewayState,
@@ -990,20 +994,44 @@ pub(crate) async fn admit_target(
     target: &Target,
     charge: Option<QuotaKind>,
 ) -> Result<(), Reason> {
-    admit_target_gated(state, claims, principal, channel, target, charge, None).await
+    admit_target_check(state, claims, principal, channel, target).await?;
+    admit_target_charge(state, claims, principal, channel, charge).await
 }
 
-/// `admit_target`, plus an approval gate: with `approval_gated_tool` (the qualified tool) set, an AUTHORIZED caller is
-/// refused `ApprovalRequired` (audited `workload_call`) before any budget or quota is consumed. A caller the policy
-/// denies gets the ordinary `NotPermitted` first.
-pub(crate) async fn admit_target_gated(
+/// The refusal of a tool its capability gates behind /approve (or a guard asked to hold): a workload has no human to ask (spec 4.7).
+/// Writes the `workload_call` approval audit row for `tool` (the qualified name); if the row cannot be written the refusal still stands.
+pub(crate) async fn refuse_approval_required(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    tool: &str,
+) -> Reason {
+    if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+        &state.pool,
+        principal.0,
+        tool,
+        "workload_call",
+        claims.turn_id.as_deref(),
+        &claims.via,
+        // D15: a gateway call has no model, so no rationale.
+        None,
+        run_of(claims),
+    )
+    .await
+    {
+        tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+    }
+    Reason::ApprovalRequired
+}
+
+/// The check phase, steps 6-7 (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1): declared, target known, `authorize` and the
+/// task-mode audit row. Spends nothing: no nested budget, no quota.
+pub(crate) async fn admit_target_check(
     state: &GatewayState,
     claims: &DelegationClaims,
     principal: PrincipalId,
     channel: &Option<ChannelInstanceId>,
     target: &Target,
-    charge: Option<QuotaKind>,
-    approval_gated_tool: Option<&str>,
 ) -> Result<(), Reason> {
     let resource = target.resource();
     let via = claims.via.clone();
@@ -1051,26 +1079,6 @@ pub(crate) async fn admit_target_gated(
         return Err(Reason::NotPermitted);
     }
 
-    // No human is present on this path (spec 4.7). If the audit row cannot be written the refusal still stands.
-    if let Some(tool) = approval_gated_tool {
-        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
-            &state.pool,
-            principal.0,
-            tool,
-            "workload_call",
-            claims.turn_id.as_deref(),
-            &via,
-            // D15: a gateway call has no model, so no rationale.
-            None,
-            run_of(claims),
-        )
-        .await
-        {
-            tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
-        }
-        return Err(Reason::ApprovalRequired);
-    }
-
     // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
     if claims.mode == DelegationMode::Task {
         if let Some(task_id) = task_id_of(claims) {
@@ -1089,11 +1097,20 @@ pub(crate) async fn admit_target_gated(
             }
         }
     }
+    Ok(())
+}
 
+/// The charge phase, steps 8-9: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
+/// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
+/// from step 7 means "authorized", not "served".
+pub(crate) async fn admit_target_charge(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    charge: Option<QuotaKind>,
+) -> Result<(), Reason> {
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
-    // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
-    // already consumed nested budget, and its `allow` audit row from step 7
-    // means "authorized", not "served".
     if claims.mode == DelegationMode::Turn && charge.is_some() {
         let turn_id = claims.turn_id.as_deref().unwrap_or_default();
         let max = state.config.max_nested_calls_per_turn;
