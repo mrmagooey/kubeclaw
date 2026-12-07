@@ -9792,85 +9792,6 @@
         ],
         "type": "object"
       },
-      "ToolOutputRule": {
-        "additionalProperties": false,
-        "properties": {
-          "action": {
-            "enum": [
-              "redact",
-              "withhold"
-            ],
-            "type": "string"
-          },
-          "created_at": {
-            "$ref": "#/components/schemas/Timestamp"
-          },
-          "enabled": {
-            "type": "boolean"
-          },
-          "label": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "matcher": {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "enum": [
-                  "literal",
-                  "regex"
-                ],
-                "type": "string"
-              },
-              "value": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "value"
-            ],
-            "type": "object"
-          },
-          "name": {
-            "type": "string"
-          },
-          "rich": {
-            "enum": [
-              "keep",
-              "drop"
-            ],
-            "type": "string"
-          },
-          "tools": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "updated_at": {
-            "$ref": "#/components/schemas/Timestamp"
-          }
-        },
-        "required": [
-          "name",
-          "matcher",
-          "action",
-          "tools",
-          "label",
-          "rich",
-          "enabled",
-          "created_at",
-          "updated_at"
-        ],
-        "type": "object"
-      },
       "ToolOutputRulePut": {
         "additionalProperties": false,
         "properties": {
@@ -35196,22 +35117,7 @@
             "$ref": "#/components/schemas/ActivityEvent"
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "run.ended": {
             "$ref": "#/components/schemas/ActivityEvent"
@@ -37167,22 +37073,7 @@
             ]
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "run.deleted": {
             "additionalProperties": false,
@@ -38082,22 +37973,7 @@
             "$ref": "#/components/schemas/Approval"
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "session_expired": {
             "additionalProperties": false,
@@ -39131,22 +39007,7 @@
             "$ref": "#/components/schemas/DelegatedActivityEvent"
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "run.ended": {
             "$ref": "#/components/schemas/DelegatedActivityEvent"
@@ -39611,22 +39472,7 @@
             "$ref": "#/components/schemas/DelegatedApproval"
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "session_expired": {
             "additionalProperties": false,
@@ -43390,22 +43236,7 @@
             ]
           },
           "reset": {
-            "additionalProperties": false,
-            "properties": {
-              "reason": {
-                "enum": [
-                  "lagged",
-                  "unknown_id",
-                  "expired",
-                  "restart"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "reason"
-            ],
-            "type": "object"
+            "$ref": "#/components/schemas/ResetPayload"
           },
           "run.deleted": {
             "additionalProperties": false,

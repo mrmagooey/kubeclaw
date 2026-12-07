@@ -1,6 +1,14 @@
 //! The value lists of the closed enumerations of the schemas, built from the code's own lists (`ALL` next to each enum, each tied to an
-//! exhaustive `match` by a unit test), so a new variant reaches the OpenAPI document by itself. What has no Rust enum behind it stays a
-//! literal at its schema; the list of those is in the cycle G notes of `docs/specs/2026-12-06-v2-api-consistency.md`.
+//! exhaustive `match` by a unit test), so a new variant reaches the OpenAPI document by itself.
+//!
+//! Enumerations that stay literals at their schema, because no Rust enum (or no list of all its values) stands behind them: the user
+//! `status` (a text column with a CHECK), the `subject_kind` of a role binding's `via` and of a binding, the audit `verdict` (`allow`/`deny`
+//! strings of `authz_audit`), the run `mode` (`foreground`/`background`, a text column), the run `kind` (`agent_run`/`tool_call`, a label of
+//! the view), a session `kind`, the approval `source.kind` and `reason.kind` (built inline where the approval is created), a turn
+//! `outcome` and its `status`, a tool event `source` and `result_source`, the `sees` list of a delegated access, a schedule `status`,
+//! a registry-surface `status` (`admitted`/`dropped`), the tool output rule `matcher.kind`, `action` and `rich` (validated as strings), a
+//! volume instance `scope` and `status`, and the queue `status` (`running`/`queued`). Each is a closed set in the handler that emits it; a
+//! traffic test fails on a value outside its schema.
 
 use crate::activity::access::Level;
 use crate::activity::event::{ConversationKind, EntryKind, RefusedBy};

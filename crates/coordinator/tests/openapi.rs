@@ -542,3 +542,40 @@ async fn the_document_route_serves_the_document_with_validators() {
     let r = get(Some("\"other\"")).await.unwrap();
     assert_eq!(r.status(), 200);
 }
+
+/// The generic codes are attached only where they can occur, so "the code is generic or listed by the route" is a real check.
+#[test]
+fn generic_codes_are_attached_only_where_they_can_occur() {
+    let has = |method: &str, path: &str, code: &str| {
+        let d = openapi::find(method, path).unwrap_or_else(|| panic!("{method} {path}"));
+        openapi::codes_for(d, openapi::is_public(d)).contains(&code)
+    };
+    // `invalid_id` needs an `:id` path parameter.
+    assert!(has("GET", "/v1/approvals/:id", "invalid_id"));
+    assert!(!has("GET", "/v1/approvals", "invalid_id"));
+    assert!(!has("GET", "/v1/session", "invalid_id"));
+    // Body codes only on body routes, `unexpected_body` only on bodiless non-GET routes, paging codes only on paged routes.
+    assert!(has("POST", "/v1/approvals/:id/decision", "invalid_json"));
+    assert!(!has("GET", "/v1/approvals", "invalid_json"));
+    assert!(!has("GET", "/v1/approvals", "unexpected_body"));
+    assert!(has("GET", "/v1/approvals", "invalid_limit"));
+    assert!(!has("GET", "/v1/approvals/:id", "invalid_cursor"));
+    assert!(has("GET", "/v1/approvals/:id", "unknown_parameter"));
+    assert!(!has("GET", "/v1/approvals/:id", "duplicate_parameter"));
+    assert!(has("GET", "/v1/approvals", "duplicate_parameter"));
+    assert!(!has("GET", "/v1/approvals", "missing_parameter"));
+    // Every body-less non-GET route may refuse a body.
+    for d in openapi::declared().iter().filter(|d| !d.probe) {
+        let codes = openapi::codes_for(d, openapi::is_public(d));
+        assert_eq!(
+            codes.contains(&"unexpected_body"),
+            (d.body.is_none() && d.method != "GET") || d.errors.contains(&"unexpected_body"),
+            "{} {}",
+            d.method,
+            d.path
+        );
+        let takes_id = d.path.split('/').any(|s| s == ":id");
+        let own = d.errors.contains(&"invalid_id") || d.query.iter().any(|p| p.name == "id");
+        assert_eq!(codes.contains(&"invalid_id"), takes_id || own, "{} {}", d.method, d.path);
+    }
+}
