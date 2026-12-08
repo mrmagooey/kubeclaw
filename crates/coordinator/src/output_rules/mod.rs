@@ -261,10 +261,15 @@ impl OutputRules {
         self.budget
     }
 
-    /// True when at least one enabled rule has `apply_to_nested` (the fail-closed handle counts): a cheap check that lets the nested
-    /// gateway pass skip all its work.
-    pub fn any_nested(&self) -> bool {
-        self.snap.read().unwrap_or_else(|p| p.into_inner()).rules.iter().any(|r| r.apply_to_nested)
+    /// True when some enabled rule has `apply_to_nested` AND applies to `tool` (a `*` rule and the fail-closed handle apply to every
+    /// tool): the nested gateway pass runs, and its leaf cap holds, only for such a tool.
+    pub fn any_nested_for(&self, tool: &str) -> bool {
+        self.snap
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .rules
+            .iter()
+            .any(|r| Scope::Nested.selects(r.apply_to_nested) && r.tools.applies(Some(tool)))
     }
 
     /// [`Self::apply_scoped`] under an explicit `budget` (a pass that shares one budget over several scans). A zero budget with an

@@ -7619,7 +7619,7 @@ async fn nested_result_at_the_leaf_cap_is_scanned() {
         is_error: false,
         structured_content: Some(json!({"l": vec!["x"; 4096]})),
     };
-    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, None).await;
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, Some(Duration::from_secs(10))).await;
     let (_, v) = call(&gw, &tok, "znest__echo").await;
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
 }
@@ -7635,4 +7635,22 @@ async fn without_a_flagged_rule_the_nested_pass_is_a_no_op() {
     let (_, v) = call(&gw, &tok, "znest__echo").await;
     assert_eq!(v["result"]["content"][0]["text"], "SECRET", "{v}");
     assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
+}
+
+#[tokio::test]
+async fn a_flagged_rule_for_another_tool_leaves_a_big_result_untouched() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "SECRET"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 5000]})),
+    };
+    let mut other = nested_rule("r", "redact", true);
+    other.tools = vec!["znest__other".into()];
+    let (gw, tok) = nested_world_with(vec![other], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "SECRET", "{v}");
+    assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 0);
 }

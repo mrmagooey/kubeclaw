@@ -6,7 +6,7 @@
 //!
 //! One scan budget per call (not per leaf): every scan gets what remains of the rules' budget, and none left is an overrun. At most
 //! [`MAX_NESTED_LEAVES`] string leaves are scanned; more withholds the result. Hit metrics count per scanned string (the content
-//! and each leaf that hit), while the audit writes one row per rule per call. With no `apply_to_nested` rule the pass is a no-op.
+//! and each leaf that hit), while the audit writes one row per rule per call. With no `apply_to_nested` rule applying to the tool the pass is a no-op (the leaf cap included).
 
 use std::collections::BTreeMap;
 
@@ -22,7 +22,7 @@ use crate::task::store_result::{record_pass, AuditSubject};
 pub(crate) const MAX_NESTED_LEAVES: usize = 4096;
 
 /// Filters `result` (`{content, isError, structuredContent?}`) for the caller. `qualified` is `<Y>__<raw>`, the tool name rules match.
-/// Returns at once, untouched, when no rule has `apply_to_nested`. Otherwise all scans of the call share ONE budget (the rules' scan
+/// Returns at once, untouched, when no rule with `apply_to_nested` applies to `qualified`. Otherwise all scans of the call share ONE budget (the rules' scan
 /// budget); writes the audit rows (subject `gateway:<via>`); returns the filtered result and the strongest outcome over all parts.
 pub(crate) async fn filter_nested(
     state: &GatewayState,
@@ -32,7 +32,7 @@ pub(crate) async fn filter_nested(
     mut result: Value,
 ) -> (Value, Filtered) {
     let rules = state.output_rules();
-    if !rules.any_nested() {
+    if !rules.any_nested_for(qualified) {
         return (result, Filtered::None);
     }
     let subject = AuditSubject {
@@ -178,9 +178,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn any_nested_follows_the_flag() {
-        assert!(OutputRules::withhold_all().any_nested());
-        assert!(!OutputRules::empty().any_nested());
+    async fn any_nested_for_follows_the_flag() {
+        assert!(OutputRules::withhold_all().any_nested_for("cap__tool"));
+        assert!(!OutputRules::empty().any_nested_for("cap__tool"));
     }
 
     #[test]

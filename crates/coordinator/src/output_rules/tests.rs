@@ -607,3 +607,14 @@ async fn model_scope_applies_flagged_and_unflagged_rules() {
     let b = plain(&rules, "alpha beta").await;
     assert_eq!(text(&b), "[redacted] [redacted]");
 }
+
+#[test]
+fn any_nested_for_needs_a_flagged_rule_applying_to_the_tool() {
+    let other = handle(vec![nested(rule("n", "literal", "x", "redact", &["cap__other"], None, "keep"))]);
+    assert!(other.any_nested_for("cap__other"));
+    assert!(!other.any_nested_for("cap__tool"));
+    let unflagged = handle(vec![rule("u", "literal", "x", "redact", &["cap__tool"], None, "keep")]);
+    assert!(!unflagged.any_nested_for("cap__tool"));
+    let star = handle(vec![nested(rule("s", "literal", "x", "redact", &["*"], None, "keep"))]);
+    assert!(star.any_nested_for("cap__tool"));
+}

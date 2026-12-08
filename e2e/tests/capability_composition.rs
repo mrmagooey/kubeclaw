@@ -2609,6 +2609,13 @@ fn put_echo_rule<'a>(
     Ok(guard)
 }
 
+/// Best-effort delete of both C6 rule names, so a rule a SIGKILLed run left behind cannot skew the test.
+fn clear_c6_rules(admin: &Admin) {
+    for name in ["c6-nested-withhold", "c6-nested-unflagged"] {
+        let _ = admin.cli(&["tool-output-rule", "delete", name]);
+    }
+}
+
 /// A call to `echo__structured_echo` whose structured result carries the literal the rules match.
 fn nested_secret_call(token: &str) -> Result<Value> {
     let (s, v) = mcp_post(
@@ -2627,6 +2634,7 @@ fn nested_withhold_rule_hides_a_callee_result_from_the_caller() -> Result<()> {
     summarise_ready()?;
     echo_ready()?;
     let admin = Admin::start("mcp-nested-withhold")?;
+    clear_c6_rules(&admin);
     let _restore = RestoreSummarise(&admin);
     let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-withhold")?;
     let _rule = put_echo_rule(&admin, "c6-nested-withhold", "withhold", Some(true))?;
@@ -2663,12 +2671,14 @@ fn nested_withhold_rule_hides_a_callee_result_from_the_caller() -> Result<()> {
     Ok(())
 }
 
-/// C6: a `withhold` rule without `apply_to_nested` never touches a nested result.
+/// C6: a `withhold` rule without `apply_to_nested` never touches a nested result; setting the flag on the same rule then does (so the
+/// earlier absence was the flag, not a rule that had not propagated).
 #[test]
-fn rule_without_the_flag_does_not() -> Result<()> {
+fn rule_without_the_flag_does_not_until_the_flag_is_set() -> Result<()> {
     summarise_ready()?;
     echo_ready()?;
     let admin = Admin::start("mcp-nested-unflagged")?;
+    clear_c6_rules(&admin);
     let _restore = RestoreSummarise(&admin);
     let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-unflagged")?;
     let _rule = put_echo_rule(&admin, "c6-nested-unflagged", "withhold", None)?;
@@ -2676,14 +2686,35 @@ fn rule_without_the_flag_does_not() -> Result<()> {
     let got: Value = serde_json::from_str(&got).with_context(|| format!("rule get: {got}"))?;
     assert_eq!(got["apply_to_nested"], false, "{got}");
 
-    // Give the rule time to reach every replica before asserting its absence.
+    // Give the rule time to reach every replica before asserting its absence, then probe repeatedly.
     std::thread::sleep(Duration::from_secs(8));
-    let v = nested_secret_call(&token)?;
-    assert_eq!(v["result"]["isError"], false, "{v}");
-    assert_eq!(
-        v["result"]["structuredContent"],
-        json!({"echo": "has nested-secret inside"}),
-        "an unflagged rule leaves the nested result alone: {v}"
+    for _ in 0..3 {
+        let v = nested_secret_call(&token)?;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        assert_eq!(
+            v["result"]["structuredContent"],
+            json!({"echo": "has nested-secret inside"}),
+            "an unflagged rule leaves the nested result alone: {v}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // The same rule, now flagged (an upsert; its guard above still deletes it): the nested result is withheld.
+    std::mem::forget(put_echo_rule(&admin, "c6-nested-unflagged", "withhold", Some(true))?);
+    let v = wait_until(
+        "the nested withhold after the flag is set",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok((v["result"]["isError"] == true).then_some(v))
+        },
+        || "the call stayed unfiltered".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "tool output withheld", "{v}");
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a withheld result keeps no structuredContent: {v}"
     );
     Ok(())
 }
