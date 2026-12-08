@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::activity::{ActivityConfig, ActivityHub, ActivityTurn, EntryInfo, EntryKind};
+use kubeclaw_coordinator::output_rules::OutputRules;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
@@ -71,6 +72,7 @@ struct W {
     ring: KeyRing,
     fake: Arc<FakeCapability>,
     hub: Arc<ActivityHub>,
+    rules: Arc<OutputRules>,
     /// Keeps the activity entry of turn `t1` open.
     _entry: ActivityTurn,
     user: Uuid,
@@ -79,7 +81,7 @@ struct W {
     _g: kubeclaw_test_support::Guard,
 }
 
-async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>) -> (std::net::SocketAddr, Arc<LiveTurns>) {
+async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>) -> (std::net::SocketAddr, Arc<LiveTurns>, Arc<OutputRules>) {
     let live = Arc::new(LiveTurns::default());
     let state = GatewayState::try_new(
         pool.clone(),
@@ -96,11 +98,13 @@ async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing,
         None => state,
     };
     state.set_activity(hub);
+    let rules = OutputRules::empty();
+    state.set_output_rules(rules.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (addr, live)
+    (addr, live, rules)
 }
 
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
@@ -197,12 +201,12 @@ async fn world_with_deadline(deadline: Option<Duration>, guards: &[GuardDef], fa
         detail_allowed: true,
         members_allowed: false,
     });
-    let (addr, live) = start_gateway(&pool, fake.clone(), &ring, hub.clone(), deadline).await;
+    let (addr, live, rules) = start_gateway(&pool, fake.clone(), &ring, hub.clone(), deadline).await;
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&claims(user, DelegationMode::Turn));
     let service_token = mint(&claims(svc, DelegationMode::Service));
-    W { addr, pool, ring, fake, hub, _entry: entry, user, turn_token, service_token, _g: g }
+    W { addr, pool, ring, fake, hub, rules, _entry: entry, user, turn_token, service_token, _g: g }
 }
 
 async fn call(w: &W, token: &str, name: &str, args: Value) -> (u16, Value) {
@@ -543,7 +547,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, deny()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -633,7 +637,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
         .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, ask()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -700,7 +704,7 @@ async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
         .with_delay(&ep("ga"), Duration::from_millis(600)),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -747,7 +751,7 @@ async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id()
         HashMap::from([("ping".to_string(), text("pong"))]),
     ));
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
@@ -1008,4 +1012,40 @@ async fn a_call_refused_before_the_charge_publishes_nothing() {
     let w = world(&[], base(), true).await;
     let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__missing", json!({}))).await;
     assert!(ev.is_empty(), "{ev:?}");
+}
+
+/// C6 task 2: `tool.finished.filtered` follows the nested output rules pass (none, redacted, withheld).
+#[tokio::test]
+async fn activity_filtered_reflects_the_nested_pass() {
+    use chrono::Utc;
+    use kubeclaw_store::tool_output_rule::{Matcher, ToolOutputRule};
+    let cap = FakeCapability::new(
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("echo".to_string(), text("a SECRET b"))]),
+    );
+    let w = world(&[], cap, true).await;
+    give_quota(&w).await;
+    let rule = |name: &str, action: &str, nested: bool| ToolOutputRule {
+        name: name.into(),
+        matcher: Matcher { kind: "literal".into(), value: "SECRET".into() },
+        action: action.into(),
+        tools: vec!["echo__echo".into()],
+        label: None,
+        rich: "keep".into(),
+        enabled: true,
+        apply_to_nested: nested,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let mut seen = Vec::new();
+    for (rows, want) in [
+        (vec![rule("r", "redact", false)], "none"),
+        (vec![rule("r", "redact", true)], "redacted"),
+        (vec![rule("r", "withhold", true)], "withheld"),
+    ] {
+        w.rules.install_rows(rows);
+        let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({}))).await;
+        seen.push((ev[1].1["filtered"].as_str().unwrap_or("?").to_string(), want));
+    }
+    assert!(seen.iter().all(|(got, want)| got == want), "{seen:?}");
 }

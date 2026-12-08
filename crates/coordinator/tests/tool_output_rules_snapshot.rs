@@ -17,6 +17,7 @@ fn new_rule(name: &str, value: &str, tools: &[&str]) -> NewRule {
         label: None,
         rich: "keep".into(),
         enabled: true,
+        apply_to_nested: false,
     }
 }
 

@@ -20,6 +20,7 @@ fn row(name: String, kind: &str, value: String) -> ToolOutputRule {
         label: Some("Key".into()),
         rich: "keep".into(),
         enabled: true,
+        apply_to_nested: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

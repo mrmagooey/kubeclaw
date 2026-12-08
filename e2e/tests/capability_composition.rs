@@ -2570,6 +2570,155 @@ fn nested_call_returns_structured_content_to_the_caller() -> Result<()> {
     Ok(())
 }
 
+/// Deletes a tool output rule on drop (pass or fail), so a failed test leaves no rule behind.
+struct OutputRuleGuard<'a>(&'a Admin, &'static str);
+
+impl Drop for OutputRuleGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.cli(&["tool-output-rule", "delete", self.1]) {
+            eprintln!("OutputRuleGuard: deleting rule {} failed: {e:#}", self.1);
+        }
+    }
+}
+
+/// PUTs a narrow rule (literal `nested-secret`, limited to the callee tool) and returns its cleanup guard. `apply_to_nested` is only
+/// sent when `Some`, so the omitted-field default is exercised too.
+fn put_echo_rule<'a>(
+    admin: &'a Admin,
+    name: &'static str,
+    action: &str,
+    apply_to_nested: Option<bool>,
+) -> Result<OutputRuleGuard<'a>> {
+    let mut body = json!({
+        "name": name,
+        "matcher": {"kind": "literal", "value": "nested-secret"},
+        "action": action,
+        "tools": ["echo__structured_echo"],
+    });
+    if let Some(flag) = apply_to_nested {
+        body["apply_to_nested"] = json!(flag);
+    }
+    let guard = OutputRuleGuard(admin, name);
+    let file = write_file(name, &body.to_string());
+    admin.cli(&[
+        "tool-output-rule",
+        "put",
+        "--file",
+        file.0.to_str().unwrap(),
+    ])?;
+    Ok(guard)
+}
+
+/// Best-effort delete of both C6 rule names, so a rule a SIGKILLed run left behind cannot skew the test.
+fn clear_c6_rules(admin: &Admin) {
+    for name in ["c6-nested-withhold", "c6-nested-unflagged"] {
+        let _ = admin.cli(&["tool-output-rule", "delete", name]);
+    }
+}
+
+/// A call to `echo__structured_echo` whose structured result carries the literal the rules match.
+fn nested_secret_call(token: &str) -> Result<Value> {
+    let (s, v) = mcp_post(
+        token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "has nested-secret inside"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    Ok(v)
+}
+
+/// C6: a `withhold` rule flagged `apply_to_nested` replaces a callee's nested result with the fixed withhold text, drops its
+/// `structuredContent`, and never names the rule. Control: an unmatched value still passes.
+#[test]
+fn nested_withhold_rule_hides_a_callee_result_from_the_caller() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-nested-withhold")?;
+    clear_c6_rules(&admin);
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-withhold")?;
+    let _rule = put_echo_rule(&admin, "c6-nested-withhold", "withhold", Some(true))?;
+
+    // A write reaches every replica within seconds: poll until the withhold shows.
+    let v = wait_until(
+        "the nested withhold",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok((v["result"]["isError"] == true).then_some(v))
+        },
+        || "the call stayed unfiltered".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "tool output withheld", "{v}");
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a withheld result keeps no structuredContent: {v}"
+    );
+    assert!(
+        !v.to_string().contains("nested-secret") && !v.to_string().contains("c6-nested-withhold"),
+        "neither the match nor the rule name reaches the caller: {v}"
+    );
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "plain"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"], json!({"echo": "plain"}), "{v}");
+    Ok(())
+}
+
+/// C6: a `withhold` rule without `apply_to_nested` never touches a nested result; setting the flag on the same rule then does (so the
+/// earlier absence was the flag, not a rule that had not propagated).
+#[test]
+fn rule_without_the_flag_does_not_until_the_flag_is_set() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-nested-unflagged")?;
+    clear_c6_rules(&admin);
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-unflagged")?;
+    let _rule = put_echo_rule(&admin, "c6-nested-unflagged", "withhold", None)?;
+    let got = admin.cli(&["tool-output-rule", "get", "c6-nested-unflagged"])?;
+    let got: Value = serde_json::from_str(&got).with_context(|| format!("rule get: {got}"))?;
+    assert_eq!(got["apply_to_nested"], false, "{got}");
+
+    // Give the rule time to reach every replica before asserting its absence, then probe repeatedly.
+    std::thread::sleep(Duration::from_secs(8));
+    for _ in 0..3 {
+        let v = nested_secret_call(&token)?;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        assert_eq!(
+            v["result"]["structuredContent"],
+            json!({"echo": "has nested-secret inside"}),
+            "an unflagged rule leaves the nested result alone: {v}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // The same rule, now flagged (an upsert; its guard above still deletes it): the nested result is withheld.
+    std::mem::forget(put_echo_rule(&admin, "c6-nested-unflagged", "withhold", Some(true))?);
+    let v = wait_until(
+        "the nested withhold after the flag is set",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok((v["result"]["isError"] == true).then_some(v))
+        },
+        || "the call stayed unfiltered".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "tool output withheld", "{v}");
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a withheld result keeps no structuredContent: {v}"
+    );
+    Ok(())
+}
+
 /// Restores capability-echo on drop (pass or fail) and waits until its health is `healthy` again, so later tests are unaffected.
 struct EchoScaledDown<'a>(&'a Admin);
 

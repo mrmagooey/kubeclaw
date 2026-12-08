@@ -591,6 +591,8 @@ struct CallPlan {
     cap: registry::CapabilityManifest,
     resource: String,
     arguments: Value,
+    /// The nested output rules' outcome for this call (set at step 13; the activity event reads it).
+    filtered: crate::output_rules::Filtered,
 }
 
 async fn tools_call(
@@ -633,7 +635,7 @@ async fn checked_call(
     headers: &HeaderMap,
     principal: PrincipalId,
     channel: &Option<kubeclaw_store::ChannelInstanceId>,
-    plan: CallPlan,
+    mut plan: CallPlan,
 ) -> Result<Value, Early> {
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
@@ -653,9 +655,9 @@ async fn checked_call(
     super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
     // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
     let activity = NestedActivity::started(state, claims, &plan);
-    let out = after_charge(state, claims, headers, principal, plan, &listed, &check).await;
+    let out = after_charge(state, claims, headers, principal, &mut plan, &listed, &check).await;
     if let Some(a) = activity {
-        a.finished(&out);
+        a.finished(&out, plan.filtered);
     }
     out
 }
@@ -742,7 +744,7 @@ async fn after_charge(
     claims: &DelegationClaims,
     headers: &HeaderMap,
     principal: PrincipalId,
-    mut plan: CallPlan,
+    plan: &mut CallPlan,
     listed: &ListedTool,
     check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<Value, Early> {
@@ -753,9 +755,9 @@ async fn after_charge(
     }
     // Step 9: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase), then the schema check
     // again after a rewrite (the same `check`, so the schema compiles once per call).
-    let guard_note = guard_phase(state, headers, claims, principal, &mut plan).await?;
+    let guard_note = guard_phase(state, headers, claims, principal, plan).await?;
     if guard_note.is_some() {
-        check_arguments(state, claims, principal, &plan, &listed.tool, check).await?;
+        check_arguments(state, claims, principal, plan, &listed.tool, check).await?;
     }
     // Step 11: the dial.
     dial_call(state, claims, headers, principal, plan, guard_note, listed).await
@@ -796,7 +798,7 @@ impl NestedActivity {
         Some(a)
     }
 
-    fn publish_finished(&mut self, ok: bool, code: Option<&str>, refused_by: Option<RefusedBy>, text: &str) {
+    fn publish_finished(&mut self, ok: bool, code: Option<&str>, refused_by: Option<RefusedBy>, text: &str, filtered: crate::output_rules::Filtered) {
         self.done = true;
         let body = EventBody::ToolFinished {
             call_id: self.call_id.clone(),
@@ -805,7 +807,7 @@ impl NestedActivity {
             ok,
             code: code.map(str::to_string),
             refused_by,
-            filtered: crate::output_rules::Filtered::None,
+            filtered,
             via: Some(self.via.clone()),
             detail: Some(ToolFinishedDetail::new(text)),
         };
@@ -813,7 +815,7 @@ impl NestedActivity {
     }
 
     /// One `tool.finished` for every exit after the charge.
-    fn finished(mut self, out: &Result<Value, Early>) {
+    fn finished(mut self, out: &Result<Value, Early>, filtered: crate::output_rules::Filtered) {
         let (ok, code, refused_by, text) = match out {
             Ok(v) if v["isError"] == true => (false, Some(CODE_CALLEE_ERROR), None, result_text(v)),
             Ok(v) => (true, None, None, result_text(v)),
@@ -825,7 +827,7 @@ impl NestedActivity {
                 (false, Some(r.code()), by, String::new())
             }
         };
-        self.publish_finished(ok, code, refused_by, &text);
+        self.publish_finished(ok, code, refused_by, &text, filtered);
     }
 }
 
@@ -833,7 +835,7 @@ impl NestedActivity {
 impl Drop for NestedActivity {
     fn drop(&mut self) {
         if !self.done {
-            self.publish_finished(false, Some(CODE_CANCELLED), None, "");
+            self.publish_finished(false, Some(CODE_CANCELLED), None, "", crate::output_rules::Filtered::None);
         }
     }
 }
@@ -888,7 +890,7 @@ async fn plan_call(
             return Err(refuse(state, principal, &claims.via, &resource, Reason::ToolNotAllowed, run).await);
         }
     }
-    Ok(CallPlan { name: name.to_string(), y: y.to_string(), raw: raw.to_string(), cap, resource, arguments })
+    Ok(CallPlan { name: name.to_string(), y: y.to_string(), raw: raw.to_string(), cap, resource, arguments, filtered: crate::output_rules::Filtered::None })
 }
 
 /// A name no DECLARED capability matches: a registered capability the caller did NOT declare is an audited `not_declared`; a name
@@ -1103,7 +1105,7 @@ async fn dial_call(
     claims: &DelegationClaims,
     headers: &HeaderMap,
     principal: PrincipalId,
-    mut plan: CallPlan,
+    plan: &mut CallPlan,
     guard_note: Option<String>,
     listed: &ListedTool,
 ) -> Result<Value, Early> {
@@ -1117,7 +1119,7 @@ async fn dial_call(
         }
     };
     let upstream = target.is_broker();
-    let (identity, delegation) = callee_credentials(state, claims, headers, principal, &plan, upstream).await?;
+    let (identity, delegation) = callee_credentials(state, claims, headers, principal, plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
     let epoch = state.health.epoch(y);
@@ -1137,7 +1139,7 @@ async fn dial_call(
     };
     // Step 11: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
     let Some(called) = dial_until_end(state, claims, dial).await else {
-        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CALL_CANCELLED).await);
+        return Err(tool_exit(state, claims, principal, plan, CODE_CANCELLED, TEXT_CALL_CANCELLED).await);
     };
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     Ok(match called {
@@ -1154,6 +1156,10 @@ async fn dial_call(
             if let Some(structured) = r.structured_content {
                 v["structuredContent"] = structured;
             }
+            // Step 13: the nested output rules, after the structured validation and before the caller sees anything.
+            let (filtered_v, filtered) = super::nested_rules::filter_nested(state, claims, principal, &plan.name, v).await;
+            v = filtered_v;
+            plan.filtered = filtered;
             if let Some(by) = &guard_note {
                 hooks::prepend_modified_note(&mut v, by);
             }

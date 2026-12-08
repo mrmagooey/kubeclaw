@@ -12,6 +12,7 @@ fn rule(name: &str) -> NewRule {
         label: None,
         rich: "keep".into(),
         enabled: true,
+        apply_to_nested: false,
     }
 }
 
@@ -163,4 +164,24 @@ async fn fingerprint_changes_on_update_delete_and_direct_edit() {
     assert_ne!(f5, f4);
     assert!(rules::delete(&pool, "a").await.unwrap());
     assert_eq!(rules::fingerprint(&pool).await.unwrap(), "");
+}
+
+#[tokio::test]
+async fn rule_apply_to_nested_round_trips_and_defaults_false() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let PutResult::Created(a) = rules::put(&pool, &rule("a")).await.unwrap() else { panic!("expected Created") };
+    assert!(!a.apply_to_nested, "a rule that does not say so is model-only");
+    let mut on = rule("a");
+    on.apply_to_nested = true;
+    let PutResult::Updated { rule: stored, changed } = rules::put(&pool, &on).await.unwrap() else { panic!("expected Updated") };
+    assert!(stored.apply_to_nested);
+    assert_eq!(changed, ["apply_to_nested"]);
+    assert!(rules::get(&pool, "a").await.unwrap().unwrap().apply_to_nested);
+    assert!(rules::list(&pool).await.unwrap()[0].apply_to_nested);
+    // A direct INSERT without the column takes the database default.
+    sqlx::query("INSERT INTO tool_output_rule (name, matcher_kind, matcher_value, action, tools) VALUES ('raw', 'literal', 'x', 'redact', '{*}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!rules::get(&pool, "raw").await.unwrap().unwrap().apply_to_nested);
 }

@@ -326,6 +326,7 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
             label: Some("Key".into()),
             rich: "keep".into(),
             enabled: true,
+            apply_to_nested: false,
         },
     )
     .await

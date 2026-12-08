@@ -458,6 +458,7 @@ fn tool_output_rule() -> Value {
         ("label", nullable(string())),
         ("rich", enum_of(&["keep", "drop"])),
         ("enabled", boolean()),
+        ("apply_to_nested", boolean()),
         ("created_at", ts()),
         ("updated_at", ts()),
     ])
