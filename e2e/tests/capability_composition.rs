@@ -2666,3 +2666,175 @@ fn gateway_metrics_count_nested_calls() -> Result<()> {
     );
     Ok(())
 }
+
+// ---------- C3: run and API-key scope on nested /mcp calls ----------
+
+const SCOPE_PROFILE: &str = "comp_scope_run";
+const OUTER_TOOL: &str = "summarise__summarise_via_echo";
+const RUN_SCOPE_ENV: &str = "KUBECLAW_GATEWAY_RUN_SCOPE";
+
+/// Removes the e2e profile (and its runs, which cascade from the conversation) even when the test fails.
+struct ScopeProfileGuard;
+
+impl Drop for ScopeProfileGuard {
+    fn drop(&mut self) {
+        if let Err(e) = psql_scalar(&format!(
+            "DELETE FROM agent_profile WHERE name = '{SCOPE_PROFILE}'"
+        )) {
+            eprintln!("capability_composition: could not delete profile {SCOPE_PROFILE}: {e:#}");
+        }
+    }
+}
+
+/// A turn whose model starts a subagent run of `SCOPE_PROFILE` (selecting `tools`); the run calls
+/// `summarise_via_echo`, which calls `echo` through `/mcp` inside the run's delegation. Returns the
+/// turn (its text carries the run's report) and the echo watch snapshotted before it.
+fn scoped_run_turn(
+    admin: &Admin,
+    tag: &str,
+    tools: &[&str],
+) -> Result<(Turn, EchoWatch, ScopeProfileGuard)> {
+    echo_ready()?;
+    let guard = ScopeProfileGuard;
+    let file = write_file(
+        &format!("scope-profile-{tag}"),
+        &json!({
+            "description": "e2e run-scope profile",
+            "system_prompt": "Complete the task you are given, then reply with a concise report.",
+            "tools": tools,
+            "modes": "both",
+        })
+        .to_string(),
+    );
+    let stored = admin.cli(&["agent-profile", "put", SCOPE_PROFILE, "--file", file.to_str().unwrap()])?;
+    let stored: Value = serde_json::from_str(&stored).context("agent-profile put output")?;
+    ensure!(stored["name"] == SCOPE_PROFILE, "stored profile: {stored}");
+    let watch = EchoWatch::start(None)?;
+    let task = format!(r#"CALL_TOOL:{OUTER_TOOL}:{}"#, json!({"text": "relay me"}));
+    let grants = [
+        "capability:summarise",
+        "capability:echo",
+        "llm:messages",
+        "tool:kubeclaw/run_agent",
+        &format!("agent:{SCOPE_PROFILE}"),
+    ];
+    let turn = drive_turn_with(
+        tag,
+        &grants,
+        &[("summarise", SUMMARISE_ENDPOINT, &[]), ("echo", ECHO_ENDPOINT, &[])],
+        &["--capability-uses", USES_ECHO],
+        &format!(
+            "CALL_TOOL:kubeclaw/run_agent:{}",
+            json!({"profile": SCOPE_PROFILE, "task": task})
+        ),
+    )?;
+    Ok((turn, watch, guard))
+}
+
+/// The run's profile selects the outer capability's tool only: the nested `echo` call is refused
+/// 403 `outside_run_scope` (audited, deny), the callee is never dialled, and the report shows it.
+/// Control: the same run with the nested capability selected is dialled (next test).
+#[test]
+fn narrowed_run_cannot_reach_a_nested_tool_outside_its_tools() -> Result<()> {
+    let admin = Admin::start("scope-n")?;
+    let (turn, watch, _g) = scoped_run_turn(&admin, "scope-narrow", &[OUTER_TOOL])?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("outside_run_scope"),
+        "the run's report must show the refusal: {:?}",
+        turn.text
+    );
+    assert!(!turn.text.contains("verified principal"), "{:?}", turn.text);
+    assert_eq!(
+        audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?,
+        1,
+        "exactly one outside_run_scope audit row"
+    );
+    assert!(audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1);
+    assert_eq!(watch.delta(&turn.principal)?, 0, "echo must not be dialled");
+    Ok(())
+}
+
+/// Same run, but the profile also selects the nested capability's tools: the call goes through.
+#[test]
+fn the_same_run_succeeds_when_the_profile_selects_the_nested_capability() -> Result<()> {
+    let admin = Admin::start("scope-w")?;
+    let (turn, watch, _g) =
+        scoped_run_turn(&admin, "scope-wide", &[OUTER_TOOL, "echo__*"])?;
+    assert!(
+        turn.text.contains("relay me")
+            && turn.text.contains(&format!("verified principal: {}", turn.principal)),
+        "{:?}",
+        turn.text
+    );
+    assert!(!turn.text.contains("outside_run_scope"), "{:?}", turn.text);
+    assert_eq!(audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?, 0);
+    assert!(watch.delta(&turn.principal)? >= 1, "echo handled the nested call");
+    // A `*` profile is not narrowed either.
+    let (star, star_watch, _g2) = scoped_run_turn(&admin, "scope-star", &["*"])?;
+    assert!(star.text.contains("relay me"), "{:?}", star.text);
+    assert!(star_watch.delta(&star.principal)? >= 1);
+    Ok(())
+}
+
+fn live_coordinator_env(name: &str) -> Result<String> {
+    kubectl(&[
+        "-n", NAMESPACE, "get", "deployment/coordinator", "-o",
+        &format!("jsonpath={{.spec.template.spec.containers[0].env[?(@.name==\"{name}\")].value}}"),
+    ])
+    .map(|s| s.trim().to_string())
+}
+
+/// Sets (`Some`) or removes (`None`) a coordinator env var and rolls the Deployment, only when it differs.
+fn set_coordinator_env(name: &str, value: Option<&str>) -> Result<()> {
+    let live = live_coordinator_env(name)?;
+    let arg = match value {
+        Some(v) if live != v => format!("{name}={v}"),
+        None if !live.is_empty() => format!("{name}-"),
+        _ => return Ok(()),
+    };
+    kubectl(&["-n", NAMESPACE, "set", "env", "deployment/coordinator", &arg])
+        .context("kubectl set env on the coordinator")?;
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")
+}
+
+/// Restores the coordinator's run-scope env as it was, pass or fail.
+struct RestoreRunScopeEnv {
+    prior: String,
+}
+
+impl Drop for RestoreRunScopeEnv {
+    fn drop(&mut self) {
+        let prior = (!self.prior.is_empty()).then_some(self.prior.as_str());
+        if let Err(e) = set_coordinator_env(RUN_SCOPE_ENV, prior) {
+            eprintln!("capability_composition: FAILED to restore {RUN_SCOPE_ENV}={:?}: {e:#}", self.prior);
+        }
+    }
+}
+
+/// `KUBECLAW_GATEWAY_RUN_SCOPE=audit`: the narrowed run's nested call goes through (echo dialled),
+/// with exactly one allow row `outside_run_scope_audit` and no refusal row.
+#[test]
+fn audit_mode_lets_the_nested_call_through() -> Result<()> {
+    let _ = ring();
+    let _restore = RestoreRunScopeEnv { prior: live_coordinator_env(RUN_SCOPE_ENV)? };
+    set_coordinator_env(RUN_SCOPE_ENV, Some("audit"))?;
+    let admin = Admin::start("scope-a")?;
+    let (turn, watch, _g) = scoped_run_turn(&admin, "scope-audit", &[OUTER_TOOL])?;
+    assert!(
+        turn.text.contains("relay me") && !turn.text.contains("outside_run_scope"),
+        "audit mode lets the call through: {:?}",
+        turn.text
+    );
+    assert!(watch.delta(&turn.principal)? >= 1, "echo handled the nested call");
+    assert_eq!(
+        audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope_audit")?,
+        1
+    );
+    assert_eq!(audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?, 0);
+    let verdict = psql_scalar(&format!(
+        "SELECT verdict FROM authz_audit WHERE id > {} AND principal = '{}' AND reason = 'outside_run_scope_audit'",
+        turn.audit_after_id, turn.principal
+    ))?;
+    assert_eq!(verdict, "allow");
+    Ok(())
+}
