@@ -2852,3 +2852,111 @@ fn audit_mode_lets_the_nested_call_through() -> Result<()> {
     assert_eq!(verdict, "allow");
     Ok(())
 }
+
+// ---------- C4: gateway permit pools ----------
+
+const PER_CALLER_MCP_ENV: &str = "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP";
+
+/// Restores the coordinator's per-caller `mcp` cap as it was, pass or fail.
+struct RestorePerCallerMcpCap {
+    prior: String,
+}
+
+impl Drop for RestorePerCallerMcpCap {
+    fn drop(&mut self) {
+        let prior = (!self.prior.is_empty()).then_some(self.prior.as_str());
+        if let Err(e) = set_coordinator_env(PER_CALLER_MCP_ENV, prior) {
+            eprintln!("capability_composition: FAILED to restore {PER_CALLER_MCP_ENV}={:?}: {e:#}", self.prior);
+        }
+    }
+}
+
+/// Choice: the cap is set to 1 on the coordinator for the duration of this test only (the same
+/// flip-and-restore as the run-scope audit test; the rest of the suite never runs concurrently
+/// with it, `--test-threads=1`). One `via` (`capability:summarise`) holds its single `mcp`
+/// permit with a long `echo__sleep`; a second `/mcp` call by the same `via` is refused 429
+/// `concurrency_cap` and echo is not dialled for it. A different `via` is not
+/// refused for the cap, and the same `via` still gets an LLM answer (separate pool). Once the
+/// slow call ends the `via` is admitted again.
+#[test]
+fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let live = live_coordinator_env(PER_CALLER_MCP_ENV)?;
+    ensure!(
+        live.is_empty() || live == "8",
+        "{PER_CALLER_MCP_ENV}={live:?} on the coordinator: restore it (unset or 8) before running this test"
+    );
+    let _restore = RestorePerCallerMcpCap { prior: live };
+    set_coordinator_env(PER_CALLER_MCP_ENV, Some("1"))?;
+    let admin = Admin::start("mcp-cap")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let _ = admin.service_token("mint", "mcp-cap")?;
+    let svc = principal_uuid("svc:summarise")?;
+    let epoch: i32 = psql_scalar("SELECT token_epoch FROM \"user\" WHERE username = 'svc:summarise'")?.parse()?;
+    let token_via = |via: &str| -> Result<String> {
+        ring().mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                sub: svc.clone(),
+                via: via.into(),
+                mode: kubeclaw_broker::DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth: 1,
+                epoch: Some(epoch),
+                task_id: None,
+                agent_run: None,
+            },
+            Duration::from_secs(300),
+        )
+    };
+    let token = token_via("capability:summarise")?;
+    let sleep_call = |t: String, ms: u64| {
+        std::thread::spawn(move || {
+            mcp_post(&t, "tools/call", json!({"name": "echo__sleep", "arguments": {"ms": ms}}))
+        })
+    };
+    let slow = sleep_call(token.clone(), 8000);
+    std::thread::sleep(Duration::from_secs(2));
+
+    // Second call by the same via while the first holds the only permit.
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{}/kubeclaw-gateway/mcp", pf.local_port))
+        .header("x-kubeclaw-delegation", &token)
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo__echo","arguments":{"text":"over the cap"}}}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("second /mcp call")?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().unwrap_or(Value::Null);
+    assert_eq!(status, 429, "the via's second concurrent call is refused: {body}");
+    assert!(body.to_string().contains("concurrency_cap"), "{body}");
+    // No Retry-After assertion: `Reason::ConcurrencyCap` carries none today (error.rs sets it only
+    // for quota/rate/output_busy refusals), so the cap's 429 is `concurrency_cap` alone.
+
+    // Another via is not refused for the cap (it is refused for authorisation: it declares no uses).
+    let (s_other, v_other) = mcp_post(
+        &token_via("capability:echo")?,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "other caller"}}),
+    )?;
+    assert_ne!(s_other, 429, "a different via has its own sub-cap: {v_other}");
+
+    // The same via still gets an LLM answer: llm is a separate pool.
+    let (s_llm, v_llm) = gateway_post(&token)?;
+    assert_eq!(s_llm, 200, "llm pool unaffected by the mcp sub-cap: {v_llm}");
+
+    // The slow call finishes, then the via is admitted again.
+    let (s_slow, v_slow) = slow.join().map_err(|_| anyhow::anyhow!("slow call thread panicked"))??;
+    assert_eq!(s_slow, 200, "{v_slow}");
+    let (s_again, v_again) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "after release"}}),
+    )?;
+    assert_eq!(s_again, 200, "the permit was released: {v_again}");
+    Ok(())
+}
