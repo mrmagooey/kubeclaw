@@ -696,12 +696,15 @@ async fn tools_call_steps(
     out
 }
 
-/// C8: a service-mode or task-mode call from a capability that declares an `on_tool_call` hook (any scope, granted guards included)
+/// C8: a service-mode call, or a task-mode call on a task delegation fetched with the capability's own service token, from a capability that declares an `on_tool_call` hook (any scope, granted guards included)
 /// must carry the `guard_hops` claim, which only a delegation minted for a guard's hook call (or derived from one) has. Without it the
 /// call is the guard's OWN service token (or a task delegation fetched with it), which would reset the hop count and let a guard chain
 /// run unbounded: refused 403 `guard_hops_required`. Turn mode is not gated; it needs a live user turn. Applies only with the switch on.
 async fn guard_hops_gate(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId) -> Result<(), Reason> {
-    if claims.mode == DelegationMode::Turn || !state.service_guards || claims.guard_hops.is_some() {
+    // Task mode is gated only in the shape `POST /v1/tasks/:id/delegation` mints from a capability's own token (depth 1, `capability:` via);
+    // a job-derived chain (a child of a tool Job's delegation, depth 2) is not that and carries no hops legitimately.
+    let own_task = claims.mode == DelegationMode::Task && claims.depth == 1 && claims.via.starts_with("capability:");
+    if !(claims.mode == DelegationMode::Service || own_task) || !state.service_guards || claims.guard_hops.is_some() {
         return Ok(());
     }
     let run = run_of(claims);
