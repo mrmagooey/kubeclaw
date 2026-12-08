@@ -46,6 +46,7 @@ fn rule(name: &str, kind: &str, value: &str, action: &str, tools: &[&str], label
         label: label.map(str::to_string),
         rich: rich.to_string(),
         enabled: true,
+        apply_to_nested: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

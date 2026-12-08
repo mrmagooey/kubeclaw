@@ -210,6 +210,7 @@ fn new_rule(name: &str, pattern: &str) -> NewRule {
         label: None,
         rich: "keep".into(),
         enabled: true,
+        apply_to_nested: false,
     }
 }
 
@@ -450,4 +451,36 @@ async fn matcher_value_is_returned_to_a_reader() {
     assert_eq!(one["matcher"], json!({"kind": "literal", "value": "hunter2"}));
     let list: Value = f.get(&reader, "").await.json().await.unwrap();
     assert_eq!(list["items"][0]["matcher"]["value"], "hunter2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_and_get_carry_apply_to_nested() {
+    let f = Fixture::new().await;
+    let (admin, _) = f.admin().await;
+    let absent = f.put(&admin, "r1", &rule("r1")).await;
+    assert_eq!(absent.status(), 201);
+    let body: Value = absent.json().await.unwrap();
+    assert_eq!(body["apply_to_nested"], false, "{body}");
+    let on = f.put(&admin, "r1", &with("r1", json!({"apply_to_nested": true}))).await;
+    assert_eq!(on.status(), 200);
+    let body: Value = on.json().await.unwrap();
+    assert_eq!(body["apply_to_nested"], true, "{body}");
+    let got: Value = f.get(&admin, "/r1").await.json().await.unwrap();
+    assert_eq!(got["apply_to_nested"], true, "{got}");
+    let listed: Value = f.get(&admin, "").await.json().await.unwrap();
+    assert_eq!(listed["items"][0]["apply_to_nested"], true, "{listed}");
+    // A replace that omits the field resets it to false.
+    assert_eq!(f.put(&admin, "r1", &rule("r1")).await.status(), 200);
+    let got: Value = f.get(&admin, "/r1").await.json().await.unwrap();
+    assert_eq!(got["apply_to_nested"], false, "{got}");
+    let (field, message) = field_error(f.put(&admin, "r1", &with("r1", json!({"apply_to_nested": "yes"}))).await).await;
+    assert_eq!((field.as_str(), message.as_str()), ("apply_to_nested", "must be a boolean"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_field_still_rejected() {
+    let f = Fixture::new().await;
+    let (admin, _) = f.admin().await;
+    let (field, message) = field_error(f.put(&admin, "r1", &with("r1", json!({"apply_to_nesting": true}))).await).await;
+    assert_eq!((field.as_str(), message.as_str()), ("apply_to_nesting", "unknown field"));
 }

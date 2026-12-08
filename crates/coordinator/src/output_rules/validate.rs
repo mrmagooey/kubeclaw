@@ -66,7 +66,7 @@ pub fn validate(path_name: &str, body: &Value) -> Result<ValidRule, FieldError> 
     let Value::Object(obj) = body else {
         return Err(FieldError::new("body", "must be a JSON object"));
     };
-    only_keys(obj, &["name", "matcher", "action", "tools", "label", "rich", "enabled"], "")?;
+    only_keys(obj, &["name", "matcher", "action", "tools", "label", "rich", "enabled", "apply_to_nested"], "")?;
 
     let name = string_field(obj, "name", "name")?;
     if !valid_name(name) {
@@ -124,6 +124,12 @@ pub fn validate(path_name: &str, body: &Value) -> Result<ValidRule, FieldError> 
         Some(_) => return Err(FieldError::new("enabled", "must be a boolean")),
     };
 
+    let apply_to_nested = match obj.get("apply_to_nested") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(FieldError::new("apply_to_nested", "must be a boolean")),
+    };
+
     Ok(ValidRule(NewRule {
         name: name.to_string(),
         matcher: Matcher { kind: kind.to_string(), value: value.to_string() },
@@ -132,6 +138,7 @@ pub fn validate(path_name: &str, body: &Value) -> Result<ValidRule, FieldError> 
         label,
         rich: rich.to_string(),
         enabled,
+        apply_to_nested,
     }))
 }
 
@@ -365,6 +372,7 @@ mod tests {
             label: None,
             rich: "keep".into(),
             enabled: true,
+            apply_to_nested: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

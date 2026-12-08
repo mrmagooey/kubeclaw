@@ -3062,3 +3062,32 @@ async fn session_show_password_change_audit_mine_and_own_keys_work_through_the_c
     assert!(mine.status_ok, "{}", mine.stderr);
     assert!(mine.stdout.contains("changed own password"), "{}", mine.stdout);
 }
+
+/// `tool-output-rule put --apply-to-nested` sets the field over the file's own value; without the flag the file's value stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_output_rule_cli_apply_to_nested_flag() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tool_output_rules").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "admin", "--password", "admin password 123"], None);
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+    let file = std::env::temp_dir().join(format!("kubeclaw-admin-cli-rule-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &file,
+        serde_json::json!({"name": "nest", "matcher": {"kind": "literal", "value": "hunter2"}, "action": "redact", "tools": ["*"]}).to_string(),
+    )
+    .unwrap();
+    let f = file.to_str().unwrap();
+    let put = run_cli(&["--url", &url, "tool-output-rule", "put", "--file", f, "--token", &token], None);
+    assert!(put.status_ok, "{}", put.stderr);
+    let get = run_cli(&["--url", &url, "tool-output-rule", "get", "nest", "--token", &token], None);
+    assert!(get.stdout.contains("\"apply_to_nested\": false"), "{}", get.stdout);
+    let put = run_cli(&["--url", &url, "tool-output-rule", "put", "--file", f, "--apply-to-nested", "--token", &token], None);
+    assert!(put.status_ok, "{}", put.stderr);
+    let get = run_cli(&["--url", &url, "tool-output-rule", "get", "nest", "--token", &token], None);
+    assert!(get.stdout.contains("\"apply_to_nested\": true"), "{}", get.stdout);
+    let _ = std::fs::remove_file(file);
+}

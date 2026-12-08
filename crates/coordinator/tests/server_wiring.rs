@@ -301,6 +301,7 @@ async fn row4_a_stored_rule_is_loaded_before_wiring_and_shared_by_all_three_cons
             label: Some("Key".into()),
             rich: "keep".into(),
             enabled: true,
+            apply_to_nested: false,
         },
     )
     .await

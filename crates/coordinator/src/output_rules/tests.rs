@@ -17,6 +17,7 @@ fn rule(name: &str, kind: &str, value: &str, action: &str, tools: &[&str], label
         label: label.map(str::to_string),
         rich: rich.to_string(),
         enabled: true,
+        apply_to_nested: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -575,4 +576,34 @@ async fn text_resource_uri_is_scanned() {
     let rules = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
     let a = rules.apply(mcp(json!([res])), Shape::McpResult, Some("t")).await;
     assert_eq!(a.filtered, Filtered::Withheld);
+}
+
+fn nested(mut r: ToolOutputRule) -> ToolOutputRule {
+    r.apply_to_nested = true;
+    r
+}
+
+#[tokio::test]
+async fn nested_scope_ignores_rules_without_the_flag() {
+    let rules = handle(vec![lit("plain-rule", "alpha", None), nested(lit("nested-rule", "beta", None))]);
+    let value = || Value::String("alpha beta".to_string());
+    let a = rules.apply_scoped(value(), Shape::Plain, Some("t"), Scope::Nested).await;
+    assert_eq!(text(&a), "alpha [redacted]");
+    assert_eq!(a.hits.len(), 1);
+    // No flagged rule applies to the tool: no scan at all.
+    let only_plain = handle(vec![lit("plain-rule", "alpha", None)]);
+    let b = only_plain.apply_scoped(value(), Shape::Plain, Some("t"), Scope::Nested).await;
+    assert_eq!((text(&b), b.filtered), ("alpha beta", Filtered::None));
+    assert_eq!(only_plain.scan_counts(), (0, 0, 0));
+    assert!(only_plain.rule_hits().is_empty());
+}
+
+#[tokio::test]
+async fn model_scope_applies_flagged_and_unflagged_rules() {
+    let rules = handle(vec![lit("plain-rule", "alpha", None), nested(lit("nested-rule", "beta", None))]);
+    let a = rules.apply_scoped(Value::String("alpha beta".to_string()), Shape::Plain, Some("t"), Scope::Model).await;
+    assert_eq!(text(&a), "[redacted] [redacted]");
+    // `apply` is the model scope.
+    let b = plain(&rules, "alpha beta").await;
+    assert_eq!(text(&b), "[redacted] [redacted]");
 }

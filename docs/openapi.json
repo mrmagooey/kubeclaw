@@ -9845,6 +9845,9 @@
             ],
             "type": "string"
           },
+          "apply_to_nested": {
+            "type": "boolean"
+          },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
           },
@@ -9915,6 +9918,7 @@
           "label",
           "rich",
           "enabled",
+          "apply_to_nested",
           "created_at",
           "updated_at",
           "warnings"
@@ -9930,6 +9934,9 @@
               "withhold"
             ],
             "type": "string"
+          },
+          "apply_to_nested": {
+            "type": "boolean"
           },
           "created_at": {
             "$ref": "#/components/schemas/Timestamp"
@@ -9998,6 +10005,7 @@
           "label",
           "rich",
           "enabled",
+          "apply_to_nested",
           "created_at",
           "updated_at",
           "hits"
@@ -28177,6 +28185,9 @@
                       "withhold"
                     ],
                     "type": "string"
+                  },
+                  "apply_to_nested": {
+                    "type": "boolean"
                   },
                   "enabled": {
                     "type": "boolean"

@@ -431,6 +431,10 @@ struct ToolOutputRulePutArgs {
     /// Path to the rule JSON file.
     #[arg(long)]
     file: std::path::PathBuf,
+    /// Also apply the rule to nested results (a capability's forwarded /mcp result at the workload gateway); sets
+    /// "apply_to_nested": true over the file's own value.
+    #[arg(long)]
+    apply_to_nested: bool,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -3371,6 +3375,17 @@ fn volume_error_message(status: reqwest::StatusCode, body: &str, name: Option<&s
     registry_error_message(status, body)
 }
 
+/// Reads a rule file; `--apply-to-nested` sets the field over the file's own value (a non-object body is left for the server to refuse).
+fn read_tool_output_rule_file(file: &std::path::Path, apply_to_nested: bool) -> anyhow::Result<serde_json::Value> {
+    let raw = std::fs::read_to_string(file).with_context(|| format!("reading tool output rule file {}", file.display()))?;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("{} was not valid JSON", file.display()))?;
+    if let (true, Some(obj)) = (apply_to_nested, body.as_object_mut()) {
+        obj.insert("apply_to_nested".to_string(), serde_json::Value::Bool(true));
+    }
+    Ok(body)
+}
+
 /// Tool output rule errors: 400 and 409 show the server's `field` and `message`; a 404 names the rule.
 fn tool_output_rule_error_message(status: reqwest::StatusCode, body: &str, name: Option<&str>) -> String {
     let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
@@ -4253,11 +4268,8 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::ToolOutputRule(ToolOutputRuleArgs { action }) => match action {
-            ToolOutputRuleAction::Put(ToolOutputRulePutArgs { file, token: TokenArg { token } }) => {
-                let raw = std::fs::read_to_string(&file)
-                    .with_context(|| format!("reading tool output rule file {}", file.display()))?;
-                let body: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+            ToolOutputRuleAction::Put(ToolOutputRulePutArgs { file, apply_to_nested, token: TokenArg { token } }) => {
+                let body = read_tool_output_rule_file(&file, apply_to_nested)?;
                 let name = body["name"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("tool output rule file has no string \"name\" field"))?
