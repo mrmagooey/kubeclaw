@@ -1150,7 +1150,10 @@ async fn without_a_reviewer_the_route_is_a_404_operation_not_configured() {
 async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
     let w = world_with(Some(FakeTokenReviewer::trusting()), |s| {
         s.with_body_read_timeout(Duration::from_millis(1500))
-            .with_max_in_flight(1)
+            .with_max_pre_auth(1)
+            .with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(
+                1,
+            ))
     })
     .await;
     let stalled = || {
@@ -1176,7 +1179,7 @@ async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
         }
     });
     let start = std::time::Instant::now();
-    while w.state.permits_available() != 0 {
+    while w.state.pre_auth_available() != 0 {
         assert!(
             start.elapsed() < HANG,
             "the first request never took its permit"

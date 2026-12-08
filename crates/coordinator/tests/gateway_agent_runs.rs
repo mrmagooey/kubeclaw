@@ -120,6 +120,8 @@ async fn world(o: Opts) -> W {
     let live = Arc::new(LiveTurns::default());
     let config = GatewayConfig {
         run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         allowed_models: vec!["m".into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: o.max_nested,
@@ -139,7 +141,7 @@ async fn world(o: Opts) -> W {
     )
     .expect("gateway state");
     if let Some(n) = o.max_in_flight {
-        state = state.with_max_in_flight(n);
+        state = state.with_max_pre_auth(n).with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n));
     }
     if let Some(d) = o.body_read_timeout {
         state = state.with_body_read_timeout(d);
@@ -664,6 +666,44 @@ async fn permit_pool_and_sub_cap() {
     }
     let (status, v) = w.post(&token("echo"), &go()).await;
     assert_eq!(status, 200, "the permits were released: {v}");
+}
+
+/// C4: `/v1/agent-runs` keeps its own pool. With the pre-auth pool and every route pool at ONE permit, and that one pre-auth permit
+/// held by a stalled request on another route, four run requests of one capability are still admitted (their own pool of 8 and 4 per
+/// capability), while the other route is refused.
+#[tokio::test]
+async fn agent_runs_keep_their_own_pool() {
+    let hold = Arc::new(Hold { entered: AtomicUsize::new(0), release: tokio::sync::Notify::new(), open: false.into() });
+    let w = Arc::new(world(Opts { launcher: Some(hold.clone()), max_in_flight: Some(1), ..Opts::default() }).await);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    let stalled = tokio::spawn({
+        let url = format!("http://{}/v1/messages", w.addr);
+        async move { reqwest::Client::new().post(url).body(reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))).send().await }
+    });
+    tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = reqwest::Client::new().post(format!("http://{}/v1/messages", w.addr)).body("{}").send().await.unwrap();
+    assert_eq!(refused.status().as_u16(), 429, "positive control: the shared pre-auth pool is full");
+    let token = w.token(&w.claims(VIA));
+    let mut held = vec![];
+    for _ in 0..4 {
+        let (w, t) = (w.clone(), token.clone());
+        held.push(tokio::spawn(async move { w.post(&t, &go()).await }));
+    }
+    for _ in 0..500 {
+        if hold.entered.load(Ordering::SeqCst) == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(hold.entered.load(Ordering::SeqCst), 4, "all four run requests reached the launcher despite the full gateway pools");
+    hold.open.store(true, Ordering::SeqCst);
+    hold.release.notify_waiters();
+    for h in held {
+        assert_eq!(h.await.unwrap().0, 200);
+    }
+    drop(tx);
+    let _ = stalled.await;
 }
 
 /// A launcher that answers a scripted outcome and records what it was given.

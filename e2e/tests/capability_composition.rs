@@ -2660,10 +2660,10 @@ fn gateway_metrics_count_nested_calls() -> Result<()> {
         requests,
         "kubeclaw_gateway_requests_total{{route=\"mcp\",outcome=\"ok\"}} is exported: {body}"
     );
-    assert!(
-        metric_sample(&body, r#"kubeclaw_gateway_in_flight{pool="all"}"#).is_some(),
-        "kubeclaw_gateway_in_flight{{pool=\"all\"}} is exported: {body}"
-    );
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        let series = format!(r#"kubeclaw_gateway_in_flight{{pool="{pool}"}}"#);
+        assert!(metric_sample(&body, &series).is_some(), "{series} is exported: {body}");
+    }
     Ok(())
 }
 

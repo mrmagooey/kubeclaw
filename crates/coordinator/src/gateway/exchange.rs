@@ -9,6 +9,7 @@
 
 use super::credentials::{effective_with_services, plan_with_services, success_reason, Effective};
 use super::error::Reason;
+use super::permits::Pool;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
@@ -876,9 +877,8 @@ async fn run(
     let Some(reviewer) = ex.reviewer.clone() else {
         return Err(Reason::OperationNotConfigured);
     };
-    // 1. The shared in-flight permit, held across the body read (the read has its own deadline).
-    let _permit = state.take_permit()?;
-    // 2-3. Capped body, strict shape.
+    // 1-3. The pre-auth permit, held across the capped body read (its own deadline); strict shape.
+    let pre_auth = state.take_pre_auth()?;
     let bytes = read_capped_body_with(state, headers, body, EXCHANGE_BODY_CAP_BYTES).await?;
     let token = parse_exchange_body(&bytes)?;
     // 4. Pre-check: no apiserver call.
@@ -906,6 +906,7 @@ async fn run(
         return Err(Reason::InvalidWorkloadToken);
     };
     let resource = format!("service-token:{}", first.capability);
+    let _route = state.promote(pre_auth, Pool::Other, &resource)?; // keyed by the declaring capability
     let t = (ex.clock)();
     let hash = token_key(&token);
     // Peeked once: a cache hit is exempt from the failure gate.

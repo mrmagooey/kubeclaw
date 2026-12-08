@@ -5,6 +5,7 @@
 //! with a FRESH identity token and, iff the callee declares `uses`, a CHILD delegation
 //! at depth + 1 whose lifetime is exactly the parent's remaining lifetime.
 use super::error::Reason;
+use super::permits::Pool;
 use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, run_of, task_id_of, GatewayState,
@@ -179,7 +180,7 @@ async fn run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Reason> {
-    let _permit = state.take_permit()?;
+    let pre_auth = state.take_pre_auth()?;
     let bytes = read_capped_body(state, &headers, body).await?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
@@ -187,6 +188,9 @@ async fn run(
             "gateway /mcp request refused before a verified principal"
         );
     })?;
+    // `take_route` moves a depth-2+ call to the nested pool. The permit lives to the end of this function (the whole request).
+    let _permit = state.take_route(Pool::Mcp, &claims)?;
+    drop(pre_auth);
     let req = parse_request(&bytes)?;
     // The flag is raised BEFORE the timed-out handler future is dropped, so a `CallMetric` dropped mid-call can tell the deadline
     // (`gateway_timeout`) from a plain drop such as a client disconnect (`client_closed`).

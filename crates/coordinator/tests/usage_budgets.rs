@@ -949,6 +949,8 @@ struct Gw {
 fn gw_cfg() -> GatewayConfig {
     GatewayConfig {
         run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,

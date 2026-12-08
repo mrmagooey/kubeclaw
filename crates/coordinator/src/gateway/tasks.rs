@@ -12,6 +12,7 @@
 //! `Reason`s in the Anthropic shape (spec R1).
 
 use super::error::Reason;
+use super::permits::Pool;
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
 use super::{admit_session, authenticate, internal, refuse, GatewayState, BODY_CAP_BYTES};
 use crate::turn::rich;
@@ -299,8 +300,8 @@ async fn complete_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    // 1. The shared in-flight permit (cheap: no body is read while it is held without authentication).
-    let _permit = state.take_permit()?;
+    // 1. The pre-auth permit (cheap: no body is read while it is held without authentication).
+    let pre_auth = state.take_pre_auth()?;
     // 2. Authentication (header-only crypto) and the path value, BEFORE the scarce completion permit and the
     // 24 MiB body read: an unauthenticated peer must never hold a completion permit or force a body read.
     let claims = authenticate(state, &headers).inspect_err(|r| {
@@ -309,6 +310,8 @@ async fn complete_run(
             "gateway task completion refused before a verified principal"
         );
     })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
     check_id(external_id)?;
     // Kind and `via` (cheap, audited): still before the scarce completion permit and the body read.
     let identity = check_kind_and_via(state, &claims).await?;
@@ -412,13 +415,15 @@ async fn progress_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    let _permit = state.take_permit()?;
+    let pre_auth = state.take_pre_auth()?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
             "gateway task progress refused before a verified principal"
         );
     })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
     check_id(external_id)?;
     let identity = check_kind_and_via(state, &claims).await?;
     let bytes = read_capped_body_with(state, &headers, body, PROGRESS_BODY_CAP_BYTES).await?;
@@ -465,13 +470,15 @@ async fn delegation_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Refusal> {
-    let _permit = state.take_permit()?;
+    let pre_auth = state.take_pre_auth()?;
     let claims = authenticate(state, &headers).inspect_err(|r| {
         tracing::warn!(
             reason = r.code(),
             "gateway task delegation refused before a verified principal"
         );
     })?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
     check_id(external_id)?;
     let identity = check_kind_and_via(state, &claims).await?;
     // The body is read (slowloris deadline, normal cap) and ignored, only for an authenticated caller.

@@ -274,6 +274,8 @@ mod tests {
     fn cfg() -> GatewayConfig {
         GatewayConfig {
             run_scope: Default::default(),
+            max_pre_auth: crate::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+            pools: crate::gateway::permits::PoolConfig::default(),
             allowed_models: vec!["m".into()],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 32,

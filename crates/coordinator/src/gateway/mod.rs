@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod messages;
 pub mod operation;
+pub mod permits;
 pub mod scope;
 pub mod task_self;
 pub mod tasks;
@@ -40,15 +41,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
-/// The shared in-flight permit plus its gauge guard (`GatewayState::take_permit`); both release on drop.
-#[derive(Debug)]
-pub(crate) struct GatewayPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    _gauge: metrics::InFlightGuard,
-}
-
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_IN_FLIGHT: usize = 64;
 /// Pre-auth body read deadline: the in-flight permit is held while the body
 /// is read, so a stalled client must not pin it (slowloris). Deliberately NOT
 /// a whole-request timeout, which would kill SSE streams.
@@ -265,6 +258,10 @@ pub struct GatewayConfig {
     /// `KUBECLAW_GATEWAY_RUN_SCOPE` (C3): `enforce` (default) or `audit`. Whether a nested `/mcp` call from an agent run is held to
     /// the run's `effective_tools` and its API key's `tool_scope`.
     pub run_scope: scope::ScopeMode,
+    /// `KUBECLAW_GATEWAY_MAX_PRE_AUTH` (C4): the pool taken before authentication on every route but agent runs.
+    pub max_pre_auth: usize,
+    /// The route pools and their per-caller caps (C4).
+    pub pools: permits::PoolConfig,
 }
 
 /// A comma-separated model list: trimmed, empty entries dropped.
@@ -380,6 +377,8 @@ impl GatewayConfig {
             embeddings: upstream_from_lookup(&get, &EMBEDDINGS_ENV)?,
             chat: upstream_from_lookup(&get, &CHAT_ENV)?,
             run_scope: scope::ScopeMode::parse(get("KUBECLAW_GATEWAY_RUN_SCOPE"))?,
+            max_pre_auth: permits::bounded(permits::MAX_PRE_AUTH_ENV, &get, permits::DEFAULT_MAX_PRE_AUTH)?,
+            pools: permits::PoolConfig::from_lookup(&get)?,
         })
     }
 
@@ -417,7 +416,10 @@ pub struct GatewayState {
     pub health: crate::capability::health::CapabilityHealth,
     /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
     pub(crate) listing_cache: listing::ListingCache,
-    pub(crate) permits: Arc<Semaphore>,
+    /// The pre-auth pool (C4): taken first on every route but agent runs, dropped once the route permit is taken.
+    pub(crate) pre_auth: Arc<Semaphore>,
+    /// The route pools (C4), each with a per-`via` cap.
+    pub(crate) pools: permits::PoolSet,
     pub(crate) completion_permits: Arc<Semaphore>,
     /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
     pub(crate) output_permits: Arc<Semaphore>,
@@ -517,6 +519,8 @@ impl GatewayState {
             broker_base_url.to_string(),
             keyring.clone(),
         ));
+        let pre_auth = Arc::new(Semaphore::new(config.max_pre_auth));
+        let pools = permits::PoolSet::new(&config.pools);
         Ok(GatewayState {
             pool,
             policy,
@@ -529,7 +533,8 @@ impl GatewayState {
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
             listing_cache: listing::ListingCache::default(),
-            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            pre_auth,
+            pools,
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
@@ -609,17 +614,47 @@ impl GatewayState {
         self
     }
 
-    /// Takes the shared in-flight permit (try-acquire, never queued) and raises
-    /// `kubeclaw_gateway_in_flight{pool="all"}` until the returned permit is dropped.
-    pub(crate) fn take_permit(&self) -> Result<GatewayPermit, Reason> {
-        let permit = self.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
-        Ok(GatewayPermit { _permit: permit, _gauge: metrics::InFlight::enter("all") })
+    /// Takes a pre-auth permit (try-acquire, never queued) and raises `kubeclaw_gateway_in_flight{pool="pre_auth"}` until it drops.
+    /// Every route but agent runs takes it first and drops it once `take_route` has succeeded.
+    pub(crate) fn take_pre_auth(&self) -> Result<permits::PreAuthPermit, Reason> {
+        permits::PreAuthPermit::take(&self.pre_auth)
     }
 
-    /// Test hook: free in-flight permits right now (a test waits until the server holds one).
+    /// Takes a route-pool permit for the verified caller: `Mcp` becomes `McpNested` at delegation depth 2 or more, and the per-caller
+    /// cap is keyed by `claims.via`.
+    pub(crate) fn take_route(&self, pool: permits::Pool, claims: &DelegationClaims) -> Result<permits::RoutePermit, Reason> {
+        self.take_route_via(pool, claims.depth, &claims.via)
+    }
+
+    /// `take_route` for a caller with no delegation claims (the workload exchange), keyed by `via` at depth 1.
+    pub(crate) fn take_route_via(&self, pool: permits::Pool, depth: u8, via: &str) -> Result<permits::RoutePermit, Reason> {
+        self.pools.take(pool.at_depth(depth), via).inspect_err(|r| {
+            tracing::warn!(reason = r.code(), pool = pool.at_depth(depth).label(), "gateway request refused: pool or per-caller cap full");
+        })
+    }
+
+    /// `take_route_via` that consumes the pre-auth permit: it is dropped once the route permit is held (or on the refusal's way out).
+    pub(crate) fn promote(
+        &self,
+        pre_auth: permits::PreAuthPermit,
+        pool: permits::Pool,
+        via: &str,
+    ) -> Result<permits::RoutePermit, Reason> {
+        let route = self.take_route_via(pool, 1, via)?;
+        drop(pre_auth);
+        Ok(route)
+    }
+
+    /// Test hook: free pre-auth permits right now.
     #[doc(hidden)]
-    pub fn permits_available(&self) -> usize {
-        self.permits.available_permits()
+    pub fn pre_auth_available(&self) -> usize {
+        self.pre_auth.available_permits()
+    }
+
+    /// Test hook: free permits of a route pool right now.
+    #[doc(hidden)]
+    pub fn pool_available(&self, pool: permits::Pool) -> usize {
+        self.pools.available(pool)
     }
 
     /// Replaces the capability client (default: `HttpMcpClient`, which `try_new` keeps for tests). `main` passes the
@@ -653,9 +688,17 @@ impl GatewayState {
         self
     }
 
-    /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
-    pub fn with_max_in_flight(mut self, n: usize) -> Self {
-        self.permits = Arc::new(Semaphore::new(n));
+    /// Test hook (the production values are `PoolConfig::default()`).
+    pub fn with_pools(mut self, cfg: permits::PoolConfig) -> Self {
+        self.pools = permits::PoolSet::new(&cfg);
+        self.config.pools = cfg;
+        self
+    }
+
+    /// Test hook (the production value is `permits::DEFAULT_MAX_PRE_AUTH`).
+    pub fn with_max_pre_auth(mut self, n: usize) -> Self {
+        self.pre_auth = Arc::new(Semaphore::new(n));
+        self.config.max_pre_auth = n;
         self
     }
 
@@ -1528,6 +1571,54 @@ mod tests {
             "a zero budget would refuse every task call"
         );
         assert!(set("lots").is_err());
+    }
+
+    fn with_env(pairs: &'static [(&'static str, &'static str)]) -> anyhow::Result<GatewayConfig> {
+        GatewayConfig::from_lookup(move |n| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn pool_env_defaults_and_overrides() {
+        use permits::Pool;
+        let d = with_env(&[]).unwrap();
+        assert_eq!(d.max_pre_auth, 64);
+        let got = |c: &GatewayConfig| Pool::ALL.map(|p| (c.pools.limits(p).total, c.pools.limits(p).per_caller));
+        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8)]);
+        let o = with_env(&[
+            ("KUBECLAW_GATEWAY_MAX_PRE_AUTH", "1024"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "5"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_LLM", "5"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP", "1"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP", "1"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED", "1024"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER", "2"),
+        ])
+        .unwrap();
+        assert_eq!(o.max_pre_auth, 1024);
+        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2)]);
+    }
+
+    #[test]
+    fn per_caller_cap_above_its_pool_is_a_startup_error() {
+        let e = with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER", "17")]).unwrap_err().to_string();
+        assert!(e.contains("PER_CALLER_OTHER") && e.contains("must not exceed"), "{e}");
+        assert!(with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "4")]).is_err(), "the default cap 16 exceeds a pool of 4");
+        assert!(with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP", "8")]).is_ok(), "equal is allowed");
+    }
+
+    #[test]
+    fn garbage_pool_values_are_rejected() {
+        for k in [
+            "KUBECLAW_GATEWAY_MAX_PRE_AUTH",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP",
+        ] {
+            for v in ["lots", "0", "1025", "-1", "", "1.5"] {
+                let r = GatewayConfig::from_lookup(|n| (n == k).then(|| v.to_string()));
+                assert!(r.is_err(), "{k}={v:?} must be refused");
+            }
+        }
     }
 
     #[test]
