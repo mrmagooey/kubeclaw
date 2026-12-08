@@ -7054,6 +7054,36 @@ async fn audit_mode_allows_and_writes_one_audit_row_and_does_not_filter_tools_li
 }
 
 #[tokio::test]
+async fn enforce_mode_tools_list_keeps_colliding_producers_hidden_in_or_out_of_scope() {
+    // `a` + `b__c` and `a__b` + `c` both qualify to `a__b__c`: collisions are judged over the full set, so the pair stays hidden
+    // whether or not the run's tools hold that name; the run scope only filters what is left.
+    let rec = Recorder::default()
+        .with_tools(&ep("a"), &["b__c"])
+        .with_tools(&ep("a__b"), &["c"])
+        .with_tools(&ep("mail"), &["list", "send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'summarise'")
+        .bind(json!({"capabilities": ["a", "a__b", "mail"]}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    for y in ["a", "a__b"] {
+        insert_capability(&gw.pool, y, json!({})).await;
+        grant(&gw.pool, "user", &user.to_string(), &format!("capability:{y}")).await;
+        grant(&gw.pool, "channel_instance", "chan", &format!("capability:{y}")).await;
+    }
+    let _g = register_turn(&gw);
+    for effective in [&["a__b__c", "mail__list"][..], &["mail__list"][..]] {
+        let (_, tok) = scoped_run(&gw, user, "general", effective, None, None).await;
+        let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["mail__list"], "effective {effective:?}");
+    }
+}
+
+#[tokio::test]
 async fn enforce_mode_tools_list_hides_out_of_scope_tools() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, _rec) = start_mcp(cfg(), rec).await;

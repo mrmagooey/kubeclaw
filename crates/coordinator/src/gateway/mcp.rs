@@ -423,9 +423,6 @@ async fn tools_list(
                 for (qualified, t) in
                     crate::capability::tool_policy::admit_capability_tools(y, policy.as_ref(), tools).kept
                 {
-                    if scope.as_ref().is_some_and(|s| s.verdict(&qualified) != super::scope::ScopeVerdict::InScope) {
-                        continue;
-                    }
                     producers.entry(qualified).or_default().push(t);
                 }
             }
@@ -436,10 +433,12 @@ async fn tools_list(
             ),
         }
     }
-    // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule).
+    // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule); collisions are judged over the
+    // full set, so the run scope filters only AFTER them (an out-of-scope producer still collides with an in-scope one).
     let tools: Vec<Value> = producers
         .into_iter()
         .filter(|(_, v)| v.len() == 1)
+        .filter(|(name, _)| scope.as_ref().is_none_or(|s| s.verdict(name) == super::scope::ScopeVerdict::InScope))
         .map(|(name, mut v)| {
             let t = v.remove(0);
             json!({"name": name, "description": t.description, "inputSchema": t.input_schema})
