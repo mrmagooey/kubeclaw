@@ -601,6 +601,12 @@ pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>, attachm
     }
 }
 
+/// The approval `source` of a nested gateway call (C7): the callee `capability` the gated tool belongs to and the `caller` (the delegation's
+/// `via`, `capability:<name>`) that made the call. Decisions are never shared between callers.
+pub fn gateway_approval_source(capability: &str, caller: &str) -> Value {
+    serde_json::json!({"kind": "gateway", "capability": capability, "caller": caller})
+}
+
 fn insert_attachments(v: &mut Value, attachments: Option<&[RunAttachment]>) {
     let Some(list) = attachments.filter(|l| !l.is_empty()) else { return };
     let items: Vec<Value> = list

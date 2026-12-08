@@ -238,6 +238,60 @@ impl AgentLauncher for TurnAgentLauncher {
     }
 }
 
+/// C7: nested `/mcp` calls of a user's live turn are decided through the turn's own approval gate.
+#[async_trait::async_trait]
+impl crate::gateway::GatewayApprover for TurnAgentLauncher {
+    async fn prompt(&self, p: crate::gateway::NestedPrompt) -> crate::gateway::NestedVerdict {
+        use crate::gateway::NestedVerdict;
+        use crate::turn::{approval, failure, GateOutcome, PromptInput, RunApprovalMetric, TimeoutCap};
+        let deps = &*self.deps;
+        let subject = p.context.subject(&p.turn_id);
+        let refused = |r: approval::Refusal| NestedVerdict::Refused { code: failure::from_approval_refusal(r).code(), text: r.text().to_string() };
+        if p.canon.len() > deps.turn_control.approval_max_args_bytes() {
+            let r = approval::Refusal::ArgsTooLarge;
+            let via = approval::Surface::Channel.via(subject.channel_instance);
+            if let Err(e) =
+                kubeclaw_store::audit::insert_approval_audit(&deps.pool, subject.principal.0, &p.tool, r.reason(), Some(&p.turn_id), &via, None, None).await
+            {
+                tracing::error!(error = ?e, turn_id = %p.turn_id, tool = %p.tool, "recording an approval refusal failed");
+            }
+            return refused(r);
+        }
+        // Per call and per caller: the key is the per-arguments one, and the decline memory is a fresh one that is neither read nor
+        // written for the turn's own calls.
+        let key = approval::ApprovalKey::live(false, &p.tool, &p.canon);
+        let approvals = approval::TurnApprovals::default();
+        let metric = RunApprovalMetric::new(None);
+        let asked: Vec<(&str, Option<&str>)> = p.asked.iter().map(|(g, m)| (g.as_str(), m.as_deref())).collect();
+        let input = PromptInput {
+            name: &p.tool,
+            canon: &p.canon,
+            key: &key,
+            source: approval::gateway_approval_source(&p.capability, &p.caller),
+            reasons: p.reasons.clone(),
+            asked: &asked,
+            rewritten_by: p.rewritten_by.as_deref(),
+            rationale: None,
+            required: p.required.clone(),
+            timeout_cap: Some(TimeoutCap { latest_end: p.latest_end, min_wait: NESTED_MIN_WAIT }),
+            run: None,
+            approvals: &approvals,
+            metric: &metric,
+        };
+        match crate::turn::prompt_and_wait(deps, &subject, input).await {
+            GateOutcome::Proceed => NestedVerdict::Proceed,
+            GateOutcome::Refused(code, result) => {
+                NestedVerdict::Refused { code: code.code(), text: result["content"][0]["text"].as_str().unwrap_or_default().to_string() }
+            }
+            // Only a background run parks; a nested prompt has no run.
+            GateOutcome::Parked => refused(approval::Refusal::PromptFailed),
+        }
+    }
+}
+
+/// C7-3: a nested prompt with less than this left of the token's life is refused `cannot_wait` without prompting.
+pub const NESTED_MIN_WAIT: Duration = Duration::from_secs(15);
+
 #[cfg(test)]
 mod tests {
     use super::*;

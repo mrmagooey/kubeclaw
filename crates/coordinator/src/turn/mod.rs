@@ -1108,7 +1108,6 @@ pub(crate) fn approval_context_of(ctx: &TurnContext) -> Option<live::ApprovalCon
 
 impl live::ApprovalContext {
     /// The subject of a prompt for the turn this context was registered for. A registered context never belongs to an agent run.
-    #[allow(dead_code)] // the workload gateway's nested-approval path (C7 Task 2)
     pub(crate) fn subject<'a>(&'a self, turn_id: &'a str) -> PromptSubject<'a> {
         PromptSubject {
             principal: self.principal,

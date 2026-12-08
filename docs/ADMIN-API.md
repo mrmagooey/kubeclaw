@@ -1605,7 +1605,7 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
 ```
 
 `source.kind` is `registry` (a registry tool), `capability` (with `capability` naming it; `tool` is then
-`<capability>__<tool>`), `sandbox` (a `kubeclaw/sandbox_exec` call, [Sandboxes](#sandboxes)) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
+`<capability>__<tool>`), `sandbox` (a `kubeclaw/sandbox_exec` call, [Sandboxes](#sandboxes)), `gateway` (a gated or guard-asked call a capability made through the workload gateway's `/mcp` during the user's live turn: `tool` is `<callee>__<tool>`, `capability` names the callee and `caller` the calling capability's `via`, `capability:<name>`; each approval is for that one call by that one caller) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
 `profile` names the admitted agent profile; when files were passed to the run it also carries
 `attachments`, an array of `{name, mime, size}` (`name` is the stored file name, at most 200 characters with control
 characters removed, or null; the handle and hash are not shown; the key is absent when no files were passed, so older clients

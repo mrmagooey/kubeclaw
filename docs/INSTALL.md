@@ -4369,6 +4369,13 @@ kubeclaw-admin approval deny <approval-id>                          # POST /admi
 approval was already decided, expired or cancelled,
 and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
+**Nested approvals.** A capability that calls a gated tool (`approval_tools`, or a call a guard asks about) through the workload gateway's `/mcp`
+during a user's live Inbound turn no longer gets a refusal: the turn's user is prompted like for the turn's own calls, and the approval appears in
+`approval list` and the approval UI with `source` `{"kind": "gateway", "capability": "<callee>", "caller": "capability:<caller>"}` and `tool` `<callee>__<tool>`.
+Each prompt is for that one call by that one caller. The caller's request stays open for the wait, which is the approval timeout, shortened to the
+delegation's remaining life minus 10 s; a call with under 15 s of that left, and one queued behind the turn's other prompt until then, is refused
+`cannot_wait` without a prompt. Task and service mode, turns without a user and calls from inside a subagent run are still refused (PROJECT-STATE risk 498).
+
 ## Operating background tasks (G5b)
 
 A capability that declares `uses.tasks` can report a long-running **background task** from `tools/call`; its

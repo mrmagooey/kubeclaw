@@ -114,7 +114,7 @@ Amended 2026-12-07, during C2:
 - **Annotation-driven approval or parallelism (C5-4).** A server can drop a hint, so a hint is no gate.
 - **A startup or age-gated sweep of foreground Jobs (C1-3).**
 - **A separate `nested_tools` profile field (C3-1).** `<cap>__*` expresses "and its dependencies".
-- **Prompts for nested calls in task mode, service mode, background runs or user-less foreground runs.** These keep the refusal.
+- **Prompts for nested calls in task mode, service mode, background runs or user-less foreground runs.** These keep the refusal. This includes a nested call made from inside an agent run (a foreground run's own approvals route to the root turn's gate through the run's sink; wiring the gateway into that path is not built), which stays refused (risk 498).
 - **Output rules over service-mode results returned by a capability's own model calls (`/v1/messages`).**
 
 ## 4. Testing
@@ -131,3 +131,13 @@ minikube harness (`KUBECLAW_E2E_PROFILE=kubeclaw-e2e`). The cycle e2e targets:
 
 At the end of each cycle: a chunked workspace test run, the no-cluster e2e set (`e2e/gate/no-cluster.txt`) and the affected cluster
 tiers. The full sharded gate runs on `programme/tool-exec` before it is offered for merge.
+
+## 5. As built
+
+- [x] **C1** to **C6** are merged on `programme/tool-exec` (see the CHANGELOG entries under 0.1.0, "Operator changes").
+- [x] **C7, nested approval prompt** (`crates/coordinator/src/gateway/nested_approval.rs`, `GatewayApprover` in `gateway/mod.rs`, implemented by `TurnAgentLauncher` over its `TurnDeps` in `turn/agent/launcher.rs`; the gate's tail is `turn::prompt_and_wait`).
+  - The approval `source` is `{"kind": "gateway", "capability": "<callee>", "caller": "<claims.via>"}` (refines C7-2's `gateway:<via>`); `reasons` are `approval_tools` and one `guard_ask` per asking guard; the recorded `required` resource is the callee's `capability:<name>`.
+  - A prompt is possible only for a turn-mode delegation outside an agent run whose live turn registered an approval context (`user_present` and no agent run) at the delegation's epoch, with an approver wired and a readable token expiry.
+  - The static gate runs after the guards when a prompt is possible (N1 amendment); the user decides on the arguments as they will be dialled.
+  - `/mcp`'s overall request deadline is stretched by the wait the prompt allows, so the 133 s deadline does not cut an approval timeout short.
+  - Not built: prompts for nested calls from inside agent runs (risk 498).

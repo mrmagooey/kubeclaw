@@ -2254,6 +2254,9 @@
             },
             "type": "array"
           },
+          "caller": {
+            "type": "string"
+          },
           "capability": {
             "type": "string"
           },
@@ -2262,7 +2265,8 @@
               "capability",
               "registry",
               "sandbox",
-              "agent"
+              "agent",
+              "gateway"
             ],
             "type": "string"
           },
