@@ -45,6 +45,16 @@ impl Pool {
         }
     }
 
+    /// The position of the pool in `Pool::ALL`.
+    fn index(self) -> usize {
+        match self {
+            Pool::Llm => 0,
+            Pool::Mcp => 1,
+            Pool::McpNested => 2,
+            Pool::Other => 3,
+        }
+    }
+
     fn env_suffix(self) -> &'static str {
         match self {
             Pool::Llm => "LLM",
@@ -164,20 +174,20 @@ pub(super) fn bounded(
 
 /// A per-key counter with a cap. Try-acquire only.
 pub(crate) struct ViaCounter {
-    counts: Arc<Mutex<HashMap<String, usize>>>,
+    counts: Arc<Mutex<HashMap<Arc<str>, usize>>>,
     cap: usize,
 }
 
 /// Releases one per-key count on drop.
 pub(crate) struct CapabilityPermit {
-    map: Arc<Mutex<HashMap<String, usize>>>,
-    key: String,
+    map: Arc<Mutex<HashMap<Arc<str>, usize>>>,
+    key: Arc<str>,
 }
 
 impl Drop for CapabilityPermit {
     fn drop(&mut self) {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = map.get_mut(&self.key) {
+        if let Some(n) = map.get_mut(&*self.key) {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 map.remove(&self.key);
@@ -195,15 +205,26 @@ impl ViaCounter {
     }
 
     pub(crate) fn take(&self, key: &str) -> Result<CapabilityPermit, Reason> {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        let n = map.entry(key.to_string()).or_insert(0);
-        if *n >= self.cap {
+        // A cap of 0 admits nothing and must never leave a zero entry behind.
+        if self.cap == 0 {
             return Err(Reason::ConcurrencyCap);
         }
-        *n += 1;
+        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let key: Arc<str> = if let Some(k) = map.get_key_value(key).map(|(k, _)| k.clone()) {
+            let n = map.get_mut(key).expect("the key was just found");
+            if *n >= self.cap {
+                return Err(Reason::ConcurrencyCap);
+            }
+            *n += 1;
+            k
+        } else {
+            let k: Arc<str> = Arc::from(key);
+            map.insert(k.clone(), 1);
+            k
+        };
         Ok(CapabilityPermit {
             map: self.counts.clone(),
-            key: key.to_string(),
+            key,
         })
     }
 }
@@ -267,18 +288,19 @@ impl PoolSet {
     }
 
     fn state(&self, pool: Pool) -> &PoolState {
-        &self.pools[Pool::ALL.iter().position(|p| *p == pool).unwrap_or(0)]
+        &self.pools[pool.index()]
     }
 
-    /// Takes a permit of `pool` for `via`: the pool first, then the per-`via` count. A refusal at either releases whatever was taken.
+    /// Takes a permit of `pool` for `via`: the per-`via` count first, then the pool, so a capped `via` never occupies a pool slot, not
+    /// even for an instant. A refusal at either releases whatever was taken (by drop).
     pub(crate) fn take(&self, pool: Pool, via: &str) -> Result<RoutePermit, Reason> {
         let st = self.state(pool);
+        let per_via = st.per_via.take(via)?;
         let permit = st
             .sem
             .clone()
             .try_acquire_owned()
             .map_err(|_| Reason::ConcurrencyCap)?;
-        let per_via = st.per_via.take(via)?;
         Ok(RoutePermit {
             _permit: permit,
             _via: per_via,

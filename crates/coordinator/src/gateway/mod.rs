@@ -629,7 +629,8 @@ impl GatewayState {
     /// `take_route` for a caller with no delegation claims (the workload exchange), keyed by `via` at depth 1.
     pub(crate) fn take_route_via(&self, pool: permits::Pool, depth: u8, via: &str) -> Result<permits::RoutePermit, Reason> {
         self.pools.take(pool.at_depth(depth), via).inspect_err(|r| {
-            tracing::warn!(reason = r.code(), pool = pool.at_depth(depth).label(), "gateway request refused: pool or per-caller cap full");
+            // debug, not warn: a 429 storm must not flood the log (the requests metric counts `concurrency_cap`).
+            tracing::debug!(reason = r.code(), pool = pool.at_depth(depth).label(), "gateway request refused: pool or per-caller cap full");
         })
     }
 

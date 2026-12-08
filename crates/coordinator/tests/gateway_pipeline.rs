@@ -1977,6 +1977,8 @@ async fn start_mcp_full(
 ) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
+    // The mock is also the broker URL (was an unreachable 127.0.0.1:1) so a gateway LLM call works in the /mcp fixture; tests that
+    // want an unreachable upstream use `start_full`.
     let upstream = MockServer::start().await;
     let (pool, c) = test_pool().await;
     let log_guard = LOG_LOCK.clone().lock_owned().await;
@@ -3143,6 +3145,8 @@ fn limits(total: usize, per_caller: usize) -> kubeclaw_coordinator::gateway::per
     kubeclaw_coordinator::gateway::permits::PoolLimits { total, per_caller }
 }
 
+/// The gauge is process-global; these tests read it exactly because every `Gw` holds `LOG_LOCK` for the whole test, which serialises
+/// all gateway tests of this binary.
 fn in_flight(pool: &str) -> f64 {
     metric_value(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}}"))
 }

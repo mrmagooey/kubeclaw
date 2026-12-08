@@ -3160,7 +3160,7 @@ none` channels is denied by default.
    `tool:<name>` on the task self routes, `service-token:<capability>` on the token exchange) in one pool, so one capability cannot fill a
    pool. A nested hop is never starved by a full entry pool: it draws on `mcp_nested`. A full pool, a full cap or a full pre-auth pool is
    `429 concurrency_cap` with `Retry-After`, not audited. Settings (all `1..=1024`, digits only; anything else, or a per-caller cap above
-   its pool, aborts startup): `KUBECLAW_GATEWAY_MAX_PRE_AUTH`, `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER}` and
+   its pool, aborts startup; the defaults are checked too, so lowering a pool below its default per-caller cap (for example `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM=8` with the default cap 16) is a startup error until the cap is lowered with it): `KUBECLAW_GATEWAY_MAX_PRE_AUTH`, `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER}` and
    `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_{LLM,MCP,MCP_NESTED,OTHER}`. Watch `kubeclaw_gateway_in_flight{pool}`.
 
    **Memory.** The LLM routes buffer at most `max_response_bytes` (the per-operation ceiling is 16 MiB) of an upstream reply each, so the

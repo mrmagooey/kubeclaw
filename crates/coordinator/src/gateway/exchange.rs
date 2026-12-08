@@ -906,7 +906,6 @@ async fn run(
         return Err(Reason::InvalidWorkloadToken);
     };
     let resource = format!("service-token:{}", first.capability);
-    let _route = state.promote(pre_auth, Pool::Other, &resource)?; // keyed by the declaring capability
     let t = (ex.clock)();
     let hash = token_key(&token);
     // Peeked once: a cache hit is exempt from the failure gate.
@@ -966,8 +965,9 @@ async fn run(
             username
         }
     };
-    // 10. Mapping against the LIVE database with the VERIFIED pair (equal to the claim by validate_review): a disabled
-    // principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
+    let _route = state.promote(pre_auth, Pool::Other, &resource)?;
+    // 10. The credential is verified, so the request left the pre-auth pool for `other` above. Mapping against the LIVE database with
+    // the VERIFIED pair (equal to the claim by validate_review): a disabled principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
     let Some((ns, sa)) = parse_sa_username(&username) else {
         tracing::error!("a verified username did not parse; failing closed");
         return Err(Reason::Internal);

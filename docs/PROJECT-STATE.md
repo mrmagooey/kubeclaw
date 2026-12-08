@@ -1756,6 +1756,7 @@ against a real Conduit homeserver:
      concurrency cap has no per-principal in-flight cap and streams have no
      idle-gap timeout, so one authenticated principal can hold all 64 permits
      with streams of up to 300 s.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 122. **`conversation_ref` emptiness is not validated at channel ingress.**
      An empty ref makes turn-mode delegation minting fail (the shape rules
      require it non-empty). Handled per path: fail-open hooks skip that hook,
@@ -1781,6 +1782,7 @@ against a real Conduit homeserver:
      for that half). Only nested calls are affected: the coordinator's own
      LLM path bypasses the gateway. Follow-up: a per-peer or per-`sub`
      in-flight limit, or a keyed pre-auth limiter.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 127. **Service-mode child delegations can be retained and replayed.** A callee
      B receives a child token whose `exp` equals the parent's (spec §13 C11);
      in service mode that can be days, so B may keep and replay it, bounded by
@@ -1995,6 +1997,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      in-flight pool is shared by `/v1/messages`, `/v1/embeddings` and `/mcp`, so an
      embeddings burst (each call may hold a permit for up to 300 s) can starve LLM
      calls and `/mcp`; there are no per-operation pools.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 159. **Rollout order.** An older coordinator that reads a manifest with
      `uses.embeddings: true` treats it as declaring nothing (the existing
      fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
@@ -2006,12 +2009,14 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
      are not built. The same sharing holds for the 64-permit in-flight pool
      across `/v1/messages`, `/v1/embeddings` and `/mcp` (see 158).
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 161. **`/v1/messages` and `/mcp` validation parse the whole body into a
      `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
      far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
      permits. `/v1/embeddings` does NOT: its validation is typed and streaming
      (serde visitors record only field shapes, the `input` walk stops at the 257th
      item), so its memory cost is independent of the body's element count.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 162. **Provider non-2xx error bodies pass through verbatim.** An upstream
      error (any non-2xx, buffered up to the cap) reaches the workload
      unmodified, so it may carry masked key fragments (an OpenAI 401 echoes
@@ -2058,6 +2063,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      upstream client timeout (no byte cap on a 2xx stream, R9), so a burst of
      long streams can starve messages, embeddings and `/mcp` (restates 158; there
      are no per-operation pools).
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 168. **Top-level key case folding is refused, nested keys are not inspected.**
      Go-style upstreams match JSON keys case-insensitively (Unicode simple
      folding, last wins), so `MODEL` / `MAX_TOKENS` beside the checked key would
