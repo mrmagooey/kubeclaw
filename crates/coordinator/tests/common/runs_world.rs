@@ -91,6 +91,7 @@ pub async fn insert_run(
         approval_reachable: true,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
     };
     agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
         .await

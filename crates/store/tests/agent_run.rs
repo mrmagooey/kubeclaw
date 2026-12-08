@@ -65,6 +65,7 @@ fn new_run(w: &World, status: RunStatus, task: Option<Uuid>) -> NewRun {
         approval_reachable: false,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),

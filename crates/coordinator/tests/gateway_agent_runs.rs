@@ -119,6 +119,7 @@ async fn world(o: Opts) -> W {
     let ring = KeyRing::generate("k1");
     let live = Arc::new(LiveTurns::default());
     let config = GatewayConfig {
+        run_scope: Default::default(),
         allowed_models: vec!["m".into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: o.max_nested,

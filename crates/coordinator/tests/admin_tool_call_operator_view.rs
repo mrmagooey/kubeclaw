@@ -125,6 +125,7 @@ async fn seed_call(pool: &PgPool, owner: &str, foreground: bool, ended: bool) ->
         approval_reachable: false,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
     };
     agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
         .await

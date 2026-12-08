@@ -192,13 +192,11 @@ pub async fn put_agent_profile_route(
         .into_iter()
         .map(|t| t.name)
         .collect();
-    let capabilities: Vec<String> = registry::list_capabilities(&state.pool)
-        .await
-        .map_err(|_| AdminError::internal())?
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
+    let manifests = registry::list_capabilities(&state.pool).await.map_err(|_| AdminError::internal())?;
+    let capabilities: Vec<String> = manifests.iter().map(|c| c.name.clone()).collect();
+    let capability_uses: Vec<(String, Vec<String>)> = manifests.into_iter().map(|c| (c.name, c.uses.capabilities)).collect();
     let mut warnings = validation::agent_profile_tool_warnings(&profile.tools, &tool_names, &capabilities);
+    warnings.extend(validation::agent_profile_uses_warnings(&profile.tools, &capability_uses));
     warnings.extend(validation::agent_profile_thinking_warnings(profile.thinking_budget_tokens, profile.max_output_tokens, &state.agent_limits));
 
     let outcome = agent_profile::put(&state.pool, &profile).await.map_err(|e| {

@@ -353,6 +353,8 @@ async fn tools_list(
 ) -> Result<Response, Reason> {
     let (principal, channel) = admit_session(state, &claims, "mcp:tools/list", false).await?;
     let uses = live_uses(state, principal, &claims.via, "mcp:tools/list", run_of(&claims)).await?;
+    // C3: in enforce mode a run lists only what it could call. Audit mode hides nothing; an ordinary turn is never scoped.
+    let scope = list_scope(state, &claims, principal).await?;
     // qualified name -> every tool that produced it (collisions are detected over the full set).
     let mut producers: BTreeMap<String, Vec<McpTool>> = BTreeMap::new();
     // Decisions (DB, audited) run in order; the callee dials then run concurrently,
@@ -431,16 +433,37 @@ async fn tools_list(
             ),
         }
     }
-    // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule).
+    // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule); collisions are judged over the
+    // full set, so the run scope filters only AFTER them (an out-of-scope producer still collides with an in-scope one).
     let tools: Vec<Value> = producers
         .into_iter()
         .filter(|(_, v)| v.len() == 1)
+        .filter(|(name, _)| scope.as_ref().is_none_or(|s| s.verdict(name) == super::scope::ScopeVerdict::InScope))
         .map(|(name, mut v)| {
             let t = v.remove(0);
             json!({"name": name, "description": t.description, "inputSchema": t.input_schema})
         })
         .collect();
     Ok(jsonrpc_result(id, json!({"tools": tools})))
+}
+
+/// The run scope `tools/list` filters by: `Some` only in enforce mode for a call inside an agent run. A missing run row is `BadToken`.
+async fn list_scope(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+) -> Result<Option<super::scope::RunScope>, Reason> {
+    let Some(run) = run_of(claims).filter(|_| state.config.run_scope == super::scope::ScopeMode::Enforce) else {
+        return Ok(None);
+    };
+    match super::scope::load_run_scope(&state.pool, run, principal.0).await {
+        Ok(Some(s)) => Ok(Some(s)),
+        Ok(None) => Err(refuse(state, principal, &claims.via, "mcp:tools/list", Reason::BadToken, Some(run)).await),
+        Err(e) => {
+            tracing::error!(error = ?e, "gateway run scope read failed");
+            Err(Reason::Internal)
+        }
+    }
 }
 
 /// The audit identity and the self-skip of a `/mcp` guard pass (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7).
@@ -602,7 +625,8 @@ async fn checked_call(
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
     super::admit_target_check(state, claims, principal, channel, &target).await?;
-    // N1 step 5: run/key scope (C3)
+    // Step 5: run and API-key scope (C3). Spends nothing.
+    check_run_scope(state, claims, principal, &plan).await?;
     // Step 6: the circuit breaker. An unreachable capability is refused before the listing and the charge; nothing is dialled.
     if state.health.is_unreachable(&plan.y) {
         return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE).await);
@@ -620,6 +644,43 @@ async fn checked_call(
         a.finished(&out);
     }
     out
+}
+
+/// N1 step 5: a nested call from an agent run must be in the run's `effective_tools` (unless the run is a direct tool call) and in
+/// its API key's `tool_scope`. `audit` mode writes one allow row for the would-be refusal and lets the call continue. An ordinary
+/// turn (no `agent_run`) is not scoped and reads nothing.
+async fn check_run_scope(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    plan: &CallPlan,
+) -> Result<(), Early> {
+    let Some(run) = run_of(claims) else {
+        return Ok(());
+    };
+    let scope = match super::scope::load_run_scope(&state.pool, run, principal.0).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err(Early::Reason(refuse(state, principal, &claims.via, &plan.resource, Reason::BadToken, Some(run)).await)),
+        Err(e) => {
+            tracing::error!(error = ?e, "gateway run scope read failed");
+            return Err(Early::Reason(Reason::Internal));
+        }
+    };
+    let (reason, audit_code) = match scope.verdict(&plan.name) {
+        super::scope::ScopeVerdict::InScope => return Ok(()),
+        super::scope::ScopeVerdict::OutsideRun => (Reason::OutsideRunScope, "outside_run_scope_audit"),
+        super::scope::ScopeVerdict::OutsideKey => (Reason::OutsideKeyScope, "outside_key_scope_audit"),
+    };
+    if state.config.run_scope == super::scope::ScopeMode::Enforce {
+        return Err(Early::Reason(refuse(state, principal, &claims.via, &plan.resource, reason, Some(run)).await));
+    }
+    let noted =
+        kubeclaw_store::audit::write_gateway_audit_note(&state.pool, principal.0, &claims.via, &plan.resource, audit_code, Some(run)).await;
+    if let Err(e) = noted {
+        tracing::error!(error = ?e, "writing the run scope audit note failed; failing closed");
+        return Err(Early::Reason(Reason::Internal));
+    }
+    Ok(())
 }
 
 /// `kubeclaw_gateway_tool_calls_total` / `_seconds` (N1 step 14): ONE observation per `/mcp tools/call` exit from the check phase on.

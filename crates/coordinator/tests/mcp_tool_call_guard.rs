@@ -793,6 +793,49 @@ fn run_token(w: &W, run: Option<&str>, via: &str) -> String {
     c.via = via.into();
     w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
 }
+/// The run row `RUN_ID` names, owned by the calling user with `echo__echo` among its tools: C3 reads the row of every nested call made
+/// under a run token, so a token that carries a run claim needs a real run behind it.
+async fn insert_run(w: &W) {
+    use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ($1, 'run-conv', $2) RETURNING id")
+        .bind(CHAN)
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    agent_run::insert(
+        &w.pool,
+        &NewRun {
+            id: Some(RUN_ID.parse().unwrap()),
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.user,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "run-conv".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu1".into(),
+            task_id: None,
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": "general"}),
+            effective_tools: json!(["echo__echo"]),
+            model: None,
+            task_text: "do".into(),
+            chain_depth: 0,
+            attachments: vec![],
+            started_by: StartedBy::Model,
+            started_via: None,
+            approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
+            api_key: None,
+        },
+        Uuid::new_v4(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+}
 /// (resource, verdict, reason, agent_run_id) of every audit row of the calling user, excluding setup rows.
 async fn lineage_rows(w: &W) -> Vec<(String, String, String, Option<Uuid>)> {
     sqlx::query_as("SELECT resource, verdict, reason, agent_run_id FROM authz_audit ORDER BY id")
@@ -804,6 +847,7 @@ async fn lineage_rows(w: &W) -> Vec<(String, String, String, Option<Uuid>)> {
 #[tokio::test]
 async fn nested_mcp_call_under_a_run_audits_its_id() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    insert_run(&w).await;
     let run: Uuid = RUN_ID.parse().unwrap();
     let token = run_token(&w, Some(RUN_ID), "capability:summarise");
     let (_, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
@@ -857,6 +901,7 @@ fn child_runs(w: &W) -> Vec<Option<String>> {
 #[tokio::test]
 async fn mint_child_copies_the_agent_run_claim() {
     let w = world(&[], base(), true).await;
+    insert_run(&w).await;
     sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"llm": true})).execute(&w.pool).await.unwrap();
     let (_, v) = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
     assert!(!is_error(&v), "{v}");
@@ -870,6 +915,7 @@ async fn mint_child_copies_the_agent_run_claim() {
 #[tokio::test]
 async fn approval_refusal_audit_under_a_run_carries_its_id() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
+    insert_run(&w).await;
     let run: Uuid = RUN_ID.parse().unwrap();
     let _ = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
     let _ = call(&w, &run_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;

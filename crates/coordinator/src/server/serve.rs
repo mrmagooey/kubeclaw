@@ -474,6 +474,9 @@ async fn serve_gateway(
     state: Arc<crate::gateway::GatewayState>,
     shutdown: Shutdown,
 ) -> anyhow::Result<()> {
+    if state.config.run_scope == crate::gateway::scope::ScopeMode::Audit {
+        tracing::warn!("run scope is in audit mode: out-of-scope nested calls are allowed and audited");
+    }
     let app = crate::gateway::router(state);
     tracing::info!(bind = ?listener.local_addr().ok(), "workload gateway listening");
     crate::net::serve_with_header_timeout(

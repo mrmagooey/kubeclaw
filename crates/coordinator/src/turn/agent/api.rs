@@ -239,22 +239,19 @@ pub(super) async fn authorize_start(
     Ok(matches!(decision, Decision::Allow))
 }
 
-/// Records which API key started `run` (id and the key's name as it is now) on the row and on the view being returned. Best effort:
-/// the run exists and is governed all the same, so a failed write is logged and the run goes on without the attribution.
-async fn record_api_key(deps: &TurnDeps, run: &mut ApiRun, principal: PrincipalId, key: Uuid) {
-    let name = match kubeclaw_store::api_key::get(&deps.pool, principal.0, key).await {
-        Ok(Some(row)) => row.name,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(?error, run = %run.row.id, "could not read the API key that started a run");
-            return;
-        }
-    };
-    match agent_run::set_api_key(&deps.pool, run.row.id, key, &name).await {
-        Ok(()) => (run.row.api_key_id, run.row.api_key_name) = (Some(key), Some(name)),
-        Err(error) => {
-            tracing::warn!(?error, run = %run.row.id, "could not record the API key that started a run")
-        }
+/// The id and the current name of the API key that starts a run, read BEFORE anything is created: the run row carries them from its
+/// insert (C3 reads a NULL `api_key_id` as "no key scope", so attribution must never be best effort). A failed read, or a key row
+/// that is gone, refuses the start with an internal error and creates nothing.
+async fn resolve_api_key(
+    deps: &TurnDeps,
+    principal: PrincipalId,
+    key: Option<Uuid>,
+) -> anyhow::Result<Option<(Uuid, String)>> {
+    let Some(key) = key else { return Ok(None) };
+    match kubeclaw_store::api_key::get(&deps.pool, principal.0, key).await {
+        Ok(Some(row)) => Ok(Some((key, row.name))),
+        Ok(None) => anyhow::bail!("the API key that starts a run no longer exists"),
+        Err(error) => Err(error.context("reading the API key that starts a run")),
     }
 }
 
@@ -329,15 +326,58 @@ impl TurnAgentLauncher {
             }
             Err(agent_run::StartLockTimeout::Busy) => return Ok(Refused(ApiRefusal::StartBusy)),
         };
-        let mut outcome = self
-            .start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx)
-            .await;
-        // Still under the start lock, so a replay of the same key cannot read the run before its key is on it.
-        if let (Ok(ApiStartOutcome::Started(run)), Some(key)) = (&mut outcome, api_key) {
-            record_api_key(deps, run, principal, key).await;
-        }
+        let outcome = match resolve_api_key(deps, principal, api_key).await {
+            Ok(key) => {
+                self.start_locked(
+                    principal,
+                    idempotency_key.is_some(),
+                    &start,
+                    run_id,
+                    &ctx,
+                    key,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         lock.unlock().await;
         outcome
+    }
+
+    /// Step 3 for a start that sent an idempotency key: `Some` ends the start (the replayed run, or the burned key), `None` means the id is free.
+    async fn idempotency_outcome(
+        &self,
+        principal: PrincipalId,
+        run_id: Uuid,
+    ) -> anyhow::Result<Option<ApiStartOutcome>> {
+        let deps = &*self.deps;
+        use ApiStartOutcome::Refused;
+        match agent_run::api_run_state(&deps.pool, run_id, principal.0).await? {
+            ApiRunState::Existing(_) => Ok(Some(
+                match agent_run::get_api_run(&deps.pool, run_id, principal.0).await? {
+                    Some(run) => ApiStartOutcome::Replayed(Box::new(run)),
+                    // Deleted between the two reads: the key is burned now.
+                    None => Refused(ApiRefusal::KeyUsed),
+                },
+            )),
+            // The run row is gone (erased) or never came to exist, but the task `agent:<id>` remains and task keys are unique forever:
+            // the key is burned. Under the start lock no start of THIS principal is in flight, so a task that is still running with no
+            // run row cannot be a concurrent start's: its process died between `create_task` and the run insert. That task is dead
+            // weight (it would hold a running-task slot to its deadline), so it is cancelled here, as the API.
+            ApiRunState::Burned => {
+                if let Some(t) = task::get_task(&deps.pool, task::TaskId(run_id)).await? {
+                    if t.principal == principal && t.status == task::TaskStatus::Running {
+                        if let Err(error) =
+                            task::cancel_task_as(&deps.pool, t.id, principal, "api").await
+                        {
+                            tracing::warn!(?error, task = %t.id.0, "could not cancel the orphan task of a burned API run key");
+                        }
+                    }
+                }
+                Ok(Some(Refused(ApiRefusal::KeyUsed)))
+            }
+            ApiRunState::Free => Ok(None),
+        }
     }
 
     /// Steps 3 to 13, under the principal's start lock.
@@ -348,38 +388,14 @@ impl TurnAgentLauncher {
         start: &ApiStart,
         run_id: Uuid,
         ctx: &TurnContext,
+        api_key: Option<(Uuid, String)>,
     ) -> anyhow::Result<ApiStartOutcome> {
         let deps = &*self.deps;
         use ApiStartOutcome::Refused;
         // 3. Idempotency, before anything is spent or written. A key-less start has a fresh id and cannot collide.
         if key_sent {
-            match agent_run::api_run_state(&deps.pool, run_id, principal.0).await? {
-                ApiRunState::Existing(_) => {
-                    return Ok(
-                        match agent_run::get_api_run(&deps.pool, run_id, principal.0).await? {
-                            Some(run) => ApiStartOutcome::Replayed(Box::new(run)),
-                            // Deleted between the two reads: the key is burned now.
-                            None => Refused(ApiRefusal::KeyUsed),
-                        },
-                    );
-                }
-                // The run row is gone (erased) or never came to exist, but the task `agent:<id>` remains and task keys are unique forever:
-                // the key is burned. Under the start lock no start of THIS principal is in flight, so a task that is still running with no
-                // run row cannot be a concurrent start's: its process died between `create_task` and the run insert. That task is dead
-                // weight (it would hold a running-task slot to its deadline), so it is cancelled here, as the API.
-                ApiRunState::Burned => {
-                    if let Some(t) = task::get_task(&deps.pool, task::TaskId(run_id)).await? {
-                        if t.principal == principal && t.status == task::TaskStatus::Running {
-                            if let Err(error) =
-                                task::cancel_task_as(&deps.pool, t.id, principal, "api").await
-                            {
-                                tracing::warn!(?error, task = %t.id.0, "could not cancel the orphan task of a burned API run key");
-                            }
-                        }
-                    }
-                    return Ok(Refused(ApiRefusal::KeyUsed));
-                }
-                ApiRunState::Free => {}
+            if let Some(outcome) = self.idempotency_outcome(principal, run_id).await? {
+                return Ok(outcome);
             }
         }
 
@@ -508,6 +524,7 @@ impl TurnAgentLauncher {
             approval_reachable: start.approvals,
             run_depth: 0,
             parent_run_id: None,
+            api_key,
             id: Some(run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

@@ -518,6 +518,7 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![],
             id: Some(run),
             profile: "general".into(),

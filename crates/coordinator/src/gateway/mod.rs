@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod messages;
 pub mod operation;
+pub mod scope;
 pub mod task_self;
 pub mod tasks;
 pub mod token_review;
@@ -261,6 +262,9 @@ pub struct GatewayConfig {
     pub embeddings: Option<UpstreamConfig>,
     /// `None` = the chat operation is not configured (`404 operation_not_configured`).
     pub chat: Option<UpstreamConfig>,
+    /// `KUBECLAW_GATEWAY_RUN_SCOPE` (C3): `enforce` (default) or `audit`. Whether a nested `/mcp` call from an agent run is held to
+    /// the run's `effective_tools` and its API key's `tool_scope`.
+    pub run_scope: scope::ScopeMode,
 }
 
 /// A comma-separated model list: trimmed, empty entries dropped.
@@ -375,6 +379,7 @@ impl GatewayConfig {
             )?,
             embeddings: upstream_from_lookup(&get, &EMBEDDINGS_ENV)?,
             chat: upstream_from_lookup(&get, &CHAT_ENV)?,
+            run_scope: scope::ScopeMode::parse(get("KUBECLAW_GATEWAY_RUN_SCOPE"))?,
         })
     }
 
@@ -1459,6 +1464,19 @@ mod tests {
             extract_token(&hdrs(&[("authorization", "Bearer A")])),
             Err(Reason::NoToken)
         );
+    }
+
+    #[test]
+    fn run_scope_env_parses_enforce_and_audit_and_rejects_garbage() {
+        use super::scope::ScopeMode;
+        let with = |v: Option<&'static str>| GatewayConfig::from_lookup(move |k| (k == "KUBECLAW_GATEWAY_RUN_SCOPE").then(|| v.map(str::to_string)).flatten());
+        assert_eq!(with(None).unwrap().run_scope, ScopeMode::Enforce, "default");
+        assert_eq!(with(Some("enforce")).unwrap().run_scope, ScopeMode::Enforce);
+        assert_eq!(with(Some("audit")).unwrap().run_scope, ScopeMode::Audit);
+        for bad in ["", "Audit", "off", "true", " audit"] {
+            let e = with(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_GATEWAY_RUN_SCOPE"), "{bad:?}: {e}");
+        }
     }
 
     #[test]

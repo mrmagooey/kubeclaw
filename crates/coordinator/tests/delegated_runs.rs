@@ -130,6 +130,7 @@ impl W {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
         };
         agent_run::insert(
             &self.pool,

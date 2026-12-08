@@ -147,6 +147,7 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
         approval_reachable: true,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
     };
     agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
         .await
