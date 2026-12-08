@@ -53,7 +53,7 @@ fn mcp(name: &str) -> McpTool {
     McpTool {
         name: name.into(),
         description: "d".into(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
     }
 }
 
@@ -130,7 +130,7 @@ impl H {
         let llm = Arc::new(FakeLlm::scripted(script));
         let ok = |s: &str| CallResult {
             content: json!([{"type": "text", "text": s}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         };
         let mut results = HashMap::new();
         results.insert("send".to_string(), ok("mail-sent"));

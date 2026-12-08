@@ -326,6 +326,9 @@ async fn world_full(enabled: bool, starter: bool, non_auditing: bool) -> W {
             name: "echo".into(),
             description: "echo".into(),
             input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }],
         HashMap::new(),
     ));

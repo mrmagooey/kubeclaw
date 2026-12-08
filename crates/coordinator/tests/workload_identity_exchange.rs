@@ -360,12 +360,16 @@ async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_th
             name: "x".into(),
             description: "d".into(),
             input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }],
         std::collections::HashMap::from([(
             "x".to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "peer-ok"}]),
                 is_error: false,
+                structured_content: None,
             },
         )]),
     ));

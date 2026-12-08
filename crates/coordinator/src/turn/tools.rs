@@ -200,6 +200,8 @@ pub struct VisibleTool {
     pub source: ToolSource,
     /// `input_schema` compiled on first use (once per turn, since `visible` is rebuilt each turn).
     pub args_check: ToolArgsCheck,
+    /// A capability tool's listed `outputSchema`, checked against its `structuredContent` (C5-2); `None` for every other tool.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl VisibleTool {
@@ -212,6 +214,7 @@ impl VisibleTool {
             input_schema: self.input_schema.clone(),
             source: self.source.clone(),
             args_check: Default::default(),
+            output_schema: self.output_schema.clone(),
         }
     }
 
@@ -802,6 +805,7 @@ pub async fn visible_registry_tools_among(
                 input_schema: row.args_json_schema.clone(),
                 source: ToolSource::Registry(row),
                 args_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -838,6 +842,7 @@ pub async fn visible_tool_list_with_agent_models(
                 input_schema: b.input_schema(),
                 source: ToolSource::Builtin(b.clone()),
                 args_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -1076,10 +1081,7 @@ async fn visible_capability_tools(
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
-                        McpToolInfo {
-                            description: tool.description,
-                            input_schema: tool.input_schema,
-                        },
+                        McpToolInfo { description: tool.description, input_schema: tool.input_schema, output_schema: tool.output_schema },
                     ));
                 }
             }
@@ -1113,6 +1115,7 @@ async fn visible_capability_tools(
                     raw_tool_name,
                 },
                 args_check: ToolArgsCheck::default(),
+                output_schema: tool.output_schema,
             });
         } else {
             let colliding: Vec<&str> = entries.iter().map(|(c, _, _)| c.name.as_str()).collect();
@@ -1156,6 +1159,7 @@ pub fn unmatched_items<'a>(
 struct McpToolInfo {
     description: String,
     input_schema: serde_json::Value,
+    output_schema: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1862,6 +1866,7 @@ mod parallel_eligible_tests {
                 exec: None,
             }),
             args_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1887,6 +1892,7 @@ mod parallel_eligible_tests {
                 raw_tool_name: raw.to_string(),
             },
             args_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1965,6 +1971,7 @@ mod parallel_eligible_tests {
             input_schema: serde_json::json!({}),
             source: ToolSource::Builtin(Arc::new(Ping)),
             args_check: ToolArgsCheck::default(),
+            output_schema: None,
         };
         for (gate, _) in gates() {
             assert!(!tool.parallel_eligible(&gate), "{gate:?}");
@@ -1998,7 +2005,7 @@ mod unmatched_approval_tests {
             .map(|n| crate::capability::McpTool {
                 name: n.to_string(),
                 description: String::new(),
-                input_schema: serde_json::json!({}),
+                input_schema: serde_json::json!({}), title: None, output_schema: None, annotations: None,
             })
             .collect()
     }

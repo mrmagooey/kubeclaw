@@ -711,6 +711,9 @@ pub fn tool(name: &str) -> kubeclaw_coordinator::McpTool {
         name: name.to_string(),
         description: "d".to_string(),
         input_schema: serde_json::json!({"type": "object"}),
+        title: None,
+        output_schema: None,
+        annotations: None,
     }
 }
 

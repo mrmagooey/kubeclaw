@@ -97,12 +97,16 @@ pub async fn world_with(
         CallResult {
             content: json!([{"type": "text", "text": "mail-sent"}]),
             is_error: false,
+            structured_content: None,
         },
     );
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
         input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        title: None,
+        output_schema: None,
+        annotations: None,
     };
     let cap = Arc::new(FakeCapability::new(vec![send], results));
     let sink = Arc::new(Sink::default());

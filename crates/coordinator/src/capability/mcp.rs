@@ -886,11 +886,10 @@ impl HttpMcpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
-                out.push(McpTool {
-                    name,
-                    description,
-                    input_schema,
-                });
+                let title = t.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let output_schema = t.get("outputSchema").filter(|v| !v.is_null()).cloned();
+                let annotations = t.get("annotations").filter(|v| !v.is_null()).cloned();
+                out.push(McpTool { name, description, input_schema, title, output_schema, annotations });
             }
 
             // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
@@ -972,11 +971,12 @@ impl HttpMcpClient {
             result.get("isError"),
             None | Some(serde_json::Value::Bool(false))
         );
+        let structured_content = result.get("structuredContent").filter(|v| !v.is_null()).cloned();
         let result_meta = result.get("_meta").cloned();
         // An upstream capability's result cannot start a task or add a notice or truncation line: its kubeclaw/* keys are ignored.
         let meta = if upstream { result_meta.and_then(strip_kubeclaw_meta) } else { result_meta };
         Ok(CallOutcome {
-            result: CallResult { content, is_error },
+            result: CallResult { content, is_error, structured_content },
             meta,
         })
     }

@@ -767,7 +767,7 @@ async fn a_background_tools_start_ack_reaches_the_on_tool_result_guard_and_a_den
             RES,
             kubeclaw_coordinator::CallResult {
                 content: json!([]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
             Some(json!({"kubeclaw/verdict": "deny"})),
         ),

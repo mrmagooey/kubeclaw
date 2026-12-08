@@ -258,6 +258,9 @@ mod tests {
             name: name.into(),
             description: format!("{name} tool"),
             input_schema: serde_json::json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }
     }
     fn report() -> ListReport {

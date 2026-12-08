@@ -27,21 +27,21 @@ fn ep(name: &str) -> String {
     format!("http://{name}:8080/mcp")
 }
 fn text(t: &str) -> CallResult {
-    CallResult { content: json!([{"type": "text", "text": t}]), is_error: false }
+    CallResult { content: json!([{"type": "text", "text": t}]), is_error: false, structured_content: None }
 }
 /// The callee: tool `echo` answers `echoed`.
 fn base() -> FakeCapability {
     FakeCapability::new(
-        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
         HashMap::from([("echo".to_string(), text("echoed"))]),
     )
 }
 /// `guard` answers its `on_tool_call` with `meta` (None = pass).
 fn answer(cap: FakeCapability, guard: &str, meta: Option<Value>) -> FakeCapability {
-    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false }, meta)
+    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, meta)
 }
 fn failing(cap: FakeCapability, guard: &str) -> FakeCapability {
-    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: true }, None)
+    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: true, structured_content: None }, None)
 }
 fn deny() -> Option<Value> {
     Some(json!({"kubeclaw/verdict": "deny"}))
@@ -471,7 +471,7 @@ fn strict_callee() -> FakeCapability {
         vec![McpTool {
             name: "echo".into(),
             description: "d".into(),
-            input_schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}),
+            input_schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
         }],
         HashMap::from([("echo".to_string(), text("echoed"))]),
     )
@@ -537,10 +537,10 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(
         FakeCapability::new(
-            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
             HashMap::from([("ping".to_string(), text("pong"))]),
         )
-        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, deny()),
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, deny()),
     );
     let ring = KeyRing::generate("k1");
     let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
@@ -627,10 +627,10 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(
         FakeCapability::new(
-            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
             HashMap::from([("ping".to_string(), text("pong"))]),
         )
-        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, ask()),
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, ask()),
     );
     let ring = KeyRing::generate("k1");
     let (addr, _live) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
@@ -693,10 +693,10 @@ async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(
         FakeCapability::new(
-            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
             HashMap::from([("ping".to_string(), text("pong"))]),
         )
-        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, None)
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
         .with_delay(&ep("ga"), Duration::from_millis(600)),
     );
     let ring = KeyRing::generate("k1");
@@ -743,7 +743,7 @@ async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id()
     sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["ping"]'::jsonb WHERE name = 'other'"#).execute(&pool).await.unwrap();
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(FakeCapability::new(
-        vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+        vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
         HashMap::from([("ping".to_string(), text("pong"))]),
     ));
     let ring = KeyRing::generate("k1");

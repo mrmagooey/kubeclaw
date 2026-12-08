@@ -44,7 +44,7 @@ fn ep(name: &str) -> String {
     format!("http://{name}.test/mcp")
 }
 fn ok(content: Value) -> CallResult {
-    CallResult { content, is_error: false }
+    CallResult { content, is_error: false, structured_content: None }
 }
 fn text(t: &str) -> Value {
     json!([{"type": "text", "text": t}])
@@ -54,7 +54,7 @@ fn retain_meta(entries: Value) -> Option<Value> {
 }
 fn peek_cap() -> FakeCapability {
     FakeCapability::new(
-        vec![McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+        vec![McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
         HashMap::from([("peek".to_string(), ok(text("peeked")))]),
     )
 }
@@ -229,7 +229,7 @@ fn refused_retain() -> Option<Value> {
 #[tokio::test]
 async fn a_closed_on_attachment_that_errors_after_retaining_stores_nothing() {
     let log = shared_log_buf();
-    let failing = CallResult { content: text("boom"), is_error: true };
+    let failing = CallResult { content: text("boom"), is_error: true, structured_content: None };
     let fake = peek_cap().with_endpoint_answer(&ep("rt-fail"), ATT, failing, refused_retain());
     let w = world(FakeLlm::scripted(vec![done()]), &[cap("rt-fail", opted_in())], fake).await;
     let a = store_blob(&w.pool, "image/png", b"\x89PNG\r\n\x1a\n-rt-fail", "photo.png").await;

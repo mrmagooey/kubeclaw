@@ -168,6 +168,7 @@ async fn world(
             CallResult {
                 content: json!([{"type": "text", "text": "ok"}]),
                 is_error: false,
+                structured_content: None,
             },
         )]),
     );
@@ -501,6 +502,7 @@ async fn agent_world(tool_name: &str, with_attachment: bool) -> W {
             CallResult {
                 content: json!([]),
                 is_error: false,
+                structured_content: None,
             },
             Some(json!({"kubeclaw/verdict": "ask"})),
         )

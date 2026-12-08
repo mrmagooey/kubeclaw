@@ -443,7 +443,7 @@ async fn a_refused_user_credential_call_never_advances_capability_health() {
                 "lookup".to_string(),
                 CallResult {
                     content: json!([]),
-                    is_error: false,
+                    is_error: false, structured_content: None,
                 },
             )]),
         );
@@ -508,7 +508,7 @@ async fn the_fake_records_the_token_the_arm_minted() {
             "lookup".to_string(),
             CallResult {
                 content: json!([]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         )]),
     ));
@@ -527,11 +527,11 @@ const GH_EP: &str = "http://gh.test/mcp";
 fn hook_cap() -> Arc<FakeCapability> {
     let ok = |t: &str| CallResult {
         content: json!([{"type": "text", "text": t}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     let empty = || CallResult {
         content: json!([]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     Arc::new(FakeCapability::new(
         vec![tool("lookup")],
@@ -831,7 +831,7 @@ async fn on_turn_reply_of_a_user_credentials_capability_gets_no_header_on_a_dire
     .await;
     let ok = || CallResult {
         content: json!([]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     let cap = Arc::new(FakeCapability::new(
         vec![tool("lookup")],

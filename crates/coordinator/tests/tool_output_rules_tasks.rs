@@ -714,7 +714,7 @@ async fn guarded(d: &D, answer: (CallResult, Option<Value>)) -> Arc<TurnDeps> {
 }
 
 fn replace_answer(text: &str) -> (CallResult, Option<Value>) {
-    (CallResult { content: json!([{"type": "text", "text": text}]), is_error: false }, Some(json!({"kubeclaw/verdict": "replace"})))
+    (CallResult { content: json!([{"type": "text", "text": text}]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "replace"})))
 }
 
 #[tokio::test]
@@ -733,7 +733,7 @@ async fn delivery_guard_replace_is_filtered() {
 
     // A `Withheld` verdict has no replacement text: nothing is scanned.
     let d = d_world(1, vec![key_rule(&["*"])]).await;
-    let deny = (CallResult { content: json!([]), is_error: false }, Some(json!({"kubeclaw/verdict": "deny"})));
+    let deny = (CallResult { content: json!([]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "deny"})));
     let deps = guarded(&d, deny).await;
     let row = completed_job(&d.pool, d.principal, "c1", "slow", json!([{"type": "text", "text": "clean result"}]), false).await;
     tokio::time::timeout(HANG, task_tick_and_wait(&deps)).await.unwrap();

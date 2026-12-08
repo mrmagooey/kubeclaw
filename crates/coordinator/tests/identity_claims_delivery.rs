@@ -107,7 +107,7 @@ async fn register_capability(
 fn text(t: &str) -> CallResult {
     CallResult {
         content: serde_json::json!([{"type": "text", "text": t}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 
@@ -127,7 +127,7 @@ async fn world(verification: &str) -> World {
         vec![McpTool {
             name: "echo".into(),
             description: "d".into(),
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }],
         results,
     ));

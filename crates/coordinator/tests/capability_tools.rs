@@ -133,7 +133,7 @@ async fn capability_tools_appear_qualified_and_hooks_are_hidden() {
             McpTool {
                 name: "kubeclaw/on_turn_pre".to_string(),
                 description: "hook".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
             },
         ],
         HashMap::new(),
@@ -193,7 +193,7 @@ async fn dotted_hook_names_are_hidden_from_the_model() {
     let hook = |n: &str| McpTool {
         name: n.to_string(),
         description: "hook".to_string(),
-        input_schema: serde_json::json!({"type": "object"}),
+        input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
     };
     let fake = FakeCapability::new(
         vec![
@@ -489,7 +489,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
         "search".to_string(),
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "found it"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("search")], results));
@@ -680,7 +680,7 @@ fn search_fake(meta: Option<serde_json::Value>, is_error: bool) -> std::sync::Ar
         "search".to_string(),
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "found it"}]),
-            is_error,
+            is_error, structured_content: None,
         },
     );
     let mut f = FakeCapability::new(vec![tool("search")], results);
@@ -1024,7 +1024,7 @@ async fn step_9_reauthorizes_the_per_tool_resource_and_a_revoked_tool_is_refused
     let mut results = HashMap::new();
     results.insert(
         "whoami".to_string(),
-        CallResult { content: serde_json::json!([{"type": "text", "text": "me"}]), is_error: false },
+        CallResult { content: serde_json::json!([{"type": "text", "text": "me"}]), is_error: false, structured_content: None },
     );
     // Control: the unrevoked per-tool principal's call reaches the capability.
     let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("whoami")], results.clone()));
@@ -1058,7 +1058,7 @@ async fn a_capability_level_grant_calls_are_audited_as_capability_slash_tool() {
     let mut results = HashMap::new();
     results.insert(
         "echo".to_string(),
-        CallResult { content: serde_json::json!([{"type": "text", "text": "hi"}]), is_error: false },
+        CallResult { content: serde_json::json!([{"type": "text", "text": "hi"}]), is_error: false, structured_content: None },
     );
     let fake = std::sync::Arc::new(FakeCapability::new(vec![tool("echo")], results));
     one_call_turn(&pool, p, "chan-a2", std::sync::Arc::new(SqlPolicyEngine::new(pool.clone())), fake.clone(), "echo__echo").await;

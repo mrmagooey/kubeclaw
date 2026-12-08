@@ -1863,7 +1863,7 @@ impl Recorder {
         McpTool {
             name: name.into(),
             description: format!("{name} tool"),
-            input_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }
     }
     fn with_tools(mut self, endpoint: &str, tools: &[&str]) -> Self {
@@ -1929,7 +1929,7 @@ impl CapabilityClient for Recorder {
         }
         Ok(CallResult {
             content: json!([{"type": "text", "text": "called"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         })
     }
 }
@@ -2805,7 +2805,7 @@ async fn tools_call_validates_arguments_against_the_listed_schema_after_one_cach
         vec![McpTool {
             name: "ping".into(),
             description: "d".into(),
-            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}), title: None, output_schema: None, annotations: None,
         }],
     );
     let (gw, rec) = start_mcp(cfg(), rec).await;
@@ -6821,7 +6821,7 @@ async fn mcp_invalid_arguments_are_refused_before_quota() {
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     };
     let rec = Recorder::default().with_listed(&ep("mail"), vec![send]);
     let (gw, rec) = start_mcp(cfg(), rec).await;

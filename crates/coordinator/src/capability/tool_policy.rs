@@ -256,7 +256,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn t(name: &str, description: &str) -> McpTool {
-        McpTool { name: name.into(), description: description.into(), input_schema: json!({"type": "object"}) }
+        McpTool { name: name.into(), description: description.into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
     }
     fn policy(allow: Option<&[&str]>, pins: &[(&str, String)], descriptions: &[(&str, &str)]) -> ToolPolicy {
         ToolPolicy {
@@ -277,7 +277,7 @@ mod tests {
         let tool = McpTool {
             name: "echo".into(),
             description: "Echo the text back.".into(),
-            input_schema: json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+            input_schema: json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}), title: None, output_schema: None, annotations: None,
         };
         assert_eq!(
             canonical_of(&tool),
@@ -288,8 +288,8 @@ mod tests {
 
     #[test]
     fn the_digest_ignores_key_order_but_not_array_order_or_any_hashed_field() {
-        let a = McpTool { name: "x".into(), description: "d".into(), input_schema: json!({"a": 1, "b": {"c": 2, "d": 3}}) };
-        let b = McpTool { name: "x".into(), description: "d".into(), input_schema: serde_json::from_str(r#"{"b":{"d":3,"c":2},"a":1}"#).unwrap() };
+        let a = McpTool { name: "x".into(), description: "d".into(), input_schema: json!({"a": 1, "b": {"c": 2, "d": 3}}), title: None, output_schema: None, annotations: None };
+        let b = McpTool { name: "x".into(), description: "d".into(), input_schema: serde_json::from_str(r#"{"b":{"d":3,"c":2},"a":1}"#).unwrap(), title: None, output_schema: None, annotations: None };
         assert_eq!(tool_digest(&a), tool_digest(&b), "object key order does not matter, at any depth");
         let arr1 = McpTool { input_schema: json!({"enum": ["a", "b"]}), ..a.clone() };
         let arr2 = McpTool { input_schema: json!({"enum": ["b", "a"]}), ..a.clone() };
@@ -306,13 +306,13 @@ mod tests {
     #[test]
     fn missing_description_and_schema_defaults_hash_as_empty_string_and_empty_object() {
         // The client parses a missing description as "" and a missing inputSchema as {}; the digest sees exactly those.
-        let none = McpTool { name: "n".into(), description: String::new(), input_schema: json!({}) };
+        let none = McpTool { name: "n".into(), description: String::new(), input_schema: json!({}), title: None, output_schema: None, annotations: None };
         assert_eq!(canonical_of(&none), r#"{"description":"","inputSchema":{},"name":"n"}"#);
     }
 
     #[test]
     fn strings_are_escaped_the_serde_json_way_and_numbers_keep_their_text() {
-        let tool = McpTool { name: "n".into(), description: "q\"\\\n\u{1}é".into(), input_schema: json!({"min": 1.5, "big": 12345678901234567890u64}) };
+        let tool = McpTool { name: "n".into(), description: "q\"\\\n\u{1}é".into(), input_schema: json!({"min": 1.5, "big": 12345678901234567890u64}), title: None, output_schema: None, annotations: None };
         let c = canonical_of(&tool);
         assert!(c.contains(r#""description":"q\"\\\n\u0001é""#), "{c}");
         assert!(c.contains(r#""min":1.5"#) && c.contains(r#""big":12345678901234567890"#), "{c}");

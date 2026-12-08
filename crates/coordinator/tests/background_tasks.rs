@@ -39,7 +39,7 @@ fn fake(meta: Option<serde_json::Value>, is_error: bool) -> Arc<FakeCapability> 
         "slow_task".to_string(),
         CallResult {
             content: json!([{"type": "text", "text": "scan started"}]),
-            is_error,
+            is_error, structured_content: None,
         },
     );
     let f = FakeCapability::new(vec![tool("slow_task")], results);
@@ -342,7 +342,7 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
         "slow_task".into(),
         CallResult {
             content: json!([{"type":"text","text":"x"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let f2 = Arc::new(
@@ -517,14 +517,14 @@ async fn a_hook_result_with_a_meta_never_creates_a_task() {
         "kubeclaw/on_turn_pre".to_string(),
         CallResult {
             content: json!([{"type":"text","text":"ctx"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     results.insert(
         "slow_task".to_string(),
         CallResult {
             content: json!([{"type":"text","text":"scan started"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let meta = slow_task_meta("hook-1", 60, "d");
@@ -669,7 +669,7 @@ async fn call_named(w: &W, raw: &str, ext: &str, conv_ref: &str) {
         raw.to_string(),
         CallResult {
             content: json!([{"type": "text", "text": "scan started"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let f = Arc::new(

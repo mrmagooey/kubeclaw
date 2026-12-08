@@ -896,6 +896,7 @@ async fn a_turn_tool_call_feeds_the_state_machine_and_a_user_error_does_not() {
         CallResult {
             content: json!([{"type": "text", "text": "found"}]),
             is_error: false,
+            structured_content: None,
         },
     );
     let fake = Arc::new(FakeCapability::new(vec![tool("search")], results));
@@ -1216,6 +1217,7 @@ async fn an_mcp_tool_call_is_not_gated_feeds_the_machine_and_a_success_heals() {
         CallResult {
             content: json!([{"type": "text", "text": "ok"}]),
             is_error: false,
+            structured_content: None,
         },
     );
     let fake = Arc::new(FakeCapability::new(vec![tool("search")], results));
@@ -1367,6 +1369,7 @@ fn is_error_results() -> HashMap<String, CallResult> {
         CallResult {
             content: json!([{"type": "text", "text": "bad arguments"}]),
             is_error: true,
+            structured_content: None,
         },
     );
     results

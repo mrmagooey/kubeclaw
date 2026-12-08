@@ -1,0 +1,214 @@
+//! MCP `structuredContent` handling (C5): validation against the tool's listed `outputSchema` and the model-facing rendering.
+//!
+//! `structuredContent` is untrusted data from the capability. It is checked, never trusted: an invalid one replaces the whole
+//! result with a fixed error. The model, the output rules and the transcript see `content` only, so a server that returns only
+//! `structuredContent` gets one text block carrying its compact JSON.
+
+use super::CallResult;
+use serde_json::{json, Value};
+
+/// The model-visible text of a result whose `structuredContent` does not match the tool's `outputSchema`. Fixed: the
+/// capability's values and the validator's messages are never echoed.
+pub const MISMATCH_TEXT: &str =
+    "tool returned structured content that does not match its output schema";
+
+/// Validates `result.structured_content` against `output_schema`. The bool is true when the result was replaced by the
+/// schema-mismatch error (`isError: true`, no `structured_content`).
+///
+/// * An `isError: true` result is never validated.
+/// * No schema listed: the result passes unchanged.
+/// * A schema that does not compile (remote, untrusted data; an external `$ref` is such a failure) fails open, with a WARN.
+/// * A schema listed but no `structuredContent` on a non-error result: a WARN (tool name only), and the result passes.
+pub fn finish(tool: &str, result: CallResult, output_schema: Option<&Value>) -> (CallResult, bool) {
+    let Some(schema) = output_schema else {
+        return (result, false);
+    };
+    if result.is_error {
+        return (result, false);
+    }
+    let compiled = match kubeclaw_proto::ArgsSchema::compile(schema) {
+        Ok(c) => c,
+        Err(e) => {
+            warn_once(
+                tool,
+                || tracing::warn!(tool, error = %e, "tool output schema does not compile; its structured content is not validated"),
+            );
+            return (result, false);
+        }
+    };
+    let Some(structured) = result.structured_content.as_ref() else {
+        tracing::warn!(
+            tool,
+            "tool listed an output schema but its result carried no structured content"
+        );
+        return (result, false);
+    };
+    let violations = compiled.errors(structured);
+    if violations.is_empty() {
+        return (result, false);
+    }
+    // Count only: the violation text quotes the capability's values.
+    tracing::warn!(
+        tool,
+        violations = violations.len(),
+        "tool structured content does not match its output schema"
+    );
+    let replaced = CallResult {
+        content: json!([{"type": "text", "text": MISMATCH_TEXT}]),
+        is_error: true,
+        structured_content: None,
+    };
+    (replaced, true)
+}
+
+/// The model-facing `{content, isError}` for `result`. When `structured_content` is present and `content` has no `text` block,
+/// one text block with its compact JSON is appended; otherwise `content` is untouched (no duplicate of the same data).
+pub fn render_for_model(result: &CallResult) -> Value {
+    let mut content = result.content.clone();
+    if let Some(structured) = &result.structured_content {
+        let has_text = content.as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        });
+        if !has_text {
+            let block = json!({"type": "text", "text": serde_json::to_string(structured).unwrap_or_default()});
+            match content.as_array_mut() {
+                Some(blocks) => blocks.push(block),
+                None => content = json!([block]),
+            }
+        }
+    }
+    json!({"content": content, "isError": result.is_error})
+}
+
+/// `finish`, then `render_for_model`: the model-facing value and whether the result was replaced by the mismatch error.
+pub fn finish_and_render(
+    tool: &str,
+    result: CallResult,
+    output_schema: Option<&Value>,
+) -> (Value, bool) {
+    let (result, mismatch) = finish(tool, result, output_schema);
+    (render_for_model(&result), mismatch)
+}
+
+/// Logs a compile failure the first time a given tool name hits it in this process, so a broken schema does not flood the log.
+fn warn_once(tool: &str, log: impl FnOnce()) {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let first = seen
+        .lock()
+        .map(|mut s| s.len() < 1024 && s.insert(tool.to_string()))
+        .unwrap_or(false);
+    if first {
+        log();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema() -> Value {
+        json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]})
+    }
+    fn result(content: Value, structured: Option<Value>, is_error: bool) -> CallResult {
+        CallResult {
+            content,
+            is_error,
+            structured_content: structured,
+        }
+    }
+
+    #[test]
+    fn valid_structured_content_passes() {
+        let r = result(json!([]), Some(json!({"n": 1})), false);
+        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        assert!(!replaced);
+        assert_eq!(out, r);
+    }
+
+    #[test]
+    fn invalid_structured_content_becomes_the_fixed_error() {
+        let r = result(
+            json!([{"type": "text", "text": "hi"}]),
+            Some(json!({"n": "secret-value"})),
+            false,
+        );
+        let (out, replaced) = finish("t", r, Some(&schema()));
+        assert!(replaced);
+        assert!(out.is_error);
+        assert_eq!(out.structured_content, None);
+        assert_eq!(
+            out.content,
+            json!([{"type": "text", "text": "tool returned structured content that does not match its output schema"}])
+        );
+    }
+
+    #[test]
+    fn missing_structured_content_with_a_schema_passes_with_a_warning() {
+        let r = result(json!([{"type": "text", "text": "hi"}]), None, false);
+        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        assert!(!replaced);
+        assert_eq!(out, r);
+    }
+
+    #[test]
+    fn error_results_are_never_validated() {
+        let r = result(
+            json!([{"type": "text", "text": "boom"}]),
+            Some(json!({"n": "bad"})),
+            true,
+        );
+        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        assert!(!replaced);
+        assert_eq!(out, r);
+    }
+
+    #[test]
+    fn uncompilable_schema_fails_open() {
+        let r = result(json!([]), Some(json!({"n": "bad"})), false);
+        for bad in [
+            json!({"type": 12}),
+            json!({"$ref": "http://example.invalid/s.json"}),
+        ] {
+            let (out, replaced) = finish("t", r.clone(), Some(&bad));
+            assert!(!replaced);
+            assert_eq!(out, r);
+        }
+    }
+
+    #[test]
+    fn structured_only_result_gets_one_text_block() {
+        let r = result(json!([]), Some(json!({"n": 1, "s": "x"})), false);
+        let v = render_for_model(&r);
+        assert_eq!(
+            v,
+            json!({"content": [{"type": "text", "text": "{\"n\":1,\"s\":\"x\"}"}], "isError": false})
+        );
+    }
+
+    #[test]
+    fn existing_text_block_means_no_extra_block() {
+        let r = result(
+            json!([{"type": "text", "text": "hi"}]),
+            Some(json!({"n": 1})),
+            false,
+        );
+        assert_eq!(
+            render_for_model(&r),
+            json!({"content": [{"type": "text", "text": "hi"}], "isError": false})
+        );
+        // An image block is not a text block: the JSON is still appended.
+        let img = result(
+            json!([{"type": "image", "data": "x"}]),
+            Some(json!({"n": 1})),
+            false,
+        );
+        assert_eq!(
+            render_for_model(&img)["content"].as_array().map(Vec::len),
+            Some(2)
+        );
+    }
+}

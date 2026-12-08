@@ -32,7 +32,7 @@ fn ep(name: &str) -> String {
 }
 
 fn peek_tool() -> McpTool {
-    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 
 /// What `nf` answers for one hook: its result content, `isError`, and `_meta`.
@@ -50,10 +50,10 @@ fn notice_for(hook: &'static str, text: Value) -> Answer {
 fn fake(answers: Vec<Answer>) -> FakeCapability {
     let mut f = FakeCapability::new(
         vec![peek_tool()],
-        HashMap::from([("peek".to_string(), CallResult { content: json!([{"type": "text", "text": "mail body"}]), is_error: false })]),
+        HashMap::from([("peek".to_string(), CallResult { content: json!([{"type": "text", "text": "mail body"}]), is_error: false, structured_content: None })]),
     );
     for a in answers {
-        f = f.with_endpoint_answer(&ep("nf"), a.hook, CallResult { content: a.content, is_error: a.is_error }, a.meta);
+        f = f.with_endpoint_answer(&ep("nf"), a.hook, CallResult { content: a.content, is_error: a.is_error, structured_content: None }, a.meta);
     }
     f
 }
@@ -528,7 +528,7 @@ async fn an_all_reply_guard_notice_is_ignored_while_the_post_notice_beside_it_is
     let cap = fake(vec![notice_for(POST, json!("from post"))]).with_endpoint_answer(
         &ep("rg"),
         REPLY,
-        CallResult { content: json!([]), is_error: false },
+        CallResult { content: json!([]), is_error: false, structured_content: None },
         Some(json!({NOTICE: "from reply", "kubeclaw/verdict": "deny"})),
     );
     let w = world(scripted(vec![common::done()]), &[POST], json!({}), cap, |_| {}).await;

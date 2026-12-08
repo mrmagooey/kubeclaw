@@ -83,7 +83,7 @@ impl BuiltinTool for StaticBuiltin {
 
 fn capability_with(content: Value, is_error: bool) -> Arc<FakeCapability> {
     let mut results = HashMap::new();
-    results.insert("show".to_string(), CallResult { content, is_error });
+    results.insert("show".to_string(), CallResult { content, is_error, structured_content: None });
     Arc::new(FakeCapability::new(vec![tool("show")], results))
 }
 
@@ -898,12 +898,12 @@ async fn links_are_delivered_from_successful_calls_only_and_filtered_and_dedupli
                 link("https://example.com/a", "dup"),
                 link("javascript:alert(1)", "evil")
             ]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     results.insert("bad".to_string(), CallResult {
         content: json!([{"type": "text", "text": "failed"}, link("https://example.com/b", "B")]),
-        is_error: true,
+        is_error: true, structured_content: None,
     });
     let cap = Arc::new(FakeCapability::new(vec![tool("ok"), tool("bad")], results));
     let llm = Arc::new(FakeLlm::scripted(vec![
@@ -992,7 +992,7 @@ async fn hook_output_never_yields_a_delivery() {
         "kubeclaw/on_turn_pre".to_string(),
         CallResult {
             content: json!([image_block(PNG, "image/png", Some(json!(["user"])))]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let cap = Arc::new(FakeCapability::new(
@@ -1095,7 +1095,7 @@ async fn attachments_and_links_never_leak_into_the_next_turn() {
                 image_block(PNG, "image/png", Some(json!(["user"]))),
                 link("https://example.com/a", "A")
             ]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let cap = Arc::new(FakeCapability::new(vec![tool("show")], results));

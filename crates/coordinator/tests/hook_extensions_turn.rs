@@ -253,7 +253,7 @@ pub fn ep(name: &str) -> String {
 pub fn ok(content: Value) -> CallResult {
     CallResult {
         content,
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 pub fn text(t: &str) -> Value {
@@ -263,7 +263,7 @@ pub fn peek_tool() -> McpTool {
     McpTool {
         name: "peek".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
     }
 }
 pub fn mail_cap() -> FakeCapability {
@@ -627,7 +627,7 @@ async fn deny_replace_and_failure_through_the_phase_audit_and_deliver_the_exact_
             REPLY,
             CallResult {
                 content: json!([]),
-                is_error: true,
+                is_error: true, structured_content: None,
             },
             None,
         )
@@ -1058,7 +1058,7 @@ async fn deny_without_a_message_closed_failure_ambiguity_and_a_valid_replace_del
             REPLY,
             CallResult {
                 content: json!([]),
-                is_error: true,
+                is_error: true, structured_content: None,
             },
             None,
         )
@@ -1116,7 +1116,7 @@ async fn an_open_failure_delivers_the_original_and_a_not_in_scope_principal_stre
             REPLY,
             CallResult {
                 content: json!([]),
-                is_error: true,
+                is_error: true, structured_content: None,
             },
             None,
         )
@@ -1739,7 +1739,7 @@ fn full_cap() -> FakeCapability {
     let tools = ["peek", "fail", "send", "read"].map(|n| McpTool {
         name: n.into(),
         description: "d".into(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
     });
     FakeCapability::new(
         tools.to_vec(),
@@ -1749,7 +1749,7 @@ fn full_cap() -> FakeCapability {
                 "fail".to_string(),
                 CallResult {
                     content: text("it failed"),
-                    is_error: true,
+                    is_error: true, structured_content: None,
                 },
             ),
             ("send".to_string(), ok(text("sent"))),
@@ -2368,13 +2368,13 @@ async fn drop_rich_ranks_below_replace_and_closed_failure_and_two_droppers_name_
     assert_eq!(w.sink.last_end().0, "gb: reply declined");
     // a closed failure outranks it
     let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({}))], image_and_link(), standard_script(), |c| {
-        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true }, None)
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true, structured_content: None }, None)
     })
     .await;
     assert_eq!(w.sink.last_end().0, "reply withheld: guard gb unavailable");
     // an open failure beside a dropper does not stop the drop
     let w = rich_case(&[guard("ga", json!({})), guard("gb", json!({"on_error": "open"}))], image_and_link(), standard_script(), |c| {
-        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true }, None)
+        ga_flag(c).with_endpoint_answer(&ep("gb"), REPLY, CallResult { content: json!([]), is_error: true, structured_content: None }, None)
     })
     .await;
     assert_eq!(w.sink.last_end().0, BOTH);

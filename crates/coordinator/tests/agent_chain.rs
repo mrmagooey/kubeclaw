@@ -98,7 +98,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, limits: AgentRunLimits) -> W {
     let model = Arc::new(Model { parent: FakeLlm::scripted(script) });
     let cap = FakeCapability::new(
         vec![tool("slow_task")],
-        HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false })]),
+        HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false, structured_content: None })]),
     )
     .with_meta("slow_task", slow_task_meta("Inner-1", 3600, "inner scan"));
     let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), Arc::new(RecordingSink::default()));

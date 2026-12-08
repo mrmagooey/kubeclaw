@@ -143,7 +143,7 @@ async fn world(router: Router, approval_timeout: Duration, guard_ask_for: Option
         common::seed_capability(&pool, "guard", GUARD_URL, &[CALL_HOOK]).await;
         grant_both(&pool, &alice, CHAN, "capability:guard").await;
         cap = cap
-            .with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false }, Some(json!({"kubeclaw/verdict": "ask"})))
+            .with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "ask"})))
             .with_verdict_only_for(ids);
     }
     let cap = Arc::new(cap);

@@ -54,7 +54,7 @@ impl CapabilityClient for Switch {
 }
 
 fn t(name: &str, description: &str) -> McpTool {
-    McpTool { name: name.into(), description: description.into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: name.into(), description: description.into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 
 fn cfg() -> ProbeConfig {

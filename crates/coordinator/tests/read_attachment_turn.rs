@@ -383,7 +383,7 @@ async fn both_built_ins_are_offered_only_to_a_principal_granted_them() {
 const RES: &str = "kubeclaw.on_tool_result";
 fn ga_world_cap(meta: Option<Value>) -> Arc<FakeCapability> {
     Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
-        "http://ga.test/mcp", RES, CallResult { content: json!([]), is_error: false }, meta,
+        "http://ga.test/mcp", RES, CallResult { content: json!([]), is_error: false, structured_content: None }, meta,
     ))
 }
 
@@ -450,7 +450,7 @@ async fn a_guard_that_replaces_the_result_stores_the_replacement_not_the_read_la
     let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         RES,
-        CallResult { content: json!([{"type": "text", "text": forged}]), is_error: false },
+        CallResult { content: json!([{"type": "text", "text": forged}]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/verdict": "replace"})),
     ));
     let llm = Arc::new(FakeLlm::scripted(vec![
