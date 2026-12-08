@@ -847,20 +847,20 @@ fn error_result(text: &str) -> serde_json::Value {
 
 /// P13: counts one in-run approval in `kubeclaw_agent_run_approvals_total` when the gate returns or is dropped. `None` run: counts nothing
 /// (a turn's own approvals are not run approvals).
-struct RunApprovalMetric {
+pub(crate) struct RunApprovalMetric {
     label: Option<(String, &'static str)>,
     outcome: std::sync::Mutex<&'static str>,
 }
 
 impl RunApprovalMetric {
-    fn new(run: Option<RunGate<'_>>) -> Self {
+    pub(crate) fn new(run: Option<RunGate<'_>>) -> Self {
         RunApprovalMetric { label: run.map(|g| (g.profile.to_string(), g.mode)), outcome: std::sync::Mutex::new("cancelled") }
     }
     /// Counts nothing when dropped (a park, or a call that was not run: neither is an approval outcome).
     fn disarm(&mut self) {
         self.label = None;
     }
-    fn set(&self, outcome: &'static str) {
+    pub(crate) fn set(&self, outcome: &'static str) {
         *self.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
     }
 }
@@ -875,7 +875,7 @@ impl Drop for RunApprovalMetric {
 
 /// The row of a foreground approval, from the view the registry entry holds; `required` is the call's recorded `invoke` resources (O3).
 fn foreground_row(
-    ctx: &TurnContext,
+    ctx: &PromptSubject<'_>,
     view: &approval::ApprovalView,
     expires_at: chrono::DateTime<chrono::Utc>,
     required: Option<Vec<String>>,
@@ -883,9 +883,9 @@ fn foreground_row(
     kubeclaw_store::approval_request::NewApproval {
         id: view.id,
         principal: ctx.principal.0,
-        turn_id: ctx.turn_id.0.clone(),
-        channel_instance: ctx.channel_instance.clone(),
-        conversation_ref: ctx.conversation_ref.clone(),
+        turn_id: ctx.turn_id.to_string(),
+        channel_instance: ctx.channel_instance.to_string(),
+        conversation_ref: ctx.conversation_ref.to_string(),
         tool: view.tool.clone(),
         source: view.source.clone(),
         reasons: view.reasons.clone(),
@@ -1049,21 +1049,173 @@ async fn approval_gate(
         }
         return GateOutcome::Parked;
     }
-    let slot = control::SlotKey::new(&ctx.channel_instance, &ctx.conversation_ref);
-    let owner = control::Owner::new(ctx.principal, ctx.native_identity.as_deref().unwrap_or(""));
+    let asked: Vec<(&str, Option<&str>)> = asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    let input = PromptInput {
+        name,
+        canon: &canon,
+        key,
+        source: approval::approval_source(source, agent_profile, agent_attachments),
+        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        asked: &asked,
+        rewritten_by,
+        rationale,
+        // O3: every resource this call needs, recorded on the registry entry and the row (never on the view, which clients see).
+        required: required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty())),
+        timeout_cap: None,
+        run,
+        approvals,
+        metric: &metric,
+    };
+    prompt_and_wait(deps, &PromptSubject::of(ctx), input).await
+}
+
+/// Who a prompt is for: the turn's owner and the conversation the prompt is delivered to. Built from a turn's context
+/// (`PromptSubject::of`) or from the `ApprovalContext` a live turn registered (`ApprovalContext::subject`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PromptSubject<'a> {
+    pub principal: PrincipalId,
+    pub turn_id: &'a str,
+    pub channel_instance: &'a str,
+    pub conversation_ref: &'a str,
+    pub native_identity: Option<&'a str>,
+    /// The subagent run the call belongs to (lineage on the audit rows and the request's label); `None` for a turn's own call.
+    pub agent_run: Option<uuid::Uuid>,
+}
+
+impl<'a> PromptSubject<'a> {
+    fn of(ctx: &'a TurnContext) -> Self {
+        PromptSubject {
+            principal: ctx.principal,
+            turn_id: &ctx.turn_id.0,
+            channel_instance: &ctx.channel_instance,
+            conversation_ref: &ctx.conversation_ref,
+            native_identity: ctx.native_identity.as_deref(),
+            agent_run: ctx.agent_run(),
+        }
+    }
+}
+
+/// C7: what a nested call of this turn needs to prompt the turn's user: `Some` only with a user present and outside an agent run (a run's
+/// approvals route to the root turn's gate through the run's own sink, so a nested call from inside one stays refused).
+pub(crate) fn approval_context_of(ctx: &TurnContext) -> Option<live::ApprovalContext> {
+    (agent::user_present(ctx) && ctx.agent_run().is_none()).then(|| live::ApprovalContext {
+        principal: ctx.principal,
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        native_identity: ctx.native_identity.clone(),
+    })
+}
+
+impl live::ApprovalContext {
+    /// The subject of a prompt for the turn this context was registered for. A registered context never belongs to an agent run.
+    #[allow(dead_code)] // the workload gateway's nested-approval path (C7 Task 2)
+    pub(crate) fn subject<'a>(&'a self, turn_id: &'a str) -> PromptSubject<'a> {
+        PromptSubject {
+            principal: self.principal,
+            turn_id,
+            channel_instance: &self.channel_instance,
+            conversation_ref: &self.conversation_ref,
+            native_identity: self.native_identity.as_deref(),
+            agent_run: None,
+        }
+    }
+}
+
+/// The latest end of a prompt's wait, for a caller bounded by something other than the approval timeout (C7-3: the delegation token).
+/// Measured after the per-turn approval lock is held: less than `min_wait` left (or nothing) refuses `cannot_wait` without prompting.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimeoutCap {
+    pub latest_end: tokio::time::Instant,
+    pub min_wait: std::time::Duration,
+}
+
+/// What `prompt_and_wait` asks about: the call and how it is shown, keyed and recorded.
+pub(crate) struct PromptInput<'a> {
+    pub name: &'a str,
+    /// The canonical string the gate digests and shows.
+    pub canon: &'a str,
+    /// The key under which a decline is remembered in `approvals` (and read from it after the lock).
+    pub key: &'a approval::ApprovalKey,
+    /// The row's and the view's `source` (`approval::approval_source`, or the gateway's).
+    pub source: serde_json::Value,
+    /// The row's and the view's `reasons` (`approval::approval_reasons`).
+    pub reasons: serde_json::Value,
+    /// The guards that asked, `(capability, reason)`, for the text prompt.
+    pub asked: &'a [(&'a str, Option<&'a str>)],
+    pub rewritten_by: Option<&'a str>,
+    /// UNTRUSTED display and audit text only.
+    pub rationale: Option<&'a str>,
+    /// The call's recorded `invoke` resources (O3).
+    pub required: Option<Vec<String>>,
+    pub timeout_cap: Option<TimeoutCap>,
+    /// `Some` for a subagent run's call: its deadline and label.
+    pub run: Option<RunGate<'a>>,
+    /// Where a decline is remembered for the rest of the turn. A caller that must not share the turn's memory passes a fresh one.
+    pub approvals: &'a approval::TurnApprovals,
+    /// How the approval is counted (P13); `RunApprovalMetric::new(None)` counts nothing.
+    pub metric: &'a RunApprovalMetric,
+}
+
+/// Spec 4.3: from the per-turn approval lock to the decision. Registers, prompts, writes the row, waits and resolves. Cancel and
+/// deadline drop this future, and with it the registry guard and the row task's channel (the row resolves `turn_cancelled`).
+pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>, input: PromptInput<'_>) -> GateOutcome {
+    use approval::Refusal;
+    let PromptInput { name, canon, key, source, reasons, asked, rewritten_by, rationale, required, timeout_cap, run, approvals, metric } = input;
+    let via = approval::Surface::Channel.via(subject.channel_instance);
+    let log_refusal = |reason: &'static str| {
+        tracing::info!(turn_id = %subject.turn_id, tool = %name, reason, "tool approval refused");
+    };
+    let refuse_resolved = |r: Refusal| {
+        log_refusal(r.reason());
+        approvals.record(key, r);
+        GateOutcome::Refused(failure::from_approval_refusal(r), error_result(r.text()))
+    };
+    let audit = |reason: &'static str| async {
+        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+            &deps.pool,
+            subject.principal.0,
+            name,
+            reason,
+            Some(subject.turn_id),
+            &via,
+            rationale,
+            subject.agent_run,
+        )
+        .await
+        {
+            tracing::error!(error = ?e, turn_id = %subject.turn_id, tool = %name, "recording an approval refusal failed");
+        }
+    };
+    let refuse = |r: Refusal| async move {
+        metric.set("refused");
+        audit(r.reason()).await;
+        refuse_resolved(r)
+    };
+    let slot = control::SlotKey::new(subject.channel_instance, subject.conversation_ref);
+    let owner = control::Owner::new(subject.principal, subject.native_identity.unwrap_or(""));
     // P4: one approval at a time per turn. The wait for the mutex is bounded by whatever drops this future (the run's deadline, the turn's
     // cancel); a turn that is not live fails closed. Held until this function returns; the registry entry is gone by then.
-    let Some(approval_lock) = deps.live_turns.approval_lock(&ctx.turn_id.0) else {
+    let Some(approval_lock) = deps.live_turns.approval_lock(subject.turn_id) else {
         return refuse(Refusal::PromptFailed).await;
     };
     let _turn_approval = approval_lock.lock_owned().await;
     // An approval decided while this call queued may have declined the same call.
     if let Some(text) = approvals.recorded(key) {
         metric.set("refused");
-        note_refusal("repeat_declined").await;
+        audit("repeat_declined").await;
+        log_refusal("repeat_declined");
         return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(text));
     }
     let mut timeout = deps.turn_control.approval_timeout();
+    // C7-3: a caller bounded by something other than a run (a delegation token) gives the latest end of the wait. It is measured here,
+    // after the lock, so a call that queued behind another one sees what is left.
+    if let Some(cap) = timeout_cap {
+        let remaining = cap.latest_end.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || remaining < cap.min_wait {
+            return refuse(Refusal::CannotWait).await;
+        }
+        timeout = timeout.min(remaining);
+    }
     // P3: the wait ends no later than the run's own deadline.
     let run_bound = run.map(|g| g.deadline);
     if let Some(d) = run_bound {
@@ -1074,31 +1226,27 @@ async fn approval_gate(
         }
         timeout = timeout.min(remaining);
     }
-    let asked: Vec<(&str, Option<&str>)> =
-        asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
-    // O3: every resource this call needs, recorded on the registry entry and the row (never on the view, which clients see).
-    let required = required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty()));
     let mut view = approval::ApprovalView {
         announced: false,
         decided_by: None,
         id: uuid::Uuid::new_v4(),
-        principal: ctx.principal,
+        principal: subject.principal,
         state: approval::ApprovalState::Pending,
         resolution: None,
         tool: name.to_string(),
-        source: approval::approval_source(source, agent_profile, agent_attachments),
-        reasons: approval::approval_reasons(source, profile_requires_approval, &asked),
+        source,
+        reasons,
         rewritten_by: rewritten_by.map(str::to_string),
-        arguments_sha256: approval::arguments_sha256(&canon),
-        turn_id: ctx.turn_id.0.clone(),
-        channel_instance: ctx.channel_instance.clone(),
-        conversation_ref: ctx.conversation_ref.clone(),
+        arguments_sha256: approval::arguments_sha256(canon),
+        turn_id: subject.turn_id.to_string(),
+        channel_instance: subject.channel_instance.to_string(),
+        conversation_ref: subject.conversation_ref.to_string(),
         created_at: chrono::Utc::now(),
         expires_at: chrono::Utc::now(),
         decided_at: None,
         rationale: rationale.map(str::to_string),
         // P12: the label of a request raised inside a run; a foreground one is never parked.
-        agent_run: run.zip(ctx.agent_run()).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string(), api_key: None }),
+        agent_run: run.zip(subject.agent_run).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string(), api_key: None }),
         parked: false,
     };
     let id = view.id;
@@ -1106,25 +1254,25 @@ async fn approval_gate(
 
     // Spec 4.3 step 1: register an unpublished entry.
     let Ok(approval::Registered { code, mut rx, guard: _guard, expires_at, deadline }) =
-        registry.register_with(&slot, owner, view.clone(), canon.clone(), required.clone(), timeout)
+        registry.register_with(&slot, owner, view.clone(), canon.to_string(), required.clone(), timeout)
     else {
         return refuse(Refusal::PromptFailed).await;
     };
     view.expires_at = expires_at;
 
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
-    let feature = deps.outbound.approvals_enabled(&ctx.turn_id.0);
-    let prompt = approval::render_prompt_in_run(name, &canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, &asked, run.map(|g| g.profile));
+    let feature = deps.outbound.approvals_enabled(subject.turn_id);
+    let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile));
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
         let frame = kubeclaw_proto::channel::ApprovalRequest {
             approval: Some(view.to_proto()),
-            arguments_json: canon.clone(),
+            arguments_json: canon.to_string(),
             prompt_text: prompt,
         };
-        deps.outbound.send_approval_request(&ctx.turn_id.0, &fresh, frame).await
+        deps.outbound.send_approval_request(subject.turn_id, &fresh, frame).await
     } else {
-        deps.outbound.send_ephemeral_reply(&ctx.turn_id.0, &fresh, &ctx.conversation_ref, &prompt).await
+        deps.outbound.send_ephemeral_reply(subject.turn_id, &fresh, subject.conversation_ref, &prompt).await
     };
     if outcome != RouteOutcome::Delivered {
         registry.take(id);
@@ -1133,7 +1281,7 @@ async fn approval_gate(
 
     // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
     // resolves the row `cancelled` / `turn_cancelled`.
-    let row = foreground_row(ctx, &view, expires_at, required);
+    let row = foreground_row(subject, &view, expires_at, required);
     let approval_row::RowTask { inserted, resolve } =
         approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
     // A closed channel (the task died during the insert) is an insert failure too.
@@ -1148,10 +1296,10 @@ async fn approval_gate(
             let _ = ack.send(approval::Recorded::Resolved(failed.clone()));
         }
         if feature {
-            deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&failed)).await;
+            deps.outbound.send_approval_resolved(subject.turn_id, resolved_frame(&failed)).await;
         }
         // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
-        tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, reason = "record_failed", "tool approval could not be recorded");
+        tracing::error!(turn_id = %subject.turn_id, tool = %name, reason = "record_failed", "tool approval could not be recorded");
         return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
     }
 
@@ -1182,12 +1330,37 @@ async fn approval_gate(
         Woke::Deadline => None,
     };
 
+    let (refusal, committed) = resolve_prompt(deps, subject, metric, view, msg, resolve, feature).await;
+    match refusal {
+        None if committed => {
+            tracing::info!(turn_id = %subject.turn_id, tool = %name, reason = "approved", "tool approval granted");
+            GateOutcome::Proceed
+        }
+        None => {
+            tracing::error!(turn_id = %subject.turn_id, tool = %name, "recording an approval failed; the tool call is not run");
+            GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT))
+        }
+        Some(r) => refuse_resolved(r),
+    }
+}
+
+/// Steps 6 and 7 of `prompt_and_wait`: sends the decision (`None`: the wait expired) to the row task, awaits its commit and sends the
+/// resolved frame. Returns the refusal the decision carries (`None` for an approval) and whether the row committed.
+async fn resolve_prompt(
+    deps: &TurnDeps,
+    subject: &PromptSubject<'_>,
+    metric: &RunApprovalMetric,
+    view: approval::ApprovalView,
+    msg: Option<approval::DecisionMsg>,
+    resolve: tokio::sync::oneshot::Sender<approval_row::RowResolution>,
+    feature: bool,
+) -> (Option<approval::Refusal>, bool) {
     // Step 6: send the resolution to the row task and await its result. The task announces `Resolved` and answers the ack
     // itself, so a turn dropped from here on cannot lose either.
     let delegate = msg.as_ref().and_then(|m| m.surface.delegate().cloned());
     let (outcome, ack) = match msg {
-        Some(mut m) => (outcome_of(Some(&m), &ctx.channel_instance), m.ack.take()),
-        None => (outcome_of(None, &ctx.channel_instance), None),
+        Some(mut m) => (outcome_of(Some(&m), subject.channel_instance), m.ack.take()),
+        None => (outcome_of(None, subject.channel_instance), None),
     };
     let mut resolved_view = view;
     metric.set(outcome_metric(outcome.state));
@@ -1221,19 +1394,9 @@ async fn approval_gate(
             shown.state = approval::ApprovalState::Cancelled;
             shown.resolution = Some(approval::Resolution::RecordFailed);
         }
-        deps.outbound.send_approval_resolved(&ctx.turn_id.0, resolved_frame(&shown)).await;
+        deps.outbound.send_approval_resolved(subject.turn_id, resolved_frame(&shown)).await;
     }
-    match outcome.refusal {
-        None if committed => {
-            tracing::info!(turn_id = %ctx.turn_id.0, tool = %name, reason = "approved", "tool approval granted");
-            GateOutcome::Proceed
-        }
-        None => {
-            tracing::error!(turn_id = %ctx.turn_id.0, tool = %name, "recording an approval failed; the tool call is not run");
-            GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT))
-        }
-        Some(r) => refuse_resolved(r),
-    }
+    (outcome.refusal, committed)
 }
 
 /// The `kubeclaw_tool_approvals` outcome label of a resolved gate.
@@ -1457,7 +1620,7 @@ fn claim_park(cell: &std::sync::Mutex<Option<ParkedCall>>, call: ParkedCall) -> 
 }
 
 /// What the approval gate decided.
-enum GateOutcome {
+pub(crate) enum GateOutcome {
     Proceed,
     /// The model-visible refusal and its code.
     Refused(failure::FailureCode, serde_json::Value),
@@ -1485,7 +1648,7 @@ impl PreApproval {
 /// P3), and the run's label for the request and the metric. `None` in `CallEnv` for a turn's own calls, whose gate path is the
 /// `Inbound` check.
 #[derive(Clone, Copy)]
-struct RunGate<'a> {
+pub(crate) struct RunGate<'a> {
     disposition: Disposition,
     deadline: tokio::time::Instant,
     profile: &'a str,
@@ -4556,7 +4719,7 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency()) {
+    let _live = match deps.live_turns.register_with_approval_context(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency(), approval_context_of(&ctx)) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
@@ -5957,6 +6120,32 @@ mod claims_site_tests {
             let winners: Vec<usize> = wins.iter().filter(|(_, w)| *w).map(|(i, _)| *i).collect();
             assert_eq!(winners.len(), 1, "exactly one racer parks: {wins:?}");
             assert_eq!(cell.lock().unwrap().as_ref().unwrap().tool_use_id, winners[0].to_string());
+        }
+    }
+
+    /// C7: a turn registers an approval context only with a user present and outside an agent run.
+    #[test]
+    fn approval_context_is_registered_only_with_a_user_present() {
+        let mut c = ctx_for(uuid::Uuid::new_v4());
+        c.native_identity = Some("alice".into());
+        let got = approval_context_of(&c).expect("an inbound turn has a user present");
+        assert_eq!((got.principal, got.channel_instance.as_str(), got.conversation_ref.as_str(), got.native_identity.as_deref()), (c.principal, "chan", "conv", Some("alice")));
+        let subject = got.subject("t");
+        assert_eq!((subject.turn_id, subject.channel_instance, subject.native_identity, subject.agent_run), ("t", "chan", Some("alice"), None));
+        // A capability-started run, a scheduled turn and a task result have none.
+        let mut started = ctx_for(uuid::Uuid::new_v4());
+        started.started_via = Some("capability:x".into());
+        assert!(approval_context_of(&started).is_none(), "a capability started it");
+        for kind in [TurnKind::Scheduled, TurnKind::TaskResult] {
+            let mut other = ctx_for(uuid::Uuid::new_v4());
+            other.kind = kind;
+            assert!(approval_context_of(&other).is_none(), "{:?}", other.kind);
+        }
+        // An agent run: never, even under a user (its approvals route to the root gate).
+        for user_present in [true, false] {
+            let mut run = ctx_for(uuid::Uuid::new_v4());
+            run.kind = TurnKind::AgentRun { run: uuid::Uuid::new_v4(), user_present, depth: 1, nest: false };
+            assert!(approval_context_of(&run).is_none(), "agent run, user_present={user_present}");
         }
     }
 

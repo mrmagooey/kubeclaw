@@ -29,6 +29,8 @@ struct TurnCounters {
     /// The turn row's execution epoch (migration 0098) this registration runs under: 0 for a first execution, higher for every re-execution
     /// under the same turn id. A turn-mode delegation token carries it and the gateway refuses a token whose epoch differs (S3-1, T1).
     epoch: i32,
+    /// `Some` only when a nested call of this turn may prompt its user (`user_present` and no agent run at registration).
+    approval_ctx: Option<ApprovalContext>,
     nested: u32,
     agents: u32,
     depth: u32,
@@ -39,6 +41,17 @@ struct TurnCounters {
     approval: Arc<tokio::sync::Mutex<()>>,
     /// The turn's end signal: never sent on, only dropped with the entry (`LiveTurnGuard::drop`), which makes every receiver's `changed()` return `Err` (`watch::Receiver` has no `closed()`; only `Sender` does).
     end: watch::Sender<()>,
+}
+
+/// What a nested call's approval prompt needs of its turn (docs/specs/2026-12-07-v2-tool-execution-hardening.md C7): the owner and the
+/// conversation the prompt is delivered to. Registered only for a turn with a user present and no agent run; `PromptSubject` is
+/// built from it plus the turn id (`ApprovalContext::subject`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalContext {
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub native_identity: Option<String>,
 }
 
 /// The outcome of `consume_agent_slot_and_subscribe`.
@@ -83,6 +96,18 @@ impl LiveTurns {
     /// `depth` is the turn's chain depth; `inner_permits` sizes its inner-execution semaphore (at least 1: a semaphore with no permits would
     /// deadlock every inner run).
     pub fn register(self: &Arc<Self>, turn_id: &str, principal: PrincipalId, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
+        self.register_with_approval_context(turn_id, principal, depth, inner_permits, None)
+    }
+
+    /// [`Self::register`] for a turn whose nested calls may prompt its user: `approval_ctx` is what the prompt needs (`None`: they may not).
+    pub fn register_with_approval_context(
+        self: &Arc<Self>,
+        turn_id: &str,
+        principal: PrincipalId,
+        depth: u32,
+        inner_permits: usize,
+        approval_ctx: Option<ApprovalContext>,
+    ) -> Result<LiveTurnGuard, DuplicateTurn> {
         match self.lock().entry(turn_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(_) => {
                 // The announced epoch belongs to the refused run: it must not linger for a later one.
@@ -98,6 +123,7 @@ impl LiveTurns {
                 v.insert(TurnCounters {
                     principal,
                     epoch,
+                    approval_ctx,
                     nested: 0,
                     agents: 0,
                     depth,
@@ -144,6 +170,12 @@ impl LiveTurns {
     /// no epoch is epoch 0.
     pub fn is_live_at(&self, turn_id: &str, claim_epoch: Option<i32>) -> bool {
         self.epoch(turn_id).is_some_and(|e| e == claim_epoch.unwrap_or(0))
+    }
+
+    /// The turn's approval context, only when the turn is live AND registered under `claim_epoch` (a claim with no epoch is epoch 0) AND it
+    /// was registered with one.
+    pub fn approval_context(&self, turn_id: &str, claim_epoch: Option<i32>) -> Option<ApprovalContext> {
+        self.lock().get(turn_id).filter(|c| c.epoch == claim_epoch.unwrap_or(0)).and_then(|c| c.approval_ctx.clone())
     }
 
     /// The chain depth the turn was registered with; 0 for a turn that is not live.
@@ -343,6 +375,28 @@ mod tests {
         assert!(!turns.is_live_at("t", Some(1)));
         assert!(turns.is_live_at("t", Some(2)), "positive control: the current execution's token");
         assert!(!turns.is_live_at("other", Some(2)), "an unregistered id is never live");
+    }
+
+    fn approval_ctx() -> ApprovalContext {
+        ApprovalContext { principal: kubeclaw_store::PrincipalId(uuid::Uuid::nil()), channel_instance: "chan".into(), conversation_ref: "conv".into(), native_identity: Some("n".into()) }
+    }
+
+    #[test]
+    fn approval_context_requires_the_same_epoch() {
+        let nil = || kubeclaw_store::PrincipalId(uuid::Uuid::nil());
+        let turns = Arc::new(LiveTurns::default());
+        turns.expect_epoch("t", 2);
+        let live = turns.register_with_approval_context("t", nil(), 0, 4, Some(approval_ctx())).unwrap();
+        assert_eq!(turns.approval_context("t", Some(2)), Some(approval_ctx()), "positive control");
+        assert_eq!(turns.approval_context("t", None), None, "an epoch-0 token of the cut attempt");
+        assert_eq!(turns.approval_context("t", Some(1)), None);
+        assert_eq!(turns.approval_context("t", Some(3)), None);
+        assert_eq!(turns.approval_context("other", Some(2)), None, "not live");
+        // A turn registered without one (no user present), and the plain `register`, have none.
+        let _plain = turns.register("p", nil(), 0, 4).unwrap();
+        assert_eq!(turns.approval_context("p", None), None);
+        drop(live);
+        assert_eq!(turns.approval_context("t", Some(2)), None, "an ended turn has none");
     }
 
     #[test]
