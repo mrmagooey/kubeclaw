@@ -38,10 +38,11 @@ fn approval_source() -> Value {
     obj_opt(
         vec![(
             "kind",
-            enum_of(&["capability", "registry", "sandbox", "agent"]),
+            enum_of(&["capability", "registry", "sandbox", "agent", "gateway"]),
         )],
         vec![
             ("capability", string()),
+            ("caller", string()),
             ("profile", string()),
             (
                 "attachments",

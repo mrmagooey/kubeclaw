@@ -363,15 +363,33 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   are checked against its `inputSchema`; only then are the turn's nested-call
   budget (shared with `/v1/messages`) and the `tool_invocation` quota of the
   charged principal spent; then a tool the callee gates behind `approval_tools`
-  is refused (no `on_tool_call` guard sees it: a workload cannot be prompted);
+  is refused (no `on_tool_call` guard sees it: a workload cannot be prompted;
+  with a user to ask, see below, this gate moves after the guards);
   then the `on_tool_call` guards run (a rewrite is checked against the schema
-  again; a guard that asks for approval is refused); then the callee is dialled.
+  again; a guard that asks for approval is refused unless a user can be asked);
+  then, when a user can be asked, the gate and a guard's ask prompt that user
+  (below); then the callee is dialled.
   A refusal before the spend costs no quota and no nested budget; the
   `approval_tools` refusal, a guard denial or ask and a rewrite that breaks the
   schema come after it and have cost both. A guard denial is returned as an
   `isError` result naming the guard, and the guard runner writes its own audit
   row. One case still lists before the charge refuses: a live turn whose nested
   budget is already used up (accepted: the listing is cached for 10 seconds).
+  **A user to ask.** When your delegation is a turn delegation (not an agent run's) and its turn is a live Inbound turn with a user
+  present, a gated tool or a guard's ask does not refuse: the turn's user is prompted exactly as for their own call (channel prompt, which names your capability as the caller, or
+  approval frame, `/v1/approvals`), and your `tools/call` simply waits for the answer, up to the approval timeout, bounded by your
+  token (the wait ends 10 s before the delegation expires, and a call with under 15 s of that left, measured once the user's earlier
+  prompts of the turn are answered, is refused at once with `This tool needs approval, but this run cannot wait for one.`). Every
+  prompt is for that one call by that one caller (the arguments after any guard rewrite are what the user sees and what is dialled):
+  an approval never covers another call, tool or caller. A decline, a timeout, a turn that ends or is cancelled meanwhile and an
+  undeliverable prompt return an `isError` result with the gate's text (`The user declined this tool call.` and so on, or
+  `capability call cancelled: the turn ended`) and the callee is never dialled; the quota and nested budget spent before the prompt are
+  not refunded. Your HTTP request stays open during the wait, and the wait is capped by your token (about 115 s with the default 125 s
+  delegation token: the token's life minus the 10 s margin), so a client timeout above that suffices; the request holds one of your route
+  permits for the whole wait. The user's decline of one call is remembered for the rest of the turn: the identical call (same tool, same
+  arguments after any guard rewrite) from the same capability is refused with the declined text at once, without a new prompt, and a turn
+  shows at most 8 nested prompts: the next is refused `This run has asked for approval too many times.` Several prompts in one turn queue. Task and service delegations, scheduled and other turns without
+  a user, and calls made from inside a subagent run are still refused as above.
 - Run and key scope: when the call is made inside an agent run (a subagent or background run whose model called your capability, or a
   direct tool call from the API), the qualified tool `<Y>__<tool>` must be one of the run's `effective_tools`, otherwise it is refused
   403 `outside_run_scope` ("the tool is outside this run's tools"; a direct tool-call run is exempt from this check). If the run was
@@ -929,7 +947,8 @@ the user who started the turn:
   HTTP 403 and `approval_required: this tool requires user approval and cannot be called by a workload`. The check runs
   after the caller's own authorization (a caller not permitted to use your capability gets the usual `not_permitted`) and
   before any quota is consumed or your capability is dialled; an audit row with reason `workload_call` is written. The tool
-  stays in `tools/list`.
+  stays in `tools/list`. The exception is a call made during a user's live Inbound turn (section 5a, "A user to ask"): that user
+  is prompted and the call waits for the answer.
 * Register the field only after the coordinator is upgraded: an older coordinator refuses the unknown property.
 
 ## 5f-2. Parallel calls (`parallel_tools`)
@@ -2288,7 +2307,7 @@ By default a guard runs only for a principal that holds `invoke capability:<name
 
 **Who may set it.** Setting, keeping, changing or removing an `all` hook, and replacing or deleting a capability that has one, needs the `admin admin:roles` grant (the one that guards bindings) in addition to `admin:capabilities`; otherwise the answer is `403 escalation_refused`. A PUT of a manifest with an `all` hook returns warnings (`hook {hook} is mandatory for all principals, including anonymous and unverified-channel senders`, and lines for `identity_claims` (only when non-empty) and `uses`, each once per mandatory hook) and logs `admin registry hook scope all set` when a hook newly becomes mandatory.
 
-**`/mcp`.** `kubeclaw.on_tool_call` also runs on a capability tool call that another capability makes through the workload gateway's `/mcp` under a user-mode (turn or task) delegation, after authorization, the approval gate and the quota and before the callee is dialled, with `turn_kind: "gateway"` and no `_meta["kubeclaw/tool_use_id"]`. A guard whose scope is `granted` is called when the end user holds `invoke capability:<your name>` under that conversation's channel ceiling, with a child of the caller's delegation (same user, one level deeper); an `all` guard is always called, with the service delegation above. A guard never guards its own calls. A deny, a closed failure or two rewrites return an `isError` result with the fixed texts of 5n-3 and nothing is dialled; an `ask` also returns an `isError` result (HTTP 200) and nothing is dialled, because a workload has no human to ask: `tool call refused: guard <cap> requires user approval, which a workload cannot give` (`<cap>` is the first asking guard by name), with the audit rows `call_asked` (guard) and `workload_call` (approval); the guard has run and the quota is consumed by then, and the static 403 `approval_required` is unchanged; a refusing guard's name and its `user_message` reach the calling capability in that text, as the model sees them on the turn path; a rewrite must be a JSON object of at most 65,536 bytes and is NOT re-validated against the callee's input schema (the callee validates its own input). Audit rows are `guard:<your name>` with `via` `gateway:<the caller's via>` and `turn_id` the turn id (or `task:<task id>`). `tools/list` is never guarded.
+**`/mcp`.** `kubeclaw.on_tool_call` also runs on a capability tool call that another capability makes through the workload gateway's `/mcp` under a user-mode (turn or task) delegation, after authorization, the approval gate and the quota and before the callee is dialled, with `turn_kind: "gateway"` and no `_meta["kubeclaw/tool_use_id"]`. A guard whose scope is `granted` is called when the end user holds `invoke capability:<your name>` under that conversation's channel ceiling, with a child of the caller's delegation (same user, one level deeper); an `all` guard is always called, with the service delegation above. A guard never guards its own calls. A deny, a closed failure or two rewrites return an `isError` result with the fixed texts of 5n-3 and nothing is dialled; an `ask` also returns an `isError` result (HTTP 200) and nothing is dialled, because a workload has no human to ask (unless the call is made during a user's live Inbound turn: then the user is prompted, section 5a): `tool call refused: guard <cap> requires user approval, which a workload cannot give` (`<cap>` is the first asking guard by name), with the audit rows `call_asked` (guard) and `workload_call` (approval); the guard has run and the quota is consumed by then, and the static 403 `approval_required` is unchanged; a refusing guard's name and its `user_message` reach the calling capability in that text, as the model sees them on the turn path; a rewrite must be a JSON object of at most 65,536 bytes and is NOT re-validated against the callee's input schema (the callee validates its own input). Audit rows are `guard:<your name>` with `via` `gateway:<the caller's via>` and `turn_id` the turn id (or `task:<task id>`). `tools/list` is never guarded.
 
 **What mandatory does not cover.**
 

@@ -7,6 +7,7 @@
 use super::error::Reason;
 use super::permits::Pool;
 use super::wire::{has_duplicate_key_in_request_or_params, read_capped_body};
+use super::nested_approval;
 use super::{
     admit_session, admit_target, authenticate, extract_token, refuse, run_of, task_id_of, GatewayState,
     Target,
@@ -76,7 +77,7 @@ fn undeclared_candidates(name: &str) -> Vec<String> {
 }
 
 /// `exp` of an ALREADY-VERIFIED delegation token (§4.1's `DelegationClaims` carries none).
-fn token_exp(token: &str) -> Option<i64> {
+pub(super) fn token_exp(token: &str) -> Option<i64> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let payload = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
     serde_json::from_slice::<Value>(&payload).ok()?["exp"].as_i64()
@@ -129,7 +130,7 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> Response {
 /// An `isError` result with a fixed text. Failures carry only a fixed string; the one deliberate exception is a guard refusal
 /// (`tool call refused by <guard>[: <user_message>]`), whose guard name and sanitised `user_message` reach the calling capability,
 /// as the model sees them on the turn path.
-fn is_error_result(text: &str) -> Value {
+pub(super) fn is_error_result(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
@@ -196,16 +197,67 @@ async fn run(
     // The flag is raised BEFORE the timed-out handler future is dropped, so a `CallMetric` dropped mid-call can tell the deadline
     // (`gateway_timeout`) from a plain drop such as a client disconnect (`client_closed`).
     let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let work = DEADLINE_HIT.scope(deadline_hit.clone(), dispatch(state, claims, &headers, req));
+    let stretch = Arc::new(Stretch::default());
+    let work = DEADLINE_HIT.scope(deadline_hit.clone(), DEADLINE_STRETCH.scope(stretch.clone(), dispatch(state, claims, &headers, req)));
     let mut work = Box::pin(work);
-    tokio::select! {
-        biased;
-        r = &mut work => r,
-        () = tokio::time::sleep(state.mcp_deadline) => {
-            tracing::warn!("gateway /mcp request exceeded its overall deadline");
-            deadline_hit.store(true, std::sync::atomic::Ordering::SeqCst);
-            drop(work);
-            Err(Reason::GatewayTimeout)
+    let started = tokio::time::Instant::now();
+    loop {
+        // A nested approval prompt stretches the deadline by the wait it allows (`stretch_deadline`); the sleep is re-armed on every wake.
+        let due = started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::select! {
+            biased;
+            r = &mut work => return r,
+            // a prompt ended and refunded its stretch: recompute the due time
+            () = stretch.changed.notified() => continue,
+            () = tokio::time::sleep_until(due) => {
+                if tokio::time::Instant::now() < started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst)) {
+                    continue;
+                }
+                tracing::warn!("gateway /mcp request exceeded its overall deadline");
+                deadline_hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(work);
+                return Err(Reason::GatewayTimeout);
+            }
+        }
+    }
+}
+
+tokio::task_local! {
+    /// How long the request's overall deadline is stretched by nested approval prompts (milliseconds).
+    static DEADLINE_STRETCH: Arc<Stretch>;
+}
+
+/// Stretches this request's overall deadline by `by` (the longest a nested approval prompt may wait) until the guard drops, which keeps
+/// only the time the wait actually took.
+pub(super) fn stretch_deadline(by: Duration) -> DeadlineStretch {
+    let cell = DEADLINE_STRETCH.try_with(Arc::clone).ok();
+    let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+    if let Some(c) = &cell {
+        c.ms.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        c.changed.notify_one();
+    }
+    DeadlineStretch { cell, ms, begun: std::time::Instant::now() }
+}
+
+/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes.
+#[derive(Default)]
+struct Stretch {
+    ms: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
+pub(super) struct DeadlineStretch {
+    cell: Option<Arc<Stretch>>,
+    ms: u64,
+    begun: std::time::Instant,
+}
+
+impl Drop for DeadlineStretch {
+    fn drop(&mut self) {
+        if let Some(c) = &self.cell {
+            let used = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+            c.ms.fetch_sub(self.ms.saturating_sub(used), std::sync::atomic::Ordering::SeqCst);
+            c.changed.notify_one();
         }
     }
 }
@@ -560,17 +612,17 @@ const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
 /// `isError` text of a call whose turn or task ended while it was in flight.
-const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
+pub(super) const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
 /// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 6).
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 /// The `code` of a nested call's `tool.finished` (open-ended: model-call codes are FailureCodes, these are gateway outcomes).
 const CODE_CALLEE_ERROR: &str = "callee_error";
-const CODE_CANCELLED: &str = "cancelled";
+pub(super) const CODE_CANCELLED: &str = "cancelled";
 const CODE_GUARD_REFUSED: &str = "guard_refused";
 const CODE_APPROVAL_REQUIRED: &str = "approval_required";
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
-enum Early {
+pub(super) enum Early {
     Reason(Reason),
     Result(Value),
     /// An isError result that also says why, for the activity event (`code`, and which admission stop refused it).
@@ -584,13 +636,13 @@ impl From<Reason> for Early {
 }
 
 /// What step 3 of N1 resolved: the call's qualified name, the callee `y`, its raw tool name, its manifest and the arguments.
-struct CallPlan {
-    name: String,
-    y: String,
-    raw: String,
-    cap: registry::CapabilityManifest,
-    resource: String,
-    arguments: Value,
+pub(super) struct CallPlan {
+    pub(super) name: String,
+    pub(super) y: String,
+    pub(super) raw: String,
+    pub(super) cap: registry::CapabilityManifest,
+    pub(super) resource: String,
+    pub(super) arguments: Value,
     /// The nested output rules' outcome for this call (set at step 13; the activity event reads it).
     filtered: crate::output_rules::Filtered,
 }
@@ -748,16 +800,23 @@ async fn after_charge(
     listed: &ListedTool,
     check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<Value, Early> {
-    // N1 (amended 2026-12-07): the static gate is refused before the guards while no prompt is possible; C7 moves it after the guards when a prompt can be shown.
-    // Step 10 (static half): a tool its capability gates behind /approve cannot be called by a workload (nobody to ask). Still after the charge.
-    if registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw) {
+    // N1 (amended 2026-12-07): while no prompt is possible the static gate is refused before the guards; when one is (C7: a user's live
+    // Inbound turn, see `nested_approval`) the static gate and a guard's ask both prompt, after the guards.
+    let nested = nested_approval::possible(state, claims, headers);
+    let gated = registry::approval_list_gates(&plan.cap.approval_tools, &plan.raw);
+    // Step 10 (static half): a tool its capability gates behind /approve cannot be called by a workload that has nobody to ask.
+    if gated && nested.is_none() {
         return Err(super::refuse_approval_required(state, claims, principal, &format!("{}__{}", plan.y, plan.raw)).await.into());
     }
-    // Step 9: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase), then the schema check
-    // again after a rewrite (the same `check`, so the schema compiles once per call).
-    let guard_note = guard_phase(state, headers, claims, principal, plan).await?;
+    // Step 9: the `on_tool_call` guards (a guard that asks for approval is refused at the end of that phase unless a prompt is possible),
+    // then the schema check again after a rewrite (the same `check`, so the schema compiles once per call).
+    let (guard_note, asked) = guard_phase(state, headers, claims, principal, plan, nested.is_some()).await?;
     if guard_note.is_some() {
         check_arguments(state, claims, principal, plan, &listed.tool, check).await?;
+    }
+    // Step 10 (prompt half): the user decides on the call as it will be dialled.
+    if let Some(n) = nested.as_ref().filter(|_| gated || !asked.is_empty()) {
+        nested_approval::gate(state, claims, principal, plan, n, &nested_approval::Hold { statically_gated: gated, asked: &asked, rewritten_by: guard_note.as_deref() }).await?;
     }
     // Step 11: the dial.
     dial_call(state, claims, headers, principal, plan, guard_note, listed).await
@@ -912,7 +971,7 @@ async fn unmatched_name(state: &GatewayState, claims: &DelegationClaims, princip
 }
 
 /// An `isError` exit of the check phase: audited under `reason` (an `authz_audit` deny row, like `refuse` writes) and answered with the fixed `text`. If the audit row cannot be written the call still fails closed, as `Internal`.
-async fn tool_exit(
+pub(super) async fn tool_exit(
     state: &GatewayState,
     claims: &DelegationClaims,
     principal: PrincipalId,
@@ -999,10 +1058,11 @@ async fn guard_phase(
     claims: &DelegationClaims,
     principal: PrincipalId,
     plan: &mut CallPlan,
-) -> Result<Option<String>, Early> {
+    can_prompt: bool,
+) -> Result<(Option<String>, Vec<hooks::AskedGuard>), Early> {
     // Exhaustive on purpose: a new delegation mode must choose guarded or not here (compile error), never fall open.
     match claims.mode {
-        DelegationMode::Service => return Ok(None),
+        DelegationMode::Service => return Ok((None, Vec::new())),
         DelegationMode::Turn | DelegationMode::Task => {}
     }
     let outcome = match run_mcp_guards(state, headers, claims, principal, &plan.name, &plan.y, &plan.raw, &plan.arguments).await {
@@ -1025,6 +1085,9 @@ async fn guard_phase(
     }
     // A guard asked for the user's approval and no human is present: refuse, audited like the static gate. The guard's own
     // `call_asked` row was written by the guard runner. If the audit row cannot be written the refusal still stands.
+    if can_prompt {
+        return Ok((guard_note, outcome.asked_by));
+    }
     if let Some(first) = outcome.asked_by.first() {
         let tool = format!("{}__{}", plan.y, plan.raw);
         if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
@@ -1045,7 +1108,7 @@ async fn guard_phase(
         let value = is_error_result(&workload_ask_refusal(&first.capability));
         return Err(Early::Tagged { value, code: CODE_APPROVAL_REQUIRED, by: Some(RefusedBy::Approval) });
     }
-    Ok(guard_note)
+    Ok((guard_note, Vec::new()))
 }
 
 /// The callee's identity token and child delegation for a call (empty and `None` for an upstream callee, which is sent neither).
@@ -1176,7 +1239,7 @@ async fn dial_call(
 /// sends the callee MCP `notifications/cancelled`). Turn mode (agent runs too) watches the live turn's end signal; a turn that has
 /// already ended is not dialled at all. Task mode polls the live row every 5 s (so the end is seen up to 5 s late); a database error
 /// counts as "still running", because a transient failure must not cancel a live call. Service mode has nothing to watch.
-async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+pub(super) async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
     match claims.mode {
         DelegationMode::Turn => {
             let mut end = state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default())?;

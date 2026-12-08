@@ -17,6 +17,7 @@ pub(crate) mod listing;
 pub mod mcp;
 pub(crate) mod nested_rules;
 pub mod metrics;
+pub(crate) mod nested_approval;
 pub mod messages;
 pub mod operation;
 pub mod permits;
@@ -404,6 +405,43 @@ impl GatewayConfig {
     }
 }
 
+/// C7: what the gateway asks the turn's approval gate about a nested call (docs/specs/2026-12-07-v2-tool-execution-hardening.md C7-1..C7-3).
+#[derive(Debug, Clone)]
+pub struct NestedPrompt {
+    /// The live turn the delegation belongs to and its registered approval context (owner and conversation).
+    pub turn_id: String,
+    pub context: crate::turn::live::ApprovalContext,
+    /// The qualified tool `<Y>__<raw>`, the callee `Y` and the caller (`claims.via`).
+    pub tool: String,
+    pub capability: String,
+    pub caller: String,
+    /// `approval::canonical_args` of the arguments as they would be dialled (after any guard rewrite).
+    pub canon: String,
+    /// The row's `reasons` (`approval_tools` and one `guard_ask` per asking guard).
+    pub reasons: serde_json::Value,
+    pub asked: Vec<(String, Option<String>)>,
+    pub rewritten_by: Option<String>,
+    /// The call's `invoke` resources (O3), `None` when they cannot be named.
+    pub required: Option<Vec<String>>,
+    /// The latest end of the wait: the delegation's expiry minus a margin.
+    pub latest_end: tokio::time::Instant,
+}
+
+/// The approver's answer to a [`NestedPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedVerdict {
+    Proceed,
+    /// The call is refused: `code` is the failure code (`approval_declined`, `invalid_call`, ...) and `text` the gate's refusal text.
+    Refused { code: &'static str, text: String },
+}
+
+/// C7: prompts the user of a live turn for a nested gateway call and waits for the decision. The binary implements it over the turn's
+/// `TurnDeps` (next to the agent launcher); the gateway holds it `Weak`.
+#[async_trait::async_trait]
+pub trait GatewayApprover: Send + Sync {
+    async fn prompt(&self, prompt: NestedPrompt) -> NestedVerdict;
+}
+
 pub struct GatewayState {
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
@@ -444,6 +482,9 @@ pub struct GatewayState {
     /// G6: the launcher behind `POST /v1/agent-runs`, set once at startup BEFORE the listener serves. `Weak`: the binary owns the launcher
     /// (which holds `TurnDeps`), so no `Arc` cycle can form through the gateway. Unset or dropped: the endpoint answers `Unavailable`.
     pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
+    /// C7: the approver a nested `/mcp` call in a user's live turn prompts through, set once at startup like `agents`. Unset or dropped: no
+    /// prompt is possible and a gated nested call is refused as before.
+    pub approver: std::sync::OnceLock<std::sync::Weak<dyn GatewayApprover>>,
     /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
     /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
@@ -501,6 +542,16 @@ impl GatewayState {
         self.agents.get().and_then(std::sync::Weak::upgrade)
     }
 
+    /// Sets the nested-call approver once; a second call is an error (a startup bug, never silently replaced).
+    pub fn set_approver(&self, approver: std::sync::Weak<dyn GatewayApprover>) -> anyhow::Result<()> {
+        self.approver.set(approver).map_err(|_| anyhow::anyhow!("the gateway's approver was already set"))
+    }
+
+    /// The live approver, or `None` when unset or dropped.
+    pub fn approver(&self) -> Option<Arc<dyn GatewayApprover>> {
+        self.approver.get().and_then(std::sync::Weak::upgrade)
+    }
+
     /// Fails closed (spec §4.4): no `KeyRing` or no broker base URL means the
     /// listener must not start.
     pub fn try_new(
@@ -549,6 +600,7 @@ impl GatewayState {
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
+            approver: std::sync::OnceLock::new(),
             agent_run_permits: agent_runs::AgentRunPermits::new(
                 agent_runs::MAX_AGENT_RUN_REQUESTS,
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
