@@ -847,7 +847,7 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 | 404 | `attachment_not_found` | no attachment with this handle in this conversation (also a malformed handle) |
 | 409 | `ambiguous_handle` | two different files of the conversation share the 12 hex; ask the model for `kubeclaw/list_attachments` |
 | 429 | `quota_exceeded` | the `attachment_fetch` quota; `Retry-After` is set |
-| 429 | `concurrency_cap` | the gateway's `other` pool is full, or you already have 8 requests in it (`Retry-After` is set; retry later) |
+| 429 | `concurrency_cap` | the gateway's `other` pool is full, or you already have 8 requests in it (`Retry-After: 1`; retry later) |
 | 500 | `internal_error` | the gateway failed closed, including a failed audit write or lookup; nothing is served |
 | 503 | (plain text) `too many concurrent large downloads` | 4 downloads of attachments above 5 MiB are already running (shared with the adapter blob route); not queued, retry with backoff. Small attachments never hit it. The refusal is audited as a `deny` row, and on a stored attachment it comes after the `attachment_fetch` quota unit was consumed, so a retry costs another unit |
 
@@ -1004,7 +1004,7 @@ annotations decide what the model and the user each see; at most 16 MiB decoded,
 | 200 `{"status":"already_completed","task_id":"<uuid>"}` | a result was already stored (the FIRST wins) | done; do not resend |
 | 404, empty body | unknown id, or an id of another capability (indistinguishable on purpose) | **retry for up to 30 s after your `tools/call` returned** (the coordinator registers the task when it receives your result, and a fast task can finish first), then give up |
 | 409 `task_not_running` | cancelled or timed out (or past its deadline): the result was discarded | **final: never retry** |
-| 429 (`concurrency_cap`: at most 4 completions are accepted at once), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
+| 429 (`concurrency_cap` with `Retry-After: 1`: at most 4 completions are accepted at once), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
 | 400 / 413 / 401 / 403 | malformed id or body (400 `external_id is malformed`, `content must be an array`, `isError must be a boolean`); no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
 NUL characters in the result are removed. The result is stored before the 202, so a 202 survives a coordinator restart. The coordinator then delivers
@@ -2583,7 +2583,7 @@ A run started this way does not deliver files: the files its tools produced are 
 | 403 | `agent profile not available`, `attachment not available` | the user, channel, profile or handle refuses |
 | 403 | `the delegation expires too soon to start a subagent run` | less than 10 seconds of token life |
 | 403 | `subagent limit reached for this turn`, `quota exceeded for agent_run; retry after <n>s`, `not permitted: this identity has no access on this channel` | per-turn slot, quota, anonymous identity without access |
-| 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full |
+| 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full (`Retry-After: 1`) |
 | 429 | `nested_budget_exceeded` | the turn's nested-call budget is used up |
 | 400 / 413 / 408 | `invalid_request_error: ...`, `request_too_large`, `request_timeout` | the body is malformed, over 64 KiB, or was not received in time |
 | 503 | `agent_runs_unavailable` | no launcher in this coordinator |
@@ -2655,7 +2655,7 @@ through verbatim.
 | 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |
 | 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400); the token exchange (`/v1/service-token`) caps its body at 16 KiB instead |
-| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap (`concurrency_cap`, with `Retry-After`: the pre-auth pool, the route pool of the request or your own per-`via` share of it is full; `/mcp` calls made at delegation depth 2 or more use a separate nested pool, so a busy entry pool does not block a nested hop; see "Concurrency pools" in `docs/INSTALL.md`); on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
+| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap (`concurrency_cap`, with `Retry-After: 1`: the pre-auth pool, the route pool of the request or your own per-`via` share of it is full; `/mcp` calls made at delegation depth 2 or more use a separate nested pool, so a busy entry pool does not block a nested hop; see "Concurrency pools" in `docs/INSTALL.md`); on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |

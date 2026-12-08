@@ -2919,7 +2919,14 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
         })
     };
     let slow = sleep_call(token.clone(), 8000);
-    std::thread::sleep(Duration::from_secs(2));
+    // Wait (bounded) until the first call holds its /mcp permit.
+    let mcp_gauge = r#"kubeclaw_gateway_in_flight{pool="mcp"}"#;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline
+        && metric_sample(&scrape_coordinator_metrics()?, mcp_gauge).unwrap_or(0.0) < 1.0
+    {
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
     // Second call by the same via while the first holds the only permit.
     let pf = PortForward::start("broker", 8443)?;
@@ -2931,11 +2938,15 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
         .send()
         .context("second /mcp call")?;
     let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body: Value = resp.json().unwrap_or(Value::Null);
     assert_eq!(status, 429, "the via's second concurrent call is refused: {body}");
     assert!(body.to_string().contains("concurrency_cap"), "{body}");
-    // No Retry-After assertion: `Reason::ConcurrencyCap` carries none today (error.rs sets it only
-    // for quota/rate/output_busy refusals), so the cap's 429 is `concurrency_cap` alone.
+    assert_eq!(retry_after.as_deref(), Some("1"), "the cap's 429 carries Retry-After: 1");
 
     // Another via is not refused for the cap (it is refused for authorisation: it declares no uses).
     let (s_other, v_other) = mcp_post(
