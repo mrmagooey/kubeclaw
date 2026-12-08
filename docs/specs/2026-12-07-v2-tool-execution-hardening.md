@@ -125,7 +125,25 @@ Request: "I want the guards attached to the service principal". This closes the 
 | C8-8 | **Audit id:** `service:<capability>`, taken from `via = capability:<name>`, which every service token carries. If `via` lacks that prefix, the call is refused, never audited with `""`. The id also appears on service-mode approval-refusal rows. |
 | C8-9 | **Guard hops (loop bound; the user chose a hop limit):**<ul><li>Every delegation minted for a guard's hook call (an `all` guard's `service_delegation`, a `granted` guard's child) carries a signed claim `guard_hops = n + 1`, where `n` is the judged call's own `guard_hops` (absent counts as 0).</li><li>A guard's in-hook calls with that delegation are guarded normally.</li><li>A call whose `guard_hops` is above `MAX_GUARD_HOPS = 2` is refused before any guard runs, with `guard_chain_too_deep`.</li><li>A service-mode call, or a call on a task delegation fetched with its own service token (task mode, depth 1, `capability:` via), from a capability that declares an `on_tool_call` hook (any scope), made with a token that has no `guard_hops` claim (its persistent or exchange service token, or that task delegation), is refused 403 `guard_hops_required`. Guards must call through the delegation they were handed. A guard's background calls with its own service token are refused (CHANGELOG, upgrade note).</li><li>The self-skip stays (a guard never judges its own call).</li></ul> |
 
+### C9 — gateway review fixes (added 2026-12-08)
+A gap review of the gateway after C8 (requested by the user: "identify any gaps with the gateway system, and fix any high priority issues") found no P0. It found two P1s (G1, G2) and one small security-relevant P2 (G3), which this cycle fixes. The other findings (G4 to G15) are listed under "Not built".
+
+| # | Decision |
+|---|---|
+| C9-1 (G1) | **Per-caller caps on the task completion and output semaphores:**<ul><li>`POST /v1/tasks/:id/complete`: at most **2** concurrent completions per `via`, out of the global 4.</li><li>The caller check (`admit_caller`) and the task-row lookup run BEFORE a permit is taken, so a caller with no matching task never holds one.</li><li>Tool-Job output uploads (`task_self.rs`): at most **1** concurrent upload per task, out of the global 2.</li><li>Over the cap gives the route's existing busy refusal (`429 concurrency_cap` with `Retry-After: 1` for completions, `503 output_busy` for output).</li></ul> |
+| C9-2 (G2) | **User status on every delegated request:** `admit_session` checks the delegated user's status (`principal_is_active`) for turn mode and for capability-source task mode, as job-source tasks already do. A disabled user gives `403 principal_disabled` on every gateway route, attachments included. |
+| C9-3 (G3) | **Task routes take only the capability's own service token:** `/v1/tasks/...` (`check_kind_and_via`) requires `depth == 1` and `sub == svc:<capability named by via>`. The task delegation it mints stamps the epoch read from that service principal, not `claims.epoch`. A child token derived from another capability is refused `403`. |
+
 ## 3. Not built
+- **Gateway review findings G4 to G15 (C9).**
+  - G4: LLM proxy calls are not cancelled when the turn ends.
+  - G5: `tools/list` is uncached and uncharged, with unbounded fan-out.
+  - G6: the listing cache keeps entries until the count bound.
+  - G7: `/v1/messages` forwards provider-side tools.
+  - G8: refusal audit rows are not rate-limited.
+  - G9 to G15: minor items.
+
+  See risk 500.
 - **Guards on `on_tool_result` for nested results, and on `/v1/messages`, in service mode (C8-2).**
 - **Annotation-driven approval or parallelism (C5-4).** A server can drop a hint, so a hint is no gate.
 - **A startup or age-gated sweep of foreground Jobs (C1-3).**
