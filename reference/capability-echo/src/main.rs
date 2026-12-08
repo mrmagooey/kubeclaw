@@ -2276,6 +2276,21 @@ mod tests {
         assert!(names.contains(&"rich".to_string()));
     }
 
+    #[test]
+    fn structured_echo_returns_only_structured_content_and_is_listed_with_its_schema() {
+        let call = |arguments: Value| handle_tools_call(&json!({"name": "structured_echo", "arguments": arguments}), "p", &json!({})).unwrap();
+        let ok = call(json!({"value": "x"}));
+        assert_eq!(ok["content"], json!([]));
+        assert_eq!(ok["structuredContent"], json!({"echo": "x"}));
+        let bad = call(json!({"value": "x", "bad": true}));
+        assert_eq!(bad["structuredContent"], json!({"echo": 42}));
+        let listed = tools_list_result();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "structured_echo").unwrap();
+        assert_eq!(tool["title"], "Structured echo");
+        assert_eq!(tool["outputSchema"]["required"], json!(["echo"]));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+
     fn embed_state(gateway_url: &str) -> AppState {
         AppState {
             capability_name: "echo".to_string(),

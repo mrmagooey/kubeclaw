@@ -1145,6 +1145,7 @@ async fn dial_call(
             // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
             // a schema that does not compile (fail open), an `isError` result). It is dropped ONLY on a validation mismatch, which is
             // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
+            // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
             let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
                 Some(schema) => structured::finish(&format!("{y}/{raw}"), r, Some(schema), &listed.output_check),
                 None => (r, false),
