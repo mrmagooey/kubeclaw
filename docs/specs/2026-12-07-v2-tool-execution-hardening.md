@@ -110,7 +110,23 @@ Amended 2026-12-07, during C2:
 | C7-2 | **Keying:** every nested approval is keyed per call (the exact arguments digest), never per tool. The turn's in-memory repeat-declined memory is neither read nor written. The row's `tool` is the qualified `Y__raw` and its `source` is `gateway:<via>`. A decision can never apply to another caller, tool or argument set. |
 | C7-3 | **Bounds:**<ul><li>The wait starts once the per-turn approval lock is held. It lasts `min(approval timeout, delegation exp − now − 10 s)`; under 15 s, the call is refused `cannot_wait` without prompting.</li><li>After the wait, the turn must still be live at the same epoch.</li><li>The C2-4 cancel watch covers the wait. A turn end or the caller abandoning the HTTP request drops it, and the pending approval is cancelled by the gate's existing drop path.</li><li>Several prompts in one turn queue on the lock; a late one may get `cannot_wait` (documented).</li><li>Quota and nested budget were spent at N1 step 8, so a declined prompt still costs them.</li></ul> |
 
+### C8 — guards on service-mode calls (added 2026-12-08)
+Request: "I want the guards attached to the service principal". This closes the mandatory-hook spec's remaining hole (`2026-10-30-v2-mandatory-hook-coverage.md` D9 and §4.10, hole 1): service-mode `/mcp tools/call` (a capability acting as itself, principal `svc:<capability>`) now runs `on_tool_call` guards.
+
+| # | Decision |
+|---|---|
+| C8-1 | **Attachment:** the same rules as a user. An `all`-scope guard always judges a service call. A `granted` guard judges it when `svc:<capability>` holds `invoke capability:<guard>` through a role binding. No new hook config. |
+| C8-2 | **Phase:** `on_tool_call` on `/mcp` only. `on_tool_result` on nested results (not built for turn mode either; C6 output rules cover nested results) and `/v1/messages` stay unguarded. |
+| C8-3 | **Rollout:** env `KUBECLAW_GATEWAY_SERVICE_GUARDS=on\|off`, default `on`, read once when the gateway state is built. `off` restores exactly the old skip for service mode, and the coordinator logs a WARN at startup. It is a temporary escape hatch, documented as such. |
+| C8-4 | **Payload:** `turn_kind` stays `gateway` (the args schema's enum is closed). A guard tells a service call apart through its identity token: a `svc:` principal, an empty channel, and no `channel_verified`. |
+| C8-5 | **Identity and delegation:** a subject with no channel gets `ClaimsContext::Service` identity tokens. A `granted` guard gets a `mint_child` of the service delegation; an `all` guard gets its own `service_delegation`. |
+| C8-6 | **Scope check:** `GuardSubject`'s channel becomes `Option`. For a service subject the `granted` check authorizes with `channel: None, via: None`, and no `""` channel reaches any authorization. |
+| C8-7 | **Verdicts:** deny or a closed failure is `guard_refused`. A rewrite is schema-checked (N1 step 9) and then dialled. `ask` is refused with the workload text, a `workload_call` audit row and code `approval_required`. |
+| C8-8 | **Audit id:** `service:<capability>`, taken from `via = capability:<name>`, which every service token carries. If `via` lacks that prefix, the call is refused, never audited with `""`. The id also appears on service-mode approval-refusal rows. |
+| C8-9 | **Guard hops (loop bound; the user chose a hop limit):**<ul><li>Every delegation minted for a guard's hook call (an `all` guard's `service_delegation`, a `granted` guard's child) carries a signed claim `guard_hops = n + 1`, where `n` is the judged call's own `guard_hops` (absent counts as 0).</li><li>A guard's in-hook calls with that delegation are guarded normally.</li><li>A call whose `guard_hops` is above `MAX_GUARD_HOPS = 2` is refused before any guard runs, with `guard_chain_too_deep`.</li><li>A service-mode call from a capability that declares an `on_tool_call` hook, made with a token that has no `guard_hops` claim (its persistent or exchange service token), is refused 403 `guard_hops_required`. Guards must call through the delegation they were handed. A guard's background calls with its own service token are refused (CHANGELOG, upgrade note).</li><li>The self-skip stays (a guard never judges its own call).</li></ul> |
+
 ## 3. Not built
+- **Guards on `on_tool_result` for nested results, and on `/v1/messages`, in service mode (C8-2).**
 - **Annotation-driven approval or parallelism (C5-4).** A server can drop a hint, so a hint is no gate.
 - **A startup or age-gated sweep of foreground Jobs (C1-3).**
 - **A separate `nested_tools` profile field (C3-1).** `<cap>__*` expresses "and its dependencies".
@@ -128,6 +144,7 @@ minikube harness (`KUBECLAW_E2E_PROFILE=kubeclaw-e2e`). The cycle e2e targets:
 - **C5:** a structured tool through the turn and the gateway.
 - **C6:** a nested redact and a nested withhold.
 - **C7:** a nested approval approved and denied through the channel.
+- **C8:** a service-token caller denied by an `all` guard, and a guard's own-token call refused `guard_hops_required`.
 
 At the end of each cycle: a chunked workspace test run, the no-cluster e2e set (`e2e/gate/no-cluster.txt`) and the affected cluster
 tiers. The full sharded gate runs on `programme/tool-exec` before it is offered for merge.
