@@ -767,3 +767,18 @@ async fn attachment_fetch_by_the_parent_turn_carries_no_run_id() {
     assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["allow", "deny"], "positive control: both rows exist");
     assert!(rows.iter().all(|r| r.2.is_none()), "{rows:?}");
 }
+
+#[tokio::test]
+async fn a_disabled_user_is_refused_on_attachments_with_a_turn_token() {
+    let gw = world().await;
+    send(&gw, "conv", &sha("0123456789ab", 'c'), "r.pdf", "application/pdf", PDF).await;
+    let _live = gw.state.live_turns.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let token = turn_token(&gw, gw.user, "capability:echo", "t1", "conv");
+    assert_eq!(get(&gw, "att_0123456789ab", Some(&token)).await.status, 200, "positive control");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(gw.user).execute(&gw.pool).await.unwrap();
+    let got = get(&gw, "att_0123456789ab", Some(&token)).await;
+    assert_eq!((got.status, got.code().as_str()), (403, "principal_disabled"));
+    let rows = audit(&gw).await;
+    let last = rows.last().unwrap();
+    assert_eq!((last.3.as_str(), last.4.as_str()), ("deny", "principal_disabled"));
+}

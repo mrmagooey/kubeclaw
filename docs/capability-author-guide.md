@@ -1035,8 +1035,8 @@ annotations decide what the model and the user each see; at most 16 MiB decoded,
 | 200 `{"status":"already_completed","task_id":"<uuid>"}` | a result was already stored (the FIRST wins) | done; do not resend |
 | 404, empty body | unknown id, or an id of another capability (indistinguishable on purpose) | **retry for up to 30 s after your `tools/call` returned** (the coordinator registers the task when it receives your result, and a fast task can finish first), then give up |
 | 409 `task_not_running` | cancelled or timed out (or past its deadline): the result was discarded | **final: never retry** |
-| 429 (`concurrency_cap` with `Retry-After: 1`: at most 4 completions are accepted at once), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
-| 400 / 413 / 401 / 403 | malformed id or body (400 `external_id is malformed`, `content must be an array`, `isError must be a boolean`); no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+| 429 (`concurrency_cap` with `Retry-After: 1`: at most 4 completions are accepted at once, and at most 2 per capability), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
+| 400 / 413 / 401 / 403 | malformed id or body (400 `external_id is malformed`, `content must be an array`, `isError must be a boolean`); no or bad token; `wrong_kind` (use YOUR OWN SERVICE token: the task routes refuse a token whose `sub` is not your capability's service principal or whose depth is not 1, such as a child token another capability's call handed you), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
 NUL characters in the result are removed. The result is stored before the 202, so a 202 survives a coordinator restart. The coordinator then delivers
 **exactly one follow-up turn** into the originating conversation (a failed task and a timed-out task also get
@@ -1060,7 +1060,7 @@ The note is free text of 1 to 200 characters after trimming, with no control cha
 | 409 `task_not_running` | finished, cancelled, timed out or past its deadline | **final: stop reporting** |
 | 429 `task_progress_rate_limited` with `Retry-After: <seconds>` | the previous note is under 10 seconds old; it stands | wait `Retry-After` seconds, then send the newer note |
 | 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry later |
-| 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+| 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use YOUR OWN SERVICE token, depth 1), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
 ### What the model sees
 
@@ -1097,7 +1097,8 @@ again to refresh before it runs out (it answers 409 `task_not_running` once the 
 passed). The gateway checks the TASK on every call, so the task delegation stops working the moment the task is
 cancelled, completed or timed out (401 `task_ended`), whatever its own expiry. It also stops when your
 SERVICE principal is disabled (403 `principal_disabled`) or rotated (401 `token_revoked`): the delegation is
-tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. Everything else
+tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. It also stops
+when the task's user is disabled (403 `principal_disabled`). Everything else
 is as in a turn: the user must hold the grants (`invoke llm:messages` ...), your manifest must declare the
 target in `uses`, quota is the user's (`llm_call` and the channel's), and one task may make at most 256
 nested calls (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`; 429 `task_budget_exceeded`).
