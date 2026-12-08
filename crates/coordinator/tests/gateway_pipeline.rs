@@ -3987,12 +3987,9 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'mcp:tools/call' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert!(
-        reason.contains("disabled"),
-        "the deny row names the disabled principal: {reason}"
-    );
+    assert_eq!(reason, "principal_disabled", "the admission refusal row (not authorize()'s)");
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 
@@ -4019,9 +4016,9 @@ async fn a_pending_original_principal_gets_no_callee_token() {
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'mcp:tools/call' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert!(reason.contains("disabled"), "the deny row names the non-active principal: {reason}");
+    assert_eq!(reason, "principal_disabled", "the admission refusal row (not authorize()'s)");
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 

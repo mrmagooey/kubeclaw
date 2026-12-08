@@ -151,7 +151,7 @@ itself still answers `task <id> started`; the TASK then fails, and the follow-up
 
 The output is **final, once, at the end**: there is no partial-result streaming. Send it in chunks of at most 4 MiB per chunk, in order, each with the `offset` of its first byte
 (the bytes already sent). The total may reach `KUBECLAW_TASK_OUTPUT_MAX_BYTES` (default 32 MiB, at most 64 MiB); one more byte is `413 output_too_large` and nothing is stored.
-The output is `text/plain` and must be valid UTF-8 as a whole (a chunk may end in the middle of a character). A `409` with `"code":"offset_mismatch"` carries the `size` already staged: resume by sending the chunk at that offset.
+The output is `text/plain` and must be valid UTF-8 as a whole (a chunk may end in the middle of a character). A `409` with `"code":"offset_mismatch"` carries the `size` already staged: resume by sending the chunk at that offset. A task has at most ONE output upload in flight: a retry sent while an earlier, stalled upload of the same task is still open gets `503 output_busy` until that body hits its read deadline.
 A `503` with `Retry-After`: sleep that many seconds (5 if the header is absent) and send the same request again, at most 12 attempts per request, then report the failure (this is the loop `reference/tool-slow` implements). `409 {"code":"already_finished"}` on a second finish means the first one succeeded.
 Any of the three routes answering an empty `404` means the task has ended: stop reporting (a cancelled, timed-out or finished task answers it). `403 not_declared` means the manifest no longer declares `reporting`.
 

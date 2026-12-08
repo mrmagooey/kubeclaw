@@ -548,25 +548,30 @@ async fn two_chunks_at_the_same_offset_one_wins() {
 
 #[tokio::test]
 async fn one_task_cannot_hold_both_output_permits() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let gw = world().await;
     let a = new_job(&gw, "rep").await;
     let b = new_job(&gw, "rep").await;
     let (ta, tb) = (token(&gw, "rep", a), token(&gw, "rep", b));
-    // A's first upload is stalled mid-body: it holds A's output permit.
-    let mut held = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    // A's first upload is stalled mid-body: it holds A's output permit. The poller shares A's per-task key, so a poll can win the permit
+    // while `held` is acquiring and `held` is then refused: check `held` after every poll and start it again if it was answered.
     let head = format!(
         "POST /v1/tasks/self/output?offset=0 HTTP/1.1\r\nhost: gateway\r\nx-kubeclaw-delegation: {ta}\r\ncontent-type: text/plain\r\ncontent-length: 100\r\n\r\nabcde"
     );
+    let mut held = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
     held.write_all(head.as_bytes()).await.unwrap();
-    // A's second upload (offset 7 never stages: 409 until the first holds its permit) is 503 once it does.
     tokio::time::timeout(HANG, async {
         loop {
-            let st = chunk(&gw, &ta, 7, b"y").await.status;
-            if st == 503 {
-                break;
+            let st = chunk(&gw, &ta, 7, b"y").await.status; // offset 7 never stages: 409 until `held` holds the permit, 503 once it does
+            let mut buf = [0u8; 16];
+            let answered = tokio::time::timeout(Duration::from_millis(1), held.read(&mut buf)).await.is_ok(); // a response or EOF
+            if answered {
+                held = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+                held.write_all(head.as_bytes()).await.unwrap();
+            } else if st == 503 {
+                break; // 503 while `held` is still silent: `held` is the holder
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
