@@ -25,6 +25,8 @@ const NATIVE_USER: &str = "e2e-user";
 const CAPABILITY_ENDPOINT: &str = "http://capability-echo.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const TOOL: &str = "fetchtool";
 const TOOL_IMAGE: &str = "tool-slow:e2e";
+const ADMIN: &str = "ah-admin";
+const ADMIN_PW: &str = "ah-admin-password-1";
 const PDF: &[u8] = b"%PDF-1.7 attachment handle e2e report body";
 
 fn sha_hex(bytes: &[u8]) -> String {
@@ -197,5 +199,58 @@ fn list_attachments_names_the_handle_and_an_unknown_handle_is_an_error_text() ->
     // A fresh conversation lists nothing (positive control above: the same call lists the PDF here).
     let empty = s.say(&unique("ah-empty"), "CALL_TOOL:kubeclaw/list_attachments:{}", None)?;
     ensure!(empty.contains(r#"{"attachments":[]}"#), "empty list: {empty}");
+    Ok(())
+}
+
+/// `kubeclaw-admin user <action> ah-user` (the CLI prints plain text, not JSON).
+fn set_user(admin: &AdminSession, action: &str) -> Result<()> {
+    let (ok, _out, err) = run_admin_cli(&admin.binary, &admin.addr, &["user", action, USER, "--token", &admin.token], None)?;
+    ensure!(ok, "kubeclaw-admin user {action} {USER} failed: {err}");
+    Ok(())
+}
+
+/// Re-enables the suite's user on drop, so a failed assertion cannot leave it disabled for later tests.
+struct ReEnable<'a>(&'a AdminSession);
+impl Drop for ReEnable<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = set_user(self.0, "enable") {
+            eprintln!("re-enabling {USER} failed: {e:#}");
+        }
+    }
+}
+
+#[test]
+fn a_disabled_users_turn_token_is_refused_by_the_gateway() -> Result<()> {
+    let s = Suite::start()?;
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    let conv = unique("ah-dis");
+    let (sha, handle) = (sha_hex(PDF), handle_of(PDF));
+    s.say(&conv, "here is the report", Some(("application/pdf", PDF)))?;
+    // Positive control: with the user active the same slow fetch through the tool Job's turn delegation succeeds.
+    let args = json!({"seconds": 1, "fetch_attachment": handle}).to_string();
+    let ok = first_json_object(&s.say(&conv, &format!("CALL_TOOL:{TOOL}:{args}"), None)?)?;
+    ensure!(ok["attachment"] == json!({"status": 200, "mime": "application/pdf", "size": PDF.len(), "sha256": sha}), "control: {ok}");
+    // The tool sleeps, THEN fetches with its turn delegation: disable the user once the Job's pod is running.
+    let args = json!({"seconds": 20, "fetch_attachment": handle}).to_string();
+    let _guard = ReEnable(&admin);
+    let reply = std::thread::scope(|scope| -> Result<String> {
+        let turn = scope.spawn(|| s.say(&conv, &format!("CALL_TOOL:{TOOL}:{args}"), None));
+        let started = wait_until(
+            "the tool Job's pod to run",
+            Duration::from_secs(90),
+            Duration::from_millis(500),
+            || {
+                let out = kubectl(&["-n", "kubeclaw-e2e", "get", "pods", "-l", &format!("kubeclaw.io/tool={TOOL}"), "-o", "jsonpath={.items[*].status.phase}"])?;
+                Ok(out.split_whitespace().any(|p| p == "Running").then_some(()))
+            },
+            || "pods".to_string(),
+        );
+        let disabled = started.and_then(|()| set_user(&admin, "disable"));
+        let reply = turn.join().map_err(|_| anyhow!("turn thread panicked"))?;
+        disabled?;
+        reply
+    })?;
+    let out = first_json_object(&reply)?;
+    ensure!(out["attachment"] == json!({"status": 403, "error": "principal_disabled"}), "disabled user's fetch: {reply}");
     Ok(())
 }
