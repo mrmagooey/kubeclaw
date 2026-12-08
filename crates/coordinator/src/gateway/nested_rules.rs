@@ -3,6 +3,10 @@
 //! (`Scope::Nested`). `content` is scanned as an MCP result, each string leaf of `structuredContent` as plain text; a withhold of
 //! any part replaces the whole result with the fixed withhold form and drops `structuredContent` (no partial data), an overrun does
 //! the same (fail closed). Rule names reach only the audit rows.
+//!
+//! One scan budget per call (not per leaf): every scan gets what remains of the rules' budget, and none left is an overrun. At most
+//! [`MAX_NESTED_LEAVES`] string leaves are scanned; more withholds the result. Hit metrics count per scanned string (the content
+//! and each leaf that hit), while the audit writes one row per rule per call. With no `apply_to_nested` rule the pass is a no-op.
 
 use std::collections::BTreeMap;
 
@@ -14,8 +18,12 @@ use super::GatewayState;
 use crate::output_rules::{withheld_value, Filtered, Hit, Scope, Shape};
 use crate::task::store_result::{record_pass, AuditSubject};
 
+/// The most string leaves of a `structuredContent` one pass scans; more withholds the whole result (fail closed).
+pub(crate) const MAX_NESTED_LEAVES: usize = 4096;
+
 /// Filters `result` (`{content, isError, structuredContent?}`) for the caller. `qualified` is `<Y>__<raw>`, the tool name rules match.
-/// Writes the audit rows (subject `gateway:<via>`); returns the filtered result and the strongest outcome over all parts.
+/// Returns at once, untouched, when no rule has `apply_to_nested`. Otherwise all scans of the call share ONE budget (the rules' scan
+/// budget); writes the audit rows (subject `gateway:<via>`); returns the filtered result and the strongest outcome over all parts.
 pub(crate) async fn filter_nested(
     state: &GatewayState,
     claims: &DelegationClaims,
@@ -24,38 +32,67 @@ pub(crate) async fn filter_nested(
     mut result: Value,
 ) -> (Value, Filtered) {
     let rules = state.output_rules();
-    let structured = result
+    if !rules.any_nested() {
+        return (result, Filtered::None);
+    }
+    let subject = AuditSubject {
+        principal: Some(principal.0),
+        subject: format!("gateway:{}", claims.via),
+        tool: Some(qualified.to_string()),
+        agent_run: super::run_of(claims),
+    };
+    let mut structured = result
         .as_object_mut()
         .and_then(|o| o.remove("structuredContent"));
+    let mut leaves = Vec::new();
+    if let Some(tree) = structured.as_mut() {
+        collect_leaves(tree, &mut leaves);
+    }
+    if leaves.len() > MAX_NESTED_LEAVES {
+        crate::output_rules::metrics::record_overrun();
+        crate::task::store_result::record_cap_withhold(
+            &state.pool,
+            &subject,
+            qualified,
+            &format!("structuredContent over {MAX_NESTED_LEAVES} string leaves"),
+        )
+        .await;
+        return (withheld_value(Shape::McpResult), Filtered::Withheld);
+    }
+    let deadline = std::time::Instant::now() + rules.budget();
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
     let mut acc = Acc::default();
 
-    let head = json!({"content": result["content"], "isError": result["isError"]});
+    let head = json!({"content": result["content"].take(), "isError": result["isError"].take()});
     let applied = rules
-        .apply_scoped(head, Shape::McpResult, Some(qualified), Scope::Nested)
+        .apply_scoped_within(
+            head,
+            Shape::McpResult,
+            Some(qualified),
+            Scope::Nested,
+            remaining(),
+        )
         .await;
     acc.add(applied.hits, applied.overrun, applied.filtered);
     let mut out = applied.value;
-    let mut structured = structured;
     if acc.filtered != Filtered::Withheld {
-        if let Some(tree) = structured.as_mut() {
-            let mut leaves = Vec::new();
-            collect_leaves(tree, &mut leaves);
-            for leaf in leaves {
-                let a = rules
-                    .apply_scoped(
-                        Value::String(std::mem::take(leaf)),
-                        Shape::Plain,
-                        Some(qualified),
-                        Scope::Nested,
-                    )
-                    .await;
-                acc.add(a.hits, a.overrun, a.filtered);
-                if let Value::String(s) = a.value {
-                    *leaf = s;
-                }
-                if acc.filtered == Filtered::Withheld {
-                    break;
-                }
+        for leaf in leaves {
+            let text = Value::String(std::mem::take(leaf));
+            let a = rules
+                .apply_scoped_within(
+                    text,
+                    Shape::Plain,
+                    Some(qualified),
+                    Scope::Nested,
+                    remaining(),
+                )
+                .await;
+            acc.add(a.hits, a.overrun, a.filtered);
+            if let Value::String(s) = a.value {
+                *leaf = s;
+            }
+            if acc.filtered == Filtered::Withheld {
+                break;
             }
         }
     }
@@ -71,12 +108,6 @@ pub(crate) async fn filter_nested(
         .into_iter()
         .map(|(rule, withhold)| Hit { rule, withhold })
         .collect();
-    let subject = AuditSubject {
-        principal: Some(principal.0),
-        subject: format!("gateway:{}", claims.via),
-        tool: Some(qualified.to_string()),
-        agent_run: super::run_of(claims),
-    };
     record_pass(
         &state.pool,
         Some(qualified),
@@ -115,7 +146,8 @@ impl Acc {
     }
 }
 
-/// Every string leaf of `v` (object values and array items, any depth), by mutable reference. Keys are never leaves.
+/// Every string leaf of `v` (object values and array items), by mutable reference. Keys are never leaves. Recursion depth is bounded
+/// by serde_json's 128-level parse limit on the callee's response body.
 fn collect_leaves<'a>(v: &'a mut Value, out: &mut Vec<&'a mut String>) {
     match v {
         Value::String(s) => out.push(s),
@@ -143,6 +175,12 @@ mod tests {
             .await;
         assert_eq!(a.filtered, Filtered::Withheld);
         assert_eq!(a.value, json!(crate::output_rules::WITHHELD));
+    }
+
+    #[tokio::test]
+    async fn any_nested_follows_the_flag() {
+        assert!(OutputRules::withhold_all().any_nested());
+        assert!(!OutputRules::empty().any_nested());
     }
 
     #[test]

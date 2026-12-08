@@ -1970,12 +1970,12 @@ async fn start_mcp_health(
     max_in_flight: Option<usize>,
     health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
 ) -> (Gw, Arc<Recorder>) {
-    start_mcp_full(config, rec, deadline, max_in_flight, health, None).await
+    start_mcp_full(config, rec, deadline, max_in_flight, health, None, None).await
 }
 
 /// A recorder gateway whose task-liveness poll runs every `poll` (production 5 s).
 async fn start_mcp_poll(rec: Recorder, poll: Duration) -> (Gw, Arc<Recorder>) {
-    start_mcp_full(cfg(), rec, None, None, None, Some(poll)).await
+    start_mcp_full(cfg(), rec, None, None, None, Some(poll), None).await
 }
 
 async fn start_mcp_full(
@@ -1985,6 +1985,7 @@ async fn start_mcp_full(
     max_in_flight: Option<usize>,
     health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
     task_poll: Option<Duration>,
+    scan_budget: Option<Duration>,
 ) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
@@ -2025,7 +2026,10 @@ async fn start_mcp_full(
         &state,
         kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
     );
-    let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+    let rules = match scan_budget {
+        Some(b) => kubeclaw_coordinator::output_rules::OutputRules::with_budget(b),
+        None => kubeclaw_coordinator::output_rules::OutputRules::empty(),
+    };
     state.set_output_rules(rules.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -7472,8 +7476,16 @@ fn secret_result() -> CallResult {
 }
 
 async fn nested_world(rules: Vec<kubeclaw_store::tool_output_rule::ToolOutputRule>) -> (Gw, String) {
-    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(secret_result());
-    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    nested_world_with(rules, secret_result(), None).await
+}
+
+async fn nested_world_with(
+    rules: Vec<kubeclaw_store::tool_output_rule::ToolOutputRule>,
+    result: CallResult,
+    budget: Option<Duration>,
+) -> (Gw, String) {
+    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(result);
+    let (gw, _rec) = start_mcp_full(cfg(), rec, None, None, None, None, budget).await;
     let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
     gw.rules.install_rows(rules);
     (gw, tok)
@@ -7556,12 +7568,71 @@ async fn nested_hit_writes_one_audit_row_naming_the_gateway() {
     assert!(kubeclaw_coordinator::output_rules::metrics::hits_total("redact") > hits0, "nested hits are counted");
 }
 
+const WITHHELD_RESULT: &str = r#"{"content":[{"type":"text","text":"tool output withheld"}],"isError":true}"#;
+
 #[tokio::test]
 async fn nested_overrun_withholds() {
-    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
-    gw.rules.set_test_scan_delay(Duration::from_millis(5000));
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], secret_result(), Some(Duration::from_millis(150))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(1000));
     let (_, v) = call(&gw, &tok, "znest__echo").await;
-    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
     let rows: Vec<(String,)> = sqlx::query_as("SELECT resource FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_all(&gw.pool).await.unwrap();
     assert_eq!(rows, vec![("tool_output_rule:-".to_string(),)]);
+}
+
+/// One budget for the whole call: with N leaves under a slow scan the call ends after about one budget, not N.
+#[tokio::test]
+async fn nested_scan_budget_is_per_pass_not_per_leaf() {
+    let many = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": (0..20).map(|i| format!("leaf {i} SECRET")).collect::<Vec<_>>()})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], many, Some(Duration::from_millis(300))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    let took = started.elapsed();
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    assert!(took < Duration::from_millis(1500), "20 leaves at 100 ms each would take 2 s+; one pass budget took {took:?}");
+}
+
+#[tokio::test]
+async fn nested_result_over_the_leaf_cap_is_withheld() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 4097]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    let reasons: Vec<(String,)> = sqlx::query_as("SELECT reason FROM authz_audit WHERE resource = 'tool_output_rule:-'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].0.contains("4096"), "{reasons:?}");
+}
+
+#[tokio::test]
+async fn nested_result_at_the_leaf_cap_is_scanned() {
+    let at = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 4096]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn without_a_flagged_rule_the_nested_pass_is_a_no_op() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "SECRET"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 5000]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", false)], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["content"][0]["text"], "SECRET", "{v}");
+    assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
 }

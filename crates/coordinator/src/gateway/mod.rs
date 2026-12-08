@@ -480,7 +480,7 @@ impl GatewayState {
         #[cfg(not(test))]
         {
             static FAIL_CLOSED: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>> = std::sync::OnceLock::new();
-            tracing::error!("the gateway has no tool output rules handle (startup wiring bug); every task result is withheld");
+            tracing::error!("the gateway has no tool output rules handle (set_output_rules was never called: a startup wiring bug, or a test fixture that must call it); every result is withheld");
             FAIL_CLOSED.get_or_init(crate::output_rules::OutputRules::withhold_all).clone()
         }
     }

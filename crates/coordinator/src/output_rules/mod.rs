@@ -253,12 +253,32 @@ impl OutputRules {
     /// [`Self::apply`] with a scope: `Scope::Model` takes every rule (the `apply_to_nested` flag is ignored), `Scope::Nested` only the
     /// rules that have `apply_to_nested`.
     pub async fn apply_scoped(&self, value: Value, shape: Shape, tool: Option<&str>, scope: Scope) -> Applied {
+        self.apply_scoped_within(value, shape, tool, scope, self.budget).await
+    }
+
+    /// The scan budget one call of [`Self::apply_scoped`] gets.
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    /// True when at least one enabled rule has `apply_to_nested` (the fail-closed handle counts): a cheap check that lets the nested
+    /// gateway pass skip all its work.
+    pub fn any_nested(&self) -> bool {
+        self.snap.read().unwrap_or_else(|p| p.into_inner()).rules.iter().any(|r| r.apply_to_nested)
+    }
+
+    /// [`Self::apply_scoped`] under an explicit `budget` (a pass that shares one budget over several scans). A zero budget with an
+    /// applicable rule is an overrun without a scan.
+    pub async fn apply_scoped_within(&self, value: Value, shape: Shape, tool: Option<&str>, scope: Scope, budget: Duration) -> Applied {
         let snap = self.snap.read().unwrap_or_else(|p| p.into_inner()).clone();
         let applicable: Vec<bool> = snap.rules.iter().map(|r| scope.selects(r.apply_to_nested) && r.tools.applies(tool)).collect();
         if !applicable.iter().any(|a| *a) {
             return Applied { value, filtered: Filtered::None, hits: Vec::new(), dropped_rich: false, overrun: false };
         }
-        let ctx = Arc::new(Ctx::new(self.budget, self.hooks.clone()));
+        if budget.is_zero() {
+            return self.overrun(shape);
+        }
+        let ctx = Arc::new(Ctx::new(budget, self.hooks.clone()));
         let slots = self.slots.clone();
         let scan_ctx = ctx.clone();
         let scan = async move {
@@ -271,7 +291,7 @@ impl OutputRules {
             })
             .await
         };
-        match tokio::time::timeout(self.budget, scan).await {
+        match tokio::time::timeout(budget, scan).await {
             Ok(Ok(Ok(done))) => {
                 self.count(&done.hits);
                 Applied { value: done.value, filtered: done.filtered, hits: done.hits, dropped_rich: done.dropped_rich, overrun: false }

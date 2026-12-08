@@ -167,6 +167,11 @@ pub async fn record_pass(pool: &PgPool, tool: Option<&str>, hits: &[Hit], overru
     }
 }
 
+/// One `tool_output_rule:-` deny row for a withhold that is not a scan overrun of a rule (`why` names the cause, e.g. a cap). Best effort.
+pub(crate) async fn record_cap_withhold(pool: &PgPool, subject: &AuditSubject, tool: &str, why: &str) {
+    insert_row(pool, subject, "tool_output_rule:-", "deny", &format!("scan overrun: {tool} ({why})")).await;
+}
+
 async fn insert_row(pool: &PgPool, subject: &AuditSubject, resource: &str, verdict: &str, reason: &str) {
     let written = kubeclaw_store::audit::insert_tool_output_rule_audit(
         pool,
