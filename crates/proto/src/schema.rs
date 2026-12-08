@@ -285,6 +285,11 @@ impl ArgsSchema {
             .map_err(|e| e.to_string())
     }
 
+    /// Whether `args` satisfies the schema; builds no violation text.
+    pub fn is_valid(&self, args: &Value) -> bool {
+        self.0.is_valid(args)
+    }
+
     /// Every violation as `"<instance pointer>: <message>"`, in the validator's order; empty means valid.
     pub fn errors(&self, args: &Value) -> Vec<String> {
         self.0

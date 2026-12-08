@@ -134,6 +134,7 @@ mod tests {
             input_schema: serde_json::json!({"type": "object"}),
             source: ToolSource::Registry(row),
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
             output_schema: None,
         }
     }

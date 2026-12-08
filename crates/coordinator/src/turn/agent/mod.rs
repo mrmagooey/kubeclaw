@@ -335,6 +335,7 @@ fn agent_tool(name: &str, description: String, mode: AgentToolMode) -> VisibleTo
         }),
         source: ToolSource::Agent { mode },
         args_check: Default::default(),
+        output_check: Default::default(),
         output_schema: None,
     }
 }

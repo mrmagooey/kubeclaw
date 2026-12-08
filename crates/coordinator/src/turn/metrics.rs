@@ -955,6 +955,7 @@ mod tests {
             input_schema: json!({}),
             source,
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
             output_schema: None,
         }
     }

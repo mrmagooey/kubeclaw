@@ -5,6 +5,7 @@
 //! `structuredContent` gets one text block carrying its compact JSON.
 
 use super::CallResult;
+use crate::turn::tools::ToolArgsCheck;
 use serde_json::{json, Value};
 
 /// The model-visible text of a result whose `structuredContent` does not match the tool's `outputSchema`. Fixed: the
@@ -13,44 +14,47 @@ pub const MISMATCH_TEXT: &str =
     "tool returned structured content that does not match its output schema";
 
 /// Validates `result.structured_content` against `output_schema`. The bool is true when the result was replaced by the
-/// schema-mismatch error (`isError: true`, no `structured_content`).
+/// schema-mismatch error (`isError: true`, no `structured_content`). `tool` is `<capability>/<tool>`: it is logged and keys the
+/// warn-once set. `check` caches the compiled schema for the turn (the cheap checks below run before any compile).
 ///
 /// * An `isError: true` result is never validated.
 /// * No schema listed: the result passes unchanged.
-/// * A schema that does not compile (remote, untrusted data; an external `$ref` is such a failure) fails open, with a WARN.
-/// * A schema listed but no `structuredContent` on a non-error result: a WARN (tool name only), and the result passes.
-pub fn finish(tool: &str, result: CallResult, output_schema: Option<&Value>) -> (CallResult, bool) {
+/// * A schema listed but no `structuredContent` on a non-error result: a WARN once per tool, and the result passes.
+/// * A schema that does not compile (remote, untrusted data; an external `$ref` is such a failure) fails open, with a WARN once.
+pub fn finish(
+    tool: &str,
+    result: CallResult,
+    output_schema: Option<&Value>,
+    check: &ToolArgsCheck,
+) -> (CallResult, bool) {
     let Some(schema) = output_schema else {
         return (result, false);
     };
     if result.is_error {
         return (result, false);
     }
-    let compiled = match kubeclaw_proto::ArgsSchema::compile(schema) {
-        Ok(c) => c,
-        Err(e) => {
-            warn_once(
-                tool,
-                || tracing::warn!(tool, error = %e, "tool output schema does not compile; its structured content is not validated"),
-            );
-            return (result, false);
-        }
-    };
     let Some(structured) = result.structured_content.as_ref() else {
-        tracing::warn!(
-            tool,
-            "tool listed an output schema but its result carried no structured content"
-        );
+        warn_once(&format!("no-structured/{tool}"), || {
+            tracing::warn!(
+                tool,
+                "tool listed an output schema but its result carried no structured content"
+            )
+        });
         return (result, false);
     };
-    let violations = compiled.errors(structured);
-    if violations.is_empty() {
+    let Some(compiled) = check.compiled(schema, |e| {
+        warn_once(&format!("compile/{tool}"), || {
+            tracing::warn!(tool, error = %e, "tool output schema does not compile; its structured content is not validated")
+        })
+    }) else {
+        return (result, false);
+    };
+    if compiled.is_valid(structured) {
         return (result, false);
     }
-    // Count only: the violation text quotes the capability's values.
+    // No violation text: it quotes the capability's values.
     tracing::warn!(
         tool,
-        violations = violations.len(),
         "tool structured content does not match its output schema"
     );
     let replaced = CallResult {
@@ -87,23 +91,27 @@ pub fn finish_and_render(
     tool: &str,
     result: CallResult,
     output_schema: Option<&Value>,
+    check: &ToolArgsCheck,
 ) -> (Value, bool) {
-    let (result, mismatch) = finish(tool, result, output_schema);
+    let (result, mismatch) = finish(tool, result, output_schema, check);
     (render_for_model(&result), mismatch)
 }
 
-/// Logs a compile failure the first time a given tool name hits it in this process, so a broken schema does not flood the log.
-fn warn_once(tool: &str, log: impl FnOnce()) {
+/// Runs `log` the first time a given key (`<kind>/<capability>/<tool>`) is seen in this process, so a broken schema or a schema-less result does not flood the log (bounded at 1024 keys).
+fn warn_once(key: &str, log: impl FnOnce()) {
+    if seen_insert(key) {
+        log();
+    }
+}
+
+/// True when `key` was newly recorded (and the 1024-key bound allowed it).
+fn seen_insert(key: &str) -> bool {
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
-    let first = seen
-        .lock()
-        .map(|mut s| s.len() < 1024 && s.insert(tool.to_string()))
-        .unwrap_or(false);
-    if first {
-        log();
-    }
+    seen.lock()
+        .map(|mut s| s.len() < 1024 && s.insert(key.to_string()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -124,7 +132,7 @@ mod tests {
     #[test]
     fn valid_structured_content_passes() {
         let r = result(json!([]), Some(json!({"n": 1})), false);
-        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -136,7 +144,7 @@ mod tests {
             Some(json!({"n": "secret-value"})),
             false,
         );
-        let (out, replaced) = finish("t", r, Some(&schema()));
+        let (out, replaced) = finish("c/t", r, Some(&schema()), &ToolArgsCheck::default());
         assert!(replaced);
         assert!(out.is_error);
         assert_eq!(out.structured_content, None);
@@ -147,9 +155,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_structured_content_with_a_schema_passes_with_a_warning() {
+    fn missing_structured_content_with_a_schema_passes_through() {
         let r = result(json!([{"type": "text", "text": "hi"}]), None, false);
-        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -161,7 +169,7 @@ mod tests {
             Some(json!({"n": "bad"})),
             true,
         );
-        let (out, replaced) = finish("t", r.clone(), Some(&schema()));
+        let (out, replaced) = finish("c/t", r.clone(), Some(&schema()), &ToolArgsCheck::default());
         assert!(!replaced);
         assert_eq!(out, r);
     }
@@ -173,7 +181,7 @@ mod tests {
             json!({"type": 12}),
             json!({"$ref": "http://example.invalid/s.json"}),
         ] {
-            let (out, replaced) = finish("t", r.clone(), Some(&bad));
+            let (out, replaced) = finish("c/t", r.clone(), Some(&bad), &ToolArgsCheck::default());
             assert!(!replaced);
             assert_eq!(out, r);
         }
@@ -210,5 +218,69 @@ mod tests {
             render_for_model(&img)["content"].as_array().map(Vec::len),
             Some(2)
         );
+    }
+
+    #[test]
+    fn error_result_with_structured_content_renders_and_is_not_validated() {
+        let r = result(
+            json!([{"type": "text", "text": "boom"}]),
+            Some(json!({"n": "bad"})),
+            true,
+        );
+        let (value, mismatch) =
+            finish_and_render("c/e", r, Some(&schema()), &ToolArgsCheck::default());
+        assert!(!mismatch);
+        assert_eq!(
+            value,
+            json!({"content": [{"type": "text", "text": "boom"}], "isError": true})
+        );
+    }
+
+    #[test]
+    fn non_array_content_is_wrapped_and_json_appended() {
+        let r = result(json!("plain"), Some(json!({"n": 1})), false);
+        assert_eq!(
+            render_for_model(&r),
+            json!({"content": [{"type": "text", "text": "{\"n\":1}"}], "isError": false})
+        );
+    }
+
+    #[test]
+    fn output_schema_compiles_once_per_check_and_only_when_needed() {
+        let check = ToolArgsCheck::default();
+        // No structured content / an error result: nothing is compiled.
+        finish(
+            "c/cache",
+            result(json!([]), None, false),
+            Some(&schema()),
+            &check,
+        );
+        finish(
+            "c/cache",
+            result(json!([]), Some(json!({"n": "x"})), true),
+            Some(&schema()),
+            &check,
+        );
+        assert!(!check.compiled_is_set());
+        let r = result(json!([]), Some(json!({"n": 1})), false);
+        finish("c/cache", r.clone(), Some(&schema()), &check);
+        assert!(check.compiled_is_set());
+        // A second call reuses the cell: a different schema passed now is ignored, so the first one still decides.
+        let other = json!({"type": "string"});
+        let (_, replaced) = finish("c/cache", r, Some(&other), &check);
+        assert!(!replaced);
+    }
+
+    #[test]
+    fn missing_structured_content_warns_once_per_tool() {
+        let r = result(json!([]), None, false);
+        let key = "no-structured/c/once-probe";
+        finish(
+            "c/once-probe",
+            r.clone(),
+            Some(&schema()),
+            &ToolArgsCheck::default(),
+        );
+        assert!(!seen_insert(key), "the first call already recorded the key");
     }
 }

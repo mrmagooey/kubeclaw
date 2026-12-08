@@ -2781,7 +2781,7 @@ async fn dispatch_external_tool_call(
                     let result_meta = if upstream { None } else { outcome.meta.as_ref() };
                     let mut failure = outcome.result.is_error.then_some(failure::FailureCode::CapabilityError);
                     // C5: validate `structuredContent` against the listed `outputSchema`; render a structured-only result as one JSON text block.
-                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(raw_tool_name, outcome.result, tool.output_schema.as_ref());
+                    let (mut value, mismatch) = crate::capability::structured::finish_and_render(&format!("{}/{}", capability.name, raw_tool_name), outcome.result, tool.output_schema.as_ref(), &tool.output_check);
                     failure = if mismatch { Some(failure::FailureCode::CapabilityError) } else { failure };
                     // G5b: a SUCCESSFUL result may carry a task handle in `_meta`. Hooks
                     // (`hooks.rs`) and the gateway's nested `/mcp` calls keep `call_tool`, which drops
