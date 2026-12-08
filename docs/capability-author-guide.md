@@ -377,7 +377,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   403 `outside_run_scope` ("the tool is outside this run's tools"; a direct tool-call run is exempt from this check). If the run was
   started with a tool-scoped API key, the tool must also be in the key's scope, otherwise 403 `outside_key_scope` ("the tool is
   outside the API key's tool scope"; exact names, no globs; the key's scope is read live on every call, and a deleted key leaves the run's nested calls refused). Both come after the permission check and before the breaker, the listing
-  and the charge, so they cost nothing; `tools/list` inside a run omits the tools the run could not call. So when your capability
+  and the charge, so they cost nothing and publish no activity row; `tools/list` inside a run omits the tools the run could not call. So when your capability
   composes another, an operator must select a tool of the callee in the profile (`<Y>__*`, `*` or an exact name), and selecting a tool
   for nesting also makes it visible to the model in that run. An ordinary turn is not checked. The operator can set
   `KUBECLAW_GATEWAY_RUN_SCOPE=audit` to allow such calls while migrating; each one is then audited as `outside_run_scope_audit`.
