@@ -15,6 +15,7 @@ pub mod error;
 pub mod exchange;
 pub(crate) mod listing;
 pub mod mcp;
+pub(crate) mod nested_rules;
 pub mod metrics;
 pub mod messages;
 pub mod operation;

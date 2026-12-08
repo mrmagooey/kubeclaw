@@ -138,6 +138,8 @@ struct Gw {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     upstream: MockServer,
+    /// The gateway's tool output rules (empty until a test installs rows).
+    rules: Arc<kubeclaw_coordinator::output_rules::OutputRules>,
     _c: kubeclaw_test_support::Guard,
     /// Held for the whole test: the log capture is process-global and several
     /// tests assert exact deltas of warn lines that other gateway tests emit.
@@ -233,6 +235,8 @@ async fn start_full(
         &state,
         kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
     );
+    let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+    state.set_output_rules(rules.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -244,6 +248,7 @@ async fn start_full(
         ring,
         live,
         upstream,
+        rules,
         _c: c,
         _log: log_guard,
     }
@@ -2020,6 +2025,8 @@ async fn start_mcp_full(
         &state,
         kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
     );
+    let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+    state.set_output_rules(rules.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -2032,6 +2039,7 @@ async fn start_mcp_full(
             ring,
             live,
             upstream,
+            rules,
             _c: c,
             _log: log_guard,
         },
@@ -7436,4 +7444,124 @@ async fn enforce_mode_tools_list_hides_out_of_scope_tools() {
     for reason in ["outside_run_scope", "outside_run_scope_audit"] {
         assert_eq!(run_audit_rows(&gw.pool, run, "deny", reason).await + run_audit_rows(&gw.pool, run, "allow", reason).await, 0, "listing is not a call: no {reason} row");
     }
+}
+
+// ---- C6 task 2: tool output rules on nested /mcp results ------------------------------------------------------------------
+
+fn nested_rule(name: &str, action: &str, nested: bool) -> kubeclaw_store::tool_output_rule::ToolOutputRule {
+    kubeclaw_store::tool_output_rule::ToolOutputRule {
+        name: name.into(),
+        matcher: kubeclaw_store::tool_output_rule::Matcher { kind: "literal".into(), value: "SECRET".into() },
+        action: action.into(),
+        tools: vec!["znest__echo".into()],
+        label: None,
+        rich: "keep".into(),
+        enabled: true,
+        apply_to_nested: nested,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+fn secret_result() -> CallResult {
+    CallResult {
+        content: json!([{"type": "text", "text": "a SECRET b"}]),
+        is_error: false,
+        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "SECRET": "key stays"})),
+    }
+}
+
+async fn nested_world(rules: Vec<kubeclaw_store::tool_output_rule::ToolOutputRule>) -> (Gw, String) {
+    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(secret_result());
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
+    gw.rules.install_rows(rules);
+    (gw, tok)
+}
+
+#[tokio::test]
+async fn nested_redaction_applies_to_content_and_structured_leaves() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let (s, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "a [redacted] b"}]), "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "SECRET": "key stays"}),
+        "leaves are redacted, the JSON shape and the keys are kept"
+    );
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn nested_withhold_replaces_the_result_and_drops_structured_content() {
+    let (gw, tok) = nested_world(vec![nested_rule("w", "withhold", true)]).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+}
+
+/// A withhold found only in a structured leaf also replaces the whole result.
+#[tokio::test]
+async fn nested_withhold_found_only_in_a_structured_leaf_replaces_the_result() {
+    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"a": ["fine", "SECRET"]})),
+    });
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
+    gw.rules.install_rows(vec![nested_rule("w", "withhold", true)]);
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+}
+
+#[tokio::test]
+async fn rule_without_the_flag_leaves_nested_results_untouched() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", false), nested_rule("w", "withhold", false)]).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    let want = secret_result();
+    assert_eq!(v["result"]["content"], want.content, "{v}");
+    assert_eq!(v["result"]["structuredContent"], want.structured_content.unwrap(), "{v}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn service_mode_nested_results_are_filtered_too() {
+    // mcp_world mints a service-mode token (via capability:summarise)
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let claims = gw.ring.verify_delegation(&tok).unwrap();
+    assert_eq!(claims.mode, DelegationMode::Service);
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["content"][0]["text"], "a [redacted] b", "{v}");
+}
+
+#[tokio::test]
+async fn nested_hit_writes_one_audit_row_naming_the_gateway() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let hits0 = kubeclaw_coordinator::output_rules::metrics::hits_total("redact");
+    let _ = call(&gw, &tok, "znest__echo").await;
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT resource, verdict, reason, via FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "tool_output_rule:r".to_string(),
+            "allow".to_string(),
+            "redact: znest__echo (gateway:capability:summarise)".to_string(),
+            "tool_output_rules".to_string()
+        )],
+        "one row for the rule although several parts hit"
+    );
+    assert!(kubeclaw_coordinator::output_rules::metrics::hits_total("redact") > hits0, "nested hits are counted");
+}
+
+#[tokio::test]
+async fn nested_overrun_withholds() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(5000));
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT resource FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(rows, vec![("tool_output_rule:-".to_string(),)]);
 }

@@ -77,6 +77,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     )
     .unwrap()
     .with_capabilities(fake.clone());
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));

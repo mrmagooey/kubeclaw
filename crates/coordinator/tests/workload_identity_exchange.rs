@@ -96,6 +96,7 @@ async fn world_with(
         state = state.with_token_reviewer(r);
     }
     let state = Arc::new(tweak(state));
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
