@@ -40,8 +40,8 @@ async fn a_recorded_surface_is_served_with_both_timestamps() {
     capability_health::upsert(&a.pool, &health_row("toolcap")).await.unwrap();
     let sha = "c".repeat(64);
     let surface = json!({"partial": true, "tools": [
-        {"name": "echo", "sha256": sha, "status": "admitted", "reason": null, "description": "Echo the text back."},
-        {"name": "sleep", "sha256": sha, "status": "dropped", "reason": "not_allowed", "description": "..."}
+        {"name": "echo", "sha256": sha, "status": "admitted", "reason": null, "description": "Echo the text back.", "title": "Echo", "annotations": {"readOnlyHint": true}},
+        {"name": "sleep", "sha256": sha, "status": "dropped", "reason": "not_allowed", "description": "...", "title": null, "annotations": null}
     ]});
     capability_health::write_tool_surface(&a.pool, "toolcap", &surface).await.unwrap();
     let (s, body) = get_json(&a, "/admin/registry/capabilities/toolcap/tools").await;
@@ -52,6 +52,19 @@ async fn a_recorded_surface_is_served_with_both_timestamps() {
         let ts = body[k].as_str().unwrap_or_else(|| panic!("{k}: {body}"));
         assert!(ts.ends_with('Z') && ts.len() == 24, "RFC 3339 UTC milliseconds: {ts}");
     }
+}
+
+/// A surface recorded before `title` and `annotations` existed is served with both as null (they are always present in the view).
+#[tokio::test]
+async fn a_surface_recorded_without_title_and_annotations_serves_them_as_null() {
+    let a = admin().await;
+    put(&a, "toolcap", &manifest("toolcap", None)).await;
+    capability_health::upsert(&a.pool, &health_row("toolcap")).await.unwrap();
+    let old = json!({"partial": false, "tools": [{"name": "echo", "sha256": "d".repeat(64), "status": "admitted", "reason": null, "description": "Echo."}]});
+    capability_health::write_tool_surface(&a.pool, "toolcap", &old).await.unwrap();
+    let (s, body) = get_json(&a, "/admin/registry/capabilities/toolcap/tools").await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!((&body["tools"][0]["title"], &body["tools"][0]["annotations"]), (&Value::Null, &Value::Null), "{body}");
 }
 
 #[tokio::test]

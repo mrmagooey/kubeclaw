@@ -11,6 +11,8 @@ pub use kubeclaw_store::registry::ToolPolicy;
 
 /// Descriptions in the recorded surface are cut to this many characters (the server's text is data, never sent to a model from here).
 pub const SURFACE_DESCRIPTION_MAX_CHARS: usize = 2048;
+/// The most serialized bytes of a tool's `annotations` the recorded surface keeps (a server's hints are untrusted data); larger ones are not recorded.
+pub const SURFACE_ANNOTATIONS_MAX_BYTES: usize = 4096;
 
 /// Hashed in front of the canonical form. NOTE: changing this prefix, the canonicalizer below or the set of hashed fields breaks
 /// every pin an admin has stored; a change needs a new prefix version and a documented migration.
@@ -181,6 +183,13 @@ pub struct SurfaceEntry {
     /// `None` when admitted.
     pub reason: Option<String>,
     pub description: String,
+    /// The server's MCP `title`, truncated like the description. Display only: it is not part of the pin digest.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The server's MCP `annotations`, verbatim (dropped when over `SURFACE_ANNOTATIONS_MAX_BYTES`). UNTRUSTED hints: nothing
+    /// decides approval or parallelism from them, and they are not part of the pin digest.
+    #[serde(default)]
+    pub annotations: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -215,6 +224,8 @@ pub fn build_surface(capability: &str, policy: Option<&ToolPolicy>, tools: &[Mcp
                 status: if reason.is_some() { "dropped" } else { "admitted" }.to_string(),
                 reason: reason.map(|r| r.as_str().to_string()),
                 description: tool.description.chars().take(SURFACE_DESCRIPTION_MAX_CHARS).collect(),
+                title: tool.title.as_ref().map(|t| t.chars().take(SURFACE_DESCRIPTION_MAX_CHARS).collect()),
+                annotations: tool.annotations.clone().filter(|a| a.to_string().len() <= SURFACE_ANNOTATIONS_MAX_BYTES),
             }
         })
         .collect();
@@ -461,6 +472,45 @@ mod tests {
     }
 
     #[test]
+    fn surface_records_title_and_annotations() {
+        let mut tool = t("echo", "d");
+        tool.title = Some("Echo".into());
+        tool.annotations = Some(json!({"readOnlyHint": true, "x-vendor": [1]}));
+        let s = build_surface("c", None, &[tool, t("plain", "p")], true);
+        let echo = s.primary("echo").unwrap();
+        assert_eq!(echo.title.as_deref(), Some("Echo"));
+        assert_eq!(echo.annotations, Some(json!({"readOnlyHint": true, "x-vendor": [1]})));
+        let plain = s.primary("plain").unwrap();
+        assert_eq!((&plain.title, &plain.annotations), (&None, &None));
+        // An oversized title is cut by characters and oversized annotations are not recorded.
+        let mut big = t("big", "d");
+        big.title = Some("é".repeat(SURFACE_DESCRIPTION_MAX_CHARS + 10));
+        big.annotations = Some(json!({"note": "x".repeat(SURFACE_ANNOTATIONS_MAX_BYTES)}));
+        let s = build_surface("c", None, &[big], true);
+        let e = s.primary("big").unwrap();
+        assert_eq!(e.title.as_ref().unwrap().chars().count(), SURFACE_DESCRIPTION_MAX_CHARS);
+        assert_eq!(e.annotations, None);
+        // A surface stored before the fields existed still parses.
+        let old: SurfaceEntry = serde_json::from_value(json!({"name": "a", "sha256": "0", "status": "admitted", "reason": null, "description": ""})).unwrap();
+        assert_eq!((old.title, old.annotations), (None, None));
+    }
+
+    #[test]
+    fn pin_hash_ignores_title_and_annotations() {
+        let base = t("echo", "d");
+        let mut decorated = base.clone();
+        decorated.title = Some("Echo".into());
+        decorated.annotations = Some(json!({"destructiveHint": false}));
+        assert_eq!(tool_digest(&base), tool_digest(&decorated), "title and annotations are not what the model is shown, so they cannot change a pin");
+        // The output schema is not hashed either (the pin covers name, description and input schema: spec D19 is unchanged).
+        decorated.output_schema = Some(json!({"type": "object"}));
+        assert_eq!(tool_digest(&base), tool_digest(&decorated));
+        // The surface digest agrees.
+        let s = build_surface("c", None, &[decorated], true);
+        assert_eq!(s.primary("echo").unwrap().sha256, tool_digest(&base));
+    }
+
+    #[test]
     fn build_surface_is_independent_of_listing_order() {
         let c = build_surface("c", None, &[t("x", "1"), t("y", "2")], true);
         let d = build_surface("c", None, &[t("y", "2"), t("x", "1")], true);
@@ -477,6 +527,8 @@ mod tests {
             status: if reason.is_some() { "dropped".into() } else { "admitted".into() },
             reason: reason.map(str::to_string),
             description: String::new(),
+            title: None,
+            annotations: None,
         };
         let surf = |e: Vec<SurfaceEntry>| ToolSurface { partial: false, tools: e };
         let s1 = "1".repeat(64);
