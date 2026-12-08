@@ -4370,7 +4370,7 @@ approval was already decided, expired or cancelled,
 and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
 **Nested approvals.** A capability that calls a gated tool (`approval_tools`, or a call a guard asks about) through the workload gateway's `/mcp`
-during a user's live Inbound turn no longer gets a refusal: the turn's user is prompted like for the turn's own calls, and the approval appears in
+during a user's live Inbound turn no longer gets a refusal: the turn's user is prompted like for the turn's own calls (the text prompt says the call is made by the calling capability, from the delegation, not by the assistant), and the approval appears in
 `approval list` and the approval UI with `source` `{"kind": "gateway", "capability": "<callee>", "caller": "capability:<caller>"}` and `tool` `<callee>__<tool>`.
 Each prompt is for that one call by that one caller. The caller's request stays open for the wait, which is the approval timeout, shortened to the
 delegation's remaining life minus 10 s; a call with under 15 s of that left, and one queued behind the turn's other prompt until then, is refused

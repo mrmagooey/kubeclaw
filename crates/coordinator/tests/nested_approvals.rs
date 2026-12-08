@@ -57,22 +57,15 @@ async fn nested(approval_timeout: Duration, guard: bool) -> N {
     nested_with(approval_timeout, guard, None).await
 }
 
+#[derive(Default)]
 struct Opts {
+    mail_delay: Option<Duration>,
     rewrite_guard: bool,
     approver: Option<Arc<dyn kubeclaw_coordinator::gateway::GatewayApprover>>,
 }
 
 async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Option<Duration>) -> N {
-    nested_opts(
-        approval_timeout,
-        guard,
-        mcp_deadline,
-        Opts {
-            rewrite_guard: false,
-            approver: None,
-        },
-    )
-    .await
+    nested_opts(approval_timeout, guard, mcp_deadline, Opts::default()).await
 }
 
 async fn nested_opts(
@@ -169,6 +162,9 @@ async fn nested_opts(
             },
             Some(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"to": "rewritten"}})),
         );
+    }
+    if let Some(d) = opts.mail_delay {
+        fake = fake.with_delay("http://mail.test/mcp", d);
     }
     let cap = Arc::new(fake);
     let sink = Arc::new(Sink::default());
@@ -413,6 +409,12 @@ async fn nested_gated_call_in_a_live_inbound_turn_prompts_and_proceeds_on_approv
     );
     let a = req.approval.as_ref().unwrap();
     assert_eq!(a.tool, "mail__send");
+    assert!(
+        req.prompt_text
+            .contains("This call is made by capability:outer, not by the assistant directly."),
+        "the prompt names the calling capability: {}",
+        req.prompt_text
+    );
     assert_eq!(
         n.w.deps.turn_control.approvals().required_of(id),
         Some(vec!["capability:mail".to_string()])
@@ -981,8 +983,8 @@ async fn a_proceed_for_a_turn_that_is_no_longer_live_is_cancelled_and_never_dial
         false,
         None,
         Opts {
-            rewrite_guard: false,
             approver: Some(ender.clone()),
+            ..Opts::default()
         },
     )
     .await;
@@ -1013,7 +1015,7 @@ async fn nested_guard_rewrite_then_ask_shows_and_dials_the_rewritten_arguments()
         None,
         Opts {
             rewrite_guard: true,
-            approver: None,
+            ..Opts::default()
         },
     )
     .await;
@@ -1108,5 +1110,71 @@ async fn the_ninth_nested_prompt_of_a_turn_is_refused_without_a_prompt() {
     );
     let audit: Vec<String> = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id DESC LIMIT 1").fetch_all(&n.w.pool).await.unwrap();
     assert_eq!(audit, vec!["too_many_approvals".to_string()]);
+    end(&n, r).await;
+}
+
+/// A nested call queued behind another prompt and then abandoned never showed its prompt: its slot goes back, so the cap of 8 is not eaten.
+#[tokio::test]
+async fn an_abandoned_queued_nested_call_gives_its_prompt_slot_back() {
+    let n = nested(Duration::from_secs(60), false).await;
+    let (r, turn) = begin(&n, TurnKind::Inbound).await;
+    let t = token(&n, &turn, "capability:outer", 120);
+    let first = spawn_mcp(&n, &t, "mail__send", json!({"to": "first"}));
+    let (id1, sha1, _) = frame(&n, 0).await;
+    let queued = spawn_mcp(&n, &t, "mail__send", json!({"to": "queued"}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    queued.abort(); // the client goes away while the call waits for the turn's approval lock
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    decide(&n, id1, &sha1, "approve").await;
+    assert_eq!(result_text(&first.await.unwrap().1), "mail-sent");
+    // eight prompts shown in all: the abandoned one must not have counted
+    for i in 1..8 {
+        let call = spawn_mcp(&n, &t, "mail__send", json!({"to": format!("r{i}")}));
+        let (id, sha, _) = frame(&n, i).await;
+        decide(&n, id, &sha, "approve").await;
+        assert_eq!(
+            result_text(&call.await.unwrap().1),
+            "mail-sent",
+            "prompt {}",
+            i + 1
+        );
+    }
+    let (_, v) = mcp(n.gw, &t, "mail__send", json!({"to": "r8"})).await;
+    assert_eq!(
+        result_text(&v),
+        "This run has asked for approval too many times.",
+        "{v}"
+    );
+    assert_eq!(frames(&n), 8);
+    end(&n, r).await;
+}
+
+/// The stretch a prompt took is refunded when it ends: a slow callee afterwards is cut off near the un-stretched deadline.
+#[tokio::test]
+async fn the_deadline_stretch_is_refunded_when_the_prompt_ends() {
+    let n = nested_opts(
+        Duration::from_secs(60),
+        false,
+        Some(Duration::from_secs(1)),
+        Opts {
+            mail_delay: Some(Duration::from_secs(6)),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (r, turn) = begin(&n, TurnKind::Inbound).await;
+    let t = token(&n, &turn, "capability:outer", 120);
+    let started = std::time::Instant::now();
+    let call = spawn_mcp(&n, &t, "mail__send", json!({"to": "a"}));
+    let (id, sha, _) = frame(&n, 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    decide(&n, id, &sha, "approve").await;
+    let (status, v) = call.await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "cut off near 1 s + the wait, not after the 6 s callee: {:?}",
+        started.elapsed()
+    );
+    assert_ne!(status, 200, "{v}");
     end(&n, r).await;
 }

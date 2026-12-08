@@ -197,18 +197,20 @@ async fn run(
     // The flag is raised BEFORE the timed-out handler future is dropped, so a `CallMetric` dropped mid-call can tell the deadline
     // (`gateway_timeout`) from a plain drop such as a client disconnect (`client_closed`).
     let deadline_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stretch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stretch = Arc::new(Stretch::default());
     let work = DEADLINE_HIT.scope(deadline_hit.clone(), DEADLINE_STRETCH.scope(stretch.clone(), dispatch(state, claims, &headers, req)));
     let mut work = Box::pin(work);
     let started = tokio::time::Instant::now();
     loop {
         // A nested approval prompt stretches the deadline by the wait it allows (`stretch_deadline`); the sleep is re-armed on every wake.
-        let due = started + state.mcp_deadline + Duration::from_millis(stretch.load(std::sync::atomic::Ordering::SeqCst));
+        let due = started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst));
         tokio::select! {
             biased;
             r = &mut work => return r,
+            // a prompt ended and refunded its stretch: recompute the due time
+            () = stretch.changed.notified() => continue,
             () = tokio::time::sleep_until(due) => {
-                if tokio::time::Instant::now() < started + state.mcp_deadline + Duration::from_millis(stretch.load(std::sync::atomic::Ordering::SeqCst)) {
+                if tokio::time::Instant::now() < started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst)) {
                     continue;
                 }
                 tracing::warn!("gateway /mcp request exceeded its overall deadline");
@@ -222,7 +224,7 @@ async fn run(
 
 tokio::task_local! {
     /// How long the request's overall deadline is stretched by nested approval prompts (milliseconds).
-    static DEADLINE_STRETCH: Arc<std::sync::atomic::AtomicU64>;
+    static DEADLINE_STRETCH: Arc<Stretch>;
 }
 
 /// Stretches this request's overall deadline by `by` (the longest a nested approval prompt may wait) until the guard drops, which keeps
@@ -231,13 +233,21 @@ pub(super) fn stretch_deadline(by: Duration) -> DeadlineStretch {
     let cell = DEADLINE_STRETCH.try_with(Arc::clone).ok();
     let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
     if let Some(c) = &cell {
-        c.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        c.ms.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        c.changed.notify_one();
     }
     DeadlineStretch { cell, ms, begun: std::time::Instant::now() }
 }
 
+/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes.
+#[derive(Default)]
+struct Stretch {
+    ms: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
 pub(super) struct DeadlineStretch {
-    cell: Option<Arc<std::sync::atomic::AtomicU64>>,
+    cell: Option<Arc<Stretch>>,
     ms: u64,
     begun: std::time::Instant,
 }
@@ -246,7 +256,8 @@ impl Drop for DeadlineStretch {
     fn drop(&mut self) {
         if let Some(c) = &self.cell {
             let used = u64::try_from(self.begun.elapsed().as_millis()).unwrap_or(u64::MAX);
-            c.fetch_sub(self.ms.saturating_sub(used), std::sync::atomic::Ordering::SeqCst);
+            c.ms.fetch_sub(self.ms.saturating_sub(used), std::sync::atomic::Ordering::SeqCst);
+            c.changed.notify_one();
         }
     }
 }

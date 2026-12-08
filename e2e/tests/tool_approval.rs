@@ -344,18 +344,34 @@ fn capability_path() -> Result<()> {
     Ok(())
 }
 
-/// The newest approval row of `tool` for this channel: (source, state, resolution).
-fn approval_row(channel: &str, tool: &str) -> Result<(Value, String, String)> {
-    let row = psql_scalar(&format!(
-        "SELECT json_build_array(source, state, coalesce(resolution, ''))::text FROM approval_request \
-         WHERE channel_instance = '{channel}' AND tool = '{tool}' ORDER BY created_at DESC LIMIT 1"
-    ))?;
-    let v: Value = serde_json::from_str(&row).with_context(|| format!("approval row {row:?}"))?;
-    Ok((v[0].clone(), v[1].as_str().unwrap_or_default().to_string(), v[2].as_str().unwrap_or_default().to_string()))
+/// The approval row of `tool` for this channel created at or after `since` (a database timestamp), polled until `want` accepts its
+/// state: the row is written by a task after the prompt is delivered, so a single query right after the prompt can see nothing or an
+/// older run's row.
+fn approval_row_when(channel: &str, tool: &str, since: &str, want: impl Fn(&str) -> bool) -> Result<(Value, String, String)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let row = psql_scalar(&format!(
+            "SELECT coalesce((SELECT json_build_array(source, state, coalesce(resolution, ''))::text FROM approval_request \
+             WHERE channel_instance = '{channel}' AND tool = '{tool}' AND created_at >= '{since}'::timestamptz ORDER BY created_at DESC LIMIT 1), '')"
+        ))?;
+        if !row.is_empty() {
+            let v: Value = serde_json::from_str(&row).with_context(|| format!("approval row {row:?}"))?;
+            let state = v[1].as_str().unwrap_or_default().to_string();
+            if want(&state) {
+                return Ok((v[0].clone(), state, v[2].as_str().unwrap_or_default().to_string()));
+            }
+        }
+        ensure!(std::time::Instant::now() < deadline, "approval row of {tool} on {channel} never reached the wanted state (last: {row:?})");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 /// The prompt for a nested call: the template without the fixed expiry (a nested wait is bounded by the delegation token).
-fn check_nested_prompt(prompt: &str, tool: &str) -> Result<String> {
+fn check_nested_prompt(prompt: &str, tool: &str, caller: &str) -> Result<String> {
+    ensure!(
+        prompt.contains(&format!("This call is made by {caller}, not by the assistant directly.")),
+        "the prompt does not name the calling capability: {prompt:?}"
+    );
     ensure!(
         prompt.starts_with(&PROMPT_HEAD.replace("http_get", tool)),
         "prompt does not start as the template: {prompt:?}"
@@ -377,14 +393,15 @@ fn nested_gated_call_waits_for_approve_and_runs() -> Result<()> {
     let env = Env::start(ch, "approval-nest-ok-user", Opts { echo_capabilities: true, nested: true, ..Opts::default() })?;
     let conv = unique("ap-conv");
     let hw = audit_high_water()?;
+    let since = psql_scalar("SELECT now()::text")?;
 
     let h = env.bg(&conv, &format!("CALL_TOOL:{VIA_ECHO}:{{\"text\":\"nested-approve-me\"}}"));
     let (prompt, _) = env.wait_prompt("echo__echo", 0)?;
-    let code = check_nested_prompt(&prompt, "echo__echo")?;
+    let code = check_nested_prompt(&prompt, "echo__echo", "capability:summarise")?;
     ensure!(prompt.contains("{\"text\":\"nested-approve-me\"}"), "canonical args missing: {prompt:?}");
-    ensure!(!h.is_finished(), "the turn must be blocked on the nested prompt; prompt: {prompt:?}");
-    let (source, state, _) = approval_row(ch, "echo__echo")?;
+    let (source, state, _) = approval_row_when(ch, "echo__echo", &since, |s| s == "pending")?;
     ensure!(state == "pending", "row state while waiting: {state}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 0, "nothing may be approved before /approve");
     ensure!(
         source == json!({"kind": "gateway", "capability": "echo", "caller": "capability:summarise"}),
         "row source: {source}"
@@ -393,7 +410,7 @@ fn nested_gated_call_waits_for_approve_and_runs() -> Result<()> {
     ensure!(reply.contains("Approved."), "approve reply: {reply:?}");
     let out = join(h)?;
     ensure!(out.contains("nested-approve-me (verified principal"), "the echo output is missing: {out:?}");
-    let (_, state, resolution) = approval_row(ch, "echo__echo")?;
+    let (_, state, resolution) = approval_row_when(ch, "echo__echo", &since, |s| s != "pending")?;
     ensure!(state == "approved" && resolution == "channel", "row after approve: {state}/{resolution}");
     ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 1, "expected one approved audit row for echo__echo");
     Ok(())
@@ -407,16 +424,17 @@ fn nested_gated_call_is_refused_on_deny() -> Result<()> {
     let env = Env::start(ch, "approval-nest-no-user", Opts { echo_capabilities: true, nested: true, ..Opts::default() })?;
     let conv = unique("ap-conv");
     let hw = audit_high_water()?;
+    let since = psql_scalar("SELECT now()::text")?;
 
     let h = env.bg(&conv, &format!("CALL_TOOL:{VIA_ECHO}:{{\"text\":\"nested-deny-me\"}}"));
     let (prompt, _) = env.wait_prompt("echo__echo", 0)?;
-    let code = check_nested_prompt(&prompt, "echo__echo")?;
+    let code = check_nested_prompt(&prompt, "echo__echo", "capability:summarise")?;
     let reply = env.command(NATIVE_USER, &conv, &format!("/deny {code}"))?;
     ensure!(reply.contains("Denied."), "deny reply: {reply:?}");
     let out = join(h)?;
     ensure!(out.contains("The user declined this tool call."), "declined text missing: {out:?}");
     ensure!(!out.contains("(verified principal"), "a declined nested call must not run the callee: {out:?}");
-    let (source, state, resolution) = approval_row(ch, "echo__echo")?;
+    let (source, state, resolution) = approval_row_when(ch, "echo__echo", &since, |s| s != "pending")?;
     ensure!(state == "denied" && resolution == "channel", "row after deny: {state}/{resolution}");
     ensure!(source["kind"] == "gateway", "row source: {source}");
     ensure!(audit_count(hw, "echo__echo", "declined", "deny")? == 1, "expected one declined/deny row; final: {out:?}");

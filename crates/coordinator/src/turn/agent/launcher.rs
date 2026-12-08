@@ -284,6 +284,9 @@ impl crate::gateway::GatewayApprover for TurnAgentLauncher {
         let approvals = approval::TurnApprovals::default();
         let metric = RunApprovalMetric::new(None);
         let asked: Vec<(&str, Option<&str>)> = p.asked.iter().map(|(g, m)| (g.as_str(), m.as_deref())).collect();
+        let trace = crate::turn::PromptTrace::default();
+        // The slot reserved above goes back unless the prompt reached the user (also when this future is dropped while queued).
+        let _slot = SlotGuard { live: &deps.live_turns, turn_id: &p.turn_id, trace: &trace };
         let input = PromptInput {
             name: &p.tool,
             canon: &p.canon,
@@ -298,25 +301,37 @@ impl crate::gateway::GatewayApprover for TurnAgentLauncher {
             run: None,
             approvals: &approvals,
             metric: &metric,
+            origin: Some(&p.caller),
+            trace: Some(&trace),
         };
         match crate::turn::prompt_and_wait(deps, &subject, input).await {
             GateOutcome::Proceed => NestedVerdict::Proceed,
             GateOutcome::Refused(code, result) => {
-                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
                 use approval::Refusal as R;
-                if [R::CannotWait, R::PromptFailed].iter().any(|r| r.text() == text) || code == failure::FailureCode::InternalError {
-                    // nothing was shown to the user: the slot goes back
-                    deps.live_turns.nested_release(&p.turn_id);
-                } else if [R::Declined, R::Expired, R::OperatorDenied, R::DelegateDenied].iter().any(|r| r.text() == text) {
+                let refusal = *trace.refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(refusal, Some(R::Declined | R::Expired | R::OperatorDenied | R::DelegateDenied)) {
                     deps.live_turns.nested_record_decline(&p.turn_id, memory_key);
                 }
+                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
                 NestedVerdict::Refused { code: code.code(), text }
             }
             // Only a background run parks; a nested prompt has no run.
-            GateOutcome::Parked => {
-                deps.live_turns.nested_release(&p.turn_id);
-                refused(approval::Refusal::PromptFailed)
-            }
+            GateOutcome::Parked => refused(approval::Refusal::PromptFailed),
+        }
+    }
+}
+
+/// Gives a reserved nested-prompt slot back on drop unless the prompt was shown.
+struct SlotGuard<'a> {
+    live: &'a crate::turn::live::LiveTurns,
+    turn_id: &'a str,
+    trace: &'a crate::turn::PromptTrace,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.trace.shown.load(std::sync::atomic::Ordering::SeqCst) {
+            self.live.nested_release(self.turn_id);
         }
     }
 }

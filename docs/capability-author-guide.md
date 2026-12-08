@@ -376,7 +376,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   row. One case still lists before the charge refuses: a live turn whose nested
   budget is already used up (accepted: the listing is cached for 10 seconds).
   **A user to ask.** When your delegation is a turn delegation (not an agent run's) and its turn is a live Inbound turn with a user
-  present, a gated tool or a guard's ask does not refuse: the turn's user is prompted exactly as for their own call (channel prompt or
+  present, a gated tool or a guard's ask does not refuse: the turn's user is prompted exactly as for their own call (channel prompt, which names your capability as the caller, or
   approval frame, `/v1/approvals`), and your `tools/call` simply waits for the answer, up to the approval timeout, bounded by your
   token (the wait ends 10 s before the delegation expires, and a call with under 15 s of that left, measured once the user's earlier
   prompts of the turn are answered, is refused at once with `This tool needs approval, but this run cannot wait for one.`). Every

@@ -252,7 +252,7 @@ pub fn render_prompt_asked(
     rationale: Option<&str>,
     asked_by: &[(&str, Option<&str>)],
 ) -> String {
-    render_prompt_in_run(tool, canonical_args, code, expires_at, seconds, rewritten_by, rationale, asked_by, None)
+    render_prompt_in_run(tool, canonical_args, code, expires_at, seconds, rewritten_by, rationale, asked_by, None, None)
 }
 
 /// [`render_prompt_asked`] plus, for a request raised inside a subagent run, the line `This request comes from a subagent run
@@ -268,8 +268,13 @@ pub fn render_prompt_in_run(
     rationale: Option<&str>,
     asked_by: &[(&str, Option<&str>)],
     run_profile: Option<&str>,
+    // A nested gateway call's caller (`claims.via`, token-derived): the assistant is not the one asking.
+    origin: Option<&str>,
 ) -> String {
     let mut note = run_profile.map(|p| format!("\nThis request comes from a subagent run ({p}).")).unwrap_or_default();
+    if let Some(o) = origin {
+        note.push_str(&format!("\nThis call is made by {o}, not by the assistant directly."));
+    }
     note.push_str(&rationale
         // JSON string encoding: an embedded `"` or `\\` is escaped, so the quote cannot appear to close early.
         .map(|r| format!("\nThe assistant gave this reason (unverified): {}", serde_json::Value::from(r).to_string()))

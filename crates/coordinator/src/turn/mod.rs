@@ -1065,6 +1065,8 @@ async fn approval_gate(
         run,
         approvals,
         metric: &metric,
+        origin: None,
+        trace: None,
     };
     prompt_and_wait(deps, &PromptSubject::of(ctx), input).await
 }
@@ -1153,13 +1155,24 @@ pub(crate) struct PromptInput<'a> {
     pub approvals: &'a approval::TurnApprovals,
     /// How the approval is counted (P13); `RunApprovalMetric::new(None)` counts nothing.
     pub metric: &'a RunApprovalMetric,
+    /// A nested gateway call's caller (`claims.via`), named in the text prompt; `None` for the turn's own gate (byte-identical prompts).
+    pub origin: Option<&'a str>,
+    /// What happened to the prompt, for a caller that must act on it (see [`PromptTrace`]); `None` for the turn's own gate.
+    pub trace: Option<&'a PromptTrace>,
+}
+
+/// How far a prompt got: `shown` once it was delivered to the user, `refusal` the refusal it ended with (set whenever one was decided).
+#[derive(Default)]
+pub(crate) struct PromptTrace {
+    pub shown: std::sync::atomic::AtomicBool,
+    pub refusal: std::sync::Mutex<Option<approval::Refusal>>,
 }
 
 /// Spec 4.3: from the per-turn approval lock to the decision. Registers, prompts, writes the row, waits and resolves. Cancel and
 /// deadline drop this future, and with it the registry guard and the row task's channel (the row resolves `turn_cancelled`).
 pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>, input: PromptInput<'_>) -> GateOutcome {
     use approval::Refusal;
-    let PromptInput { name, canon, key, source, reasons, asked, rewritten_by, rationale, required, timeout_cap, run, approvals, metric } = input;
+    let PromptInput { name, canon, key, source, reasons, asked, rewritten_by, rationale, required, timeout_cap, run, approvals, metric, origin, trace } = input;
     let via = approval::Surface::Channel.via(subject.channel_instance);
     let log_refusal = |reason: &'static str| {
         tracing::info!(turn_id = %subject.turn_id, tool = %name, reason, "tool approval refused");
@@ -1167,6 +1180,9 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     let refuse_resolved = |r: Refusal| {
         log_refusal(r.reason());
         approvals.record(key, r);
+        if let Some(t) = trace {
+            *t.refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+        }
         GateOutcome::Refused(failure::from_approval_refusal(r), error_result(r.text()))
     };
     let audit = |reason: &'static str| async {
@@ -1261,7 +1277,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
 
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let feature = deps.outbound.approvals_enabled(subject.turn_id);
-    let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile));
+    let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile), origin);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
         let frame = kubeclaw_proto::channel::ApprovalRequest {
@@ -1278,6 +1294,9 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         return refuse(Refusal::PromptFailed).await; // no row was written
     }
 
+    if let Some(t) = trace {
+        t.shown.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
     // resolves the row `cancelled` / `turn_cancelled`.
     let row = foreground_row(subject, &view, expires_at, required);
