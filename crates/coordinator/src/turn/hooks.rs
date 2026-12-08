@@ -5286,17 +5286,15 @@ mod all_lists_hookkind {
             ids.push(kubeclaw_store::PrincipalId(id));
         }
         for (name, scope) in guards {
-            sqlx::query(
-                "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, hook_config) \
-                 VALUES ($1, $2, $3, '{}', ARRAY['kubeclaw.on_tool_call'], '{}', $4)",
-            )
-            .bind(name)
-            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
-            .bind(format!("http://{name}:8080/mcp"))
-            .bind(serde_json::json!({ "kubeclaw.on_tool_call": {"scope": scope} }))
-            .execute(&pool)
-            .await
+            let m: kubeclaw_store::registry::CapabilityManifest = serde_json::from_value(serde_json::json!({
+                "name": name,
+                "image": format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                "endpoint": format!("http://{name}:8080/mcp"),
+                "hooks": ["kubeclaw.on_tool_call"],
+                "hook_config": { "kubeclaw.on_tool_call": {"scope": scope} },
+            }))
             .unwrap();
+            kubeclaw_store::registry::put_capability(&pool, &m).await.unwrap();
         }
         (pool, g, ids)
     }

@@ -504,7 +504,7 @@ pub struct GatewayState {
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
-    /// guards (default on). Off restores the old skip, and with it the `guard_hops_required` refusal is not applied.
+    /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
 }
 

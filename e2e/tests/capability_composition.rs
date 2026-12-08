@@ -3234,9 +3234,20 @@ impl Drop for RestoreEchoHooks<'_> {
     }
 }
 
+/// On drop, disables `svc:echo` (a test that minted its token must not leave a live service principal for the next suite).
+struct DisableSvcEcho<'a>(&'a Admin);
+
+impl Drop for DisableSvcEcho<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.cli_raw(&["user", "disable", "svc:echo"]) {
+            eprintln!("DisableSvcEcho: disabling svc:echo failed: {e:#}");
+        }
+    }
+}
+
 /// C8: echo declares an `all`-scope `on_tool_call` guard. A service-token call (`svc:summarise`) to `echo__echo` is judged: the
-/// deny-by-argument text is refused (isError `tool call refused by echo`, a `guard:echo` `call_denied` audit row, the tool never
-/// dialled); a plain text passes and echo's tool runs (control).
+/// deny-by-argument text is refused (isError `tool call refused by echo`, a `guard:echo` `call_denied` audit row; the refusal text and
+/// the single deny row are asserted, not echo's tool being undialled); a plain text passes and echo's tool runs (control).
 #[test]
 fn a_service_token_call_is_denied_by_an_all_guard() -> Result<()> {
     summarise_ready()?;
@@ -3311,6 +3322,7 @@ fn a_guard_own_token_call_is_refused_guard_hops_required() -> Result<()> {
         json!([CALL_HOOK]),
         json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
     )?;
+    let _disable_echo = DisableSvcEcho(&admin);
     let own = admin.service_token_for("echo", "mint", "mcp-hops-req")?;
     let body = json!({"name": "echo__echo", "arguments": {"text": "x"}});
 
