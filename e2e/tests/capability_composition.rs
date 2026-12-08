@@ -458,6 +458,11 @@ impl Admin {
 
     /// `capability service-token mint|rotate summarise` -> the token, via `--credential-out`.
     fn service_token(&self, verb: &str, tag: &str) -> Result<String> {
+        self.service_token_for("summarise", verb, tag)
+    }
+
+    /// The same for an arbitrary capability.
+    fn service_token_for(&self, capability: &str, verb: &str, tag: &str) -> Result<String> {
         let out = std::env::temp_dir().join(format!(
             "kubeclaw-e2e-svc-token-{tag}-{}",
             std::process::id()
@@ -467,7 +472,7 @@ impl Admin {
             "capability",
             "service-token",
             verb,
-            "summarise",
+            capability,
             "--credential-out",
             out.to_str().unwrap(),
         ]);
@@ -3194,5 +3199,143 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
         json!({"name": "echo__echo", "arguments": {"text": "after release"}}),
     )?;
     assert_eq!(s_again, 200, "the permit was released: {v_again}");
+    Ok(())
+}
+
+// ---------- C8: service-mode gateway /mcp tools/call runs on_tool_call guards ----------
+
+const CALL_HOOK: &str = "kubeclaw.on_tool_call";
+
+impl Admin {
+    /// Registers `echo` declaring `hooks` with `hook_config` (a PUT is a full replace).
+    fn put_echo(&self, hooks: Value, hook_config: Value) -> Result<()> {
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let echo = write_file(
+            "echo-manifest-c8",
+            &json!({
+                "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{dig}"),
+                "endpoint": ECHO_ENDPOINT, "credentials": [], "hooks": hooks, "hook_config": hook_config
+            })
+            .to_string(),
+        );
+        self.cli(&["registry", "put", "capability", "--file", echo.to_str().unwrap()])
+            .map(|_| ())
+    }
+}
+
+/// On drop, puts `echo` back to what `prepare_echo_service` registers (no tool-call hook, no hook_config).
+struct RestoreEchoHooks<'a>(&'a Admin);
+
+impl Drop for RestoreEchoHooks<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.put_echo(json!(["kubeclaw/on_turn_pre"]), json!({})) {
+            eprintln!("RestoreEchoHooks: restoring echo's manifest failed: {e:#}");
+        }
+    }
+}
+
+/// C8: echo declares an `all`-scope `on_tool_call` guard. A service-token call (`svc:summarise`) to `echo__echo` is judged: the
+/// deny-by-argument text is refused (isError `tool call refused by echo`, a `guard:echo` `call_denied` audit row, the tool never
+/// dialled); a plain text passes and echo's tool runs (control).
+#[test]
+fn a_service_token_call_is_denied_by_an_all_guard() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-svc-guard")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-svc-guard")?;
+    let _restore_echo = RestoreEchoHooks(&admin);
+    admin.put_echo(
+        json!([CALL_HOOK]),
+        json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
+    )?;
+    let call = |text: &str| {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": text}}),
+        )
+    };
+    let guard_rows = |hw: i64, reason: &str| -> Result<i64> {
+        Ok(psql_scalar(&format!(
+            "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource = 'guard:echo' AND reason = '{reason}'"
+        ))?
+        .parse()?)
+    };
+
+    // The manifest write reaches every replica within seconds: poll until the guard denies.
+    let (v, hw) = {
+        let mut last = Value::Null;
+        let mut found = None;
+        for _ in 0..30 {
+            let hw = audit_high_water()?;
+            let (s, v) = call("guard-call-deny")?;
+            assert_eq!(s, 200, "{v}");
+            if v["result"]["isError"] == true {
+                found = Some((v, hw));
+                break;
+            }
+            last = v;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        found.unwrap_or_else(|| panic!("the all guard never denied the service call: {last}"))
+    };
+    assert!(
+        result_text(&v).starts_with("tool call refused by echo"),
+        "the guard's refusal reaches the calling capability: {v}"
+    );
+    assert_eq!(guard_rows(hw, "call_denied")?, 1, "one guard deny row: {v}");
+
+    // control: a plain call is judged (guard dialled) and allowed, so echo's own tool runs.
+    let (s, v) = call("plain service words")?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "a passing call goes through: {v}");
+    assert!(
+        result_text(&v).contains("plain service words (verified principal"),
+        "echo ran: {v}"
+    );
+    Ok(())
+}
+
+/// C8: a capability that declares an `on_tool_call` hook (echo) calling `/mcp` with its OWN service token is refused 403
+/// `guard_hops_required`; the same call by `svc:summarise` (no hook) is not.
+#[test]
+fn a_guard_own_token_call_is_refused_guard_hops_required() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-hops-req")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    let (control_token, _svc, _hw) = echo_service_token(&admin, "mcp-hops-ctl")?;
+    let _restore_echo = RestoreEchoHooks(&admin);
+    admin.put_echo(
+        json!([CALL_HOOK]),
+        json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
+    )?;
+    let own = admin.service_token_for("echo", "mint", "mcp-hops-req")?;
+    let body = json!({"name": "echo__echo", "arguments": {"text": "x"}});
+
+    let (s, v) = {
+        let mut out = (0, Value::Null);
+        for _ in 0..30 {
+            out = mcp_post(&own, "tools/call", body.clone())?;
+            if out.0 == 403 {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        out
+    };
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "permission_error", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
+        "{v}"
+    );
+
+    // control: the caller without the hook is not refused for hops (it may be guarded, but the call reaches the guard phase).
+    let (s, v) = mcp_post(&control_token, "tools/call", json!({"name": "echo__echo", "arguments": {"text": "plain"}}))?;
+    assert_eq!(s, 200, "a caller without the hook is not refused guard_hops_required: {v}");
     Ok(())
 }
