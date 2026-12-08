@@ -257,6 +257,27 @@ impl crate::gateway::GatewayApprover for TurnAgentLauncher {
             }
             return refused(r);
         }
+        // C7 prompt-spam bound, before the per-turn lock and any prompt: a remembered decline of this exact call by this caller, and the
+        // per-turn cap of prompts shown.
+        let memory_key: crate::turn::live::NestedKey = (p.caller.clone(), p.tool.clone(), p.canon.clone());
+        let early = |r: approval::Refusal| {
+            let via = approval::Surface::Channel.via(subject.channel_instance);
+            let (pool, principal, tool, turn_id) = (&deps.pool, subject.principal.0, &p.tool, &p.turn_id);
+            async move {
+                if let Err(e) = kubeclaw_store::audit::insert_approval_audit(pool, principal, tool, r.reason(), Some(turn_id), &via, None, None).await {
+                    tracing::error!(error = ?e, turn_id = %turn_id, tool = %tool, "recording an approval refusal failed");
+                }
+                tracing::info!(turn_id = %turn_id, tool = %tool, reason = r.reason(), "tool approval refused");
+                refused(r)
+            }
+        };
+        use crate::turn::live::NestedAdmit;
+        match deps.live_turns.nested_admit(&p.turn_id, &memory_key) {
+            NestedAdmit::Declined => return early(approval::Refusal::Declined).await,
+            NestedAdmit::TooMany => return early(approval::Refusal::TooManyApprovals).await,
+            NestedAdmit::NotLive => return early(approval::Refusal::PromptFailed).await,
+            NestedAdmit::Reserved => {}
+        }
         // Per call and per caller: the key is the per-arguments one, and the decline memory is a fresh one that is neither read nor
         // written for the turn's own calls.
         let key = approval::ApprovalKey::live(false, &p.tool, &p.canon);
@@ -281,10 +302,21 @@ impl crate::gateway::GatewayApprover for TurnAgentLauncher {
         match crate::turn::prompt_and_wait(deps, &subject, input).await {
             GateOutcome::Proceed => NestedVerdict::Proceed,
             GateOutcome::Refused(code, result) => {
-                NestedVerdict::Refused { code: code.code(), text: result["content"][0]["text"].as_str().unwrap_or_default().to_string() }
+                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
+                use approval::Refusal as R;
+                if [R::CannotWait, R::PromptFailed].iter().any(|r| r.text() == text) || code == failure::FailureCode::InternalError {
+                    // nothing was shown to the user: the slot goes back
+                    deps.live_turns.nested_release(&p.turn_id);
+                } else if [R::Declined, R::Expired, R::OperatorDenied, R::DelegateDenied].iter().any(|r| r.text() == text) {
+                    deps.live_turns.nested_record_decline(&p.turn_id, memory_key);
+                }
+                NestedVerdict::Refused { code: code.code(), text }
             }
             // Only a background run parks; a nested prompt has no run.
-            GateOutcome::Parked => refused(approval::Refusal::PromptFailed),
+            GateOutcome::Parked => {
+                deps.live_turns.nested_release(&p.turn_id);
+                refused(approval::Refusal::PromptFailed)
+            }
         }
     }
 }

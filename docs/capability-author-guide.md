@@ -384,8 +384,11 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   an approval never covers another call, tool or caller. A decline, a timeout, a turn that ends or is cancelled meanwhile and an
   undeliverable prompt return an `isError` result with the gate's text (`The user declined this tool call.` and so on, or
   `capability call cancelled: the turn ended`) and the callee is never dialled; the quota and nested budget spent before the prompt are
-  not refunded. Your HTTP request stays open during the wait, so give your client a timeout longer than the approval timeout (it also
-  holds one of your route permits). Several prompts in one turn queue. Task and service delegations, scheduled and other turns without
+  not refunded. Your HTTP request stays open during the wait, and the wait is capped by your token (about 115 s with the default 125 s
+  delegation token: the token's life minus the 10 s margin), so a client timeout above that suffices; the request holds one of your route
+  permits for the whole wait. The user's decline of one call is remembered for the rest of the turn: the identical call (same tool, same
+  arguments after any guard rewrite) from the same capability is refused with the declined text at once, without a new prompt, and a turn
+  shows at most 8 nested prompts: the next is refused `This run has asked for approval too many times.` Several prompts in one turn queue. Task and service delegations, scheduled and other turns without
   a user, and calls made from inside a subagent run are still refused as above.
 - Run and key scope: when the call is made inside an agent run (a subagent or background run whose model called your capability, or a
   direct tool call from the API), the qualified tool `<Y>__<tool>` must be one of the run's `effective_tools`, otherwise it is refused

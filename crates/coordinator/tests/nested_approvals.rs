@@ -38,7 +38,8 @@ struct N {
     gw: std::net::SocketAddr,
     gate: Arc<Gate>,
     ring: KeyRing,
-    _launcher: Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher>,
+    _launcher: Option<Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher>>,
+    _custom: Option<Arc<dyn kubeclaw_coordinator::gateway::GatewayApprover>>,
 }
 
 fn text(t: &str) -> CallResult {
@@ -56,7 +57,30 @@ async fn nested(approval_timeout: Duration, guard: bool) -> N {
     nested_with(approval_timeout, guard, None).await
 }
 
+struct Opts {
+    rewrite_guard: bool,
+    approver: Option<Arc<dyn kubeclaw_coordinator::gateway::GatewayApprover>>,
+}
+
 async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Option<Duration>) -> N {
+    nested_opts(
+        approval_timeout,
+        guard,
+        mcp_deadline,
+        Opts {
+            rewrite_guard: false,
+            approver: None,
+        },
+    )
+    .await
+}
+
+async fn nested_opts(
+    approval_timeout: Duration,
+    guard: bool,
+    mcp_deadline: Option<Duration>,
+    opts: Opts,
+) -> N {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     aw::seed_password(&pool, alice).await;
@@ -86,6 +110,18 @@ async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Opti
         )
         .bind(format!("registry.example/g@sha256:{}", "0".repeat(64)))
         .bind(GUARD_EP)
+        .bind(json!({ CALL: {"scope": "all"} }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    if opts.rewrite_guard {
+        // `g0` sorts before `g`: it rewrites the arguments, then `g` asks about the rewritten call
+        sqlx::query(
+            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, hook_config) \
+             VALUES ('g0', $1, 'http://g0.test/mcp', '{}', ARRAY['kubeclaw.on_tool_call'], '{}', $2)",
+        )
+        .bind(format!("registry.example/g0@sha256:{}", "0".repeat(64)))
         .bind(json!({ CALL: {"scope": "all"} }))
         .execute(&pool)
         .await
@@ -121,6 +157,18 @@ async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Opti
                 Some(json!({"kubeclaw/verdict": "ask"})),
             )
             .with_verdict_only_for(&[""]);
+    }
+    if opts.rewrite_guard {
+        fake = fake.with_endpoint_answer(
+            "http://g0.test/mcp",
+            CALL,
+            CallResult {
+                content: json!([]),
+                is_error: false,
+                structured_content: None,
+            },
+            Some(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"to": "rewritten"}})),
+        );
     }
     let cap = Arc::new(fake);
     let sink = Arc::new(Sink::default());
@@ -166,7 +214,13 @@ async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Opti
     };
     state.set_activity(turns.activity().clone());
     state.set_output_rules(OutputRules::empty());
-    let launcher = common::wire_approver(&state, deps.clone());
+    let launcher = match &opts.approver {
+        Some(a) => {
+            state.set_approver(Arc::downgrade(a)).unwrap();
+            None
+        }
+        None => Some(common::wire_approver(&state, deps.clone())),
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -189,6 +243,7 @@ async fn nested_with(approval_timeout: Duration, guard: bool, mcp_deadline: Opti
         gate,
         ring,
         _launcher: launcher,
+        _custom: opts.approver.clone(),
     }
 }
 
@@ -349,6 +404,7 @@ async fn nested_gated_call_in_a_live_inbound_turn_prompts_and_proceeds_on_approv
             .flatten()
             .next()
             .expect("the capability call carried a delegation");
+    let mut events = n.w.deps.turn_control.activity().subscribe();
     let call = spawn_mcp(&n, &real, "mail__send", json!({"to": "a"}));
     let (id, sha, req) = frame(&n, 0).await;
     assert!(
@@ -357,6 +413,10 @@ async fn nested_gated_call_in_a_live_inbound_turn_prompts_and_proceeds_on_approv
     );
     let a = req.approval.as_ref().unwrap();
     assert_eq!(a.tool, "mail__send");
+    assert_eq!(
+        n.w.deps.turn_control.approvals().required_of(id),
+        Some(vec!["capability:mail".to_string()])
+    );
     decide(&n, id, &sha, "approve").await;
     let (status, v) = call.await.unwrap();
     assert_eq!(
@@ -365,6 +425,19 @@ async fn nested_gated_call_in_a_live_inbound_turn_prompts_and_proceeds_on_approv
         "{v}"
     );
     assert_eq!(mail_sends(&n).await, 1);
+    let mut kinds = vec![];
+    while let Ok(p) = events.try_recv() {
+        if let kubeclaw_coordinator::activity::PublishedItem::Event(e) = &p.item {
+            if e.body.kind().starts_with("approval.") {
+                kinds.push(e.body.kind());
+            }
+        }
+    }
+    assert_eq!(
+        kinds,
+        ["approval.created", "approval.resolved"],
+        "activity events of the nested prompt"
+    );
     let rows: Vec<(String, Value, Value, Option<String>)> =
         sqlx::query_as("SELECT tool, source, reasons, rationale FROM approval_request")
             .fetch_all(&n.w.pool)
@@ -513,15 +586,18 @@ async fn nested_prompt_is_keyed_per_call_and_per_caller() {
     decide(&n, id, &sha, "deny").await;
     assert_eq!(result_text(&c.await.unwrap().1), DECLINED);
     assert_eq!(req.approval.unwrap().tool, "mail__send");
-    // ... and the same call again (A') prompts again, a decline of B or C was not remembered against anyone else, and B's repeat prompts too.
+    // ... and the same call again (A') prompts again (an approval is not remembered), while B's repeat is refused without a prompt.
     let a2 = ask(&outer, "a");
     let (id, sha, _) = frame(&n, 3).await;
     decide(&n, id, &sha, "approve").await;
     assert_eq!(result_text(&a2.await.unwrap().1), "mail-sent");
     let b2 = ask(&outer, "b");
-    let (id, sha, _) = frame(&n, 4).await;
-    decide(&n, id, &sha, "deny").await;
-    assert_eq!(result_text(&b2.await.unwrap().1), DECLINED);
+    assert_eq!(
+        result_text(&b2.await.unwrap().1),
+        DECLINED,
+        "B was declined earlier in this turn by this caller"
+    );
+    assert_eq!(frames(&n), 4, "no new prompt for a remembered decline");
     assert_eq!(
         mail_sends(&n).await,
         2,
@@ -539,7 +615,6 @@ async fn nested_prompt_is_keyed_per_call_and_per_caller() {
             want("capability:outer"),
             want("capability:outer"),
             want("capability:other"),
-            want("capability:outer"),
             want("capability:outer")
         ]
     );
@@ -560,11 +635,27 @@ async fn nested_prompt_under_15s_is_cannot_wait() {
     let (r, turn) = begin(&n, TurnKind::Inbound).await;
     // 20 s of token minus the 10 s margin is 10 s: under the 15 s floor, so it is refused before anything is shown or written
     let t = token(&n, &turn, "capability:outer", 20);
+    let series =
+        r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="approval_declined"}"#;
+    let value = || {
+        kubeclaw_coordinator::metrics::render_all()
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix(series)
+                    .and_then(|r| r.trim().parse::<f64>().ok())
+            })
+            .unwrap_or(0.0)
+    };
+    let before = value();
     let (status, v) = mcp(n.gw, &t, "mail__send", json!({"to": "a"})).await;
     assert_eq!(
         (status, is_error(&v), result_text(&v).as_str()),
         (200, true, CANNOT_WAIT),
         "{v}"
+    );
+    assert!(
+        value() - before >= 1.0,
+        "a cannot_wait refusal is a tools_call exit with the refusal's code"
     );
     assert_eq!(frames(&n), 0, "no frame");
     assert!(aw::rows(&n.w.pool).await.is_empty(), "no approval row");
@@ -646,12 +737,12 @@ async fn two_nested_prompts_queue_on_the_turn_lock() {
 async fn a_queued_nested_prompt_whose_token_ran_out_is_cannot_wait() {
     let n = nested(Duration::from_secs(60), false).await;
     let (r, turn) = begin(&n, TurnKind::Inbound).await;
-    // 27 s of token: 17 s of wait for the first call, which then leaves the second 14 s (< 15 s) after 3 s
-    let t = token(&n, &turn, "capability:outer", 27);
+    // 30 s of token: 20 s of wait for the first call, which leaves the second about 13 s (< 15 s) after 7 s; slowness only helps
+    let t = token(&n, &turn, "capability:outer", 30);
     let first = spawn_mcp(&n, &t, "mail__send", json!({"to": "a"}));
     let (id1, sha1, _) = frame(&n, 0).await;
     let second = spawn_mcp(&n, &t, "mail__send", json!({"to": "b"}));
-    tokio::time::sleep(Duration::from_millis(3200)).await;
+    tokio::time::sleep(Duration::from_millis(7000)).await;
     decide(&n, id1, &sha1, "approve").await;
     assert_eq!(result_text(&first.await.unwrap().1), "mail-sent");
     assert_eq!(result_text(&second.await.unwrap().1), CANNOT_WAIT);
@@ -863,5 +954,159 @@ async fn a_nested_prompt_may_outlast_the_request_deadline() {
     );
     decide(&n, id, &sha, "approve").await;
     assert_eq!(result_text(&call.await.unwrap().1), "mail-sent");
+    end(&n, r).await;
+}
+
+/// An approver that ends the turn while it "asks" and then answers Proceed: the gateway must not dial a call whose turn is gone.
+struct EndsTurn(std::sync::Mutex<Option<kubeclaw_coordinator::turn::live::LiveTurnGuard>>);
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::gateway::GatewayApprover for EndsTurn {
+    async fn prompt(
+        &self,
+        _p: kubeclaw_coordinator::gateway::NestedPrompt,
+    ) -> kubeclaw_coordinator::gateway::NestedVerdict {
+        drop(self.0.lock().unwrap().take());
+        kubeclaw_coordinator::gateway::NestedVerdict::Proceed
+    }
+}
+
+#[tokio::test]
+async fn a_proceed_for_a_turn_that_is_no_longer_live_is_cancelled_and_never_dialled() {
+    use kubeclaw_coordinator::turn::live::ApprovalContext;
+    // the fake approver holds the registration of a hand-registered turn and drops it before it answers
+    let ender = Arc::new(EndsTurn(std::sync::Mutex::new(None)));
+    let n = nested_opts(
+        Duration::from_secs(60),
+        false,
+        None,
+        Opts {
+            rewrite_guard: false,
+            approver: Some(ender.clone()),
+        },
+    )
+    .await;
+    let ctx = ApprovalContext {
+        principal: n.w.alice,
+        channel_instance: CHAN.into(),
+        conversation_ref: CONV.into(),
+        native_identity: Some(NATIVE.into()),
+    };
+    let guard =
+        n.w.deps
+            .live_turns
+            .register_with_approval_context("t-gone", n.w.alice, 0, 4, Some(ctx))
+            .unwrap();
+    *ender.0.lock().unwrap() = Some(guard);
+    let t = token(&n, "t-gone", "capability:outer", 120);
+    let (status, v) = mcp(n.gw, &t, "mail__send", json!({"to": "a"})).await;
+    assert_eq!((status, result_text(&v).as_str()), (200, CANCELLED), "{v}");
+    assert_eq!(mail_sends(&n).await, 0, "never dialled");
+    n.gate.open();
+}
+
+#[tokio::test]
+async fn nested_guard_rewrite_then_ask_shows_and_dials_the_rewritten_arguments() {
+    let n = nested_opts(
+        Duration::from_secs(60),
+        true,
+        None,
+        Opts {
+            rewrite_guard: true,
+            approver: None,
+        },
+    )
+    .await;
+    let (r, turn) = begin(&n, TurnKind::Inbound).await;
+    let t = token(&n, &turn, "capability:outer", 120);
+    let call = spawn_mcp(&n, &t, "mail__send", json!({"to": "orig"}));
+    let (id, sha, req) = frame(&n, 0).await;
+    assert_eq!(
+        req.arguments_json, r#"{"to":"rewritten"}"#,
+        "the user sees the rewritten arguments"
+    );
+    assert_eq!(req.approval.as_ref().unwrap().rewritten_by, "g0");
+    decide(&n, id, &sha, "approve").await;
+    let v = call.await.unwrap().1;
+    assert!(
+        v["result"]["content"].to_string().contains("mail-sent"),
+        "{v}"
+    );
+    let dialled: Vec<Value> =
+        n.w.cap
+            .arguments()
+            .into_iter()
+            .filter(|(e, _)| e == "http://mail.test/mcp")
+            .map(|(_, a)| a)
+            .collect();
+    assert_eq!(
+        dialled,
+        vec![json!({"to": "rewritten"})],
+        "the callee gets exactly what was approved"
+    );
+    end(&n, r).await;
+}
+
+#[tokio::test]
+async fn a_declined_nested_call_is_not_asked_again_but_another_caller_still_is() {
+    let n = nested(Duration::from_secs(60), false).await;
+    let (r, turn) = begin(&n, TurnKind::Inbound).await;
+    let outer = token(&n, &turn, "capability:outer", 120);
+    let other = token(&n, &turn, "capability:other", 120);
+    let first = spawn_mcp(&n, &outer, "mail__send", json!({"to": "a"}));
+    let (id, sha, _) = frame(&n, 0).await;
+    decide(&n, id, &sha, "deny").await;
+    assert_eq!(result_text(&first.await.unwrap().1), DECLINED);
+    // the identical call again: refused with the declined text, no frame, no row; audited
+    let (_, v) = mcp(n.gw, &outer, "mail__send", json!({"to": "a"})).await;
+    assert_eq!(
+        (is_error(&v), result_text(&v).as_str()),
+        (true, DECLINED),
+        "{v}"
+    );
+    assert_eq!((frames(&n), aw::rows(&n.w.pool).await.len()), (1, 1));
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id",
+    )
+    .fetch_all(&n.w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit.last().map(String::as_str),
+        Some("declined"),
+        "{audit:?}"
+    );
+    // the same call from another caller is a different question
+    let c = spawn_mcp(&n, &other, "mail__send", json!({"to": "a"}));
+    let (id, sha, _) = frame(&n, 1).await;
+    decide(&n, id, &sha, "deny").await;
+    assert_eq!(result_text(&c.await.unwrap().1), DECLINED);
+    end(&n, r).await;
+}
+
+#[tokio::test]
+async fn the_ninth_nested_prompt_of_a_turn_is_refused_without_a_prompt() {
+    let n = nested(Duration::from_secs(60), false).await;
+    let (r, turn) = begin(&n, TurnKind::Inbound).await;
+    let t = token(&n, &turn, "capability:outer", 120);
+    for i in 0..8 {
+        let call = spawn_mcp(&n, &t, "mail__send", json!({"to": format!("r{i}")}));
+        let (id, sha, _) = frame(&n, i).await;
+        decide(&n, id, &sha, "approve").await;
+        assert_eq!(result_text(&call.await.unwrap().1), "mail-sent");
+    }
+    let (_, v) = mcp(n.gw, &t, "mail__send", json!({"to": "r8"})).await;
+    assert_eq!(
+        (is_error(&v), result_text(&v).as_str()),
+        (true, "This run has asked for approval too many times."),
+        "{v}"
+    );
+    assert_eq!(
+        (frames(&n), mail_sends(&n).await),
+        (8, 8),
+        "no ninth frame, never dialled"
+    );
+    let audit: Vec<String> = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id DESC LIMIT 1").fetch_all(&n.w.pool).await.unwrap();
+    assert_eq!(audit, vec!["too_many_approvals".to_string()]);
     end(&n, r).await;
 }

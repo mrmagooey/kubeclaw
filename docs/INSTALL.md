@@ -4374,7 +4374,7 @@ during a user's live Inbound turn no longer gets a refusal: the turn's user is p
 `approval list` and the approval UI with `source` `{"kind": "gateway", "capability": "<callee>", "caller": "capability:<caller>"}` and `tool` `<callee>__<tool>`.
 Each prompt is for that one call by that one caller. The caller's request stays open for the wait, which is the approval timeout, shortened to the
 delegation's remaining life minus 10 s; a call with under 15 s of that left, and one queued behind the turn's other prompt until then, is refused
-`cannot_wait` without a prompt. Task and service mode, turns without a user and calls from inside a subagent run are still refused (PROJECT-STATE risk 498).
+`cannot_wait` without a prompt. A decline or expiry is remembered for the turn (the identical call from the same capability is refused without a new prompt) and a turn shows at most 8 nested prompts. Task and service mode, turns without a user and calls from inside a subagent run are still refused (PROJECT-STATE risk 498).
 
 ## Operating background tasks (G5b)
 

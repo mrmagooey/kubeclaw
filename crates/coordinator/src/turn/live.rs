@@ -20,6 +20,30 @@ pub struct LiveTurns {
     expected: Mutex<HashMap<String, i32>>,
 }
 
+/// C7: the most nested approval prompts one turn may show its user; the next one is refused `too_many_approvals` without prompting.
+pub const MAX_NESTED_PROMPTS_PER_TURN: u32 = 8;
+
+/// `(caller via, qualified tool, canonical post-rewrite arguments)`: what a nested decline is remembered against.
+pub type NestedKey = (String, String, String);
+
+#[derive(Default)]
+struct NestedPrompts {
+    declined: std::collections::HashSet<NestedKey>,
+    shown: u32,
+}
+
+/// What [`LiveTurns::nested_admit`] decided before a nested prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedAdmit {
+    /// An identical call of the same caller was declined (or expired) earlier in this turn.
+    Declined,
+    /// The turn already showed `MAX_NESTED_PROMPTS_PER_TURN` prompts.
+    TooMany,
+    /// A prompt slot is reserved (give it back with `nested_release` if nothing was shown).
+    Reserved,
+    NotLive,
+}
+
 /// The per-turn state that lives and dies with the registration: the nested-call budget (`consume_budget`), the subagent starts
 /// (`consume_agent_slot`), the turn's chain depth (docs/specs/2026-11-23-v2-subagent-hardening.md D1) and the semaphore that bounds
 /// the concurrent inner tool executions of the subagent runs the turn owns (D8).
@@ -32,6 +56,8 @@ struct TurnCounters {
     /// `Some` only when a nested call of this turn may prompt its user (`user_present` and no agent run at registration).
     approval_ctx: Option<ApprovalContext>,
     nested: u32,
+    /// C7: the turn's nested prompts (declines remembered, prompts shown); dies with the turn.
+    nested_prompts: NestedPrompts,
     agents: u32,
     depth: u32,
     inner: Arc<Semaphore>,
@@ -125,6 +151,7 @@ impl LiveTurns {
                     epoch,
                     approval_ctx,
                     nested: 0,
+                    nested_prompts: NestedPrompts::default(),
                     agents: 0,
                     depth,
                     inner: Arc::new(Semaphore::new(inner_permits.max(1))),
@@ -136,6 +163,35 @@ impl LiveTurns {
                     turn_id: turn_id.to_string(),
                 })
             }
+        }
+    }
+
+    /// Decides, before the per-turn lock and the prompt, whether a nested prompt may be shown: a remembered decline, the per-turn cap, or a
+    /// reserved slot.
+    pub fn nested_admit(&self, turn_id: &str, key: &NestedKey) -> NestedAdmit {
+        let mut turns = self.lock();
+        let Some(c) = turns.get_mut(turn_id) else { return NestedAdmit::NotLive };
+        if c.nested_prompts.declined.contains(key) {
+            NestedAdmit::Declined
+        } else if c.nested_prompts.shown >= MAX_NESTED_PROMPTS_PER_TURN {
+            NestedAdmit::TooMany
+        } else {
+            c.nested_prompts.shown += 1;
+            NestedAdmit::Reserved
+        }
+    }
+
+    /// Gives back a slot reserved by `nested_admit` for a prompt that was never shown.
+    pub fn nested_release(&self, turn_id: &str) {
+        if let Some(c) = self.lock().get_mut(turn_id) {
+            c.nested_prompts.shown = c.nested_prompts.shown.saturating_sub(1);
+        }
+    }
+
+    /// Remembers a declined (or expired) nested prompt for the rest of the turn.
+    pub fn nested_record_decline(&self, turn_id: &str, key: NestedKey) {
+        if let Some(c) = self.lock().get_mut(turn_id) {
+            c.nested_prompts.declined.insert(key);
         }
     }
 
