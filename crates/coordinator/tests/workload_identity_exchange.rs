@@ -1150,7 +1150,10 @@ async fn without_a_reviewer_the_route_is_a_404_operation_not_configured() {
 async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
     let w = world_with(Some(FakeTokenReviewer::trusting()), |s| {
         s.with_body_read_timeout(Duration::from_millis(1500))
-            .with_max_in_flight(1)
+            .with_max_pre_auth(1)
+            .with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(
+                1,
+            ))
     })
     .await;
     let stalled = || {
@@ -1176,7 +1179,7 @@ async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
         }
     });
     let start = std::time::Instant::now();
-    while w.state.permits_available() != 0 {
+    while w.state.pre_auth_available() != 0 {
         assert!(
             start.elapsed() < HANG,
             "the first request never took its permit"
@@ -1443,4 +1446,61 @@ async fn review_unavailable_503s_write_one_deduped_unverified_audit_row_error_an
             None
         )]
     );
+}
+
+/// A reviewer whose TokenReview never answers.
+struct HangingReviewer;
+
+#[async_trait::async_trait]
+impl TokenReviewer for HangingReviewer {
+    async fn review(
+        &self,
+        _token: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::gateway::token_review::ReviewOutcome> {
+        std::future::pending().await
+    }
+}
+
+/// C4: the credential is not verified until the review answers, so a pending review holds a pre-auth permit and NO `other` permit.
+#[tokio::test]
+async fn a_pending_token_review_holds_a_pre_auth_permit_and_no_other_permit() {
+    use kubeclaw_coordinator::gateway::permits::Pool;
+    let w = Arc::new(world_with(Some(Arc::new(HangingReviewer)), |s| s).await);
+    let (pre, other) = (
+        w.state.pre_auth_available(),
+        w.state.pool_available(Pool::Other),
+    );
+    let held = tokio::spawn({
+        let w = w.clone();
+        async move { w.exchange(&valid_token()).await.0 }
+    });
+    let start = std::time::Instant::now();
+    while w.state.pre_auth_available() != pre - 1 {
+        assert!(
+            start.elapsed() < HANG,
+            "the request never took its pre-auth permit"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        w.state.pool_available(Pool::Other),
+        other,
+        "an unverified exchange holds no `other` permit"
+    );
+    assert_eq!(
+        w.state.pre_auth_available(),
+        pre - 1,
+        "it still holds its pre-auth permit"
+    );
+    held.abort();
+    let _ = held.await;
+    let start = std::time::Instant::now();
+    while w.state.pre_auth_available() != pre {
+        assert!(
+            start.elapsed() < HANG,
+            "the pre-auth permit was not released"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

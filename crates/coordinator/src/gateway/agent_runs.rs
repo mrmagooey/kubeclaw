@@ -19,6 +19,7 @@
 //! The sub-cap needs a verified `via`, so it is taken right after `authenticate` (the pool-wide permit still comes first; an
 //! unauthenticated request never touches a per-capability counter). Every response carries `Cache-Control: no-store`.
 use super::error::Reason;
+use super::permits::{CapabilityPermit, ViaCounter};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
 use super::{admit_session, authenticate_with_exp, internal, live_uses, refuse, run_of, GatewayState};
 use crate::turn::agent::launcher::{token_window, AgentRunOutcome, AgentRunRequest};
@@ -30,11 +31,10 @@ use axum::Json;
 use kubeclaw_broker::DelegationMode;
 use kubeclaw_store::audit;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Run requests in flight, gateway-wide (G7). Separate from the 64 general permits.
+/// Run requests in flight, gateway-wide (G7). Separate from the gateway's pre-auth and route pools (`permits.rs`).
 ///
 /// Fairness (accepted residual risk): with 8 in total and 4 per capability, TWO capabilities can fill the whole pool and starve every
 /// other capability's run requests until theirs finish. The sub-cap bounds one capability, not a pair; it is documented in PROJECT-STATE.
@@ -52,34 +52,15 @@ pub const EXPIRES_TOO_SOON_TEXT: &str = "the delegation expires too soon to star
 const UNAVAILABLE_TEXT: &str = "agent_runs_unavailable: the agent launcher is not available";
 const BAD_VIA_TEXT: &str = "invalid_request_error: the delegation's via is not a valid capability";
 
-/// The permit pool of this endpoint: a total count and a per-capability counter map. Try-acquire only.
+/// The permit pool of this endpoint: a total count and a per-capability counter (the same `ViaCounter` the gateway's route pools use).
 pub(crate) struct AgentRunPermits {
     total: Arc<Semaphore>,
-    per_capability: Arc<Mutex<HashMap<String, usize>>>,
-    sub_cap: usize,
-}
-
-/// Releases one per-capability count on drop.
-pub(crate) struct CapabilityPermit {
-    map: Arc<Mutex<HashMap<String, usize>>>,
-    key: String,
-}
-
-impl Drop for CapabilityPermit {
-    fn drop(&mut self) {
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = map.get_mut(&self.key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                map.remove(&self.key);
-            }
-        }
-    }
+    per_capability: ViaCounter,
 }
 
 impl AgentRunPermits {
     pub(crate) fn new(total: usize, sub_cap: usize) -> Self {
-        AgentRunPermits { total: Arc::new(Semaphore::new(total)), per_capability: Default::default(), sub_cap }
+        AgentRunPermits { total: Arc::new(Semaphore::new(total)), per_capability: ViaCounter::new(sub_cap) }
     }
 
     fn take_total(&self) -> Result<OwnedSemaphorePermit, Reason> {
@@ -87,13 +68,7 @@ impl AgentRunPermits {
     }
 
     fn take_capability(&self, via: &str) -> Result<CapabilityPermit, Reason> {
-        let mut map = self.per_capability.lock().unwrap_or_else(|e| e.into_inner());
-        let n = map.entry(via.to_string()).or_insert(0);
-        if *n >= self.sub_cap {
-            return Err(Reason::ConcurrencyCap);
-        }
-        *n += 1;
-        Ok(CapabilityPermit { map: self.per_capability.clone(), key: via.to_string() })
+        self.per_capability.take(via)
     }
 }
 

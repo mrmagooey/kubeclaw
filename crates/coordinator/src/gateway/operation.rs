@@ -110,8 +110,8 @@ async fn run<Op: Operation>(
 ) -> Result<Response, Reason> {
     // Step 0: an unconfigured operation answers before anything else (spec R8).
     let route = Op::route(state)?;
-    // Step 1: concurrency permit, then the body cap -- both BEFORE authentication.
-    let permit = state.take_permit().inspect_err(|r| {
+    // Step 1: pre-auth permit, then the body cap -- both BEFORE authentication.
+    let pre_auth = state.take_pre_auth().inspect_err(|r| {
         tracing::warn!(reason = r.code(), "gateway request refused");
     })?;
     let bytes = read_capped_body(state, &headers, body).await?;
@@ -122,6 +122,9 @@ async fn run<Op: Operation>(
             "gateway request refused before a verified principal"
         );
     })?;
+    // The route permit: from here the request holds its pool (and its `via`'s share of it), not a pre-auth slot.
+    let permit = state.take_route(super::permits::Pool::Llm, &claims)?;
+    drop(pre_auth);
     // Step 3a: cheap, in-memory, before any DB work.
     let parsed = Op::validate(&state.config, &bytes)?;
     // Steps 4-9.
@@ -225,11 +228,11 @@ struct StreamGuard<Op: Operation> {
     cursor: EventCursor,
     /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
     ledger: Option<crate::usage::RecordOnDrop>,
-    _permit: super::GatewayPermit,
+    _permit: super::permits::RoutePermit,
 }
 
 impl<Op: Operation> StreamGuard<Op> {
-    fn new(log: RequestLog, permit: super::GatewayPermit) -> Self {
+    fn new(log: RequestLog, permit: super::permits::RoutePermit) -> Self {
         StreamGuard {
             log,
             usage: Op::Usage::default(),
@@ -461,7 +464,10 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    (permit, ledger): (super::GatewayPermit, Option<crate::usage::RecordOnDrop>),
+    (permit, ledger): (
+        super::permits::RoutePermit,
+        Option<crate::usage::RecordOnDrop>,
+    ),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
@@ -583,12 +589,9 @@ mod tests {
                 status: 200,
                 request_id: None,
             },
-            crate::gateway::GatewayPermit {
-                _permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1))
-                    .try_acquire_owned()
-                    .unwrap(),
-                _gauge: crate::gateway::metrics::InFlight::enter("all"),
-            },
+            crate::gateway::permits::PoolSet::new(&crate::gateway::permits::PoolConfig::default())
+                .take(crate::gateway::permits::Pool::Llm, "v")
+                .unwrap(),
         )
     }
 

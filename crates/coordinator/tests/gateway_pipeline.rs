@@ -150,6 +150,8 @@ static LOG_LOCK: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
 fn cfg() -> GatewayConfig {
     GatewayConfig {
         run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -222,7 +224,7 @@ async fn start_full(
     )
     .expect("gateway state");
     if let Some(n) = max_in_flight {
-        state = state.with_max_in_flight(n);
+        state = state.with_max_pre_auth(n).with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n));
     }
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
@@ -1975,6 +1977,9 @@ async fn start_mcp_full(
 ) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
+    // The mock is also the broker URL (was an unreachable 127.0.0.1:1) so a gateway LLM call works in the /mcp fixture; tests that
+    // want an unreachable upstream use `start_full`.
+    let upstream = MockServer::start().await;
     let (pool, c) = test_pool().await;
     let log_guard = LOG_LOCK.clone().lock_owned().await;
     let ring = KeyRing::generate("k1");
@@ -1985,7 +1990,7 @@ async fn start_mcp_full(
         Some(ring.clone()),
         live.clone(),
         config,
-        "http://127.0.0.1:1",
+        &upstream.uri(),
     )
     .unwrap()
     .with_capabilities(rec.clone());
@@ -1994,7 +1999,7 @@ async fn start_mcp_full(
         None => state,
     };
     let state = match max_in_flight {
-        Some(n) => state.with_max_in_flight(n),
+        Some(n) => state.with_max_pre_auth(n).with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n)),
         None => state,
     };
     let state = match task_poll {
@@ -2020,7 +2025,7 @@ async fn start_mcp_full(
             pool,
             ring,
             live,
-            upstream: MockServer::start().await,
+            upstream,
             _c: c,
             _log: log_guard,
         },
@@ -3125,6 +3130,225 @@ async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
         200,
         "the permit was released"
     );
+}
+
+// ---- C4: the permit pools -------------------------------------------------------------------------------------------------------------
+
+/// `cfg()` with the pre-auth pool and the route pools set by `f`.
+fn pools_cfg(pre_auth: usize, f: impl FnOnce(&mut kubeclaw_coordinator::gateway::permits::PoolConfig)) -> GatewayConfig {
+    let mut pools = kubeclaw_coordinator::gateway::permits::PoolConfig::default();
+    f(&mut pools);
+    GatewayConfig { max_pre_auth: pre_auth, pools, ..cfg() }
+}
+
+fn limits(total: usize, per_caller: usize) -> kubeclaw_coordinator::gateway::permits::PoolLimits {
+    kubeclaw_coordinator::gateway::permits::PoolLimits { total, per_caller }
+}
+
+/// The gauge is process-global; these tests read it exactly because every `Gw` holds `LOG_LOCK` for the whole test, which serialises
+/// all gateway tests of this binary.
+fn in_flight(pool: &str) -> f64 {
+    metric_value(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}}"))
+}
+
+/// Waits until the gauge of `pool` reads `n` (the server has taken, or given back, its permit).
+async fn wait_in_flight(pool: &str, n: f64) {
+    for _ in 0..500 {
+        if in_flight(pool) == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("in_flight{{pool={pool}}} is {} and never reached {n}", in_flight(pool));
+}
+
+async fn rpc_at(addr: std::net::SocketAddr, token: &str, method: &str) -> (u16, Value) {
+    let params = if method == "tools/call" { json!({"name": "echo__x", "arguments": {"q": 1}}) } else { json!({}) };
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+/// A `tools/call` that the blocking recorder never answers: it holds its permits until the returned task is aborted.
+fn hold_call(addr: std::net::SocketAddr, token: String) -> tokio::task::JoinHandle<(u16, Value)> {
+    tokio::spawn(async move { rpc_at(addr, &token, "tools/call").await })
+}
+
+/// A second service capability `name` that may call `echo`, with its depth-`depth` token.
+async fn extra_caller(gw: &Gw, name: &str, depth: u8) -> String {
+    let svc = insert_user(&gw.pool, &format!("svc:{name}"), "service").await;
+    insert_capability(&gw.pool, name, json!({"llm": true, "capabilities": ["echo"]})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "capability:echo").await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let mut c = service_claims(svc, &format!("capability:{name}"), 0);
+    c.depth = depth;
+    mint(&gw.ring, &c)
+}
+
+/// The depth-2 token of `summarise` (the world's own caller, one hop deeper).
+fn deeper(gw: &Gw, svc: Uuid) -> String {
+    let mut c = service_claims(svc, "capability:summarise", 0);
+    c.depth = 2;
+    mint(&gw.ring, &c)
+}
+
+async fn abort_and_wait(held: tokio::task::JoinHandle<(u16, Value)>, pool: &str) {
+    held.abort();
+    let _ = held.await;
+    wait_in_flight(pool, 0.0).await;
+}
+
+/// C4-1: a nested hop (delegation depth 2 or more) draws on its own pool, so a full entry pool cannot starve it.
+#[tokio::test]
+async fn nested_hop_admitted_when_the_entry_pool_is_full() {
+    let (gw, rec) = start_mcp(pools_cfg(64, |p| (p.mcp, p.mcp_nested) = (limits(1, 1), limits(1, 1))), Recorder::blocking()).await;
+    let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let other = extra_caller(&gw, "other", 1).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    assert_eq!(in_flight("mcp"), 1.0);
+    let (s, v) = rpc_at(gw.addr, &other, "ping").await;
+    assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "the entry pool is full: {v}");
+    let (s, v) = rpc_at(gw.addr, &deeper(&gw, svc), "ping").await;
+    assert_eq!(s, 200, "the nested hop is admitted from mcp_nested: {v}");
+    // ... and the nested pool is full once ITS permit is taken, as any pool.
+    let nested = hold_call(gw.addr, deeper(&gw, svc));
+    until_dialled(&rec, 2).await;
+    wait_in_flight("mcp_nested", 1.0).await;
+    let (s, _) = rpc_at(gw.addr, &deeper(&gw, svc), "ping").await;
+    assert_eq!(s, 429, "the nested pool is its own pool of 1");
+    abort_and_wait(nested, "mcp_nested").await;
+    abort_and_wait(held, "mcp").await;
+}
+
+/// C4-2: one `via` fills only its own share of the LLM pool; another `via` is still admitted.
+#[tokio::test]
+async fn one_via_cannot_take_the_whole_llm_pool() {
+    let gw = start(pools_cfg(64, |p| p.llm = limits(4, 1)), None).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"id":"m","type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#, "application/json")
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&gw.upstream)
+        .await;
+    let (_svc, a) = rag_with_llm(&gw).await;
+    let b = extra_caller(&gw, "other", 1).await;
+    let send = |addr: std::net::SocketAddr, tok: String| async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-kubeclaw-delegation", &tok)
+            .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    let first = tokio::spawn(send(gw.addr, a.clone()));
+    wait_in_flight("llm", 1.0).await;
+    let (s, v) = send(gw.addr, a).await;
+    assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "the same via is at its share of 1: {v}");
+    let (s, v) = send(gw.addr, b).await;
+    assert_eq!(s, 200, "another via is admitted with the pool at 1 of 4: {v}");
+    assert_eq!(first.await.unwrap().0, 200);
+    wait_in_flight("llm", 0.0).await;
+}
+
+/// C4-1: the pre-auth permit is released once the route permit is taken. With ONE pre-auth permit, a call held at its callee does not
+/// block the next request's body read and authentication.
+#[tokio::test]
+async fn pre_auth_permit_is_released_after_authentication() {
+    let (gw, rec) = start_mcp(pools_cfg(1, |_| ()), Recorder::blocking()).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    assert_eq!((in_flight("pre_auth"), in_flight("mcp")), (0.0, 1.0), "the held call holds its route pool, not a pre-auth slot");
+    let (s, v) = rpc_at(gw.addr, &tok, "ping").await;
+    assert_eq!(s, 200, "a second request authenticates with the pre-auth pool of 1: {v}");
+    abort_and_wait(held, "mcp").await;
+}
+
+/// C4-1: a refusal at the route pool (or the per-caller cap) after the pre-auth permit was taken leaks neither.
+#[tokio::test]
+async fn refusal_at_the_route_pool_leaks_nothing() {
+    let (gw, rec) = start_mcp(pools_cfg(2, |p| p.mcp = limits(4, 1)), Recorder::blocking()).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    // More refusals than pre-auth permits: a leaked pre-auth permit would turn the later ones into the pool's own 429 for another via.
+    for i in 0..5 {
+        let (s, v) = rpc_at(gw.addr, &tok, "ping").await;
+        assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "refusal {i}: {v}");
+    }
+    assert_eq!((in_flight("pre_auth"), in_flight("mcp")), (0.0, 1.0), "nothing leaked: only the held call is in flight");
+    let other = extra_caller(&gw, "other", 1).await;
+    for _ in 0..3 {
+        assert_eq!(rpc_at(gw.addr, &other, "ping").await.0, 200, "the pool's slots are all still free for another via");
+    }
+    abort_and_wait(held, "mcp").await;
+    assert_eq!(in_flight("pre_auth"), 0.0);
+}
+
+/// C4-1: the gauge reports each pool, and the C2 pool `all` is gone.
+#[tokio::test]
+async fn in_flight_gauge_reports_each_pool() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"type":"message"}"#, "application/json").set_delay(Duration::from_secs(30)))
+        .mount(&gw.upstream)
+        .await;
+    let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let llm_tok = extra_caller(&gw, "other", 1).await;
+    let addr = gw.addr;
+    let mcp = hold_call(addr, tok.clone());
+    let nested = hold_call(addr, deeper(&gw, svc));
+    until_dialled(&rec, 2).await;
+    let llm = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-kubeclaw-delegation", &llm_tok)
+            .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}))
+            .send()
+            .await
+    });
+    // `other`: a task route holds its route permit while it reads a body that never arrives; `pre_auth`: a body read before any token.
+    let stall = |path: &'static str, token: Option<String>| {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+        let task = tokio::spawn(async move {
+            let mut r = reqwest::Client::new().post(format!("http://{addr}{path}"));
+            if let Some(t) = token {
+                r = r.header("x-kubeclaw-delegation", t);
+            }
+            r.body(reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))).send().await
+        });
+        (tx, task)
+    };
+    let (other_tx, other) = stall("/v1/tasks/some-task/progress", Some(tok.clone()));
+    other_tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    let (pre_tx, pre) = stall("/mcp", None);
+    pre_tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    for (pool, n) in [("pre_auth", 1.0), ("llm", 1.0), ("mcp", 1.0), ("mcp_nested", 1.0), ("other", 1.0)] {
+        wait_in_flight(pool, n).await;
+    }
+    let text = kubeclaw_coordinator::metrics::render_all();
+    assert!(!text.contains("pool=\"all\""), "the C2 pool `all` is retired");
+    for h in [mcp, nested] {
+        h.abort();
+    }
+    llm.abort();
+    other.abort();
+    pre.abort();
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        wait_in_flight(pool, 0.0).await;
+    }
 }
 
 /// Hardening 4b: tools/list dials the callees concurrently.

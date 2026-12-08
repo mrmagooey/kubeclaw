@@ -1756,6 +1756,7 @@ against a real Conduit homeserver:
      concurrency cap has no per-principal in-flight cap and streams have no
      idle-gap timeout, so one authenticated principal can hold all 64 permits
      with streams of up to 300 s.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 122. **`conversation_ref` emptiness is not validated at channel ingress.**
      An empty ref makes turn-mode delegation minting fail (the shape rules
      require it non-empty). Handled per path: fail-open hooks skip that hook,
@@ -1781,6 +1782,7 @@ against a real Conduit homeserver:
      for that half). Only nested calls are affected: the coordinator's own
      LLM path bypasses the gateway. Follow-up: a per-peer or per-`sub`
      in-flight limit, or a keyed pre-auth limiter.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 127. **Service-mode child delegations can be retained and replayed.** A callee
      B receives a child token whose `exp` equals the parent's (spec §13 C11);
      in service mode that can be days, so B may keep and replay it, bounded by
@@ -1995,6 +1997,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      in-flight pool is shared by `/v1/messages`, `/v1/embeddings` and `/mcp`, so an
      embeddings burst (each call may hold a permit for up to 300 s) can starve LLM
      calls and `/mcp`; there are no per-operation pools.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 159. **Rollout order.** An older coordinator that reads a manifest with
      `uses.embeddings: true` treats it as declaring nothing (the existing
      fail-closed `deny_unknown_fields` posture, with a `warn!`); roll all
@@ -2006,12 +2009,14 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      raise `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN`; per-operation budgets
      are not built. The same sharing holds for the 64-permit in-flight pool
      across `/v1/messages`, `/v1/embeddings` and `/mcp` (see 158).
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 161. **`/v1/messages` and `/mcp` validation parse the whole body into a
      `serde_json::Value` (pre-existing).** A 4 MiB body of small integers becomes
      far more as `Value` nodes; bounded by the 4 MiB body cap x 64 in-flight
      permits. `/v1/embeddings` does NOT: its validation is typed and streaming
      (serde visitors record only field shapes, the `input` walk stops at the 257th
      item), so its memory cost is independent of the body's element count.
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 162. **Provider non-2xx error bodies pass through verbatim.** An upstream
      error (any non-2xx, buffered up to the cap) reaches the workload
      unmodified, so it may carry masked key fragments (an OpenAI 401 echoes
@@ -2058,6 +2063,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      upstream client timeout (no byte cap on a 2xx stream, R9), so a burst of
      long streams can starve messages, embeddings and `/mcp` (restates 158; there
      are no per-operation pools).
+     (Superseded by risk 496: the single 64-permit pool is now a pre-auth pool and four route pools with per-caller caps.)
 168. **Top-level key case folding is refused, nested keys are not inspected.**
      Go-style upstreams match JSON keys case-insensitively (Unicode simple
      folding, last wins), so `MODEL` / `MAX_TOKENS` beside the checked key would
@@ -2616,6 +2622,7 @@ Accepted risks:
 493. **Small leniencies and listeners outside the API promise.** `subject.user` of a usage budget also accepts a user id; the blob listener's plain-text `408`/refusals and the gateway listener's `/healthz`/`/readyz` are not the JSON envelope; the probes `/healthz`, `/readyz` and `/metrics` are documented ("Probes and metrics" in `docs/ADMIN-API.md`) but are not part of the `/v1` promise (`docs/API-COMPATIBILITY.md`: only `/v1` is stable from 0.1.0; `/admin` may change between minor versions).
 494. **Foreground tool Job cleanup relies on the TTL controller and has crash windows (tool-execution hardening C1).** A foreground Job has `ttlSecondsAfterFinished: 300` and a Secret owned by it; the coordinator's own delete is best-effort and there is no startup sweep (several replicas may run, so an unconditional sweep would delete a live Job). If the cluster's TTL-after-finished controller is off, a missed delete leaves the Job. A coordinator crash between the Job create and the Secret create leaves a pod waiting on the missing Secret mount until `activeDeadlineSeconds`. A Job stuck terminating is a cluster fault no sweep fixes. The workspace `sizeLimit` is attachments plus 1 MiB, so a tool that writes more there is evicted (INSTALL "Foreground tool Job cleanup").
 495. **A run's nested calls are bounded by its `effective_tools`, which is a snapshot of exact names (tool-execution hardening C3).** On `/mcp`, a call made inside an agent run must be an element of the run's `effective_tools` (and of its API key's `tool_scope` when it has one); the reserved tool-call profile is exempt from the run check only. Residuals: (1) a profile that selects a capability's tool for nesting also makes it visible to the model in that run, there is no "callable but hidden" selection; (2) `effective_tools` is resolved when the run starts, so a tool a capability starts listing later is not callable by a run already in flight; (3) an existing profile that relied on a capability calling another capability through `/mcp` without selecting the callee now fails with `outside_run_scope` until it is edited (the profile `PUT` warns); (4) `KUBECLAW_GATEWAY_RUN_SCOPE=audit` is a migration aid that allows what enforce refuses and writes only an allow audit row, so leaving it on removes the bound; (5) ordinary turns (no agent run) are not scope-checked; (6) a key's tool scope bounds the nested calls of the run the key started, not of subagent runs that run starts; those are bounded by their own tools, which come from the parent's visible tools (a child run does not inherit `api_key_id`, because inheriting it would also extend the key holder's run visibility); (7) a refusal happens before the charge and publishes no activity row (INSTALL "Run scope on nested calls").
+496. **A `via` can still fill its pool's share, and two vias can fill a pool (tool-execution hardening C4).** The gateway's route pools (`llm` 48, `mcp` 32, `mcp_nested` 16, `other` 16) each cap one `via` (16, 8, 8, 8), so one capability cannot take a whole pool, but with those defaults three vias fill `llm` and four fill `mcp` or `other` until their requests end, and every other caller's request is `429 concurrency_cap` meanwhile (not audited). A permit is held for the whole request: an LLM stream, or a callee call of up to the 133 s `/mcp` deadline. The pre-auth pool (64) is shared by every route and is held while a body is read (30 s deadline) and, on `/v1/service-token`, for the TokenReview wait until the caller is verified: a flood of slow bodies from many connections can fill it. Memory is bounded per pool, not per install: 48 LLM replies of up to 16 MiB each are 768 MiB. Also: pools and caps are per coordinator process, so with N replicas the effective limits are N x the settings. A chain can be cut at a nested hop: `mcp` (32) admits more entry hops than `mcp_nested` (16, 8 per `via`) can serve, so work done at depth 1 can end in 429 at depth 2. Beyond the LLM figure, pre-auth slots hold up to a 4 MiB body each (1024 slots, the maximum setting, are about 4 GiB) and an `/mcp` request keeps its body of up to 4 MiB for the whole request. The `other` pool mixes cheap and heavy routes (bulk Job output chunks of up to 4 MiB, the completion body, the token exchange, attachments), so two tools' slow uploads can fill it. A full pool or cap answers `429` before a scope refusal, and neither `429` is audited. Raising a pool needs more coordinator memory (INSTALL "Concurrency pools").
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 

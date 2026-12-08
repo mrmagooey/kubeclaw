@@ -9,6 +9,7 @@
 
 use super::credentials::{effective_with_services, plan_with_services, success_reason, Effective};
 use super::error::Reason;
+use super::permits::Pool;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
@@ -876,9 +877,8 @@ async fn run(
     let Some(reviewer) = ex.reviewer.clone() else {
         return Err(Reason::OperationNotConfigured);
     };
-    // 1. The shared in-flight permit, held across the body read (the read has its own deadline).
-    let _permit = state.take_permit()?;
-    // 2-3. Capped body, strict shape.
+    // 1-3. The pre-auth permit, held across the capped body read (its own deadline); strict shape.
+    let pre_auth = state.take_pre_auth()?;
     let bytes = read_capped_body_with(state, headers, body, EXCHANGE_BODY_CAP_BYTES).await?;
     let token = parse_exchange_body(&bytes)?;
     // 4. Pre-check: no apiserver call.
@@ -965,8 +965,9 @@ async fn run(
             username
         }
     };
-    // 10. Mapping against the LIVE database with the VERIFIED pair (equal to the claim by validate_review): a disabled
-    // principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
+    let _route = state.promote(pre_auth, Pool::Other, &resource)?;
+    // 10. The credential is verified, so the request left the pre-auth pool for `other` above. Mapping against the LIVE database with
+    // the VERIFIED pair (equal to the claim by validate_review): a disabled principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
     let Some((ns, sa)) = parse_sa_username(&username) else {
         tracing::error!("a verified username did not parse; failing closed");
         return Err(Reason::Internal);

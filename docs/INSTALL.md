@@ -3125,6 +3125,9 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
    | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
    | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` (`audit` allows and notes; see "Run scope on nested calls") |
+   | `KUBECLAW_GATEWAY_MAX_PRE_AUTH` | 64 (pools below) |
+   | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER}` | 48, 32, 16, 16 |
+   | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_{LLM,MCP,MCP_NESTED,OTHER}` | 16, 8, 8, 8 |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM` | unset: `/v1/embeddings` answers `404 operation_not_configured` |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_PATH` | `/v1/embeddings` |
    | `KUBECLAW_GATEWAY_EMBEDDINGS_MODELS` (comma list) | none: **required** when the upstream is set |
@@ -3139,7 +3142,40 @@ none` channels is denied by default.
    (0, negative, empty, non-numeric) aborts coordinator start. It bounds identity
    token size to stay within the request header budget (~8 KiB).
 
-   Fixed (not configurable): 4 MiB request body cap, 64 in-flight requests.
+   Fixed (not configurable): 4 MiB request body cap (`BODY_CAP_BYTES`).
+
+   **Concurrency pools (try-acquire, never queued).** Every gateway route except `POST /v1/agent-runs` (which keeps its own pool of
+   8, at most 4 per capability) and `/healthz` takes a **pre-auth** permit first, holds it while the body is read and the token is
+   verified, and gives it back when it takes a **route** permit, which it holds for the rest of the request (a streamed response
+   holds it for the stream's lifetime). The route pool is chosen after authentication:
+
+   | Pool | Routes | Pool size | Per-caller cap |
+   |---|---|---|---|
+   | `llm` | `/v1/messages`, `/v1/chat/completions`, `/v1/embeddings` | 48 | 16 |
+   | `mcp` | `/mcp` with delegation depth 1 | 32 | 8 |
+   | `mcp_nested` | `/mcp` with delegation depth 2 or more | 16 | 8 |
+   | `other` | attachments, `/v1/service-token`, `/v1/tasks/:id/*`, `/v1/tasks/self/*` | 16 | 8 |
+
+   The pre-auth pool is 64 (`KUBECLAW_GATEWAY_MAX_PRE_AUTH`). The per-caller cap counts the requests of one `via` (`capability:<name>`;
+   `tool:<name>` on the task self routes, `service-token:<capability>` on the token exchange) in one pool, so one capability cannot fill a
+   pool. A nested hop is never starved by a full entry pool: it draws on `mcp_nested`. A full pool, a full cap or a full pre-auth pool is
+   `429 concurrency_cap` with `Retry-After: 1`, not audited, and it is answered before any scope refusal. Settings (all `1..=1024`, digits only; anything else, or a per-caller cap above
+   its pool, aborts startup; the defaults are checked too, so lowering a pool below its default per-caller cap (for example `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM=8` with the default cap 16) is a startup error until the cap is lowered with it): `KUBECLAW_GATEWAY_MAX_PRE_AUTH`, `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_{LLM,MCP,MCP_NESTED,OTHER}` and
+   `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_{LLM,MCP,MCP_NESTED,OTHER}`. Watch `kubeclaw_gateway_in_flight{pool}`.
+
+   **Memory.** The LLM routes buffer at most `max_response_bytes` (the per-operation ceiling is 16 MiB) of an upstream reply each, so the
+   worst case is 48 x 16 MiB = 768 MiB at the default pool. A `/mcp` result is capped at 1 MiB and a request body at 4 MiB. Raise a pool
+   only together with the coordinator's memory limit (risk 496). The pre-auth slots hold a request body of up to 4 MiB each (1024
+   slots, the maximum setting, are about 4 GiB), and an `/mcp` request keeps its body of up to 4 MiB for the whole request.
+
+   **Limits to know.**
+
+   - Pools and caps are per coordinator process: with N replicas the effective limits are N x the settings.
+   - A chain can be cut at a nested hop. `mcp` (32) admits more entry hops than `mcp_nested` (16, 8 per `via`) can serve, so work done at
+     depth 1 can end in a `429` at depth 2.
+   - The `other` pool mixes cheap and heavy routes: bulk Job output chunks of up to 4 MiB, the completion body, the token exchange and
+     attachments. Two tools' slow uploads can fill it.
+   - A full pool or cap answers `429` before a scope refusal. Neither `429` is audited.
 
    **Embeddings and chat (`POST /v1/embeddings`, `POST /v1/chat/completions`).** Both are
    OpenAI-shaped and configured the same way, in this order (the steps below name embeddings;
@@ -3517,6 +3553,15 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
 | `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |
+| `KUBECLAW_GATEWAY_MAX_PRE_AUTH` | `64` | Gateway requests that may be reading a body or verifying a token at once, `1..=1024`; a refusal is `429 concurrency_cap`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM` | `48` | Route pool of `/v1/messages`, `/v1/chat/completions` and `/v1/embeddings`, `1..=1024`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP` | `32` | Route pool of `/mcp` at delegation depth 1, `1..=1024`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED` | `16` | Route pool of `/mcp` at delegation depth 2 or more, `1..=1024`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_OTHER` | `16` | Route pool of attachments, the token exchange and the task routes, `1..=1024`. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_LLM` | `16` | Requests of one `via` in the `llm` pool; at most the pool size (a larger value aborts startup). | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP` | `8` | Requests of one `via` in the `mcp` pool; at most the pool size. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP_NESTED` | `8` | Requests of one `via` in the `mcp_nested` pool; at most the pool size. | all |
+| `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER` | `8` | Requests of one `via` in the `other` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` | `enforce` or `audit` (anything else is a startup error). Whether a nested `/mcp` call made inside an agent run is held to the run's `effective_tools` and its API key's `tool_scope` (see "Run scope on nested calls"). | all |
 | `KUBECLAW_GATEWAY_CHAT_UPSTREAM` | unset | Catalog id of the chat upstream; unset leaves `/v1/chat/completions` answering `404 operation_not_configured`. Setting any `CHAT_*` variable without it is a startup error. | all |
 | `KUBECLAW_GATEWAY_CHAT_PATH` | `/v1/chat/completions` | Upstream path. | all |
@@ -4781,7 +4826,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_audio_request_seconds{op}` | histogram | duration of a speech request, per `op` `stt` or `tts`; a retried request's final observation includes earlier attempts and backoff |
 | `kubeclaw_gateway_requests_total{route,outcome}` | counter | workload gateway requests; `route` `mcp`, `messages`, `chat`, `embeddings`, `attachments`, `exchange`, `tasks`, `task_self` or `agent_runs` (`/healthz` and unknown paths are not counted); `outcome` `ok`, the refusal's wire code (`invalid_token`, `concurrency_cap`, ...), `already_finished` (a second finish on a task's self route) or `client_closed` (the request was dropped before a response head); for a streamed response the outcome reflects the response head only, so a stream that fails later still counts by its head status; a handler that knows better labels its own outcome (`callee_error`, `cancelled`, `capability_unavailable`, `tool_unknown`, `tool_unverified`, `invalid_arguments`); a JSON-RPC error answer on `/mcp` is `method_not_found` (-32601) or `invalid_request`, never `ok` |
 | `kubeclaw_gateway_request_seconds{route}` | histogram | duration of a gateway request from the router to its response head; a streamed body's duration is not included (the head only) |
-| `kubeclaw_gateway_in_flight{pool}` | gauge | gateway requests holding an in-flight permit; the single pool `all`; a streamed response holds its permit for the stream's lifetime (agent runs hold their own permits and are not counted) |
+| `kubeclaw_gateway_in_flight{pool}` | gauge | gateway requests holding a permit, by `pool`: `pre_auth` (between the start of the request and the end of authentication; on `/v1/service-token` until the TokenReview verifies the caller), then one route pool, `llm`, `mcp`, `mcp_nested` or `other`; a streamed response holds its route permit for the stream's lifetime (agent runs hold their own permits and are not counted; the C2 pool `all` is gone) |
 | `kubeclaw_gateway_tool_calls_total{capability,outcome}` | counter | tool calls through the gateway `/mcp` endpoint, by callee capability (a registry name) and outcome (`ok`, `callee_error`, `cancelled`, `capability_unavailable`, `tool_unknown`, `tool_unverified`, `invalid_arguments`, or the refusal's wire code such as `quota_exceeded`, `guard_refused`, `outside_run_scope` or `outside_key_scope`; every exit from the check phase on is counted once); never a user, rule or argument label |
 | `kubeclaw_gateway_tool_call_seconds{capability}` | histogram | duration of a gateway `/mcp` tool call by callee capability |
 | `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` | counter | LLM calls that moved to a fallback model because the attempt failed before any stream event; `reason` is `http_429`, `http_5xx`, `timeout` or `transport`; the series is absent until the first hop |
@@ -5140,7 +5185,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 - **Review the profile's tools first.** A capability listed in `uses.agents` can drive that profile's whole tool set (what the user may call, narrowed by the profile) with task text of its own, as the user. Its own `uses` do not bound the run. Treat listing a profile as granting the capability those tools, and review the profile before you register the manifest (risk 312). A guard capability may be listed too and then starts runs from a parent-turn hook.
 - **About 110 seconds at most.** A run's deadline is the smaller of the profile's `timeout_secs` and the delegation's remaining life minus 15 seconds; with today's 125 second per-call tokens that is about 110 seconds however high the profile's timeout is. A token with less than 10 seconds left is refused. Long work still goes through `kubeclaw/start_agent`.
-- **Permit pool.** The endpoint has its own pool of 8 requests in flight, at most 4 per capability (a full pool is `429 concurrency_cap`, not audited, as for every gateway concurrency limit). Two capabilities can fill all 8 permits and starve others until their runs end; a run holds its permit for its whole length (risk 313). There is no setting.
+- **Permit pool.** The endpoint has its own pool of 8 requests in flight, at most 4 per capability (a full pool is `429 concurrency_cap` with `Retry-After: 1`, not audited, as for every gateway concurrency limit). Two capabilities can fill all 8 permits and starve others until their runs end; a run holds its permit for its whole length (risk 313). There is no setting.
 - **Files are dropped.** A capability-started run does not deliver files to the user.
 - **Result preview.** `agent_run.result_preview` holds the report text the capability received; no parent guard has run over it (risk 315). The capability's own tool result is guarded by the parent turn as usual.
 - **Quota refusals keep the slot.** A quota refusal after the per-turn slot was taken does not give it back, as on the model path (risk 314).

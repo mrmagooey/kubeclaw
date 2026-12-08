@@ -441,6 +441,9 @@ impl Reason {
         if matches!(self, Reason::OutputBusy) {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(5u64));
         }
+        if matches!(self, Reason::ConcurrencyCap) {
+            resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(1u64));
+        }
         resp.extensions_mut().insert(super::metrics::GatewayOutcome(self.code()));
         resp
     }
@@ -455,6 +458,15 @@ impl IntoResponse for Reason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrency_cap_carries_retry_after_one_in_both_shapes() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = Reason::ConcurrencyCap.render(shape);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "1");
+        }
+    }
 
     #[tokio::test]
     async fn the_exchange_reasons_have_fixed_texts_types_and_retry_after() {
@@ -1013,6 +1025,7 @@ mod tests {
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
+                        | Reason::ConcurrencyCap
                 ),
                 "{reason:?}"
             );

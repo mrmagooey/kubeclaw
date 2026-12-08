@@ -3,7 +3,7 @@
 //!
 //! - `kubeclaw_gateway_requests_total{route,outcome}` and `kubeclaw_gateway_request_seconds{route}`:
 //!   one observation per routed request, made by the `router()` middleware (`record_request`).
-//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit (single pool `all`).
+//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit, by pool (`pre_auth`, `llm`, `mcp`, `mcp_nested`, `other`).
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
@@ -50,7 +50,7 @@ static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
 );
 static IN_FLIGHT: GaugeVec = GaugeVec::new(
     "kubeclaw_gateway_in_flight",
-    "Workload gateway requests currently holding an in-flight permit, by permit pool (all); a streamed response holds it for the stream's lifetime.",
+    "Workload gateway requests currently holding a permit, by pool (pre_auth, llm, mcp, mcp_nested, other); a request holds pre_auth until it is authenticated and then its route pool, and a streamed response holds the route pool for the stream's lifetime.",
     &["pool"],
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
@@ -185,8 +185,10 @@ pub async fn middleware(
 
 /// Appends the five families.
 pub fn render(out: &mut String) {
-    // The single pool exists from the start so the gauge is scrapeable at 0.
-    IN_FLIGHT.with(&["all"]);
+    // Every pool exists from the start so the gauge is scrapeable at 0.
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        IN_FLIGHT.with(&[pool]);
+    }
     REQUESTS.render(out);
     REQUEST_SECONDS.render(out);
     IN_FLIGHT.render(out);
@@ -226,9 +228,15 @@ mod tests {
                 "{name}: {text}"
             );
         }
+        for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+            assert!(
+                text.contains(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}} ")),
+                "{pool}: {text}"
+            );
+        }
         assert!(
-            text.contains("kubeclaw_gateway_in_flight{pool=\"all\"} "),
-            "{text}"
+            !text.contains("pool=\"all\""),
+            "the C2 pool `all` is retired: {text}"
         );
     }
 
