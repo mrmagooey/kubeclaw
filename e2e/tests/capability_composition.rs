@@ -2731,11 +2731,23 @@ fn scoped_run_turn(
     Ok((turn, watch, guard))
 }
 
+/// Fails loudly unless the coordinator enforces the run scope (the env var unset or `enforce`): a leaked `audit` (a failed restore of
+/// an earlier test) would make the refusal tests fail confusingly and the success tests pass vacuously.
+fn require_enforce_run_scope() -> Result<()> {
+    let live = live_coordinator_env(RUN_SCOPE_ENV)?;
+    anyhow::ensure!(
+        live.is_empty() || live == "enforce",
+        "{RUN_SCOPE_ENV}={live:?} on the coordinator: restore it (unset or enforce) before running the scope tests"
+    );
+    Ok(())
+}
+
 /// The run's profile selects the outer capability's tool only: the nested `echo` call is refused
 /// 403 `outside_run_scope` (audited, deny), the callee is never dialled, and the report shows it.
 /// Control: the same run with the nested capability selected is dialled (next test).
 #[test]
 fn narrowed_run_cannot_reach_a_nested_tool_outside_its_tools() -> Result<()> {
+    require_enforce_run_scope()?;
     let admin = Admin::start("scope-n")?;
     let (turn, watch, _g) = scoped_run_turn(&admin, "scope-narrow", &[OUTER_TOOL])?;
     assert!(
@@ -2757,6 +2769,7 @@ fn narrowed_run_cannot_reach_a_nested_tool_outside_its_tools() -> Result<()> {
 /// Same run, but the profile also selects the nested capability's tools: the call goes through.
 #[test]
 fn the_same_run_succeeds_when_the_profile_selects_the_nested_capability() -> Result<()> {
+    require_enforce_run_scope()?;
     let admin = Admin::start("scope-w")?;
     let (turn, watch, _g) =
         scoped_run_turn(&admin, "scope-wide", &[OUTER_TOOL, "echo__*"])?;
@@ -2816,6 +2829,7 @@ impl Drop for RestoreRunScopeEnv {
 #[test]
 fn audit_mode_lets_the_nested_call_through() -> Result<()> {
     let _ = ring();
+    require_enforce_run_scope()?;
     let _restore = RestoreRunScopeEnv { prior: live_coordinator_env(RUN_SCOPE_ENV)? };
     set_coordinator_env(RUN_SCOPE_ENV, Some("audit"))?;
     let admin = Admin::start("scope-a")?;
