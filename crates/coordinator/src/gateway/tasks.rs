@@ -502,7 +502,8 @@ async fn delegation_run(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
-                guard_hops: None,
+                // A guard's own service token -> task delegation must not reset its hop chain (C8).
+                guard_hops: claims.guard_hops,
                 sub: live.principal.0.to_string(),
                 via: format!("capability:{}", live.capability),
                 mode: DelegationMode::Task,

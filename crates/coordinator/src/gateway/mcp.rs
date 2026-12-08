@@ -533,6 +533,10 @@ async fn list_scope(
     }
 }
 
+/// The most guard hops a `/mcp` call may already carry (C8): a call whose delegation has `guard_hops` above this is refused
+/// `guard_chain_too_deep` before any guard runs. Hops 1 and 2 are judged; the call that would be hop 3 is refused.
+pub(crate) const MAX_GUARD_HOPS: u8 = 2;
+
 /// The audit identity and the self-skip of a `/mcp` guard pass (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7).
 pub(crate) struct GatewayGuardIds {
     /// `authz_audit.turn_id`: `task:<task_id>` under a task delegation, else the delegation's turn id.
@@ -548,7 +552,12 @@ pub(crate) fn gateway_guard_ids(claims: &DelegationClaims) -> GatewayGuardIds {
         audit_id: match (&claims.task_id, &claims.turn_id) {
             (Some(task), _) => format!("task:{task}"),
             (None, Some(turn)) => turn.clone(),
-            (None, None) => String::new(), // unreachable for a turn or task delegation (the shape rules require one)
+            // C8: a service call has neither; it is `service:<capability>` (empty for a `via` that is not a capability, which
+            // `guard_phase` refuses before any row is written).
+            (None, None) => match (claims.mode, claims.via.strip_prefix("capability:")) {
+                (DelegationMode::Service, Some(cap)) if !cap.is_empty() => format!("service:{cap}"),
+                _ => String::new(), // unreachable for a turn or task delegation (the shape rules require one)
+            },
         },
         audit_via: format!("gateway:{}", claims.via),
         skip_capability: claims.via.strip_prefix("capability:").map(str::to_string),
@@ -622,6 +631,9 @@ const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 const CODE_CALLEE_ERROR: &str = "callee_error";
 pub(super) const CODE_CANCELLED: &str = "cancelled";
 const CODE_GUARD_REFUSED: &str = "guard_refused";
+const CODE_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep";
+/// `isError` text of a call past the guard hop limit (C8).
+const TEXT_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep: the guard call chain is too deep";
 const CODE_APPROVAL_REQUIRED: &str = "approval_required";
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
@@ -674,6 +686,7 @@ async fn tools_call_steps(
     let started = std::time::Instant::now();
     // Step 1: body, auth, pool (done by `run`); step 2: the session, depth and mode (the callee's token will be depth + 1).
     let (principal, channel) = admit_session(state, claims, "mcp:tools/call", true).await?;
+    service_hops_gate(state, claims, principal).await?;
     // Step 3: declared `uses`, name resolution, the reserved-hook check, the manifest and `allow`.
     let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
@@ -681,6 +694,33 @@ async fn tools_call_steps(
     let out = checked_call(state, claims, headers, principal, &channel, plan).await;
     metric.finish(&out);
     out
+}
+
+/// C8: a service-mode call from a capability that declares an `on_tool_call` guard must carry the `guard_hops` claim, which only a
+/// delegation minted for a guard's hook call has. Without it the call is the guard's OWN service token, which would reset the hop
+/// count and let a guard chain run unbounded: refused 403 `guard_hops_required`. Applies only when the switch is on and only to
+/// service mode (a task-mode call minted from the guard's service token is the documented residual).
+async fn service_hops_gate(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId) -> Result<(), Reason> {
+    if claims.mode != DelegationMode::Service || !state.service_guards || claims.guard_hops.is_some() {
+        return Ok(());
+    }
+    let run = run_of(claims);
+    let guarded = match claims.via.split_once(':') {
+        Some(("capability", name)) => match registry::get_capability(&state.pool, name).await {
+            Ok(m) => m.is_some_and(|m| {
+                kubeclaw_store::hook_names::declared_spelling(&m.hooks, kubeclaw_store::hook_names::HookKind::OnToolCall).is_some()
+            }),
+            Err(e) => {
+                tracing::error!(error = ?e, "gateway manifest read failed");
+                return Err(Reason::Internal);
+            }
+        },
+        _ => false,
+    };
+    if guarded {
+        return Err(refuse(state, principal, &claims.via, "mcp:tools/call", Reason::GuardHopsRequired, run).await);
+    }
+    Ok(())
 }
 
 /// Steps 4-13 of a call whose callee is known.
@@ -695,6 +735,10 @@ async fn checked_call(
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
     super::admit_target_check(state, claims, principal, channel, &target).await?;
+    // C8: a call already past the guard hop limit is refused before anything is charged or any guard runs.
+    if claims.guard_hops.is_some_and(|h| h > MAX_GUARD_HOPS) {
+        return Err(tool_exit(state, claims, principal, &plan, CODE_GUARD_CHAIN_TOO_DEEP, TEXT_GUARD_CHAIN_TOO_DEEP).await);
+    }
     // Step 5: run and API-key scope (C3). Spends nothing.
     check_run_scope(state, claims, principal, &plan).await?;
     // Step 6: the circuit breaker. An unreachable capability is refused before the listing and the charge; nothing is dialled.
@@ -1053,8 +1097,8 @@ fn warn_broken_schema_once(capability: &str, epoch: u64) -> bool {
 
 /// Step 9: the argument guards. Returns the guard's name when it rewrote the call (`plan.arguments` then holds the new arguments).
 /// docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.7: an end user is behind a turn or task delegation, so the argument guards see the
-/// call (authorization and the `tool_invocation` quota have already passed). A service-mode call is a capability acting as itself: no user,
-/// no turn, not guarded (a documented hole).
+/// call (authorization and the `tool_invocation` quota have already passed). A service-mode call is a capability acting as itself (C8):
+/// guarded as `svc:<capability>` with no channel, unless `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` restores the old skip.
 async fn guard_phase(
     state: &GatewayState,
     headers: &HeaderMap,
@@ -1065,8 +1109,12 @@ async fn guard_phase(
 ) -> Result<(Option<String>, Vec<hooks::AskedGuard>), Early> {
     // Exhaustive on purpose: a new delegation mode must choose guarded or not here (compile error), never fall open.
     match claims.mode {
-        DelegationMode::Service => return Ok((None, Vec::new())),
-        DelegationMode::Turn | DelegationMode::Task => {}
+        DelegationMode::Service if !state.service_guards => return Ok((None, Vec::new())),
+        // The audit identity is `service:<capability>`: a service `via` that is not a capability has none, so never audit with "".
+        DelegationMode::Service if gateway_guard_ids(claims).audit_id.is_empty() => {
+            return Err(refuse(state, principal, &claims.via, "mcp:tools/call", Reason::BadToken, run_of(claims)).await.into());
+        }
+        DelegationMode::Service | DelegationMode::Turn | DelegationMode::Task => {}
     }
     let outcome = match run_mcp_guards(state, headers, claims, principal, &plan.name, &plan.y, &plan.raw, &plan.arguments).await {
         Ok(o) => o,
@@ -1516,5 +1564,24 @@ mod tests {
             ("task:abc", "gateway:tool:scan", None),
             "a tool Job caller has no guard capability of its own to skip"
         );
+    }
+
+    #[test]
+    fn gateway_guard_ids_name_a_service_call_service_capability() {
+        let svc = DelegationClaims {
+            via: "capability:ingest".into(),
+            mode: DelegationMode::Service,
+            turn_id: None,
+            channel_instance: None,
+            conversation_ref: None,
+            ..turn_claims(uuid::Uuid::nil(), None)
+        };
+        let ids = gateway_guard_ids(&svc);
+        assert_eq!(
+            (ids.audit_id.as_str(), ids.audit_via.as_str(), ids.skip_capability.as_deref()),
+            ("service:ingest", "gateway:capability:ingest", Some("ingest"))
+        );
+        let tool = DelegationClaims { via: "tool:scan".into(), ..svc };
+        assert_eq!(gateway_guard_ids(&tool).audit_id, "", "a non-capability service via has no audit id (guard_phase refuses it)");
     }
 }

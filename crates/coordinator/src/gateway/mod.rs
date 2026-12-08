@@ -266,6 +266,18 @@ pub struct GatewayConfig {
     pub pools: permits::PoolConfig,
 }
 
+/// The switch for guards on service-mode `/mcp` calls (C8).
+const SERVICE_GUARDS_ENV: &str = "KUBECLAW_GATEWAY_SERVICE_GUARDS";
+
+/// `on` (default) or `off`; anything else fails startup.
+fn parse_service_guards(raw: Option<String>) -> anyhow::Result<bool> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => anyhow::bail!("{SERVICE_GUARDS_ENV} must be `on` or `off`, got {other:?}"),
+    }
+}
+
 /// A comma-separated model list: trimmed, empty entries dropped.
 fn parse_models(raw: Option<String>) -> Vec<String> {
     raw.map(|s| {
@@ -491,6 +503,9 @@ pub struct GatewayState {
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
+    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
+    /// guards (default on). Off restores the old skip, and with it the `guard_hops_required` refusal is not applied.
+    pub(crate) service_guards: bool,
 }
 
 impl GatewayState {
@@ -571,6 +586,10 @@ impl GatewayState {
             broker_base_url.to_string(),
             keyring.clone(),
         ));
+        let service_guards = parse_service_guards(std::env::var(SERVICE_GUARDS_ENV).ok())?;
+        if !service_guards {
+            tracing::warn!("{SERVICE_GUARDS_ENV}=off: a service-mode /mcp call is NOT shown to the on_tool_call guards (the pre-C8 hole is open)");
+        }
         let pre_auth = Arc::new(Semaphore::new(config.max_pre_auth));
         let pools = permits::PoolSet::new(&config.pools);
         Ok(GatewayState {
@@ -607,7 +626,14 @@ impl GatewayState {
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
+            service_guards,
         })
+    }
+
+    /// Test and startup override of the service-guard switch (production reads `KUBECLAW_GATEWAY_SERVICE_GUARDS` in `try_new`).
+    pub fn with_service_guards(mut self, on: bool) -> Self {
+        self.service_guards = on;
+        self
     }
 
     /// Wires the TokenReview client (production: `K8sTokenReviewer`). Without one the exchange route is a 404.
@@ -1368,6 +1394,14 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_service_guard_switch_defaults_on_and_rejects_noise() {
+        assert!(parse_service_guards(None).unwrap());
+        assert!(parse_service_guards(Some("on".into())).unwrap());
+        assert!(!parse_service_guards(Some(" off ".into())).unwrap());
+        assert!(parse_service_guards(Some("maybe".into())).is_err());
+    }
+
     use super::*;
 
     #[test]

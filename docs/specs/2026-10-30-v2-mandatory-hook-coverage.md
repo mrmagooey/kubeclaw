@@ -79,7 +79,7 @@ Non-goals:
 | D6 | PUT refuses a manifest that declares non-empty `user_credentials` together with any `all` guard hook: 400, code `mandatory_guard_user_credentials`. |
 | D7 | `admin:roles` (verb `admin`) is required on a PUT that sets `all` anywhere, on any PUT that replaces a capability that currently has an `all` hook (any field), and on DELETE of such a capability. Operator-trusted paths (seed fixture, direct SQL) have no admin principal and are documented. |
 | D8 | An existing `all` hook stays in force if the admin who set it later loses `admin:roles`. |
-| D9 | `/mcp`: `on_tool_call` runs on capability tool calls under user-mode (turn, task) delegations with `turn_kind: "gateway"`; service-mode calls are unguarded (documented hole). The calling capability's own guard is skipped. |
+| D9 | `/mcp`: `on_tool_call` runs on capability tool calls under user-mode (turn, task) delegations with `turn_kind: "gateway"`; service-mode calls are unguarded (documented hole). The calling capability's own guard is skipped. **Amended 2026-12-08 (tool-exec C8): service-mode calls are guarded as `svc:<capability>`; see the amendment under 4.10.** |
 | D10 | On `/mcp` a `granted` guard gets the end user's identity token and a child user-mode delegation (same mode, depth + 1, the gateway's existing child-delegation minting); an `all` guard gets D5's service delegation. |
 | D11 | Per-tool grants are unchanged under `granted` (D7 of the design): documented; operators needing coverage use `all`. |
 | D12 | The keyring is required in production (`KUBECLAW_KEYRING_PATH`, §4.8); `Option<KeyRing>` is a test affordance, and with `None` `run_phase` and `reply_hooks_in_scope` return no hooks at all. No fail-closed rule, startup unchanged. |
@@ -304,8 +304,8 @@ Location: `gateway/mcp.rs::tools_call` (`:418`), after `admit_target_gated` (`:5
 unauthorized call is never shown to a guard.
 
 Eligibility: the delegation's mode is `Turn` or `Task` (an end user is the principal; `channel_instance` and
-`conversation_ref` are present). `DelegationMode::Service` calls (`admit_session`'s service arm, `gateway/mod.rs:814`) are not guarded (D9): the principal is `svc:<caller>`,
-there is no end user, channel or turn, and the calling capability's authority is governed by its own grants.
+`conversation_ref` are present). `DelegationMode::Service` calls (`admit_session`'s service arm, `gateway/mod.rs:814`) were not guarded (D9): the principal is `svc:<caller>`,
+there is no end user, channel or turn, and the calling capability's authority is governed by its own grants. *Amended 2026-12-08 (C8, see 4.10): they are guarded as `svc:<caller>` with no channel and the audit id `service:<caller>`.*
 
 Rows: every capability row declaring `on_tool_call`, in name order, except the caller's own: a row is skipped when
 `claims.via == format!("capability:{}", row.name)` (a guard never guards its own calls; applies to both scopes). The
@@ -339,9 +339,8 @@ refused > pass; `on_error` default `closed`; `budget_secs`):
 - rewrite: the call is dialled with the rewritten arguments and the result's content gets the leading text block
   `arguments were modified by guard {cap}` (`prepend_modified_note`).
   (spec decision) A rewrite on `/mcp` is accepted when it is a JSON object whose canonical serialisation is <= 65 536 bytes;
-  it is NOT re-validated against the callee's input schema. Why: the gateway holds no tool schema and never validates
-  `/mcp` arguments for the original call either (the callee validates its own input), so schema re-validation would be an
-  asymmetric new dependency; the object/size limits are the same ones gap 1 applies first.
+  it was NOT re-validated against the callee's input schema. Why: the gateway then held no tool schema and never validated
+  `/mcp` arguments for the original call either. *Amended 2026-12-08: stale. Since tool-execution hardening N1 the gateway validates the original arguments against the callee's listed schema, and `after_charge` re-runs `check_arguments` after a rewrite (`gateway/mcp.rs`); an invalid rewrite is refused and never dialled.*
 - Open failures only warn.
 
 Audit: `guard:<cap>` rows with gap 1's reasons (`call_denied`, `call_rewritten`, `call_guard_failed`, `call_ambiguous`)
@@ -396,6 +395,8 @@ drift from the turn path's verdict/skip/audit semantics, which D9 requires to be
 - `/mcp` rows: §4.7.
 
 ### 4.10 Documented remaining holes
+
+> **Amendment 2026-12-08 (tool-execution hardening C8, `docs/specs/2026-12-07-v2-tool-execution-hardening.md`).** Hole 1 below is closed for `on_tool_call`: a service-mode `/mcp tools/call` is shown to the guards. Subject principal `svc:<capability>`, no channel, conversation `""`, audit id `service:<capability>`, `via` `gateway:capability:<capability>`. `all` guards always judge it; `granted` guards judge it when `svc:<capability>` holds `invoke capability:<guard>` through a role binding. Identity tokens use the service context (empty channel, no `channel_verified`). Verdicts as on the turn path; an `ask` is refused (`approval_required`). The loop bound is a signed `guard_hops` claim on every guard hook delegation, `MAX_GUARD_HOPS` = 2 (`guard_chain_too_deep`) and `guard_hops_required` for a guard's own-token service call. `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` restores the old skip. Still open: the self-skip, `on_tool_result` on nested results and `/v1/messages`, and task mode reached from a guard's own service token (PROJECT-STATE risk 499).
 
 These ship as an explicit "What mandatory does not cover" list in the author guide, INSTALL and the ADMIN-API `hook_config`
 text:
@@ -648,8 +649,7 @@ must fail); drop the `admin:roles` check on replace (the replace test must fail)
 
 ## 9. Accepted limits and follow-ups
 
-- Service-mode `/mcp` remains an unguarded path (§4.10 item 1); closing it needs a design for guarding a capability that
-  acts as itself, with no user to guard. Not in this cycle.
+- Service-mode `/mcp` was an unguarded path (§4.10 item 1). Closed 2026-12-08 by tool-execution hardening C8 (see the amendment under 4.10).
 - Between the `admin:roles` check and the write there is a read-then-write window (two concurrent PUTs). A
   capabilities-only admin racing a roles admin can overwrite an `all` hook with a manifest lacking it (never the
   reverse). Accepted: the existing registry PUT has the same shape (`guard_workload_change`); an in-transaction check is a

@@ -1518,11 +1518,11 @@ pub async fn run_tool_call_hooks(
     Ok(outcome)
 }
 
-/// `on_tool_call` for a `/mcp` capability tool call made under a user-mode delegation (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md
+/// `on_tool_call` for a `/mcp` capability tool call (user-mode, or service-mode since C8) (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md
 /// 4.7). Same row selection, verdicts, `on_error`, budget and audit reasons as the turn path (`run_phase_in`, `combine_tool_call`); the
 /// payload's `turn_kind` is `"gateway"`, there is no `kubeclaw/tool_use_id`, and the audit rows are written under `subject.audit_id` /
-/// `subject.audit_via`. `judge` already refuses a rewrite that is not a JSON object or is over the size ceiling, so the schema-free gateway
-/// accepts every rewrite that survives it (the callee validates its own input). `Err` only for infrastructure failures.
+/// `subject.audit_via`. `judge` already refuses a rewrite that is not a JSON object or is over the size ceiling; the caller (`gateway/mcp.rs`
+/// `after_charge`) then checks a rewrite against the callee's input schema again. `Err` only for infrastructure failures.
 pub(crate) async fn run_gateway_tool_call_hooks(
     env: &GuardEnv<'_>,
     subject: &GuardSubject<'_>,

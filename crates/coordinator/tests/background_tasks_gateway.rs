@@ -969,6 +969,24 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
     assert_eq!(audit, 1);
 }
 
+/// C8: a guard's own service token -> task delegation must not reset the guard hop chain.
+#[tokio::test]
+async fn a_task_delegation_minted_from_a_hops_carrying_service_token_keeps_the_hops() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "hops").await;
+    let mut c = svc_claims(gw.svc, "echo", 0);
+    c.guard_hops = Some(2);
+    let hops_token = gw.ring.mint_delegation(&c, Duration::from_secs(3600)).unwrap();
+    let hops_of = |b: &str| gw.ring.verify_delegation(serde_json::from_str::<Value>(b).unwrap()["delegation"].as_str().unwrap()).unwrap().guard_hops;
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&hops_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), Some(2), "the task delegation inherits the chain");
+    // twin: the plain service token yields no claim
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), None);
+}
+
 #[tokio::test]
 async fn a_task_delegation_is_refused_unless_the_task_is_running_and_before_its_deadline() {
     let gw = world(None).await;

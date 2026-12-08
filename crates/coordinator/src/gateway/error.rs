@@ -29,6 +29,9 @@ pub enum Reason {
     OutsideKeyScope,
     /// The callee tool is covered by its capability's `approval_tools`; no human is present on the gateway.
     ApprovalRequired,
+    /// C8: a service-mode `/mcp` call whose caller declares an `on_tool_call` guard but whose delegation carries no `guard_hops` claim: the
+    /// guard's own service token (it would reset the guard hop count). Service mode only.
+    GuardHopsRequired,
     WrongKind,
     AnonymousDenied,
     TargetUnknown,
@@ -123,6 +126,11 @@ impl Reason {
                 "permission_error",
                 "approval_required: this tool requires user approval and cannot be called by a workload",
             ),
+            Reason::GuardHopsRequired => (
+                S::FORBIDDEN,
+                "permission_error",
+                "guard_hops_required: a guard must call through the delegation it was handed, not its own service token",
+            ),
             _ => unreachable!("not a tool-gate reason"),
         }
     }
@@ -195,7 +203,7 @@ impl Reason {
             | Reason::ToolPinUnverified
             | Reason::OutsideRunScope
             | Reason::OutsideKeyScope
-            | Reason::ApprovalRequired => self.tool_gate_parts(),
+            | Reason::ApprovalRequired | Reason::GuardHopsRequired => self.tool_gate_parts(),
             Reason::WrongKind => (
                 S::FORBIDDEN,
                 "permission_error",
@@ -375,7 +383,7 @@ impl Reason {
             | TaskNotRunning
             | AmbiguousHandle => "invalid_request_error",
             DepthExceeded | PrincipalDisabled | ViaUnknown | NotDeclared | NotPermitted
-            | HookNotCallable | ToolNotAllowed | ToolPinUnverified | OutsideRunScope | OutsideKeyScope | ApprovalRequired | WrongKind | AnonymousDenied | TargetUnknown
+            | HookNotCallable | ToolNotAllowed | ToolPinUnverified | OutsideRunScope | OutsideKeyScope | ApprovalRequired | GuardHopsRequired | WrongKind | AnonymousDenied | TargetUnknown
             | NoConversation => {
                 "permission_error"
             }
@@ -603,6 +611,7 @@ mod tests {
             (Reason::OutsideRunScope, S::FORBIDDEN, "permission_error"),
             (Reason::OutsideKeyScope, S::FORBIDDEN, "permission_error"),
             (Reason::ApprovalRequired, S::FORBIDDEN, "permission_error"),
+            (Reason::GuardHopsRequired, S::FORBIDDEN, "permission_error"),
             (Reason::WrongKind, S::FORBIDDEN, "permission_error"),
             (Reason::AnonymousDenied, S::FORBIDDEN, "permission_error"),
             (Reason::TargetUnknown, S::FORBIDDEN, "permission_error"),
@@ -839,6 +848,7 @@ mod tests {
                 "permission_error",
                 "approval_required",
             ),
+            (Reason::GuardHopsRequired, S::FORBIDDEN, "permission_error", "guard_hops_required"),
             (
                 Reason::OperationNotConfigured,
                 S::NOT_FOUND,
@@ -1004,12 +1014,13 @@ mod tests {
             Reason::UsageBudgetExceeded { .. } => 44,
             Reason::OutsideRunScope => 45,
             Reason::OutsideKeyScope => 46,
+            Reason::GuardHopsRequired => 47,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..47).collect::<Vec<_>>(),
+            (0..48).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
