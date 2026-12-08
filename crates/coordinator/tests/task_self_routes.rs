@@ -541,5 +541,41 @@ async fn two_chunks_at_the_same_offset_one_wins() {
         statuses.push(h.await.unwrap());
     }
     statuses.sort_unstable();
-    assert_eq!(statuses, vec![200, 409, 409, 409]);
+    // C9-1: one task holds ONE output permit, so the losers are 409 (offset mismatch) or 503 (output_busy, the permit still held).
+    assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| [200, 409, 503].contains(s)), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn one_task_cannot_hold_both_output_permits() {
+    use tokio::io::AsyncWriteExt;
+    let gw = world().await;
+    let a = new_job(&gw, "rep").await;
+    let b = new_job(&gw, "rep").await;
+    let (ta, tb) = (token(&gw, "rep", a), token(&gw, "rep", b));
+    // A's first upload is stalled mid-body: it holds A's output permit.
+    let mut held = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/tasks/self/output?offset=0 HTTP/1.1\r\nhost: gateway\r\nx-kubeclaw-delegation: {ta}\r\ncontent-type: text/plain\r\ncontent-length: 100\r\n\r\nabcde"
+    );
+    held.write_all(head.as_bytes()).await.unwrap();
+    // A's second upload (offset 7 never stages: 409 until the first holds its permit) is 503 once it does.
+    tokio::time::timeout(HANG, async {
+        loop {
+            let st = chunk(&gw, &ta, 7, b"y").await.status;
+            if st == 503 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stalled upload never took its permit");
+    let r = chunk(&gw, &ta, 7, b"y").await;
+    assert_eq!((r.status, r.retry_after.as_deref(), gateway_code(&r.body).as_str()), (503, Some("5"), "output_busy"));
+    let r = finish(&gw, &ta).await;
+    assert_eq!((r.status, gateway_code(&r.body).as_str()), (503, "output_busy"), "finish counts too");
+    // Another Job's upload takes the second global permit and succeeds.
+    assert_eq!(chunk(&gw, &tb, 0, b"fine").await.status, 200);
+    drop(held);
 }

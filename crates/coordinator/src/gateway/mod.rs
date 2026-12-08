@@ -472,6 +472,10 @@ pub struct GatewayState {
     /// The route pools (C4), each with a per-`via` cap.
     pub(crate) pools: permits::PoolSet,
     pub(crate) completion_permits: Arc<Semaphore>,
+    /// C9-1: completions in flight per `via` (`tasks::MAX_COMPLETIONS_PER_CALLER`), taken before the global permit.
+    pub(crate) completion_per_caller: permits::ViaCounter,
+    /// C9-1: output uploads in flight per task (`task_self::MAX_OUTPUT_UPLOADS_PER_TASK`), taken before the global permit.
+    pub(crate) output_per_task: permits::ViaCounter,
     /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
     pub(crate) output_permits: Arc<Semaphore>,
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
@@ -607,6 +611,8 @@ impl GatewayState {
             pre_auth,
             pools,
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            completion_per_caller: permits::ViaCounter::new(tasks::MAX_COMPLETIONS_PER_CALLER),
+            output_per_task: permits::ViaCounter::new(task_self::MAX_OUTPUT_UPLOADS_PER_TASK),
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
@@ -949,6 +955,23 @@ pub(crate) fn task_claims_consistent(
             || claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability))
 }
 
+/// C9-2: the delegated user must still be `active`; otherwise `403 principal_disabled`, audited like every admission refusal.
+async fn require_active_principal(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    audit_resource: &str,
+    claims: &DelegationClaims,
+) -> Result<(), Reason> {
+    let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
+        .await
+        .map_err(internal("gateway principal check failed"))?;
+    if active {
+        return Ok(());
+    }
+    Err(refuse(state, principal, via, audit_resource, Reason::PrincipalDisabled, run_of(claims)).await)
+}
+
 /// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
 /// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
 /// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
@@ -997,6 +1020,8 @@ pub(crate) async fn admit_session(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
             }
+            // C9-2: a disabled user's live turn stops on its next gateway request.
+            require_active_principal(state, principal, &via, audit_resource, claims).await?;
         }
         DelegationMode::Task => {
             // The LIVE row is the authority (spec §8.2): running AND not past its deadline. A database
@@ -1019,24 +1044,12 @@ pub(crate) async fn admit_session(
                 // turn mode through its own registered turn id, spec Q8, Q22 and N7). A token that claims one is forged or stale.
                 return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken, run_of(claims)).await);
             }
+            // The ORIGINAL (delegated) principal must be active for every task source (C9-2).
+            require_active_principal(state, principal, &via, audit_resource, claims).await?;
             if task.source == "job" {
                 // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
-                // the live tool manifest (re-read by `admit_target`) and the ORIGINAL principal being active.
+                // the live tool manifest (re-read by `admit_target`) and the principal check above.
                 // NEVER `svc:<name>`: a tool and a capability may share a name (round-3 (e)).
-                let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
-                    .await
-                    .map_err(internal("gateway job principal check failed"))?;
-                if !active {
-                    return Err(refuse(
-                        state,
-                        principal,
-                        &via,
-                        audit_resource,
-                        Reason::PrincipalDisabled,
-                        run_of(claims),
-                    )
-                    .await);
-                }
             } else {
                 // The capability's SERVICE principal must still be active and its epoch current (the task token carries
                 // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task

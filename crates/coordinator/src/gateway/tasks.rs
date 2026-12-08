@@ -35,6 +35,8 @@ pub const COMPLETE_BODY_CAP_BYTES: usize = 24 * 1024 * 1024;
 pub const PROGRESS_BODY_CAP_BYTES: usize = 4 * 1024;
 /// Completions in flight at once (a fifth is `429 concurrency_cap`, which the capability retries).
 pub const MAX_CONCURRENT_COMPLETIONS: usize = 4;
+/// Completions in flight per calling capability (C9-1): one capability cannot hold every global permit by trickling bodies.
+pub const MAX_COMPLETIONS_PER_CALLER: usize = 2;
 /// A task delegation never lives longer than this (and never past the task's deadline).
 pub const TASK_DELEGATION_MAX_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -170,8 +172,8 @@ struct Identity {
     resource: String,
 }
 
-/// Spec §7.1 step 6, no database read but the audited refusal itself: the token must be `mode: service` and its
-/// `via` a `capability:<name>`. Runs BEFORE the completion permit and the 24 MiB body read, so a token every
+/// Spec §7.1 step 6 (one indexed service-principal read, then the audited refusal): the token must be `mode: service`, its
+/// `via` a `capability:<name>`, `depth == 1` and its `sub` that capability's own service principal (C9-3). Runs BEFORE the completion permit and the 24 MiB body read, so a token every
 /// capability already holds (a turn token) can never occupy a completion slot (final fix G, Task 4).
 async fn check_kind_and_via(
     state: &GatewayState,
@@ -198,6 +200,14 @@ async fn check_kind_and_via(
     else {
         return Err(refuse(state, principal, &claims.via, &resource, Reason::ViaUnknown, None).await);
     };
+    // C9-3: the capability's OWN service token only: depth 1 (never a nested child) and `sub` = `svc:<via>`. A child token minted
+    // for a callee carries the CALLER's `sub` and epoch, so it must not act as the callee's service identity.
+    let own = kubeclaw_store::identity::service_principal_id(&state.pool, &capability)
+        .await
+        .map_err(internal("gateway task service principal lookup failed"))?;
+    if claims.depth != 1 || own != Some(principal.0) {
+        return Err(refuse(state, principal, &claims.via, &resource, Reason::WrongKind, None).await);
+    }
     Ok(Identity {
         principal,
         capability,
@@ -315,7 +325,17 @@ async fn complete_run(
     check_id(external_id)?;
     // Kind and `via` (cheap, audited): still before the scarce completion permit and the body read.
     let identity = check_kind_and_via(state, &claims).await?;
-    // 3. The completion semaphore (R17), then the body under the slowloris deadline.
+    // 3. Authority and the task row BEFORE any permit: a capability with no such task holds nothing (C9-1).
+    let caller = admit_caller(state, &claims, identity).await?;
+    if task::find_by_external_id(&state.pool, "capability", &caller.capability, external_id)
+        .await
+        .map_err(internal("gateway task lookup failed"))?
+        .is_none()
+    {
+        return Err(not_found(state, &claims, &caller).await);
+    }
+    // 4. The per-caller count, then the completion semaphore (R17), then the body under the slowloris deadline.
+    let _per_caller = state.completion_per_caller.take(&claims.via)?;
     let _completion = state
         .completion_permits
         .clone()
@@ -323,8 +343,6 @@ async fn complete_run(
         .map_err(|_| Reason::ConcurrencyCap)?;
     let bytes = read_capped_body_with(state, &headers, body, COMPLETE_BODY_CAP_BYTES).await?;
     let completion = parse_completion(&bytes)?;
-    // 4. Authority.
-    let caller = admit_caller(state, &claims, identity).await?;
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
     // The rules select by the model-visible tool name; a failed read of it fails the completion (500), never stores unfiltered.
     let writer = crate::task::store_result::Writer::capability(&state.pool, &caller.capability, external_id)
@@ -497,6 +515,13 @@ async fn delegation_run(
         .map_err(internal("gateway task liveness failed"))?
         .ok_or(Reason::TaskNotRunning)?;
     let ttl = task_delegation_ttl(Utc::now(), live.deadline_at).ok_or(Reason::TaskNotRunning)?;
+    // C9-3: the epoch is the capability's service principal's CURRENT one (read here, never the caller's claim), so a later rotation of
+    // `svc:<capability>` refuses this delegation at admission.
+    let svc_epoch = task::service_principal_state(&state.pool, &caller.capability)
+        .await
+        .map_err(internal("gateway task service principal read failed"))?
+        .map(|(_, epoch)| epoch)
+        .ok_or(Reason::PrincipalDisabled)?;
     let token = state
         .keyring
         .mint_delegation(
@@ -511,9 +536,7 @@ async fn delegation_run(
                 channel_instance: Some(live.channel_instance.clone()),
                 conversation_ref: Some(live.conversation_ref.clone()),
                 depth: 1,
-                // The service principal's epoch (the caller's own token passed the epoch check in `admit_caller`):
-                // a later rotation refuses this delegation at admission.
-                epoch: claims.epoch,
+                epoch: Some(svc_epoch),
                 task_id: Some(live.id.0.to_string()),
             },
             ttl,

@@ -3982,12 +3982,12 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
         .await
         .unwrap();
     let (s, v) = call(&gw, &tok, "rag__lookup").await;
-    // A disabled human is denied unconditionally by `authorize()` before any mint is attempted
-    // (S3-T4), so the observable is the audited 403 `not_permitted` refusal, and no dial.
+    // C9-2: admission refuses a disabled user on the very next request, before `authorize()` and any mint (it was the audited
+    // `not_permitted` of `authorize()`, S3-T4; the observable is now the audited 403 `principal_disabled`), and no dial.
     assert_eq!(s, 403, "{v}");
-    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
     assert!(
         reason.contains("disabled"),
@@ -4015,15 +4015,13 @@ async fn a_pending_original_principal_gets_no_callee_token() {
         .await
         .unwrap();
     let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    // C9-2: refused by admission (`principal_disabled`) before `authorize()` is reached.
     assert_eq!(s, 403, "{v}");
-    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert_eq!(
-        reason, "principal is disabled or does not exist",
-        "the deny row is the exact `authorize()` refusal for a non-active principal"
-    );
+    assert!(reason.contains("disabled"), "the deny row names the non-active principal: {reason}");
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 

@@ -92,10 +92,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 499 (service-mode guards) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 500 (open gateway review findings) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        499,
+        500,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(

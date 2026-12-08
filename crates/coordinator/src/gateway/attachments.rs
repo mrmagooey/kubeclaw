@@ -72,7 +72,7 @@ async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Re
         audit::scrub_audit_text(claims.conversation_ref.as_deref().unwrap_or("-"), 128),
         audit::scrub_audit_text(handle, 64),
     );
-    // Steps 4-5: depth, mode, turn/task liveness, principal state (a refusal here is audited by `refuse`).
+    // Steps 4-5: depth, mode, turn/task liveness, and the delegated user's status (C9-2: `admit_session` refuses a disabled user; the attachment still needs its own declared-use, quota and conversation checks below) (a refusal here is audited by `refuse`).
     let (principal, _channel) = admit_session(state, &claims, &resource, false).await?;
     let via = claims.via.clone();
     let run = run_of(&claims);

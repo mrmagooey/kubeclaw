@@ -9,7 +9,7 @@
 //! missing or ended row with an audited `401 task_ended` where a Job needs the EMPTY `404` that tells it to stop reporting.
 
 use super::error::Reason;
-use super::permits::{Pool, PreAuthPermit};
+use super::permits::{self, Pool, PreAuthPermit};
 use super::tasks::parse_progress;
 use super::wire::read_capped_body_with;
 use super::{authenticate, internal, refuse, task_claims_consistent, GatewayState};
@@ -32,6 +32,8 @@ pub const OUTPUT_READ_CAP_BYTES: usize = OUTPUT_CHUNK_MAX_BYTES + 1024;
 pub const FINISH_BODY_CAP_BYTES: usize = 1024;
 /// Output uploads in flight (a chunk write from before its body is read to commit; a finish for its assembly). Never queued.
 pub const OUTPUT_PERMITS: usize = 2;
+/// Output uploads in flight for ONE task (C9-1): one Job cannot hold both global permits with two slow uploads.
+pub const MAX_OUTPUT_UPLOADS_PER_TASK: usize = 1;
 
 /// What a self handler answers besides a rendered `Reason`: the EMPTY 404, and the plain-JSON conflicts that carry a field the Job needs.
 enum SelfRefusal {
@@ -183,6 +185,13 @@ pub fn content_type_ok(headers: &HeaderMap) -> bool {
     charsets <= 1
 }
 
+/// The per-task count first, then the global pool: a capped task never occupies a global slot, not even for an instant.
+fn take_output_permit(state: &GatewayState, task: TaskId) -> Result<(permits::CapabilityPermit, tokio::sync::OwnedSemaphorePermit), Reason> {
+    let per_task = state.output_per_task.take(&task.0.to_string()).map_err(|_| Reason::OutputBusy)?;
+    let global = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    Ok((per_task, global))
+}
+
 pub(crate) async fn output_handler(
     State(state): State<Arc<GatewayState>>,
     RawQuery(query): RawQuery,
@@ -204,7 +213,7 @@ async fn output_run(
     let pre_auth = state.take_pre_auth()?;
     let caller = admit_self(state, &headers, pre_auth).await?;
     // Before the body is read: none free is 503 + Retry-After, never queued.
-    let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    let _output_permit = take_output_permit(state, caller.task)?;
     if !content_type_ok(&headers) {
         return Err(Reason::InvalidRequest("invalid_request_error: content-type must be text/plain with no charset or charset=utf-8").into());
     }
@@ -241,7 +250,7 @@ pub(crate) async fn finish_handler(State(state): State<Arc<GatewayState>>, heade
 async fn finish_run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, SelfRefusal> {
     let pre_auth = state.take_pre_auth()?;
     let caller = admit_self(state, &headers, pre_auth).await?;
-    let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    let _output_permit = take_output_permit(state, caller.task)?;
     read_capped_body_with(state, &headers, body, FINISH_BODY_CAP_BYTES).await?; // read and ignored
     match task_output::finish_output(&state.pool, caller.task).await {
         Ok(FinishOutcome::Finished { size, sha256 }) => Ok(Json(
