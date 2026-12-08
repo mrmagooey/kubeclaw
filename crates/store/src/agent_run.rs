@@ -145,6 +145,9 @@ pub struct NewRun {
     pub run_depth: i32,
     /// N6: the run whose `run_agent` call started this one; `None` for a top-level run.
     pub parent_run_id: Option<Uuid>,
+    /// The API key (id and name as they are now) that starts the run; written by the insert itself, so a run started with a key
+    /// always carries it (C3: a run row without `api_key_id` reads as "no key scope").
+    pub api_key: Option<(Uuid, String)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -212,20 +215,9 @@ pub struct RunRow {
     /// N6: the calling run; NULL for a top-level run or once the parent was erased.
     pub parent_run_id: Option<Uuid>,
     /// The API key that started the run (migration 0101): its id and its name as it was then. `None` for a run started with a
-    /// session, by a model or by a capability. Set by [`set_api_key`] right after the start's insert.
+    /// session, by a model or by a capability. Written by the start's insert ([`NewRun::api_key`]).
     pub api_key_id: Option<Uuid>,
     pub api_key_name: Option<String>,
-}
-
-/// Records which API key started the run `id`. One statement, after the insert of an API start; a run that already carries a key keeps it.
-pub async fn set_api_key(pool: &PgPool, id: Uuid, key_id: Uuid, key_name: &str) -> anyhow::Result<()> {
-    sqlx::query("UPDATE agent_run SET api_key_id = $2, api_key_name = $3 WHERE id = $1 AND api_key_id IS NULL")
-        .bind(id)
-        .bind(key_id)
-        .bind(key_name)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 impl RunRow {
@@ -273,11 +265,11 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
-            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable, run_depth, parent_run_id) \
+            started_at, chain_depth, attachments, started_by, started_via, owner_instance, lease_until, approval_reachable, run_depth, parent_run_id, api_key_id, api_key_name) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
                  CASE WHEN $11 = 'running' THEN now() END, $16::int, $17, $18, $19, \
                  CASE WHEN $11 = 'running' THEN $20::uuid END, \
-                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22, $23, $24)",
+                 CASE WHEN $11 = 'running' THEN now() + make_interval(secs => $21) END, $22, $23, $24, $25, $26)",
     )
     .bind(id)
     .bind(&r.profile)
@@ -303,6 +295,8 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     .bind(r.approval_reachable)
     .bind(r.run_depth)
     .bind(r.parent_run_id)
+    .bind(r.api_key.as_ref().map(|k| k.0))
+    .bind(r.api_key.as_ref().map(|k| &k.1))
     .execute(pool)
     .await?;
     Ok(id)
@@ -985,8 +979,8 @@ impl ApiRun {
                 approval_reachable: new.approval_reachable,
                 run_depth: new.run_depth,
                 parent_run_id: new.parent_run_id,
-                api_key_id: None,
-                api_key_name: None,
+                api_key_id: new.api_key.as_ref().map(|k| k.0),
+                api_key_name: new.api_key.as_ref().map(|k| k.1.clone()),
             },
             deadline_at: Some(deadline_at),
         }

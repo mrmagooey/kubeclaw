@@ -92,6 +92,7 @@ async fn run_on(w: &World, instance: &str, principal: Uuid, profile: &str, by: S
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
         },
         OWNER,
         LEASE,
@@ -753,6 +754,7 @@ async fn a_fresh_api_run_view_matches_the_row_read_back() {
         approval_reachable: true,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
     };
     agent_run::insert(&w.pool, &new, OWNER, LEASE)
         .await

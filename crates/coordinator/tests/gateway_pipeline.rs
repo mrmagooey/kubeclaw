@@ -6846,15 +6846,13 @@ async fn scoped_run(
             approval_reachable: false,
             run_depth: i32::from(parent.is_some()),
             parent_run_id: parent,
+            api_key: key.map(|k| (k, "k".to_string())),
         },
         Uuid::new_v4(),
         Duration::from_secs(60),
     )
     .await
     .unwrap();
-    if let Some(k) = key {
-        agent_run::set_api_key(&gw.pool, run, k, "k").await.unwrap();
-    }
     let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
     claims.agent_run = Some(run.to_string());
     (run, mint(&gw.ring, &claims))

@@ -239,22 +239,19 @@ pub(super) async fn authorize_start(
     Ok(matches!(decision, Decision::Allow))
 }
 
-/// Records which API key started `run` (id and the key's name as it is now) on the row and on the view being returned. Best effort:
-/// the run exists and is governed all the same, so a failed write is logged and the run goes on without the attribution.
-async fn record_api_key(deps: &TurnDeps, run: &mut ApiRun, principal: PrincipalId, key: Uuid) {
-    let name = match kubeclaw_store::api_key::get(&deps.pool, principal.0, key).await {
-        Ok(Some(row)) => row.name,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(?error, run = %run.row.id, "could not read the API key that started a run");
-            return;
-        }
-    };
-    match agent_run::set_api_key(&deps.pool, run.row.id, key, &name).await {
-        Ok(()) => (run.row.api_key_id, run.row.api_key_name) = (Some(key), Some(name)),
-        Err(error) => {
-            tracing::warn!(?error, run = %run.row.id, "could not record the API key that started a run")
-        }
+/// The id and the current name of the API key that starts a run, read BEFORE anything is created: the run row carries them from its
+/// insert (C3 reads a NULL `api_key_id` as "no key scope", so attribution must never be best effort). A failed read, or a key row
+/// that is gone, refuses the start with an internal error and creates nothing.
+async fn resolve_api_key(
+    deps: &TurnDeps,
+    principal: PrincipalId,
+    key: Option<Uuid>,
+) -> anyhow::Result<Option<(Uuid, String)>> {
+    let Some(key) = key else { return Ok(None) };
+    match kubeclaw_store::api_key::get(&deps.pool, principal.0, key).await {
+        Ok(Some(row)) => Ok(Some((key, row.name))),
+        Ok(None) => anyhow::bail!("the API key that starts a run no longer exists"),
+        Err(error) => Err(error.context("reading the API key that starts a run")),
     }
 }
 
@@ -329,13 +326,20 @@ impl TurnAgentLauncher {
             }
             Err(agent_run::StartLockTimeout::Busy) => return Ok(Refused(ApiRefusal::StartBusy)),
         };
-        let mut outcome = self
-            .start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx)
-            .await;
-        // Still under the start lock, so a replay of the same key cannot read the run before its key is on it.
-        if let (Ok(ApiStartOutcome::Started(run)), Some(key)) = (&mut outcome, api_key) {
-            record_api_key(deps, run, principal, key).await;
-        }
+        let outcome = match resolve_api_key(deps, principal, api_key).await {
+            Ok(key) => {
+                self.start_locked(
+                    principal,
+                    idempotency_key.is_some(),
+                    &start,
+                    run_id,
+                    &ctx,
+                    key,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         lock.unlock().await;
         outcome
     }
@@ -348,6 +352,7 @@ impl TurnAgentLauncher {
         start: &ApiStart,
         run_id: Uuid,
         ctx: &TurnContext,
+        api_key: Option<(Uuid, String)>,
     ) -> anyhow::Result<ApiStartOutcome> {
         let deps = &*self.deps;
         use ApiStartOutcome::Refused;
@@ -508,6 +513,7 @@ impl TurnAgentLauncher {
             approval_reachable: start.approvals,
             run_depth: 0,
             parent_run_id: None,
+            api_key,
             id: Some(run_id),
             profile: adm.profile.name.clone(),
             mode: "background".to_string(),

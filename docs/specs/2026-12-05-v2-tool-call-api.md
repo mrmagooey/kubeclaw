@@ -71,7 +71,7 @@ user and `via` `api`, never the key. A user with several keys (or several client
 |---|---|
 | K1 | `agent_run.api_key_id UUID` and `api_key_name TEXT` (migration 0101): the key that started an API run or a direct tool call, both set or both NULL. NULL for a session start and for every non-API run. |
 | K2 | The name is a **snapshot** taken at the start and there is no foreign key: the attribution outlives a revoked key and a deleted user's keys. The key itself is never stored or shown. |
-| K3 | Written by the start, under the principal's start lock, right after the run row (`turn::agent::api::record_api_key`). Best effort: a failed write is logged and the run goes on unattributed (it is governed the same either way). |
+| K3 | Written by the run insert itself (`NewRun::api_key`, resolved by `turn::agent::api::resolve_api_key` before anything is created). Never best effort: a key that cannot be read refuses the start (500) and creates nothing, because C3 reads a NULL `api_key_id` as "no key scope". |
 | K4 | Shown as `api_key: {id, name} | null` on the run object (`/v1/agent-runs`), the tool-call object (`/v1/tool-calls`), their list items and the operator's `GET /admin/agent-runs`. |
 | K5 | Shown on the approval of a parked run or call as `agent_run.api_key` (absent when there is none), from the approval's join of its run: on `/v1/approvals`, `/v1/approvals/:id` and the operator's approval views. |
 | K6 | Audit rows are unchanged (`via` stays `api`): they carry `agent_run_id`, which leads to the run and its key. |

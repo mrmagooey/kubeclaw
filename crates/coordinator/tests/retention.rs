@@ -130,6 +130,7 @@ async fn run(w: &World, status: &str, created_days: i32) -> Uuid {
         approval_reachable: false,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),

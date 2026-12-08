@@ -325,6 +325,7 @@ fn new_run(w: &World, parent: Option<Uuid>) -> NewRun {
         approval_reachable: false,
         run_depth: 0,
         parent_run_id: parent,
+        api_key: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),

@@ -803,6 +803,7 @@ async fn abandon_reports_whether_it_closed_the_row() {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![],
             id: None,
             profile: "general".into(),
