@@ -284,6 +284,7 @@ async fn begin(n: &N, kind: TurnKind) -> (Running, String) {
 fn token(n: &N, turn: &str, via: &str, ttl_secs: u64) -> String {
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: n.w.alice.0.to_string(),
         via: via.into(),
         mode: DelegationMode::Turn,
@@ -855,6 +856,7 @@ async fn agent_run_nested_call_is_still_refused() {
     .unwrap();
     let claims = DelegationClaims {
         agent_run: Some(run_id.to_string()),
+        guard_hops: None,
         sub: n.w.alice.0.to_string(),
         via: "capability:outer".into(),
         mode: DelegationMode::Turn,
@@ -895,6 +897,7 @@ async fn task_and_service_mode_still_refused() {
     .await;
     let service = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.0.to_string(),
         via: "capability:outer".into(),
         mode: DelegationMode::Service,

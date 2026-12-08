@@ -86,6 +86,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: user.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Turn,
@@ -98,6 +99,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     });
     let service_token = mint(&DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Service,

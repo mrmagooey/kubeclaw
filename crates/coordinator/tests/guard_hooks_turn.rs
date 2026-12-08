@@ -1337,8 +1337,10 @@ async fn an_all_guard_with_uses_gets_a_service_delegation_never_the_users_while_
     assert_ne!(a.sub, w.alice.0.to_string(), "never the user");
     assert_eq!((a.via.as_str(), a.depth, a.epoch), ("capability:ga", 1, Some(0)));
     assert!(a.turn_id.is_none() && a.channel_instance.is_none() && a.conversation_ref.is_none() && a.task_id.is_none());
+    assert_eq!(a.guard_hops, Some(1), "the model's call has no token: judged hops 0, so the hook delegation carries 1");
     let b = delegation("gb");
     assert_eq!((b.mode, b.sub.as_str(), b.via.as_str()), (DelegationMode::Turn, w.alice.0.to_string().as_str(), "capability:gb"), "positive control: a granted guard still gets the user's turn delegation");
+    assert_eq!(b.guard_hops, Some(1), "the granted turn delegation carries it too");
 }
 
 /// Spec 8.1/8.2 (delegation per hook: pre, result, call; the reply case is 1d): an UNGRANTED principal, an `all` guard.

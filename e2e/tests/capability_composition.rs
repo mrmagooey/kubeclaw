@@ -1597,6 +1597,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
                 epoch: Some(epoch),
                 task_id: None,
                 agent_run: None,
+                guard_hops: None,
             },
             Duration::from_secs(120),
         )
@@ -3131,6 +3132,7 @@ fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> 
                 epoch: Some(epoch),
                 task_id: None,
                 agent_run: None,
+                guard_hops: None,
             },
             Duration::from_secs(300),
         )

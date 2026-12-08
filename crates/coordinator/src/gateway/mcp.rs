@@ -93,6 +93,7 @@ fn mint_child(
     callee: &str,
     child_depth: u8,
     parent_token: &str,
+    guard_hops: Option<u8>,
 ) -> anyhow::Result<String> {
     let exp = token_exp(parent_token)
         .and_then(|e| u64::try_from(e).ok())
@@ -103,6 +104,7 @@ fn mint_child(
     state.keyring.mint_delegation(
         &DelegationClaims {
             agent_run: claims.agent_run.clone(),
+            guard_hops,
             sub: claims.sub.clone(),
             via: format!("capability:{callee}"),
             mode: claims.mode,
@@ -570,12 +572,12 @@ async fn run_mcp_guards(
     let child_depth = claims.depth.checked_add(1);
     // A granted guard gets a child of the caller's delegation (same user and context, `via` the guard, depth + 1); a depth overflow or a
     // mint error is that row's failure (`skip_row`).
-    let granted = |row: &CapabilityRow| -> anyhow::Result<Option<String>> {
+    let granted = |row: &CapabilityRow, hops: u8| -> anyhow::Result<Option<String>> {
         if row.uses.is_empty() {
             return Ok(None);
         }
         let depth = child_depth.ok_or_else(|| anyhow::anyhow!("delegation depth overflow"))?;
-        mint_child(state, claims, &row.name, depth, &parent).map(Some)
+        mint_child(state, claims, &row.name, depth, &parent, Some(hops)).map(Some)
     };
     let env = GuardEnv {
         pool: &state.pool,
@@ -588,7 +590,8 @@ async fn run_mcp_guards(
     };
     let subject = GuardSubject {
         principal,
-        channel_instance: claims.channel_instance.as_deref().unwrap_or(""),
+        channel_instance: claims.channel_instance.as_deref(),
+        judged_hops: claims.guard_hops.unwrap_or(0),
         conversation_ref: claims.conversation_ref.as_deref().unwrap_or(""),
         audit_id,
         audit_via,
@@ -1152,7 +1155,7 @@ async fn callee_credentials(
     }
     let child_depth = claims.depth.checked_add(1).ok_or(Reason::DepthExceeded)?;
     let parent = extract_token(headers).unwrap_or_default();
-    match mint_child(state, claims, y, child_depth, &parent) {
+    match mint_child(state, claims, y, child_depth, &parent, claims.guard_hops) {
         Ok(t) => Ok((identity, Some(t))),
         Err(e) => {
             // The turn loop's per-call posture: a result the caller can recover from.
@@ -1367,6 +1370,7 @@ mod tests {
     fn parent_claims() -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: uuid::Uuid::new_v4().to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -1443,6 +1447,7 @@ mod tests {
     fn turn_claims(p: uuid::Uuid, channel: Option<&str>) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: p.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Turn,
@@ -1463,7 +1468,7 @@ mod tests {
             .keyring
             .mint_delegation(&c, Duration::from_secs(90))
             .unwrap();
-        let child = mint_child(&st, &c, "b", 2, &parent).unwrap();
+        let child = mint_child(&st, &c, "b", 2, &parent, c.guard_hops).unwrap();
         assert_eq!(token_exp(&child), token_exp(&parent), "exp is identical");
         let v = st.keyring.verify_delegation(&child).unwrap();
         assert_eq!(
@@ -1471,16 +1476,17 @@ mod tests {
             ("capability:b", 2, c.sub.clone())
         );
         // Negative controls: unusable / already-expired parents mint nothing.
-        assert!(mint_child(&st, &c, "b", 2, "garbage").is_err());
+        assert!(mint_child(&st, &c, "b", 2, "garbage", None).is_err());
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let past = format!("h.{}.s", URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#));
-        assert!(mint_child(&st, &c, "b", 2, &past).is_err());
+        assert!(mint_child(&st, &c, "b", 2, &past, None).is_err());
     }
 
     #[test]
     fn gateway_guard_ids_name_the_audit_row_and_the_callers_own_guard() {
         let turn = DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "s".into(),
             via: "capability:summarise".into(),
             mode: DelegationMode::Turn,

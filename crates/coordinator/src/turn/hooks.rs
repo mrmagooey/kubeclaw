@@ -12,7 +12,7 @@
 //! empty audio message is worse than an error" -- and `on_turn_post` is additive, so a broken one fails open (`row_policy`).
 
 use super::rich::is_format_char;
-use super::tools::{authorize_capability, authorize_capability_in_run};
+use super::tools::{authorize_capability, authorize_capability_for_subject};
 use super::{TurnContext, TurnDeps, TurnKind};
 use crate::blob::{attachment_kind, AttachmentKind};
 use crate::capability::health::Source;
@@ -1213,7 +1213,12 @@ impl<'a> GuardEnv<'a> {
 pub(crate) struct GuardSubject<'a> {
     /// The GUARDED principal: scope is decided for it, its identity token is minted, its audit rows are written.
     pub principal: kubeclaw_store::PrincipalId,
-    pub channel_instance: &'a str,
+    /// The guarded call's channel instance; `None` for a service-mode call (no channel): its identity tokens use
+    /// `ClaimsContext::Service` and a `granted` scope check authorizes with no channel. Never `Some("")`.
+    pub channel_instance: Option<&'a str>,
+    /// How many guard hops deep the JUDGED call already is: 0 on the turn path (the model's call has no token), the
+    /// delegation's `guard_hops` on `/mcp`. Every hook delegation carries this + 1.
+    pub judged_hops: u8,
     pub conversation_ref: &'a str,
     /// `authz_audit.turn_id`: the turn id, or `task:<task_id>` on `/mcp` under a task delegation.
     pub audit_id: String,
@@ -1227,10 +1232,18 @@ pub(crate) struct GuardSubject<'a> {
     /// A capability whose hook rows are skipped (the caller's own guard on `/mcp`); `None` on the turn path.
     pub skip_capability: Option<&'a str>,
     /// The delegation of a `granted` row (turn path: `turn_delegation`; `/mcp`: the child user-mode delegation).
+    /// The `u8` is the `guard_hops` the delegation must carry (judged hops + 1).
     pub granted_delegation:
-        &'a (dyn Fn(&kubeclaw_store::capability::CapabilityRow) -> anyhow::Result<Option<String>> + Sync),
+        &'a (dyn Fn(&kubeclaw_store::capability::CapabilityRow, u8) -> anyhow::Result<Option<String>> + Sync),
     /// Turn-only parts (`on_turn_pre` user credentials read the deps and the context): `None` on `/mcp`.
     pub turn: Option<(&'a TurnDeps, &'a TurnContext)>,
+}
+
+impl GuardSubject<'_> {
+    /// The `guard_hops` every hook delegation of this phase carries: the judged call's hops + 1.
+    fn hook_hops(&self) -> u8 {
+        self.judged_hops.saturating_add(1)
+    }
 }
 
 /// A guard denied the turn's input (`on_turn_pre`). `message` is the sanitised third-party text (or [`MESSAGE_DECLINED`]); it is
@@ -1991,20 +2004,22 @@ async fn run_phase(
     let Some(env) = GuardEnv::from_turn(deps) else {
         return Ok(Vec::new());
     };
-    let granted = |row: &kubeclaw_store::capability::CapabilityRow| {
+    let granted = |row: &kubeclaw_store::capability::CapabilityRow, hops: u8| {
         super::delegation::turn_delegation(
             env.keyring,
             ctx,
             deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
             format!("capability:{}", row.name),
             &row.uses,
+            Some(hops),
             crate::capability::delegation_ttl(),
         )
     };
     let (audit_id, audit_via) = turn_audit_keys(ctx);
     let subject = GuardSubject {
         principal: ctx.principal,
-        channel_instance: &ctx.channel_instance,
+        channel_instance: Some(&ctx.channel_instance),
+        judged_hops: 0,
         conversation_ref: &ctx.conversation_ref,
         audit_id,
         audit_via,
@@ -2135,11 +2150,11 @@ async fn run_phase_in(
                     authz
                         .decide(
                             &row.name,
-                            authorize_capability_in_run(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run),
+                            authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run),
                         )
                         .await
                 }
-                _ => authorize_capability_in_run(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run).await,
+                _ => authorize_capability_for_subject(env.policy, subject.principal, subject.channel_instance, &row.name, subject.agent_run).await,
             }
         })
         .await?;
@@ -2196,7 +2211,7 @@ async fn run_phase_in(
                 pool: env.pool,
                 keyring,
                 principal: subject.principal,
-                context: crate::principal_claims::ClaimsContext::Channel(subject.channel_instance),
+                context: subject.channel_instance.map_or(crate::principal_claims::ClaimsContext::Service, crate::principal_claims::ClaimsContext::Channel),
                 conversation_ref: subject.conversation_ref,
                 audience: &row.name,
                 decl: row.identity_claims.as_ref(),
@@ -2222,9 +2237,9 @@ async fn run_phase_in(
         // An `all` guard never acts as the user it guards (D5): a service delegation as `svc:<capability>`, or none without `uses`.
         // A missing or disabled principal or a mint error is this row's problem (`skip_row`, the row's own `on_error`).
         let delegation = if is_all {
-            super::delegation::service_delegation(env.pool, keyring, &row.name, &row.uses).await
+            super::delegation::service_delegation(env.pool, keyring, &row.name, &row.uses, Some(subject.hook_hops())).await
         } else {
-            (subject.granted_delegation)(&row)
+            (subject.granted_delegation)(&row, subject.hook_hops())
         };
         let delegation = match delegation {
             Ok(d) => d,
@@ -5253,5 +5268,108 @@ mod all_lists_hookkind {
     fn all_lists_every_variant_once_in_order() {
         let indexes: Vec<usize> = HookKind::ALL.iter().map(|v| index(*v)).collect();
         assert_eq!(indexes, (0..6).collect::<Vec<_>>());
+    }
+
+    /// A real database with a service principal `svc:<name>` per entry, plus guards that declare `on_tool_call`: `(name, scope)`.
+    async fn chanless_world(
+        guards: &[(&str, &str)],
+    ) -> (sqlx::PgPool, impl Sized, Vec<kubeclaw_store::PrincipalId>) {
+        let (pool, g) = kubeclaw_test_support::fresh_db().await;
+        kubeclaw_test_support::fixtures::insert_channel(&pool, "chan", "oidc_jwt").await;
+        let mut ids = Vec::new();
+        for who in ["caller", "other"] {
+            let id: uuid::Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, kind) VALUES ($1, 'service') RETURNING id"#)
+                .bind(format!("svc:{who}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            ids.push(kubeclaw_store::PrincipalId(id));
+        }
+        for (name, scope) in guards {
+            sqlx::query(
+                "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, hook_config) \
+                 VALUES ($1, $2, $3, '{}', ARRAY['kubeclaw.on_tool_call'], '{}', $4)",
+            )
+            .bind(name)
+            .bind(format!("registry.example/{name}@sha256:{}", "0".repeat(64)))
+            .bind(format!("http://{name}:8080/mcp"))
+            .bind(serde_json::json!({ "kubeclaw.on_tool_call": {"scope": scope} }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        (pool, g, ids)
+    }
+
+    /// One `on_tool_call` guard phase over `guards` for `principal` with the given `channel`; returns the fake capability's call log.
+    async fn run_chanless(
+        pool: &sqlx::PgPool,
+        ring: &kubeclaw_broker::KeyRing,
+        principal: kubeclaw_store::PrincipalId,
+        channel: Option<&str>,
+    ) -> crate::capability::FakeCapability {
+        let fake = crate::capability::FakeCapability::new(Vec::new(), Default::default());
+        let policy = kubeclaw_policy::SqlPolicyEngine::new(pool.clone());
+        let health = crate::capability::health::CapabilityHealth::new(pool.clone());
+        let env = GuardEnv {
+            pool,
+            policy: &policy,
+            keyring: ring,
+            capabilities: &fake,
+            health: &health,
+            token_ttl: std::time::Duration::from_secs(30),
+            identity_token_max_bytes: 4096,
+        };
+        let no_delegation = |_: &kubeclaw_store::capability::CapabilityRow, _: u8| Ok(None);
+        let subject = GuardSubject {
+            principal,
+            channel_instance: channel,
+            judged_hops: 0,
+            conversation_ref: "",
+            audit_id: "service:caller".into(),
+            audit_via: "gateway:capability:caller".into(),
+            call_turn_id: None,
+            agent_run: None,
+            skip_capability: None,
+            granted_delegation: &no_delegation,
+            turn: None,
+        };
+        let args = serde_json::json!({});
+        run_gateway_tool_call_hooks(&env, &subject, "echo__echo", "echo", "echo", &args).await.unwrap();
+        fake
+    }
+
+    #[tokio::test]
+    async fn a_channel_less_subject_mints_service_identity_tokens() {
+        let (pool, _g, ids) = chanless_world(&[("ga", "all")]).await;
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let claims_of = |fake: &crate::capability::FakeCapability| {
+            let calls = fake.calls();
+            assert_eq!(calls.len(), 1, "the guard was dialled once: {calls:?}");
+            ring.verifying_only().verify_identity(&calls[0].1, "ga").expect("identity token verifies")
+        };
+        let service = claims_of(&run_chanless(&pool, &ring, ids[0], None).await);
+        assert_eq!((service.channel_instance.as_str(), service.channel_verified), ("", None), "service identity: no channel, no channel_verified");
+        // positive control: the same guard for a channel subject carries the channel
+        let channel = claims_of(&run_chanless(&pool, &ring, ids[0], Some("chan")).await);
+        assert_eq!(channel.channel_instance, "chan");
+        assert!(channel.channel_verified.is_some());
+    }
+
+    #[tokio::test]
+    async fn granted_scope_for_a_channel_less_subject_authorizes_without_a_channel() {
+        let (pool, _g, ids) = chanless_world(&[("gb", "granted")]).await;
+        let ring = kubeclaw_broker::KeyRing::generate("k1");
+        let role = uuid::Uuid::new_v4();
+        sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'svc-guard')").bind(role).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', 'capability:gb')").bind(role).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)")
+            .bind(role)
+            .bind(ids[0].0.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(run_chanless(&pool, &ring, ids[0], None).await.calls().len(), 1, "the granted principal's guard is dialled with no channel");
+        assert_eq!(run_chanless(&pool, &ring, ids[1], None).await.calls().len(), 0, "a principal without the grant is not guarded");
     }
 }

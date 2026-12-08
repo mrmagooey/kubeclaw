@@ -513,12 +513,26 @@ async fn authorize_resource_via(
     agent_run: Option<uuid::Uuid>,
     via: Option<&str>,
 ) -> anyhow::Result<bool> {
+    authorize_resource_chan(policy, principal, Some(channel_instance), resource, rationale, agent_run, via).await
+}
+
+/// The one authorization call. `channel: None` is a subject with no channel (a service-mode guarded call): the request carries
+/// `channel: None`, so no channel ceiling applies, and never an empty channel id.
+async fn authorize_resource_chan(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: Option<&str>,
+    resource: String,
+    rationale: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
-            channel: Some(ChannelInstanceId(channel_instance.to_string())),
+            channel: channel_instance.map(|c| ChannelInstanceId(c.to_string())),
             via: via.map(str::to_string),
             rationale: rationale.map(str::to_string),
             // Lineage only (Q20): the run an inner call belongs to, `None` outside a subagent run.
@@ -557,6 +571,18 @@ pub async fn authorize_capability_in_run(
         agent_run,
     )
     .await
+}
+
+/// `authorize_capability_in_run` for a guard subject that may have no channel (`None`: a service-mode call). With `None` the request
+/// carries `channel: None, via: None`; with a channel it is exactly `authorize_capability_in_run`.
+pub async fn authorize_capability_for_subject(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: Option<&str>,
+    capability: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
+    authorize_resource_chan(policy, principal, channel_instance, format!("capability:{capability}"), None, agent_run, None).await
 }
 
 /// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's

@@ -182,6 +182,7 @@ impl W {
     fn claims(&self, via: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: self.principal.0.to_string(),
             via: via.into(),
             mode: DelegationMode::Turn,
@@ -300,6 +301,7 @@ async fn only_turn_capability_tokens_start_runs() {
     let svc = seed_service_principal(&w.pool, "echo").await;
     let service = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.0.to_string(),
         via: VIA.into(),
         mode: DelegationMode::Service,
@@ -314,6 +316,7 @@ async fn only_turn_capability_tokens_start_runs() {
     let task = common::create_task_row(&w.pool, w.principal, CHAN, CONV, "echo", "ext-1", None).await;
     let task_claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: w.principal.0.to_string(),
         via: VIA.into(),
         mode: DelegationMode::Task,

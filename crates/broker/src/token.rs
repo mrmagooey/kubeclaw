@@ -294,6 +294,9 @@ struct DelegationTokenClaims {
     /// The subagent run the token's holder runs inside (Turn mode only). Absent on tokens minted before the claim existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_run: Option<String>,
+    /// Guard-chain hops (service-mode guards): absent on tokens minted before the claim existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_hops: Option<u8>,
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
@@ -313,6 +316,9 @@ pub struct DelegationClaims {
     pub task_id: Option<String>,
     /// The subagent run id (a UUID) when the token was minted for a capability call made inside a run; Turn mode only.
     pub agent_run: Option<String>,
+    /// How many guard hops deep the holder runs: set on a guard's hook delegation (judged call's hops + 1) and copied
+    /// unchanged by `mint_child`, so a guard's callees inherit the chain. `None` outside guard chains.
+    pub guard_hops: Option<u8>,
 }
 
 fn nonempty(v: &Option<String>) -> bool {
@@ -702,6 +708,7 @@ impl KeyRing {
             conversation_ref: c.conversation_ref.clone(),
             task_id: c.task_id.clone(),
             agent_run: c.agent_run.clone(),
+            guard_hops: c.guard_hops,
             depth: c.depth,
             epoch: c.epoch,
             exp,
@@ -744,6 +751,7 @@ impl KeyRing {
             epoch: w.epoch,
             task_id: w.task_id,
             agent_run: w.agent_run,
+            guard_hops: w.guard_hops,
         };
         check_delegation_shape(&claims)?;
         Ok((claims, w.exp))
@@ -1322,6 +1330,7 @@ mod tests {
     fn turn_claims(via: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: via.to_string(),
             mode: DelegationMode::Turn,
@@ -1337,6 +1346,7 @@ mod tests {
     fn service_claims() -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "22222222-2222-2222-2222-222222222222".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Service,
@@ -1508,6 +1518,40 @@ mod tests {
         let tid = Some("44444444-4444-4444-4444-444444444444");
         assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, None)).is_ok(), "positive control");
         assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, Some(RUN))).is_err());
+    }
+
+    fn payload_of(token: &str) -> serde_json::Value {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guard_hops_round_trips_and_is_omitted_when_none() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        for base in [turn_claims("capability:g"), service_claims()] {
+            let with = DelegationClaims { guard_hops: Some(2), ..base.clone() };
+            let t = ring.mint_delegation(&with, ttl).unwrap();
+            assert_eq!(payload_of(&t)["guard_hops"], 2);
+            assert_eq!(ring.verify_delegation(&t).unwrap(), with, "guard_hops round-trips in {:?} mode", base.mode);
+            let t = ring.mint_delegation(&base, ttl).unwrap();
+            assert!(payload_of(&t).get("guard_hops").is_none(), "None is omitted from the wire");
+            assert_eq!(ring.verify_delegation(&t).unwrap().guard_hops, None);
+        }
+    }
+
+    #[test]
+    fn a_token_without_guard_hops_verifies_unchanged() {
+        let ring = KeyRing::generate("k1");
+        let old = ring.mint_delegation(&turn_claims("capability:g"), Duration::from_secs(60)).unwrap();
+        let claims = ring.verify_delegation(&old).unwrap();
+        assert_eq!(claims, turn_claims("capability:g"));
+        // Re-minted from the verified claims: the same claim set, still no `guard_hops` key.
+        let again = ring.mint_delegation(&claims, Duration::from_secs(60)).unwrap();
+        let (mut a, mut b) = (payload_of(&old), payload_of(&again));
+        a.as_object_mut().unwrap().remove("exp");
+        b.as_object_mut().unwrap().remove("exp");
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -2021,6 +2065,7 @@ mod tests {
     fn task_claims() -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Task,
@@ -2240,6 +2285,7 @@ mod tests {
             .mint_delegation(
                 &DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,
@@ -3008,6 +3054,7 @@ mod tests {
             .mint_delegation(
                 &DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,

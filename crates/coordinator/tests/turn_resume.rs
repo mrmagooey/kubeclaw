@@ -1328,6 +1328,7 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
             .mint_delegation(
                 &kubeclaw_broker::DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: w.alice.0.to_string(),
                     via: "capability:echo".into(),
                     mode: kubeclaw_broker::DelegationMode::Turn,

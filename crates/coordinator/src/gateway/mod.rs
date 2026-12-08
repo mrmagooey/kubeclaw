@@ -2026,6 +2026,7 @@ mod pipeline_unit_tests {
         .unwrap();
         let claims = DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: user.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -2077,6 +2078,7 @@ mod task_admission_tests {
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.0.to_string(),
             via: via.into(),
             mode: DelegationMode::Task,
@@ -2155,7 +2157,7 @@ mod task_admission_tests {
             .await
             .unwrap();
         let uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
-        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().expect("a token");
+        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().expect("a token");
         let claims = ring.verify_delegation(&tok).unwrap();
         let (principal, channel) = admit_session(&state, &claims, "llm", false).await.expect("admitted while svc:g is active");
         assert_eq!((principal.0, channel), (id, None));
@@ -2164,7 +2166,7 @@ mod task_admission_tests {
             matches!(admit_session(&state, &claims, "llm", false).await, Err(Reason::TokenRevoked)),
             "the outstanding delegation is revoked by the rotation"
         );
-        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().unwrap()).unwrap();
+        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().unwrap()).unwrap();
         assert!(admit_session(&state, &fresh, "llm", false).await.is_ok(), "control: a delegation minted after the rotation is admitted");
     }
 }

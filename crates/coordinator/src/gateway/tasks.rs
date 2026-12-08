@@ -502,6 +502,7 @@ async fn delegation_run(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: live.principal.0.to_string(),
                 via: format!("capability:{}", live.capability),
                 mode: DelegationMode::Task,

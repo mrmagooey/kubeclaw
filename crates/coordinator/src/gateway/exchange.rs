@@ -1038,8 +1038,7 @@ async fn run(
     let effective =
         credential_set(state, principal, &capability, &manifest_credentials, &via).await?;
     let granted = effective.creds.len() + effective.services.len();
-    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken
-    // HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
+    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
     let Some(window) = exchange_window(SystemTime::now(), claim.exp) else {
         record_unverified(state, Some(principal), &resource, "precheck_expired").await;
         return Err(Reason::InvalidWorkloadToken);
@@ -1049,6 +1048,7 @@ async fn run(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: principal.to_string(),
                 via: format!("capability:{capability}"),
                 mode: DelegationMode::Service,

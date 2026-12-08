@@ -111,6 +111,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     match mode {
         DelegationMode::Service => DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -123,6 +124,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
         },
         _ => DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -434,6 +436,74 @@ async fn guards_get_a_child_user_delegation_when_granted_and_a_service_delegatio
     assert_eq!((guard_dials(&w2, "ga"), callee_dials(&w2)), (0, 0));
 }
 
+/// A turn-mode delegation carrying `guard_hops`, the shape a guard's own hook call arrives with.
+fn hops_token(w: &W, hops: Option<u8>, via: &str) -> String {
+    let mut c = claims(w.user, DelegationMode::Turn);
+    c.via = via.into();
+    c.guard_hops = hops;
+    w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+}
+
+/// The delegation `who` received for its `on_tool_call` call, verified.
+fn hook_delegation(w: &W, who: &str) -> DelegationClaims {
+    let d = w
+        .fake
+        .calls_with_delegation()
+        .into_iter()
+        .rev()
+        .find(|((e, _, t), _)| e == &ep(who) && t == CALL)
+        .and_then(|(_, d)| d)
+        .unwrap_or_else(|| panic!("{who} got no delegation"));
+    w.ring.verify_delegation(&d).unwrap()
+}
+
+#[tokio::test]
+async fn hook_delegations_carry_judged_hops_plus_one() {
+    let uses = json!({"llm": true});
+    let fake = answer(answer(base(), "gb", None), "ga", None);
+    let w = world(
+        &[
+            GuardDef { uses: uses.clone(), ..gd("gb", json!({}), true) },
+            GuardDef { uses: uses.clone(), ..gd("ga", json!({"scope": "all"}), false) },
+        ],
+        fake,
+        true,
+    )
+    .await;
+    common::seed_service_principal(&w.pool, "ga").await;
+    // The judged call holds no hops: both guards' delegations carry 1.
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((hook_delegation(&w, "ga").guard_hops, hook_delegation(&w, "gb").guard_hops), (Some(1), Some(1)), "all and granted");
+    // The judged call is itself hop 1: both get 2.
+    let (_, v) = call(&w, &hops_token(&w, Some(1), "capability:summarise"), "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((hook_delegation(&w, "ga").guard_hops, hook_delegation(&w, "gb").guard_hops), (Some(2), Some(2)), "all and granted");
+}
+
+#[tokio::test]
+async fn mint_child_copies_guard_hops() {
+    let w = world(&[], base(), true).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"llm": true})).execute(&w.pool).await.unwrap();
+    let hops = |w: &W| -> Vec<Option<u8>> {
+        w.fake
+            .delegations()
+            .into_iter()
+            .flatten()
+            .map(|t| w.ring.verify_delegation(&t).unwrap())
+            .filter(|c| c.via == "capability:echo")
+            .map(|c| c.guard_hops)
+            .collect()
+    };
+    let (_, v) = call(&w, &hops_token(&w, Some(2), "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(hops(&w), vec![Some(2)], "the child carries the parent's hops");
+    // Twin: a parent without the claim yields a child without it.
+    let (_, v) = call(&w, &hops_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(hops(&w), vec![Some(2), None]);
+}
+
 #[tokio::test]
 async fn a_refused_mcp_call_is_never_shown_to_a_guard() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), false).await;
@@ -552,6 +622,7 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -642,6 +713,7 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -709,6 +781,7 @@ async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -756,6 +829,7 @@ async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id()
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,

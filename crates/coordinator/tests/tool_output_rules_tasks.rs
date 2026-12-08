@@ -166,6 +166,7 @@ async fn gw_world(rules: Option<Arc<OutputRules>>) -> Gw {
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: svc.to_string(),
                 via: "capability:echo".to_string(),
                 mode: DelegationMode::Service,
