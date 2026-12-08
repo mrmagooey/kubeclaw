@@ -686,7 +686,7 @@ async fn tools_call_steps(
     let started = std::time::Instant::now();
     // Step 1: body, auth, pool (done by `run`); step 2: the session, depth and mode (the callee's token will be depth + 1).
     let (principal, channel) = admit_session(state, claims, "mcp:tools/call", true).await?;
-    service_hops_gate(state, claims, principal).await?;
+    guard_hops_gate(state, claims, principal).await?;
     // Step 3: declared `uses`, name resolution, the reserved-hook check, the manifest and `allow`.
     let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
@@ -696,12 +696,12 @@ async fn tools_call_steps(
     out
 }
 
-/// C8: a service-mode call from a capability that declares an `on_tool_call` guard must carry the `guard_hops` claim, which only a
-/// delegation minted for a guard's hook call has. Without it the call is the guard's OWN service token, which would reset the hop
-/// count and let a guard chain run unbounded: refused 403 `guard_hops_required`. Applies only when the switch is on and only to
-/// service mode (a task-mode call minted from the guard's service token is the documented residual).
-async fn service_hops_gate(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId) -> Result<(), Reason> {
-    if claims.mode != DelegationMode::Service || !state.service_guards || claims.guard_hops.is_some() {
+/// C8: a service-mode or task-mode call from a capability that declares an `on_tool_call` hook (any scope, granted guards included)
+/// must carry the `guard_hops` claim, which only a delegation minted for a guard's hook call (or derived from one) has. Without it the
+/// call is the guard's OWN service token (or a task delegation fetched with it), which would reset the hop count and let a guard chain
+/// run unbounded: refused 403 `guard_hops_required`. Turn mode is not gated; it needs a live user turn. Applies only with the switch on.
+async fn guard_hops_gate(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId) -> Result<(), Reason> {
+    if claims.mode == DelegationMode::Turn || !state.service_guards || claims.guard_hops.is_some() {
         return Ok(());
     }
     let run = run_of(claims);

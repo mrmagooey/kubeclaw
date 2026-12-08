@@ -1394,6 +1394,8 @@ pub fn router(state: Arc<GatewayState>) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn the_service_guard_switch_defaults_on_and_rejects_noise() {
         assert!(parse_service_guards(None).unwrap());
@@ -1401,8 +1403,6 @@ mod tests {
         assert!(!parse_service_guards(Some(" off ".into())).unwrap());
         assert!(parse_service_guards(Some("maybe".into())).is_err());
     }
-
-    use super::*;
 
     #[test]
     fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds_plus_two_listings() {

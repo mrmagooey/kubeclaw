@@ -129,7 +129,7 @@ impl Reason {
             Reason::GuardHopsRequired => (
                 S::FORBIDDEN,
                 "permission_error",
-                "guard_hops_required: a guard must call through the delegation it was handed, not its own service token",
+                "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
             ),
             _ => unreachable!("not a tool-gate reason"),
         }

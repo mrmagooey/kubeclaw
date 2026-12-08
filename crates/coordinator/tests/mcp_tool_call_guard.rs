@@ -532,10 +532,13 @@ async fn a_guard_calling_with_its_own_service_token_is_refused_guard_hops_requir
 async fn a_service_call_whose_via_is_not_a_capability_is_refused_not_audited_as_empty() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
     let mut c = claims(svc_id(&w).await, DelegationMode::Service);
-    c.via = "tool:summarise".into();
+    c.via = "tool:scan".into();
+    common::insert_tool(&w.pool, "scan").await;
+    sqlx::query("UPDATE tool_manifest SET uses = $1 WHERE name = 'scan'").bind(json!({"capabilities": ["echo"]})).execute(&w.pool).await.unwrap();
     let token = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
-    let (_, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
-    assert!(v["error"].is_object() || is_error(&v), "{v}");
+    let (status, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 401, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("invalid_token: "), "{v}");
     assert_eq!(guard_dials(&w, "ga"), 0);
     let empty: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE turn_id = ''").fetch_one(&w.pool).await.unwrap();
     assert_eq!(empty, 0);
@@ -856,6 +859,58 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         rows,
         vec![("guard:ga".to_string(), "call_denied".to_string(), Some(format!("task:{}", task.id.0)), Some("gateway:capability:echo".to_string()))]
     );
+}
+
+/// C8 fix round 1: a task-mode call from a capability that declares `on_tool_call` must carry `guard_hops` (a task delegation fetched with
+/// the guard's own service token has none); a hook-derived one (hops copied) passes, and a capability without the hook is unaffected.
+#[tokio::test]
+async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = common::task_world(&pool, json!({"capabilities": ["other"]}), true).await;
+    common::seed_capability(&pool, "other", &ep("other"), &[]).await;
+    common::grant_both(&pool, &t.principal, "chan-1", "capability:other").await;
+    let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("ping".to_string(), text("pong"))]),
+    ));
+    let ring = KeyRing::generate("k1");
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let token = |hops: Option<u8>| {
+        let c = DelegationClaims {
+            agent_run: None,
+            guard_hops: hops,
+            sub: t.principal.0.to_string(),
+            via: "capability:echo".into(),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            channel_instance: Some("chan-1".into()),
+            conversation_ref: Some("c1".into()),
+            depth: 1,
+            epoch: Some(0),
+            task_id: Some(task.id.0.to_string()),
+        };
+        ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    };
+    let go = |tok: String| async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .header("x-kubeclaw-delegation", tok)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "other__ping", "arguments": {}}}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    // control: echo declares no hook, so a hop-less task call is unaffected
+    let (st, v) = go(token(None)).await;
+    assert_eq!((st, is_error(&v)), (200, false), "{v}");
+    sqlx::query("UPDATE capability_manifest SET hooks = ARRAY['kubeclaw.on_tool_call'] WHERE name = 'echo'").execute(&pool).await.unwrap();
+    let (st, v) = go(token(None)).await;
+    assert_eq!(st, 403, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
+    let (st, v) = go(token(Some(1))).await;
+    assert_eq!((st, is_error(&v)), (200, false), "a hook-derived task delegation passes: {v}");
 }
 
 const ASK_REFUSAL: &str = "tool call refused: guard ga requires user approval, which a workload cannot give";
