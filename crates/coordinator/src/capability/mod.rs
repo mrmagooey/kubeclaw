@@ -145,6 +145,7 @@ pub mod fake;
 pub mod health;
 pub mod mcp;
 pub mod probe;
+pub mod structured;
 pub mod tool_policy;
 
 pub use fake::FakeCapability;
@@ -224,6 +225,12 @@ pub struct McpTool {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
+    /// The listing's `title`, verbatim. An untrusted display hint.
+    pub title: Option<String>,
+    /// The listing's `outputSchema`, verbatim.
+    pub output_schema: Option<serde_json::Value>,
+    /// The listing's `annotations`, verbatim. Untrusted hints: no approval or parallelism decision reads them.
+    pub annotations: Option<serde_json::Value>,
 }
 
 /// A tools listing plus whether it is the server's WHOLE listing. `complete` is `false` when a later page failed, the listing
@@ -245,6 +252,8 @@ pub struct ListReport {
 pub struct CallResult {
     pub content: serde_json::Value,
     pub is_error: bool,
+    /// The result's `structuredContent`, verbatim (validated against the tool's `outputSchema` by `structured::finish`).
+    pub structured_content: Option<serde_json::Value>,
 }
 
 /// A `tools/call` result plus the MCP `_meta` member it carried (G5b). `meta` is the whole `_meta` object,
@@ -784,7 +793,7 @@ mod tests {
         ) -> anyhow::Result<CallResult> {
             Ok(CallResult {
                 content: serde_json::json!([{"type": "text", "text": "plain"}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             })
         }
     }
@@ -901,7 +910,7 @@ mod ca_bundle_tests {
     async fn the_report_default_wraps_list_tools_for_a_fake_that_implements_only_that() {
         // A fake with only `list_tools` (and the mandatory `call_tool`) keeps working: Direct goes through `list_tools(endpoint)`.
         let fake = crate::capability::fake::FakeCapability::new(
-            vec![McpTool { name: "a".into(), description: "d".into(), input_schema: serde_json::json!({}) }],
+            vec![McpTool { name: "a".into(), description: "d".into(), input_schema: serde_json::json!({}), title: None, output_schema: None, annotations: None }],
             std::collections::HashMap::new(),
         );
         let r = fake.list_tools_report_at(&McpTarget::direct("http://cap/mcp"), "tok").await.unwrap();

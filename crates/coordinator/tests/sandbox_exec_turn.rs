@@ -214,7 +214,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) ->
     if let Some(meta) = opts.guard {
         common::seed_capability(&pool, "ga", GUARD_URL, &[CALL_HOOK]).await;
         grant_both(&pool, &alice, CHAN, "capability:ga").await;
-        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false }, Some(meta));
+        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, Some(meta));
     }
     let jobs = Arc::new(FakeJobRunner::new(canned));
     let sink = Arc::new(Sink::default());

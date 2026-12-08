@@ -3732,6 +3732,19 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "annotations": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": true,
+                      "properties": {},
+                      "required": [],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "description": {
                   "type": "string"
                 },
@@ -3764,6 +3777,16 @@
                     "dropped"
                   ],
                   "type": "string"
+                },
+                "title": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -3771,7 +3794,9 @@
                 "sha256",
                 "status",
                 "reason",
-                "description"
+                "description",
+                "title",
+                "annotations"
               ],
               "type": "object"
             },

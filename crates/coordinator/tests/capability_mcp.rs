@@ -2506,3 +2506,39 @@ async fn a_first_page_error_is_still_an_error_in_the_report() {
     let s = mock_with(200, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}"#).await;
     assert!(client().list_tools_report_at(&McpTarget::direct(&s.uri()), "tok").await.is_err());
 }
+
+#[tokio::test]
+async fn listing_keeps_title_output_schema_and_annotations() {
+    let server = wiremock::MockServer::start().await;
+    let result = serde_json::json!({"tools": [
+        {"name": "rich", "description": "d", "inputSchema": {"type": "object"}, "title": "Rich tool",
+         "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}},
+         "annotations": {"readOnlyHint": true, "x-vendor": [1, 2]}},
+        {"name": "plain", "description": "d", "inputSchema": {"type": "object"}, "outputSchema": null, "annotations": null},
+    ]});
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(SseResult(result))
+        .mount(&server)
+        .await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let tools = client.list_tools(&server.uri(), "tok").await.unwrap();
+    assert_eq!(tools[0].title.as_deref(), Some("Rich tool"));
+    assert_eq!(tools[0].output_schema, Some(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}})));
+    assert_eq!(tools[0].annotations, Some(serde_json::json!({"readOnlyHint": true, "x-vendor": [1, 2]})));
+    assert_eq!((tools[1].title.clone(), tools[1].output_schema.clone(), tools[1].annotations.clone()), (None, None, None));
+}
+
+#[tokio::test]
+async fn a_call_keeps_structured_content() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(SseResult(serde_json::json!({"content": [], "isError": false, "structuredContent": {"n": 3}})))
+        .mount(&server)
+        .await;
+    let client = HttpMcpClient::new(std::time::Duration::from_secs(5));
+    let out = client
+        .call_tool(&server.uri(), "tok", "t", serde_json::json!({}), None, &kubeclaw_coordinator::CallContext::default())
+        .await
+        .unwrap();
+    assert_eq!(out.structured_content, Some(serde_json::json!({"n": 3})));
+}

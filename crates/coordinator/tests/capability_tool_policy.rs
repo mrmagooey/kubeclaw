@@ -86,7 +86,7 @@ async fn a_damaged_stored_policy_offers_no_tool() {
 
 #[tokio::test]
 async fn hooks_are_hidden_with_or_without_a_policy() {
-    let hook = McpTool { name: "kubeclaw/on_turn_pre".into(), description: "h".into(), input_schema: json!({"type": "object"}) };
+    let hook = McpTool { name: "kubeclaw/on_turn_pre".into(), description: "h".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None };
     let (v, _) = listing(Some(json!({"allow": ["a"]})), vec![hook.clone(), tool("a")]).await;
     assert_eq!(names(&v), vec!["rag__a"]);
     let (v, _) = listing(None, vec![hook, tool("a")]).await;

@@ -233,13 +233,13 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
         vec![McpTool {
             name: "peek".into(),
             description: "d".into(),
-            input_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }],
         HashMap::from([(
             "peek".to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "peeked"}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         )]),
     );
@@ -256,7 +256,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
             REPLY,
             CallResult {
                 content: content.clone(),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
             meta.clone(),
         );
@@ -274,7 +274,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
             POST,
             CallResult {
                 content: json!([]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
             None,
         );

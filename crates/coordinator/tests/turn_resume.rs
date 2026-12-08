@@ -1087,12 +1087,16 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
             name: "peek".into(),
             description: "d".into(),
             input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }],
         HashMap::from([(
             "peek".to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "peeked"}]),
                 is_error: false,
+                structured_content: None,
             },
         )]),
     )
@@ -1102,6 +1106,7 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
         CallResult {
             content: json!([{"type": "text", "text": "a red square"}]),
             is_error: false,
+            structured_content: None,
         },
         Some(json!({"kubeclaw/retain": [{"index": 0, "text": "RETAINED-AFTER-RESUME"}]})),
     );

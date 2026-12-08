@@ -452,7 +452,7 @@ async fn admin_view_shows_the_guarded_preview_background() {
             FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
                 GUARD_URL,
                 RESULT_HOOK,
-                CallResult { content: json!([{"type": "text", "text": "REDACTED-REPORT"}]), is_error: false },
+                CallResult { content: json!([{"type": "text", "text": "REDACTED-REPORT"}]), is_error: false, structured_content: None },
                 Some(json!({"kubeclaw/verdict": "replace"})),
             )
         } else {
@@ -506,7 +506,7 @@ async fn background_inner_notice_is_delivered() {
     let router = Router::new(vec![calls(&[start_call("c1", "go")]), text_turn("started"), text_turn("noted")])
         .run("go", vec![first, text_turn("REPORT")]);
     let cap = FakeCapability::new(vec![], HashMap::new())
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
         .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
         .with_notice_only_for(&["r1"]);
     let jobs = FakeJobRunner::new(HashMap::from([("http_get".to_string(), job_ok("x"))]));
@@ -666,7 +666,7 @@ async fn deadline_times_out_a_background_run() {
 fn echo_cap() -> FakeCapability {
     FakeCapability::new(
         vec![tool("ping")],
-        HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false })]),
+        HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false, structured_content: None })]),
     )
 }
 
@@ -1194,7 +1194,7 @@ async fn file_world(run_script: Vec<Vec<StreamEvent>>, files: &[(usize, u8)], de
         seed_result_guard(&w).await;
         let cap = Arc::new(
             FakeCapability::new(vec![], HashMap::new())
-                .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, Some(json!({"kubeclaw/verdict": "deny"})))
+                .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "deny"})))
                 .with_verdict_only_for(&[follow_up_id.as_str()]),
         );
         let deps = Arc::get_mut(&mut w.deps).expect("no other holder of the deps before the run starts");

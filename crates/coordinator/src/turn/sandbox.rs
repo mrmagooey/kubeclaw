@@ -699,6 +699,8 @@ async fn offer_inner(
         input_schema: input_schema(&names),
         source: ToolSource::Sandbox(SandboxSnapshot { entries }),
         args_check: ToolArgsCheck::default(),
+        output_check: ToolArgsCheck::default(),
+        output_schema: None,
     }))
 }
 

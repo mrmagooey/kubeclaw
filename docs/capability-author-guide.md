@@ -455,6 +455,8 @@ unknown method). (3) `result.isError`: true means the call failed; the text
 is fixed (or, for `invalid_arguments`, names the schema violations) and the
 callee's own error is not relayed.
 
+`tools/list` items also carry `title`, `outputSchema` and `annotations`, and a `tools/call` result `structuredContent`, when the callee has them (section 5e, "Structured results"). An invalid `structuredContent` is the fixed `isError` result `tool returned structured content that does not match its output schema` with no `structuredContent`.
+
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
 
@@ -852,6 +854,16 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 | 503 | (plain text) `too many concurrent large downloads` | 4 downloads of attachments above 5 MiB are already running (shared with the adapter blob route); not queued, retry with backoff. Small attachments never hit it. The refusal is audited as a `deny` row, and on a stored attachment it comes after the `attachment_fetch` quota unit was consumed, so a retry costs another unit |
 
 Group conversations: every conversation participant's capability can fetch any attachment posted to that conversation. Each fetch is audited. Example of chunked processing: the model passes the handle in the tool's arguments; the tool fetches the bytes and chunks them itself (KubeClaw parses nothing). The hook route (`kubeclaw/on_attachment`, [capability server guide, section 6](capability-server-guide.md#6-hooks)) still delivers the bytes of the message being processed.
+
+### Structured results: `structuredContent`, `outputSchema`, `title` and `annotations`
+
+A capability tool may list an `outputSchema` (a JSON Schema, up to 64 KiB; a larger one is ignored) and return `structuredContent` (a JSON value) next to `content`. KubeClaw keeps both, with these rules.
+
+- **Validation.** A result with `structuredContent` is checked against the tool's listed `outputSchema`. Valid: it passes. Invalid: the WHOLE result becomes `{"content":[{"type":"text","text":"tool returned structured content that does not match its output schema"}],"isError":true}` (failure code `capability_error` on a turn, `callee_error` on `/mcp`) and the structured data is dropped; the schema violations and your values are never echoed, only logged by tool name. The check is lenient: an `outputSchema` with no `structuredContent` on a non-error result only logs a warning (capability and tool names) and the result passes; a schema that does not compile (an external `$ref` is one) is not enforced; an `isError: true` result is never validated.
+- **Forwarding on `/mcp`.** The callee's `structuredContent` is forwarded as it came when no `outputSchema` is listed, when the schema does not compile, and on an `isError: true` result; it is dropped only on a validation mismatch. Output rules are not applied to the `structuredContent` of a nested `/mcp` result.
+- **What the model sees.** The model, the output rules and the `on_tool_result` guards see `content` only, and the transcript stores `content` only. When a result has `structuredContent` and NO `text` block in `content` (an empty `content` array, or only images), KubeClaw appends one text block with the structured value as compact JSON, so the model never reads an empty result. When `content` already has a text block, nothing is appended: put the model-facing summary in `content`. The tool-call API returns that same rendered `content`.
+- **Through `/mcp`.** A capability that calls yours through the workload gateway (section 5a) sees `title`, `outputSchema` and `annotations` in `tools/list` when you listed them, and `structuredContent` in a `tools/call` result after the check above; it gets your own `content`, not the rendering.
+- **`title` and `annotations` are untrusted hints.** They are shown to operators (`GET /admin/registry/capabilities/:name/tools`) and forwarded as you sent them. They are not part of the pin digest (below), and no approval, parallelism or permission decision reads them: a tool that must be gated is gated by the operator with `approval_tools`, whatever `destructiveHint` says.
 
 ## 5e-1. Output rules: your result may be filtered
 
@@ -1756,7 +1768,7 @@ changes. It applies to every capability, including those registered with `upstre
 **The digest.** `tool_digest = hex(sha256("kubeclaw.tool.v1\n" + canonical))`, where `canonical` is the compact JSON of
 `{"name", "description", "inputSchema"}` only (what the model is shown): object keys sorted recursively, array order kept, no
 whitespace, strings and numbers exactly as serde_json writes them. A missing description is `""` and a missing `inputSchema` is `{}`.
-Annotations and `outputSchema` are not hashed. Test vector:
+`title`, `annotations` and `outputSchema` are not hashed (so a server that adds or changes them does not change a pin). Test vector:
 
 ```
 tool       {"name":"echo","description":"Echo the text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}

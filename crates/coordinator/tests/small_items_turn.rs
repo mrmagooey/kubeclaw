@@ -82,7 +82,7 @@ pub fn ep(name: &str) -> String {
     format!("http://{name}.test/mcp")
 }
 pub fn ok(content: Value) -> CallResult {
-    CallResult { content, is_error: false }
+    CallResult { content, is_error: false, structured_content: None }
 }
 pub fn text(t: &str) -> Value {
     json!([{"type": "text", "text": t}])
@@ -91,7 +91,7 @@ pub fn say_text(t: &str) -> Vec<StreamEvent> {
     vec![StreamEvent::TextDelta(t.into()), StreamEvent::End { stop_reason: "end_turn".into() }]
 }
 pub fn peek_tool() -> McpTool {
-    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 /// Capability `mail` (tool `peek`) is always registered by `world`; this is its canned answer.
 pub fn mail_cap() -> FakeCapability {
@@ -534,7 +534,7 @@ async fn consume_with_text_injects_the_text_and_suppresses_the_media_and_is_erro
     let req = &w.llm.requests()[0];
     assert!(model_text(req).contains("a red square") && !has_image_block(req));
     // isError + consumed: the hook is fail-closed, the turn fails, nothing reaches the model
-    let failing = CallResult { content: json!([]), is_error: true };
+    let failing = CallResult { content: json!([]), is_error: true, structured_content: None };
     let cap = mail_cap().with_endpoint_answer(&ep("att"), ATT, failing, consumed());
     let w = world(FakeLlm::scripted(vec![say_text("never")]), &[spec("att", &[ATT], json!({}))], cap, |_| {}).await;
     let a = store_blob(&w, "image/png", b"\x89PNG\r\n\x1a\n-img-").await;
@@ -734,7 +734,7 @@ async fn a_large_item_nobody_handled_fails_typed_and_consume_or_text_handles_it_
         }
     }
     // an isError result fails closed like any on_attachment, with the generic error, not the unhandled text
-    let failing = CallResult { content: json!([]), is_error: true };
+    let failing = CallResult { content: json!([]), is_error: true, structured_content: None };
     let cap = mail_cap().with_endpoint_answer(&ep("ex"), ATT, failing, Some(json!({"kubeclaw/consumed": true})));
     let w = world(FakeLlm::scripted(vec![say_text("never")]), &[extractor(by_handle_cfg())], cap, |_| {}).await;
     let a = store_blob(&w, "image/png", &large_body(6)).await;

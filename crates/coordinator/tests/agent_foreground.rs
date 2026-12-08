@@ -283,10 +283,10 @@ async fn add_guard_only(w: &mut W, call: Option<Value>, result_content: Value, r
     } else if scope == Scope::Granted {
         grant_both(&w.pool, &w.principal, CHAN, "capability:guard").await;
     }
-    let ok = || CallResult { content: json!([]), is_error: false };
+    let ok = || CallResult { content: json!([]), is_error: false, structured_content: None };
     let cap = FakeCapability::new(vec![], HashMap::new())
         .with_endpoint_answer(GUARD_URL, CALL_HOOK, ok(), call)
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: result_content, is_error: false }, result);
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: result_content, is_error: false, structured_content: None }, result);
     let cap = match only {
         Some(ids) => cap.with_verdict_only_for(ids),
         None => cap,
@@ -522,7 +522,7 @@ async fn inner_results_are_budgeted_with_the_runs_window() {
         let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![calls(&[("r1", "echo__ping", json!({}))]), text_turn("REPORT")]);
         let cap = FakeCapability::new(
             vec![tool("ping")],
-            HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false })]),
+            HashMap::from([("ping".to_string(), CallResult { content: json!([{"type": "text", "text": "pong"}]), is_error: false, structured_content: None })]),
         );
         let mut w = world_full(router, page_jobs(), cap, &[]).await;
         common::seed_capability_with_uses(&w.pool, "echo", "http://echo.test/mcp", json!({})).await;
@@ -889,7 +889,7 @@ async fn capability_task_meta_inside_a_run_starts_nothing() {
     let fake = |meta: Value| {
         FakeCapability::new(
             vec![tool("slow_task")],
-            HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false })]),
+            HashMap::from([("slow_task".to_string(), CallResult { content: json!([{"type": "text", "text": "scan started"}]), is_error: false, structured_content: None })]),
         )
         .with_meta("slow_task", meta)
     };
@@ -1072,7 +1072,7 @@ async fn notices_of_a_run_turn(noisy: &[&str]) -> (Vec<(String, String)>, usize)
         vec![calls(&[("r1", "http_get", json!({})), ("r2", "http_get", json!({}))]), text_turn("REPORT")],
     );
     let cap = FakeCapability::new(vec![], HashMap::new())
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
         .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
         .with_notice_only_for(noisy);
     let w = world_full(router, page_jobs(), cap, &["http_get"]).await;

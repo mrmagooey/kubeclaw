@@ -25,10 +25,10 @@ async fn a_parallel_tools_item_naming_no_listed_tool_logs_a_warn_on_each_listing
         .await
         .unwrap();
     grant_both(&pool, &alice, "chan-1", "capability:echo").await;
-    let tool = |n: &str| McpTool { name: n.into(), description: "d".into(), input_schema: json!({"type": "object"}) };
+    let tool = |n: &str| McpTool { name: n.into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None };
     let cap = FakeCapability::new(
         vec![tool("sleep")],
-        HashMap::from([("sleep".to_string(), CallResult { content: json!([]), is_error: false })]),
+        HashMap::from([("sleep".to_string(), CallResult { content: json!([]), is_error: false, structured_content: None })]),
     );
     let ctx = turn_ctx(&pool, alice, "chan-1", "c1").await;
     let policy = SqlPolicyEngine::new(pool.clone());

@@ -373,6 +373,7 @@ async fn a_capability_that_covers_the_item_makes_no_stt_request() {
     let result = CallResult {
         content: json!([{"type": "text", "text": "transcript: from the capability"}]),
         is_error: false,
+        structured_content: None,
     };
     let cap: Arc<dyn kubeclaw_coordinator::CapabilityClient> = Arc::new(FakeCapability::new(
         vec![],

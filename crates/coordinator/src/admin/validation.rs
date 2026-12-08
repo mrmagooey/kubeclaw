@@ -4059,6 +4059,8 @@ mod workload_tests {
                     status: status.to_string(),
                     reason: reason.map(str::to_string),
                     description: String::new(),
+                    title: None,
+                    annotations: None,
                 })
                 .collect(),
         }

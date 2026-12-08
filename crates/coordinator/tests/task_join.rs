@@ -231,7 +231,7 @@ async fn join_tool_is_guarded_but_not_rewritable() {
         let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
             "http://ga.test/mcp",
             "kubeclaw.on_tool_call",
-            kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+            kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
             Some(meta.clone()),
         );
         let llm = Arc::new(FakeLlm::scripted(vec![tool_call("k1", JOIN_TASKS_TOOL, json!({"task_ids": id_strings(&[a.clone(), b.clone()])})), done()]));
@@ -252,7 +252,7 @@ async fn join_tool_is_guarded_but_not_rewritable() {
     let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         "kubeclaw.on_tool_call",
-        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
         None,
     );
     let llm = Arc::new(FakeLlm::scripted(vec![tool_call("k1", JOIN_TASKS_TOOL, json!({"task_ids": id_strings(&[a, b])})), done()]));
@@ -444,7 +444,7 @@ async fn replacing_guard(d: &D, bytes: usize) -> (Arc<TurnDeps>, Arc<FakeCapabil
     let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         GUARD_RES,
-        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/verdict": "replace"})),
     ));
     let deps = rich_deps(d.pool.clone(), d.llm.clone(), cap.clone(), d.sink.clone());
@@ -1397,7 +1397,7 @@ async fn a_withheld_member_suppresses_only_its_own_output_and_a_timed_out_member
     let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         RES,
-        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/verdict": "deny"})),
     );
     let mut deps = rich_deps(d.pool.clone(), d.llm.clone(), Arc::new(cap), d.sink.clone());
@@ -1428,7 +1428,7 @@ async fn group_notices_dedup_per_hook_and_capability_however_many_members_trigge
     let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://nf.test/mcp",
         RES,
-        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/notice": "result seen"})),
     );
     let deps = Arc::new(rich_deps(d.pool.clone(), d.llm.clone(), Arc::new(cap), d.sink.clone()));
@@ -1511,7 +1511,7 @@ async fn ungranted_replacing_guard(d: &D, scope: Option<&str>, bytes: usize) -> 
     let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         GUARD_RES,
-        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([{"type": "text", "text": replacement}]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/verdict": "replace"})),
     ));
     (Arc::new(rich_deps(d.pool.clone(), d.llm.clone(), cap.clone(), d.sink.clone())), cap)
@@ -1601,7 +1601,7 @@ async fn with_an_all_guard_a_withheld_member_suppresses_only_its_own_output_for_
         let cap = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
             "http://ga.test/mcp",
             RES,
-            kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+            kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
             Some(json!({"kubeclaw/verdict": "deny"})),
         );
         let mut deps = rich_deps(d.pool.clone(), d.llm.clone(), Arc::new(cap), d.sink.clone());

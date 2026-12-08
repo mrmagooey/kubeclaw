@@ -12,7 +12,8 @@ use super::{
     Target,
 };
 use crate::capability::health::Source;
-use super::listing::{resolve_listed_tool, ResolveFailure};
+use super::listing::{resolve_listed_tool, ListedTool, ResolveFailure};
+use crate::capability::structured;
 use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTarget, McpTool};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
@@ -445,7 +446,15 @@ async fn tools_list(
         .filter(|(name, _)| scope.as_ref().is_none_or(|s| s.verdict(name) == super::scope::ScopeVerdict::InScope))
         .map(|(name, mut v)| {
             let t = v.remove(0);
-            json!({"name": name, "description": t.description, "inputSchema": t.input_schema})
+            // The gateway view forwards `title` and `annotations` verbatim: the admin surface's size caps do not apply here.
+            let mut item = json!({"name": name, "description": t.description, "inputSchema": t.input_schema});
+            // MCP `title`, `outputSchema` and `annotations`, verbatim and only when the callee listed them. Annotations are untrusted hints.
+            for (key, value) in [("title", t.title.map(Value::String)), ("outputSchema", t.output_schema), ("annotations", t.annotations)] {
+                if let Some(value) = value {
+                    item[key] = value;
+                }
+            }
+            item
         })
         .collect();
     Ok(jsonrpc_result(id, json!({"tools": tools})))
@@ -636,14 +645,15 @@ async fn checked_call(
         return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE).await);
     }
     // Step 7: the tool as the callee lists it, and its arguments against that schema.
-    let tool = listed_tool(state, claims, principal, &plan).await?;
+    let listed = listed_tool(state, claims, principal, &plan).await?;
+    let tool = &listed.tool;
     let check = crate::turn::tools::ToolArgsCheck::default();
-    check_arguments(state, claims, principal, &plan, &tool, &check).await?;
+    check_arguments(state, claims, principal, &plan, tool, &check).await?;
     // Step 8: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
     // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
     let activity = NestedActivity::started(state, claims, &plan);
-    let out = after_charge(state, claims, headers, principal, plan, &tool, &check).await;
+    let out = after_charge(state, claims, headers, principal, plan, &listed, &check).await;
     if let Some(a) = activity {
         a.finished(&out);
     }
@@ -733,7 +743,7 @@ async fn after_charge(
     headers: &HeaderMap,
     principal: PrincipalId,
     mut plan: CallPlan,
-    tool: &McpTool,
+    listed: &ListedTool,
     check: &crate::turn::tools::ToolArgsCheck,
 ) -> Result<Value, Early> {
     // N1 (amended 2026-12-07): the static gate is refused before the guards while no prompt is possible; C7 moves it after the guards when a prompt can be shown.
@@ -745,10 +755,10 @@ async fn after_charge(
     // again after a rewrite (the same `check`, so the schema compiles once per call).
     let guard_note = guard_phase(state, headers, claims, principal, &mut plan).await?;
     if guard_note.is_some() {
-        check_arguments(state, claims, principal, &plan, tool, check).await?;
+        check_arguments(state, claims, principal, &plan, &listed.tool, check).await?;
     }
     // Step 11: the dial.
-    dial_call(state, claims, headers, principal, plan, guard_note).await
+    dial_call(state, claims, headers, principal, plan, guard_note, listed).await
 }
 
 /// The `tool.started` / `tool.finished` pair of a nested gateway call (spec C2-6). Only a call with a turn id publishes (turn mode and
@@ -930,7 +940,7 @@ async fn listed_tool(
     claims: &DelegationClaims,
     principal: PrincipalId,
     plan: &CallPlan,
-) -> Result<McpTool, Early> {
+) -> Result<ListedTool, Early> {
     let failure = match resolve_listed_tool(state, claims, principal, &plan.y, &plan.cap, &plan.raw).await {
         Ok(tool) => return Ok(tool),
         Err(f) => f,
@@ -1095,6 +1105,7 @@ async fn dial_call(
     principal: PrincipalId,
     mut plan: CallPlan,
     guard_note: Option<String>,
+    listed: &ListedTool,
 ) -> Result<Value, Early> {
     let arguments = std::mem::take(&mut plan.arguments);
     let y = plan.y.as_str();
@@ -1131,7 +1142,18 @@ async fn dial_call(
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     Ok(match called {
         Ok(r) => {
+            // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
+            // a schema that does not compile (fail open), an `isError` result). It is dropped ONLY on a validation mismatch, which is
+            // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
+            // The isError result already yields callee_error for the metric and the activity event (asserted in tests/gateway_pipeline.rs tools_call_replaces_invalid_structured_content_with_the_fixed_error).
+            let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
+                Some(schema) => structured::finish(&format!("{y}/{raw}"), r, Some(schema), &listed.output_check),
+                None => (r, false),
+            };
             let mut v = json!({"content": r.content, "isError": r.is_error});
+            if let Some(structured) = r.structured_content {
+                v["structuredContent"] = structured;
+            }
             if let Some(by) = &guard_note {
                 hooks::prepend_modified_note(&mut v, by);
             }

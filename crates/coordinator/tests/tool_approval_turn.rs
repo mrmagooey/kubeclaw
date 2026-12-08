@@ -167,7 +167,7 @@ fn send_tool() -> McpTool {
     McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     }
 }
 
@@ -224,7 +224,7 @@ async fn world_built(
     let mut results = HashMap::new();
     let ok = |s: &str| CallResult {
         content: json!([{"type": "text", "text": s}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     results.insert("send".to_string(), ok("mail-sent"));
     results.insert("peek".to_string(), ok("peeked"));

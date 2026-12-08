@@ -9,6 +9,7 @@ use crate::capability::mcp::LIST_TOOLS_DEADLINE;
 use crate::capability::tool_policy::admit_capability_tools;
 use crate::capability::ErrorClass;
 use crate::capability::{ListReport, McpTool};
+use crate::turn::tools::ToolArgsCheck;
 use kubeclaw_broker::DelegationClaims;
 use kubeclaw_store::{registry, PrincipalId};
 use std::collections::HashMap;
@@ -32,16 +33,60 @@ pub(crate) type ListingKey = (String, PrincipalId, u64);
 
 /// What a cell remembers: a listing, or (briefly) that listing failed.
 enum Slot {
-    Listed(Instant, Arc<ListReport>),
+    Listed(Instant, Arc<Listing>),
     Failed(Instant),
 }
 
 type Cell = tokio::sync::Mutex<Option<Slot>>;
 
+/// One callee listing plus the compiled output schemas of its tools: a schema compiles once per listing (so once per cache entry,
+/// not once per call). Compiled validators are retained per tool for the cache lifetime of the listing. The map holds at most one entry per listed tool name.
+pub(crate) struct Listing {
+    pub(crate) report: ListReport,
+    output_checks: Mutex<HashMap<String, Arc<ToolArgsCheck>>>,
+}
+
+impl Listing {
+    pub(crate) fn new(report: ListReport) -> Self {
+        Listing {
+            report,
+            output_checks: Mutex::default(),
+        }
+    }
+
+    /// The lazy output-schema compile cell of the listed tool `raw`.
+    fn output_check(&self, raw: &str) -> Arc<ToolArgsCheck> {
+        let mut checks = self.output_checks.lock().unwrap_or_else(|p| p.into_inner());
+        checks.entry(raw.to_string()).or_default().clone()
+    }
+}
+
+/// A resolved tool and the compile cell of its `outputSchema` (shared by every call served from the same cached listing).
+pub(crate) struct ListedTool {
+    pub(crate) tool: McpTool,
+    pub(crate) output_check: Arc<ToolArgsCheck>,
+}
+
 #[derive(Default)]
 struct Cells {
     next_seq: u64,
     map: HashMap<ListingKey, (u64, Arc<Cell>)>,
+}
+
+impl std::fmt::Debug for Listing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listing")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ListedTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ListedTool")
+            .field("tool", &self.tool.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Single-flight, TTL-bounded, size-bounded cache of capability listings.
@@ -109,7 +154,7 @@ impl ListingCache {
         key: ListingKey,
         unavailable: E,
         list: F,
-    ) -> Result<Arc<ListReport>, E>
+    ) -> Result<Arc<Listing>, E>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ListReport, E>>,
@@ -125,7 +170,7 @@ impl ListingCache {
         }
         match list().await {
             Ok(report) => {
-                let report = Arc::new(report);
+                let report = Arc::new(Listing::new(report));
                 *slot = Some(Slot::Listed(Instant::now(), report.clone()));
                 Ok(report)
             }
@@ -208,17 +253,17 @@ pub(crate) async fn resolve_listed_tool(
     capability: &str,
     cap: &registry::CapabilityManifest,
     raw: &str,
-) -> Result<McpTool, ResolveFailure> {
+) -> Result<ListedTool, ResolveFailure> {
     let pinned = cap.tools.as_ref().is_some_and(|p| p.pins.contains_key(raw));
     let report = if pinned {
-        Arc::new(
+        Arc::new(Listing::new(
             list_once(state, claims, capability, cap)
                 .await
                 .map_err(|f| match f {
                     ResolveFailure::Internal => f,
                     _ => ResolveFailure::PinUnverified,
                 })?,
-        )
+        ))
     } else {
         let key = (
             capability.to_string(),
@@ -232,12 +277,16 @@ pub(crate) async fn resolve_listed_tool(
             })
             .await?
     };
-    let complete = report.complete;
+    let complete = report.report.complete;
     // The whole listing goes through the admission rule: it drops duplicate and invalid names across the list, so the one tool cannot be
     // judged alone.
-    let admitted = admit_capability_tools(capability, cap.tools.as_ref(), report.tools.clone());
+    let admitted =
+        admit_capability_tools(capability, cap.tools.as_ref(), report.report.tools.clone());
     match admitted.kept.into_iter().find(|(_, t)| t.name == raw) {
-        Some((_, tool)) => Ok(tool),
+        Some((_, tool)) => Ok(ListedTool {
+            output_check: report.output_check(raw),
+            tool,
+        }),
         None if pinned => Err(ResolveFailure::PinUnverified),
         None if complete => Err(ResolveFailure::Unknown),
         None => Err(ResolveFailure::Unverified),
@@ -258,6 +307,9 @@ mod tests {
             name: name.into(),
             description: format!("{name} tool"),
             input_schema: serde_json::json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }
     }
     fn report() -> ListReport {
@@ -320,7 +372,7 @@ mod tests {
         cache: &ListingCache,
         n: &AtomicUsize,
         take: Duration,
-    ) -> Result<Arc<ListReport>, &'static str> {
+    ) -> Result<Arc<Listing>, &'static str> {
         cache
             .get_or_list(key("mail", 1, 0), "unavailable", || async {
                 n.fetch_add(1, Ordering::SeqCst);
@@ -518,7 +570,7 @@ mod tests {
             let t = resolve_listed_tool(&state, &claims(), p, "mail", &cap, "send")
                 .await
                 .unwrap();
-            assert_eq!(t.name, "send");
+            assert_eq!(t.tool.name, "send");
         }
         assert_eq!(lists(&fake), 2, "a pinned tool lists fresh every time");
         for _ in 0..2 {
@@ -530,6 +582,35 @@ mod tests {
             lists(&fake),
             3,
             "control: the unpinned tool lists once and then hits the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_listing_shares_one_output_check_per_tool() {
+        let fake = Arc::new(FakeCapability::new(
+            vec![tool("send"), tool("list")],
+            Default::default(),
+        ));
+        let state = state_with(fake.clone());
+        let p = PrincipalId(uuid::Uuid::new_v4());
+        let cap = manifest(None);
+        let first = resolve_listed_tool(&state, &claims(), p, "mail", &cap, "send")
+            .await
+            .unwrap();
+        let second = resolve_listed_tool(&state, &claims(), p, "mail", &cap, "send")
+            .await
+            .unwrap();
+        let other = resolve_listed_tool(&state, &claims(), p, "mail", &cap, "list")
+            .await
+            .unwrap();
+        assert_eq!(lists(&fake), 1, "one listing served all three");
+        assert!(
+            Arc::ptr_eq(&first.output_check, &second.output_check),
+            "the output schema compiles once per cache entry"
+        );
+        assert!(
+            !Arc::ptr_eq(&first.output_check, &other.output_check),
+            "each tool has its own cell"
         );
     }
 

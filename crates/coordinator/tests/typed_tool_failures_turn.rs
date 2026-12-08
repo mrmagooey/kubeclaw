@@ -62,13 +62,13 @@ fn batch(calls: Vec<StreamEvent>) -> Vec<StreamEvent> {
     v
 }
 fn peek_tool() -> McpTool {
-    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 fn strict_tool() -> McpTool {
     McpTool {
         name: "strict".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     }
 }
 fn ok_job() -> JobResult {
@@ -267,7 +267,7 @@ async fn outcome_sites_record_their_spec_4_3_code() {
         vec![peek_tool()],
         HashMap::from([(
             "peek".to_string(),
-            CallResult { content: json!([{"type": "text", "text": "nope"}]), is_error: true },
+            CallResult { content: json!([{"type": "text", "text": "nope"}]), is_error: true, structured_content: None },
         )]),
     );
     assert_eq!(
@@ -518,7 +518,7 @@ async fn a_result_guard_replace_keeps_the_underlying_classification_and_a_withho
         let cap = empty_cap().with_endpoint_answer(
             "http://ga.test/mcp",
             RES,
-            CallResult { content: json!([{"type": "text", "text": "[safe]"}]), is_error: false },
+            CallResult { content: json!([{"type": "text", "text": "[safe]"}]), is_error: false, structured_content: None },
             Some(json!({"kubeclaw/verdict": verdict})),
         );
         let canned = HashMap::from([
@@ -542,7 +542,7 @@ async fn a_result_guard_replace_keeps_the_underlying_classification_and_a_withho
 #[tokio::test]
 async fn a_covered_turn_keeps_failures_on_replaced_and_withheld_verdicts() {
     const REPLY: &str = "kubeclaw.on_turn_reply";
-    let link_tool = McpTool { name: "link".into(), description: "d".into(), input_schema: json!({"type": "object"}) };
+    let link_tool = McpTool { name: "link".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None };
     let link = json!([
         {"type": "text", "text": "found"},
         {"type": "resource_link", "uri": "https://example.com/a", "title": "A"}
@@ -554,11 +554,11 @@ async fn a_covered_turn_keeps_failures_on_replaced_and_withheld_verdicts() {
         (Some(json!({"kubeclaw/verdict": "deny"})), "ga: ", 0),
     ];
     for (meta, delivered, links) in cases {
-        let cap = FakeCapability::new(vec![link_tool.clone()], HashMap::from([("link".to_string(), CallResult { content: link.clone(), is_error: false })]))
+        let cap = FakeCapability::new(vec![link_tool.clone()], HashMap::from([("link".to_string(), CallResult { content: link.clone(), is_error: false, structured_content: None })]))
             .with_endpoint_answer(
                 "http://ga.test/mcp",
                 REPLY,
-                CallResult { content: json!([{"type": "text", "text": "[safe]"}]), is_error: false },
+                CallResult { content: json!([{"type": "text", "text": "[safe]"}]), is_error: false, structured_content: None },
                 meta.clone(),
             );
         let script = vec![batch(vec![call("c1", "reg", json!({})), call("c2", "mail__link", json!({}))]), done()];

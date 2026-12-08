@@ -42,7 +42,7 @@ async fn set_upstream(pool: &PgPool, upstream: Option<Value>) {
 
 fn search_fake(meta: Option<Value>) -> Arc<FakeCapability> {
     let mut results = HashMap::new();
-    results.insert("search".to_string(), CallResult { content: json!([{"type": "text", "text": "found it"}]), is_error: false });
+    results.insert("search".to_string(), CallResult { content: json!([{"type": "text", "text": "found it"}]), is_error: false, structured_content: None });
     let f = FakeCapability::new(vec![tool("search")], results);
     Arc::new(match meta {
         Some(m) => f.with_meta("search", m),

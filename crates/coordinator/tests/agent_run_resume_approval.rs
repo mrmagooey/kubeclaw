@@ -186,13 +186,13 @@ async fn instance_holding(pool: &PgPool, router: Arc<Router>, ttl: Duration, gua
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     };
-    let results = HashMap::from([("send".to_string(), CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false })]);
+    let results = HashMap::from([("send".to_string(), CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false, structured_content: None })]);
     let mut cap = FakeCapability::new(vec![send], results);
     if let Some(meta) = guard_meta {
         // Only the parked call (`g`) is judged; the parent's `start_agent` and the plain calls pass.
-        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false }, Some(meta)).with_verdict_only_for(&["g"]);
+        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, Some(meta)).with_verdict_only_for(&["g"]);
     }
     if let Some(gate) = hold {
         cap = cap.with_wait_for("send", gate);

@@ -134,18 +134,18 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
         "search".to_string(),
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "found it"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     results.insert(
         "own".to_string(),
-        CallResult { content: serde_json::json!([{"type": "text", "text": "own"}]), is_error: false },
+        CallResult { content: serde_json::json!([{"type": "text", "text": "own"}]), is_error: false, structured_content: None },
     );
     let fake = Arc::new(FakeCapability::new(
         vec![McpTool {
             name: "raw".to_string(),
             description: "d".to_string(),
-            input_schema: serde_json::json!({"oneOf": [{"type": "object"}, {"type": "string"}]}),
+            input_schema: serde_json::json!({"oneOf": [{"type": "object"}, {"type": "string"}]}), title: None, output_schema: None, annotations: None,
         }, McpTool {
             // declares the property itself: `kubeclaw_rationale` is one of ITS arguments
             name: "own".to_string(),
@@ -153,7 +153,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {"kubeclaw_rationale": {"type": "integer"}, "q": {"type": "string"}}
-            }),
+            }), title: None, output_schema: None, annotations: None,
         }, McpTool {
             name: "search".to_string(),
             description: "d".to_string(),
@@ -161,7 +161,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, rationale_on: bool) -> World {
                 "type": "object",
                 "properties": {"q": {"type": "string"}},
                 "required": ["q"]
-            }),
+            }), title: None, output_schema: None, annotations: None,
         }],
         results,
     ));

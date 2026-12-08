@@ -428,20 +428,20 @@ mod tests {
             .map(|e| crate::capability::McpTool {
                 name: e.reserved_name().to_string(),
                 description: String::new(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
             })
             .collect();
         for n in kubeclaw_store::hook_names::HookKind::OnTaskComplete.spellings() {
             tools.push(crate::capability::McpTool {
                 name: n.to_string(),
                 description: String::new(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
             });
         }
         tools.push(crate::capability::McpTool {
             name: "echo".into(),
             description: String::new(),
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         });
         let admitted = crate::capability::tool_policy::admit_capability_tools("cap", None, tools);
         let names: Vec<&str> = admitted.kept.iter().map(|(q, _)| q.as_str()).collect();
@@ -559,12 +559,12 @@ mod tests {
         use crate::capability::{CallResult, CapabilityError, ErrorClass};
         let ok = Ok(CallResult {
             content: serde_json::json!([]),
-            is_error: false,
+            is_error: false, structured_content: None,
         });
         assert_eq!(delivery_outcome(&ok), Ok(()));
         let tool_err = Ok(CallResult {
             content: serde_json::json!([{"type":"text","text":"SECRET body"}]),
-            is_error: true,
+            is_error: true, structured_content: None,
         });
         assert_eq!(delivery_outcome(&tool_err), Err("tool_error".to_string()));
         let http = Err(CapabilityError::err(

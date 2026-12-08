@@ -1841,6 +1841,8 @@ struct Recorder {
     dropped: Arc<std::sync::atomic::AtomicBool>,
     /// Delay of every `tools/call` answer.
     call_delay: Duration,
+    /// The result every `tools/call` answers with (default: one text block "called").
+    call_result: Option<CallResult>,
 }
 /// Sets the flag when dropped: the fake's view of a cancelled `call_tool` future.
 struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
@@ -1863,7 +1865,7 @@ impl Recorder {
         McpTool {
             name: name.into(),
             description: format!("{name} tool"),
-            input_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }
     }
     fn with_tools(mut self, endpoint: &str, tools: &[&str]) -> Self {
@@ -1876,6 +1878,10 @@ impl Recorder {
     /// Lists exactly `tools` (with their own schemas) for `endpoint`.
     fn with_listed(mut self, endpoint: &str, tools: Vec<McpTool>) -> Self {
         self.tools.insert(endpoint.into(), tools);
+        self
+    }
+    fn answering(mut self, result: CallResult) -> Self {
+        self.call_result = Some(result);
         self
     }
     fn calls(&self) -> Vec<Call> {
@@ -1927,10 +1933,10 @@ impl CapabilityClient for Recorder {
         if self.fail_calls {
             anyhow::bail!("boom: internal detail")
         }
-        Ok(CallResult {
+        Ok(self.call_result.clone().unwrap_or(CallResult {
             content: json!([{"type": "text", "text": "called"}]),
-            is_error: false,
-        })
+            is_error: false, structured_content: None,
+        }))
     }
 }
 
@@ -2369,6 +2375,115 @@ async fn tools_list_applies_the_capability_tool_policy_like_the_turn_does() {
     assert!(names(&v).is_empty(), "allow: [] lists nothing: {v}");
 }
 
+/// A tool that lists `title`, `outputSchema` and `annotations` (the structured-result fixture).
+fn structured_tool() -> McpTool {
+    McpTool {
+        title: Some("Echo".into()),
+        output_schema: Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]})),
+        annotations: Some(json!({"readOnlyHint": true, "x-vendor": {"k": 1}})),
+        ..Recorder::tool("echo")
+    }
+}
+
+fn structured_result(structured: Value) -> CallResult {
+    CallResult { content: json!([{"type": "text", "text": "ok"}]), is_error: false, structured_content: Some(structured) }
+}
+
+/// C5-3: `tools/list` carries the callee's `title`, `outputSchema` and `annotations` verbatim, and only when it listed them.
+#[tokio::test]
+async fn tools_list_forwards_title_output_schema_and_annotations() {
+    let rec = Recorder::default().with_listed(&ep("echo"), vec![structured_tool(), Recorder::tool("plain")]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let tools = v["result"]["tools"].as_array().unwrap();
+    let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n}: {v}"));
+    let echo = find("echo__echo");
+    let want = structured_tool();
+    assert_eq!(echo["title"], "Echo");
+    assert_eq!(echo["outputSchema"], want.output_schema.unwrap());
+    assert_eq!(echo["annotations"], want.annotations.unwrap());
+    let plain = find("echo__plain").as_object().unwrap();
+    for key in ["title", "outputSchema", "annotations"] {
+        assert!(!plain.contains_key(key), "{key} is absent when the callee listed none: {plain:?}");
+    }
+}
+
+/// C5-3: a valid `structuredContent` reaches the caller as `structuredContent`, next to the callee's own content.
+#[tokio::test]
+async fn tools_call_forwards_valid_structured_content() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": 3})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (s, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"], json!({"n": 3}));
+    assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "ok"}]), "the callee's content is returned unchanged, not re-rendered");
+}
+
+/// C5-2/C5-3: an invalid `structuredContent` is the fixed isError with no `structuredContent`, and it is a callee error for the metric.
+#[tokio::test]
+async fn tools_call_replaces_invalid_structured_content_with_the_fixed_error() {
+    let rec = Recorder::default()
+        .with_listed(&ep("zstruct"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": "secret-not-an-integer"})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["zstruct"], &[("zstruct", json!({}))], &["zstruct"]).await;
+    let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="zstruct",outcome="{o}"}}"#);
+    let (ok0, ce0) = (metric_value(&series("ok")), metric_value(&series("callee_error")));
+    let (s, v) = call(&gw, &tok, "zstruct__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"],
+        json!({"content": [{"type": "text", "text": "tool returned structured content that does not match its output schema"}], "isError": true}),
+        "the fixed text only, no structuredContent and none of the callee's values"
+    );
+    assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 1.0), "a callee error, not ok");
+}
+
+/// C5 policy: no `outputSchema` listed means the callee's `structuredContent` is forwarded verbatim.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_when_no_output_schema_is_listed() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![Recorder::tool("echo")])
+        .answering(structured_result(json!({"anything": [1, "x"]})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!(v["result"]["structuredContent"], json!({"anything": [1, "x"]}), "{v}");
+}
+
+/// C5 policy: an `isError` result is never validated and keeps its `structuredContent`.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_on_an_is_error_result() {
+    let mut r = structured_result(json!({"n": "not-an-integer"}));
+    r.is_error = true;
+    let rec = Recorder::default().with_listed(&ep("echo"), vec![structured_tool()]).answering(r);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(true), &json!({"n": "not-an-integer"})), "{v}");
+}
+
+/// Two calls served from one cached listing (one compiled validator) both pass.
+#[tokio::test]
+async fn two_sequential_valid_structured_calls_on_one_cached_listing_both_pass() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": 1})));
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    for _ in 0..2 {
+        let (_, v) = call(&gw, &tok, "echo__echo").await;
+        assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(false), &json!({"n": 1})), "{v}");
+    }
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "one listing served both calls");
+}
+
 /// §4.9 tools/call: a FRESH identity token (sub = the charged principal; empty context strings
 /// in service mode), and a child delegation at depth+1 only when the callee's live `uses` is
 /// non-empty. F2/§13 C11: the child's exp is EXACTLY the parent's.
@@ -2805,7 +2920,7 @@ async fn tools_call_validates_arguments_against_the_listed_schema_after_one_cach
         vec![McpTool {
             name: "ping".into(),
             description: "d".into(),
-            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}), title: None, output_schema: None, annotations: None,
         }],
     );
     let (gw, rec) = start_mcp(cfg(), rec).await;
@@ -6821,7 +6936,7 @@ async fn mcp_invalid_arguments_are_refused_before_quota() {
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     };
     let rec = Recorder::default().with_listed(&ep("mail"), vec![send]);
     let (gw, rec) = start_mcp(cfg(), rec).await;

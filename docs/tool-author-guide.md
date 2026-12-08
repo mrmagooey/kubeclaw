@@ -286,6 +286,7 @@ An integer from 1 to 65536: the MiB of memory-backed `/dev/shm` the Job gets. Wh
 * The value is read as MCP content when it is an object with a `content` array
   (`{"content": [{"type": "text", "text": "..."}], "isError": false}`); any other JSON value is wrapped as one text block
   holding its JSON text.
+* A Job tool's result is its `content` (and `isError`); a `structuredContent` key in the printed object is not read. A capability (MCP server) tool can return `structuredContent` with an `outputSchema` (capability author guide, section 5e, "Structured results").
 * The log is read with a cap of **8 MiB**. A longer log fails the task with `tool output too large`. 8 MiB stays under
   the kubelet's default 10 Mi log rotation, which would otherwise drop the head of a chattier log. A tool that declares `background.reporting` can spill a larger final output through the output route instead (below).
 * A non-zero exit fails the task: the follow-up carries `tool exited <code>: <last 50 lines of the log>`.

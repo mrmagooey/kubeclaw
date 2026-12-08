@@ -109,7 +109,7 @@ async fn world(parent: Vec<Vec<StreamEvent>>, run_script: Vec<Vec<StreamEvent>>,
         run_reqs: Mutex::default(),
         entered: Notify::new(),
     });
-    let cap = FakeCapability::new(vec![tool("slow_task")], HashMap::from([("slow_task".to_string(), CallResult { content: json!([]), is_error: false })]));
+    let cap = FakeCapability::new(vec![tool("slow_task")], HashMap::from([("slow_task".to_string(), CallResult { content: json!([]), is_error: false, structured_content: None })]));
     let mut deps = rich_deps(pool.clone(), model.clone(), Arc::new(cap), Arc::new(RecordingSink::default()));
     deps.jobs = Arc::new(jobs);
     deps.background = Arc::new(BackgroundJobs::new(Default::default()));

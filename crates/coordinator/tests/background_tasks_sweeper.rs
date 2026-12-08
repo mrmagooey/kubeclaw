@@ -51,7 +51,7 @@ async fn world(replies: usize) -> S {
         "noop".to_string(),
         CallResult {
             content: json!([]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let cap = Arc::new(FakeCapability::new(vec![], results));

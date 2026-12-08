@@ -33,11 +33,11 @@ fn batch(calls: Vec<StreamEvent>) -> Vec<StreamEvent> {
 }
 
 fn echo_tool(name: &str) -> McpTool {
-    McpTool { name: name.into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: name.into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 
 fn text_result(text: &str) -> CallResult {
-    CallResult { content: json!([{"type": "text", "text": text}]), is_error: false }
+    CallResult { content: json!([{"type": "text", "text": text}]), is_error: false, structured_content: None }
 }
 
 fn job_ok(text: &str) -> JobResult {
@@ -954,7 +954,7 @@ async fn two_parallel_calls_that_start_tasks_each_get_their_own_handle() {
     let t = common::task_world(&pool, json!({"tasks": true}), true).await;
     sqlx::query(r#"UPDATE capability_manifest SET parallel_tools = '["ta","tb"]'::jsonb WHERE name = 'echo'"#).execute(&pool).await.unwrap();
     let rv = rv(2);
-    let started = |text: &str| CallResult { content: json!([{"type": "text", "text": text}]), is_error: false };
+    let started = |text: &str| CallResult { content: json!([{"type": "text", "text": text}]), is_error: false, structured_content: None };
     let cap = Arc::new(
         FakeCapability::new(
             vec![echo_tool("ta"), echo_tool("tb")],

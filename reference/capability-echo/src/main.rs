@@ -798,6 +798,14 @@ fn slash_tools_list() -> Value {
                 "inputSchema": {"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"]}
             },
             {
+                "name": "structured_echo",
+                "title": "Structured echo",
+                "description": "Returns `value` ONLY as structuredContent {\"echo\": value} with an empty content array (C5 structured results). With `bad` = true the structuredContent is {\"echo\": 42}, which violates the listed outputSchema.",
+                "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}, "bad": {"type": "boolean"}}, "required": ["value"]},
+                "outputSchema": {"type": "object", "properties": {"echo": {"type": "string"}}, "required": ["echo"]},
+                "annotations": {"readOnlyHint": true}
+            },
+            {
                 "name": "chat",
                 "description": "Sends `prompt` as one user message through the workload gateway's POST /v1/chat/completions using this call's delegation token (the manifest must declare uses.chat).",
                 "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]}
@@ -1014,6 +1022,14 @@ fn handle_tools_call_for(
                 result["_meta"] = json!({"kubeclaw/truncated": {"omitted_bytes": n}});
             }
             Ok(result)
+        }
+        "structured_echo" => {
+            let echo = if arguments.get("bad").and_then(Value::as_bool) == Some(true) {
+                json!(42)
+            } else {
+                json!(arguments.get("value").and_then(Value::as_str).unwrap_or(""))
+            };
+            Ok(json!({"content": [], "structuredContent": {"echo": echo}, "isError": false}))
         }
         "rich" => rich_result(arguments.get("kind").and_then(Value::as_str).unwrap_or("")),
         "kubeclaw/on_turn_pre" => {
@@ -2258,6 +2274,21 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         assert!(names.contains(&"rich".to_string()));
+    }
+
+    #[test]
+    fn structured_echo_returns_only_structured_content_and_is_listed_with_its_schema() {
+        let call = |arguments: Value| handle_tools_call(&json!({"name": "structured_echo", "arguments": arguments}), "p", &json!({})).unwrap();
+        let ok = call(json!({"value": "x"}));
+        assert_eq!(ok["content"], json!([]));
+        assert_eq!(ok["structuredContent"], json!({"echo": "x"}));
+        let bad = call(json!({"value": "x", "bad": true}));
+        assert_eq!(bad["structuredContent"], json!({"echo": 42}));
+        let listed = tools_list_result();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "structured_echo").unwrap();
+        assert_eq!(tool["title"], "Structured echo");
+        assert_eq!(tool["outputSchema"]["required"], json!(["echo"]));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
     }
 
     fn embed_state(gateway_url: &str) -> AppState {

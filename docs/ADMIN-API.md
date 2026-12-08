@@ -1088,13 +1088,13 @@ policy's verdict for each. `404` `not_found` for an unknown capability; a known 
 
 ```json
 {"checked_at": "2026-11-09T10:00:30.000Z", "changed_at": "2026-11-09T09:12:00.000Z", "partial": false,
- "tools": [{"name": "echo", "sha256": "<64 hex>", "status": "admitted", "reason": null, "description": "Echo the text back."},
-           {"name": "sleep", "sha256": "<64 hex>", "status": "dropped", "reason": "not_allowed", "description": "..."}]}
+ "tools": [{"name": "echo", "sha256": "<64 hex>", "status": "admitted", "reason": null, "description": "Echo the text back.", "title": "Echo", "annotations": {"readOnlyHint": true}},
+           {"name": "sleep", "sha256": "<64 hex>", "status": "dropped", "reason": "not_allowed", "description": "...", "title": null, "annotations": null}]}
 ```
 
 `checked_at` is the health row's `last_ok_at` and is advisory (it may be non-null while the surface is null or older); `changed_at` is when the recorded
 surface last changed. `status` is `admitted` or `dropped`; `reason` is `reserved_name`, `invalid_name`, `duplicate`, `not_allowed` or `pin_mismatch`
-and null when admitted. `description` is the server's own text cut to 2048 characters. `partial` is true when the listing was not the server's whole listing. A cross-capability name `collision` is not recorded, so it
+and null when admitted. `description` is the server's own text cut to 2048 characters. `title` is the server's MCP `title` cut the same way and `annotations` the server's MCP `annotations` object as listed; both are `null` when the server listed none (and `annotations` when it is over 4096 bytes serialized), both are untrusted hints for display, and neither is part of `sha256` or of any pin. The surface's `changed_at` moves once on the first probe after the upgrade that added these fields, and whenever a server changes only a tool's `title` or `annotations`; pins are unaffected. `partial` is true when the listing was not the server's whole listing. A cross-capability name `collision` is not recorded, so it
 does not appear; a hook-named tool (`kubeclaw/...`) DOES appear, as `dropped` / `reserved_name`. `kubeclaw-admin registry tools <name>` prints this as a table.
 
 A pin that no longer matches writes a `capability.tool_drift` audit row (verb `admin`, resource `capability:<name>`, reason `capability.tool_drift tool=<name> expected=<pin> seen=<sha256>`) when the prober stores the changed surface.

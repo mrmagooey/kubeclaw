@@ -155,7 +155,7 @@ async fn insert_capability(pool: &PgPool, name: &str, hooks: &[&str], uses: serd
 fn text_result(t: &str) -> CallResult {
     CallResult {
         content: serde_json::json!([{"type": "text", "text": t}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 
@@ -222,7 +222,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         vec![McpTool {
             name: "echo".into(),
             description: "d".into(),
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }],
         results,
     ));

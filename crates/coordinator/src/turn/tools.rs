@@ -200,6 +200,10 @@ pub struct VisibleTool {
     pub source: ToolSource,
     /// `input_schema` compiled on first use (once per turn, since `visible` is rebuilt each turn).
     pub args_check: ToolArgsCheck,
+    /// `output_schema` compiled on first use (once per turn, like `args_check`).
+    pub output_check: ToolArgsCheck,
+    /// A capability tool's listed `outputSchema`, checked against its `structuredContent` (C5-2); `None` for every other tool.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl VisibleTool {
@@ -212,6 +216,8 @@ impl VisibleTool {
             input_schema: self.input_schema.clone(),
             source: self.source.clone(),
             args_check: Default::default(),
+            output_check: Default::default(),
+            output_schema: self.output_schema.clone(),
         }
     }
 
@@ -271,6 +277,26 @@ impl ToolArgsCheck {
         self.check_with(tool, schema, arguments, || true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn compiled_is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// The compiled schema, built on first use (`on_error` runs once, only when the compile fails); `None` means cannot validate.
+    pub fn compiled(
+        &self,
+        schema: &serde_json::Value,
+        on_error: impl FnOnce(&str),
+    ) -> Option<&kubeclaw_proto::ArgsSchema> {
+        self.0
+            .get_or_init(|| {
+                kubeclaw_proto::ArgsSchema::compile(schema)
+                    .inspect_err(|e| on_error(e))
+                    .ok()
+            })
+            .as_ref()
+    }
+
     /// `check`, where `warn_on_compile_error` decides whether a schema that does not compile is logged (asked once per instance, only
     /// when the compile fails). The gateway builds one instance per call, so it passes a once-per-(capability, epoch) gate.
     pub fn check_with(
@@ -280,14 +306,10 @@ impl ToolArgsCheck {
         arguments: &serde_json::Value,
         warn_on_compile_error: impl FnOnce() -> bool,
     ) -> Result<(), String> {
-        let compiled = self.0.get_or_init(|| {
-            kubeclaw_proto::ArgsSchema::compile(schema)
-                .inspect_err(|e| {
-                    if warn_on_compile_error() {
-                        tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
-                    }
-                })
-                .ok()
+        let compiled = self.compiled(schema, |e| {
+            if warn_on_compile_error() {
+                tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
+            }
         });
         let Some(compiled) = compiled else {
             return Ok(());
@@ -802,6 +824,8 @@ pub async fn visible_registry_tools_among(
                 input_schema: row.args_json_schema.clone(),
                 source: ToolSource::Registry(row),
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -838,6 +862,8 @@ pub async fn visible_tool_list_with_agent_models(
                 input_schema: b.input_schema(),
                 source: ToolSource::Builtin(b.clone()),
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -1076,10 +1102,7 @@ async fn visible_capability_tools(
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
-                        McpToolInfo {
-                            description: tool.description,
-                            input_schema: tool.input_schema,
-                        },
+                        McpToolInfo { description: tool.description, input_schema: tool.input_schema, output_schema: tool.output_schema },
                     ));
                 }
             }
@@ -1113,6 +1136,8 @@ async fn visible_capability_tools(
                     raw_tool_name,
                 },
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: tool.output_schema,
             });
         } else {
             let colliding: Vec<&str> = entries.iter().map(|(c, _, _)| c.name.as_str()).collect();
@@ -1156,6 +1181,7 @@ pub fn unmatched_items<'a>(
 struct McpToolInfo {
     description: String,
     input_schema: serde_json::Value,
+    output_schema: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1862,6 +1888,8 @@ mod parallel_eligible_tests {
                 exec: None,
             }),
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1887,6 +1915,8 @@ mod parallel_eligible_tests {
                 raw_tool_name: raw.to_string(),
             },
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1965,6 +1995,8 @@ mod parallel_eligible_tests {
             input_schema: serde_json::json!({}),
             source: ToolSource::Builtin(Arc::new(Ping)),
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         };
         for (gate, _) in gates() {
             assert!(!tool.parallel_eligible(&gate), "{gate:?}");
@@ -1998,7 +2030,7 @@ mod unmatched_approval_tests {
             .map(|n| crate::capability::McpTool {
                 name: n.to_string(),
                 description: String::new(),
-                input_schema: serde_json::json!({}),
+                input_schema: serde_json::json!({}), title: None, output_schema: None, annotations: None,
             })
             .collect()
     }

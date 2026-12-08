@@ -2496,6 +2496,80 @@ fn nested_call_with_invalid_arguments_is_refused_with_the_schema_message() -> Re
     Ok(())
 }
 
+/// C5: capability-echo's `structured_echo` returns `structuredContent` ONLY (an empty `content` array) and lists an `outputSchema`. The
+/// turn path appends the compact JSON as one text block, so fake-llm (which echoes the tool result it received) shows the model got
+/// `{"echo":"model-sees-me"}` and not an empty result.
+#[test]
+fn model_receives_structured_result_as_text() -> Result<()> {
+    echo_ready()?;
+    let turn = drive_turn_with(
+        "structured-model",
+        &["capability:echo"],
+        &[("echo", ECHO_ENDPOINT, &[])],
+        &[],
+        r#"CALL_TOOL:echo__structured_echo:{"value":"model-sees-me"}"#,
+    )?;
+    assert!(
+        turn.text.contains(r#"{"echo":"model-sees-me"}"#),
+        "the model must see the structured result rendered as compact-JSON text: {:?}",
+        turn.text
+    );
+    Ok(())
+}
+
+/// C5: a nested `tools/call` through the gateway `/mcp` forwards `structuredContent` to the calling capability, and `tools/list` carries
+/// `title`, `outputSchema` and `annotations`. A result that violates the listed `outputSchema` is the fixed isError with no
+/// `structuredContent`.
+#[test]
+fn nested_call_returns_structured_content_to_the_caller() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-structured")?;
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-structured")?;
+
+    let (s, v) = mcp_post(&token, "tools/list", json!({}))?;
+    assert_eq!(s, 200, "{v}");
+    let listed = v["result"]["tools"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "echo__structured_echo"))
+        .unwrap_or_else(|| panic!("echo__structured_echo is listed: {v}"));
+    assert_eq!(listed["title"], "Structured echo", "{listed}");
+    assert_eq!(listed["outputSchema"]["required"], json!(["echo"]), "{listed}");
+    assert_eq!(listed["annotations"]["readOnlyHint"], true, "{listed}");
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "nested"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"echo": "nested"}),
+        "the caller receives the structured content: {v}"
+    );
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "x", "bad": true}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(
+        result_text(&v),
+        "tool returned structured content that does not match its output schema",
+        "{v}"
+    );
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a mismatching structuredContent is dropped: {v}"
+    );
+    Ok(())
+}
+
 /// Restores capability-echo on drop (pass or fail) and waits until its health is `healthy` again, so later tests are unaffected.
 struct EchoScaledDown<'a>(&'a Admin);
 

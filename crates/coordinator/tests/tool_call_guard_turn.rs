@@ -113,17 +113,17 @@ fn ep(name: &str) -> String {
     format!("http://{name}.test/mcp")
 }
 fn ok_text(s: &str) -> CallResult {
-    CallResult { content: json!([{"type": "text", "text": s}]), is_error: false }
+    CallResult { content: json!([{"type": "text", "text": s}]), is_error: false, structured_content: None }
 }
 fn send_tool() -> McpTool {
     McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     }
 }
 fn peek_tool() -> McpTool {
-    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 /// `mail`: `send` answers `mail-sent`, `peek` answers `peeked`.
 fn mail_cap() -> FakeCapability {
@@ -134,7 +134,7 @@ fn mail_cap() -> FakeCapability {
 }
 /// `guard` answers its `on_tool_call` with `meta` (None = pass).
 fn answer(cap: FakeCapability, guard: &str, meta: Option<Value>) -> FakeCapability {
-    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false }, meta)
+    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, meta)
 }
 fn deny_meta(msg: Option<&str>) -> Option<Value> {
     let mut m = json!({"kubeclaw/verdict": "deny"});
@@ -461,7 +461,7 @@ async fn a_rewrite_reaches_dispatch_history_keeps_the_original_and_the_result_gu
     let cap = answer(mail_cap(), "ga", rewrite_meta(rewritten.clone())).with_endpoint_answer(
         &ep("gr"),
         RES,
-        CallResult { content: json!([]), is_error: false },
+        CallResult { content: json!([]), is_error: false, structured_content: None },
         None,
     );
     let w = world(send_script(original.clone()), &[guard("ga", json!({})), result_guard("gr")], cap).await;
@@ -659,7 +659,7 @@ async fn failure_modes_follow_on_error_closed_by_default() {
         for (cfg, closed) in [(json!({}), true), (json!({"on_error": "open"}), false)] {
             let cap = match f {
                 F::Transport => mail_cap(), // no canned answer for the guard: a transport error
-                F::IsErrorNoVerdict => mail_cap().with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([{"type": "text", "text": "boom"}]), is_error: true }, None),
+                F::IsErrorNoVerdict => mail_cap().with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([{"type": "text", "text": "boom"}]), is_error: true, structured_content: None }, None),
                 F::UnknownVerdict => answer(mail_cap(), "ga", Some(json!({"kubeclaw/verdict": "allow"}))),
                 F::ReplaceVerdict => answer(mail_cap(), "ga", Some(json!({"kubeclaw/verdict": "replace"}))),
                 F::RewriteWithoutArguments => answer(mail_cap(), "ga", Some(json!({"kubeclaw/verdict": "rewrite"}))),
@@ -791,7 +791,7 @@ async fn a_task_result_turn_is_guarded() {
 #[tokio::test]
 async fn a_guard_deny_skips_the_result_guard() {
     let result_answer = |cap: FakeCapability| {
-        cap.with_endpoint_answer(&ep("gr"), RES, CallResult { content: json!([]), is_error: false }, None)
+        cap.with_endpoint_answer(&ep("gr"), RES, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
     };
     // positive control: a passing guard lets the call through and the result guard is invoked
     let w = world(

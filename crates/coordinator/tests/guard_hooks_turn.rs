@@ -47,7 +47,7 @@ pub fn ep(name: &str) -> String {
 pub fn ok(content: Value) -> CallResult {
     CallResult {
         content,
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 pub fn text(t: &str) -> Value {
@@ -57,7 +57,7 @@ pub fn peek_tool() -> McpTool {
     McpTool {
         name: "peek".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
     }
 }
 
@@ -377,7 +377,7 @@ fn guard(name: &'static str, cfg: Value) -> GuardSpec {
 fn peek_cap(content: Value, is_error: bool) -> FakeCapability {
     FakeCapability::new(
         vec![peek_tool()],
-        HashMap::from([("peek".to_string(), CallResult { content, is_error })]),
+        HashMap::from([("peek".to_string(), CallResult { content, is_error, structured_content: None })]),
     )
 }
 fn deny_meta() -> Option<Value> {
@@ -546,7 +546,7 @@ async fn failure_follows_on_error_closed_is_the_default_and_every_failure_member
                     RES,
                     CallResult {
                         content: text("x"),
-                        is_error: true,
+                        is_error: true, structured_content: None,
                     },
                     None,
                 ),
@@ -809,7 +809,7 @@ async fn builtin_registry_and_capability_dispatch_errors_are_all_guarded_and_pre
     let strict = McpTool {
         name: "strict".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["x"], "properties": {"x": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     };
     let cap = FakeCapability::new(vec![peek_tool(), strict], HashMap::new()) // no canned `peek` => transport error mapping
         .with_endpoint_answer(&ep("ga"), RES, ok(json!([])), None);

@@ -62,8 +62,8 @@ async fn world(stored_kind: Option<i16>) -> W {
     common::grant_both(&pool, &PrincipalId(user), CHAN, "capability:echo").await;
     common::grant_role(&pool, "user", &svc.to_string(), "invoke", "capability:echo").await;
     let fake = Arc::new(FakeCapability::new(
-        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
-        HashMap::from([("echo".to_string(), CallResult { content: json!([{"type": "text", "text": "echoed"}]), is_error: false })]),
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("echo".to_string(), CallResult { content: json!([{"type": "text", "text": "echoed"}]), is_error: false, structured_content: None })]),
     ));
     let ring = KeyRing::generate("k1");
     let live = Arc::new(LiveTurns::default());
