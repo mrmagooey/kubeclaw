@@ -2445,6 +2445,45 @@ async fn tools_call_replaces_invalid_structured_content_with_the_fixed_error() {
     assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 1.0), "a callee error, not ok");
 }
 
+/// C5 policy: no `outputSchema` listed means the callee's `structuredContent` is forwarded verbatim.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_when_no_output_schema_is_listed() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![Recorder::tool("echo")])
+        .answering(structured_result(json!({"anything": [1, "x"]})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!(v["result"]["structuredContent"], json!({"anything": [1, "x"]}), "{v}");
+}
+
+/// C5 policy: an `isError` result is never validated and keeps its `structuredContent`.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_on_an_is_error_result() {
+    let mut r = structured_result(json!({"n": "not-an-integer"}));
+    r.is_error = true;
+    let rec = Recorder::default().with_listed(&ep("echo"), vec![structured_tool()]).answering(r);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(true), &json!({"n": "not-an-integer"})), "{v}");
+}
+
+/// Two calls served from one cached listing (one compiled validator) both pass.
+#[tokio::test]
+async fn two_sequential_valid_structured_calls_on_one_cached_listing_both_pass() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": 1})));
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    for _ in 0..2 {
+        let (_, v) = call(&gw, &tok, "echo__echo").await;
+        assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(false), &json!({"n": 1})), "{v}");
+    }
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "one listing served both calls");
+}
+
 /// §4.9 tools/call: a FRESH identity token (sub = the charged principal; empty context strings
 /// in service mode), and a child delegation at depth+1 only when the callee's live `uses` is
 /// non-empty. F2/§13 C11: the child's exp is EXACTLY the parent's.

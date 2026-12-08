@@ -446,6 +446,7 @@ async fn tools_list(
         .filter(|(name, _)| scope.as_ref().is_none_or(|s| s.verdict(name) == super::scope::ScopeVerdict::InScope))
         .map(|(name, mut v)| {
             let t = v.remove(0);
+            // The gateway view forwards `title` and `annotations` verbatim: the admin surface's size caps do not apply here.
             let mut item = json!({"name": name, "description": t.description, "inputSchema": t.input_schema});
             // MCP `title`, `outputSchema` and `annotations`, verbatim and only when the callee listed them. Annotations are untrusted hints.
             for (key, value) in [("title", t.title.map(Value::String)), ("outputSchema", t.output_schema), ("annotations", t.annotations)] {
@@ -1141,10 +1142,13 @@ async fn dial_call(
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
     Ok(match called {
         Ok(r) => {
-            // C5: `structuredContent` is checked against the listed `outputSchema`; a mismatch is the fixed isError (the caller
-            // never sees the invalid data), which the metric and the activity event count as a callee error like any other.
-            let tool = format!("{y}/{raw}");
-            let (r, _mismatch) = structured::finish(&tool, r, listed.tool.output_schema.as_ref(), &listed.output_check);
+            // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
+            // a schema that does not compile (fail open), an `isError` result). It is dropped ONLY on a validation mismatch, which is
+            // the fixed isError (the caller never sees the invalid data) that the metric and the activity event count as a callee error.
+            let (r, _mismatch) = match listed.tool.output_schema.as_ref() {
+                Some(schema) => structured::finish(&format!("{y}/{raw}"), r, Some(schema), &listed.output_check),
+                None => (r, false),
+            };
             let mut v = json!({"content": r.content, "isError": r.is_error});
             if let Some(structured) = r.structured_content {
                 v["structuredContent"] = structured;

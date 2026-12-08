@@ -40,7 +40,7 @@ enum Slot {
 type Cell = tokio::sync::Mutex<Option<Slot>>;
 
 /// One callee listing plus the compiled output schemas of its tools: a schema compiles once per listing (so once per cache entry,
-/// not once per call). The map holds at most one entry per listed tool name.
+/// not once per call). Compiled validators are retained per tool for the cache lifetime of the listing. The map holds at most one entry per listed tool name.
 pub(crate) struct Listing {
     pub(crate) report: ListReport,
     output_checks: Mutex<HashMap<String, Arc<ToolArgsCheck>>>,

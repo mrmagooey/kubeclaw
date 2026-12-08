@@ -225,7 +225,14 @@ pub fn build_surface(capability: &str, policy: Option<&ToolPolicy>, tools: &[Mcp
                 reason: reason.map(|r| r.as_str().to_string()),
                 description: tool.description.chars().take(SURFACE_DESCRIPTION_MAX_CHARS).collect(),
                 title: tool.title.as_ref().map(|t| t.chars().take(SURFACE_DESCRIPTION_MAX_CHARS).collect()),
-                annotations: tool.annotations.clone().filter(|a| a.to_string().len() <= SURFACE_ANNOTATIONS_MAX_BYTES),
+                annotations: tool.annotations.clone().filter(|a| {
+                    let size = a.to_string().len();
+                    let keep = size <= SURFACE_ANNOTATIONS_MAX_BYTES;
+                    if !keep {
+                        tracing::warn!(capability, tool = %tool.name, size, "tool annotations are over the surface cap and are not recorded");
+                    }
+                    keep
+                }),
             }
         })
         .collect();
