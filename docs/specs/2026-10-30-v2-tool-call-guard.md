@@ -28,7 +28,7 @@ Non-goals:
 - Rewriting arguments of builtin (`kubeclaw/*`) tools (§4.4).
 - **Guarding calls made through the workload gateway `/mcp`** (capability→capability, no turn). This is a known bypass
   of an argument guard and is documented loudly as a turn-path-only control (superseded for user-mode `/mcp` calls: `on_tool_call` now also runs there, see `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7); it is handed to cycle 5 of this programme
-  (gap 6, mandatory hook coverage), which must decide gateway coverage for all guards. Delivered for user-mode calls by `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7; service-mode `/mcp` stays unguarded.
+  (gap 6, mandatory hook coverage), which must decide gateway coverage for all guards. Delivered for user-mode calls by `2026-10-30-v2-mandatory-hook-coverage.md` section 4.7; service-mode `/mcp` stays unguarded (amended 2026-12-08, tool-exec C8: now guarded as `svc:<capability>`; see `2026-10-30-v2-mandatory-hook-coverage.md` 4.10).
 - Mandatory scope (gap 6). Scope follows the existing guard rule.
 
 ## 3. Decisions

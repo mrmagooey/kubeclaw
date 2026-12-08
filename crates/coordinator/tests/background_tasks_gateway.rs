@@ -77,6 +77,7 @@ async fn start_on(
 fn svc_claims(svc: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: format!("capability:{capability}"),
         mode: DelegationMode::Service,
@@ -419,6 +420,7 @@ async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -525,6 +527,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -543,6 +546,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -842,6 +846,7 @@ async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -962,6 +967,24 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
     let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task delegation minted' AND via = 'capability:echo'")
         .bind(format!("task:{}", id.0)).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(audit, 1);
+}
+
+/// C8: a guard's own service token -> task delegation must not reset the guard hop chain.
+#[tokio::test]
+async fn a_task_delegation_minted_from_a_hops_carrying_service_token_keeps_the_hops() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "hops").await;
+    let mut c = svc_claims(gw.svc, "echo", 0);
+    c.guard_hops = Some(2);
+    let hops_token = gw.ring.mint_delegation(&c, Duration::from_secs(3600)).unwrap();
+    let hops_of = |b: &str| gw.ring.verify_delegation(serde_json::from_str::<Value>(b).unwrap()["delegation"].as_str().unwrap()).unwrap().guard_hops;
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&hops_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), Some(2), "the task delegation inherits the chain");
+    // twin: the plain service token yields no claim
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), None);
 }
 
 #[tokio::test]
@@ -1335,6 +1358,7 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,

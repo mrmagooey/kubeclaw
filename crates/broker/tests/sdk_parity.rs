@@ -39,6 +39,7 @@ fn delegation() -> DelegationClaims {
         epoch: None,
         task_id: None,
         agent_run: None,
+        guard_hops: None,
     }
 }
 

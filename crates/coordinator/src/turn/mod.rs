@@ -2724,7 +2724,7 @@ async fn dispatch_external_tool_call(
                     keyring,
                     ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
                     format!("tool:{}", manifest.name),
-                    &manifest.uses,
+                    &manifest.uses, None,
                     std::time::Duration::from_secs(manifest.timeout_seconds as u64)
                         + crate::jobs::k8s::TIMEOUT_SLACK,
                 ) {
@@ -2913,7 +2913,7 @@ async fn dispatch_external_tool_call(
                     keyring,
                     ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
                     format!("capability:{}", capability.name),
-                    &capability.uses,
+                    &capability.uses, None,
                     crate::capability::delegation_ttl(),
                 ) {
                     Ok(d) => d,

@@ -1064,6 +1064,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
     );
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: u.to_string(),
         via: "capability:rag".into(),
         mode: DelegationMode::Turn,
@@ -1090,6 +1091,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
     }
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: "capability:rag".into(),
         mode: DelegationMode::Service,

@@ -371,6 +371,7 @@ async fn agent_world(pool: &PgPool, w: &Wiring) -> AgentWorld {
     let ring = w.keyring.clone();
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: principal.0.to_string(),
         via: VIA.into(),
         mode: DelegationMode::Turn,

@@ -1064,6 +1064,7 @@ pub async fn serve_gateway(w: &W, f: &Fetching) -> String {
 fn turn_delegation(w: &W, via: &str, turn: &str, conv: &str) -> String {
     let claims = kubeclaw_broker::DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: w.alice.0.to_string(),
         via: format!("capability:{via}"),
         mode: kubeclaw_broker::DelegationMode::Turn,

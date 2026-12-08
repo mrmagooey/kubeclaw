@@ -266,6 +266,18 @@ pub struct GatewayConfig {
     pub pools: permits::PoolConfig,
 }
 
+/// The switch for guards on service-mode `/mcp` calls (C8).
+const SERVICE_GUARDS_ENV: &str = "KUBECLAW_GATEWAY_SERVICE_GUARDS";
+
+/// `on` (default) or `off`; anything else fails startup.
+fn parse_service_guards(raw: Option<String>) -> anyhow::Result<bool> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => anyhow::bail!("{SERVICE_GUARDS_ENV} must be `on` or `off`, got {other:?}"),
+    }
+}
+
 /// A comma-separated model list: trimmed, empty entries dropped.
 fn parse_models(raw: Option<String>) -> Vec<String> {
     raw.map(|s| {
@@ -491,6 +503,9 @@ pub struct GatewayState {
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
+    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
+    /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
+    pub(crate) service_guards: bool,
 }
 
 impl GatewayState {
@@ -571,6 +586,10 @@ impl GatewayState {
             broker_base_url.to_string(),
             keyring.clone(),
         ));
+        let service_guards = parse_service_guards(std::env::var(SERVICE_GUARDS_ENV).ok())?;
+        if !service_guards {
+            tracing::warn!("{SERVICE_GUARDS_ENV}=off: a service-mode /mcp call is NOT shown to the on_tool_call guards (the pre-C8 hole is open)");
+        }
         let pre_auth = Arc::new(Semaphore::new(config.max_pre_auth));
         let pools = permits::PoolSet::new(&config.pools);
         Ok(GatewayState {
@@ -607,7 +626,14 @@ impl GatewayState {
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
+            service_guards,
         })
+    }
+
+    /// Test and startup override of the service-guard switch (production reads `KUBECLAW_GATEWAY_SERVICE_GUARDS` in `try_new`).
+    pub fn with_service_guards(mut self, on: bool) -> Self {
+        self.service_guards = on;
+        self
     }
 
     /// Wires the TokenReview client (production: `K8sTokenReviewer`). Without one the exchange route is a 404.
@@ -1371,6 +1397,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_service_guard_switch_defaults_on_and_rejects_noise() {
+        assert!(parse_service_guards(None).unwrap());
+        assert!(parse_service_guards(Some("on".into())).unwrap());
+        assert!(!parse_service_guards(Some(" off ".into())).unwrap());
+        assert!(parse_service_guards(Some("maybe".into())).is_err());
+    }
+
+    #[test]
     fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds_plus_two_listings() {
         assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(133));
         assert_eq!(
@@ -2026,6 +2060,7 @@ mod pipeline_unit_tests {
         .unwrap();
         let claims = DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: user.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -2077,6 +2112,7 @@ mod task_admission_tests {
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.0.to_string(),
             via: via.into(),
             mode: DelegationMode::Task,
@@ -2155,7 +2191,7 @@ mod task_admission_tests {
             .await
             .unwrap();
         let uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
-        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().expect("a token");
+        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().expect("a token");
         let claims = ring.verify_delegation(&tok).unwrap();
         let (principal, channel) = admit_session(&state, &claims, "llm", false).await.expect("admitted while svc:g is active");
         assert_eq!((principal.0, channel), (id, None));
@@ -2164,7 +2200,7 @@ mod task_admission_tests {
             matches!(admit_session(&state, &claims, "llm", false).await, Err(Reason::TokenRevoked)),
             "the outstanding delegation is revoked by the rotation"
         );
-        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().unwrap()).unwrap();
+        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().unwrap()).unwrap();
         assert!(admit_session(&state, &fresh, "llm", false).await.is_ok(), "control: a delegation minted after the rotation is admitted");
     }
 }

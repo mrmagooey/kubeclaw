@@ -112,6 +112,7 @@ async fn new_job(gw: &Gw, tool: &str) -> TaskId {
 fn claims(gw: &Gw, tool: &str, id: TaskId) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: gw.user.to_string(),
         via: format!("tool:{tool}"),
         mode: DelegationMode::Task,

@@ -309,6 +309,7 @@ async fn insert_capability(pool: &PgPool, name: &str, uses: Value) {
 fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Turn,
@@ -323,6 +324,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Service,
@@ -2868,7 +2870,7 @@ async fn a_policy_denied_caller_of_a_gated_tool_gets_not_permitted_not_approval(
     assert!(rec.list_identities.lock().unwrap().is_empty(), "a refusal in the check phase lists nothing (N1 step 9 comes later)");
 }
 
-/// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` NULL.
+/// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` `service:<capability>` (C8).
 #[tokio::test]
 async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
     let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
@@ -2883,7 +2885,7 @@ async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
     assert_eq!(rec.calls().len(), 0);
     let rows = approval_rows(&gw.pool, svc).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.iter().all(|r| r.4.is_none() && r.5 == "capability:summarise" && r.3 == "workload_call"));
+    assert!(rows.iter().all(|r| r.4.as_deref() == Some("service:summarise") && r.5 == "capability:summarise" && r.3 == "workload_call"));
     // D15: a gateway call has no model, so NO audit row of the call (authorization or approval) carries a rationale.
     let with_rationale: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE rationale IS NOT NULL")
         .fetch_one(&gw.pool)
@@ -6213,6 +6215,7 @@ async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_t
 fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Task,

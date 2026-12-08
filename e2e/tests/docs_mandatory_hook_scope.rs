@@ -10,7 +10,7 @@ const CARVE_OUT: &str = "A mandatory (`scope: \"all\"`) `kubeclaw.on_turn_reply`
 const ANON_QUOTA: &str = "An anonymous sender reaches a guard only if an `llm_turn` quota bucket exists for the anonymous principal or the channel instance; otherwise the turn is refused before any hook runs.";
 const SVC_OFF: &str = "Disabling or retiring the service principal `svc:<capability>` makes an `all` guard that declares `uses` follow its `on_error`: an open guard is skipped (with a warning in the coordinator log, not visible to the user), a closed guard refuses every covered operation.";
 /// The remaining hole, in those words wherever the docs promise coverage (spec 4.10 item 1).
-const SERVICE_HOLE: &str = "Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards.";
+const SERVICE_HOLE: &str = "Service-mode `/mcp` calls (a capability acting as itself) are guarded by `on_tool_call` guards, including `all` guards, as the capability's service principal `svc:<capability>` with no channel. What stays open: a capability's own guard never guards its own calls; a guard's `ask` is refused, because a service call has nobody to ask; no `on_tool_result` or `/v1/messages` guard sees a service call; `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` restores the old skip; and a guard's own chain of `/mcp` calls is bounded (hop limit 2, `guard_chain_too_deep`, and a guard must call through the delegation it was handed or is refused `guard_hops_required`).";
 
 #[test]
 fn the_author_guide_documents_mandatory_scope() {
