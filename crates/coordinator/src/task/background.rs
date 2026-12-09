@@ -666,7 +666,7 @@ pub async fn finish_with_rules(
 }
 
 /// E2 (V9): a failed task's result gets the egress note when the broker refused connections for it (the task id is its Job id; one
-/// query, no wait: the task has long since run). The note is a fixed-phrase text block; a store error adds nothing.
+/// query, no wait; a task that failed within the broker's flush window (about 200 ms) can miss events that have not arrived yet). The note is a fixed-phrase text block; a store error adds nothing.
 async fn add_egress_note(pool: &PgPool, task_id: uuid::Uuid, content: &mut serde_json::Value) {
     let Some(found) = crate::turn::egress_tag::lookup(pool, task_id, Duration::ZERO, false).await else {
         return;

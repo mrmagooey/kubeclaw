@@ -405,12 +405,19 @@ pub fn summary_json(s: &TurnSummary) -> Value {
     })
 }
 
-/// The `egress_denied` object of a `tool.finished`: the count and the destinations, never a principal.
-fn egress_denied_json(e: &kubeclaw_store::egress::DeniedSummary) -> Value {
+/// The `egress_denied` object of a `tool.finished`: the count and the refusals, never a principal. A destination derives from the
+/// model-chosen arguments, so it is a detail field: only `Level::Detail` carries `dest`.
+fn egress_denied_json(e: &kubeclaw_store::egress::DeniedSummary, detail: bool) -> Value {
     let items: Vec<Value> = e
         .items
         .iter()
-        .map(|i| json!({"dest": i.dest, "reason": i.reason, "source": i.source}))
+        .map(|i| {
+            if detail {
+                json!({"dest": i.dest, "reason": i.reason, "source": i.source})
+            } else {
+                json!({"reason": i.reason, "source": i.source})
+            }
+        })
         .collect();
     json!({"count": e.count, "items": items})
 }
@@ -507,7 +514,7 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             put("refused_by", json!(refused_by.map(RefusedBy::as_str)));
             put("filtered", json!(filtered.as_str()));
             if let Some(e) = egress_denied {
-                put("egress_denied", egress_denied_json(e));
+                put("egress_denied", egress_denied_json(e, detail));
             }
             if let (true, Some(d)) = (detail, d) {
                 put("result_text", json!(d.result_text));
@@ -659,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn egress_denied_is_projected_at_both_levels_only_when_present() {
+    fn egress_denied_is_projected_at_both_levels_with_dest_at_detail_only() {
         let mut e = detail_finished();
         for level in [Level::Status, Level::Detail] {
             assert!(project(&e, "ep", level, true)
@@ -670,10 +677,17 @@ mod tests {
             EventBody::ToolFinished { egress_denied, .. } => *egress_denied = Some(denied()),
             _ => unreachable!(),
         }
-        let want = json!({"count": 9, "items": [{"dest": "evil.example:443", "reason": "not_admitted", "source": "broker"}]});
-        for level in [Level::Status, Level::Detail] {
-            assert_eq!(project(&e, "ep", level, false)["egress_denied"], want);
-        }
+        // A destination derives from the model's arguments: Detail only.
+        let status = json!({"count": 9, "items": [{"reason": "not_admitted", "source": "broker"}]});
+        let detail = json!({"count": 9, "items": [{"dest": "evil.example:443", "reason": "not_admitted", "source": "broker"}]});
+        assert_eq!(
+            project(&e, "ep", Level::Status, false)["egress_denied"],
+            status
+        );
+        assert_eq!(
+            project(&e, "ep", Level::Detail, false)["egress_denied"],
+            detail
+        );
     }
 
     #[test]

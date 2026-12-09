@@ -1021,4 +1021,9 @@ fn egress_denied_is_kept_when_detail_is_not_allowed() {
     let evs = events_of(&h, "a");
     let kept = evs.iter().any(|e| matches!(&e.body, EventBody::ToolFinished { egress_denied: Some(d), detail: None, .. } if *d == denied));
     assert!(kept, "{evs:?}");
+    // The reader of an entry that keeps no detail is at Status: the count and reasons, never the destination.
+    let ev = evs.iter().find(|e| matches!(e.body, EventBody::ToolFinished { .. })).unwrap();
+    let v = super::event::project(ev, "ep", crate::activity::access::Level::Status, true);
+    assert_eq!(v["egress_denied"], json!({"count": 3, "items": [{"reason": "deny_list", "source": "broker"}]}));
+    assert!(!v.to_string().contains("d:1"), "{v}");
 }

@@ -267,10 +267,15 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
     );
     let items = denied["items"].as_array().context("egress_denied.items")?;
     ensure!(
-        items.iter().any(|i| i["reason"] == "not_admitted"
-            && i["dest"].as_str() == Some(dest)
-            && i["source"] == "broker"),
-        "no not_admitted broker item for {dest}: {denied}"
+        items
+            .iter()
+            .any(|i| i["reason"] == "not_admitted" && i["source"] == "broker"),
+        "no not_admitted broker item: {denied}"
+    );
+    // The admin reads at status level here (the instance keeps no activity detail): the destination is a detail field.
+    ensure!(
+        items.iter().all(|i| i.get("dest").is_none()),
+        "egress_denied carries a dest at status level: {denied}"
     );
     ensure!(
         !denied.to_string().contains("principal"),

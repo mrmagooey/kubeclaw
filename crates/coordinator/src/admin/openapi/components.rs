@@ -452,7 +452,7 @@ fn activity_event() -> Value {
                     "egress_denied",
                     json!({
                         "type": "object",
-                        "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five destinations, most refused first. `items` is empty when only the folded row exists. Not tool output; never a principal.",
+                        "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five items, most refused first (`dest` at detail level only). `items` is empty when only the folded row exists. Not tool output; never a principal.",
                         "required": ["count", "items"],
                         "properties": {
                             "count": { "type": "integer" },
@@ -460,9 +460,9 @@ fn activity_event() -> Value {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
-                                    "required": ["dest", "reason", "source"],
+                                    "required": ["reason", "source"],
                                     "properties": {
-                                        "dest": { "type": "string", "description": "`host:port` as the broker saw it; render as clipped text." },
+                                        "dest": { "type": "string", "description": "Detail level only (it derives from the model's arguments): `host:port` as the broker saw it; render as clipped text." },
                                         "reason": { "type": "string", "description": "The broker's refusal reason (open-ended string)." },
                                         "source": { "type": "string", "description": "`broker` or `cni`." }
                                     }
