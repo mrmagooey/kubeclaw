@@ -666,8 +666,12 @@ pub(super) mod background_tests {
             j["metadata"].get("annotations").is_none(),
             "kubeclaw.io/fed is absent until fed"
         );
-        // The T3 posture: the pod template is BYTE-FOR-BYTE the foreground one (`workload=true` is load-bearing).
-        assert_eq!(j["spec"]["template"], spec(None)["spec"]["template"]);
+        // The T3 posture: the pod template is BYTE-FOR-BYTE the foreground one (`workload=true` is load-bearing), except for the egress
+        // job-id annotation, which a background Job carries as its task id.
+        let mut template = j["spec"]["template"].clone();
+        assert_eq!(template["metadata"]["annotations"], json!({"kubeclaw.io/job-id": TASK}));
+        template["metadata"].as_object_mut().unwrap().remove("annotations");
+        assert_eq!(template, spec(None)["spec"]["template"]);
         assert_eq!(
             j["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/workload"],
             "true"

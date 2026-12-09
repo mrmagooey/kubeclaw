@@ -2009,16 +2009,16 @@ Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource
 
 ### GET /admin/egress-events
 
-Grant `admin:audit`, read. The outbound attempts the tool broker refused or that failed (INSTALL, "Egress events"), aggregated: one row per source, attribution scope, `entry`, `dest` and `reason`, with a `count` and the first and last time seen. Newest id first, keyset-paged (`limit`, `cursor`; the same defaults and maximum as [GET /admin/audit/authz](#get-adminauditauthz)). A row carries these keys, always present:
+Grant `admin:audit`, read. The outbound attempts the tool broker refused or that failed, and the egress a Cilium network policy dropped (INSTALL, "Egress events"; the ingest route `POST /v1/egress-events` is not part of this API: it is the gateway listener's, and takes `source: broker` from the broker's `egress-report` token and `source: cni` only from the flow reader's ServiceAccount token, `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT`), aggregated: one row per source, attribution scope, `entry`, `dest` and `reason`, with a `count` and the first and last time seen. Newest id first, keyset-paged (`limit`, `cursor`; the same defaults and maximum as [GET /admin/audit/authz](#get-adminauditauthz)). A row carries these keys, always present:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | integer | the row id (the cursor is keyset on it) |
-| `source` | string | `broker` (`cni` is reserved for a later cycle) |
+| `source` | string | `broker` (the egress broker) or `cni` (the Hubble flow reader, a Cilium policy drop: `entry` is `cni`, `dest` the backend pod `ip:port`, `reason` `network_policy`; the count is approximate, since Hubble can repeat a SYN) |
 | `scope` | string | the attribution key: `job:<id>` (a registered tool Job or background task), `workload:<id>` (the broker token named a workload no row exists for yet), `turn:<id>`, `principal:<id>` or `unattributed` |
 | `entry` | string | the broker entry the attempt came through (a catalog target name, or the proxy entry) |
 | `dest` | string | `host:port` or `ip:port` only, lower-cased; `*` on a fold row |
-| `reason` | string | `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: no broker site reports it yet), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed` or `not_ipv4`; `other` on a fold row |
+| `reason` | string | `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: no broker site reports it yet), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4` or `network_policy` (a CNI drop, `source` `cni` only); `other` on a fold row |
 | `workload` | string or `null` | the broker token's `workload` claim |
 | `user` | user reference or `null` | the user (the table column is `principal`; the API key follows convention 8); `null` for an unattributed row; `username` inside it is `null` once the user is gone |
 | `job_id`, `turn_id`, `call_id`, `tool`, `task_id`, `agent_run_id` | string or `null` | the attribution the job's registration gave (a mapping always wins over what the event itself said) |

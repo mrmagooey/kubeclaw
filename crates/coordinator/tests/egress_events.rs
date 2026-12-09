@@ -2,11 +2,12 @@
 //! authentication and refusals, the body and field caps, aggregation and the per-scope caps, the rate limits, the pool, and the backfill
 //! of events that arrived before their `egress_workload` row.
 mod common;
-use common::{gateway_code, insert_user};
+use common::{gateway_code, insert_user, sa_claims, sa_token};
 
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
 use kubeclaw_coordinator::gateway::exchange::ManualClock;
 use kubeclaw_coordinator::gateway::permits::Pool;
+use kubeclaw_coordinator::gateway::token_review::{FakeTokenReviewer, ReviewOutcome};
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_policy::SqlPolicyEngine;
@@ -27,6 +28,13 @@ struct Gw {
 }
 
 async fn world_with(env: &'static [(&'static str, &'static str)]) -> Gw {
+    world_tweaked(env, |s| s).await
+}
+
+async fn world_tweaked(
+    env: &'static [(&'static str, &'static str)],
+    tweak: impl FnOnce(GatewayState) -> GatewayState,
+) -> Gw {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
     let clock = ManualClock::default();
@@ -36,7 +44,7 @@ async fn world_with(env: &'static [(&'static str, &'static str)]) -> Gw {
             .map(|(_, v)| v.to_string())
     })
     .unwrap();
-    let state = Arc::new(
+    let state = Arc::new(tweak(
         GatewayState::try_new(
             pool.clone(),
             Arc::new(SqlPolicyEngine::new(pool.clone())),
@@ -47,7 +55,7 @@ async fn world_with(env: &'static [(&'static str, &'static str)]) -> Gw {
         )
         .unwrap()
         .with_egress_clock(clock.clock()),
-    );
+    ));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
@@ -1077,4 +1085,345 @@ async fn an_event_of_an_erased_user_is_dropped_and_counted() {
         "only the event with no user is stored"
     );
     assert!(counter(r#"kubeclaw_egress_events_dropped_total{reason="erased"}"#) - before >= 1);
+}
+
+// ---- E3: the Hubble flow reader posts `source: cni` ----
+
+const READER: &str = "kubeclaw-flow/reader";
+
+/// A gateway whose reader identity is `READER`, with a TokenReview that believes the token's own subject (and counts its calls).
+async fn world_cni() -> (Gw, Arc<FakeTokenReviewer>) {
+    let reviewer = FakeTokenReviewer::trusting();
+    let r = reviewer.clone();
+    let gw = world_tweaked(&[], move |s| {
+        s.with_token_reviewer(r).with_flow_reader(
+            kubeclaw_coordinator::config::parse_flow_reader_service_account(Some(READER)).unwrap(),
+        )
+    })
+    .await;
+    (gw, reviewer)
+}
+
+fn sa_bearer(ns: &str, sa: &str) -> (&'static str, String) {
+    (
+        "authorization",
+        format!("Bearer {}", sa_token(sa_claims(ns, sa, 600))),
+    )
+}
+
+fn reader_bearer() -> (&'static str, String) {
+    sa_bearer("kubeclaw-flow", "reader")
+}
+
+fn cni_ev(dest: &str, workload: Option<&str>) -> Value {
+    let mut e = json!({"entry": "cni", "dest": dest, "reason": "network_policy", "at": "2026-12-08T10:13:20Z", "count": 3});
+    if let Some(w) = workload {
+        e["workload"] = json!(w);
+    }
+    e
+}
+
+fn cni_batch(events: Vec<Value>) -> Vec<u8> {
+    serde_json::to_vec(&json!({"source": "cni", "events": events})).unwrap()
+}
+
+/// (source, scope, entry, dest, reason, count) of every row, ordered.
+async fn rows_with_source(pool: &PgPool) -> Vec<(String, String, String, String, String, i64)> {
+    sqlx::query_as("SELECT source, scope, entry, dest, reason, count FROM egress_event ORDER BY source, scope, entry, dest, reason").fetch_all(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_flow_reader_token_posts_cni_events() {
+    let (gw, reviewer) = world_cni().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let job = Uuid::new_v4();
+    register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
+    let body = cni_batch(vec![
+        cni_ev("10.244.0.28:9003", Some(&job.to_string())),
+        cni_ev("10.244.0.29:5432", Some("capability:echo")),
+        cni_ev("[2001:db8::1]:443", None),
+    ]);
+    let got = send(&gw, &[reader_bearer()], body.clone()).await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(got.json()["accepted"], 3);
+    assert_eq!(got.json()["invalid"], 0);
+    let rows = rows_with_source(&gw.pool).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|r| r.0 == "cni" && r.2 == "cni" && r.4 == "network_policy"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.1 == format!("job:{job}") && r.3 == "10.244.0.28:9003" && r.5 == 3),
+        "scoped to the job: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.1 == "unattributed" && r.3 == "[2001:db8::1]:443"),
+        "{rows:?}"
+    );
+    // The admin filter finds them.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM egress_event WHERE source = 'cni' AND job_id = $1"
+        )
+        .bind(job)
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    // A second post of the same token is served from the review cache: one TokenReview in all.
+    assert_eq!(send(&gw, &[reader_bearer()], body).await.status, 200);
+    assert_eq!(reviewer.calls(), 1, "the positive review is cached");
+    assert_eq!(
+        total_count(&gw.pool, "job:%").await,
+        6,
+        "folded into the same row"
+    );
+}
+
+#[tokio::test]
+async fn a_capability_service_account_cannot_post_cni() {
+    let (gw, reviewer) = world_cni().await;
+    let body = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);
+    // A capability's SA, the reader's name in another namespace, and the reader's namespace with another SA.
+    for (ns, sa) in [
+        ("acme", "ext"),
+        ("other", "reader"),
+        ("kubeclaw-flow", "reader2"),
+    ] {
+        let got = send(&gw, &[sa_bearer(ns, sa)], body.clone()).await;
+        assert_eq!(
+            (got.status, got.code().as_str()),
+            (403, "not_permitted"),
+            "{ns}/{sa}: {}",
+            got.text
+        );
+    }
+    assert_eq!(
+        reviewer.calls(),
+        0,
+        "a foreign identity never costs a TokenReview"
+    );
+    // The reader's claimed subject with a review that says otherwise (a forged token) is a 401.
+    let forged = FakeTokenReviewer::new(|_| Ok(ReviewOutcome::default()));
+    let gw2 = world_tweaked(&[], move |s| {
+        s.with_token_reviewer(forged).with_flow_reader(
+            kubeclaw_coordinator::config::parse_flow_reader_service_account(Some(READER)).unwrap(),
+        )
+    })
+    .await;
+    let got = send(&gw2, &[reader_bearer()], body.clone()).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (401, "invalid_token"),
+        "{}",
+        got.text
+    );
+    // A review that names another user than the token's subject is refused too.
+    let other =
+        FakeTokenReviewer::new(|_| Ok(ReviewOutcome::pod_bound("system:serviceaccount:acme:ext")));
+    let gw3 = world_tweaked(&[], move |s| {
+        s.with_token_reviewer(other).with_flow_reader(
+            kubeclaw_coordinator::config::parse_flow_reader_service_account(Some(READER)).unwrap(),
+        )
+    })
+    .await;
+    assert_eq!(send(&gw3, &[reader_bearer()], body).await.status, 401);
+    for gw in [&gw, &gw2, &gw3] {
+        assert!(rows(&gw.pool).await.is_empty(), "nothing was stored");
+    }
+}
+
+#[tokio::test]
+async fn an_egress_report_token_cannot_post_cni_and_the_reader_cannot_post_broker() {
+    let (gw, _) = world_cni().await;
+    let cni = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);
+    let got = send(&gw, &[bearer(&gw)], cni.clone()).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (403, "not_permitted"),
+        "{}",
+        got.text
+    );
+    // The broker's own shapes are unchanged: no `source`, or an explicit `broker`.
+    assert_eq!(
+        post(&gw, &json!({"events": [ev("a.example:443")]}))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"source": "broker", "events": [ev("b.example:443")]})
+        )
+        .await
+        .status,
+        200
+    );
+    // The reader: no source (= broker), an explicit broker, and a broker-shaped event under `cni` are all refused.
+    let no_source = serde_json::to_vec(&json!({"events": [ev("c.example:443")]})).unwrap();
+    let explicit =
+        serde_json::to_vec(&json!({"source": "broker", "events": [ev("c.example:443")]})).unwrap();
+    for body in [no_source, explicit] {
+        let got = send(&gw, &[reader_bearer()], body).await;
+        assert_eq!(
+            (got.status, got.code().as_str()),
+            (403, "not_permitted"),
+            "{}",
+            got.text
+        );
+    }
+    // An unknown source is a malformed body, for either caller.
+    let odd =
+        serde_json::to_vec(&json!({"source": "other", "events": [ev("c.example:443")]})).unwrap();
+    assert_eq!(send(&gw, &[reader_bearer()], odd.clone()).await.status, 400);
+    assert_eq!(send(&gw, &[bearer(&gw)], odd).await.status, 400);
+    let stored = rows_with_source(&gw.pool).await;
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|r| r.0 == "broker"), "{stored:?}");
+}
+
+#[tokio::test]
+async fn cni_events_require_reason_network_policy_and_broker_events_refuse_it() {
+    let (gw, _) = world_cni().await;
+    // From the reader: a broker reason is skipped and counted, the valid one is stored.
+    let mut wrong = cni_ev("10.244.0.1:80", None);
+    wrong["reason"] = json!("not_admitted");
+    let got = send(
+        &gw,
+        &[reader_bearer()],
+        cni_batch(vec![wrong.clone(), cni_ev("10.244.0.2:80", None)]),
+    )
+    .await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(
+        (
+            got.json()["accepted"].clone(),
+            got.json()["invalid"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    // A batch with only wrong-reason events has no valid event.
+    assert_eq!(
+        send(&gw, &[reader_bearer()], cni_batch(vec![wrong]))
+            .await
+            .status,
+        400
+    );
+    // From the broker: `network_policy` is skipped and counted.
+    let mut np = ev("a.example:443");
+    np["reason"] = json!("network_policy");
+    let got = post(&gw, &json!({"events": [np.clone(), ev("b.example:443")]})).await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(
+        (
+            got.json()["accepted"].clone(),
+            got.json()["invalid"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    assert_eq!(post(&gw, &json!({"events": [np]})).await.status, 400);
+    let stored = rows_with_source(&gw.pool).await;
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(stored
+        .iter()
+        .any(|r| r.0 == "cni" && r.4 == "network_policy"));
+    assert!(stored
+        .iter()
+        .any(|r| r.0 == "broker" && r.4 == "not_admitted"));
+}
+
+#[tokio::test]
+async fn cni_posting_is_off_without_the_reader_identity() {
+    let gw = world_tweaked(&[], |s| {
+        s.with_token_reviewer(FakeTokenReviewer::trusting())
+    })
+    .await;
+    let body = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);
+    // A well-formed service account token is refused outright (and never reviewed); junk stays a 401.
+    let got = send(&gw, &[reader_bearer()], body.clone()).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (403, "not_permitted"),
+        "{}",
+        got.text
+    );
+    assert_eq!(
+        send(
+            &gw,
+            &[("authorization", "Bearer not.a.jwt".into())],
+            body.clone()
+        )
+        .await
+        .status,
+        401
+    );
+    let got = send(&gw, &[bearer(&gw)], body).await;
+    assert_eq!(
+        got.status, 403,
+        "the broker's token cannot post cni either: {}",
+        got.text
+    );
+    assert!(rows(&gw.pool).await.is_empty());
+}
+
+#[tokio::test]
+async fn cni_events_ignore_a_claimed_principal_and_use_their_own_source_bucket() {
+    let (gw, _) = world_cni().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let mut e = cni_ev("10.244.0.5:80", None);
+    e["principal"] = json!(user.to_string());
+    e["turn"] = json!("turn-x");
+    assert_eq!(
+        send(&gw, &[reader_bearer()], cni_batch(vec![e]))
+            .await
+            .status,
+        200
+    );
+    let scope: String = sqlx::query_scalar("SELECT scope FROM egress_event WHERE source = 'cni'")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        scope, "unattributed",
+        "only a registered Job attributes a CNI row"
+    );
+    // The broker's unattributed bucket is not the reader's: the reader spends its whole burst, the broker is unaffected.
+    let mut big = cni_ev("10.244.0.6:80", None);
+    big["count"] = json!(997); // the first event above took 3
+    let got = send(&gw, &[reader_bearer()], cni_batch(vec![big])).await;
+    assert_eq!(
+        (got.status, got.json()["rate_limited"].clone()),
+        (200, json!(0)),
+        "{}",
+        got.text
+    );
+    let got = send(
+        &gw,
+        &[reader_bearer()],
+        cni_batch(vec![cni_ev("10.244.0.7:80", None)]),
+    )
+    .await;
+    assert_eq!(
+        got.json()["rate_limited"],
+        3,
+        "the reader's bucket is empty: {}",
+        got.text
+    );
+    let mut big = ev("big.example:443");
+    big["count"] = json!(1000);
+    let got = post(&gw, &json!({"events": [big]})).await;
+    assert_eq!(
+        (got.status, got.json()["rate_limited"].clone()),
+        (200, json!(0)),
+        "{}",
+        got.text
+    );
 }
