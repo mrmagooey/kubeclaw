@@ -42,7 +42,7 @@ impl Metrics {
             history: Mutex::new(Vec::new()),
             connected: Gauge::new(
                 "kubeclaw_flow_reader_connected",
-                "1 while a Hubble flow stream is open.",
+                "1 from a successful dial until the stream ends.",
             ),
             flows: CounterVec::new(
                 "kubeclaw_flow_reader_flows_total",

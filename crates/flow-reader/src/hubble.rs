@@ -480,5 +480,9 @@ mod tests {
             0.0,
             "the gauge is 0 once the reader stopped on a closed stream"
         );
+        // dial, EOF, redial, stop: a history, so a stalled host cannot miss the 0 between streams.
+        let mut seq = metrics.history.lock().unwrap().clone();
+        seq.dedup();
+        assert_eq!(seq, [true, false, true, false]);
     }
 }
