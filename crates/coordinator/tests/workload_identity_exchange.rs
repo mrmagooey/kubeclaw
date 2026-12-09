@@ -96,6 +96,7 @@ async fn world_with(
         state = state.with_token_reviewer(r);
     }
     let state = Arc::new(tweak(state));
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
@@ -353,14 +354,23 @@ async fn the_exchanged_token_drives_the_g5b_task_routes() {
 #[tokio::test]
 async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_the_principal_is_disabled(
 ) {
-    use kubeclaw_coordinator::{CallResult, FakeCapability};
+    use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
+    // N1 step 9: the callee's tool is resolved against its listing, so `x` must be listed.
     let fake = Arc::new(FakeCapability::new(
-        vec![],
+        vec![McpTool {
+            name: "x".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
+        }],
         std::collections::HashMap::from([(
             "x".to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "peer-ok"}]),
                 is_error: false,
+                structured_content: None,
             },
         )]),
     ));
@@ -413,7 +423,12 @@ async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_th
         text.contains("peer-ok") && !text.contains("isError\":true"),
         "{text}"
     );
-    let calls = fake.calls_with_delegation();
+    // The fake also records the listing (tool name empty) that N1 step 9 takes before the call.
+    let calls: Vec<_> = fake
+        .calls_with_delegation()
+        .into_iter()
+        .filter(|(c, _)| !c.2.is_empty())
+        .collect();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let child = w
         .ring
@@ -435,7 +450,11 @@ async fn the_exchanged_token_drives_a_capability_to_capability_mcp_call_until_th
         (403, "principal_disabled"),
         "{text}"
     );
-    assert_eq!(fake.calls().len(), 1, "and the callee is not dialled again");
+    assert_eq!(
+        fake.calls().iter().filter(|c| !c.2.is_empty()).count(),
+        1,
+        "and the callee is not dialled again"
+    );
 }
 
 #[tokio::test]
@@ -740,6 +759,7 @@ async fn adding_workload_to_a_capability_with_a_minted_token_revokes_that_token_
         .mint_delegation(
             &kubeclaw_broker::DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: w.svc.to_string(),
                 via: "capability:ext".into(),
                 mode: DelegationMode::Service,
@@ -1136,7 +1156,10 @@ async fn without_a_reviewer_the_route_is_a_404_operation_not_configured() {
 async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
     let w = world_with(Some(FakeTokenReviewer::trusting()), |s| {
         s.with_body_read_timeout(Duration::from_millis(1500))
-            .with_max_in_flight(1)
+            .with_max_pre_auth(1)
+            .with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(
+                1,
+            ))
     })
     .await;
     let stalled = || {
@@ -1162,7 +1185,7 @@ async fn a_stalled_body_is_a_408_and_a_full_house_is_a_429_concurrency_cap() {
         }
     });
     let start = std::time::Instant::now();
-    while w.state.permits_available() != 0 {
+    while w.state.pre_auth_available() != 0 {
         assert!(
             start.elapsed() < HANG,
             "the first request never took its permit"
@@ -1429,4 +1452,61 @@ async fn review_unavailable_503s_write_one_deduped_unverified_audit_row_error_an
             None
         )]
     );
+}
+
+/// A reviewer whose TokenReview never answers.
+struct HangingReviewer;
+
+#[async_trait::async_trait]
+impl TokenReviewer for HangingReviewer {
+    async fn review(
+        &self,
+        _token: &str,
+    ) -> anyhow::Result<kubeclaw_coordinator::gateway::token_review::ReviewOutcome> {
+        std::future::pending().await
+    }
+}
+
+/// C4: the credential is not verified until the review answers, so a pending review holds a pre-auth permit and NO `other` permit.
+#[tokio::test]
+async fn a_pending_token_review_holds_a_pre_auth_permit_and_no_other_permit() {
+    use kubeclaw_coordinator::gateway::permits::Pool;
+    let w = Arc::new(world_with(Some(Arc::new(HangingReviewer)), |s| s).await);
+    let (pre, other) = (
+        w.state.pre_auth_available(),
+        w.state.pool_available(Pool::Other),
+    );
+    let held = tokio::spawn({
+        let w = w.clone();
+        async move { w.exchange(&valid_token()).await.0 }
+    });
+    let start = std::time::Instant::now();
+    while w.state.pre_auth_available() != pre - 1 {
+        assert!(
+            start.elapsed() < HANG,
+            "the request never took its pre-auth permit"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        w.state.pool_available(Pool::Other),
+        other,
+        "an unverified exchange holds no `other` permit"
+    );
+    assert_eq!(
+        w.state.pre_auth_available(),
+        pre - 1,
+        "it still holds its pre-auth permit"
+    );
+    held.abort();
+    let _ = held.await;
+    let start = std::time::Instant::now();
+    while w.state.pre_auth_available() != pre {
+        assert!(
+            start.elapsed() < HANG,
+            "the pre-auth permit was not released"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

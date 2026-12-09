@@ -680,6 +680,45 @@ async fn an_unavailable_profile_is_one_answer_and_writes_nothing() {
 }
 
 #[tokio::test]
+async fn a_start_with_a_key_carries_the_key_in_the_run_row_and_a_missing_key_creates_nothing() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    // A key that cannot be read (here: not a key of this principal) refuses the start with an internal error; nothing is created.
+    let mut ghost = req(w.ann, Some("a"), "t", false);
+    ghost.api_key = Some(Uuid::new_v4());
+    assert!(matches!(
+        w.launcher.start(ghost).await,
+        ApiStartOutcome::Internal
+    ));
+    assert_eq!(
+        (
+            tasks(&w.pool).await,
+            conversations(&w.pool).await,
+            run_rows(&w.pool).await
+        ),
+        (0, 0, 0)
+    );
+    // Twin: a real key starts, and the very row the insert wrote names it.
+    let key = match kubeclaw_store::api_key::create(&w.pool, w.ann.0, "ci", None)
+        .await
+        .unwrap()
+    {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key name taken"),
+    };
+    let mut keyed = req(w.ann, Some("b"), "t", false);
+    keyed.api_key = Some(key);
+    let run = run_of(w.launcher.start(keyed).await);
+    let (kid, kname): (Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT api_key_id, api_key_name FROM agent_run WHERE id = $1")
+            .bind(run.row.id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((kid, kname.as_deref()), (Some(key), Some("ci")));
+}
+
+#[tokio::test]
 async fn a_missing_system_instance_is_unavailable_before_anything_is_authorized() {
     let _s = SERIAL.lock().await;
     let w = world(vec![]).await;

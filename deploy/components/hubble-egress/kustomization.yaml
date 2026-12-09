@@ -1,0 +1,93 @@
+# Opt-in: the Cilium flow reader (docs/specs/2026-12-09-v2-egress-visibility.md, E3). A DaemonSet in its OWN namespace reads Cilium
+# Hubble's local Unix socket on every node, keeps the policy-DROPPED egress flows of KubeClaw pods and posts them, as `source: cni`
+# events with reason `network_policy`, to the coordinator's /v1/egress-events route (docs/INSTALL.md, "Egress events: Cilium drops").
+# NOT part of the base. Cilium with Hubble enabled is a prerequisite. Include it from a layer ABOVE the kustomization that sets
+# `namespace:`, and do NOT set `namespace:` in that layer (it would also move the reader's own objects out of
+# `kubeclaw-flow-reader`):
+#
+#   resources:
+#     - ../production            # or your copy of it, which sets `namespace:`
+#   components:
+#     - ../../components/hubble-egress
+#
+# What it adds: the Namespace `kubeclaw-flow-reader` (Pod Security `privileged`: a hostPath volume needs it), the ServiceAccount, a Role
+# that lets the reader `get` pods IN THE KUBECLAW NAMESPACE only (and a RoleBinding), the DaemonSet, and, on the coordinator, the env var
+# KUBECLAW_FLOW_READER_SERVICE_ACCOUNT plus one more ingress rule on `coordinator-gateway-ingress` (port 9003 from the reader's namespace).
+# Nothing here needs an egress policy for the reader: the base's default-deny egress policies select pods in the KubeClaw namespace only.
+#
+# ACCEPTED RISK (PROJECT-STATE risk 502): a privileged namespace runs a root pod with ONE host socket (hubble.sock) mounted; the
+# directory, and with it the agent API socket cilium.sock, is deliberately not mounted. A cluster admin
+# applies this (the Namespace and the RBAC are cluster-admin objects); the least-privilege deployer must never carry it.
+#
+# List it LAST in `components:`. A second Namespace in the render makes the `source: kind: Namespace` replacement of any component listed
+# AFTER it fail ("multiple matches"), which is also how deploy/components/single-namespace refuses it when listed after this one.
+# Refused, with an error, by:
+#   * deploy/components/single-namespace, in either order (the reader's namespace and its token review are cluster-level);
+#   * deploy/reference/admin-bootstrap.sh (the least-privilege flow), with a message that names the component.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - daemonset.yaml
+images:
+  - name: kubeclaw-flow-reader
+    newName: REGISTRY/kubeclaw-flow-reader   # operator sets this (docs/INSTALL.md)
+    newTag: CHANGEME                          # a real registry tag or digest, never :e2e
+patches:
+  - path: coordinator-patch.yaml
+    target:
+      kind: Deployment
+      name: coordinator
+  - target:
+      kind: NetworkPolicy
+      name: coordinator-gateway-ingress
+    patch: |-
+      # ONE peer carrying both selectors (namespaceSelector AND podSelector): two peers would be an OR, so any pod in that namespace
+      # or any pod anywhere labelled app=kubeclaw-flow-reader could open 9003.
+      - op: add
+        path: /spec/ingress/-
+        value:
+          from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kubeclaw-flow-reader
+              podSelector:
+                matchLabels:
+                  app: kubeclaw-flow-reader
+          ports:
+            - protocol: TCP
+              port: 9003
+  # Depends on deploy/base/coordinator.yaml, NetworkPolicy `coordinator-egress`: egress rule index 3, its second `to` peer (index 1) is the
+  # capability-namespace selector. Keep the index in step with that file (single-namespace removes the same peer).
+  # Refuse an install that already applied single-namespace (listed BEFORE this component): that component removes the second peer
+  # of coordinator-egress rule 3, so this `test` fails the build (error: "test operation does not apply ... capability-namespace").
+  # With single-namespace listed AFTER this component its own Namespace-sourced replacement fails instead ("multiple matches").
+  - target:
+      kind: NetworkPolicy
+      name: coordinator-egress
+    patch: |-
+      - op: test
+        path: /spec/egress/3/to/1/namespaceSelector/matchLabels/kubeclaw.io~1capability-namespace
+        value: "true"
+# The install's namespace comes from the coordinator Deployment AS RENDERED BELOW the including layer: the Role and RoleBinding (in the
+# KubeClaw namespace, not the reader's) and the reader's two namespace-bearing env values follow it.
+replacements:
+  - source:
+      kind: Deployment
+      name: coordinator
+      fieldPath: metadata.namespace
+    targets:
+      - select: {kind: Role, name: kubeclaw-flow-reader}
+        fieldPaths: [metadata.namespace]
+        options: {create: true}
+      - select: {kind: RoleBinding, name: kubeclaw-flow-reader}
+        fieldPaths: [metadata.namespace]
+        options: {create: true}
+      - select: {kind: DaemonSet, name: kubeclaw-flow-reader}
+        fieldPaths:
+          - spec.template.spec.containers.[name=flow-reader].env.[name=KUBECLAW_NAMESPACE].value
+      - select: {kind: DaemonSet, name: kubeclaw-flow-reader}
+        fieldPaths:
+          - spec.template.spec.containers.[name=flow-reader].env.[name=KUBECLAW_EGRESS_REPORT_URL].value
+        options: {delimiter: ".", index: 1}

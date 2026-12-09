@@ -9,6 +9,7 @@
 //! missing or ended row with an audited `401 task_ended` where a Job needs the EMPTY `404` that tells it to stop reporting.
 
 use super::error::Reason;
+use super::permits::{self, Pool, PreAuthPermit};
 use super::tasks::parse_progress;
 use super::wire::read_capped_body_with;
 use super::{authenticate, internal, refuse, task_claims_consistent, GatewayState};
@@ -31,6 +32,8 @@ pub const OUTPUT_READ_CAP_BYTES: usize = OUTPUT_CHUNK_MAX_BYTES + 1024;
 pub const FINISH_BODY_CAP_BYTES: usize = 1024;
 /// Output uploads in flight (a chunk write from before its body is read to commit; a finish for its assembly). Never queued.
 pub const OUTPUT_PERMITS: usize = 2;
+/// Output uploads in flight for ONE task (C9-1): one Job cannot hold both global permits with two slow uploads.
+pub const MAX_OUTPUT_UPLOADS_PER_TASK: usize = 1;
 
 /// What a self handler answers besides a rendered `Reason`: the EMPTY 404, and the plain-JSON conflicts that carry a field the Job needs.
 enum SelfRefusal {
@@ -50,7 +53,12 @@ impl IntoResponse for SelfRefusal {
         match self {
             SelfRefusal::Reason(r) => r.into_response(),
             SelfRefusal::Empty404 => StatusCode::NOT_FOUND.into_response(),
-            SelfRefusal::Json(status, body) => (status, Json(body)).into_response(),
+            SelfRefusal::Json(status, body) => {
+                let outcome = if body["code"] == "already_finished" { "already_finished" } else { super::metrics::outcome_for_status(status.as_u16()) };
+                let mut resp = (status, Json(body)).into_response();
+                resp.extensions_mut().insert(super::metrics::GatewayOutcome(outcome));
+                resp
+            }
         }
     }
 }
@@ -59,6 +67,8 @@ impl IntoResponse for SelfRefusal {
 struct SelfCaller {
     task: TaskId,
     tool: String,
+    /// The route permit, taken once the Job token verified (keyed by its `tool:<name>` via) and held for the whole request.
+    _route: super::permits::RoutePermit,
 }
 
 /// A deny row under the token's own signed task (`refuse`), then the rendered reason. A failed audit write fails closed as `Internal`.
@@ -67,10 +77,12 @@ async fn deny(state: &GatewayState, principal: PrincipalId, via: &str, resource:
 }
 
 /// Spec 4.2, steps 1-5 after the in-flight permit. Nothing here reads a request body.
-async fn admit_self(state: &GatewayState, headers: &HeaderMap) -> Result<SelfCaller, SelfRefusal> {
+async fn admit_self(state: &GatewayState, headers: &HeaderMap, pre_auth: PreAuthPermit) -> Result<SelfCaller, SelfRefusal> {
     let claims = authenticate(state, headers).inspect_err(|r| {
         tracing::warn!(reason = r.code(), "gateway task self route refused before a verified principal");
     })?;
+    let route = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
     let principal = uuid::Uuid::parse_str(&claims.sub).map(PrincipalId).map_err(|_| Reason::BadToken)?;
     let task_id = claims.task_id.as_deref().and_then(|t| uuid::Uuid::parse_str(t).ok()).map(TaskId);
     let resource = format!("task:{}", task_id.map_or_else(|| "self".to_string(), |t| t.0.to_string()));
@@ -107,7 +119,7 @@ async fn admit_self(state: &GatewayState, headers: &HeaderMap) -> Result<SelfCal
     if !manifest.background.is_some_and(|b| b.reporting) {
         return Err(deny(state, principal, &claims.via, &resource, Reason::NotDeclared).await);
     }
-    Ok(SelfCaller { task: task_id, tool: tool.to_string() })
+    Ok(SelfCaller { task: task_id, tool: tool.to_string(), _route: route })
 }
 
 pub(crate) async fn progress_handler(State(state): State<Arc<GatewayState>>, headers: HeaderMap, body: Body) -> Response {
@@ -118,8 +130,8 @@ pub(crate) async fn progress_handler(State(state): State<Arc<GatewayState>>, hea
 }
 
 async fn progress_run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
-    let caller = admit_self(state, &headers).await?;
+    let pre_auth = state.take_pre_auth()?;
+    let caller = admit_self(state, &headers, pre_auth).await?;
     let bytes = read_capped_body_with(state, &headers, body, super::tasks::PROGRESS_BODY_CAP_BYTES).await?;
     let note = parse_progress(&bytes)?;
     let outcome = task::record_progress(&state.pool, "job", &caller.tool, &task::job_external_id(caller.task.0), &note)
@@ -173,6 +185,13 @@ pub fn content_type_ok(headers: &HeaderMap) -> bool {
     charsets <= 1
 }
 
+/// The per-task count first, then the global pool: a capped task never occupies a global slot, not even for an instant.
+fn take_output_permit(state: &GatewayState, task: TaskId) -> Result<(permits::CapabilityPermit, tokio::sync::OwnedSemaphorePermit), Reason> {
+    let per_task = state.output_per_task.take(&task.0.to_string()).map_err(|_| Reason::OutputBusy)?;
+    let global = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    Ok((per_task, global))
+}
+
 pub(crate) async fn output_handler(
     State(state): State<Arc<GatewayState>>,
     RawQuery(query): RawQuery,
@@ -191,10 +210,10 @@ async fn output_run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
-    let caller = admit_self(state, &headers).await?;
+    let pre_auth = state.take_pre_auth()?;
+    let caller = admit_self(state, &headers, pre_auth).await?;
     // Before the body is read: none free is 503 + Retry-After, never queued.
-    let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    let _output_permit = take_output_permit(state, caller.task)?;
     if !content_type_ok(&headers) {
         return Err(Reason::InvalidRequest("invalid_request_error: content-type must be text/plain with no charset or charset=utf-8").into());
     }
@@ -229,9 +248,9 @@ pub(crate) async fn finish_handler(State(state): State<Arc<GatewayState>>, heade
 }
 
 async fn finish_run(state: &Arc<GatewayState>, headers: HeaderMap, body: Body) -> Result<Response, SelfRefusal> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
-    let caller = admit_self(state, &headers).await?;
-    let _output_permit = state.output_permits.clone().try_acquire_owned().map_err(|_| Reason::OutputBusy)?;
+    let pre_auth = state.take_pre_auth()?;
+    let caller = admit_self(state, &headers, pre_auth).await?;
+    let _output_permit = take_output_permit(state, caller.task)?;
     read_capped_body_with(state, &headers, body, FINISH_BODY_CAP_BYTES).await?; // read and ignored
     match task_output::finish_output(&state.pool, caller.task).await {
         Ok(FinishOutcome::Finished { size, sha256 }) => Ok(Json(

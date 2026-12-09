@@ -1,6 +1,7 @@
-//! Tool scratch end to end (docs/specs/2026-10-25-v2-tool-scratch.md section 7). Vehicle: `tool-slow:e2e`, registered as two
-//! FOREGROUND tools, `scratchctl` (no `scratch_mib`: control) and `scratchevict` (`scratch_mib = 8`, `timeout_seconds = 300`).
-//! Needs the images from `cd e2e && ./cluster-up.sh`. The two tests share one channel and run one at a time (`SERIAL`).
+//! Tool scratch end to end (docs/specs/2026-10-25-v2-tool-scratch.md section 7). Vehicle: `tool-slow:e2e`, registered as three
+//! FOREGROUND tools, `scratchctl` (no `scratch_mib`: control), `scratchevict` (`scratch_mib = 8`, `timeout_seconds = 300`) and
+//! `scratchhygiene` (`needs_workspace`, `timeout_seconds = 50`; C1 job hygiene, on its own channel `scratch-hygiene-http`).
+//! Needs the images from `cd e2e && ./cluster-up.sh`. The three tests run one at a time (`SERIAL`); the first two share one channel.
 mod support;
 
 use std::sync::Mutex;
@@ -196,5 +197,161 @@ fn an_over_limit_tool_is_evicted_and_the_model_sees_killed_evicted() -> Result<(
     assert!(elapsed < Duration::from_secs(150), "the eviction must land well inside the 180 s hold: {elapsed:?}");
     assert!(message.contains("exceeds"), "the kubelet's message names the overrun: {message:?}");
     assert!(text.contains("killed: evicted"), "the model sees the eviction text, not a success: {text}");
+    Ok(())
+}
+
+const HYGIENE: &str = "scratchhygiene";
+const HYGIENE_CHANNEL: &str = "scratch-hygiene-http";
+
+/// Cleans the hygiene tool and its conversations, whatever the test did.
+struct HygieneRestore;
+
+impl HygieneRestore {
+    fn sweep() {
+        let sql = format!("DELETE FROM conversation WHERE channel_instance_id = '{HYGIENE_CHANNEL}'");
+        if let Err(e) = psql_scalar(&sql) {
+            eprintln!("tool_scratch hygiene cleanup failed ({sql}): {e:#}");
+        }
+        // Waits for the deletion, so a rerun cannot pick up a Job (or a terminating one) of the previous run.
+        for job in hygiene_jobs(None).unwrap_or_default() {
+            if let Some(name) = job["metadata"]["name"].as_str() {
+                let _ = kubectl_cmd().args(["-n", NAMESPACE, "delete", "job", name, "--wait=true"]).output();
+            }
+        }
+    }
+}
+
+impl Drop for HygieneRestore {
+    fn drop(&mut self) {
+        HygieneRestore::sweep();
+    }
+}
+
+/// The foreground Jobs of the hygiene tool, not being deleted and (with `since`) created at or after it. A foreground Job's own
+/// labels carry only `kubeclaw.io/source`; the tool name is in its name (`kubeclaw-tool-<tool>-...`) and on the pod template.
+fn hygiene_jobs(since: Option<chrono::DateTime<chrono::Utc>>) -> Result<Vec<Value>> {
+    let out = kubectl(&["-n", NAMESPACE, "get", "jobs", "-l", "kubeclaw.io/source=foreground", "-o", "json"])?;
+    let list: Value = serde_json::from_str(&out).context("parsing kubectl get jobs")?;
+    let prefix = format!("kubeclaw-tool-{HYGIENE}-");
+    Ok(list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|j| j["metadata"]["name"].as_str().is_some_and(|n| n.starts_with(&prefix)))
+        .filter(|j| since.is_none() || j["metadata"]["deletionTimestamp"].is_null())
+        .filter(|j| {
+            since.is_none_or(|t| {
+                j["metadata"]["creationTimestamp"]
+                    .as_str()
+                    .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
+                    .is_some_and(|c| c >= t)
+            })
+        })
+        .cloned()
+        .collect())
+}
+
+/// C1 job hygiene: a running foreground tool Job carries `ttlSecondsAfterFinished` 300 and the `foreground` source label; its token
+/// Secret is owned by the Job (so a Job deletion garbage-collects it); a `needs_workspace` tool's workspace emptyDir has a
+/// `sizeLimit`. The Job is deleted mid-run, and the turn must report a tool failure rather than hang.
+#[test]
+fn foreground_job_and_secret_carry_ttl_owner_and_bounded_workspace() -> Result<()> {
+    ensure_control_plane()?;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let _ring = shared_ring();
+    let _restore = HygieneRestore;
+    HygieneRestore::sweep();
+    // Kubernetes timestamps have second resolution: truncate, less a 5 s margin for host/cluster clock skew.
+    let started_at = {
+        use chrono::{SubsecRound, Utc};
+        Utc::now().trunc_subsecs(0) - chrono::Duration::seconds(5)
+    };
+    let credential = seed_e2e_fixture_with_workspace_tool(
+        HYGIENE_CHANNEL,
+        USER,
+        &[HYGIENE],
+        &[(HYGIENE, IMAGE, "")],
+        &[HYGIENE],
+    )?;
+    psql_scalar(&format!("UPDATE tool_manifest SET scratch_mib = NULL, timeout_seconds = 50 WHERE name = '{HYGIENE}'"))?;
+    let credential_file = write_temp_credential("scratch-hygiene", &credential);
+    let binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let adapter = ChannelHttpProcess::start(
+        &binary,
+        &format!("http://127.0.0.1:{}", coord_pf.local_port),
+        HYGIENE_CHANNEL,
+        &credential_file,
+    )?;
+    let args = json!({"seconds": 90});
+    let turn = adapter.say_in_background(
+        NATIVE_USER,
+        &unique("hygiene-conv"),
+        &format!("CALL_TOOL:{HYGIENE}:{args}"),
+        &unique("hygiene-key"),
+    );
+
+    let job = wait_until(
+        "the running foreground Job",
+        Duration::from_secs(40),
+        Duration::from_millis(300),
+        || Ok(hygiene_jobs(Some(started_at))?.into_iter().next()),
+        || format!("no foreground Job of {HYGIENE} appeared"),
+    )?;
+    let job_name = job["metadata"]["name"].as_str().context("job name")?.to_string();
+    let job_uid = job["metadata"]["uid"].as_str().context("job uid")?.to_string();
+    assert_eq!(job["spec"]["ttlSecondsAfterFinished"], 300, "{job}");
+
+    // The workspace emptyDir is bounded (no attachments: 1 MiB).
+    let volumes = job["spec"]["template"]["spec"]["volumes"].as_array().context("volumes")?;
+    let workspace = volumes.iter().find(|v| v["name"] == "workspace").with_context(|| format!("no workspace volume: {job}"))?;
+    // No attachments: the 1 MiB headroom alone, as the decimal string the coordinator sets.
+    assert_eq!(workspace["emptyDir"]["sizeLimit"], "1048576", "{workspace}");
+
+    // The token Secret is created after the Job and owned by it.
+    let secret_name = wait_until(
+        "the Job's token Secret",
+        Duration::from_secs(20),
+        Duration::from_millis(300),
+        || {
+            let out = kubectl(&["-n", NAMESPACE, "get", "secrets", "-o", "json"])?;
+            let list: Value = serde_json::from_str(&out).context("parsing kubectl get secrets")?;
+            Ok(list["items"].as_array().into_iter().flatten().find_map(|s| {
+                let name = s["metadata"]["name"].as_str()?;
+                let owned = s["metadata"]["ownerReferences"].as_array()?.iter().any(|o| o["uid"] == job_uid.as_str());
+                (name.starts_with("kubeclaw-tool-token-") && owned).then(|| name.to_string())
+            }))
+        },
+        || format!("no kubeclaw-tool-token-* Secret owned by Job {job_name} ({job_uid})"),
+    )?;
+    let secret: Value = serde_json::from_str(&kubectl(&["-n", NAMESPACE, "get", "secret", &secret_name, "-o", "json"])?)?;
+    let owner = &secret["metadata"]["ownerReferences"][0];
+    assert_eq!(owner["kind"], "Job", "{secret}");
+    assert_eq!(owner["name"], job_name.as_str(), "{secret}");
+    assert_eq!(owner["uid"], job_uid.as_str(), "{secret}");
+
+    // Deleting the Job (Background) garbage-collects the Secret.
+    kubectl(&["-n", NAMESPACE, "delete", "job", &job_name, "--cascade=background", "--wait=false"])?;
+    wait_until(
+        "the owned Secret's garbage collection",
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        || {
+            let out = kubectl_cmd().args(["-n", NAMESPACE, "get", "secret", &secret_name, "--ignore-not-found", "-o", "name"]).output()?;
+            Ok(String::from_utf8_lossy(&out.stdout).trim().is_empty().then_some(()))
+        },
+        || format!("Secret {secret_name} still exists 30 s after its Job was deleted"),
+    )?;
+
+    // The turn ends (does not hang) and does not report success.
+    let text = turn.join().map_err(|_| anyhow!("turn thread panicked"))??;
+    eprintln!("turn text after the Job was deleted: {text}");
+    // Which failure the coordinator reports depends on what it observes first once the Job is gone: the killed pod (`tool exited
+    // 137`), a vanished Job (`tool exited 1: the tool could not be run`) or the deadline (`tool timed out`). All are failures;
+    // none is a hang or a success.
+    assert!(
+        text.contains("tool timed out") || text.contains("tool exited"),
+        "the turn reports the tool failure: {text}"
+    );
     Ok(())
 }

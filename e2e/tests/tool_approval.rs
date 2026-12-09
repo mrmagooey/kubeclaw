@@ -43,6 +43,9 @@ struct Opts {
     echo_capabilities: bool,
     /// Register echo declaring `kubeclaw.on_tool_call` (and grant it), with NO `approval_tools`: any prompt is the guard's ask.
     guard_call: bool,
+    /// With `echo_capabilities`: also grant `capability:summarise` so a turn can call `summarise__summarise_via_echo`,
+    /// which nested-calls echo's flagged `echo` tool through the gateway's `/mcp`.
+    nested: bool,
 }
 
 /// Resets everything a test flagged, and sweeps its conversations and schedules, pass or fail.
@@ -102,6 +105,9 @@ impl Env {
         ];
         if opts.echo_capabilities {
             grants.push("capability:echo");
+            if opts.nested {
+                grants.push("capability:summarise");
+            }
             caps.push(("echo", ECHO_ENDPOINT, &[]));
             caps.push(("summarise", SUMMARISE_ENDPOINT, &[]));
             extra.extend([
@@ -335,6 +341,104 @@ fn capability_path() -> Result<()> {
     .parse()
     .context("audit count")?;
     ensure!(any == 0, "an ungated tool must leave no approval audit row of any reason, found {any}");
+    Ok(())
+}
+
+/// The approval row of `tool` for this channel created at or after `since` (a database timestamp), polled until `want` accepts its
+/// state: the row is written by a task after the prompt is delivered, so a single query right after the prompt can see nothing or an
+/// older run's row.
+fn approval_row_when(channel: &str, tool: &str, since: &str, want: impl Fn(&str) -> bool) -> Result<(Value, String, String)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let row = psql_scalar(&format!(
+            "SELECT coalesce((SELECT json_build_array(source, state, coalesce(resolution, ''))::text FROM approval_request \
+             WHERE channel_instance = '{channel}' AND tool = '{tool}' AND created_at >= '{since}'::timestamptz ORDER BY created_at DESC LIMIT 1), '')"
+        ))?;
+        if !row.is_empty() {
+            let v: Value = serde_json::from_str(&row).with_context(|| format!("approval row {row:?}"))?;
+            let state = v[1].as_str().unwrap_or_default().to_string();
+            if want(&state) {
+                return Ok((v[0].clone(), state, v[2].as_str().unwrap_or_default().to_string()));
+            }
+        }
+        ensure!(std::time::Instant::now() < deadline, "approval row of {tool} on {channel} never reached the wanted state (last: {row:?})");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// The prompt for a nested call: the template without the fixed expiry (a nested wait is bounded by the delegation token).
+fn check_nested_prompt(prompt: &str, tool: &str, caller: &str) -> Result<String> {
+    ensure!(
+        prompt.contains(&format!("This call is made by {caller}, not by the assistant directly.")),
+        "the prompt does not name the calling capability: {prompt:?}"
+    );
+    ensure!(
+        prompt.starts_with(&PROMPT_HEAD.replace("http_get", tool)),
+        "prompt does not start as the template: {prompt:?}"
+    );
+    let code = approval_prompt_code(prompt);
+    ensure!(code.len() == 6, "no 6-character code in the prompt: {prompt:?}");
+    ensure!(prompt.contains(&format!("To refuse it, reply: /deny {code}")), "no deny line: {prompt:?}");
+    Ok(code)
+}
+
+const VIA_ECHO: &str = "summarise__summarise_via_echo";
+
+/// C7: summarise nested-calls echo's flagged `echo` tool through `/mcp` during the user's live Inbound turn. The user is
+/// prompted on the channel; `/approve` lets the callee run and the result flows back through summarise to the model.
+#[test]
+fn nested_gated_call_waits_for_approve_and_runs() -> Result<()> {
+    ensure_control_plane()?;
+    let ch = "approval-nest-ok";
+    let env = Env::start(ch, "approval-nest-ok-user", Opts { echo_capabilities: true, nested: true, ..Opts::default() })?;
+    let conv = unique("ap-conv");
+    let hw = audit_high_water()?;
+    let since = psql_scalar("SELECT now()::text")?;
+
+    let h = env.bg(&conv, &format!("CALL_TOOL:{VIA_ECHO}:{{\"text\":\"nested-approve-me\"}}"));
+    let (prompt, _) = env.wait_prompt("echo__echo", 0)?;
+    let code = check_nested_prompt(&prompt, "echo__echo", "capability:summarise")?;
+    ensure!(prompt.contains("{\"text\":\"nested-approve-me\"}"), "canonical args missing: {prompt:?}");
+    let (source, state, _) = approval_row_when(ch, "echo__echo", &since, |s| s == "pending")?;
+    ensure!(state == "pending", "row state while waiting: {state}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 0, "nothing may be approved before /approve");
+    ensure!(
+        source == json!({"kind": "gateway", "capability": "echo", "caller": "capability:summarise"}),
+        "row source: {source}"
+    );
+    let reply = env.command(NATIVE_USER, &conv, &format!("/approve {code}"))?;
+    ensure!(reply.contains("Approved."), "approve reply: {reply:?}");
+    let out = join(h)?;
+    ensure!(out.contains("nested-approve-me (verified principal"), "the echo output is missing: {out:?}");
+    let (_, state, resolution) = approval_row_when(ch, "echo__echo", &since, |s| s != "pending")?;
+    ensure!(state == "approved" && resolution == "channel", "row after approve: {state}/{resolution}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 1, "expected one approved audit row for echo__echo");
+    Ok(())
+}
+
+/// C7: `/deny` refuses the nested call: summarise gets the declined text as an error result and echo never runs.
+#[test]
+fn nested_gated_call_is_refused_on_deny() -> Result<()> {
+    ensure_control_plane()?;
+    let ch = "approval-nest-no";
+    let env = Env::start(ch, "approval-nest-no-user", Opts { echo_capabilities: true, nested: true, ..Opts::default() })?;
+    let conv = unique("ap-conv");
+    let hw = audit_high_water()?;
+    let since = psql_scalar("SELECT now()::text")?;
+
+    let h = env.bg(&conv, &format!("CALL_TOOL:{VIA_ECHO}:{{\"text\":\"nested-deny-me\"}}"));
+    let (prompt, _) = env.wait_prompt("echo__echo", 0)?;
+    let code = check_nested_prompt(&prompt, "echo__echo", "capability:summarise")?;
+    let reply = env.command(NATIVE_USER, &conv, &format!("/deny {code}"))?;
+    ensure!(reply.contains("Denied."), "deny reply: {reply:?}");
+    let out = join(h)?;
+    ensure!(out.contains("The user declined this tool call."), "declined text missing: {out:?}");
+    ensure!(!out.contains("(verified principal"), "a declined nested call must not run the callee: {out:?}");
+    let (source, state, resolution) = approval_row_when(ch, "echo__echo", &since, |s| s != "pending")?;
+    ensure!(state == "denied" && resolution == "channel", "row after deny: {state}/{resolution}");
+    ensure!(source["kind"] == "gateway", "row source: {source}");
+    ensure!(audit_count(hw, "echo__echo", "declined", "deny")? == 1, "expected one declined/deny row; final: {out:?}");
+    ensure!(audit_count(hw, "echo__echo", "approved", "allow")? == 0, "no approved row expected; final: {out:?}");
     Ok(())
 }
 

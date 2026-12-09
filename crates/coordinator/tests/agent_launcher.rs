@@ -198,7 +198,7 @@ async fn capability_run_drops_files_with_the_line() {
 #[tokio::test]
 async fn inner_hooks_see_the_starter() {
     let llm = vec![tool_call("r1", "http_get", json!({})), text_turn("REPORT")];
-    let ok_result = || CallResult { content: json!([]), is_error: false };
+    let ok_result = || CallResult { content: json!([]), is_error: false, structured_content: None };
     let cap = plain_cap()
         .with_endpoint_answer(GUARD_URL, CALL_HOOK, ok_result(), None)
         .with_endpoint_answer(GUARD_URL, RESULT_HOOK, ok_result(), None);
@@ -218,7 +218,7 @@ async fn inner_hooks_see_the_starter() {
 async fn inner_notices_are_enqueued_for_the_conversation() {
     let llm = vec![tool_call("r1", "http_get", json!({})), text_turn("REPORT")];
     let cap = plain_cap()
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
         .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
         .with_notice_only_for(&["r1"]);
     let w = world(llm, page_jobs(), cap, &["http_get"]).await;
@@ -284,6 +284,9 @@ async fn launcher_unset_or_dropped_is_unavailable_and_a_second_set_fails() {
         Some(kubeclaw_broker::KeyRing::generate("k1")),
         Arc::new(LiveTurns::default()),
         GatewayConfig {
+            run_scope: Default::default(),
+            max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+            pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
             allowed_models: vec!["m".into()],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 32,
@@ -413,7 +416,7 @@ async fn another_principal_with_the_right_turn_id_is_refused_and_takes_no_slot()
 async fn a_run_notice_is_not_swallowed_by_the_parents_notice_for_the_same_hook_and_capability() {
     let llm = vec![tool_call("r1", "http_get", json!({})), text_turn("REPORT")];
     let cap = plain_cap()
-        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false }, None)
+        .with_endpoint_answer(GUARD_URL, RESULT_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
         .with_notice_per_tool_use(GUARD_URL, RESULT_HOOK, "seen-")
         .with_notice_only_for(&["r1"]);
     let w = world(llm, page_jobs(), cap, &["http_get"]).await;

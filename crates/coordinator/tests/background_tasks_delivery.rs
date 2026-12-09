@@ -1244,7 +1244,7 @@ fn deny() -> Option<(CallResult, Option<Value>)> {
     Some((
         CallResult {
             content: json!([]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
         Some(json!({"kubeclaw/verdict": "deny"})),
     ))
@@ -1348,7 +1348,7 @@ async fn a_replaced_task_result_is_what_the_pair_holds_and_a_timeout_skips_the_g
         Some((
             CallResult {
                 content: text("[redacted by ga]"),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
             Some(json!({"kubeclaw/verdict": "replace"})),
         )),

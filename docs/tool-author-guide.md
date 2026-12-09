@@ -47,13 +47,13 @@ Every tool call runs in a fresh Job built by `build_job_json` (`crates/coordinat
 | scratch | `/tmp`, a disk-backed emptyDir (no `medium`, so it does not count against memory), `sizeLimit` `scratch_mib` (default 256); `HOME` and `TMPDIR` are `/tmp` | `scratch_mib`, capped by `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048) |
 | shared memory | `/dev/shm` only when `shm_mib` is declared: a `medium: Memory` emptyDir, counted against the memory limit; otherwise the runtime's 64 MiB | `shm_mib`, capped by `KUBECLAW_TOOL_SHM_MAX_MIB` (default 1024) |
 | CPU and memory | exactly the manifest's `resources` object, passed through unchanged (none declared means none set) | `resources` |
-| workspace | an emptyDir `workspace`, present only with `needs_workspace` (filled by an init container when the call has attachments) | `needs_workspace` |
+| workspace | an emptyDir `workspace`, present only with `needs_workspace` (filled by an init container when the call has attachments); its `sizeLimit` is the call's attachment bytes plus 1 MiB, also with no attachments, so write temporary files to `/tmp`, not the workspace | `needs_workspace` |
 | broker token | Secret volume at `/var/run/kubeclaw/token`, mode 0440, read-only | mounted on every Job except a `network: none` or warm sandbox; what the token may reach follows `credentials` |
 | network | the pod is labelled `kubeclaw.io/workload: "true"`, which the shipped NetworkPolicy selects: egress to the broker and to the restricted DNS only (`dnsPolicy: None`, one nameserver) | an egress profile bound by the operator (`dns: cluster` restores cluster DNS, `ping` sets the ping sysctl, `capabilities`, `requires_approval`; section 11) |
 | proxy | `HTTPS_PROXY` and `https_proxy` for `public` and `tcp` credentials, when the operator set `KUBECLAW_BROKER_PROXY_URL` (section 10) | the credential and the operator variable |
 | executor | for an `exec` tool the `kubeclaw-exec-install` init container supplies `/.kubeclaw/exec`, a 16 MiB read-only volume, and runs it as the container command | `exec` |
 | persistent storage | none | `volumes` (section 14, "Managed volumes") |
-| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound | nothing |
+| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound; the Job itself carries `kubeclaw.io/source: foreground` | nothing |
 
 A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no service-account token (no token volume or env) and the label `kubeclaw.io/sandbox: "none"` instead of the workload label; that label is selected by the `kubeclaw-sandbox-deny` NetworkPolicy, so the pod has no egress at all, DNS included (its `dnsConfig` is still set, but unreachable).
 
@@ -151,7 +151,7 @@ itself still answers `task <id> started`; the TASK then fails, and the follow-up
 
 The output is **final, once, at the end**: there is no partial-result streaming. Send it in chunks of at most 4 MiB per chunk, in order, each with the `offset` of its first byte
 (the bytes already sent). The total may reach `KUBECLAW_TASK_OUTPUT_MAX_BYTES` (default 32 MiB, at most 64 MiB); one more byte is `413 output_too_large` and nothing is stored.
-The output is `text/plain` and must be valid UTF-8 as a whole (a chunk may end in the middle of a character). A `409` with `"code":"offset_mismatch"` carries the `size` already staged: resume by sending the chunk at that offset.
+The output is `text/plain` and must be valid UTF-8 as a whole (a chunk may end in the middle of a character). A `409` with `"code":"offset_mismatch"` carries the `size` already staged: resume by sending the chunk at that offset. A task has at most ONE output upload in flight: a retry sent while an earlier, stalled upload of the same task is still open gets `503 output_busy` until that body hits its read deadline.
 A `503` with `Retry-After`: sleep that many seconds (5 if the header is absent) and send the same request again, at most 12 attempts per request, then report the failure (this is the loop `reference/tool-slow` implements). `409 {"code":"already_finished"}` on a second finish means the first one succeeded.
 Any of the three routes answering an empty `404` means the task has ended: stop reporting (a cancelled, timed-out or finished task answers it). `403 not_declared` means the manifest no longer declares `reporting`.
 
@@ -286,6 +286,7 @@ An integer from 1 to 65536: the MiB of memory-backed `/dev/shm` the Job gets. Wh
 * The value is read as MCP content when it is an object with a `content` array
   (`{"content": [{"type": "text", "text": "..."}], "isError": false}`); any other JSON value is wrapped as one text block
   holding its JSON text.
+* A Job tool's result is its `content` (and `isError`); a `structuredContent` key in the printed object is not read. A capability (MCP server) tool can return `structuredContent` with an `outputSchema` (capability author guide, section 5e, "Structured results").
 * The log is read with a cap of **8 MiB**. A longer log fails the task with `tool output too large`. 8 MiB stays under
   the kubelet's default 10 Mi log rotation, which would otherwise drop the head of a chattier log. A tool that declares `background.reporting` can spill a larger final output through the output route instead (below).
 * A non-zero exit fails the task: the follow-up carries `tool exited <code>: <last 50 lines of the log>`.

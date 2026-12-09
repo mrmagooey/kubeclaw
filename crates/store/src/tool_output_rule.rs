@@ -30,6 +30,8 @@ pub struct NewRule {
     /// `keep` or `drop`.
     pub rich: String,
     pub enabled: bool,
+    /// Also applies to nested results (a forwarded `/mcp` result at the workload gateway).
+    pub apply_to_nested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +43,7 @@ pub struct ToolOutputRule {
     pub label: Option<String>,
     pub rich: String,
     pub enabled: bool,
+    pub apply_to_nested: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -49,7 +52,7 @@ pub struct ToolOutputRule {
 pub enum PutResult {
     Created(ToolOutputRule),
     /// `changed` names the [`NewRule`] fields whose stored value differs from before (`matcher`, `action`, `tools`, `label`,
-    /// `rich`, `enabled`).
+    /// `rich`, `enabled`, `apply_to_nested`).
     Updated { rule: ToolOutputRule, changed: Vec<&'static str> },
     /// The table already holds [`MAX_RULES`] rules and `name` is not one of them.
     TooMany,
@@ -67,6 +70,7 @@ struct Raw {
     label: Option<String>,
     rich: String,
     enabled: bool,
+    apply_to_nested: bool,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -81,13 +85,14 @@ impl From<Raw> for ToolOutputRule {
             label: r.label,
             rich: r.rich,
             enabled: r.enabled,
+            apply_to_nested: r.apply_to_nested,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
     }
 }
 
-const COLS: &str = "name, matcher_kind, matcher_value, action, tools, label, rich, enabled, created_at, updated_at";
+const COLS: &str = "name, matcher_kind, matcher_value, action, tools, label, rich, enabled, apply_to_nested, created_at, updated_at";
 
 /// Every rule, in name order.
 pub async fn list(pool: &PgPool) -> anyhow::Result<Vec<ToolOutputRule>> {
@@ -147,6 +152,7 @@ pub async fn put_checked<E>(
         label: rule.label.clone(),
         rich: rule.rich.clone(),
         enabled: rule.enabled,
+        apply_to_nested: rule.apply_to_nested,
         created_at: now,
         updated_at: now,
     });
@@ -154,11 +160,11 @@ pub async fn put_checked<E>(
         return Ok(Err(e));
     }
     let raw: Raw = sqlx::query_as(&format!(
-        "INSERT INTO tool_output_rule (name, matcher_kind, matcher_value, action, tools, label, rich, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+        "INSERT INTO tool_output_rule (name, matcher_kind, matcher_value, action, tools, label, rich, enabled, apply_to_nested) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT (name) DO UPDATE SET matcher_kind = EXCLUDED.matcher_kind, matcher_value = EXCLUDED.matcher_value, \
              action = EXCLUDED.action, tools = EXCLUDED.tools, label = EXCLUDED.label, rich = EXCLUDED.rich, \
-             enabled = EXCLUDED.enabled, updated_at = now() \
+             enabled = EXCLUDED.enabled, apply_to_nested = EXCLUDED.apply_to_nested, updated_at = now() \
          RETURNING {COLS}"
     ))
     .bind(&rule.name)
@@ -169,6 +175,7 @@ pub async fn put_checked<E>(
     .bind(&rule.label)
     .bind(&rule.rich)
     .bind(rule.enabled)
+    .bind(rule.apply_to_nested)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -194,6 +201,9 @@ pub async fn put_checked<E>(
             }
             if old.enabled != stored.enabled {
                 changed.push("enabled");
+            }
+            if old.apply_to_nested != stored.apply_to_nested {
+                changed.push("apply_to_nested");
             }
             PutResult::Updated { rule: stored, changed }
         }

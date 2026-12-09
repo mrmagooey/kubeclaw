@@ -52,7 +52,7 @@ fn batch(calls: Vec<StreamEvent>) -> Vec<StreamEvent> {
 fn text_result(text: &str) -> CallResult {
     CallResult {
         content: json!([{"type": "text", "text": text}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 
@@ -63,7 +63,7 @@ fn echo_cap(names: &[&str]) -> FakeCapability {
             .map(|n| McpTool {
                 name: (*n).into(),
                 description: "d".into(),
-                input_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
             })
             .collect(),
         names

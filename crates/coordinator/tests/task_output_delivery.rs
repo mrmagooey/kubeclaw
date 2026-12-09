@@ -258,7 +258,7 @@ async fn a_withheld_or_replaced_verdict_suppresses_the_output_and_clears_the_col
     for verdict in ["deny", "replace"] {
         let d = world(1).await;
         let answer = (
-            CallResult { content: json!([{"type": "text", "text": "a safe replacement"}]), is_error: false },
+            CallResult { content: json!([{"type": "text", "text": "a safe replacement"}]), is_error: false, structured_content: None },
             Some(json!({"kubeclaw/verdict": verdict, "kubeclaw/notice": "guard says hi"})),
         );
         let deps = guarded(&d, answer).await;
@@ -323,7 +323,7 @@ async fn world_guarded(n: usize, hook_cfg: Value, answer_meta: Option<Value>) ->
         .unwrap();
     grant_both(&pool, &t.principal, "chan-1", "capability:ga").await;
     let cap = Arc::new(
-        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(GA, "kubeclaw.on_turn_reply", CallResult { content: json!([]), is_error: false }, answer_meta),
+        FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(GA, "kubeclaw.on_turn_reply", CallResult { content: json!([]), is_error: false, structured_content: None }, answer_meta),
     );
     let llm = Arc::new(FakeLlm::scripted(replies(n)));
     let sink = Arc::new(RecordingSink::default());

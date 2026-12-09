@@ -140,6 +140,8 @@ patches:
         name: unused
   # --- Capabilities live in this namespace -----------------------------------------------------------------------------
   # coordinator-egress rule 3 (deploy/base/coordinator.yaml): drop its second peer, the capability-namespace selector. The
+  # Index dependency: deploy/base/coordinator.yaml, NetworkPolicy `coordinator-egress`, egress rule 3, `to` peer 1 (the capability-namespace
+  # selector); deploy/components/hubble-egress tests the same path to refuse single-namespace. Change all three together.
   # `test` makes the build fail instead of removing the wrong peer if the base's rule order ever changes.
   - target: {kind: NetworkPolicy, name: coordinator-egress}
     patch: |-

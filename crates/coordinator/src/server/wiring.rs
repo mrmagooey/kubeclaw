@@ -509,6 +509,16 @@ fn assemble_audio(
     Ok(AudioParts { stt, credential_ids: config.credential_ids() })
 }
 
+/// Wires the agent launcher into the gateway (`POST /v1/agent-runs`) and, as the same object over the same `TurnDeps`, the nested-call
+/// approver (C7). Both are `Weak`: the `Wiring` owns the only strong `Arc`.
+fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<crate::turn::agent::launcher::TurnAgentLauncher>) -> anyhow::Result<()> {
+    let agents: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher> =
+        Arc::downgrade(&(launcher.clone() as Arc<dyn crate::turn::agent::launcher::AgentLauncher>));
+    gateway_state.set_agents(agents).context("wiring the agent launcher into the gateway")?;
+    let approver: std::sync::Weak<dyn crate::gateway::GatewayApprover> = Arc::downgrade(&(launcher.clone() as Arc<dyn crate::gateway::GatewayApprover>));
+    gateway_state.set_approver(approver).context("wiring the nested-call approver into the gateway")
+}
+
 /// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
 /// listener binds. Binds nothing.
 pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
@@ -599,6 +609,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         usage: usage.clone(),
+        egress_tag_grace: config.egress_tag_grace,
         background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
@@ -652,11 +663,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
         .with_token_reviewer(token_reviewer),
     );
-    {
-        let weak: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher> =
-            Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::launcher::AgentLauncher>));
-        gateway_state.set_agents(weak).context("wiring the agent launcher into the gateway")?;
-    }
+    wire_launcher(&gateway_state, &agent_launcher)?;
     gateway_state.set_activity(turn_control.activity().clone());
     gateway_state.set_output_rules(output_rules.clone());
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,

@@ -46,6 +46,11 @@ while True:  # a stream of objects (or one List)
     items += doc["items"] if doc.get("kind") == "List" else [doc]
 items = [i for i in items if i["kind"] in keep]
 ns = [i for i in items if i["kind"] == "Namespace"]
+for n in ns:
+    if n["metadata"]["name"] == "kubeclaw-flow-reader":
+        sys.exit("admin-bootstrap: the render includes deploy/components/hubble-egress (Namespace kubeclaw-flow-reader), which "
+                 "the least-privilege install refuses: it is a privileged namespace with a root hostPath pod. A cluster admin "
+                 "applies that component with a plain `kubectl apply -k` of an overlay without this deployer split")
 if not ns:
     sys.exit("admin-bootstrap: the render has no Namespace object; Pod Security would not be set")
 for n in ns:

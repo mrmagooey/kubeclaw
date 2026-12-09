@@ -62,8 +62,8 @@ async fn world(stored_kind: Option<i16>) -> W {
     common::grant_both(&pool, &PrincipalId(user), CHAN, "capability:echo").await;
     common::grant_role(&pool, "user", &svc.to_string(), "invoke", "capability:echo").await;
     let fake = Arc::new(FakeCapability::new(
-        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
-        HashMap::from([("echo".to_string(), CallResult { content: json!([{"type": "text", "text": "echoed"}]), is_error: false })]),
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("echo".to_string(), CallResult { content: json!([{"type": "text", "text": "echoed"}]), is_error: false, structured_content: None })]),
     ));
     let ring = KeyRing::generate("k1");
     let live = Arc::new(LiveTurns::default());
@@ -77,6 +77,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     )
     .unwrap()
     .with_capabilities(fake.clone());
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -85,6 +86,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: user.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Turn,
@@ -97,6 +99,7 @@ async fn world(stored_kind: Option<i16>) -> W {
     });
     let service_token = mint(&DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: "capability:summarise".into(),
         mode: DelegationMode::Service,

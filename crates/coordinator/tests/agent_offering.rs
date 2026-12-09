@@ -613,7 +613,7 @@ async fn a_guard_refused_foreground_call_leaves_no_running_row() {
     let fake = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://guard.test/mcp",
         "kubeclaw.on_tool_call",
-        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
         Some(json!({"kubeclaw/verdict": "deny"})),
     ));
     let mut w = world(vec![tool_call("c1", RUN, json!({"profile": "general", "task": "t"})), done()]).await;
@@ -679,7 +679,7 @@ async fn world_with_guard(meta: Value, open: bool) -> W {
     let fake = Arc::new(FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://guard.test/mcp",
         "kubeclaw.on_tool_call",
-        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: json!([]), is_error: false, structured_content: None },
         Some(meta),
     ));
     let mut w = world(vec![tool_call("c1", RUN, json!({"profile": "general", "task": "original"})), done(), done()]).await;

@@ -52,6 +52,7 @@ fn rule(name: &str, kind: &str, value: &str, action: &str, tools: &[&str], label
         label: label.map(str::to_string),
         rich: "keep".to_string(),
         enabled: true,
+        apply_to_nested: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -165,6 +166,7 @@ async fn gw_world(rules: Option<Arc<OutputRules>>) -> Gw {
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: svc.to_string(),
                 via: "capability:echo".to_string(),
                 mode: DelegationMode::Service,
@@ -518,6 +520,7 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![],
             id: Some(run),
             profile: "general".into(),
@@ -713,7 +716,7 @@ async fn guarded(d: &D, answer: (CallResult, Option<Value>)) -> Arc<TurnDeps> {
 }
 
 fn replace_answer(text: &str) -> (CallResult, Option<Value>) {
-    (CallResult { content: json!([{"type": "text", "text": text}]), is_error: false }, Some(json!({"kubeclaw/verdict": "replace"})))
+    (CallResult { content: json!([{"type": "text", "text": text}]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "replace"})))
 }
 
 #[tokio::test]
@@ -732,7 +735,7 @@ async fn delivery_guard_replace_is_filtered() {
 
     // A `Withheld` verdict has no replacement text: nothing is scanned.
     let d = d_world(1, vec![key_rule(&["*"])]).await;
-    let deny = (CallResult { content: json!([]), is_error: false }, Some(json!({"kubeclaw/verdict": "deny"})));
+    let deny = (CallResult { content: json!([]), is_error: false, structured_content: None }, Some(json!({"kubeclaw/verdict": "deny"})));
     let deps = guarded(&d, deny).await;
     let row = completed_job(&d.pool, d.principal, "c1", "slow", json!([{"type": "text", "text": "clean result"}]), false).await;
     tokio::time::timeout(HANG, task_tick_and_wait(&deps)).await.unwrap();

@@ -6,12 +6,12 @@ use super::super::{
     access_grant_routes, activity_api, agent_routes, agent_run_api, api_key_routes, approval_api,
     approval_routes, audit_export, audit_routes, binding_routes, channel_instance_routes,
     channel_token_routes, conversation_routes, delegated_activity, delegated_api,
-    delegated_approvals, delegated_audit, delegated_runs, discovery_routes, group_routes,
-    identity_routes, permissions_routes, quota_routes, registration_routes, registry_routes,
-    retention_routes, role_routes, run_events, sandbox_routes, schedule_routes, secret_routes,
-    service_routes, service_token_routes, session_routes, task_routes, tool_call_api,
-    tool_output_rule_routes, tool_surface_routes, turn_routes, usage_routes, user_routes,
-    volume_routes, watchers_routes,
+    delegated_approvals, delegated_audit, delegated_runs, discovery_routes, egress_routes,
+    group_routes, identity_routes, permissions_routes, quota_routes, registration_routes,
+    registry_routes, retention_routes, role_routes, run_events, sandbox_routes, schedule_routes,
+    secret_routes, service_routes, service_token_routes, session_routes, task_routes,
+    tool_call_api, tool_output_rule_routes, tool_surface_routes, turn_routes, usage_routes,
+    user_routes, volume_routes, watchers_routes,
 };
 use super::RouteDoc;
 
@@ -62,6 +62,7 @@ pub fn declared() -> &'static [RouteDoc] {
         docs.extend(usage_routes::api());
         docs.extend(quota_routes::api());
         docs.extend(audit_routes::api());
+        docs.extend(egress_routes::api());
         docs.extend(audit_export::api());
         docs.extend(conversation_routes::api());
         docs.extend(retention_routes::api());

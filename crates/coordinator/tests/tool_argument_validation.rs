@@ -145,6 +145,7 @@ async fn world(script: Vec<Vec<StreamEvent>>) -> World {
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "found it"}]),
             is_error: false,
+            structured_content: None,
         },
     );
     let fake = Arc::new(FakeCapability::new(
@@ -156,6 +157,9 @@ async fn world(script: Vec<Vec<StreamEvent>>) -> World {
                 "properties": {"q": {"type": "string"}},
                 "required": ["q"]
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }],
         results,
     ));
@@ -164,6 +168,7 @@ async fn world(script: Vec<Vec<StreamEvent>>) -> World {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),

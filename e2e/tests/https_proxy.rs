@@ -175,7 +175,7 @@ fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
 /// The pinned H11 audit shape, selected by principal, entry, host and the decision tail.
 fn open_line(l: &str, principal: &str, entry: &str, host: &str, tail: &str) -> bool {
     l.contains(&format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=public principal={principal} entry={entry} host={host} "
+        "kubeclaw-broker: tunnel_audit event=connect kind=public principal={principal} workload=https-proxy-workload entry={entry} host={host} "
     )) && l.contains(tail)
 }
 
@@ -196,7 +196,7 @@ fn curl_with_https_proxy_fetches_through_an_admitted_public_host_and_is_audited(
     let tail = "dest=192.168.58.13:8443 decision=allowed reason=-";
     let before = count_open(&pr, PROBE_ENTRY, &host, tail)?;
     let is_close = |l: &str| {
-        l.contains(&format!("event=close kind=public principal={pr} entry={PROBE_ENTRY} host={host} "))
+        l.contains(&format!("event=close kind=public principal={pr} workload=https-proxy-workload entry={PROBE_ENTRY} host={host} "))
             && l.contains(" bytes_sent=")
             && l.ends_with(" decision=closed reason=-")
     };
@@ -235,7 +235,7 @@ fn curl_to_a_host_outside_the_entry_is_refused_at_connect() -> Result<()> {
 fn curl_without_a_proxy_credential_gets_the_407_challenge() -> Result<()> {
     ensure_control_plane()?;
     let denied = |l: &str| {
-        l.contains("kind=public principal=anonymous entry=unknown host=api.acme.test:8443 dest=- decision=denied reason=no_credential")
+        l.contains("kind=public principal=anonymous workload=- entry=unknown host=api.acme.test:8443 dest=- decision=denied reason=no_credential")
     };
     let before = count_matching_log_lines("broker", denied)?;
     let p = run_probe("nocred", &format!("http://{}", broker_authority()), &format!("https://api.acme.test:{PORT}/get"))?;
@@ -316,7 +316,7 @@ fn a_tool_job_naming_a_public_entry_fetches_through_the_injected_proxy_and_holds
     ensure!(!principal_id.trim().is_empty(), "principal {USER} not found");
     let principal_id = principal_id.trim().to_string();
     let line = |l: &str| {
-        l.contains(&format!("kubeclaw-broker: tunnel_audit event=connect kind=public principal={principal_id} "))
+        l.contains(&format!("kubeclaw-broker: tunnel_audit event=connect kind=public principal={principal_id} workload="))
             && l.contains(&format!(" entry={PROBE_ENTRY} host={host} "))
             && l.contains("decision=allowed reason=-")
     };

@@ -38,10 +38,11 @@ fn approval_source() -> Value {
     obj_opt(
         vec![(
             "kind",
-            enum_of(&["capability", "registry", "sandbox", "agent"]),
+            enum_of(&["capability", "registry", "sandbox", "agent", "gateway"]),
         )],
         vec![
             ("capability", string()),
+            ("caller", string()),
             ("profile", string()),
             (
                 "attachments",
@@ -263,6 +264,28 @@ fn audit_row() -> Value {
     ])
 }
 
+fn egress_event() -> Value {
+    obj(vec![
+        ("id", integer()),
+        ("source", enum_of(&["broker", "cni"])),
+        ("scope", string()),
+        ("entry", string()),
+        ("dest", string()),
+        ("reason", string()),
+        ("workload", nullable(string())),
+        ("user", nullable(r("UserRef"))),
+        ("job_id", nullable(string())),
+        ("turn_id", nullable(string())),
+        ("call_id", nullable(string())),
+        ("tool", nullable(string())),
+        ("task_id", nullable(string())),
+        ("agent_run_id", nullable(string())),
+        ("count", integer()),
+        ("first_seen", ts()),
+        ("last_seen", ts()),
+    ])
+}
+
 fn usage_row() -> Value {
     obj(vec![
         ("key", string()),
@@ -395,6 +418,10 @@ fn activity_event() -> Value {
                 ("tool", string()),
             ],
             vec![
+                (
+                    "via",
+                    json!({ "type": "string", "description": "The capability that made a nested gateway call. Absent on model-initiated calls; calls under a service-mode delegation, or a task-mode delegation without a turn id, publish no activity events." }),
+                ),
                 ("rationale", nullable(string())),
                 ("arguments_json", string()),
                 ("arguments_truncated", boolean()),
@@ -407,11 +434,46 @@ fn activity_event() -> Value {
                 ("call_index", nullable(integer())),
                 ("tool", string()),
                 ("ok", boolean()),
-                ("code", nullable(string())),
+                (
+                    "code",
+                    nullable(
+                        json!({ "type": "string", "description": "Open-ended: a failure code for a model-initiated tool call; the gateway outcome (`callee_error`, `cancelled`, `guard_refused`, `approval_required`, or a gateway reason code) for a nested call." }),
+                    ),
+                ),
                 ("refused_by", nullable(enum_of(&super::enums::refused_by()))),
                 ("filtered", enum_of(&super::enums::filtered())),
             ],
-            vec![("result_text", string()), ("result_truncated", boolean())],
+            vec![
+                (
+                    "via",
+                    json!({ "type": "string", "description": "As on `tool.started`." }),
+                ),
+                (
+                    "egress_denied",
+                    json!({
+                        "type": "object",
+                        "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five items, most refused first (`dest` at detail level only). `items` is empty when only the folded row exists. Not tool output; never a principal.",
+                        "required": ["count", "items"],
+                        "properties": {
+                            "count": { "type": "integer" },
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["reason", "source"],
+                                    "properties": {
+                                        "dest": { "type": "string", "description": "Detail level only (it derives from the model's arguments): `host:port` as the broker saw it; render as clipped text." },
+                                        "reason": { "type": "string", "description": "The broker's refusal reason (open-ended string)." },
+                                        "source": { "type": "string", "description": "`broker` or `cni`." }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                ),
+                ("result_text", string()),
+                ("result_truncated", boolean()),
+            ],
         ),
         event(
             "approval.created",
@@ -581,6 +643,7 @@ fn build_schemas() -> Map<String, Value> {
     put("AccessGrant", access_grant());
     put("AccessGrantTargetView", access_grant_target_view());
     put("AuditRow", audit_row());
+    put("EgressEvent", egress_event());
     put("UsageRow", usage_row());
     put("UsageReport", usage_report());
     put("ActivityRun", activity_run());

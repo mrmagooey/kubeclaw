@@ -68,6 +68,7 @@ impl ActivityTap {
             call_id: call_id.to_string(),
             call_index,
             tool: sanitize_tool_name(tool),
+            via: None,
             detail: Some(ToolStartedDetail::new(rationale, arguments)),
         });
     }
@@ -81,6 +82,7 @@ impl ActivityTap {
         refused_by: Option<RefusedBy>,
         result_text: &str,
         filtered: crate::output_rules::Filtered,
+        egress_denied: Option<&kubeclaw_store::egress::DeniedSummary>,
     ) {
         if !self.hub.enabled() {
             return;
@@ -93,6 +95,8 @@ impl ActivityTap {
             code: failure.map(|f| f.code().to_string()),
             refused_by,
             filtered,
+            egress_denied: egress_denied.cloned(),
+            via: None,
             detail: Some(ToolFinishedDetail::new(result_text)),
         });
     }
@@ -109,6 +113,7 @@ impl ActivityTap {
                 None,
                 "",
                 crate::output_rules::Filtered::None,
+                None,
             );
         }
     }

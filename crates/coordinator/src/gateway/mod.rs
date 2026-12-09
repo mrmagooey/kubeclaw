@@ -10,12 +10,19 @@ pub mod agent_runs;
 pub mod attachments;
 pub mod chat;
 pub mod credentials;
+pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod listing;
 pub mod mcp;
+pub(crate) mod nested_rules;
+pub mod metrics;
+pub(crate) mod nested_approval;
 pub mod messages;
 pub mod operation;
+pub mod permits;
+pub mod scope;
 pub mod task_self;
 pub mod tasks;
 pub mod token_review;
@@ -38,16 +45,17 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 pub const BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_IN_FLIGHT: usize = 64;
 /// Pre-auth body read deadline: the in-flight permit is held while the body
 /// is read, so a stalled client must not pin it (slowloris). Deliberately NOT
 /// a whole-request timeout, which would kill SSE streams.
 pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Overall deadline of one `/mcp` request after its body is read (a callee call
-/// timeout plus slack): a hung callee must not pin an in-flight permit.
-pub const MCP_REQUEST_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5);
+/// Overall deadline of one `/mcp` request after its body is read: a callee call timeout, 5 s of slack and two listing deadlines (a
+/// `tools/call` lists its tool first, and the listing may also wait up to `LIST_TOOLS_DEADLINE` for another caller's listing of the
+/// same key). A hung callee must not pin an in-flight permit.
+pub const MCP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
+    crate::capability::CAPABILITY_CALL_TIMEOUT.as_secs() + 5 + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE.as_secs(),
+);
 
 pub const EMBEDDINGS_UPSTREAM_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM";
 pub const EMBEDDINGS_PATH_ENV: &str = "KUBECLAW_GATEWAY_EMBEDDINGS_PATH";
@@ -250,6 +258,25 @@ pub struct GatewayConfig {
     pub embeddings: Option<UpstreamConfig>,
     /// `None` = the chat operation is not configured (`404 operation_not_configured`).
     pub chat: Option<UpstreamConfig>,
+    /// `KUBECLAW_GATEWAY_RUN_SCOPE` (C3): `enforce` (default) or `audit`. Whether a nested `/mcp` call from an agent run is held to
+    /// the run's `effective_tools` and its API key's `tool_scope`.
+    pub run_scope: scope::ScopeMode,
+    /// `KUBECLAW_GATEWAY_MAX_PRE_AUTH` (C4): the pool taken before authentication on every route but agent runs.
+    pub max_pre_auth: usize,
+    /// The route pools and their per-caller caps (C4).
+    pub pools: permits::PoolConfig,
+}
+
+/// The switch for guards on service-mode `/mcp` calls (C8).
+const SERVICE_GUARDS_ENV: &str = "KUBECLAW_GATEWAY_SERVICE_GUARDS";
+
+/// `on` (default) or `off`; anything else fails startup.
+fn parse_service_guards(raw: Option<String>) -> anyhow::Result<bool> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => anyhow::bail!("{SERVICE_GUARDS_ENV} must be `on` or `off`, got {other:?}"),
+    }
 }
 
 /// A comma-separated model list: trimmed, empty entries dropped.
@@ -364,6 +391,9 @@ impl GatewayConfig {
             )?,
             embeddings: upstream_from_lookup(&get, &EMBEDDINGS_ENV)?,
             chat: upstream_from_lookup(&get, &CHAT_ENV)?,
+            run_scope: scope::ScopeMode::parse(get("KUBECLAW_GATEWAY_RUN_SCOPE"))?,
+            max_pre_auth: permits::bounded(permits::MAX_PRE_AUTH_ENV, &get, permits::DEFAULT_MAX_PRE_AUTH)?,
+            pools: permits::PoolConfig::from_lookup(&get)?,
         })
     }
 
@@ -388,6 +418,43 @@ impl GatewayConfig {
     }
 }
 
+/// C7: what the gateway asks the turn's approval gate about a nested call (docs/specs/2026-12-07-v2-tool-execution-hardening.md C7-1..C7-3).
+#[derive(Debug, Clone)]
+pub struct NestedPrompt {
+    /// The live turn the delegation belongs to and its registered approval context (owner and conversation).
+    pub turn_id: String,
+    pub context: crate::turn::live::ApprovalContext,
+    /// The qualified tool `<Y>__<raw>`, the callee `Y` and the caller (`claims.via`).
+    pub tool: String,
+    pub capability: String,
+    pub caller: String,
+    /// `approval::canonical_args` of the arguments as they would be dialled (after any guard rewrite).
+    pub canon: String,
+    /// The row's `reasons` (`approval_tools` and one `guard_ask` per asking guard).
+    pub reasons: serde_json::Value,
+    pub asked: Vec<(String, Option<String>)>,
+    pub rewritten_by: Option<String>,
+    /// The call's `invoke` resources (O3), `None` when they cannot be named.
+    pub required: Option<Vec<String>>,
+    /// The latest end of the wait: the delegation's expiry minus a margin.
+    pub latest_end: tokio::time::Instant,
+}
+
+/// The approver's answer to a [`NestedPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestedVerdict {
+    Proceed,
+    /// The call is refused: `code` is the failure code (`approval_declined`, `invalid_call`, ...) and `text` the gate's refusal text.
+    Refused { code: &'static str, text: String },
+}
+
+/// C7: prompts the user of a live turn for a nested gateway call and waits for the decision. The binary implements it over the turn's
+/// `TurnDeps` (next to the agent launcher); the gateway holds it `Weak`.
+#[async_trait::async_trait]
+pub trait GatewayApprover: Send + Sync {
+    async fn prompt(&self, prompt: NestedPrompt) -> NestedVerdict;
+}
+
 pub struct GatewayState {
     pub pool: PgPool,
     pub policy: Arc<dyn PolicyEngine + Send + Sync>,
@@ -399,8 +466,17 @@ pub struct GatewayState {
     pub capabilities: Arc<dyn CapabilityClient>,
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
-    pub(crate) permits: Arc<Semaphore>,
+    /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
+    pub(crate) listing_cache: listing::ListingCache,
+    /// The pre-auth pool (C4): taken first on every route but agent runs, dropped once the route permit is taken.
+    pub(crate) pre_auth: Arc<Semaphore>,
+    /// The route pools (C4), each with a per-`via` cap.
+    pub(crate) pools: permits::PoolSet,
     pub(crate) completion_permits: Arc<Semaphore>,
+    /// C9-1: completions in flight per `via` (`tasks::MAX_COMPLETIONS_PER_CALLER`), taken before the global permit.
+    pub(crate) completion_per_caller: permits::ViaCounter,
+    /// C9-1: output uploads in flight per task (`task_self::MAX_OUTPUT_UPLOADS_PER_TASK`), taken before the global permit.
+    pub(crate) output_per_task: permits::ViaCounter,
     /// Output uploads in flight (`task_self::OUTPUT_PERMITS`); `try_acquire`d, never queued.
     pub(crate) output_permits: Arc<Semaphore>,
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
@@ -408,8 +484,12 @@ pub struct GatewayState {
     pub(crate) probe_limiter: tasks::ProbeLimiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
+    /// How often a nested call polls its task's liveness (production 5 s).
+    pub(crate) task_poll_interval: std::time::Duration,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
+    /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
+    pub(crate) egress_limits: egress_events::EgressLimits,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices gateway calls are costed with (production: the SAME `Arc` as `TurnDeps.usage`); no prices when unset.
@@ -421,12 +501,21 @@ pub struct GatewayState {
     /// G6: the launcher behind `POST /v1/agent-runs`, set once at startup BEFORE the listener serves. `Weak`: the binary owns the launcher
     /// (which holds `TurnDeps`), so no `Arc` cycle can form through the gateway. Unset or dropped: the endpoint answers `Unavailable`.
     pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
+    /// C7: the approver a nested `/mcp` call in a user's live turn prompts through, set once at startup like `agents`. Unset or dropped: no
+    /// prompt is possible and a gated nested call is refused as before.
+    pub approver: std::sync::OnceLock<std::sync::Weak<dyn GatewayApprover>>,
     /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
     /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
+    /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
+    /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
+    pub(crate) service_guards: bool,
+    /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3) as the TokenReview username `system:serviceaccount:<ns>:<sa>`: the one identity that may
+    /// post `source: cni` to `/v1/egress-events`. `None`: CNI posting is off.
+    pub(crate) flow_reader: Option<String>,
 }
 
 impl GatewayState {
@@ -457,7 +546,7 @@ impl GatewayState {
         #[cfg(not(test))]
         {
             static FAIL_CLOSED: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>> = std::sync::OnceLock::new();
-            tracing::error!("the gateway has no tool output rules handle (startup wiring bug); every task result is withheld");
+            tracing::error!("the gateway has no tool output rules handle (set_output_rules was never called: a startup wiring bug, or a test fixture that must call it); every result is withheld");
             FAIL_CLOSED.get_or_init(crate::output_rules::OutputRules::withhold_all).clone()
         }
     }
@@ -476,6 +565,16 @@ impl GatewayState {
     /// The live launcher, or `None` when unset or dropped.
     pub fn agent_launcher(&self) -> Option<Arc<dyn crate::turn::agent::launcher::AgentLauncher>> {
         self.agents.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Sets the nested-call approver once; a second call is an error (a startup bug, never silently replaced).
+    pub fn set_approver(&self, approver: std::sync::Weak<dyn GatewayApprover>) -> anyhow::Result<()> {
+        self.approver.set(approver).map_err(|_| anyhow::anyhow!("the gateway's approver was already set"))
+    }
+
+    /// The live approver, or `None` when unset or dropped.
+    pub fn approver(&self) -> Option<Arc<dyn GatewayApprover>> {
+        self.approver.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Fails closed (spec §4.4): no `KeyRing` or no broker base URL means the
@@ -497,6 +596,12 @@ impl GatewayState {
             broker_base_url.to_string(),
             keyring.clone(),
         ));
+        let service_guards = parse_service_guards(std::env::var(SERVICE_GUARDS_ENV).ok())?;
+        if !service_guards {
+            tracing::warn!("{SERVICE_GUARDS_ENV}=off: a service-mode /mcp call is NOT shown to the on_tool_call guards (the pre-C8 hole is open)");
+        }
+        let pre_auth = Arc::new(Semaphore::new(config.max_pre_auth));
+        let pools = permits::PoolSet::new(&config.pools);
         Ok(GatewayState {
             pool,
             policy,
@@ -508,26 +613,47 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
-            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            listing_cache: listing::ListingCache::default(),
+            pre_auth,
+            pools,
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
+            completion_per_caller: permits::ViaCounter::new(tasks::MAX_COMPLETIONS_PER_CALLER),
+            output_per_task: permits::ViaCounter::new(task_self::MAX_OUTPUT_UPLOADS_PER_TASK),
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
+            task_poll_interval: std::time::Duration::from_secs(5),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
+            egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
+            approver: std::sync::OnceLock::new(),
             agent_run_permits: agent_runs::AgentRunPermits::new(
                 agent_runs::MAX_AGENT_RUN_REQUESTS,
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
+            service_guards,
+            flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
         })
+    }
+
+    /// Test and startup override of the service-guard switch (production reads `KUBECLAW_GATEWAY_SERVICE_GUARDS` in `try_new`).
+    pub fn with_service_guards(mut self, on: bool) -> Self {
+        self.service_guards = on;
+        self
+    }
+
+    /// E3: the flow reader's TokenReview username (production reads `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` in `try_new`); `None` leaves CNI posting off.
+    pub fn with_flow_reader(mut self, username: Option<String>) -> Self {
+        self.flow_reader = username;
+        self
     }
 
     /// Wires the TokenReview client (production: `K8sTokenReviewer`). Without one the exchange route is a 404.
@@ -581,16 +707,66 @@ impl GatewayState {
         self
     }
 
+    /// Test hook: the clock the egress-event ingest rate limits read.
+    pub fn with_egress_clock(mut self, clock: exchange::Clock) -> Self {
+        self.egress_limits = egress_events::EgressLimits::new(clock);
+        self
+    }
+
     /// Test hook (the production value is `exchange::TOKEN_REVIEW_TIMEOUT`).
     pub fn with_review_timeout(mut self, d: std::time::Duration) -> Self {
         self.exchange.review_timeout = d;
         self
     }
 
-    /// Test hook: free in-flight permits right now (a test waits until the server holds one).
+    /// Takes a pre-auth permit (try-acquire, never queued) and raises `kubeclaw_gateway_in_flight{pool="pre_auth"}` until it drops.
+    /// Every route but agent runs takes it first and drops it once `take_route` has succeeded.
+    pub(crate) fn take_pre_auth(&self) -> Result<permits::PreAuthPermit, Reason> {
+        permits::PreAuthPermit::take(&self.pre_auth)
+    }
+
+    /// Takes a route-pool permit for the verified caller: `Mcp` becomes `McpNested` at delegation depth 2 or more, and the per-caller
+    /// cap is keyed by `claims.via`.
+    pub(crate) fn take_route(&self, pool: permits::Pool, claims: &DelegationClaims) -> Result<permits::RoutePermit, Reason> {
+        self.take_route_via(pool, claims.depth, &claims.via)
+    }
+
+    /// `take_route` for a caller with no delegation claims (the workload exchange), keyed by `via` at depth 1.
+    pub(crate) fn take_route_via(&self, pool: permits::Pool, depth: u8, via: &str) -> Result<permits::RoutePermit, Reason> {
+        self.pools.take(pool.at_depth(depth), via).inspect_err(|r| {
+            // debug, not warn: a 429 storm must not flood the log (the requests metric counts `concurrency_cap`).
+            tracing::debug!(reason = r.code(), pool = pool.at_depth(depth).label(), "gateway request refused: pool or per-caller cap full");
+        })
+    }
+
+    /// `take_route_via` that consumes the pre-auth permit: it is dropped once the route permit is held (or on the refusal's way out).
+    pub(crate) fn promote(
+        &self,
+        pre_auth: permits::PreAuthPermit,
+        pool: permits::Pool,
+        via: &str,
+    ) -> Result<permits::RoutePermit, Reason> {
+        let route = self.take_route_via(pool, 1, via)?;
+        drop(pre_auth);
+        Ok(route)
+    }
+
+    /// Test hook: free pre-auth permits right now.
     #[doc(hidden)]
-    pub fn permits_available(&self) -> usize {
-        self.permits.available_permits()
+    pub fn pre_auth_available(&self) -> usize {
+        self.pre_auth.available_permits()
+    }
+
+    /// Test hook: holds one permit of `pool` for `via` until the returned value is dropped; `None` when the pool or the cap is full.
+    #[doc(hidden)]
+    pub fn hold_route_permit(&self, pool: permits::Pool, via: &str) -> Option<Box<dyn std::any::Any + Send>> {
+        self.take_route_via(pool, 1, via).ok().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>)
+    }
+
+    /// Test hook: free permits of a route pool right now.
+    #[doc(hidden)]
+    pub fn pool_available(&self, pool: permits::Pool) -> usize {
+        self.pools.available(pool)
     }
 
     /// Replaces the capability client (default: `HttpMcpClient`, which `try_new` keeps for tests). `main` passes the
@@ -618,9 +794,23 @@ impl GatewayState {
         self
     }
 
-    /// Test hook (the fixed production value is `MAX_IN_FLIGHT`).
-    pub fn with_max_in_flight(mut self, n: usize) -> Self {
-        self.permits = Arc::new(Semaphore::new(n));
+    /// Test hook (the production value is 5 s).
+    pub fn with_task_poll_interval(mut self, d: std::time::Duration) -> Self {
+        self.task_poll_interval = d;
+        self
+    }
+
+    /// Test hook (the production values are `PoolConfig::default()`).
+    pub fn with_pools(mut self, cfg: permits::PoolConfig) -> Self {
+        self.pools = permits::PoolSet::new(&cfg);
+        self.config.pools = cfg;
+        self
+    }
+
+    /// Test hook (the production value is `permits::DEFAULT_MAX_PRE_AUTH`).
+    pub fn with_max_pre_auth(mut self, n: usize) -> Self {
+        self.pre_auth = Arc::new(Semaphore::new(n));
+        self.config.max_pre_auth = n;
         self
     }
 
@@ -791,6 +981,23 @@ pub(crate) fn task_claims_consistent(
             || claims.via == kubeclaw_store::task::via_label(&task.source, &task.capability))
 }
 
+/// C9-2: the delegated user must still be `active`; otherwise `403 principal_disabled`, audited like every admission refusal.
+async fn require_active_principal(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    audit_resource: &str,
+    claims: &DelegationClaims,
+) -> Result<(), Reason> {
+    let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
+        .await
+        .map_err(internal("gateway principal check failed"))?;
+    if active {
+        return Ok(());
+    }
+    Err(refuse(state, principal, via, audit_resource, Reason::PrincipalDisabled, run_of(claims)).await)
+}
+
 /// Steps 4-5: depth and the mode check. Split from steps 6-9 because `/mcp`'s
 /// target-less methods (`initialize`, `ping`, `notifications/*`) stop here and
 /// `tools/list` runs steps 6-7 once per listed capability. `audit_resource` is
@@ -839,6 +1046,8 @@ pub(crate) async fn admit_session(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
             }
+            // C9-2: a disabled user's live turn stops on its next gateway request.
+            require_active_principal(state, principal, &via, audit_resource, claims).await?;
         }
         DelegationMode::Task => {
             // The LIVE row is the authority (spec §8.2): running AND not past its deadline. A database
@@ -861,24 +1070,12 @@ pub(crate) async fn admit_session(
                 // turn mode through its own registered turn id, spec Q8, Q22 and N7). A token that claims one is forged or stale.
                 return Err(refuse(state, principal, &via, audit_resource, Reason::BadToken, run_of(claims)).await);
             }
+            // The ORIGINAL (delegated) principal must be active for every task source (C9-2).
+            require_active_principal(state, principal, &via, audit_resource, claims).await?;
             if task.source == "job" {
                 // G5c: a job task has no service principal and no epoch; the authority is the row (checked above),
-                // the live tool manifest (re-read by `admit_target`) and the ORIGINAL principal being active.
+                // the live tool manifest (re-read by `admit_target`) and the principal check above.
                 // NEVER `svc:<name>`: a tool and a capability may share a name (round-3 (e)).
-                let active = kubeclaw_store::task::principal_is_active(&state.pool, principal)
-                    .await
-                    .map_err(internal("gateway job principal check failed"))?;
-                if !active {
-                    return Err(refuse(
-                        state,
-                        principal,
-                        &via,
-                        audit_resource,
-                        Reason::PrincipalDisabled,
-                        run_of(claims),
-                    )
-                    .await);
-                }
             } else {
                 // The capability's SERVICE principal must still be active and its epoch current (the task token carries
                 // the epoch it was minted under): disabling or rotating `svc:<capability>` stops its outstanding task
@@ -965,7 +1162,7 @@ pub(crate) async fn live_uses(
     }
 }
 
-/// Steps 6-9. `charge` is `None` for requests that stop after step 7
+/// The check and charge phases in one call: `admit_target_check`, then `admit_target_charge`. `charge` is `None` for requests that stop after the check
 /// (`/mcp` `tools/list`).
 pub(crate) async fn admit_target(
     state: &GatewayState,
@@ -975,20 +1172,44 @@ pub(crate) async fn admit_target(
     target: &Target,
     charge: Option<QuotaKind>,
 ) -> Result<(), Reason> {
-    admit_target_gated(state, claims, principal, channel, target, charge, None).await
+    admit_target_check(state, claims, principal, channel, target).await?;
+    admit_target_charge(state, claims, principal, channel, charge).await
 }
 
-/// `admit_target`, plus an approval gate: with `approval_gated_tool` (the qualified tool) set, an AUTHORIZED caller is
-/// refused `ApprovalRequired` (audited `workload_call`) before any budget or quota is consumed. A caller the policy
-/// denies gets the ordinary `NotPermitted` first.
-pub(crate) async fn admit_target_gated(
+/// The refusal of a tool its capability gates behind /approve (or a guard asked to hold): a workload has no human to ask (spec 4.7).
+/// Writes the `workload_call` approval audit row for `tool` (the qualified name); if the row cannot be written the refusal still stands.
+pub(crate) async fn refuse_approval_required(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    tool: &str,
+) -> Reason {
+    if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+        &state.pool,
+        principal.0,
+        tool,
+        "workload_call",
+        Some(mcp::gateway_guard_ids(claims).audit_id.as_str()).filter(|id| !id.is_empty()),
+        &claims.via,
+        // D15: a gateway call has no model, so no rationale.
+        None,
+        run_of(claims),
+    )
+    .await
+    {
+        tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
+    }
+    Reason::ApprovalRequired
+}
+
+/// The check phase, N1 step 4 (docs/specs/2026-12-07-v2-tool-execution-hardening.md): declared, target known, `authorize` and the
+/// task-mode audit row. Spends nothing: no nested budget, no quota.
+pub(crate) async fn admit_target_check(
     state: &GatewayState,
     claims: &DelegationClaims,
     principal: PrincipalId,
     channel: &Option<ChannelInstanceId>,
     target: &Target,
-    charge: Option<QuotaKind>,
-    approval_gated_tool: Option<&str>,
 ) -> Result<(), Reason> {
     let resource = target.resource();
     let via = claims.via.clone();
@@ -1036,26 +1257,6 @@ pub(crate) async fn admit_target_gated(
         return Err(Reason::NotPermitted);
     }
 
-    // No human is present on this path (spec 4.7). If the audit row cannot be written the refusal still stands.
-    if let Some(tool) = approval_gated_tool {
-        if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
-            &state.pool,
-            principal.0,
-            tool,
-            "workload_call",
-            claims.turn_id.as_deref(),
-            &via,
-            // D15: a gateway call has no model, so no rationale.
-            None,
-            run_of(claims),
-        )
-        .await
-        {
-            tracing::error!(error = ?e, "writing the approval refusal audit row failed; refusing anyway");
-        }
-        return Err(Reason::ApprovalRequired);
-    }
-
     // R9: an admitted task-mode call is audited under the task resource (`authorize()` has no task context).
     if claims.mode == DelegationMode::Task {
         if let Some(task_id) = task_id_of(claims) {
@@ -1074,11 +1275,20 @@ pub(crate) async fn admit_target_gated(
             }
         }
     }
+    Ok(())
+}
 
+/// The charge phase, N1 step 8: the per-turn or per-task nested budget, then the quota for `charge`. A `None` charge spends nothing.
+/// The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has already consumed nested budget, and its `allow` audit row
+/// from step 7 means "authorized", not "served".
+pub(crate) async fn admit_target_charge(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    charge: Option<QuotaKind>,
+) -> Result<(), Reason> {
     // Step 8: per-turn nested budget (turn mode), shared across LLM and /mcp calls.
-    // The 8-then-9 order is deliberate (spec §4.7): a quota-refused call has
-    // already consumed nested budget, and its `allow` audit row from step 7
-    // means "authorized", not "served".
     if claims.mode == DelegationMode::Turn && charge.is_some() {
         let turn_id = claims.turn_id.as_deref().unwrap_or_default();
         let max = state.config.max_nested_calls_per_turn;
@@ -1155,7 +1365,7 @@ async fn method_not_allowed() -> Response {
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
@@ -1212,11 +1422,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             get(attachments::handler).fallback(method_not_allowed),
         )
         .route(
+            "/v1/egress-events",
+            post(egress_events::handler).fallback(method_not_allowed),
+        )
+        .route(
             "/v1/service-token",
             post(exchange::handler).fallback(method_not_allowed),
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(metrics::middleware))
         .with_state(state)
 }
 
@@ -1225,9 +1440,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds() {
-        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(125));
-        assert_eq!(MCP_REQUEST_DEADLINE, crate::capability::delegation_ttl());
+    fn the_service_guard_switch_defaults_on_and_rejects_noise() {
+        assert!(parse_service_guards(None).unwrap());
+        assert!(parse_service_guards(Some("on".into())).unwrap());
+        assert!(!parse_service_guards(Some(" off ".into())).unwrap());
+        assert!(parse_service_guards(Some("maybe".into())).is_err());
+    }
+
+    #[test]
+    fn the_mcp_request_deadline_is_the_call_timeout_plus_five_seconds_plus_two_listings() {
+        assert_eq!(MCP_REQUEST_DEADLINE, std::time::Duration::from_secs(133));
+        assert_eq!(
+            MCP_REQUEST_DEADLINE,
+            crate::capability::CAPABILITY_CALL_TIMEOUT
+                + std::time::Duration::from_secs(5)
+                + 2 * crate::capability::mcp::LIST_TOOLS_DEADLINE
+        );
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1269,6 +1497,65 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_route_records_one_request_outcome() {
+        use tower::ServiceExt;
+        let series = |route: &str, outcome: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_requests_total{{route=\"{route}\",outcome=\"{outcome}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let app = router(Arc::new(bare_state().await));
+        for (route, method, path) in [
+            ("mcp", "POST", "/mcp"),
+            ("messages", "POST", "/v1/messages"),
+            ("chat", "POST", "/v1/chat/completions"),
+            ("embeddings", "POST", "/v1/embeddings"),
+            ("attachments", "GET", "/v1/attachments/h"),
+            ("tasks", "POST", "/v1/tasks/t1/complete"),
+            ("task_self", "POST", "/v1/tasks/self/progress"),
+            ("agent_runs", "POST", "/v1/agent-runs"),
+        ] {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("x-api-key", "not-a-token")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            // An operation nobody configured answers before authentication (spec R8).
+            let outcome = if matches!(route, "chat" | "embeddings") { "operation_not_configured" } else { "invalid_token" };
+            let before = series(route, outcome);
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(resp.status().is_client_error(), "{path}: {}", resp.status());
+            assert!(series(route, outcome) >= before + 1.0, "{route}: one {outcome} outcome");
+        }
+        // The exchange route has no bearer token: whatever it answers is recorded once under its own label.
+        let total = |route: &str| {
+            let mut t = String::new();
+            metrics::render(&mut t);
+            let key = format!("kubeclaw_gateway_request_seconds_count{{route=\"{route}\"}} ");
+            t.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0.0, |v| v.parse::<f64>().unwrap())
+        };
+        let before = total("exchange");
+        let req = axum::http::Request::builder().method("POST").uri("/v1/service-token").body(axum::body::Body::from("not json")).unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+        assert!(total("exchange") >= before + 1.0, "exchange recorded");
+        // A wrong method on a routed path records method_not_allowed.
+        let before = series("mcp", "method_not_allowed");
+        let req = axum::http::Request::builder().method("GET").uri("/mcp").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 405);
+        assert!(series("mcp", "method_not_allowed") >= before + 1.0);
+        // An unknown path (and /healthz) is not a route: the family rendering gains no such label.
+        for path in ["/nope", "/healthz"] {
+            let req = axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap();
+            let _ = app.clone().oneshot(req).await.unwrap();
+        }
+        let mut t = String::new();
+        metrics::render(&mut t);
+        assert!(!t.contains("route=\"nope\"") && !t.contains("route=\"healthz\"") && !t.contains("route=\"\""), "{t}");
     }
 
     #[tokio::test]
@@ -1354,6 +1641,19 @@ mod tests {
     }
 
     #[test]
+    fn run_scope_env_parses_enforce_and_audit_and_rejects_garbage() {
+        use super::scope::ScopeMode;
+        let with = |v: Option<&'static str>| GatewayConfig::from_lookup(move |k| (k == "KUBECLAW_GATEWAY_RUN_SCOPE").then(|| v.map(str::to_string)).flatten());
+        assert_eq!(with(None).unwrap().run_scope, ScopeMode::Enforce, "default");
+        assert_eq!(with(Some("enforce")).unwrap().run_scope, ScopeMode::Enforce);
+        assert_eq!(with(Some("audit")).unwrap().run_scope, ScopeMode::Audit);
+        for bad in ["", "Audit", "off", "true", " audit"] {
+            let e = with(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_GATEWAY_RUN_SCOPE"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
     fn config_defaults_and_overrides() {
         let d = GatewayConfig::from_lookup(|_| None).unwrap();
         assert_eq!(
@@ -1402,6 +1702,54 @@ mod tests {
             "a zero budget would refuse every task call"
         );
         assert!(set("lots").is_err());
+    }
+
+    fn with_env(pairs: &'static [(&'static str, &'static str)]) -> anyhow::Result<GatewayConfig> {
+        GatewayConfig::from_lookup(move |n| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn pool_env_defaults_and_overrides() {
+        use permits::Pool;
+        let d = with_env(&[]).unwrap();
+        assert_eq!(d.max_pre_auth, 64);
+        let got = |c: &GatewayConfig| Pool::ALL.map(|p| (c.pools.limits(p).total, c.pools.limits(p).per_caller));
+        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8), (8, 8)]);
+        let o = with_env(&[
+            ("KUBECLAW_GATEWAY_MAX_PRE_AUTH", "1024"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "5"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_LLM", "5"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP", "1"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP", "1"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED", "1024"),
+            ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER", "2"),
+        ])
+        .unwrap();
+        assert_eq!(o.max_pre_auth, 1024);
+        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2), (8, 8)]);
+    }
+
+    #[test]
+    fn per_caller_cap_above_its_pool_is_a_startup_error() {
+        let e = with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_OTHER", "17")]).unwrap_err().to_string();
+        assert!(e.contains("PER_CALLER_OTHER") && e.contains("must not exceed"), "{e}");
+        assert!(with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "4")]).is_err(), "the default cap 16 exceeds a pool of 4");
+        assert!(with_env(&[("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP", "8")]).is_ok(), "equal is allowed");
+    }
+
+    #[test]
+    fn garbage_pool_values_are_rejected() {
+        for k in [
+            "KUBECLAW_GATEWAY_MAX_PRE_AUTH",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_MCP_NESTED",
+            "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP",
+        ] {
+            for v in ["lots", "0", "1025", "-1", "", "1.5"] {
+                let r = GatewayConfig::from_lookup(|n| (n == k).then(|| v.to_string()));
+                assert!(r.is_err(), "{k}={v:?} must be refused");
+            }
+        }
     }
 
     #[test]
@@ -1755,6 +2103,7 @@ mod pipeline_unit_tests {
         .unwrap();
         let claims = DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: user.to_string(),
             via: "capability:a".into(),
             mode: DelegationMode::Service,
@@ -1806,6 +2155,7 @@ mod task_admission_tests {
     fn claims(sub: PrincipalId, via: &str, depth: u8, channel: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.0.to_string(),
             via: via.into(),
             mode: DelegationMode::Task,
@@ -1884,7 +2234,7 @@ mod task_admission_tests {
             .await
             .unwrap();
         let uses = kubeclaw_store::registry::Uses { llm: true, ..Default::default() };
-        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().expect("a token");
+        let tok = crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().expect("a token");
         let claims = ring.verify_delegation(&tok).unwrap();
         let (principal, channel) = admit_session(&state, &claims, "llm", false).await.expect("admitted while svc:g is active");
         assert_eq!((principal.0, channel), (id, None));
@@ -1893,7 +2243,7 @@ mod task_admission_tests {
             matches!(admit_session(&state, &claims, "llm", false).await, Err(Reason::TokenRevoked)),
             "the outstanding delegation is revoked by the rotation"
         );
-        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses).await.unwrap().unwrap()).unwrap();
+        let fresh = ring.verify_delegation(&crate::turn::delegation::service_delegation(&pool, &ring, "g", &uses, None).await.unwrap().unwrap()).unwrap();
         assert!(admit_session(&state, &fresh, "llm", false).await.is_ok(), "control: a delegation minted after the rotation is admitted");
     }
 }

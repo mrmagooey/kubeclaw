@@ -166,6 +166,8 @@ enum Command {
     /// Read the authorization audit log (S3-T3, gap audit N3). Requires
     /// admin:audit. Read-only -- no escalation guard.
     Audit(AuditArgs),
+    /// List the outbound attempts the tool broker refused or that failed (`GET /admin/egress-events`). Requires admin:audit.
+    EgressEvents(EgressEventsArgs),
     /// List or cancel schedules (G2). Requires admin:schedules. `cancel` is a
     /// soft delete and idempotent; it is also the only way to cancel a
     /// schedule whose conversation or channel no longer exists, and the way
@@ -431,6 +433,10 @@ struct ToolOutputRulePutArgs {
     /// Path to the rule JSON file.
     #[arg(long)]
     file: std::path::PathBuf,
+    /// Also apply the rule to nested results (a capability's forwarded /mcp result at the workload gateway); sets
+    /// "apply_to_nested": true over the file's own value.
+    #[arg(long)]
+    apply_to_nested: bool,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -2135,6 +2141,40 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
 }
 
 #[derive(Args)]
+struct EgressEventsArgs {
+    #[command(subcommand)]
+    action: EgressEventsAction,
+}
+
+#[derive(Subcommand)]
+enum EgressEventsAction {
+    /// List stored egress events, newest first. Every filter is optional and combinable. All pages are fetched unless the global
+    /// `--limit` caps the row count.
+    List {
+        /// Filter to one user, by user id or username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// Only rows of this turn id.
+        #[arg(long)]
+        turn: Option<String>,
+        /// Only rows of this tool.
+        #[arg(long)]
+        tool: Option<String>,
+        /// Only rows with this reason (for example `deny_list`, `dns_failed`).
+        #[arg(long)]
+        reason: Option<String>,
+        /// `broker` or `cni`.
+        #[arg(long)]
+        source: Option<String>,
+        /// RFC3339 timestamp; only rows last seen at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct AuditArgs {
     #[command(subcommand)]
     action: AuditAction,
@@ -3371,6 +3411,17 @@ fn volume_error_message(status: reqwest::StatusCode, body: &str, name: Option<&s
     registry_error_message(status, body)
 }
 
+/// Reads a rule file; `--apply-to-nested` sets the field over the file's own value (a non-object body is left for the server to refuse).
+fn read_tool_output_rule_file(file: &std::path::Path, apply_to_nested: bool) -> anyhow::Result<serde_json::Value> {
+    let raw = std::fs::read_to_string(file).with_context(|| format!("reading tool output rule file {}", file.display()))?;
+    let mut body: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("{} was not valid JSON", file.display()))?;
+    if let (true, Some(obj)) = (apply_to_nested, body.as_object_mut()) {
+        obj.insert("apply_to_nested".to_string(), serde_json::Value::Bool(true));
+    }
+    Ok(body)
+}
+
 /// Tool output rule errors: 400 and 409 show the server's `field` and `message`; a 404 names the rule.
 fn tool_output_rule_error_message(status: reqwest::StatusCode, body: &str, name: Option<&str>) -> String {
     let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
@@ -4253,11 +4304,8 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::ToolOutputRule(ToolOutputRuleArgs { action }) => match action {
-            ToolOutputRuleAction::Put(ToolOutputRulePutArgs { file, token: TokenArg { token } }) => {
-                let raw = std::fs::read_to_string(&file)
-                    .with_context(|| format!("reading tool output rule file {}", file.display()))?;
-                let body: serde_json::Value = serde_json::from_str(&raw)
-                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+            ToolOutputRuleAction::Put(ToolOutputRulePutArgs { file, apply_to_nested, token: TokenArg { token } }) => {
+                let body = read_tool_output_rule_file(&file, apply_to_nested)?;
                 let name = body["name"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("tool output rule file has no string \"name\" field"))?
@@ -5521,6 +5569,21 @@ async fn run() -> anyhow::Result<()> {
                     let body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
+            }
+        },
+        Command::EgressEvents(EgressEventsArgs { action }) => match action {
+            EgressEventsAction::List { user, turn, tool, reason, source, since, token: TokenArg { token } } => {
+                let mut url = admin_url(&base_url, &["egress-events"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("user", &user), ("turn", &turn), ("tool", &tool), ("reason", &reason), ("source", &source), ("since", &since)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
             }
         },
         Command::Audit(AuditArgs { action }) => match action {
@@ -8326,6 +8389,8 @@ mod tests {
         ]));
         assert!(!parse(&["audit", "export", "--after-id", "x", "--token", "t"]));
         assert!(parse(&["audit", "authz", "--until", "2026-02-01T00:00:00Z", "--token", "t"]));
+        assert!(parse(&["egress-events", "list", "--user", "u", "--turn", "t", "--tool", "x", "--reason", "deny_list", "--source", "broker", "--since", "2026-01-01T00:00:00Z", "--token", "t"]));
+        assert!(!parse(&["egress-events", "list", "--bogus", "x", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "list", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "release", "--expected-orphans", "3", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "release", "--expected", "0", "--token", "t"]));

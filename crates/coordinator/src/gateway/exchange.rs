@@ -9,6 +9,7 @@
 
 use super::credentials::{effective_with_services, plan_with_services, success_reason, Effective};
 use super::error::Reason;
+use super::permits::Pool;
 use super::tasks::ProbeLimiter;
 use super::token_review::{ReviewOutcome, TokenReviewer};
 use super::wire::{has_duplicate_top_level_key, read_capped_body_with};
@@ -626,6 +627,75 @@ impl ExchangeState {
     }
 }
 
+// ---------- a ServiceAccount identity for another route (E3: the Hubble flow reader) ----------
+
+/// The claim of a ServiceAccount token that carries the workload audience, unverified (`precheck`, with the real clock). `None` for
+/// anything that is not one.
+pub(crate) fn service_account_claim(token: &str) -> Option<Claimed> {
+    precheck(token, unix_secs(SystemTime::now())).ok()
+}
+
+/// Verifies that `token` is a valid, pod-bound, `kubeclaw`-audience ServiceAccount token of the user `expected`
+/// (`system:serviceaccount:<ns>:<sa>`), through the same TokenReview seam, positive-review cache and global review bucket as the
+/// workload exchange. An identity other than `expected` is `NotPermitted` and costs no TokenReview; a token the apiserver does not
+/// vouch for is `BadToken`; no answer is `TokenReviewUnavailable` (503, retried). Nothing is written to the exchange audit.
+pub(crate) async fn review_service_account(
+    state: &GatewayState,
+    token: &str,
+    expected: &str,
+) -> Result<(), Reason> {
+    let ex = &state.exchange;
+    let now = unix_secs(SystemTime::now());
+    let claim = precheck(token, now).map_err(|_| Reason::BadToken)?;
+    if claim.subject != expected {
+        return Err(Reason::NotPermitted);
+    }
+    let hash = token_key(token);
+    if ex.cache.get(&hash, now).as_deref() == Some(expected) {
+        return Ok(());
+    }
+    let Some(reviewer) = ex.reviewer.clone() else {
+        return Err(Reason::TokenReviewUnavailable);
+    };
+    let t = (ex.clock)();
+    let taken = ex
+        .global
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .try_take(t);
+    if let Err(wait) = taken {
+        return Err(Reason::ExchangeRateLimited {
+            retry_after_secs: retry_after_secs(wait),
+        });
+    }
+    let outcome = match tokio::time::timeout(ex.review_timeout, reviewer.review(token)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %scrub(&format!("{e:#}"), token), "TokenReview failed");
+            return Err(Reason::TokenReviewUnavailable);
+        }
+        Err(_elapsed) => {
+            tracing::warn!("TokenReview timed out");
+            return Err(Reason::TokenReviewUnavailable);
+        }
+    };
+    if let Err(failure) = validate_review(&outcome, &claim) {
+        tracing::warn!(reason = failure.reason(), "service account token refused");
+        return Err(Reason::BadToken);
+    }
+    // `validate_review` pinned the reviewed username to the claimed subject; the exact comparison is the gate.
+    if outcome.username.as_deref() != Some(expected) {
+        return Err(Reason::BadToken);
+    }
+    ex.cache.insert(
+        hash,
+        expected.to_string(),
+        review_cache_exp(claim.exp, now),
+        now,
+    );
+    Ok(())
+}
+
 // ---------- the route (spec §7.1-7.3) ----------
 
 const BODY_MESSAGE: &str =
@@ -876,13 +946,8 @@ async fn run(
     let Some(reviewer) = ex.reviewer.clone() else {
         return Err(Reason::OperationNotConfigured);
     };
-    // 1. The shared in-flight permit, held across the body read (the read has its own deadline).
-    let _permit = state
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Reason::ConcurrencyCap)?;
-    // 2-3. Capped body, strict shape.
+    // 1-3. The pre-auth permit, held across the capped body read (its own deadline); strict shape.
+    let pre_auth = state.take_pre_auth()?;
     let bytes = read_capped_body_with(state, headers, body, EXCHANGE_BODY_CAP_BYTES).await?;
     let token = parse_exchange_body(&bytes)?;
     // 4. Pre-check: no apiserver call.
@@ -969,8 +1034,9 @@ async fn run(
             username
         }
     };
-    // 10. Mapping against the LIVE database with the VERIFIED pair (equal to the claim by validate_review): a disabled
-    // principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
+    let _route = state.promote(pre_auth, Pool::Other, &resource)?;
+    // 10. The credential is verified, so the request left the pre-auth pool for `other` above. Mapping against the LIVE database with
+    // the VERIFIED pair (equal to the claim by validate_review): a disabled principal or a removed `workload` is honoured on the very next exchange, cached review or not (spec §7.8).
     let Some((ns, sa)) = parse_sa_username(&username) else {
         tracing::error!("a verified username did not parse; failing closed");
         return Err(Reason::Internal);
@@ -1041,8 +1107,7 @@ async fn run(
     let effective =
         credential_set(state, principal, &capability, &manifest_credentials, &via).await?;
     let granted = effective.creds.len() + effective.services.len();
-    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken
-    // HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
+    // 11. Mint exactly what `service_token_routes::mint` mints, bounded by the SA token's own exp. The window is taken HERE, after 10b's awaits: `exchange_window` assumes the mint follows it synchronously.
     let Some(window) = exchange_window(SystemTime::now(), claim.exp) else {
         record_unverified(state, Some(principal), &resource, "precheck_expired").await;
         return Err(Reason::InvalidWorkloadToken);
@@ -1052,6 +1117,7 @@ async fn run(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: principal.to_string(),
                 via: format!("capability:{capability}"),
                 mode: DelegationMode::Service,

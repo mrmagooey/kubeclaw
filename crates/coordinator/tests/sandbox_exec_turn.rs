@@ -193,6 +193,8 @@ struct Opts {
     guard: Option<Value>,
     /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`.
     max_args: Option<usize>,
+    /// `KUBECLAW_EGRESS_TAG_GRACE_MS`.
+    grace: Option<Duration>,
 }
 
 async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) -> W {
@@ -214,7 +216,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) ->
     if let Some(meta) = opts.guard {
         common::seed_capability(&pool, "ga", GUARD_URL, &[CALL_HOOK]).await;
         grant_both(&pool, &alice, CHAN, "capability:ga").await;
-        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false }, Some(meta));
+        cap = cap.with_endpoint_answer(GUARD_URL, CALL_HOOK, CallResult { content: json!([]), is_error: false, structured_content: None }, Some(meta));
     }
     let jobs = Arc::new(FakeJobRunner::new(canned));
     let sink = Arc::new(Sink::default());
@@ -222,6 +224,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) ->
     let flip = Arc::new(Flip { inner: llm.clone(), jobs: jobs.clone(), pool: pool.clone(), action: Mutex::new(None) });
     let mut d = rich_deps(pool.clone(), flip.clone(), Arc::new(cap), sink.clone());
     d.jobs = jobs.clone();
+    d.egress_tag_grace = opts.grace.unwrap_or_default();
     let mut control = TurnControl::default().with_sandbox_exec(!opts.disabled).with_approval_timeout(Duration::from_secs(60));
     if let Some(n) = opts.max_args {
         control = control.with_approval_max_args_bytes(n);
@@ -861,4 +864,87 @@ async fn a_profile_with_a_star_never_gets_the_sandbox_tool() {
         .map(|r| r.tools.iter().map(|t| t.name.clone()).collect())
         .collect();
     assert!(!star_tools.is_empty() && star_tools.iter().all(Vec::is_empty), "{star_tools:?}");
+}
+
+#[tokio::test]
+async fn a_sandbox_call_registers_its_job_before_the_runner_is_entered() {
+    let w = world(vec![batch(vec![call("c-reg", args("reg_sb", json!(["/bin/cat"])))]), done()], vec![sb("reg_sb", "never", any())], Opts::default()).await;
+    w.jobs.probe_egress_workloads(w.pool.clone());
+    run(&w).await;
+    let ids = w.jobs.job_ids_for("sandbox-reg_sb");
+    assert_eq!(ids.len(), 1);
+    let (Some(job), registered) = ids[0] else { panic!("no job id: {ids:?}") };
+    assert_eq!(registered, Some(true), "the row existed when the runner was entered");
+    let row: (uuid::Uuid, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT principal, call_id, tool FROM egress_workload WHERE job_id = $1").bind(job).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(row, (w.alice.0, Some("c-reg".into()), Some("sandbox-reg_sb".into())));
+}
+
+// ---------- E2: tagging a failed sandbox Job with the broker's refusals ----------
+
+/// Ingests broker refusals for the Job of `sandbox` once its id is known (the turn registers its workload before the runner is entered).
+fn emit_for(w: &W, sandbox: &str, after: Duration) -> tokio::task::JoinHandle<()> {
+    let (pool, jobs, user, row) = (w.pool.clone(), w.jobs.clone(), w.alice.0, format!("sandbox-{sandbox}"));
+    tokio::spawn(async move {
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        let job = loop {
+            if let Some((Some(job), _)) = jobs.job_ids_for(&row).first().copied() {
+                break job;
+            }
+            assert!(std::time::Instant::now() < give_up, "the Job never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::sleep(after).await;
+        let ev = kubeclaw_store::egress::NewEvent {
+            source: "broker",
+            entry: "web".into(),
+            dest: "evil.example:443".into(),
+            reason: "deny_list".into(),
+            workload: Some(job.to_string()),
+            principal: Some(user),
+            turn: None,
+            at: chrono::Utc::now(),
+            count: 2,
+        };
+        kubeclaw_store::egress::ingest(&pool, &[ev]).await.expect("ingest");
+    })
+}
+
+const SB_NOTE: &str = "[network: outbound connections were refused (destination blocked by policy)]";
+
+#[tokio::test]
+async fn a_failed_network_sandbox_job_with_events_carries_the_note_and_the_tag() {
+    let sbx = sb("tag_net_sb", "never", any()).net("broker").canned(exec_nonzero());
+    let opts = Opts { grace: Some(Duration::from_secs(5)), ..Opts::default() };
+    let w = world(vec![batch(vec![call("c1", args("tag_net_sb", json!(["/bin/cat"])))]), done()], vec![sbx], opts).await;
+    let h = emit_for(&w, "tag_net_sb", Duration::from_millis(150));
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    ctx.native_identity = Some(NATIVE.to_string());
+    let turn_id = ctx.turn_id.0.clone();
+    run_turn(&w.deps, ctx, Some("go".into()), Vec::new()).await.expect("run_turn");
+    h.await.unwrap();
+    let (text, is_error) = seen(&w, "c1");
+    assert!(is_error && text.ends_with(&format!("\n{SB_NOTE}")) && text.contains("boom"), "{text}");
+    let reader = kubeclaw_coordinator::activity::access::Reader { principal: w.alice, admin: false, members: Default::default() };
+    let denied = w.deps.turn_control.activity().turn_view(&reader, &turn_id).expect("the owner sees the entry").events.iter().find_map(|e| match &e.body {
+        kubeclaw_coordinator::activity::event::EventBody::ToolFinished { egress_denied, .. } => egress_denied.clone(),
+        _ => None,
+    });
+    assert_eq!(denied.expect("tagged").count, 2);
+}
+
+#[tokio::test]
+async fn a_failed_none_network_sandbox_job_does_not_wait_and_is_not_tagged() {
+    let grace = Duration::from_secs(4);
+    let sbx = sb("tag_none_sb", "never", any()).canned(exec_nonzero());
+    let opts = Opts { grace: Some(grace), ..Opts::default() };
+    let w = world(vec![batch(vec![call("c1", args("tag_none_sb", json!(["/bin/cat"])))]), done()], vec![sbx], opts).await;
+    let h = emit_for(&w, "tag_none_sb", Duration::from_millis(500));
+    let start = std::time::Instant::now();
+    run(&w).await;
+    let took = start.elapsed();
+    h.await.unwrap();
+    assert!(took < grace, "network none declares no egress: {took:?}");
+    let (text, is_error) = seen(&w, "c1");
+    assert!(is_error && !text.contains("[network:"), "{text}");
 }

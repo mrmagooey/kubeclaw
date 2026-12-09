@@ -238,8 +238,8 @@ async fn world_gen(profile: &str, runs: Vec<Vec<StreamEvent>>, settings: ParkedN
     let router = Arc::new(Router { parent: FakeLlm::scripted(parent_script(profile, starts)), runs: Mutex::new(runs.into()), reqs: Mutex::default() });
     let out = |n: &str| JobResult::Ok(json!({"content": [{"type": "text", "text": format!("{n}-out")}], "isError": false}));
     let jobs = Arc::new(FakeJobRunner::new(HashMap::from([("plain".to_string(), out("plain"))])));
-    let send = McpTool { name: "send".into(), description: "d".into(), input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}) };
-    let results = HashMap::from([("send".to_string(), CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false })]);
+    let send = McpTool { name: "send".into(), description: "d".into(), input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None };
+    let results = HashMap::from([("send".to_string(), CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false, structured_content: None })]);
     let cap = Arc::new(FakeCapability::new(vec![send], results));
     let turns = Arc::new(TurnControl::default().with_agent_run_approval(ttl).with_parked_notices(settings).with_code_generator(generator));
     let registry = Arc::new(ConnectionRegistry::new());

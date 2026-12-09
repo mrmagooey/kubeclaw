@@ -294,6 +294,9 @@ struct DelegationTokenClaims {
     /// The subagent run the token's holder runs inside (Turn mode only). Absent on tokens minted before the claim existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_run: Option<String>,
+    /// Guard-chain hops (service-mode guards): absent on tokens minted before the claim existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_hops: Option<u8>,
     depth: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     epoch: Option<i32>,
@@ -313,6 +316,9 @@ pub struct DelegationClaims {
     pub task_id: Option<String>,
     /// The subagent run id (a UUID) when the token was minted for a capability call made inside a run; Turn mode only.
     pub agent_run: Option<String>,
+    /// How many guard hops deep the holder runs: set on a guard's hook delegation (judged call's hops + 1) and copied
+    /// unchanged by `mint_child`, so a guard's callees inherit the chain. `None` outside guard chains.
+    pub guard_hops: Option<u8>,
 }
 
 fn nonempty(v: &Option<String>) -> bool {
@@ -702,6 +708,7 @@ impl KeyRing {
             conversation_ref: c.conversation_ref.clone(),
             task_id: c.task_id.clone(),
             agent_run: c.agent_run.clone(),
+            guard_hops: c.guard_hops,
             depth: c.depth,
             epoch: c.epoch,
             exp,
@@ -744,6 +751,7 @@ impl KeyRing {
             epoch: w.epoch,
             task_id: w.task_id,
             agent_run: w.agent_run,
+            guard_hops: w.guard_hops,
         };
         check_delegation_shape(&claims)?;
         Ok((claims, w.exp))
@@ -851,6 +859,76 @@ impl SecretAdminVerify for VerifyingKeyRing {
         }
         if claims.iat > now.saturating_add(SECRET_ADMIN_MAX_IAT_SKEW_SECS) {
             anyhow::bail!("secret-admin token iat is in the future");
+        }
+        Ok(claims)
+    }
+}
+
+/// `typ` of the broker-to-coordinator egress-event report token (cycle E1, spec V3).
+pub const TYP_EGRESS_REPORT: &str = "egress-report";
+/// The `aud` an `egress-report` token is pinned to.
+pub const EGRESS_REPORT_AUDIENCE: &str = "coordinator";
+/// How long a minted `egress-report` token lives (spec V3: 120 s; the reporter re-mints at most every 60 s).
+pub const EGRESS_REPORT_TTL_SECS: i64 = 120;
+const EGRESS_REPORT_MAX_JTI_LEN: usize = 64;
+
+/// Claims of an `egress-report` token: `{typ:"egress-report", aud:"coordinator", jti, iat, exp}` and nothing else. It
+/// authorises exactly one thing: posting a batch of denied-egress events to the coordinator's `/v1/egress-events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressReportClaims {
+    pub typ: String,
+    pub aud: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+impl KeyRing {
+    /// Mints an `egress-report` token (`typ` `egress-report`, `aud` `coordinator`, 120 s TTL). No other verifier accepts it.
+    pub fn mint_egress_report(&self) -> anyhow::Result<String> {
+        let iat = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::ZERO)?;
+        let exp = iat
+            .checked_add(EGRESS_REPORT_TTL_SECS)
+            .ok_or_else(|| anyhow::anyhow!("egress-report token expiry overflows i64"))?;
+        self.sign(&EgressReportClaims {
+            typ: TYP_EGRESS_REPORT.to_string(),
+            aud: EGRESS_REPORT_AUDIENCE.to_string(),
+            jti: uuid::Uuid::new_v4().to_string(),
+            iat,
+            exp,
+        })
+    }
+}
+
+/// The coordinator-side verifier of `egress-report` tokens, as an extension trait on the SDK's `VerifyingKeyRing`.
+pub trait EgressReportVerify {
+    /// Fully fail-closed verification against the current clock.
+    fn verify_egress_report(&self, token: &str) -> anyhow::Result<EgressReportClaims>;
+}
+
+impl EgressReportVerify for VerifyingKeyRing {
+    /// Unknown `kid`, bad signature, expiry (zero leeway), `aud != coordinator`, `typ != egress-report`, a lifetime
+    /// outside `1..=120` seconds, or a missing/oversized `jti` are all `Err`.
+    fn verify_egress_report(&self, token: &str) -> anyhow::Result<EgressReportClaims> {
+        let decoding_key = self.decoding_key(token)?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[EGRESS_REPORT_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<EgressReportClaims>(token, &decoding_key, &validation)?.claims;
+        if claims.typ != TYP_EGRESS_REPORT {
+            anyhow::bail!("token typ '{}' is not an egress-report token", claims.typ);
+        }
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .ok_or_else(|| anyhow::anyhow!("egress-report token timestamps overflow"))?;
+        if !(1..=EGRESS_REPORT_TTL_SECS).contains(&lifetime) {
+            anyhow::bail!("egress-report token lifetime {lifetime}s is outside 1..={EGRESS_REPORT_TTL_SECS}s");
+        }
+        if claims.jti.is_empty() || claims.jti.len() > EGRESS_REPORT_MAX_JTI_LEN {
+            anyhow::bail!("egress-report token has no usable jti");
         }
         Ok(claims)
     }
@@ -1322,6 +1400,7 @@ mod tests {
     fn turn_claims(via: &str) -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: via.to_string(),
             mode: DelegationMode::Turn,
@@ -1337,6 +1416,7 @@ mod tests {
     fn service_claims() -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "22222222-2222-2222-2222-222222222222".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Service,
@@ -1508,6 +1588,40 @@ mod tests {
         let tid = Some("44444444-4444-4444-4444-444444444444");
         assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, None)).is_ok(), "positive control");
         assert!(ring.verify_delegation(&forged("task", true, Some(0), tid, Some(RUN))).is_err());
+    }
+
+    fn payload_of(token: &str) -> serde_json::Value {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn guard_hops_round_trips_and_is_omitted_when_none() {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        for base in [turn_claims("capability:g"), service_claims()] {
+            let with = DelegationClaims { guard_hops: Some(2), ..base.clone() };
+            let t = ring.mint_delegation(&with, ttl).unwrap();
+            assert_eq!(payload_of(&t)["guard_hops"], 2);
+            assert_eq!(ring.verify_delegation(&t).unwrap(), with, "guard_hops round-trips in {:?} mode", base.mode);
+            let t = ring.mint_delegation(&base, ttl).unwrap();
+            assert!(payload_of(&t).get("guard_hops").is_none(), "None is omitted from the wire");
+            assert_eq!(ring.verify_delegation(&t).unwrap().guard_hops, None);
+        }
+    }
+
+    #[test]
+    fn a_token_without_guard_hops_verifies_unchanged() {
+        let ring = KeyRing::generate("k1");
+        let old = ring.mint_delegation(&turn_claims("capability:g"), Duration::from_secs(60)).unwrap();
+        let claims = ring.verify_delegation(&old).unwrap();
+        assert_eq!(claims, turn_claims("capability:g"));
+        // Re-minted from the verified claims: the same claim set, still no `guard_hops` key.
+        let again = ring.mint_delegation(&claims, Duration::from_secs(60)).unwrap();
+        let (mut a, mut b) = (payload_of(&old), payload_of(&again));
+        a.as_object_mut().unwrap().remove("exp");
+        b.as_object_mut().unwrap().remove("exp");
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -2021,6 +2135,7 @@ mod tests {
     fn task_claims() -> DelegationClaims {
         DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: "11111111-1111-1111-1111-111111111111".to_string(),
             via: "capability:rag".to_string(),
             mode: DelegationMode::Task,
@@ -2240,6 +2355,7 @@ mod tests {
             .mint_delegation(
                 &DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,
@@ -3008,6 +3124,7 @@ mod tests {
             .mint_delegation(
                 &DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: "p".into(),
                     via: "capability:docs".into(),
                     mode: DelegationMode::Service,
@@ -3187,4 +3304,86 @@ mod tests {
 
     // ---- the identity token's wire format as documented (docs/capability-author-guide.md, section 5b) ----
 
+
+    #[test]
+    fn egress_report_tokens_are_refused_by_every_other_verifier() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let token = ring.mint_egress_report().unwrap();
+        let claims = vr.verify_egress_report(&token).expect("positive control");
+        assert_eq!(claims.typ, "egress-report");
+        assert_eq!(claims.aud, "coordinator");
+        assert_eq!(claims.exp - claims.iat, 120);
+        assert!(ring.verify(&token).is_err(), "broker verifier");
+        assert!(ring.verify_tunnel(&token).is_err(), "tunnel verifier");
+        assert!(ring.verify_delegation(&token).is_err(), "delegation verifier");
+        assert!(vr.verify_secret_admin(&token).is_err(), "secret-admin verifier");
+        assert!(vr.verify_identity(&token, EGRESS_REPORT_AUDIENCE).is_err(), "identity verifier");
+        assert!(vr.verify_identity(&token, GATEWAY_AUDIENCE).is_err(), "identity verifier");
+    }
+
+    #[test]
+    fn other_tokens_are_refused_by_the_egress_report_verifier() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let broker = ring
+            .mint("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
+            .unwrap();
+        let tunnel = ring
+            .mint_tunnel("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
+            .unwrap();
+        let identity = ring
+            .mint_identity("p", "chan", "conv", EGRESS_REPORT_AUDIENCE, Duration::from_secs(60))
+            .unwrap();
+        let delegation = ring
+            .mint_delegation(
+                &DelegationClaims {
+                    agent_run: None,
+                    guard_hops: None,
+                    sub: "p".into(),
+                    via: "capability:docs".into(),
+                    mode: DelegationMode::Service,
+                    turn_id: None,
+                    channel_instance: None,
+                    conversation_ref: None,
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: None,
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let admin = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        for (name, token) in [
+            ("broker", &broker),
+            ("tunnel", &tunnel),
+            ("identity", &identity),
+            ("delegation", &delegation),
+            ("secret-admin", &admin),
+        ] {
+            assert!(
+                vr.verify_egress_report(token).is_err(),
+                "a {name} token must not be accepted as an egress-report token"
+            );
+        }
+    }
+
+    #[test]
+    fn an_egress_report_token_with_the_wrong_audience_or_typ_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let iat = sdk_expiry_secs(Duration::ZERO).unwrap();
+        for (typ, aud) in [("egress-report", "kubeclaw-gateway"), ("delegation", "coordinator")] {
+            let t = ring
+                .sign(&EgressReportClaims {
+                    typ: typ.into(),
+                    aud: aud.into(),
+                    jti: "j".into(),
+                    iat,
+                    exp: iat + 60,
+                })
+                .unwrap();
+            assert!(vr.verify_egress_report(&t).is_err(), "{typ}/{aud}");
+        }
+    }
 }

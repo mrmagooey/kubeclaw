@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const ALL: RetentionSettings = RetentionSettings { audit_days: 30, outbox_days: 30, task_result_days: 30, agent_run_days: 30, turn_days: 30, usage_days: 30, usage_daily_days: 40, conversation_days: 0 };
-const NONE: RetentionSettings = RetentionSettings { audit_days: 0, outbox_days: 0, task_result_days: 0, agent_run_days: 0, turn_days: 0, usage_days: 0, usage_daily_days: 0, conversation_days: 0 };
+const ALL: RetentionSettings = RetentionSettings { audit_days: 30, outbox_days: 30, task_result_days: 30, agent_run_days: 30, turn_days: 30, usage_days: 30, usage_daily_days: 40, conversation_days: 0, egress_event_days: 30 };
+const NONE: RetentionSettings = RetentionSettings { audit_days: 0, outbox_days: 0, task_result_days: 0, agent_run_days: 0, turn_days: 0, usage_days: 0, usage_daily_days: 0, conversation_days: 0, egress_event_days: 0 };
 const SHA_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_REF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHA_NEW: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -130,6 +130,7 @@ async fn run(w: &World, status: &str, created_days: i32) -> Uuid {
         approval_reachable: false,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
         attachments: vec![],
         id: None,
         profile: "general".into(),
@@ -202,7 +203,7 @@ async fn a_pass_with_every_class_enabled_deletes_the_expected_rows_and_counts_th
     let report = run_pass(&w.pool, &ALL).await;
     assert!(!report.failed(), "{report:?}");
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![3, 4, 2, 1, 2, 0, 0, 0, 1], "audit, lifecycle, task_event, task_result, agent_run, turn, usage, usage_daily, blob");
+    assert_eq!(got, vec![3, 4, 2, 1, 2, 0, 0, 0, 0, 0, 1], "audit, lifecycle, task_event, task_result, agent_run, turn, usage, usage_daily, egress_event, egress_workload, blob");
     let after = snapshot();
     let delta: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(delta, got, "counters moved by the reported counts");
@@ -231,7 +232,7 @@ async fn with_every_day_setting_zero_only_the_blob_sweep_runs() {
     let report = run_pass(&w.pool, &NONE).await;
     assert!(!report.failed());
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(got, vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM authz_audit").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task WHERE result_content IS NOT NULL").await, 1);
@@ -260,7 +261,7 @@ async fn a_failing_class_does_not_stop_the_others() {
     assert_eq!(failing, vec!["task_event_outbox"]);
     assert!(report.class("task_event_outbox").error.as_deref().unwrap().contains("task_event_outbox"));
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![2, 2, 0, 1, 1, 0, 0, 0, 0], "the classes after the failing one still ran");
+    assert_eq!(got, vec![2, 2, 0, 1, 1, 0, 0, 0, 0, 0, 0], "the classes after the failing one still ran");
     let delta: Vec<u64> = snapshot().iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(delta, got);
 
@@ -292,7 +293,7 @@ async fn the_batch_cap_limits_a_pass_and_the_next_pass_continues() {
 async fn each_class_uses_its_own_setting() {
     let _l = LOCK.lock().await;
     let w = world().await;
-    let s = RetentionSettings { audit_days: 15, outbox_days: 30, task_result_days: 50, agent_run_days: 5, turn_days: 7, usage_days: 0, usage_daily_days: 0, conversation_days: 0 };
+    let s = RetentionSettings { audit_days: 15, outbox_days: 30, task_result_days: 50, agent_run_days: 5, turn_days: 7, usage_days: 0, usage_daily_days: 0, conversation_days: 0, egress_event_days: 0 };
     let t = task_row(&w, "evt").await;
     for age in [10, 20, 40, 60] {
         audit(&w, 1, age).await;
@@ -305,7 +306,7 @@ async fn each_class_uses_its_own_setting() {
     assert!(!report.failed(), "{report:?}");
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
     // audit >15d: 20,40,60 = 3; outboxes >30d: 40,60 = 2 each; task results >50d: 60 = 1; agent runs >5d: all 4; no orphan blobs.
-    assert_eq!(got, vec![3, 2, 2, 1, 4, 0, 0, 0, 0]);
+    assert_eq!(got, vec![3, 2, 2, 1, 4, 0, 0, 0, 0, 0, 0]);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 2);
 }
@@ -372,4 +373,100 @@ async fn a_pass_stops_early_when_asked_and_reports_it() {
     let r = run_pass_until(&w.pool, &ALL, opts, &|| false).await;
     assert!(!r.stopped);
     assert_eq!((r.deleted("audit"), r.deleted("lifecycle_outbox")), (5, 3));
+}
+
+/// Both egress tables are swept by the one window (`KUBECLAW_EGRESS_EVENT_RETENTION_DAYS`): events by `last_seen`, workload rows by
+/// `created_at`; younger rows stay, the batch bound is honoured and a disabled class (0 days) deletes nothing.
+#[tokio::test]
+async fn rows_older_than_retention_are_swept_with_their_workload_rows() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO egress_event (source, scope, entry, dest, reason, count, first_seen, last_seen) \
+             VALUES ('broker', 'unattributed', 'e', $1, 'deny_list', 1, now() - interval '60 days', now() - interval '40 days')",
+        )
+        .bind(format!("old{i}.example:443"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    // Old first_seen but seen yesterday: kept (the window is on last_seen).
+    sqlx::query(
+        "INSERT INTO egress_event (source, scope, entry, dest, reason, count, first_seen, last_seen) \
+         VALUES ('broker', 'unattributed', 'e', 'live.example:443', 'deny_list', 9, now() - interval '60 days', now() - interval '1 day')",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    for (age, n) in [(40, 3), (2, 2)] {
+        for _ in 0..n {
+            sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at) VALUES ($1, $2, now() - make_interval(days => $3))")
+                .bind(Uuid::new_v4())
+                .bind(w.user)
+                .bind(age)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+    }
+    let off = run_pass(&w.pool, &NONE).await;
+    assert_eq!((off.deleted("egress_event"), off.deleted("egress_workload")), (0, 0), "0 days keeps everything");
+
+    let (ev0, wl0) = (deleted_total("egress_event"), deleted_total("egress_workload"));
+    // A batch of 2 and 2 batches per class: bounded, so 4 of the 5 old events go in this pass.
+    let r = run_pass_with(&w.pool, &ALL, 2, 2).await;
+    assert!(!r.failed(), "{r:?}");
+    assert_eq!((r.deleted("egress_event"), r.batches("egress_event")), (4, 2));
+    assert_eq!(r.deleted("egress_workload"), 3);
+    let r = run_pass(&w.pool, &ALL).await;
+    assert_eq!((r.deleted("egress_event"), r.deleted("egress_workload")), (1, 0));
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM egress_event").await, 1);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM egress_event WHERE dest = 'live.example:443'").await, 1);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM egress_workload").await, 2);
+    assert_eq!((deleted_total("egress_event") - ev0, deleted_total("egress_workload") - wl0), (5, 3));
+}
+
+/// V7: an `egress_workload` row is kept while an `egress_event` row still names it (by `job_id`, or by `workload` for an event stored
+/// before the registration), even when the row itself is older than the window; it goes in the pass after its last event ages out.
+#[tokio::test]
+async fn a_workload_row_outlives_the_events_it_attributes() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    let (by_job, by_text, bare) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for job in [by_job, by_text, bare] {
+        sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at) VALUES ($1, $2, now() - interval '40 days')")
+            .bind(job)
+            .bind(w.user)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    for (scope, job, workload, dest) in [
+        (format!("job:{by_job}"), Some(by_job), None, "a.example:443"),
+        (format!("workload:{by_text}"), None, Some(by_text.to_string()), "b.example:443"),
+    ] {
+        sqlx::query(
+            "INSERT INTO egress_event (source, scope, entry, dest, reason, job_id, workload, count, first_seen, last_seen) \
+             VALUES ('broker', $1, 'e', $2, 'deny_list', $3, $4, 1, now() - interval '40 days', now() - interval '1 day')",
+        )
+        .bind(scope)
+        .bind(dest)
+        .bind(job)
+        .bind(workload)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    let r = run_pass(&w.pool, &ALL).await;
+    assert!(!r.failed(), "{r:?}");
+    assert_eq!((r.deleted("egress_event"), r.deleted("egress_workload")), (0, 1), "only the row no event names goes");
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT job_id FROM egress_workload ORDER BY job_id").fetch_all(&w.pool).await.unwrap();
+    let mut want = vec![by_job, by_text];
+    want.sort();
+    assert_eq!(left, want);
+    // The events age out; the same pass removes them and then their rows.
+    sqlx::query("UPDATE egress_event SET last_seen = now() - interval '35 days'").execute(&w.pool).await.unwrap();
+    let r = run_pass(&w.pool, &ALL).await;
+    assert_eq!((r.deleted("egress_event"), r.deleted("egress_workload")), (2, 2));
 }

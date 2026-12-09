@@ -113,6 +113,7 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![],
             id: Some(uuid::Uuid::new_v4()),
             profile: "general".into(),
@@ -325,6 +326,7 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
             label: Some("Key".into()),
             rich: "keep".into(),
             enabled: true,
+            apply_to_nested: false,
         },
     )
     .await

@@ -278,13 +278,7 @@ pub(super) async fn dispatch(
     if started && row.generation > 1 {
         prefix_note(&mut content, RESET_NOTE);
     }
-    Ok(DispatchResult {
-        result: content,
-        failure,
-        agent_run: None,
-        agent_notices: Vec::new(),
-        agent_deliveries: Vec::new(),
-    })
+    Ok(DispatchResult::of(content, failure))
 }
 
 /// W11: an exec failure of any kind stops the row and deletes the pod; the call is never retried.

@@ -45,6 +45,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGES=(
   "kubeclaw-broker:e2e=broker"
   "kubeclaw-coordinator:e2e=coordinator"
+  "kubeclaw-flow-reader:e2e=kubeclaw-flow-reader"
   "tool-http-get:e2e=tool-http-get"
   "tool-http-request:e2e=tool-http-request"
   "tool-workspace-read:e2e=tool-workspace-read"

@@ -42,6 +42,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::catalog::{CatalogEntry, CredentialPosition, Destination, SecretRef, ServableCatalog};
+use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::position;
 use crate::secrets::{SecretError, SecretLocator, StoredSecret, CODE_SECRET_STORE_UNAVAILABLE};
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
@@ -284,17 +285,12 @@ async fn verify_handler(
     let claims = match verify_capability_token(&headers, &state.keyring, &entry_id) {
         Ok(c) => c,
         Err(refusal) => {
-            audit_line(
-                refusal.principal.as_deref().unwrap_or("anonymous"),
-                &entry_id,
-                "verify",
-                "denied",
-            );
+            audit_line(Actor::who(&refusal.actor), &entry_id, "verify", "denied", Some(refusal.reason));
             return refusal.response;
         }
     };
     if claims.workload != "coordinator" {
-        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!(
@@ -306,7 +302,7 @@ async fn verify_handler(
     }
 
     let Some(entry) = state.catalog.entries().iter().find(|e| e.id == entry_id) else {
-        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::NOT_FOUND,
             format!("no catalog entry for id '{entry_id}'"),
@@ -314,7 +310,7 @@ async fn verify_handler(
         );
     };
     let Destination::Verify { .. } = &entry.destination else {
-        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!("entry '{entry_id}' is not a Verify-kind catalog entry"),
@@ -323,7 +319,7 @@ async fn verify_handler(
     };
 
     if body.message.len() > MAX_VERIFY_MESSAGE_BYTES {
-        audit_line(&claims.sub, &entry_id, "verify", "denied");
+        audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -341,14 +337,14 @@ async fn verify_handler(
     let secret = match read_static_secret(&*state.secrets, secret_ref).await {
         Ok(s) => s,
         Err(e) => {
-            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NoCredential));
             return secret_error_response(&entry_id, &e);
         }
     };
     let message = match base64::engine::general_purpose::STANDARD.decode(&body.message) {
         Ok(m) => m,
         Err(_) => {
-            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
             return opaque_error(
                 StatusCode::BAD_REQUEST,
                 "message is not valid base64",
@@ -359,7 +355,7 @@ async fn verify_handler(
     let signature = match hex_decode(&body.signature) {
         Ok(s) => s,
         Err(_) => {
-            audit_line(&claims.sub, &entry_id, "verify", "denied");
+            audit_line(Who::of(&claims), &entry_id, "verify", "denied", Some(Reason::NotAdmitted));
             return opaque_error(
                 StatusCode::BAD_REQUEST,
                 "signature is not valid hex",
@@ -381,7 +377,7 @@ async fn verify_handler(
         .verify_slice(&signature)
         .is_ok();
 
-    audit_line(&claims.sub, &entry_id, "verify", "allowed");
+    audit_line(Who::of(&claims), &entry_id, "verify", "allowed", None);
     Json(VerifyResponse { valid }).into_response()
 }
 
@@ -531,16 +527,18 @@ pub(crate) fn escape_for_audit_line(s: &str) -> String {
 /// `principal` and `dest` are escaped via `escape_for_audit_line` before
 /// formatting; `entry_id` is operator-authored (a catalog id), never
 /// request-controlled, so it isn't.
-fn audit_line(principal: &str, entry_id: &str, dest: &str, decision: &str) {
-    let principal = escape_for_audit_line(principal);
-    let dest = escape_for_audit_line(dest);
-    let line = format!(
-        "kubeclaw-broker: audit principal={principal} entry={entry_id} dest={dest} decision={decision}"
-    );
-    if let Some(sink) = LOG_LINES.get() {
-        sink.lock().unwrap().push(line.clone());
+fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &str, reason: Option<Reason>) {
+    let principal = escape_for_audit_line(who.principal);
+    let workload = escape_for_audit_line(who.workload);
+    let dest_escaped = escape_for_audit_line(dest);
+    let entry_escaped = escape_for_audit_line(entry_id);
+    let reason_word = reason_word(reason);
+    log_line(format!(
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}"
+    ));
+    if let Some(reason) = reason {
+        crate::egress_report::report(entry_id, dest, reason, who);
     }
-    eprintln!("{line}");
 }
 
 /// The decision of a `kind=public` audit line: `Allowed` always carries the upstream status; `Denied` is a policy or
@@ -568,37 +566,44 @@ impl PublicDecision {
 /// `escape_for_audit_line`; `host` is truncated to 253 bytes (a DNS name's maximum) on a char boundary first; `entry_id` is
 /// operator-authored. `host` is `-` when no valid name existed (a token failure, a malformed destination).
 pub(crate) fn public_audit_text(
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     host: &str,
     port: Option<u16>,
     decision: PublicDecision,
     status: Option<u16>,
+    reason: Option<Reason>,
 ) -> String {
     let mut end = host.len().min(253);
     while !host.is_char_boundary(end) {
         end -= 1;
     }
-    let principal = escape_for_audit_line(principal);
+    let principal = escape_for_audit_line(who.principal);
+    let workload = escape_for_audit_line(who.workload);
     let host = escape_for_audit_line(&host[..end]);
     let port = port.map_or_else(|| "-".to_string(), |p| p.to_string());
     let status = status.map_or_else(|| "-".to_string(), |s| s.to_string());
     format!(
-        "kubeclaw-broker: audit principal={principal} entry={entry_id} kind=public host={host} port={port} decision={} status={status}",
-        decision.as_str()
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} kind=public host={host} port={port} decision={} status={status} reason={}",
+        decision.as_str(),
+        reason_word(reason)
     )
 }
 
 /// Logs [`public_audit_text`] through the existing sink (stderr and `LOG_LINES`). Exactly one call per public request.
 pub(crate) fn public_audit_line(
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     host: &str,
     port: Option<u16>,
     decision: PublicDecision,
     status: Option<u16>,
+    reason: Option<Reason>,
 ) {
-    log_line(public_audit_text(principal, entry_id, host, port, decision, status));
+    log_line(public_audit_text(who, entry_id, host, port, decision, status, reason));
+    if let (Some(reason), Some(port)) = (reason, port) {
+        crate::egress_report::report(entry_id, &crate::egress_report::host_port(host, port), reason, who);
+    }
 }
 
 /// A `Proxy-Authorization` header is meant for a proxy hop, never for the third party behind a public entry: stripped on
@@ -641,7 +646,17 @@ fn raw_range_target(upstream_path: &str) -> &str {
 /// narrow gap -- see the comment at that call site).
 pub(crate) struct TokenRefusal {
     pub(crate) response: Response,
-    pub(crate) principal: Option<String>,
+    /// The verified token's identity: `Some` only for "verified but doesn't name this entry's credential".
+    pub(crate) actor: Option<Actor>,
+    /// Why: `no_credential` (no token), `invalid_token`, or `not_admitted` (verified, not authorised for the entry).
+    pub(crate) reason: Reason,
+}
+
+impl TokenRefusal {
+    #[cfg(test)]
+    fn principal(&self) -> Option<&str> {
+        self.actor.as_ref().map(|a| a.principal.as_str())
+    }
 }
 
 /// The capability-token verification shared, byte-for-byte, by
@@ -667,7 +682,8 @@ pub(crate) fn verify_capability_token(
     let Some(token) = headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
         return Err(TokenRefusal {
             response: (StatusCode::UNAUTHORIZED, "missing capability token").into_response(),
-            principal: None,
+            actor: None,
+            reason: Reason::NoCredential,
         });
     };
     let claims = match keyring.verify(token) {
@@ -680,7 +696,8 @@ pub(crate) fn verify_capability_token(
                     format!("token verification failed: {e}"),
                     "invalid token",
                 ),
-                principal: None,
+                actor: None,
+                reason: Reason::InvalidToken,
             });
         }
     };
@@ -697,7 +714,8 @@ pub(crate) fn verify_capability_token(
                 ),
                 "credential not authorized",
             ),
-            principal: Some(claims.sub),
+            actor: Some(Actor::of(&claims)),
+            reason: Reason::NotAdmitted,
         });
     }
     Ok(claims)
@@ -874,16 +892,18 @@ fn json_refusal(entry_id: &str, why: position::JsonStampError) -> Response {
 /// rather than each formatting their own audit line and response, so the
 /// two can never drift apart.
 fn destination_denied_response(
-    principal: Option<&str>,
+    who: Who<'_>,
     entry_id: &str,
     dial_host: &str,
     dial_port: u16,
+    reason: Reason,
 ) -> Response {
     audit_line(
-        principal.unwrap_or("anonymous"),
+        who,
         entry_id,
-        &format!("{dial_host}:{dial_port}"),
+        &crate::egress_report::host_port(dial_host, dial_port),
         "denied",
+        Some(reason),
     );
     opaque_error(
         StatusCode::FORBIDDEN,
@@ -1101,10 +1121,10 @@ async fn proxy_inner(
     // exception specifically for a bad token was an asymmetry, not a
     // deliberate design choice.
     let is_range_entry = matches!(entry.destination, Destination::Range { .. });
-    let mut principal: Option<String> = None;
+    let mut actor: Option<Actor> = None;
     if entry.auth_required() {
         match verify_capability_token(&headers, &state.keyring, &entry.id) {
-            Ok(claims) => principal = Some(claims.sub),
+            Ok(claims) => actor = Some(Actor::of(&claims)),
             Err(refusal) => {
                 // `dial_host`/`dial_port` aren't resolved yet (destination
                 // resolution runs after auth, below) -- a Host entry's
@@ -1129,12 +1149,13 @@ async fn proxy_inner(
                     // This arm emits its own line and returns no `dest`, so `audit_line` is never used for a public entry.
                     Destination::Public { .. } => {
                         public_audit_line(
-                            refusal.principal.as_deref().unwrap_or("anonymous"),
+                            Actor::who(&refusal.actor),
                             &entry.id,
                             "-",
                             None,
                             PublicDecision::Denied,
                             None,
+                            Some(refusal.reason),
                         );
                         None
                     }
@@ -1142,12 +1163,7 @@ async fn proxy_inner(
                     Destination::Tcp { .. } => None,
                 };
                 if let Some(dest) = dest {
-                    audit_line(
-                        refusal.principal.as_deref().unwrap_or("anonymous"),
-                        &entry.id,
-                        &dest,
-                        "denied",
-                    );
+                    audit_line(Actor::who(&refusal.actor), &entry.id, &dest, "denied", Some(refusal.reason));
                 }
                 return refusal.response;
             }
@@ -1163,10 +1179,11 @@ async fn proxy_inner(
             Ok((addr, port, rest)) => (addr.to_string(), port, rest),
             Err(e) => {
                 audit_line(
-                    principal.as_deref().unwrap_or("anonymous"),
+                    Actor::who(&actor),
                     &entry.id,
                     raw_range_target(&upstream_path),
                     "denied",
+                    Some(Reason::NotAdmitted),
                 );
                 return opaque_error(
                     StatusCode::FORBIDDEN,
@@ -1212,7 +1229,7 @@ async fn proxy_inner(
             return crate::public::handle(
                 &state,
                 entry,
-                principal,
+                actor,
                 method,
                 uri.query(),
                 &upstream_path,
@@ -1245,12 +1262,7 @@ async fn proxy_inner(
             &state.internal_ranges,
             state.api_server,
         ) {
-            return destination_denied_response(
-                principal.as_deref(),
-                &entry.id,
-                &dial_host,
-                dial_port,
-            );
+            return destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::literal_denial_reason(&dial_host));
         }
     }
 
@@ -1274,10 +1286,11 @@ async fn proxy_inner(
         {
             if is_range_entry {
                 audit_line(
-                    principal.as_deref().unwrap_or("anonymous"),
+                    Actor::who(&actor),
                     &entry.id,
                     &format!("{dial_host}:{dial_port}"),
                     "denied",
+                    Some(Reason::NoCredential),
                 );
             }
             return resp;
@@ -1295,10 +1308,10 @@ async fn proxy_inner(
     // *inside* `.send().await` (below), logging "allowed" here as well
     // produced two, contradictory audit lines for one request (one
     // "allowed", one "denied"). So this now only logs on an actual
-    // response (`Ok(resp)` below) -- an ordinary connection failure still
-    // gets no audit line at all, exactly as before (only `opaque_error`'s
-    // own log line), and a resolver/literal-IP denial gets exactly one
-    // line, "denied", never preceded by a spurious "allowed".
+    // response (`Ok(resp)` below) -- an ordinary upstream failure gets one
+    // "error" line (egress events, cycle E1; it used to get none), and a
+    // resolver/literal-IP denial gets exactly one line, "denied", never
+    // preceded by a spurious "allowed".
 
     // Reattach the query string (if any): the caller's verbatim unless a `query` position stamped it. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
@@ -1345,10 +1358,11 @@ async fn proxy_inner(
                 // written to eliminate: one request must produce exactly
                 // one decision line, never both.
                 audit_line(
-                    principal.as_deref().unwrap_or("anonymous"),
+                    Actor::who(&actor),
                     &entry.id,
                     &format!("{dial_host}:{dial_port}"),
                     "denied",
+                    Some(Reason::UpstreamError),
                 );
                 return opaque_error(
                     StatusCode::BAD_GATEWAY,
@@ -1360,10 +1374,11 @@ async fn proxy_inner(
                 );
             }
             audit_line(
-                principal.as_deref().unwrap_or("anonymous"),
+                Actor::who(&actor),
                 &entry.id,
                 &format!("{dial_host}:{dial_port}"),
                 "allowed",
+                None,
             );
             relay_upstream_response(resp)
         }
@@ -1375,8 +1390,15 @@ async fn proxy_inner(
                 // ordinary upstream failure, so it gets the same
                 // audit-line treatment every other denial in this
                 // function does (spec E11's own reasoning).
-                destination_denied_response(principal.as_deref(), &entry.id, &dial_host, dial_port)
+                destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::send_error_reason(&e))
             } else {
+                audit_line(
+                    Actor::who(&actor),
+                    &entry.id,
+                    &format!("{dial_host}:{dial_port}"),
+                    "error",
+                    Some(crate::egress_report::send_error_reason(&e)),
+                );
                 opaque_error(
                     StatusCode::BAD_GATEWAY,
                     // reqwest's Display embeds the full URL, query (and so a query-position secret) included.
@@ -1530,7 +1552,7 @@ mod tests {
         assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
         // No `Claims` was ever decoded -- nothing to audit with as a
         // principal.
-        assert_eq!(refusal.principal, None);
+        assert_eq!(refusal.principal(), None);
     }
 
     #[test]
@@ -1539,7 +1561,7 @@ mod tests {
         let refusal = verify_capability_token(&token_header_map("not-a-jwt"), &ring, "anthropic")
             .expect_err("a malformed token must be refused");
         assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(refusal.principal, None);
+        assert_eq!(refusal.principal(), None);
     }
 
     #[test]
@@ -1560,7 +1582,7 @@ mod tests {
         let refusal = verify_capability_token(&token_header_map(&token), &ring, "anthropic")
             .expect_err("an expired token must be refused");
         assert_eq!(refusal.response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(refusal.principal, None);
+        assert_eq!(refusal.principal(), None);
     }
 
     #[test]
@@ -1580,7 +1602,7 @@ mod tests {
         // A `Claims` *was* decoded here (the signature/typ/expiry all
         // checked out) -- unlike the missing/invalid cases above, the
         // caller has a real principal to audit the denial with.
-        assert_eq!(refusal.principal, Some("user:alice".to_string()));
+        assert_eq!(refusal.principal(), Some("user:alice"));
     }
 
     #[test]
@@ -1631,44 +1653,66 @@ mod tests {
 
     #[test]
     fn public_audit_text_format_is_exact_and_has_no_slot_for_a_path_or_query() {
-        let allowed = public_audit_text("user:alice", "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200));
+        let allowed = public_audit_text(Who { principal: "user:alice", workload: "job-1", turn: "" }, "web-public", "api.example.org", Some(443), PublicDecision::Allowed, Some(200), None);
         assert_eq!(
             allowed,
-            "kubeclaw-broker: audit principal=user:alice entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200"
+            "kubeclaw-broker: audit principal=user:alice workload=job-1 entry=web-public kind=public host=api.example.org port=443 decision=allowed status=200 reason=-"
         );
-        let denied = public_audit_text("anonymous", "web-public", "-", None, PublicDecision::Denied, None);
+        let denied = public_audit_text(Who::ANON, "web-public", "-", None, PublicDecision::Denied, None, Some(Reason::NotAdmitted));
         assert_eq!(
             denied,
-            "kubeclaw-broker: audit principal=anonymous entry=web-public kind=public host=- port=- decision=denied status=-"
+            "kubeclaw-broker: audit principal=anonymous workload=- entry=web-public kind=public host=- port=- decision=denied status=- reason=not_admitted"
         );
-        let error = public_audit_text("p", "e", "h.example.org", Some(8443), PublicDecision::Error, None);
-        assert!(error.ends_with("host=h.example.org port=8443 decision=error status=-"), "{error}");
+        let error = public_audit_text(Who::named("p"), "e", "h.example.org", Some(8443), PublicDecision::Error, None, Some(Reason::DialFailed));
+        assert!(error.ends_with("host=h.example.org port=8443 decision=error status=- reason=dial_failed"), "{error}");
     }
 
     #[test]
     fn public_audit_text_escapes_a_hostile_principal_and_host_and_truncates_the_host() {
-        let line = public_audit_text("alice entry=fake decision=allowed", "e", "a=b c\nd", Some(1), PublicDecision::Denied, None);
+        let line = public_audit_text(Who::named("alice entry=fake decision=allowed"), "e", "a=b c\nd", Some(1), PublicDecision::Denied, None, None);
         assert_eq!(line.lines().count(), 1, "one line per request: {line:?}");
-        assert!(line.contains("principal=alice\\ entry\\=fake\\ decision\\=allowed entry=e "), "{line}");
+        assert!(line.contains("principal=alice\\ entry\\=fake\\ decision\\=allowed workload=- entry=e "), "{line}");
         assert!(line.contains("host=a\\=b\\ c\\nd "), "{line}");
         let long = "a".repeat(300);
-        let line = public_audit_text("p", "e", &long, Some(1), PublicDecision::Allowed, Some(200));
+        let line = public_audit_text(Who::named("p"), "e", &long, Some(1), PublicDecision::Allowed, Some(200), None);
         assert!(line.contains(&format!("host={} ", "a".repeat(253))) && !line.contains(&"a".repeat(254)), "{line}");
         // Truncation never splits a multi-byte character (253 is odd, "é" is two bytes).
-        let multi = public_audit_text("p", "e", &"é".repeat(200), None, PublicDecision::Error, None);
+        let multi = public_audit_text(Who::named("p"), "e", &"é".repeat(200), None, PublicDecision::Error, None, None);
         assert!(multi.contains(&format!("host={} ", "é".repeat(126))), "{multi}");
     }
 
     #[test]
-    fn audit_line_format_unchanged() {
-        // Range, Host and dynamic lines keep their exact format: public lines are a separate function (F7).
+    fn audit_line_format_is_pinned() {
+        // Range, Host and verify lines share this format (cycle E1: `workload=` after the principal, `reason=` last);
+        // public lines are a separate function (F7).
         LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-        audit_line("fmt-principal", "fmt-entry", "10.0.0.1:80", "allowed");
+        audit_line(Who::named("fmt-principal"), "fmt-entry", "10.0.0.1:80", "allowed", None);
+        audit_line(Who { principal: "fmt-p2", workload: "job-7", turn: "t1" }, "fmt-entry2", "10.0.0.1:80", "denied", Some(Reason::DenyList));
         let logged = LOG_LINES.get().unwrap().lock().unwrap().join("\n");
         assert!(
-            logged.contains("kubeclaw-broker: audit principal=fmt-principal entry=fmt-entry dest=10.0.0.1:80 decision=allowed"),
+            logged.contains("kubeclaw-broker: audit principal=fmt-principal workload=- entry=fmt-entry dest=10.0.0.1:80 decision=allowed reason=-"),
             "{logged}"
         );
+        assert!(
+            logged.contains("kubeclaw-broker: audit principal=fmt-p2 workload=job-7 entry=fmt-entry2 dest=10.0.0.1:80 decision=denied reason=deny_list"),
+            "{logged}"
+        );
+    }
+
+    #[test]
+    fn the_audit_line_carries_reason_and_workload() {
+        LOG_LINES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let who = Who { principal: "reason-p", workload: "wl evil\nentry=fake", turn: "" };
+        audit_line(who, "reason-entry", "h.test:443", "denied", Some(Reason::NotAdmitted));
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
+        let line = logged.iter().find(|l| l.contains("principal=reason-p ")).expect("line logged");
+        assert!(line.contains(" workload=wl\\ evil\\nentry\\=fake "), "workload is escaped: {line}");
+        assert!(line.ends_with("decision=denied reason=not_admitted"), "{line}");
+        assert_eq!(line.lines().count(), 1);
+        audit_line(Who::named("entry-esc"), "e x=1\nfake", "h.test:443", "denied", Some(Reason::DenyList));
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
+        let line = logged.iter().find(|l| l.contains("principal=entry-esc ")).unwrap();
+        assert!(line.contains(" entry=e\\ x\\=1\\nfake dest="), "{line}");
     }
 
     #[test]

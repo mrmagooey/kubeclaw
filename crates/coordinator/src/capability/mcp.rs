@@ -248,6 +248,19 @@ pub const LIST_TOOLS_DEADLINE: Duration = Duration::from_secs(4);
 /// Most tools kept from one capability's listing; bounds model-request size and memory.
 pub const MAX_TOOLS_PER_CAPABILITY: usize = 1000;
 
+/// The largest `outputSchema` (serialized bytes) kept from a listing; a bigger one is dropped (the tool stays listed, unvalidated).
+pub const MAX_OUTPUT_SCHEMA_BYTES: usize = 64 * 1024;
+
+/// `schema`, or `None` with a WARN (tool name and size only) when it serializes to more than `MAX_OUTPUT_SCHEMA_BYTES`.
+fn cap_output_schema(tool: &str, schema: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let size = serde_json::to_vec(schema.as_ref()?).map(|b| b.len()).unwrap_or(usize::MAX);
+    if size > MAX_OUTPUT_SCHEMA_BYTES {
+        tracing::warn!(tool, size, max = MAX_OUTPUT_SCHEMA_BYTES, "tool outputSchema is too large; ignoring it");
+        return None;
+    }
+    schema
+}
+
 /// The bearer-equivalent headers of one request, bundled so the positional argument list stays one item long. Both values are
 /// marked sensitive so reqwest's `Debug` output never prints them. Only the `tools/call` path builds a non-default bundle.
 #[derive(Default)]
@@ -886,11 +899,11 @@ impl HttpMcpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
-                out.push(McpTool {
-                    name,
-                    description,
-                    input_schema,
-                });
+                let title = t.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let output_schema = t.get("outputSchema").filter(|v| !v.is_null()).cloned();
+                let output_schema = cap_output_schema(&name, output_schema);
+                let annotations = t.get("annotations").filter(|v| !v.is_null()).cloned();
+                out.push(McpTool { name, description, input_schema, title, output_schema, annotations });
             }
 
             // The cursor value is server-controlled (up to MAX_RESPONSE_BYTES), so it is never logged.
@@ -972,11 +985,12 @@ impl HttpMcpClient {
             result.get("isError"),
             None | Some(serde_json::Value::Bool(false))
         );
+        let structured_content = result.get("structuredContent").filter(|v| !v.is_null()).cloned();
         let result_meta = result.get("_meta").cloned();
         // An upstream capability's result cannot start a task or add a notice or truncation line: its kubeclaw/* keys are ignored.
         let meta = if upstream { result_meta.and_then(strip_kubeclaw_meta) } else { result_meta };
         Ok(CallOutcome {
-            result: CallResult { content, is_error },
+            result: CallResult { content, is_error, structured_content },
             meta,
         })
     }
@@ -1080,6 +1094,17 @@ impl CapabilityClient for HttpMcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_schema_over_64_kib_is_dropped() {
+        let sized = |n: usize| serde_json::json!({"description": "x".repeat(n)});
+        let overhead = serde_json::to_vec(&sized(0)).unwrap().len();
+        let at_cap = sized(MAX_OUTPUT_SCHEMA_BYTES - overhead);
+        assert_eq!(serde_json::to_vec(&at_cap).unwrap().len(), MAX_OUTPUT_SCHEMA_BYTES);
+        assert_eq!(cap_output_schema("t", Some(at_cap.clone())), Some(at_cap));
+        assert_eq!(cap_output_schema("t", Some(sized(MAX_OUTPUT_SCHEMA_BYTES - overhead + 1))), None);
+        assert_eq!(cap_output_schema("t", None), None);
+    }
 
     #[test]
     fn sensitive_headers_mark_both_values_sensitive_and_set_only_what_is_present() {

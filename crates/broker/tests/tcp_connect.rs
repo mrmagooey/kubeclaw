@@ -269,7 +269,7 @@ async fn a_banner_speaking_upstream_is_reached_by_ip_literal_with_tcp_open_and_c
         "the server's first bytes came through the pipe"
     );
     let want_open = format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-lit-p entry=tc-lit host={authority} dest={authority} decision=allowed reason=-"
+        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-lit-p workload=job-1 entry=tc-lit host={authority} dest={authority} decision=allowed reason=-"
     );
     assert!(
         lines_for("tc-lit-p").contains(&want_open),
@@ -304,7 +304,7 @@ async fn the_same_upstream_is_reached_by_name_through_a_hosts_pattern() {
     assert_eq!(status(&head), 200, "{head}");
     assert_eq!(read_banner(&mut sock).await, BANNER);
     let want = format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-name-p entry=tc-name host={authority} dest={}:{port} decision=allowed reason=-",
+        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-name-p workload=job-1 entry=tc-name host={authority} dest={}:{port} decision=allowed reason=-",
         local_non_loopback_ipv4()
     );
     assert!(lines_for("tc-name-p").contains(&want), "{:#?}", lines_for("tc-name-p"));
@@ -356,7 +356,7 @@ async fn ports_and_literals_outside_the_entry_are_refused_with_the_right_kind() 
         let lines = lines_for("tc-403-p");
         assert!(
             lines.iter().any(|l| l.contains(&format!(
-                " kind={kind} principal=tc-403-p entry=unknown host={authority} dest=- "
+                " kind={kind} principal=tc-403-p workload=job-1 entry=unknown host={authority} dest=- "
             )) && l.ends_with(&format!("decision=denied reason={reason}"))),
             "{label}: {lines:#?}"
         );
@@ -393,8 +393,8 @@ async fn a_name_resolving_to_private_space_outside_cidrs_is_refused_with_a_posit
     assert_eq!(status(&head), 403, "{head}");
     assert!(lines_for("tc-priv-p").iter().any(|l| {
         l.contains(&format!(
-            " kind=tcp principal=tc-priv-p entry=unknown host=out.tcp.test:{port} dest=- "
-        )) && l.ends_with("decision=denied reason=denied")
+            " kind=tcp principal=tc-priv-p workload=job-1 entry=unknown host=out.tcp.test:{port} dest=- "
+        )) && l.ends_with("decision=denied reason=deny_list")
     }));
 }
 
@@ -414,7 +414,7 @@ async fn credential_failures_use_the_tcp_kind_for_a_literal_authority_only() {
         );
         assert!(LOG_LINES.get().unwrap().lock().unwrap().iter().any(|l| {
             l.contains(&format!(
-                " kind={kind} principal=anonymous entry=unknown host={authority} dest=- "
+                " kind={kind} principal=anonymous workload=- entry=unknown host={authority} dest=- "
             )) && l.ends_with("decision=denied reason=no_credential")
         }));
     }
@@ -423,7 +423,7 @@ async fn credential_failures_use_the_tcp_kind_for_a_literal_authority_only() {
     assert_eq!(status(&head), 403, "{head}");
     assert!(LOG_LINES.get().unwrap().lock().unwrap().iter().any(|l| {
         l.contains(&format!(
-            " kind=tcp principal=anonymous entry=unknown host={lit} dest=- "
+            " kind=tcp principal=anonymous workload=- entry=unknown host={lit} dest=- "
         )) && l.ends_with("reason=invalid_token")
     }));
     // A token that does not name the entry: 403 not_admitted. Control: the same authority with the right token opens.
@@ -469,8 +469,8 @@ async fn non_strict_numeric_hosts_are_refused_before_any_dial() {
         assert_eq!(status(&head), 403, "{bad}: {head}");
         assert!(
             lines_for("tc-num-p").iter().any(|l| l.contains(&format!(
-                " kind=public principal=tc-num-p entry=unknown host={authority} dest=- "
-            )) && l.ends_with("decision=denied reason=bad_host")),
+                " kind=public principal=tc-num-p workload=job-1 entry=unknown host={authority} dest=- "
+            )) && l.ends_with("decision=denied reason=not_admitted")),
             "{bad}: {:#?}",
             lines_for("tc-num-p")
         );
@@ -500,7 +500,7 @@ async fn a_trailing_dot_literal_is_normalised_and_admitted_like_the_bare_literal
     assert_eq!(status(&head), 200, "{head}");
     assert_eq!(read_banner(&mut sock).await, BANNER, "the banner came through the pipe");
     let want_open = format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-dot-p entry=tc-dot host={bare} dest={bare} decision=allowed reason=-"
+        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=tc-dot-p workload=job-1 entry=tc-dot host={bare} dest={bare} decision=allowed reason=-"
     );
     assert!(
         lines_for("tc-dot-p").contains(&want_open),
@@ -517,7 +517,7 @@ async fn a_trailing_dot_literal_is_normalised_and_admitted_like_the_bare_literal
     // The audit records the host after normalisation strips ONE dot, so one dot remains: the literal never matched.
     assert!(
         lines_for("tc-dot-p").iter().any(|l| {
-            l.contains(" kind=public ") && l.contains(&format!(" host={dotted} ")) && l.ends_with("reason=bad_host")
+            l.contains(" kind=public ") && l.contains(&format!(" host={dotted} ")) && l.ends_with("reason=not_admitted")
         }),
         "{:#?}",
         lines_for("tc-dot-p")
@@ -567,7 +567,7 @@ async fn tunnel_authorities_are_unchanged_when_a_tcp_entry_is_in_creds() {
         .lock()
         .unwrap()
         .iter()
-        .any(|l| l.contains("tunnel_audit event=connect principal=anonymous entry=tc-tun ")));
+        .any(|l| l.contains("tunnel_audit event=connect principal=anonymous workload=- entry=tc-tun ")));
 }
 
 /// Review Focus 1 (T1): a path-mode request naming a tcp entry id is answered exactly like an unknown id.

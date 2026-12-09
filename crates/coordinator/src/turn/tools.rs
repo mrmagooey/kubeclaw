@@ -200,6 +200,10 @@ pub struct VisibleTool {
     pub source: ToolSource,
     /// `input_schema` compiled on first use (once per turn, since `visible` is rebuilt each turn).
     pub args_check: ToolArgsCheck,
+    /// `output_schema` compiled on first use (once per turn, like `args_check`).
+    pub output_check: ToolArgsCheck,
+    /// A capability tool's listed `outputSchema`, checked against its `structuredContent` (C5-2); `None` for every other tool.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl VisibleTool {
@@ -212,6 +216,8 @@ impl VisibleTool {
             input_schema: self.input_schema.clone(),
             source: self.source.clone(),
             args_check: Default::default(),
+            output_check: Default::default(),
+            output_schema: self.output_schema.clone(),
         }
     }
 
@@ -268,12 +274,42 @@ impl ToolArgsCheck {
         schema: &serde_json::Value,
         arguments: &serde_json::Value,
     ) -> Result<(), String> {
-        let compiled = self.0.get_or_init(|| {
-            kubeclaw_proto::ArgsSchema::compile(schema)
-                .inspect_err(|e| {
-                    tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
-                })
-                .ok()
+        self.check_with(tool, schema, arguments, || true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compiled_is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// The compiled schema, built on first use (`on_error` runs once, only when the compile fails); `None` means cannot validate.
+    pub fn compiled(
+        &self,
+        schema: &serde_json::Value,
+        on_error: impl FnOnce(&str),
+    ) -> Option<&kubeclaw_proto::ArgsSchema> {
+        self.0
+            .get_or_init(|| {
+                kubeclaw_proto::ArgsSchema::compile(schema)
+                    .inspect_err(|e| on_error(e))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// `check`, where `warn_on_compile_error` decides whether a schema that does not compile is logged (asked once per instance, only
+    /// when the compile fails). The gateway builds one instance per call, so it passes a once-per-(capability, epoch) gate.
+    pub fn check_with(
+        &self,
+        tool: &str,
+        schema: &serde_json::Value,
+        arguments: &serde_json::Value,
+        warn_on_compile_error: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
+        let compiled = self.compiled(schema, |e| {
+            if warn_on_compile_error() {
+                tracing::warn!(tool, error = %e, "tool input schema does not compile; its arguments are not validated");
+            }
         });
         let Some(compiled) = compiled else {
             return Ok(());
@@ -477,12 +513,26 @@ async fn authorize_resource_via(
     agent_run: Option<uuid::Uuid>,
     via: Option<&str>,
 ) -> anyhow::Result<bool> {
+    authorize_resource_chan(policy, principal, Some(channel_instance), resource, rationale, agent_run, via).await
+}
+
+/// The one authorization call. `channel: None` is a subject with no channel (a service-mode guarded call): the request carries
+/// `channel: None`, so no channel ceiling applies, and never an empty channel id.
+async fn authorize_resource_chan(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: Option<&str>,
+    resource: String,
+    rationale: Option<&str>,
+    agent_run: Option<uuid::Uuid>,
+    via: Option<&str>,
+) -> anyhow::Result<bool> {
     let decision = policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
             resource: ResourceRef(resource),
-            channel: Some(ChannelInstanceId(channel_instance.to_string())),
+            channel: channel_instance.map(|c| ChannelInstanceId(c.to_string())),
             via: via.map(str::to_string),
             rationale: rationale.map(str::to_string),
             // Lineage only (Q20): the run an inner call belongs to, `None` outside a subagent run.
@@ -521,6 +571,18 @@ pub async fn authorize_capability_in_run(
         agent_run,
     )
     .await
+}
+
+/// `authorize_capability_in_run` for a guard subject that may have no channel (`None`: a service-mode call). With `None` the request
+/// carries `channel: None, via: None`; with a channel it is exactly `authorize_capability_in_run`.
+pub async fn authorize_capability_for_subject(
+    policy: &dyn PolicyEngine,
+    principal: kubeclaw_store::PrincipalId,
+    channel_instance: Option<&str>,
+    capability: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
+    authorize_resource_chan(policy, principal, channel_instance, format!("capability:{capability}"), None, agent_run, None).await
 }
 
 /// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's
@@ -788,6 +850,8 @@ pub async fn visible_registry_tools_among(
                 input_schema: row.args_json_schema.clone(),
                 source: ToolSource::Registry(row),
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -824,6 +888,8 @@ pub async fn visible_tool_list_with_agent_models(
                 input_schema: b.input_schema(),
                 source: ToolSource::Builtin(b.clone()),
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: None,
             });
         }
     }
@@ -1062,10 +1128,7 @@ async fn visible_capability_tools(
                     producers.entry(qualified).or_default().push((
                         row.clone(),
                         tool.name.clone(),
-                        McpToolInfo {
-                            description: tool.description,
-                            input_schema: tool.input_schema,
-                        },
+                        McpToolInfo { description: tool.description, input_schema: tool.input_schema, output_schema: tool.output_schema },
                     ));
                 }
             }
@@ -1099,6 +1162,8 @@ async fn visible_capability_tools(
                     raw_tool_name,
                 },
                 args_check: ToolArgsCheck::default(),
+                output_check: ToolArgsCheck::default(),
+                output_schema: tool.output_schema,
             });
         } else {
             let colliding: Vec<&str> = entries.iter().map(|(c, _, _)| c.name.as_str()).collect();
@@ -1142,6 +1207,7 @@ pub fn unmatched_items<'a>(
 struct McpToolInfo {
     description: String,
     input_schema: serde_json::Value,
+    output_schema: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1848,6 +1914,8 @@ mod parallel_eligible_tests {
                 exec: None,
             }),
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1873,6 +1941,8 @@ mod parallel_eligible_tests {
                 raw_tool_name: raw.to_string(),
             },
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         }
     }
 
@@ -1951,6 +2021,8 @@ mod parallel_eligible_tests {
             input_schema: serde_json::json!({}),
             source: ToolSource::Builtin(Arc::new(Ping)),
             args_check: ToolArgsCheck::default(),
+            output_check: ToolArgsCheck::default(),
+            output_schema: None,
         };
         for (gate, _) in gates() {
             assert!(!tool.parallel_eligible(&gate), "{gate:?}");
@@ -1984,7 +2056,7 @@ mod unmatched_approval_tests {
             .map(|n| crate::capability::McpTool {
                 name: n.to_string(),
                 description: String::new(),
-                input_schema: serde_json::json!({}),
+                input_schema: serde_json::json!({}), title: None, output_schema: None, annotations: None,
             })
             .collect()
     }

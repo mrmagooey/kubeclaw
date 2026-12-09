@@ -138,6 +138,8 @@ struct Gw {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     upstream: MockServer,
+    /// The gateway's tool output rules (empty until a test installs rows).
+    rules: Arc<kubeclaw_coordinator::output_rules::OutputRules>,
     _c: kubeclaw_test_support::Guard,
     /// Held for the whole test: the log capture is process-global and several
     /// tests assert exact deltas of warn lines that other gateway tests emit.
@@ -149,6 +151,9 @@ static LOG_LOCK: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
 
 fn cfg() -> GatewayConfig {
     GatewayConfig {
+        run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -221,7 +226,7 @@ async fn start_full(
     )
     .expect("gateway state");
     if let Some(n) = max_in_flight {
-        state = state.with_max_in_flight(n);
+        state = state.with_max_pre_auth(n).with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n));
     }
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
@@ -230,6 +235,8 @@ async fn start_full(
         &state,
         kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
     );
+    let rules = kubeclaw_coordinator::output_rules::OutputRules::empty();
+    state.set_output_rules(rules.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -241,6 +248,7 @@ async fn start_full(
         ring,
         live,
         upstream,
+        rules,
         _c: c,
         _log: log_guard,
     }
@@ -301,6 +309,7 @@ async fn insert_capability(pool: &PgPool, name: &str, uses: Value) {
 fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Turn,
@@ -315,6 +324,7 @@ fn turn_claims(sub: Uuid, via: &str, turn: &str, channel: &str) -> DelegationCla
 fn service_claims(sub: Uuid, via: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Service,
@@ -1830,13 +1840,39 @@ struct Recorder {
     list_delay: Duration,
     /// (endpoint, identity token) of every list_tools call.
     list_identities: std::sync::Mutex<Vec<(String, String)>>,
+    /// Every endpoint without its own `tools` entry lists `GENERIC_TOOLS` (a call's tool is resolved against the listing, N1 step 9).
+    generic: bool,
+    /// A callee whose `tools/call` never answers; `dropped` flips when its future is dropped (the call was cancelled).
+    block_calls: bool,
+    /// Set when a blocked call's future is dropped (it was cancelled); never set by a call that returns.
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    /// Delay of every `tools/call` answer.
+    call_delay: Duration,
+    /// The result every `tools/call` answers with (default: one text block "called").
+    call_result: Option<CallResult>,
 }
+/// Sets the flag when dropped: the fake's view of a cancelled `call_tool` future.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// The raw tool names the generic listing offers: every tool name the tests that do not care about the listing call.
+const GENERIC_TOOLS: &[&str] = &["x", "a", "b", "c", "go", "do", "lookup", "embed", "ping", "chat", "send", "list"];
 impl Recorder {
+    /// A recorder whose every unregistered endpoint lists `GENERIC_TOOLS`, for tests about something other than the listing.
+    fn generic() -> Self {
+        Recorder { generic: true, ..Recorder::default() }
+    }
+    fn blocking() -> Self {
+        Recorder { generic: true, block_calls: true, ..Recorder::default() }
+    }
     fn tool(name: &str) -> McpTool {
         McpTool {
             name: name.into(),
             description: format!("{name} tool"),
-            input_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }
     }
     fn with_tools(mut self, endpoint: &str, tools: &[&str]) -> Self {
@@ -1844,6 +1880,15 @@ impl Recorder {
             endpoint.into(),
             tools.iter().map(|t| Self::tool(t)).collect(),
         );
+        self
+    }
+    /// Lists exactly `tools` (with their own schemas) for `endpoint`.
+    fn with_listed(mut self, endpoint: &str, tools: Vec<McpTool>) -> Self {
+        self.tools.insert(endpoint.into(), tools);
+        self
+    }
+    fn answering(mut self, result: CallResult) -> Self {
+        self.call_result = Some(result);
         self
     }
     fn calls(&self) -> Vec<Call> {
@@ -1861,10 +1906,11 @@ impl CapabilityClient for Recorder {
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(self.list_delay).await;
-        self.tools
-            .get(endpoint)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unreachable"))
+        match self.tools.get(endpoint) {
+            Some(tools) => Ok(tools.clone()),
+            None if self.generic => Ok(GENERIC_TOOLS.iter().map(|t| Self::tool(t)).collect()),
+            None => Err(anyhow::anyhow!("unreachable")),
+        }
     }
     async fn call_tool(
         &self,
@@ -1886,13 +1932,18 @@ impl CapabilityClient for Recorder {
             delegation: delegation.map(str::to_string),
             call_ctx: call.clone(),
         });
+        if self.block_calls {
+            let _flag = DropFlag(self.dropped.clone());
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(self.call_delay).await;
         if self.fail_calls {
             anyhow::bail!("boom: internal detail")
         }
-        Ok(CallResult {
+        Ok(self.call_result.clone().unwrap_or(CallResult {
             content: json!([{"type": "text", "text": "called"}]),
-            is_error: false,
-        })
+            is_error: false, structured_content: None,
+        }))
     }
 }
 
@@ -1911,8 +1962,38 @@ async fn start_mcp_with(
     deadline: Option<Duration>,
     max_in_flight: Option<usize>,
 ) -> (Gw, Arc<Recorder>) {
+    start_mcp_health(config, rec, deadline, max_in_flight, None).await
+}
+
+async fn start_mcp_health(
+    config: GatewayConfig,
+    rec: Recorder,
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+    health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
+) -> (Gw, Arc<Recorder>) {
+    start_mcp_full(config, rec, deadline, max_in_flight, health, None, None).await
+}
+
+/// A recorder gateway whose task-liveness poll runs every `poll` (production 5 s).
+async fn start_mcp_poll(rec: Recorder, poll: Duration) -> (Gw, Arc<Recorder>) {
+    start_mcp_full(cfg(), rec, None, None, None, Some(poll), None).await
+}
+
+async fn start_mcp_full(
+    config: GatewayConfig,
+    rec: Recorder,
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+    health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
+    task_poll: Option<Duration>,
+    scan_budget: Option<Duration>,
+) -> (Gw, Arc<Recorder>) {
     let rec = Arc::new(rec);
     install_log_capture();
+    // The mock is also the broker URL (was an unreachable 127.0.0.1:1) so a gateway LLM call works in the /mcp fixture; tests that
+    // want an unreachable upstream use `start_full`.
+    let upstream = MockServer::start().await;
     let (pool, c) = test_pool().await;
     let log_guard = LOG_LOCK.clone().lock_owned().await;
     let ring = KeyRing::generate("k1");
@@ -1923,7 +2004,7 @@ async fn start_mcp_with(
         Some(ring.clone()),
         live.clone(),
         config,
-        "http://127.0.0.1:1",
+        &upstream.uri(),
     )
     .unwrap()
     .with_capabilities(rec.clone());
@@ -1932,13 +2013,26 @@ async fn start_mcp_with(
         None => state,
     };
     let state = match max_in_flight {
-        Some(n) => state.with_max_in_flight(n),
+        Some(n) => state.with_max_pre_auth(n).with_pools(kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n)),
+        None => state,
+    };
+    let state = match task_poll {
+        Some(d) => state.with_task_poll_interval(d),
+        None => state,
+    };
+    let state = match health {
+        Some(h) => state.with_health(h),
         None => state,
     };
     let agents = common::wire_launcher(
         &state,
         kubeclaw_coordinator::turn::TurnDeps { live_turns: live.clone(), ..common::test_deps(pool.clone()) },
     );
+    let rules = match scan_budget {
+        Some(b) => kubeclaw_coordinator::output_rules::OutputRules::with_budget(b),
+        None => kubeclaw_coordinator::output_rules::OutputRules::empty(),
+    };
+    state.set_output_rules(rules.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let app = router(Arc::new(state));
@@ -1950,7 +2044,8 @@ async fn start_mcp_with(
             pool,
             ring,
             live,
-            upstream: MockServer::start().await,
+            upstream,
+            rules,
             _c: c,
             _log: log_guard,
         },
@@ -2294,13 +2389,122 @@ async fn tools_list_applies_the_capability_tool_policy_like_the_turn_does() {
     assert!(names(&v).is_empty(), "allow: [] lists nothing: {v}");
 }
 
+/// A tool that lists `title`, `outputSchema` and `annotations` (the structured-result fixture).
+fn structured_tool() -> McpTool {
+    McpTool {
+        title: Some("Echo".into()),
+        output_schema: Some(json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]})),
+        annotations: Some(json!({"readOnlyHint": true, "x-vendor": {"k": 1}})),
+        ..Recorder::tool("echo")
+    }
+}
+
+fn structured_result(structured: Value) -> CallResult {
+    CallResult { content: json!([{"type": "text", "text": "ok"}]), is_error: false, structured_content: Some(structured) }
+}
+
+/// C5-3: `tools/list` carries the callee's `title`, `outputSchema` and `annotations` verbatim, and only when it listed them.
+#[tokio::test]
+async fn tools_list_forwards_title_output_schema_and_annotations() {
+    let rec = Recorder::default().with_listed(&ep("echo"), vec![structured_tool(), Recorder::tool("plain")]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let tools = v["result"]["tools"].as_array().unwrap();
+    let find = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap_or_else(|| panic!("{n}: {v}"));
+    let echo = find("echo__echo");
+    let want = structured_tool();
+    assert_eq!(echo["title"], "Echo");
+    assert_eq!(echo["outputSchema"], want.output_schema.unwrap());
+    assert_eq!(echo["annotations"], want.annotations.unwrap());
+    let plain = find("echo__plain").as_object().unwrap();
+    for key in ["title", "outputSchema", "annotations"] {
+        assert!(!plain.contains_key(key), "{key} is absent when the callee listed none: {plain:?}");
+    }
+}
+
+/// C5-3: a valid `structuredContent` reaches the caller as `structuredContent`, next to the callee's own content.
+#[tokio::test]
+async fn tools_call_forwards_valid_structured_content() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": 3})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (s, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"], json!({"n": 3}));
+    assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "ok"}]), "the callee's content is returned unchanged, not re-rendered");
+}
+
+/// C5-2/C5-3: an invalid `structuredContent` is the fixed isError with no `structuredContent`, and it is a callee error for the metric.
+#[tokio::test]
+async fn tools_call_replaces_invalid_structured_content_with_the_fixed_error() {
+    let rec = Recorder::default()
+        .with_listed(&ep("zstruct"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": "secret-not-an-integer"})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["zstruct"], &[("zstruct", json!({}))], &["zstruct"]).await;
+    let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="zstruct",outcome="{o}"}}"#);
+    let (ok0, ce0) = (metric_value(&series("ok")), metric_value(&series("callee_error")));
+    let (s, v) = call(&gw, &tok, "zstruct__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"],
+        json!({"content": [{"type": "text", "text": "tool returned structured content that does not match its output schema"}], "isError": true}),
+        "the fixed text only, no structuredContent and none of the callee's values"
+    );
+    assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 1.0), "a callee error, not ok");
+}
+
+/// C5 policy: no `outputSchema` listed means the callee's `structuredContent` is forwarded verbatim.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_when_no_output_schema_is_listed() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![Recorder::tool("echo")])
+        .answering(structured_result(json!({"anything": [1, "x"]})));
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!(v["result"]["structuredContent"], json!({"anything": [1, "x"]}), "{v}");
+}
+
+/// C5 policy: an `isError` result is never validated and keeps its `structuredContent`.
+#[tokio::test]
+async fn tools_call_forwards_structured_content_on_an_is_error_result() {
+    let mut r = structured_result(json!({"n": "not-an-integer"}));
+    r.is_error = true;
+    let rec = Recorder::default().with_listed(&ep("echo"), vec![structured_tool()]).answering(r);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let (_, v) = call(&gw, &tok, "echo__echo").await;
+    assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(true), &json!({"n": "not-an-integer"})), "{v}");
+}
+
+/// Two calls served from one cached listing (one compiled validator) both pass.
+#[tokio::test]
+async fn two_sequential_valid_structured_calls_on_one_cached_listing_both_pass() {
+    let rec = Recorder::default()
+        .with_listed(&ep("echo"), vec![structured_tool()])
+        .answering(structured_result(json!({"n": 1})));
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    for _ in 0..2 {
+        let (_, v) = call(&gw, &tok, "echo__echo").await;
+        assert_eq!((&v["result"]["isError"], &v["result"]["structuredContent"]), (&json!(false), &json!({"n": 1})), "{v}");
+    }
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "one listing served both calls");
+}
+
 /// §4.9 tools/call: a FRESH identity token (sub = the charged principal; empty context strings
 /// in service mode), and a child delegation at depth+1 only when the callee's live `uses` is
 /// non-empty. F2/§13 C11: the child's exp is EXACTLY the parent's.
 #[tokio::test]
 async fn tools_call_forwards_a_fresh_identity_and_a_child_delegation_only_when_the_callee_uses_something(
 ) {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok) = mcp_world(
         &gw,
         &["echo", "rag"],
@@ -2379,7 +2583,7 @@ async fn tools_call_forwards_a_fresh_identity_and_a_child_delegation_only_when_t
 /// Turn mode carries the pinned context through to the callee and the child delegation.
 #[tokio::test]
 async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_turn_id() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "summarise", json!({"capabilities": ["rag"]})).await;
@@ -2432,7 +2636,7 @@ async fn in_turn_mode_the_callee_gets_the_turn_context_and_the_child_keeps_the_t
 #[tokio::test]
 async fn a_nested_call_carries_the_delegations_turn_id_only() {
     use kubeclaw_coordinator::CallContext;
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "summarise", json!({"capabilities": ["rag"]})).await;
@@ -2475,7 +2679,7 @@ async fn a_nested_call_carries_the_delegations_turn_id_only() {
 #[tokio::test]
 async fn a_nested_call_without_a_turn_id_carries_the_default_context() {
     use kubeclaw_coordinator::CallContext;
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
     let (st, _) = rpc(
         &gw,
@@ -2495,7 +2699,7 @@ async fn a_nested_call_without_a_turn_id_carries_the_default_context() {
 /// Mutation 8 (skip the depth check) must make this fail.
 #[tokio::test]
 async fn the_depth_chain_is_refused_before_the_callee_is_dialled() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, _tok) = mcp_world(&gw, &["echo"], &[("echo", json!({"llm": true}))], &["echo"]).await;
     for depth in [1u8, 2u8] {
         let mut c = service_claims(svc, "capability:summarise", 0);
@@ -2539,7 +2743,7 @@ async fn the_depth_chain_is_refused_before_the_callee_is_dialled() {
 /// Hooks are never callable through /mcp; an unresolvable name is a 400.
 #[tokio::test]
 async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialled() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
     let (s, v) = call(&gw, &tok, "echo__kubeclaw/on_turn_pre").await;
     assert_eq!(s, 403, "{v}");
@@ -2629,7 +2833,8 @@ async fn an_approval_gated_tool_is_refused_audited_and_never_dialled() {
     assert_eq!(msg_code(&v), "approval_required");
     assert_eq!(msg(&v), "approval_required: this tool requires user approval and cannot be called by a workload");
     assert_eq!(rec.calls().len(), 0, "nothing dialled");
-    assert_eq!(tokens().await, before, "no quota consumed");
+    // N1 step 10: the static gate (step 12) is checked after the charge, so the refused call has spent its quota unit.
+    assert!(tokens().await < before, "the quota unit was spent");
     assert_eq!(
         approval_rows(&gw.pool, user).await,
         vec![(
@@ -2642,9 +2847,10 @@ async fn an_approval_gated_tool_is_refused_audited_and_never_dialled() {
         )]
     );
     // An ungated tool of the same capability is called normally and charged.
+    let after_refusal = tokens().await;
     assert_eq!(call(&gw, &tok, "mail__list").await.0, 200);
     assert_eq!(rec.calls().len(), 1);
-    assert!(tokens().await < before);
+    assert!(tokens().await < after_refusal);
     // The gated tool stays listed.
     let (_, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
     let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2661,12 +2867,13 @@ async fn a_policy_denied_caller_of_a_gated_tool_gets_not_permitted_not_approval(
     assert_eq!((s, msg_code(&v).as_str()), (403, "not_permitted"), "{v}");
     assert!(approval_rows(&gw.pool, svc).await.is_empty());
     assert_eq!(rec.calls().len(), 0);
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "a refusal in the check phase lists nothing (N1 step 9 comes later)");
 }
 
-/// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` NULL.
+/// `"*"` gates every tool, but the hook check still precedes it; a service caller (no turn id) audits `turn_id` `service:<capability>` (C8).
 #[tokio::test]
 async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
     set_approval_tools(&gw.pool, "mail", json!(["*"])).await;
     for t in ["mail__send", "mail__list"] {
@@ -2678,7 +2885,7 @@ async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
     assert_eq!(rec.calls().len(), 0);
     let rows = approval_rows(&gw.pool, svc).await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(rows.iter().all(|r| r.4.is_none() && r.5 == "capability:summarise" && r.3 == "workload_call"));
+    assert!(rows.iter().all(|r| r.4.as_deref() == Some("service:summarise") && r.5 == "capability:summarise" && r.3 == "workload_call"));
     // D15: a gateway call has no model, so NO audit row of the call (authorization or approval) carries a rationale.
     let with_rationale: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE rationale IS NOT NULL")
         .fetch_one(&gw.pool)
@@ -2691,7 +2898,7 @@ async fn star_gates_every_tool_and_hooks_still_report_hook_not_callable() {
 /// row still lands), and the response is still the approval refusal with nothing dialled.
 #[tokio::test]
 async fn an_approval_audit_insert_failure_still_refuses() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok) = mcp_world(&gw, &["mail"], &[("mail", json!({}))], &["mail"]).await;
     set_approval_tools(&gw.pool, "mail", json!(["send"])).await;
     sqlx::query("CREATE FUNCTION no_wc() RETURNS trigger AS $$ BEGIN IF NEW.reason = 'workload_call' THEN RAISE EXCEPTION 'no'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql").execute(&gw.pool).await.unwrap();
@@ -2717,17 +2924,17 @@ async fn tools_list_warns_once_about_an_unmatched_approval_item() {
     assert!(captured_logs().contains("ghost"));
 }
 
-/// #102 scope: arguments arriving through the workload gateway are NOT schema-checked by the coordinator (only the
-/// model-produced arguments of the turn loop are). Regression guard that `/mcp` adds no listing round trip per call.
+/// N1 step 9: a call's arguments are checked against the schema the callee LISTS (the same check the turn loop applies to the model's
+/// arguments), after one listing that later calls reuse; a violation is an audited `isError` result and never reaches the callee.
 #[tokio::test]
-async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
+async fn tools_call_validates_arguments_against_the_listed_schema_after_one_cached_listing() {
     let mut rec = Recorder::default();
     rec.tools.insert(
         ep("echo"),
         vec![McpTool {
             name: "ping".into(),
             description: "d".into(),
-            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}),
+            input_schema: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}), title: None, output_schema: None, annotations: None,
         }],
     );
     let (gw, rec) = start_mcp(cfg(), rec).await;
@@ -2735,12 +2942,12 @@ async fn tools_call_passes_arguments_through_unvalidated_and_does_not_list() {
     // `call` sends {"q": 1}, which violates the listed schema.
     let (s, v) = call(&gw, &tok, "echo__ping").await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(v["result"]["isError"], false, "{v}");
-    assert_eq!(rec.calls().len(), 1, "the callee received the call");
-    assert!(
-        rec.list_identities.lock().unwrap().is_empty(),
-        "no tools/list dial"
-    );
+    assert!(is_error_text(&v).is_some_and(|t| t.starts_with("arguments for tool echo__ping do not match")), "{v}");
+    assert_eq!(rec.calls().len(), 0, "the callee never received the call");
+    let (s, v) = call_with(&gw, &tok, "echo__ping", json!({"q": "ok"})).await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1, "the valid call reached the callee");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "one listing served both calls");
 }
 
 /// The intersection holds per call too: the USER must be allowed `capability:Y`; a missing Y row is `target_unknown`.
@@ -2779,7 +2986,7 @@ async fn tools_call_applies_the_intersection_and_a_deleted_target_is_target_unkn
 async fn mcp_charges_tool_invocation_against_sub_and_shares_the_turn_budget_with_llm_calls() {
     let mut c = cfg();
     c.max_nested_calls_per_turn = 3;
-    let (gw, _rec) = start_mcp(c, Recorder::default()).await;
+    let (gw, _rec) = start_mcp(c, Recorder::generic()).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(
@@ -2883,7 +3090,7 @@ async fn raw_rpc(gw: &Gw, token: &str, body: &str) -> (u16, Value) {
 /// Hardening 1: a repeated key in the request object or in `params` is a 400 (parser differential).
 #[tokio::test]
 async fn mcp_refuses_duplicate_keys_in_the_request_and_in_params() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_svc, tok) = mcp_world(
         &gw,
         &["echo", "other"],
@@ -2920,7 +3127,7 @@ async fn mcp_refuses_duplicate_keys_in_the_request_and_in_params() {
 /// Hardening 2: a name matching more than one declared `<Y>__` prefix is refused.
 #[tokio::test]
 async fn an_ambiguous_tool_name_is_refused_and_unambiguous_names_still_work() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_svc, tok) = mcp_world(
         &gw,
         &["a", "a__b"],
@@ -2972,6 +3179,7 @@ async fn a_registered_but_undeclared_target_is_not_declared_and_audited_while_un
     let (s, v) = call(&gw, &tok, "secret__x").await;
     assert_eq!(s, 403, "{v}");
     assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "not_declared lists nothing");
     assert_eq!(
         audit_count(
             &gw.pool,
@@ -3026,6 +3234,8 @@ async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
     )
     .await;
     let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let timeout_series = r#"kubeclaw_gateway_tool_calls_total{capability="echo",outcome="gateway_timeout"}"#;
+    let t0 = metric_value(timeout_series);
     for method_call in [true, false] {
         let started = std::time::Instant::now();
         // Bounded here so a missing server-side deadline FAILS instead of hanging the test.
@@ -3042,12 +3252,232 @@ async fn a_hung_callee_ends_in_504_at_the_deadline_and_releases_the_permit() {
         assert!(msg(&v).starts_with("gateway_timeout"), "{v}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
+    assert_eq!(metric_value(timeout_series) - t0, 1.0, "the deadline exit of the tools/call is counted as gateway_timeout");
     // with max_in_flight = 1 a leaked permit would make this a 429 concurrency_cap
     assert_eq!(
         rpc(&gw, &tok, "ping", json!({})).await.0,
         200,
         "the permit was released"
     );
+}
+
+// ---- C4: the permit pools -------------------------------------------------------------------------------------------------------------
+
+/// `cfg()` with the pre-auth pool and the route pools set by `f`.
+fn pools_cfg(pre_auth: usize, f: impl FnOnce(&mut kubeclaw_coordinator::gateway::permits::PoolConfig)) -> GatewayConfig {
+    let mut pools = kubeclaw_coordinator::gateway::permits::PoolConfig::default();
+    f(&mut pools);
+    GatewayConfig { max_pre_auth: pre_auth, pools, ..cfg() }
+}
+
+fn limits(total: usize, per_caller: usize) -> kubeclaw_coordinator::gateway::permits::PoolLimits {
+    kubeclaw_coordinator::gateway::permits::PoolLimits { total, per_caller }
+}
+
+/// The gauge is process-global; these tests read it exactly because every `Gw` holds `LOG_LOCK` for the whole test, which serialises
+/// all gateway tests of this binary.
+fn in_flight(pool: &str) -> f64 {
+    metric_value(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}}"))
+}
+
+/// Waits until the gauge of `pool` reads `n` (the server has taken, or given back, its permit).
+async fn wait_in_flight(pool: &str, n: f64) {
+    for _ in 0..500 {
+        if in_flight(pool) == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("in_flight{{pool={pool}}} is {} and never reached {n}", in_flight(pool));
+}
+
+async fn rpc_at(addr: std::net::SocketAddr, token: &str, method: &str) -> (u16, Value) {
+    let params = if method == "tools/call" { json!({"name": "echo__x", "arguments": {"q": 1}}) } else { json!({}) };
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}))
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+/// A `tools/call` that the blocking recorder never answers: it holds its permits until the returned task is aborted.
+fn hold_call(addr: std::net::SocketAddr, token: String) -> tokio::task::JoinHandle<(u16, Value)> {
+    tokio::spawn(async move { rpc_at(addr, &token, "tools/call").await })
+}
+
+/// A second service capability `name` that may call `echo`, with its depth-`depth` token.
+async fn extra_caller(gw: &Gw, name: &str, depth: u8) -> String {
+    let svc = insert_user(&gw.pool, &format!("svc:{name}"), "service").await;
+    insert_capability(&gw.pool, name, json!({"llm": true, "capabilities": ["echo"]})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "capability:echo").await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let mut c = service_claims(svc, &format!("capability:{name}"), 0);
+    c.depth = depth;
+    mint(&gw.ring, &c)
+}
+
+/// The depth-2 token of `summarise` (the world's own caller, one hop deeper).
+fn deeper(gw: &Gw, svc: Uuid) -> String {
+    let mut c = service_claims(svc, "capability:summarise", 0);
+    c.depth = 2;
+    mint(&gw.ring, &c)
+}
+
+async fn abort_and_wait(held: tokio::task::JoinHandle<(u16, Value)>, pool: &str) {
+    held.abort();
+    let _ = held.await;
+    wait_in_flight(pool, 0.0).await;
+}
+
+/// C4-1: a nested hop (delegation depth 2 or more) draws on its own pool, so a full entry pool cannot starve it.
+#[tokio::test]
+async fn nested_hop_admitted_when_the_entry_pool_is_full() {
+    let (gw, rec) = start_mcp(pools_cfg(64, |p| (p.mcp, p.mcp_nested) = (limits(1, 1), limits(1, 1))), Recorder::blocking()).await;
+    let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let other = extra_caller(&gw, "other", 1).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    assert_eq!(in_flight("mcp"), 1.0);
+    let (s, v) = rpc_at(gw.addr, &other, "ping").await;
+    assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "the entry pool is full: {v}");
+    let (s, v) = rpc_at(gw.addr, &deeper(&gw, svc), "ping").await;
+    assert_eq!(s, 200, "the nested hop is admitted from mcp_nested: {v}");
+    // ... and the nested pool is full once ITS permit is taken, as any pool.
+    let nested = hold_call(gw.addr, deeper(&gw, svc));
+    until_dialled(&rec, 2).await;
+    wait_in_flight("mcp_nested", 1.0).await;
+    let (s, _) = rpc_at(gw.addr, &deeper(&gw, svc), "ping").await;
+    assert_eq!(s, 429, "the nested pool is its own pool of 1");
+    abort_and_wait(nested, "mcp_nested").await;
+    abort_and_wait(held, "mcp").await;
+}
+
+/// C4-2: one `via` fills only its own share of the LLM pool; another `via` is still admitted.
+#[tokio::test]
+async fn one_via_cannot_take_the_whole_llm_pool() {
+    let gw = start(pools_cfg(64, |p| p.llm = limits(4, 1)), None).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"id":"m","type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#, "application/json")
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&gw.upstream)
+        .await;
+    let (_svc, a) = rag_with_llm(&gw).await;
+    let b = extra_caller(&gw, "other", 1).await;
+    let send = |addr: std::net::SocketAddr, tok: String| async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-kubeclaw-delegation", &tok)
+            .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    let first = tokio::spawn(send(gw.addr, a.clone()));
+    wait_in_flight("llm", 1.0).await;
+    let (s, v) = send(gw.addr, a).await;
+    assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "the same via is at its share of 1: {v}");
+    let (s, v) = send(gw.addr, b).await;
+    assert_eq!(s, 200, "another via is admitted with the pool at 1 of 4: {v}");
+    assert_eq!(first.await.unwrap().0, 200);
+    wait_in_flight("llm", 0.0).await;
+}
+
+/// C4-1: the pre-auth permit is released once the route permit is taken. With ONE pre-auth permit, a call held at its callee does not
+/// block the next request's body read and authentication.
+#[tokio::test]
+async fn pre_auth_permit_is_released_after_authentication() {
+    let (gw, rec) = start_mcp(pools_cfg(1, |_| ()), Recorder::blocking()).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    assert_eq!((in_flight("pre_auth"), in_flight("mcp")), (0.0, 1.0), "the held call holds its route pool, not a pre-auth slot");
+    let (s, v) = rpc_at(gw.addr, &tok, "ping").await;
+    assert_eq!(s, 200, "a second request authenticates with the pre-auth pool of 1: {v}");
+    abort_and_wait(held, "mcp").await;
+}
+
+/// C4-1: a refusal at the route pool (or the per-caller cap) after the pre-auth permit was taken leaks neither.
+#[tokio::test]
+async fn refusal_at_the_route_pool_leaks_nothing() {
+    let (gw, rec) = start_mcp(pools_cfg(2, |p| p.mcp = limits(4, 1)), Recorder::blocking()).await;
+    let (_svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let held = hold_call(gw.addr, tok.clone());
+    until_dialled(&rec, 1).await;
+    // More refusals than pre-auth permits: a leaked pre-auth permit would turn the later ones into the pool's own 429 for another via.
+    for i in 0..5 {
+        let (s, v) = rpc_at(gw.addr, &tok, "ping").await;
+        assert_eq!((s, msg(&v).starts_with("concurrency_cap")), (429, true), "refusal {i}: {v}");
+    }
+    assert_eq!((in_flight("pre_auth"), in_flight("mcp")), (0.0, 1.0), "nothing leaked: only the held call is in flight");
+    let other = extra_caller(&gw, "other", 1).await;
+    for _ in 0..3 {
+        assert_eq!(rpc_at(gw.addr, &other, "ping").await.0, 200, "the pool's slots are all still free for another via");
+    }
+    abort_and_wait(held, "mcp").await;
+    assert_eq!(in_flight("pre_auth"), 0.0);
+}
+
+/// C4-1: the gauge reports each pool, and the C2 pool `all` is gone.
+#[tokio::test]
+async fn in_flight_gauge_reports_each_pool() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"type":"message"}"#, "application/json").set_delay(Duration::from_secs(30)))
+        .mount(&gw.upstream)
+        .await;
+    let (svc, tok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
+    let llm_tok = extra_caller(&gw, "other", 1).await;
+    let addr = gw.addr;
+    let mcp = hold_call(addr, tok.clone());
+    let nested = hold_call(addr, deeper(&gw, svc));
+    until_dialled(&rec, 2).await;
+    let llm = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .header("x-kubeclaw-delegation", &llm_tok)
+            .json(&json!({"model": MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}))
+            .send()
+            .await
+    });
+    // `other`: a task route holds its route permit while it reads a body that never arrives; `pre_auth`: a body read before any token.
+    let stall = |path: &'static str, token: Option<String>| {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+        let task = tokio::spawn(async move {
+            let mut r = reqwest::Client::new().post(format!("http://{addr}{path}"));
+            if let Some(t) = token {
+                r = r.header("x-kubeclaw-delegation", t);
+            }
+            r.body(reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))).send().await
+        });
+        (tx, task)
+    };
+    let (other_tx, other) = stall("/v1/tasks/some-task/progress", Some(tok.clone()));
+    other_tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    let (pre_tx, pre) = stall("/mcp", None);
+    pre_tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    for (pool, n) in [("pre_auth", 1.0), ("llm", 1.0), ("mcp", 1.0), ("mcp_nested", 1.0), ("other", 1.0)] {
+        wait_in_flight(pool, n).await;
+    }
+    let text = kubeclaw_coordinator::metrics::render_all();
+    assert!(!text.contains("pool=\"all\""), "the C2 pool `all` is retired");
+    for h in [mcp, nested] {
+        h.abort();
+    }
+    llm.abort();
+    other.abort();
+    pre.abort();
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        wait_in_flight(pool, 0.0).await;
+    }
 }
 
 /// Hardening 4b: tools/list dials the callees concurrently.
@@ -3169,7 +3599,7 @@ async fn non_delegation_tokens_are_invalid_token_on_v1_messages() {
 
 #[tokio::test]
 async fn non_delegation_tokens_are_invalid_token_on_mcp() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_svc, ok) = mcp_world(&gw, &["echo"], &[("echo", json!({}))], &["echo"]).await;
     for (kind, tok) in foreign_tokens(&gw.ring) {
         let (s, v) = call(&gw, &tok, "echo__x").await;
@@ -3274,7 +3704,7 @@ async fn a_token_whose_sub_no_longer_exists_is_an_audited_403_not_a_500() {
 /// principal and B's declared `uses`. A refusal there never dials C.
 #[tokio::test]
 async fn a_middle_hop_call_is_refused_without_dialling_the_leaf() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok_a) = mcp_world(
         &gw,
         &["mid"],
@@ -3397,7 +3827,7 @@ fn g(name: &str, source: &str) -> kubeclaw_broker::GroupClaim {
 /// Mutation 5 (use the caller's declaration for the callee) must make this fail.
 #[tokio::test]
 async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let (s, body) = call(&gw, &tok, "rag__lookup").await;
@@ -3444,7 +3874,7 @@ async fn a_callee_gets_claims_per_its_own_declaration_for_the_original_principal
 /// D4 + D8: an unverified ORIGINAL channel suppresses everything but the flag, even for a callee.
 #[tokio::test]
 async fn an_unverified_original_channel_suppresses_the_callee_claims() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_user, tok) = turn_callee_world(&gw, "none").await;
     widen_unverified_ceiling(&gw.pool, "capability:rag").await;
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
@@ -3482,7 +3912,7 @@ async fn an_unverified_original_channel_suppresses_the_callee_claims() {
 
 #[tokio::test]
 async fn a_service_mode_callee_is_not_suppressed_and_carries_no_channel_verified() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
     declare(
         &gw.pool,
@@ -3507,7 +3937,7 @@ async fn a_service_mode_callee_is_not_suppressed_and_carries_no_channel_verified
 /// Mutation 2 (fall back to `channel_verified: true` on a lookup failure) must make this fail.
 #[tokio::test]
 async fn a_channel_lookup_failure_fails_the_callee_mint_closed() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     // Authorization must still pass once the channel row is gone (a missing channel reads as
     // unverified), so the ONLY thing standing between the callee and a disclosure is the mint.
@@ -3552,17 +3982,14 @@ async fn a_disabled_original_principal_gets_no_callee_token() {
         .await
         .unwrap();
     let (s, v) = call(&gw, &tok, "rag__lookup").await;
-    // A disabled human is denied unconditionally by `authorize()` before any mint is attempted
-    // (S3-T4), so the observable is the audited 403 `not_permitted` refusal, and no dial.
+    // C9-2: admission refuses a disabled user on the very next request, before `authorize()` and any mint (it was the audited
+    // `not_permitted` of `authorize()`, S3-T4; the observable is now the audited 403 `principal_disabled`), and no dial.
     assert_eq!(s, 403, "{v}");
-    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'mcp:tools/call' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert!(
-        reason.contains("disabled"),
-        "the deny row names the disabled principal: {reason}"
-    );
+    assert_eq!(reason, "principal_disabled", "the admission refusal row (not authorize()'s)");
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 
@@ -3585,15 +4012,13 @@ async fn a_pending_original_principal_gets_no_callee_token() {
         .await
         .unwrap();
     let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    // C9-2: refused by admission (`principal_disabled`) before `authorize()` is reached.
     assert_eq!(s, 403, "{v}");
-    assert!(msg(&v).starts_with("not_permitted"), "{v}");
+    assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'capability:rag' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'mcp:tools/call' AND verdict = 'deny' ORDER BY id DESC LIMIT 1")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert_eq!(
-        reason, "principal is disabled or does not exist",
-        "the deny row is the exact `authorize()` refusal for a non-active principal"
-    );
+    assert_eq!(reason, "principal_disabled", "the admission refusal row (not authorize()'s)");
     assert_eq!(rec.calls().len(), dialled, "the callee must not be dialled");
 }
 
@@ -3647,7 +4072,7 @@ async fn tools_list_tokens_stay_claim_free_even_for_a_declaring_callee() {
 async fn an_over_budget_callee_token_fails_the_call_with_the_code() {
     // Phase 1: the claim-free (undeclared) service-mode callee token under the default budget.
     let claim_free_len = {
-        let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+        let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
         let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
         assert_eq!(call(&gw, &tok, "rag__lookup").await.0, 200);
         rec.calls().pop().unwrap().identity.len()
@@ -3657,7 +4082,7 @@ async fn an_over_budget_callee_token_fails_the_call_with_the_code() {
         identity_token_max_bytes: claim_free_len,
         ..cfg()
     };
-    let (gw, rec) = start_mcp(tight, Recorder::default()).await;
+    let (gw, rec) = start_mcp(tight, Recorder::generic()).await;
     let (_svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
     // control: the claim-free call fits the budget exactly and is dialled
     let (_, v) = call(&gw, &tok, "rag__lookup").await;
@@ -4638,7 +5063,7 @@ async fn assert_a_callee_declaring_only_gets_a_child_delegation(
     callee: &str,
     tool: &str,
 ) {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     let (svc, tok) = mcp_world(
         &gw,
         &[callee, "plain"],
@@ -5785,6 +6210,7 @@ async fn case_folded_duplicate_keys_are_refused_on_every_route_and_never_reach_t
 fn task_claims(sub: Uuid, via: &str, task_id: &str, channel: &str) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: sub.to_string(),
         via: via.into(),
         mode: DelegationMode::Task,
@@ -6145,7 +6571,7 @@ async fn a_task_token_is_cross_checked_against_the_row() {
 
 #[tokio::test]
 async fn a_nested_mcp_call_under_a_task_delegation_carries_the_task_id_and_ends_with_the_task() {
-    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
     insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
@@ -6270,12 +6696,17 @@ async fn a_disabled_principal_cannot_call_an_upstream_callee_through_the_gateway
 // ---------- capability tools policy on tools/call (docs/specs/2026-11-09-v2-capability-tools.md section 7) ----------
 
 async fn tool_world(gw: &Gw) -> (Uuid, String) {
+    tool_world_named(gw, "mail").await
+}
+
+/// `tool_world` with the callee named `cap` (a name unique to one test keeps its metric series its own).
+async fn tool_world_named(gw: &Gw, cap: &str) -> (Uuid, String) {
     insert_channel(&gw.pool, "chan", "oidc_jwt").await;
     let user = insert_user(&gw.pool, "u", "human").await;
-    insert_capability(&gw.pool, "summarise", json!({"capabilities": ["mail"]})).await;
-    insert_capability(&gw.pool, "mail", json!({})).await;
-    grant(&gw.pool, "user", &user.to_string(), "capability:mail").await;
-    grant(&gw.pool, "channel_instance", "chan", "capability:mail").await;
+    insert_capability(&gw.pool, "summarise", json!({"capabilities": [cap]})).await;
+    insert_capability(&gw.pool, cap, json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), &format!("capability:{cap}")).await;
+    grant(&gw.pool, "channel_instance", "chan", &format!("capability:{cap}")).await;
     sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
         .bind(user).execute(&gw.pool).await.unwrap();
     (user, mint(&gw.ring, &turn_claims(user, "capability:summarise", "t1", "chan")))
@@ -6330,7 +6761,7 @@ async fn an_empty_allow_refuses_every_tool() {
 }
 
 #[tokio::test]
-async fn a_pinned_tool_that_still_matches_is_called_after_one_listing_and_an_unpinned_tool_pays_no_listing() {
+async fn a_pinned_tool_lists_fresh_every_call_and_an_unpinned_tool_reads_the_cached_listing() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
     let (gw, rec) = start_mcp(cfg(), rec).await;
     let (_user, tok) = tool_world(&gw).await;
@@ -6341,14 +6772,21 @@ async fn a_pinned_tool_that_still_matches_is_called_after_one_listing_and_an_unp
     assert_eq!(s, 200, "{v}");
     assert_eq!(rec.calls().len(), 1);
     assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "exactly one call-time listing for the pinned tool");
+    // N1 step 9: an unpinned tool is resolved against a listing too, taken once and then served from the 10 s cache.
     let (s, v) = call(&gw, &tok, "mail__list").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(rec.calls().len(), 2);
-    assert_eq!(rec.list_identities.lock().unwrap().len(), 1, "the unpinned tool paid no listing");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 2, "the unpinned tool's first call lists once");
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 2, "the second call is a cache hit");
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the pinned tool bypasses the cache");
 }
 
 #[tokio::test]
-async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unverified_and_still_cost_a_unit() {
+async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unverified_and_costs_no_quota() {
     for case in ["drifted", "listing_error", "tool_missing"] {
         let rec = match case {
             "listing_error" => Recorder::default(), // no tools registered for the endpoint: the listing errors
@@ -6366,7 +6804,8 @@ async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unv
         assert_eq!(msg_code(&v), "tool_pin_unverified", "{case}: {v}");
         assert_eq!(v["error"]["type"], "permission_error");
         assert_eq!(rec.calls().len(), 0, "{case}: never dialled");
-        assert!(quota_tokens(&gw.pool, user).await < before, "{case}: quota precedes verification and was consumed");
+        // N1 step 9 precedes the charge (step 10): verification now happens before any quota is spent.
+        assert_eq!(quota_tokens(&gw.pool, user).await, before, "{case}: no quota consumed");
         assert_eq!(deny_rows(&gw.pool, user, "tool_pin_unverified").await, 1, "{case}: audited like every gateway refusal");
     }
 }
@@ -6386,6 +6825,20 @@ async fn a_listing_that_hangs_is_tool_pin_unverified_at_four_seconds_never_a_gat
     assert_eq!(rec.calls().len(), 0);
 }
 
+/// A listing that times out is a health failure observation like every other listing failure.
+#[tokio::test]
+async fn a_listing_that_times_out_is_a_health_failure_observation() {
+    let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
+    let rec = Recorder { hang: true, ..Recorder::default() };
+    let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(health.snapshot("mail").map(|s| s.consecutive_failures), Some(1), "the timeout was observed");
+}
+
 #[tokio::test]
 async fn the_gateway_refusal_codes_do_not_disturb_hook_refusals() {
     let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
@@ -6395,4 +6848,807 @@ async fn the_gateway_refusal_codes_do_not_disturb_hook_refusals() {
     set_tools(&gw.pool, json!({"allow": []})).await;
     let (s, v) = call(&gw, &tok, "mail__kubeclaw/on_turn_pre").await;
     assert_eq!((s, msg_code(&v).as_str()), (403, "hook_not_callable"), "a hook name is refused as before, not as not_allowed: {v}");
+}
+
+// ---------- N1 order: resolve the listed tool and check its arguments before any quota (docs/specs/2026-12-07-v2-tool-execution-hardening.md) ----------
+
+/// The `isError` result text of a JSON-RPC 200 answer.
+fn is_error_text(v: &Value) -> Option<String> {
+    (v["result"]["isError"] == json!(true)).then(|| v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
+}
+
+async fn call_with(gw: &Gw, token: &str, name: &str, args: Value) -> (u16, Value) {
+    rpc(gw, token, "tools/call", json!({"name": name, "arguments": args})).await
+}
+
+#[tokio::test]
+async fn mcp_unknown_tool_on_a_declared_capability_is_an_audited_is_error_without_quota() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__ghost").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("unknown tool")), "{v}");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "tool_unknown").await, 1, "audited tool_unknown");
+    // A name no declared capability matches stays the plain 400.
+    let (s, v) = call(&gw, &tok, "nosuch__x").await;
+    assert_eq!((s, msg(&v).as_str()), (400, "invalid_request_error: unknown tool name"), "{v}");
+    // Positive control: a listed tool is called and charged.
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert!(quota_tokens(&gw.pool, user).await < before);
+}
+
+#[tokio::test]
+async fn mcp_listing_failure_is_tool_unverified_without_quota() {
+    // No tools registered for the endpoint: the listing errors.
+    let (gw, rec) = start_mcp(cfg(), Recorder::default()).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "tool_unverified").await, 1);
+}
+
+/// A slow listing is `tool_unverified`, never `tool_unknown`, and spends nothing.
+#[tokio::test]
+async fn mcp_listing_timeout_is_tool_unverified_not_tool_unknown_and_spends_nothing() {
+    let rec = Recorder { hang: true, ..Recorder::default() };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("could not verify the tool definition")), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(quota_tokens(&gw.pool, user).await, before);
+    assert_eq!((deny_rows(&gw.pool, user, "tool_unverified").await, deny_rows(&gw.pool, user, "tool_unknown").await), (1, 0));
+}
+
+/// N1 step 8: an unreachable capability is refused before the listing and the charge, and never dialled.
+#[tokio::test]
+async fn mcp_call_to_an_unreachable_capability_is_refused_without_quota_or_dial() {
+    use kubeclaw_coordinator::capability::health::{system_clock, CapabilityHealth, Observation};
+    let health = CapabilityHealth::in_memory(system_clock());
+    let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
+    let (gw, rec) = start_mcp_health(cfg(), rec, None, None, Some(health.clone())).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "control: healthy is called: {v}");
+    let after_control = quota_tokens(&gw.pool, user).await;
+    assert!(after_control < before);
+    let calls_before = rec.calls().len();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="capability_unavailable"}"#;
+    let m0 = metric_value(series);
+    let e = health.epoch("mail");
+    for _ in 0..3 {
+        health.record("mail", e, Observation::Failure(kubeclaw_coordinator::capability::ErrorClass::Timeout, None));
+    }
+    assert!(health.is_unreachable("mail"));
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("capability unavailable")), "{v}");
+    assert_eq!(rec.calls().len(), calls_before, "nothing dialled, not even a listing");
+    assert_eq!(quota_tokens(&gw.pool, user).await, after_control, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "capability_unavailable").await, 1, "audited capability_unavailable");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as capability_unavailable");
+}
+
+#[tokio::test]
+async fn mcp_invalid_arguments_are_refused_before_quota() {
+    let send = McpTool {
+        name: "send".into(),
+        description: "d".into(),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
+    };
+    let rec = Recorder::default().with_listed(&ep("mail"), vec![send]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call_with(&gw, &tok, "mail__send", json!({"to": 5})).await;
+    let text = is_error_text(&v).unwrap_or_else(|| panic!("an isError result: {v}"));
+    assert_eq!(s, 200);
+    assert!(text.starts_with("arguments for tool mail__send do not match its input schema: "), "{text}");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
+    assert_eq!(deny_rows(&gw.pool, user, "invalid_arguments").await, 1, "audited invalid_arguments");
+    // Positive control: valid arguments are called and charged.
+    let (s, v) = call_with(&gw, &tok, "mail__send", json!({"to": "a@b"})).await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert!(quota_tokens(&gw.pool, user).await < before);
+}
+
+/// Liveness is checked by `admit_session` (N1 step 1) before anything is listed or dialled.
+#[tokio::test]
+async fn ended_turn_call_is_refused_before_any_listing_dial() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    // The turn `t1` is never registered live: it has ended.
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "turn_ended"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "nothing listed");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(quota_tokens(&gw.pool, user).await, before);
+}
+
+/// The value of the series `series` (`name{labels}`) in the process-wide metrics, 0 when absent.
+fn metric_value(series: &str) -> f64 {
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(series).and_then(|r| r.trim().parse::<f64>().ok()))
+        .unwrap_or(0.0)
+}
+
+/// N1 step 14: every exit from the check phase on is counted exactly once, refusals included.
+#[tokio::test]
+async fn mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once() {
+    let rec = Recorder::default().with_tools(&ep("zmetq"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world_named(&gw, "zmetq").await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="zmetq",outcome="{o}"}}"#);
+    let (q0, a0, ok0, ce0) = (metric_value(&series("quota_exceeded")), metric_value(&series("approval_required")), metric_value(&series("ok")), metric_value(&series("callee_error")));
+    // a gated tool: refused after the charge
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["send"]'::jsonb WHERE name = 'zmetq'"#).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "approval_required"), "{v}");
+    assert_eq!(metric_value(&series("approval_required")) - a0, 1.0, "the static gate is counted");
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '[]'::jsonb WHERE name = 'zmetq'"#).execute(&gw.pool).await.unwrap();
+    // an exhausted quota
+    sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (429, "quota_exceeded"), "{v}");
+    assert_eq!(metric_value(&series("quota_exceeded")) - q0, 1.0, "the quota refusal is counted");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!((metric_value(&series("ok")) - ok0, metric_value(&series("callee_error")) - ce0), (0.0, 0.0));
+    // a dialled call is counted once (not twice)
+    sqlx::query("UPDATE quota_bucket SET tokens = 5 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "zmetq__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(metric_value(&series("ok")) - ok0, 1.0, "a dialled call is counted exactly once");
+}
+
+#[tokio::test]
+async fn mcp_metrics_count_method_not_found_and_tool_unknown() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let nf = r#"kubeclaw_gateway_requests_total{route="mcp",outcome="method_not_found"}"#;
+    let tu = r#"kubeclaw_gateway_tool_calls_total{capability="mail",outcome="tool_unknown"}"#;
+    let (nf0, tu0) = (metric_value(nf), metric_value(tu));
+    let (s, v) = rpc(&gw, &tok, "bogus/method", json!({})).await;
+    assert_eq!((s, v["error"]["code"].as_i64()), (200, Some(-32601)), "{v}");
+    let (s, v) = call(&gw, &tok, "mail__ghost").await;
+    assert_eq!((s, is_error_text(&v).as_deref()), (200, Some("unknown tool")), "{v}");
+    assert_eq!(metric_value(nf) - nf0, 1.0, "method_not_found is counted, not ok");
+    assert_eq!(metric_value(tu) - tu0, 1.0);
+}
+
+// ---------- C2 task 4: a nested call is cancelled when its turn or task ends ----------
+
+const CANCELLED_TEXT: &str = "capability call cancelled: the turn ended";
+
+/// Polls until the callee has been dialled `n` times (the blocking fake records a call before it blocks).
+async fn until_dialled(rec: &Recorder, n: usize) {
+    for _ in 0..500 {
+        if rec.calls().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the callee was never dialled");
+}
+
+async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'cancelled' AND verdict = 'deny'")
+        .bind(principal)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mcp_call_is_cancelled_when_the_turn_ends() {
+    let health = kubeclaw_coordinator::capability::health::CapabilityHealth::in_memory(kubeclaw_coordinator::capability::health::system_clock());
+    let (gw, rec) = start_mcp_health(cfg(), Recorder::blocking(), None, None, Some(health.clone())).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#;
+    let m0 = metric_value(series);
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call(&gw, &tok, "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["result"]["isError"].clone(), v["result"]["content"][0]["text"].clone()), (json!(true), json!(CANCELLED_TEXT)), "{v}");
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (notifications/cancelled)");
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 1, "audited `cancelled`");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as cancelled");
+    assert!(health.snapshot("rag").is_none_or(|s| s.consecutive_failures == 0), "a cancelled call is no callee failure");
+}
+
+/// A client that goes away mid-call is `client_closed`, never `gateway_timeout` (that label is the deadline's).
+#[tokio::test]
+async fn mcp_call_dropped_by_a_client_disconnect_is_counted_client_closed_not_gateway_timeout() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let closed = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_closed"}"#;
+    let timeout = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="gateway_timeout"}"#;
+    let (c0, t0) = (metric_value(closed), metric_value(timeout));
+    let abandoned = tokio::time::timeout(Duration::from_millis(500), call(&gw, &tok, "rag__lookup")).await;
+    assert!(abandoned.is_err(), "the callee blocks, so the client gave up");
+    for _ in 0..200 {
+        if metric_value(closed) > c0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(rec.calls().len(), 1, "the call was dialled before the client left");
+    assert_eq!(metric_value(closed) - c0, 1.0, "a plain drop is client_closed");
+    assert_eq!(metric_value(timeout) - t0, 0.0, "and not gateway_timeout");
+}
+
+#[tokio::test]
+async fn mcp_call_for_an_already_ended_turn_is_not_dialled() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    drop(live);
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 401, "an ended turn is refused at admission: {v}");
+    assert!(rec.calls().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_call_is_cancelled_when_the_task_stops_running() {
+    let (gw, rec) = start_mcp_poll(Recorder::blocking(), Duration::from_millis(100)).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    };
+    // The poll runs every 100 ms here (5 s in production).
+    let (_, (s, v)) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(driver, call(&gw, &tok, "echo__x")) })
+        .await
+        .expect("cancelled within the poll interval");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], CANCELLED_TEXT, "{v}");
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 1);
+}
+
+#[tokio::test]
+async fn service_mode_call_is_not_watched() {
+    let rec = Recorder { call_delay: Duration::from_millis(400), ..Recorder::generic() };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (svc, tok) = mcp_world(&gw, &["rag"], &[("rag", json!({}))], &["rag"]).await;
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "called");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(cancelled_rows(&gw.pool, svc).await, 0);
+}
+
+// ---- C3: run and API-key scope on nested /mcp calls (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 5) ----
+
+/// An agent run row of `profile` with `effective` tools (optionally a child of `parent`, optionally started by API key `key`), and a
+/// turn token for `user` minted inside it.
+async fn scoped_run(
+    gw: &Gw,
+    user: Uuid,
+    profile: &str,
+    effective: &[&str],
+    parent: Option<Uuid>,
+    key: Option<Uuid>,
+) -> (Uuid, String) {
+    use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ('chan', $1, $2) RETURNING id")
+        .bind(Uuid::new_v4().to_string()).bind(user).fetch_one(&gw.pool).await.unwrap();
+    let run = agent_run::insert(
+        &gw.pool,
+        &NewRun {
+            id: None,
+            profile: profile.into(),
+            mode: "foreground".into(),
+            principal: user,
+            conversation_id: conv,
+            channel_instance_id: "chan".into(),
+            conversation_ref: "conv".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu1".into(),
+            task_id: None,
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": profile}),
+            effective_tools: json!(effective),
+            model: None,
+            task_text: "do".into(),
+            chain_depth: 0,
+            attachments: vec![],
+            started_by: StartedBy::Model,
+            started_via: None,
+            approval_reachable: false,
+            run_depth: i32::from(parent.is_some()),
+            parent_run_id: parent,
+            api_key: key.map(|k| (k, "k".to_string())),
+        },
+        Uuid::new_v4(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(run.to_string());
+    (run, mint(&gw.ring, &claims))
+}
+
+async fn run_audit_rows(pool: &PgPool, run: Uuid, verdict: &str, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE agent_run_id = $1 AND verb = 'invoke' AND verdict = $2 AND reason = $3 AND resource = 'capability:mail'")
+        .bind(run).bind(verdict).bind(reason).fetch_one(pool).await.unwrap()
+}
+
+fn register_turn(gw: &Gw) -> kubeclaw_coordinator::turn::live::LiveTurnGuard {
+    gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()
+}
+
+#[tokio::test]
+async fn nested_call_outside_the_runs_effective_tools_is_refused_and_audited() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let before = quota_tokens(&gw.pool, user).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(msg(&v), "outside_run_scope: the tool is outside this run's tools");
+    assert_eq!(v["error"]["type"], "permission_error");
+    assert_eq!(rec.calls().len(), 0, "nothing dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota spent");
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 1);
+}
+
+#[tokio::test]
+async fn nested_call_inside_effective_tools_proceeds() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 0);
+}
+
+#[tokio::test]
+async fn child_run_cannot_reach_what_its_parent_could_not_see() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (parent, _) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    // The child's effective tools are the parent's, narrowed: `mail__send` was never visible to the parent.
+    let (child, tok) = scoped_run(&gw, user, "general", &["mail__list"], Some(parent), None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, child, "deny", "outside_run_scope").await, 1);
+}
+
+#[tokio::test]
+async fn tool_call_run_with_scoped_key_refuses_nested_tool_outside_scope() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    // The reserved tool-call profile is exempt from the run check; its effective tools are not consulted.
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &["summarise__go"], None, Some(key)).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    assert_eq!(msg(&v), "outside_key_scope: the tool is outside the API key's tool scope");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_key_scope").await, 1);
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "twin: the key's scope holds it: {v}");
+}
+
+async fn scope_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason LIKE 'outside\\_%'").fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn ordinary_turn_delegation_is_not_scope_checked() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    // A narrow run row exists; the tokens below do not use it as a turn delegation.
+    let (run, _) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "ordinary turn: {v}");
+    // (A task or service delegation cannot carry a run id: `mint_delegation` refuses it, and `run_of` is turn-mode only.)
+    let _ = run;
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(scope_rows(&gw.pool).await, 0);
+}
+
+#[tokio::test]
+async fn a_deleted_api_key_leaves_the_runs_nested_calls_refused() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "control: the key's scope holds it: {v}");
+    sqlx::query("DELETE FROM admin_api_key WHERE id = $1").bind(key).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_key_scope").await, 1);
+}
+
+#[tokio::test]
+async fn a_run_of_another_principal_is_refused_bad_token_and_audited() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let other = insert_user(&gw.pool, "other", "human").await;
+    let (run, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(run.to_string());
+    let (s, v) = call(&gw, &mint(&gw.ring, &claims), "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "invalid_token").await, 1);
+}
+
+#[tokio::test]
+async fn a_non_array_effective_tools_refuses_every_nested_call() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__send"], None, None).await;
+    sqlx::query("UPDATE agent_run SET effective_tools = '\"mail__send\"'::jsonb WHERE id = $1").bind(run).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    assert_eq!(rec.calls().len(), 0);
+}
+
+#[tokio::test]
+async fn audit_mode_with_a_key_scope_writes_the_key_audit_row() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let config = GatewayConfig { run_scope: kubeclaw_coordinator::gateway::scope::ScopeMode::Audit, ..cfg() };
+    let (gw, rec) = start_mcp(config, rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (run, tok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "allow", "outside_key_scope_audit").await, 1);
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE agent_run_id = $1 AND verdict = 'deny'").bind(run).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denied, 0, "no deny row");
+}
+
+#[tokio::test]
+async fn tools_list_for_a_missing_run_row_is_bad_token() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__send"], None, None).await;
+    sqlx::query("DELETE FROM agent_run WHERE id = $1").bind(run).execute(&gw.pool).await.unwrap();
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
+}
+
+#[tokio::test]
+async fn audit_mode_allows_and_writes_one_audit_row_and_does_not_filter_tools_list() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let config = GatewayConfig { run_scope: kubeclaw_coordinator::gateway::scope::ScopeMode::Audit, ..cfg() };
+    let (gw, rec) = start_mcp(config, rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "{v}");
+    assert_eq!(rec.calls().len(), 1, "the call went through");
+    assert_eq!(run_audit_rows(&gw.pool, run, "allow", "outside_run_scope_audit").await, 1);
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 0);
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["mail__list", "mail__send"], "audit mode hides nothing");
+}
+
+#[tokio::test]
+async fn enforce_mode_tools_list_keeps_colliding_producers_hidden_in_or_out_of_scope() {
+    // `a` + `b__c` and `a__b` + `c` both qualify to `a__b__c`: collisions are judged over the full set, so the pair stays hidden
+    // whether or not the run's tools hold that name; the run scope only filters what is left.
+    let rec = Recorder::default()
+        .with_tools(&ep("a"), &["b__c"])
+        .with_tools(&ep("a__b"), &["c"])
+        .with_tools(&ep("mail"), &["list", "send"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'summarise'")
+        .bind(json!({"capabilities": ["a", "a__b", "mail"]}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    for y in ["a", "a__b"] {
+        insert_capability(&gw.pool, y, json!({})).await;
+        grant(&gw.pool, "user", &user.to_string(), &format!("capability:{y}")).await;
+        grant(&gw.pool, "channel_instance", "chan", &format!("capability:{y}")).await;
+    }
+    let _g = register_turn(&gw);
+    for effective in [&["a__b__c", "mail__list"][..], &["mail__list"][..]] {
+        let (_, tok) = scoped_run(&gw, user, "general", effective, None, None).await;
+        let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["mail__list"], "effective {effective:?}");
+    }
+}
+
+#[tokio::test]
+async fn enforce_mode_tools_list_hides_out_of_scope_tools() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["mail__list"]);
+    for reason in ["outside_run_scope", "outside_run_scope_audit"] {
+        assert_eq!(run_audit_rows(&gw.pool, run, "deny", reason).await + run_audit_rows(&gw.pool, run, "allow", reason).await, 0, "listing is not a call: no {reason} row");
+    }
+}
+
+// ---- C6 task 2: tool output rules on nested /mcp results ------------------------------------------------------------------
+
+fn nested_rule(name: &str, action: &str, nested: bool) -> kubeclaw_store::tool_output_rule::ToolOutputRule {
+    kubeclaw_store::tool_output_rule::ToolOutputRule {
+        name: name.into(),
+        matcher: kubeclaw_store::tool_output_rule::Matcher { kind: "literal".into(), value: "SECRET".into() },
+        action: action.into(),
+        tools: vec!["znest__echo".into()],
+        label: None,
+        rich: "keep".into(),
+        enabled: true,
+        apply_to_nested: nested,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+fn secret_result() -> CallResult {
+    CallResult {
+        content: json!([{"type": "text", "text": "a SECRET b"}]),
+        is_error: false,
+        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "SECRET": "key stays"})),
+    }
+}
+
+async fn nested_world(rules: Vec<kubeclaw_store::tool_output_rule::ToolOutputRule>) -> (Gw, String) {
+    nested_world_with(rules, secret_result(), None).await
+}
+
+async fn nested_world_with(
+    rules: Vec<kubeclaw_store::tool_output_rule::ToolOutputRule>,
+    result: CallResult,
+    budget: Option<Duration>,
+) -> (Gw, String) {
+    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(result);
+    let (gw, _rec) = start_mcp_full(cfg(), rec, None, None, None, None, budget).await;
+    let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
+    gw.rules.install_rows(rules);
+    (gw, tok)
+}
+
+#[tokio::test]
+async fn nested_redaction_applies_to_content_and_structured_leaves() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let (s, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "a [redacted] b"}]), "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "SECRET": "key stays"}),
+        "leaves are redacted, the JSON shape and the keys are kept"
+    );
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn nested_withhold_replaces_the_result_and_drops_structured_content() {
+    let (gw, tok) = nested_world(vec![nested_rule("w", "withhold", true)]).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+}
+
+/// A withhold found only in a structured leaf also replaces the whole result.
+#[tokio::test]
+async fn nested_withhold_found_only_in_a_structured_leaf_replaces_the_result() {
+    let rec = Recorder::default().with_listed(&ep("znest"), vec![Recorder::tool("echo")]).answering(CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"a": ["fine", "SECRET"]})),
+    });
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["znest"], &[("znest", json!({}))], &["znest"]).await;
+    gw.rules.install_rows(vec![nested_rule("w", "withhold", true)]);
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], json!({"content": [{"type": "text", "text": "tool output withheld"}], "isError": true}), "{v}");
+}
+
+#[tokio::test]
+async fn rule_without_the_flag_leaves_nested_results_untouched() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", false), nested_rule("w", "withhold", false)]).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    let want = secret_result();
+    assert_eq!(v["result"]["content"], want.content, "{v}");
+    assert_eq!(v["result"]["structuredContent"], want.structured_content.unwrap(), "{v}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn service_mode_nested_results_are_filtered_too() {
+    // mcp_world mints a service-mode token (via capability:summarise)
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let claims = gw.ring.verify_delegation(&tok).unwrap();
+    assert_eq!(claims.mode, DelegationMode::Service);
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["content"][0]["text"], "a [redacted] b", "{v}");
+}
+
+#[tokio::test]
+async fn nested_hit_writes_one_audit_row_naming_the_gateway() {
+    let (gw, tok) = nested_world(vec![nested_rule("r", "redact", true)]).await;
+    let hits0 = kubeclaw_coordinator::output_rules::metrics::hits_total("redact");
+    let _ = call(&gw, &tok, "znest__echo").await;
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT resource, verdict, reason, via FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            "tool_output_rule:r".to_string(),
+            "allow".to_string(),
+            "redact: znest__echo (gateway:capability:summarise)".to_string(),
+            "tool_output_rules".to_string()
+        )],
+        "one row for the rule although several parts hit"
+    );
+    assert!(kubeclaw_coordinator::output_rules::metrics::hits_total("redact") > hits0, "nested hits are counted");
+}
+
+const WITHHELD_RESULT: &str = r#"{"content":[{"type":"text","text":"tool output withheld"}],"isError":true}"#;
+
+#[tokio::test]
+async fn nested_overrun_withholds() {
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], secret_result(), Some(Duration::from_millis(150))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(1000));
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT resource FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(rows, vec![("tool_output_rule:-".to_string(),)]);
+}
+
+/// One budget for the whole call: with N leaves under a slow scan the call ends after about one budget, not N.
+#[tokio::test]
+async fn nested_scan_budget_is_per_pass_not_per_leaf() {
+    let many = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": (0..20).map(|i| format!("leaf {i} SECRET")).collect::<Vec<_>>()})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], many, Some(Duration::from_millis(300))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    let took = started.elapsed();
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    assert!(took < Duration::from_millis(1500), "20 leaves at 100 ms each would take 2 s+; one pass budget took {took:?}");
+}
+
+#[tokio::test]
+async fn nested_result_over_the_leaf_cap_is_withheld() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 4097]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    let reasons: Vec<(String,)> = sqlx::query_as("SELECT reason FROM authz_audit WHERE resource = 'tool_output_rule:-'").fetch_all(&gw.pool).await.unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert!(reasons[0].0.contains("4096"), "{reasons:?}");
+}
+
+#[tokio::test]
+async fn nested_result_at_the_leaf_cap_is_scanned() {
+    let at = CallResult {
+        content: json!([{"type": "text", "text": "clean"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 4096]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, Some(Duration::from_secs(10))).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+#[tokio::test]
+async fn without_a_flagged_rule_the_nested_pass_is_a_no_op() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "SECRET"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 5000]})),
+    };
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", false)], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["content"][0]["text"], "SECRET", "{v}");
+    assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
+}
+
+#[tokio::test]
+async fn a_flagged_rule_for_another_tool_leaves_a_big_result_untouched() {
+    let big = CallResult {
+        content: json!([{"type": "text", "text": "SECRET"}]),
+        is_error: false,
+        structured_content: Some(json!({"l": vec!["x"; 5000]})),
+    };
+    let mut other = nested_rule("r", "redact", true);
+    other.tools = vec!["znest__other".into()];
+    let (gw, tok) = nested_world_with(vec![other], big, None).await;
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"]["isError"], json!(false), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "SECRET", "{v}");
+    assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(rows, 0);
 }

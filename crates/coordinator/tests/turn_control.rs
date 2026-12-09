@@ -845,7 +845,7 @@ impl kubeclaw_coordinator::CapabilityClient for HookProbe {
         }
         Ok(kubeclaw_coordinator::CallResult {
             content: json!([{"type": "text", "text": "r"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         })
     }
 }

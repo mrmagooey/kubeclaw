@@ -180,6 +180,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -219,7 +220,7 @@ fn working_capability(hook: &str) -> Arc<FakeCapability> {
         hook.to_string(),
         CallResult {
             content: json!([{"type": "text", "text": "injected context"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     Arc::new(FakeCapability::new(vec![], results))
@@ -561,7 +562,7 @@ async fn a_seeded_both_spellings_manifest_is_called_once_with_the_dotted_name() 
             n.to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "x"}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
     }
@@ -590,7 +591,7 @@ async fn set_hook_config(pool: &PgPool, name: &str, cfg: serde_json::Value) {
 fn ok_result(text: &str) -> CallResult {
     CallResult {
         content: json!([{"type": "text", "text": text}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     }
 }
 
@@ -907,7 +908,7 @@ async fn on_attachment_is_error(meta: Option<serde_json::Value>) -> anyhow::Erro
             hook,
             CallResult {
                 content: json!([{"type":"text","text":"internal detail"}]),
-                is_error: true,
+                is_error: true, structured_content: None,
             },
         ),
     );
@@ -979,7 +980,7 @@ async fn a_fail_open_is_error_never_surfaces_a_user_message() {
             hook,
             CallResult {
                 content: json!([]),
-                is_error: true,
+                is_error: true, structured_content: None,
             },
         ),
     )
@@ -1490,7 +1491,7 @@ mod turn_post_args {
 // ---- guard hooks (spec 3.3-3.4, 5, 8): on_turn_pre verdicts, per-row policy, audit ----
 
 fn answer(content: serde_json::Value, is_error: bool) -> CallResult {
-    CallResult { content, is_error }
+    CallResult { content, is_error, structured_content: None }
 }
 
 async fn guard_audit_rows(
@@ -1766,7 +1767,7 @@ async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
                     "kubeclaw.on_attachment",
                     CallResult {
                         content: json!([{"type":"text","text":"ctx"}]),
-                        is_error,
+                        is_error, structured_content: None,
                     },
                     Some(json!({"kubeclaw/verdict": verdict})),
                 )
@@ -1775,7 +1776,7 @@ async fn a_verdict_on_on_attachment_and_on_turn_post_changes_nothing() {
                     "kubeclaw.on_turn_post",
                     CallResult {
                         content: json!([]),
-                        is_error: false,
+                        is_error: false, structured_content: None,
                     },
                     Some(json!({"kubeclaw/verdict": verdict})),
                 ),

@@ -27,6 +27,7 @@ pub fn render_all() -> String {
     crate::self_erase::render(&mut out);
     crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
+    crate::gateway::metrics::render(&mut out);
     out
 }
 
@@ -99,6 +100,7 @@ mod tests {
             ("kubeclaw_turn_resumes_total", "counter"),
             ("kubeclaw_turn_rows_unfinished", "gauge"),
             ("kubeclaw_turn_seconds", "histogram"),
+            ("kubeclaw_egress_tag_wait_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),
             ("kubeclaw_llm_fallbacks_total", "counter"),
@@ -109,6 +111,11 @@ mod tests {
             ("kubeclaw_usage_write_failures_total", "counter"),
             ("kubeclaw_budget_check_failures_total", "counter"),
             ("kubeclaw_llm_usage_unmeasured_total", "counter"),
+            ("kubeclaw_gateway_requests_total", "counter"),
+            ("kubeclaw_gateway_request_seconds", "histogram"),
+            ("kubeclaw_gateway_in_flight", "gauge"),
+            ("kubeclaw_gateway_tool_calls_total", "counter"),
+            ("kubeclaw_gateway_tool_call_seconds", "histogram"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

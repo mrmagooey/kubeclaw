@@ -213,6 +213,12 @@ pub struct CoordinatorConfig {
     /// conversation is erased as a whole; a channel instance's `conversation_retention_days` overrides it
     /// (docs/specs/2026-12-01-v2-data-governance.md D4).
     pub retention_conversation_days: u32,
+    /// `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (default 30; 0 = keep forever; else `1..=3650`): `egress_event` rows whose `last_seen`, and
+    /// `egress_workload` rows whose `created_at`, are older than this are deleted (docs/specs/2026-12-09-v2-egress-visibility.md V7).
+    pub retention_egress_event_days: u32,
+    /// `KUBECLAW_EGRESS_TAG_GRACE_MS` (default 1500, `0..=10000`): how long a failed tool call that declares egress waits for the broker's
+    /// refusal events before it is tagged (docs/specs/2026-12-09-v2-egress-visibility.md V8). 0 = one query, no wait.
+    pub egress_tag_grace: std::time::Duration,
     /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
     /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
     pub model_prices: crate::usage::ModelPrices,
@@ -386,6 +392,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_usage_days", &self.retention_usage_days)
             .field("retention_usage_daily_days", &self.retention_usage_daily_days)
             .field("retention_conversation_days", &self.retention_conversation_days)
+            .field("retention_egress_event_days", &self.retention_egress_event_days)
+            .field("egress_tag_grace", &self.egress_tag_grace)
             .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
@@ -445,6 +453,27 @@ fn normalize_anthropic_base_url(v: &str) -> anyhow::Result<String> {
         "KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be an http(s) URL whose path ends in /anthropic, with no query or fragment, e.g. http://broker:8443/anthropic (got {v:?})"
     );
     Ok(trimmed.to_string())
+}
+
+/// Longest `KUBECLAW_EGRESS_TAG_GRACE_MS`.
+pub const MAX_EGRESS_TAG_GRACE_MS: u64 = 10_000;
+
+/// `KUBECLAW_EGRESS_TAG_GRACE_MS`: unset or empty = 1500 ms; else digits in `0..=10000`.
+pub fn parse_egress_tag_grace(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    let Some(raw) = raw else { return Ok(std::time::Duration::from_millis(1500)) };
+    let bad = || anyhow::anyhow!("KUBECLAW_EGRESS_TAG_GRACE_MS must be an integer between 0 and {MAX_EGRESS_TAG_GRACE_MS}, got {raw:?}");
+    let s = raw.to_str().ok_or_else(bad)?;
+    if s.is_empty() {
+        return Ok(std::time::Duration::from_millis(1500));
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u64 = s.parse().map_err(|_| bad())?;
+    if n > MAX_EGRESS_TAG_GRACE_MS {
+        return Err(bad());
+    }
+    Ok(std::time::Duration::from_millis(n))
 }
 
 /// `KUBECLAW_EGRESS_PROFILES_PATH`: unset = no profiles. A set-but-empty value is a startup error: silently turning a
@@ -808,6 +837,8 @@ impl CoordinatorConfig {
             retention_usage_days,
             retention_usage_daily_days,
             retention_conversation_days,
+            egress_tag_grace: parse_egress_tag_grace(lookup("KUBECLAW_EGRESS_TAG_GRACE_MS").as_deref())?,
+            retention_egress_event_days: parse_retention_days("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", lookup("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS").as_deref(), 30, 1, 3650)?,
             model_prices,
             turn_recovery_max_age_secs,
             turn_max_resumes,
@@ -901,6 +932,25 @@ impl AdminOidcConfig {
             "{} set but KUBECLAW_ADMIN_OIDC_AUDIENCE is not: admin OIDC login stays disabled until KUBECLAW_ADMIN_OIDC_AUDIENCE is set",
             present.join(" and ")
         ))
+    }
+}
+
+/// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3): the ServiceAccount of the Hubble flow reader, `<namespace>/<serviceaccount>` with
+/// DNS-1123 parts. Unset or empty: `None`, and `POST /v1/egress-events` refuses `source: cni`. The value returned is the exact
+/// TokenReview username (`system:serviceaccount:<ns>:<sa>`) the reader's token must resolve to. Invalid is a startup error.
+pub fn parse_flow_reader_service_account(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    const NAME: &str = "KUBECLAW_FLOW_READER_SERVICE_ACCOUNT";
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.split_once('/') {
+        Some((ns, sa))
+            if kubeclaw_store::registry::valid_workload_namespace(ns)
+                && kubeclaw_store::registry::valid_workload_service_account(sa) =>
+        {
+            Ok(Some(format!("system:serviceaccount:{ns}:{sa}")))
+        }
+        _ => anyhow::bail!("{NAME} must be <namespace>/<serviceaccount> (DNS-1123 names), got {raw:?}"),
     }
 }
 
@@ -1503,6 +1553,18 @@ pub(crate) use tests::{clear_all, ENV_LOCK};
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_flow_reader_service_account_is_namespace_slash_name() {
+        let ok = |v: &str| parse_flow_reader_service_account(Some(v)).unwrap();
+        assert_eq!(ok("kubeclaw-flow/reader"), Some("system:serviceaccount:kubeclaw-flow:reader".into()));
+        assert_eq!(ok(" kc/a.b-c "), Some("system:serviceaccount:kc:a.b-c".into()));
+        assert_eq!(parse_flow_reader_service_account(None).unwrap(), None);
+        assert_eq!(ok(""), None);
+        for bad in ["reader", "/reader", "ns/", "ns/sa/extra", "NS/sa", "ns/Sa", "ns:sa", "a.b/sa", "ns/-sa", "system:serviceaccount:ns:sa"] {
+            assert!(parse_flow_reader_service_account(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
     /// Env vars are process-global, so every test in this module clears
     /// the full surface first and clears it again on the way out -- the
     /// existing `from_env_requires_database_url` test predates the other
@@ -1544,6 +1606,7 @@ mod tests {
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_EGRESS_EVENT_RETENTION_DAYS",
         "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
@@ -1902,6 +1965,8 @@ mod tests {
             retention_usage_days: 90,
             retention_usage_daily_days: 400,
             retention_conversation_days: 0,
+            retention_egress_event_days: 30,
+            egress_tag_grace: std::time::Duration::from_millis(1500),
             model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
@@ -1988,7 +2053,7 @@ mod tests {
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88, egress_event_days: 30 });
         clear_all();
     }
 
@@ -2081,6 +2146,21 @@ mod tests {
         std::env::remove_var("KUBECLAW_EGRESS_PROFILES_PATH");
         assert!(CoordinatorConfig::from_env().is_ok());
         clear_all();
+    }
+
+    #[test]
+    fn egress_tag_grace_default_zero_and_range() {
+        use std::ffi::OsStr;
+        use std::time::Duration;
+        let p = |s: Option<&str>| parse_egress_tag_grace(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), Duration::from_millis(1500));
+        assert_eq!(p(Some("")).unwrap(), Duration::from_millis(1500));
+        assert_eq!(p(Some("0")).unwrap(), Duration::ZERO);
+        assert_eq!(p(Some("10000")).unwrap(), Duration::from_millis(10_000));
+        for bad in ["10001", "-1", "abc", "1.5", " 7"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_EGRESS_TAG_GRACE_MS"), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -2785,6 +2865,7 @@ mod tests {
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
             ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
+            ("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", 30, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
@@ -2798,6 +2879,26 @@ mod tests {
         }
         let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
         assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn the_egress_event_retention_variable_reaches_its_setting_and_a_bad_value_aborts() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let days = |v: Option<&str>| {
+            match v {
+                Some(v) => std::env::set_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", v),
+                None => std::env::remove_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"),
+            }
+            CoordinatorConfig::from_env().map(|c| crate::retention::RetentionSettings::from_config(&c).egress_event_days)
+        };
+        assert_eq!((days(None).unwrap(), days(Some("0")).unwrap(), days(Some("1")).unwrap(), days(Some("3650")).unwrap()), (30, 0, 1, 3650));
+        for bad in ["3651", "x", "-1"] {
+            assert!(days(Some(bad)).unwrap_err().to_string().contains("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"), "{bad}");
+        }
+        clear_all();
     }
 
     #[test]

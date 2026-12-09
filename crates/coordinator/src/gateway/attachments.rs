@@ -5,6 +5,7 @@
 //! nested-call budget: the quota bucket is the bound. Every refusal after authentication writes a deny row; the allow row is
 //! written BEFORE the bytes are returned, and a failed write serves nothing.
 use super::error::Reason;
+use super::permits::Pool;
 use super::{admit_session, authenticate, internal, live_uses, run_of, GatewayState};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use axum::extract::{Path, State};
@@ -61,15 +62,18 @@ async fn deny(
 }
 
 async fn run(state: &Arc<GatewayState>, handle: &str, headers: &HeaderMap) -> Result<Response, Reason> {
-    let _permit = state.permits.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)?;
+    let pre_auth = state.take_pre_auth()?;
     let claims = authenticate(state, headers)?;
+    let _permit = state.take_route(Pool::Other, &claims)?;
+    drop(pre_auth);
     let resource = format!(
         "attachment:{}:{}:{}",
         audit::scrub_audit_text(claims.channel_instance.as_deref().unwrap_or("-"), 64),
         audit::scrub_audit_text(claims.conversation_ref.as_deref().unwrap_or("-"), 128),
         audit::scrub_audit_text(handle, 64),
     );
-    // Steps 4-5: depth, mode, turn/task liveness, principal state (a refusal here is audited by `refuse`).
+    // Steps 4-5: depth, mode, turn/task liveness, and the delegated user's status (C9-2: `admit_session` refuses a disabled user).
+    // The attachment still needs its own declared-use, quota and conversation checks below. A refusal here is audited by `refuse`.
     let (principal, _channel) = admit_session(state, &claims, &resource, false).await?;
     let via = claims.via.clone();
     let run = run_of(&claims);

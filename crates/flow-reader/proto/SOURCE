@@ -1,0 +1,6 @@
+Vendored from https://github.com/cilium/cilium at tag v1.20.1 (fetched through the Go module proxy,
+https://proxy.golang.org/github.com/cilium/cilium/@v/v1.20.1.zip), unmodified:
+  api/v1/flow/flow.proto       -> flow/flow.proto
+  api/v1/observer/observer.proto -> observer/observer.proto
+  api/v1/relay/relay.proto     -> relay/relay.proto  (imported by observer.proto)
+License: Apache-2.0 (LICENSE in this directory; the SPDX header stays at the top of each file).

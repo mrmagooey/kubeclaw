@@ -238,13 +238,13 @@ async fn world(router: Router, hold: bool) -> W {
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
-        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}),
+        input_schema: json!({"type": "object", "required": ["to"], "properties": {"to": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
     };
     let results = HashMap::from([(
         "send".to_string(),
         CallResult {
             content: json!([{"type": "text", "text": "mail-sent"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     )]);
     let cap = Arc::new(FakeCapability::new(vec![send], results));

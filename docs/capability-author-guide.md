@@ -354,9 +354,70 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   it is not charged against quota or the nested budget. `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
-- Each `tools/call` is checked against your `uses`, the user's grants (and the
-  channel ceiling in turn mode), the turn's nested-call budget (shared with
-  `/v1/messages`) and the `tool_invocation` quota of the charged principal.
+- Each `tools/call` is checked, in this order: the session (token, depth, and
+  the turn or task still live: an ended turn is refused before anything is
+  listed or dialled); your live `uses`; the name (a reserved `kubeclaw/` hook
+  name and a tool outside the callee's `allow` list are refused); your `uses`,
+  the callee being registered, and the user's grants (and the channel ceiling in
+  turn mode); then the callee's tool definition is fetched and your `arguments`
+  are checked against its `inputSchema`; only then are the turn's nested-call
+  budget (shared with `/v1/messages`) and the `tool_invocation` quota of the
+  charged principal spent; then a tool the callee gates behind `approval_tools`
+  is refused (no `on_tool_call` guard sees it: a workload cannot be prompted;
+  with a user to ask, see below, this gate moves after the guards);
+  then the `on_tool_call` guards run (a rewrite is checked against the schema
+  again; a guard that asks for approval is refused unless a user can be asked);
+  then, when a user can be asked, the gate and a guard's ask prompt that user
+  (below); then the callee is dialled.
+  A refusal before the spend costs no quota and no nested budget; the
+  `approval_tools` refusal, a guard denial or ask and a rewrite that breaks the
+  schema come after it and have cost both. A guard denial is returned as an
+  `isError` result naming the guard, and the guard runner writes its own audit
+  row. One case still lists before the charge refuses: a live turn whose nested
+  budget is already used up (accepted: the listing is cached for 10 seconds).
+  **A user to ask.** When your delegation is a turn delegation (not an agent run's) and its turn is a live Inbound turn with a user
+  present, a gated tool or a guard's ask does not refuse: the turn's user is prompted exactly as for their own call (channel prompt, which names your capability as the caller, or
+  approval frame, `/v1/approvals`), and your `tools/call` simply waits for the answer, up to the approval timeout, bounded by your
+  token (the wait ends 10 s before the delegation expires, and a call with under 15 s of that left, measured once the user's earlier
+  prompts of the turn are answered, is refused at once with `This tool needs approval, but this run cannot wait for one.`). Every
+  prompt is for that one call by that one caller (the arguments after any guard rewrite are what the user sees and what is dialled):
+  an approval never covers another call, tool or caller. A decline, a timeout, a turn that ends or is cancelled meanwhile and an
+  undeliverable prompt return an `isError` result with the gate's text (`The user declined this tool call.` and so on, or
+  `capability call cancelled: the turn ended`) and the callee is never dialled; the quota and nested budget spent before the prompt are
+  not refunded. Your HTTP request stays open during the wait, and the wait is capped by your token (about 115 s with the default 125 s
+  delegation token: the token's life minus the 10 s margin), so a client timeout above that suffices; the request holds one of your route
+  permits for the whole wait. The user's decline of one call is remembered for the rest of the turn: the identical call (same tool, same
+  arguments after any guard rewrite) from the same capability is refused with the declined text at once, without a new prompt, and a turn
+  shows at most 8 nested prompts: the next is refused `This run has asked for approval too many times.` Several prompts in one turn queue. Task and service delegations, scheduled and other turns without
+  a user, and calls made from inside a subagent run are still refused as above.
+- Run and key scope: when the call is made inside an agent run (a subagent or background run whose model called your capability, or a
+  direct tool call from the API), the qualified tool `<Y>__<tool>` must be one of the run's `effective_tools`, otherwise it is refused
+  403 `outside_run_scope` ("the tool is outside this run's tools"; a direct tool-call run is exempt from this check). If the run was
+  started with a tool-scoped API key, the tool must also be in the key's scope, otherwise 403 `outside_key_scope` ("the tool is
+  outside the API key's tool scope"; exact names, no globs; the key's scope is read live on every call, and a deleted key leaves the run's nested calls refused). Both come after the permission check and before the breaker, the listing
+  and the charge, so they cost nothing and publish no activity row; `tools/list` inside a run omits the tools the run could not call. So when your capability
+  composes another, an operator must select a tool of the callee in the profile (`<Y>__*`, `*` or an exact name), and selecting a tool
+  for nesting also makes it visible to the model in that run. An ordinary turn is not checked. The operator can set
+  `KUBECLAW_GATEWAY_RUN_SCOPE=audit` to allow such calls while migrating; each one is then audited as `outside_run_scope_audit`.
+- The tool definition is fetched with one listing of the callee per call
+  (with the identity `tools/list` would use), kept for 10 seconds per
+  (callee, user, health state) and shared by concurrent calls, so a burst of
+  calls to one callee costs one listing. A tool you pin in `tools.pins` is
+  always listed fresh. A listing that fails, times out (4 s) or is cut short
+  never reads as "unknown tool", and a failed listing is remembered for 2 s so a
+  burst of calls against an unreachable callee fails at once instead of queueing.
+- These refusals are `isError: true` results (HTTP 200) with a fixed text, each
+  also written as an audit row (`deny`, reason in brackets) and counted in
+  `kubeclaw_gateway_tool_calls_total`: `unknown tool` (`tool_unknown`: the
+  callee's complete listing does not contain the tool),
+  `could not verify the tool definition` (`tool_unverified`: the listing failed,
+  timed out or was incomplete), and `arguments for tool <Y>__<tool> do not match
+  its input schema: ...` (`invalid_arguments`: at most five violations, argument
+  values are never echoed). A schema that does not compile cannot validate and
+  lets the call through. A pinned tool whose fresh listing no longer matches its
+  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A call
+  refused at the charge (quota or nested budget) publishes no activity row: the
+  `tool.started` / `tool.finished` pair starts after the charge.
 - `initialize` echoes the protocol version you ask for when it is one of
   `2025-06-18`, `2025-03-26`, `2024-11-05` (otherwise `2025-06-18`) and
   returns `capabilities: {"tools": {}}` and `serverInfo` `kubeclaw-gateway`.
@@ -371,7 +432,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
-- Limits: each request has a 125 s deadline (504 `timeout_error`); callee
+- Limits: each request has a 133 s deadline (504 `timeout_error`); callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object
@@ -380,7 +441,7 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 Refusals use the same HTTP error shape as section 6: 400 for an unknown tool
 name or an ambiguous one; 403 `not_declared` (a registered capability you did
 not declare), `not_permitted`, `hook_not_callable`, `target_unknown`,
-`depth_exceeded`; 429 for quota or the nested budget.
+`depth_exceeded`, `outside_run_scope`, `outside_key_scope`; 429 for quota or the nested budget.
 
 **Worked example** (what `reference/capability-summarise` `summarise_via_echo`
 sends; `x-kubeclaw-delegation` is the inbound token):
@@ -408,8 +469,11 @@ x-kubeclaw-delegation: <inbound token>
 **How to read a reply**, in this order: (1) the HTTP status; a gateway refusal
 is 4xx/5xx in the Anthropic error shape of section 6, and there is no JSON-RPC
 body to read. (2) A JSON-RPC `error` object (for example `-32601` for an
-unknown method). (3) `result.isError`: true means the callee failed; the text
-is fixed and the callee's own error is not relayed.
+unknown method). (3) `result.isError`: true means the call failed; the text
+is fixed (or, for `invalid_arguments`, names the schema violations) and the
+callee's own error is not relayed.
+
+`tools/list` items also carry `title`, `outputSchema` and `annotations`, and a `tools/call` result `structuredContent`, when the callee has them (section 5e, "Structured results"). An invalid `structuredContent` is the fixed `isError` result `tool returned structured content that does not match its output schema` with no `structuredContent`.
 
 A verified example is `reference/capability-summarise` (tool
 `summarise_via_echo`), which calls `capability-echo` through `/mcp`.
@@ -653,7 +717,7 @@ conversation says whether that conversation is one-to-one. A memory capability u
   does not remove it.
 - Scheduled turns and background-task follow-ups read the stored kind of their conversation. `kubeclaw.on_task_complete` always reads `"group"`: that delivery is about a
   principal, not a conversation, so its token carries no conversation reference. A service-mode call (a capability acting as itself, including a service-mode `/mcp`
-  callee) reads `"group"` too. Tool-listing tokens carry no claims at all.
+  callee, and the identity token a guard receives for a service-mode `/mcp` call) reads `"group"` too. Tool-listing tokens carry no claims at all.
 
 ### How far to trust a group
 
@@ -803,15 +867,25 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 | 404 | `attachment_not_found` | no attachment with this handle in this conversation (also a malformed handle) |
 | 409 | `ambiguous_handle` | two different files of the conversation share the 12 hex; ask the model for `kubeclaw/list_attachments` |
 | 429 | `quota_exceeded` | the `attachment_fetch` quota; `Retry-After` is set |
-| 429 | `concurrency_cap` | too many gateway requests in flight |
+| 429 | `concurrency_cap` | the gateway's `other` pool is full, or you already have 8 requests in it (`Retry-After: 1`; retry later) |
 | 500 | `internal_error` | the gateway failed closed, including a failed audit write or lookup; nothing is served |
 | 503 | (plain text) `too many concurrent large downloads` | 4 downloads of attachments above 5 MiB are already running (shared with the adapter blob route); not queued, retry with backoff. Small attachments never hit it. The refusal is audited as a `deny` row, and on a stored attachment it comes after the `attachment_fetch` quota unit was consumed, so a retry costs another unit |
 
 Group conversations: every conversation participant's capability can fetch any attachment posted to that conversation. Each fetch is audited. Example of chunked processing: the model passes the handle in the tool's arguments; the tool fetches the bytes and chunks them itself (KubeClaw parses nothing). The hook route (`kubeclaw/on_attachment`, [capability server guide, section 6](capability-server-guide.md#6-hooks)) still delivers the bytes of the message being processed.
 
+### Structured results: `structuredContent`, `outputSchema`, `title` and `annotations`
+
+A capability tool may list an `outputSchema` (a JSON Schema, up to 64 KiB; a larger one is ignored) and return `structuredContent` (a JSON value) next to `content`. KubeClaw keeps both, with these rules.
+
+- **Validation.** A result with `structuredContent` is checked against the tool's listed `outputSchema`. Valid: it passes. Invalid: the WHOLE result becomes `{"content":[{"type":"text","text":"tool returned structured content that does not match its output schema"}],"isError":true}` (failure code `capability_error` on a turn, `callee_error` on `/mcp`) and the structured data is dropped; the schema violations and your values are never echoed, only logged by tool name. The check is lenient: an `outputSchema` with no `structuredContent` on a non-error result only logs a warning (capability and tool names) and the result passes; a schema that does not compile (an external `$ref` is one) is not enforced; an `isError: true` result is never validated.
+- **Forwarding on `/mcp`.** The callee's `structuredContent` is forwarded as it came when no `outputSchema` is listed, when the schema does not compile, and on an `isError: true` result; it is dropped only on a validation mismatch. Output rules are applied to a nested `/mcp` result only by rules the operator flagged `apply_to_nested`: they filter `content` and every string leaf of `structuredContent` (a redaction keeps the JSON shape), and a withhold replaces the whole result with `tool output withheld` (`isError: true`, no `structuredContent`). A caller must therefore expect redacted or withheld text from a callee; it cannot tell which rule fired.
+- **What the model sees.** The model, the output rules and the `on_tool_result` guards see `content` only, and the transcript stores `content` only. When a result has `structuredContent` and NO `text` block in `content` (an empty `content` array, or only images), KubeClaw appends one text block with the structured value as compact JSON, so the model never reads an empty result. When `content` already has a text block, nothing is appended: put the model-facing summary in `content`. The tool-call API returns that same rendered `content`.
+- **Through `/mcp`.** A capability that calls yours through the workload gateway (section 5a) sees `title`, `outputSchema` and `annotations` in `tools/list` when you listed them, and `structuredContent` in a `tools/call` result after the check above; it gets your own `content`, not the rendering.
+- **`title` and `annotations` are untrusted hints.** They are shown to operators (`GET /admin/registry/capabilities/:name/tools`) and forwarded as you sent them. They are not part of the pin digest (below), and no approval, parallelism or permission decision reads them: a tool that must be gated is gated by the operator with `approval_tools`, whatever `destructiveHint` says.
+
 ## 5e-1. Output rules: your result may be filtered
 
-An operator can define output rules (`docs/ADMIN-API.md` "Tool output rules") that redact or withhold text matching a literal or regex in the results of the tools they name. They apply to your tool results (capability tools are named `<capability>__<tool>`), to a background task's stored result and to an agent run's preview, in core, before the model, the channel, the activity stream or the task row sees them, so your output may be filtered: a match becomes `[redacted]` or `[redacted: <label>]`, and a withhold rule replaces the whole result with the error `tool output withheld`. You are not told which rule fired. Notices, service-mode `/mcp` responses and the `progress_note` text of a task are not filtered. A Job-based tool's log is capped at `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB): past it the call fails with `tool output too large`.
+An operator can define output rules (`docs/ADMIN-API.md` "Tool output rules") that redact or withhold text matching a literal or regex in the results of the tools they name. They apply to your tool results (capability tools are named `<capability>__<tool>`), to a background task's stored result and to an agent run's preview, in core, before the model, the channel, the activity stream or the task row sees them, so your output may be filtered: a match becomes `[redacted]` or `[redacted: <label>]`, and a withhold rule replaces the whole result with the error `tool output withheld`. You are not told which rule fired. Notices and the `progress_note` text of a task are not filtered; a nested `/mcp` response, service mode included, is filtered only by rules the operator flagged `apply_to_nested`. A Job-based tool's log is capped at `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB): past it the call fails with `tool output too large`.
 
 ## 5f. Cancellation, the turn deadline and long work
 
@@ -873,7 +947,8 @@ the user who started the turn:
   HTTP 403 and `approval_required: this tool requires user approval and cannot be called by a workload`. The check runs
   after the caller's own authorization (a caller not permitted to use your capability gets the usual `not_permitted`) and
   before any quota is consumed or your capability is dialled; an audit row with reason `workload_call` is written. The tool
-  stays in `tools/list`.
+  stays in `tools/list`. The exception is a call made during a user's live Inbound turn (section 5a, "A user to ask"): that user
+  is prompted and the call waits for the answer.
 * Register the field only after the coordinator is upgraded: an older coordinator refuses the unknown property.
 
 ## 5f-2. Parallel calls (`parallel_tools`)
@@ -960,8 +1035,8 @@ annotations decide what the model and the user each see; at most 16 MiB decoded,
 | 200 `{"status":"already_completed","task_id":"<uuid>"}` | a result was already stored (the FIRST wins) | done; do not resend |
 | 404, empty body | unknown id, or an id of another capability (indistinguishable on purpose) | **retry for up to 30 s after your `tools/call` returned** (the coordinator registers the task when it receives your result, and a fast task can finish first), then give up |
 | 409 `task_not_running` | cancelled or timed out (or past its deadline): the result was discarded | **final: never retry** |
-| 429 (`concurrency_cap`: at most 4 completions are accepted at once), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
-| 400 / 413 / 401 / 403 | malformed id or body (400 `external_id is malformed`, `content must be an array`, `isError must be a boolean`); no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+| 429 (`concurrency_cap` with `Retry-After: 1`: at most 4 completions are accepted at once, and at most 2 per capability), 5xx, a network error | the coordinator is busy or restarting | retry with the same body (a repeat after a stored result is a 200) |
+| 400 / 413 / 401 / 403 | malformed id or body (400 `external_id is malformed`, `content must be an array`, `isError must be a boolean`); no or bad token; `wrong_kind` (use YOUR OWN SERVICE token: the task routes refuse a token whose `sub` is not your capability's service principal or whose depth is not 1, such as a child token another capability's call handed you), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
 NUL characters in the result are removed. The result is stored before the 202, so a 202 survives a coordinator restart. The coordinator then delivers
 **exactly one follow-up turn** into the originating conversation (a failed task and a timed-out task also get
@@ -985,7 +1060,7 @@ The note is free text of 1 to 200 characters after trimming, with no control cha
 | 409 `task_not_running` | finished, cancelled, timed out or past its deadline | **final: stop reporting** |
 | 429 `task_progress_rate_limited` with `Retry-After: <seconds>` | the previous note is under 10 seconds old; it stands | wait `Retry-After` seconds, then send the newer note |
 | 429 `concurrency_cap`, 5xx, a network error | the coordinator is busy or restarting | retry later |
-| 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use a SERVICE token), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
+| 400 / 413 / 401 / 403 | malformed id or body (`note must be a string`, `note must be 1 to 200 characters with no control characters`); body over 4 KiB; no or bad token; `wrong_kind` (use YOUR OWN SERVICE token, depth 1), `not_declared` (set `uses.tasks`), `principal_disabled`, `token_revoked` | fix the request |
 
 ### What the model sees
 
@@ -1022,7 +1097,8 @@ again to refresh before it runs out (it answers 409 `task_not_running` once the 
 passed). The gateway checks the TASK on every call, so the task delegation stops working the moment the task is
 cancelled, completed or timed out (401 `task_ended`), whatever its own expiry. It also stops when your
 SERVICE principal is disabled (403 `principal_disabled`) or rotated (401 `token_revoked`): the delegation is
-tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. Everything else
+tied to the service token's epoch, so `rotate` ends your outstanding task delegations at once. It also stops
+when the task's user is disabled (403 `principal_disabled`). Everything else
 is as in a turn: the user must hold the grants (`invoke llm:messages` ...), your manifest must declare the
 target in `uses`, quota is the user's (`llm_call` and the channel's), and one task may make at most 256
 nested calls (`KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK`; 429 `task_budget_exceeded`).
@@ -1433,6 +1509,8 @@ usual (`aud` = your capability name, `typ`, expiry; its lifetime is 10 s). What 
   about 36 s after you are back). A 4xx or an MCP error you return to a real user never counts against you, and neither does a
   5xx or a timeout on a `tools/call` or a hook (the arguments are the user's, so it is not evidence you are down); only a
   refused or broken connection on a call does.
+- **An `unreachable` capability is not called at all.** A `tools/call` from a turn that was already running, or from another capability through the gateway, is refused before the dial (the caller sees `capability unavailable`; nothing reaches you). On the gateway no quota is spent; on a turn the refusal comes at dispatch, after the call was admitted, so its quota unit and any `on_tool_call` guard or approval prompt have already happened. The first successful probe lifts the refusal.
+- **A nested call is cancelled when the caller's turn or task ends.** A `tools/call` that reaches you through the gateway is dropped, and you receive MCP `notifications/cancelled` for it, when the turn it belongs to (an agent run included) ends; the caller sees `capability call cancelled: the turn ended`. For a background task the gateway checks the task every 5 seconds, so a call can run up to 5 seconds past the task's end. A service-mode call (no turn, no task) is never cancelled this way. `notifications/cancelled` is best effort: you may already have completed a side effect when the caller is told the call was cancelled. Honour the notification: stop the work and send no result.
 - **Unreachable capabilities are still probed every tick**, so recovery needs nothing from you beyond answering a probe.
 - **What the model and the user see.** While you are `unreachable`, your tools are absent from the turn's tool list and the model is told once, in
   the turn's system prompt, `capability <name> is currently unavailable; its tools are not offered in this turn` (only for a principal granted the whole
@@ -1710,7 +1788,7 @@ changes. It applies to every capability, including those registered with `upstre
 **The digest.** `tool_digest = hex(sha256("kubeclaw.tool.v1\n" + canonical))`, where `canonical` is the compact JSON of
 `{"name", "description", "inputSchema"}` only (what the model is shown): object keys sorted recursively, array order kept, no
 whitespace, strings and numbers exactly as serde_json writes them. A missing description is `""` and a missing `inputSchema` is `{}`.
-Annotations and `outputSchema` are not hashed. Test vector:
+`title`, `annotations` and `outputSchema` are not hashed (so a server that adds or changes them does not change a pin). Test vector:
 
 ```
 tool       {"name":"echo","description":"Echo the text back.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}
@@ -1733,8 +1811,9 @@ dropped before policy), `allow`, pin, description override. Drop reasons in the 
 `tools/list`, and the prober. A successful listing is healthy whatever was dropped. The gateway `/mcp` `tools/call` refuses a tool outside
 `allow` with `403` `tool_not_allowed` (audited, before the approval gate, no quota consumed); for a tool named in `pins` it makes one extra listing with the caller's
 identity and refuses `403` `tool_pin_unverified` unless the tool still matches. A failed listing, and a listing that takes longer than 4 seconds
-(a pinned call to an unreachable capability, for example), is also `tool_pin_unverified`; the quota unit was already spent. Unpinned tools pay
-nothing. A turn needs no call-time check: it calls only tools it listed under the policy that turn.
+(a slow callee, for example), is also `tool_pin_unverified`; it is refused before the charge, so no quota unit is spent. Every call lists the tool
+(an unpinned tool through a 10-second cache, a pinned tool fresh), so an unpinned tool pays one listing at most every 10 seconds. A turn needs no
+call-time check: it calls only tools it listed under the policy that turn.
 
 **The admin view** is the prober's record (the probe identity's listing; a server that lists different tools per user may differ),
 as fresh as the last successful probe. It is never used for enforcement. A drift in a pinned tool writes a `capability.tool_drift` audit
@@ -1747,7 +1826,7 @@ this release, because an older replica ignores the stored member and would offer
 - Any manifest-changing PUT clears the recorded surface, so the next probe re-audits a still-wrong pin once (a second `capability.tool_drift` row for the same drift).
 - The gateway pin check verifies the first entry of that name in the listing as fetched; an incomplete (partial) listing is not distinguished.
 - The server can change between the verifying listing and the call (time-of-check to time-of-use).
-- A `tool_pin_unverified` refusal still consumes one unit of quota, because quota is taken before verification.
+- A `tool_pin_unverified` refusal consumes no quota: verification comes before the charge.
 - If writing the drift audit row fails after the surface is stored, that audit is lost (failures only log).
 - Collisions between capabilities are not shown in the admin view; `reserved_name` entries are.
 - During a rolling upgrade or with several coordinator replicas, another coordinator replica may write a surface judged under the previous policy for up to one probe interval after a PUT, which can cause one spurious drift audit.
@@ -2056,7 +2135,7 @@ the grant is not guarded and its text is never sent to you. Operators must bind 
 **What is guarded.** Every result that tool dispatch returns: builtins (including `kubeclaw/read_message`, which returns stored text from the user's other conversations),
 registry Job tools and their error mappings (exit status plus stderr), capability tools, transport-failure mappings and background-task start acknowledgements. Not guarded:
 refusals produced before dispatch (unknown tool, quota, re-authorization, argument-schema violation, approval refusals, the `kubeclaw/task_result` refusal) and a timed-out
-background task's core text; these are fixed core strings. The workload gateway is not guarded: what a capability obtains through `/mcp` or `/v1/messages` is inside that
+background task's core text; these are fixed core strings. The workload gateway is guarded only by `on_tool_call` (a tool call a capability makes through `/mcp`, service mode included); what it obtains through `/mcp` results or `/v1/messages` is inside that
 capability (what it returns to the coordinator is a capability tool result and IS guarded). Reply text is guarded only by a reply hook (see [5n-2](#5n-2-reply-hooks-vetoing-or-rewriting-the-reply)); a turn that no reply hook covers streams unguarded.
 Guarding runs before rich-content staging, so a withheld or replaced result stages nothing for the user, and later turns see the guarded text in history.
 
@@ -2190,7 +2269,7 @@ The `reason` line appears only when the guard gave `user_message`; it is a singl
 
 **Audit.** One `guard:<capability>` row per non-pass outcome, verb `invoke`: `call_denied`, `call_rewritten` (verdict `allow`), `call_asked` (verdict `allow`; one row per asking guard whose ask is honoured, a rewrite-and-ask writes `call_rewritten` and `call_asked`; the human decision is the usual `approval:<tool>` row), `call_guard_failed` and `call_ambiguous` (verdict `deny`). The arguments are never written to audit. A rewrite stays audited if a later gate (approval, egress) refuses the call.
 
-**Limits you should know.** A capability tool call made through the workload gateway's `/mcp` under a user-mode (turn or task) delegation is shown to the `on_tool_call` guards (5n-4); a service-mode `/mcp` call (a capability acting as itself) is not guarded by any hook. Approval's own 4,000-byte argument ceiling still applies to a gated tool, so a large rewrite of a gated tool is refused with the existing "too large to review" text. A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
+**Limits you should know.** A capability tool call made through the workload gateway's `/mcp` under a user-mode (turn or task) delegation is shown to the `on_tool_call` guards (5n-4); a service-mode `/mcp` call (a capability acting as itself) is shown to them too, as `svc:<capability>` (5n-4, "What mandatory does not cover"). Approval's own 4,000-byte argument ceiling still applies to a gated tool, so a large rewrite of a gated tool is refused with the existing "too large to review" text. A capability whose input schema does not compile has its arguments, and rewrites, unvalidated.
 
 **Example.** A recipient allow-list guard:
 
@@ -2229,11 +2308,13 @@ By default a guard runs only for a principal that holds `invoke capability:<name
 
 **Who may set it.** Setting, keeping, changing or removing an `all` hook, and replacing or deleting a capability that has one, needs the `admin admin:roles` grant (the one that guards bindings) in addition to `admin:capabilities`; otherwise the answer is `403 escalation_refused`. A PUT of a manifest with an `all` hook returns warnings (`hook {hook} is mandatory for all principals, including anonymous and unverified-channel senders`, and lines for `identity_claims` (only when non-empty) and `uses`, each once per mandatory hook) and logs `admin registry hook scope all set` when a hook newly becomes mandatory.
 
-**`/mcp`.** `kubeclaw.on_tool_call` also runs on a capability tool call that another capability makes through the workload gateway's `/mcp` under a user-mode (turn or task) delegation, after authorization, the approval gate and the quota and before the callee is dialled, with `turn_kind: "gateway"` and no `_meta["kubeclaw/tool_use_id"]`. A guard whose scope is `granted` is called when the end user holds `invoke capability:<your name>` under that conversation's channel ceiling, with a child of the caller's delegation (same user, one level deeper); an `all` guard is always called, with the service delegation above. A guard never guards its own calls. A deny, a closed failure or two rewrites return an `isError` result with the fixed texts of 5n-3 and nothing is dialled; an `ask` also returns an `isError` result (HTTP 200) and nothing is dialled, because a workload has no human to ask: `tool call refused: guard <cap> requires user approval, which a workload cannot give` (`<cap>` is the first asking guard by name), with the audit rows `call_asked` (guard) and `workload_call` (approval); the guard has run and the quota is consumed by then, and the static 403 `approval_required` is unchanged; a refusing guard's name and its `user_message` reach the calling capability in that text, as the model sees them on the turn path; a rewrite must be a JSON object of at most 65,536 bytes and is NOT re-validated against the callee's input schema (the callee validates its own input). Audit rows are `guard:<your name>` with `via` `gateway:<the caller's via>` and `turn_id` the turn id (or `task:<task id>`). `tools/list` is never guarded.
+**`/mcp`.** `kubeclaw.on_tool_call` also runs on a capability tool call that another capability makes through the workload gateway's `/mcp` under a user-mode (turn or task) delegation, after authorization, the approval gate and the quota and before the callee is dialled, with `turn_kind: "gateway"` and no `_meta["kubeclaw/tool_use_id"]`. A guard whose scope is `granted` is called when the end user holds `invoke capability:<your name>` under that conversation's channel ceiling, with a child of the caller's delegation (same user, one level deeper); an `all` guard is always called, with the service delegation above. A guard never guards its own calls. A deny, a closed failure or two rewrites return an `isError` result with the fixed texts of 5n-3 and nothing is dialled; an `ask` also returns an `isError` result (HTTP 200) and nothing is dialled, because a workload has no human to ask (unless the call is made during a user's live Inbound turn: then the user is prompted, section 5a): `tool call refused: guard <cap> requires user approval, which a workload cannot give` (`<cap>` is the first asking guard by name), with the audit rows `call_asked` (guard) and `workload_call` (approval); the guard has run and the quota is consumed by then, and the static 403 `approval_required` is unchanged; a refusing guard's name and its `user_message` reach the calling capability in that text, as the model sees them on the turn path; a rewrite must be a JSON object of at most 65,536 bytes and is then validated again against the callee's input schema (a rewrite that no longer fits it is refused with the schema error and never dialled). Audit rows are `guard:<your name>` with `via` `gateway:<the caller's via>` and `turn_id` the turn id (`task:<task id>` under a task delegation, `service:<caller>` for a service call). `tools/list` is never guarded.
+
+**Service-mode calls (a capability acting as itself).** The same hook runs on a `/mcp` tool call a capability makes with its own service token (`svc:<caller>`). An `all` guard is always called; a `granted` guard is called when the principal `svc:<caller>` holds `invoke capability:<your name>` through a role binding (there is no channel ceiling). You can tell such a call from a user's by its identity token: the principal is a `svc:` service principal, `channel_instance` is empty and there is no `channel_verified`; the payload's `turn_kind` is still `"gateway"`. An `all` guard gets its own service delegation and a `granted` guard a child of the caller's, as for a user-mode call. A guard's `ask` is refused (`approval_required`, nobody can be asked). If your guard calls `/mcp` itself, it must use the delegation it was handed in the hook call: that delegation carries a signed guard hop count, a guard's calls are judged too, and a chain of guards calling guards stops at hop 2 (the call that would be hop 3 is an `isError` result `guard_chain_too_deep: the guard call chain is too deep`, before any guard runs). A service-mode `/mcp` call, or a call on a task delegation fetched with the capability's own service token, from a capability that declares `on_tool_call` (any scope, a `granted` guard included), made with its own persistent or exchanged service token or a task delegation fetched with it (no hop count), is refused `403 guard_hops_required`; a background call of a guard must therefore be made some other way (see the CHANGELOG upgrade note). An operator can turn service-mode guarding off with `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` (default `on`); with it off, none of this applies.
 
 **What mandatory does not cover.**
 
-1. Service-mode `/mcp` calls (a capability acting as itself) are not guarded by any hook, including `all` guards.
+1. Service-mode `/mcp` calls (a capability acting as itself) are guarded by `on_tool_call` guards, including `all` guards, as the capability's service principal `svc:<capability>` with no channel. What stays open: a capability's own guard never guards its own calls; a guard's `ask` is refused, because a service call has nobody to ask; no `on_tool_result` or `/v1/messages` guard sees a service call; `KUBECLAW_GATEWAY_SERVICE_GUARDS=off` restores the old skip; and a guard's own chain of `/mcp` calls is bounded (hop limit 2, `guard_chain_too_deep`, and a guard must call through the delegation it was handed or is refused `guard_hops_required`).
 2. On `/mcp` only `on_tool_call` runs; `on_turn_pre`, `on_tool_result` and `on_turn_reply` have no meaning without a model turn. A capability's own model calls through `/v1/messages`, and results returned to a capability, are outside guards.
 3. A guard never guards its own `/mcp` calls, and a hook's own outgoing traffic is unguarded.
 4. A mandatory (`scope: "all"`) `kubeclaw.on_turn_reply` guard reviews every model reply. It does not review capability notices (`kubeclaw/notice`): those are capability-authored, sanitised and attributed text that does not pass through `on_turn_reply`. Coordinator-authored fixed text (command responses, refusals, approval prompts, the core texts of a timed-out or failed background task) is not reviewed either.
@@ -2536,7 +2617,7 @@ A run started this way does not deliver files: the files its tools produced are 
 | 403 | `agent profile not available`, `attachment not available` | the user, channel, profile or handle refuses |
 | 403 | `the delegation expires too soon to start a subagent run` | less than 10 seconds of token life |
 | 403 | `subagent limit reached for this turn`, `quota exceeded for agent_run; retry after <n>s`, `not permitted: this identity has no access on this channel` | per-turn slot, quota, anonymous identity without access |
-| 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full |
+| 429 | `concurrency_cap` | the 8-request pool or your 4-request share is full (`Retry-After: 1`) |
 | 429 | `nested_budget_exceeded` | the turn's nested-call budget is used up |
 | 400 / 413 / 408 | `invalid_request_error: ...`, `request_too_large`, `request_timeout` | the body is malformed, over 64 KiB, or was not received in time |
 | 503 | `agent_runs_unavailable` | no launcher in this coordinator |
@@ -2608,11 +2689,11 @@ through verbatim.
 | 400 `invalid_request_error` | bad JSON, duplicate top-level keys (for `/mcp` also in `params`), an unknown or ambiguous `/mcp` tool name, missing or over-cap `max_tokens`, a model outside the install's allow-list, or both `x-api-key` and `x-kubeclaw-delegation` present with different values |
 | 408 `request_timeout` | the body was not fully received within 30 s |
 | 413 `request_too_large` | body over 4 MiB (a `Content-Length` over the cap is refused up front, on `/v1/messages` and `/mcp` alike; any other body-read error is 400); the token exchange (`/v1/service-token`) caps its body at 16 KiB instead |
-| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap; on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
+| 429 `rate_limit_error` | quota exhausted (honour `retry-after`), the turn's (or, in task mode, the task's: `task_budget_exceeded`) nested-call budget used up, or the gateway's concurrency cap (`concurrency_cap`, with `Retry-After: 1`: the pre-auth pool, the route pool of the request or your own per-`via` share of it is full; `/mcp` calls made at delegation depth 2 or more use a separate nested pool, so a busy entry pool does not block a nested hop; see "Concurrency pools" in `docs/INSTALL.md`); on the token exchange, `exchange_rate_limited` (honour `retry-after`, [section 5h](#5h-deploying-your-capability-with-its-own-chart)) |
 | 409 `invalid_request_error` | `task_not_running`: the task you are completing or delegating for is cancelled, timed out or past its deadline (final, [section 5g](#5g-background-tasks)) |
 | 503 `api_error` | `token_review_unavailable`: the cluster could not verify your ServiceAccount token (token exchange only, [section 5h](#5h-deploying-your-capability-with-its-own-chart)); retry with backoff |
 | 500 / 502 `api_error` | internal failure / upstream or broker transport failure |
-| 504 `timeout_error` | a `/mcp` request did not complete within its 125 s deadline, which covers the whole request after the 30 s body-read window |
+| 504 `timeout_error` | a `/mcp` request did not complete within its 133 s deadline, which covers the whole request after the 30 s body-read window |
 
 ## 7. Diagnosing a refusal
 
@@ -2644,11 +2725,13 @@ Common causes:
 | 403 `not_declared` on `/mcp` | a registered capability that is not in the caller's `uses.capabilities`: add it (audit `--resource capability:<Y>`) |
 | 403 `hook_not_callable` on `/mcp` | the call named a `kubeclaw/` tool: hooks are not callable, do not call them (audit `--resource capability:<Y>`) |
 | 403 `target_unknown` on `/mcp` | a declared capability has been deleted: re-register it or drop it from `uses` (audit `--resource capability:<Y>`) |
+| 403 `outside_run_scope` on `/mcp` | the call is made inside an agent run whose profile did not select the tool: add `<Y>__*` (or the exact tool) to the profile's `tools` (audit `--resource capability:<Y>`; no quota consumed) |
+| 403 `outside_key_scope` on `/mcp` | the run was started with an API key whose `tool_scope` omits the nested tool: add it to the key's scope (audit `--resource capability:<Y>`; no quota consumed) |
 | 403 `tool_not_allowed` on `/mcp` | the capability's `tools.allow` omits the tool (audit `--resource capability:<Y>`; no quota consumed) |
-| 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; the quota unit was spent (audit `--resource capability:<Y>`) |
+| 403 `tool_pin_unverified` on `/mcp` | the tool is pinned and a fresh listing did not match it, could not be fetched or took over 4 s; no quota is spent (audit `--resource capability:<Y>`) |
 | 400 unknown or ambiguous `/mcp` tool name | the name matches no declared `<Y>__` prefix, or more than one. **Not audited**: there is no audit row to find |
 | `identity_claims_too_large` | the identity token would exceed `KUBECLAW_IDENTITY_TOKEN_MAX_BYTES`: narrow the manifest's `identity_claims` filter (see [The budget](#the-budget)) |
-| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 125 s |
+| 504 on `/mcp` | the callee was too slow; the whole-request deadline is 133 s |
 | 403 `wrong_kind` on `/v1/tasks/...` | you presented a turn token or a task delegation: the task routes need your SERVICE token (audit `--resource task-probe:<your capability>`) |
 | 403 `not_declared` on `/v1/tasks/...` | set `uses.tasks: true` in the manifest and re-`put` it |
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |

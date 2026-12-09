@@ -270,6 +270,7 @@ async fn a_reserved_prefix_external_id_from_a_capability_creates_no_task_and_log
             CallResult {
                 content: json!([{"type": "text", "text": "started"}]),
                 is_error: false,
+                structured_content: None,
             },
         );
         let cap = Arc::new(

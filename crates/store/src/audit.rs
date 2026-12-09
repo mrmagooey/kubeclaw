@@ -526,6 +526,32 @@ pub async fn write_gateway_refusal(
     .await
 }
 
+/// An `allow` row noting a call a rollout switch let through that would otherwise have been refused (`reason` is the refusal
+/// code plus `_audit`). The sibling of [`write_gateway_refusal`].
+pub async fn write_gateway_audit_note(
+    pool: &PgPool,
+    principal: Uuid,
+    via: &str,
+    resource: &str,
+    reason: &str,
+    agent_run: Option<Uuid>,
+) -> anyhow::Result<()> {
+    insert_audit_full(
+        pool,
+        &AuditInsert {
+            principal,
+            verb: "invoke",
+            resource,
+            verdict: "allow",
+            reason,
+            via: Some(via),
+            rationale: None,
+            agent_run,
+        },
+    )
+    .await
+}
+
 /// One tool-approval decision (spec 5): `allow` only for `approved`, `deny` for every other reason. The arguments and
 /// the approval code are never written.
 pub async fn insert_approval_audit(

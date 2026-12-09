@@ -78,6 +78,24 @@ pub enum Shape {
     Plain,
 }
 
+/// Which rules a scan takes (spec 2026-12-07 tool-exec C6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// A model-facing result: every rule applies, `apply_to_nested` ignored.
+    Model,
+    /// A nested result (a forwarded `/mcp` result at the workload gateway): only rules with `apply_to_nested`.
+    Nested,
+}
+
+impl Scope {
+    fn selects(self, apply_to_nested: bool) -> bool {
+        match self {
+            Scope::Model => true,
+            Scope::Nested => apply_to_nested,
+        }
+    }
+}
+
 /// An applicable rule that hit in one pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -229,12 +247,43 @@ impl OutputRules {
     /// Applies the rules to one tool result. Owns the value: with no hit it comes back untouched. A rule applies to `tool` when it
     /// lists the name or `*`; `None` has only the `*` rules. No applicable rule: no scan, nothing counted.
     pub async fn apply(&self, value: Value, shape: Shape, tool: Option<&str>) -> Applied {
+        self.apply_scoped(value, shape, tool, Scope::Model).await
+    }
+
+    /// [`Self::apply`] with a scope: `Scope::Model` takes every rule (the `apply_to_nested` flag is ignored), `Scope::Nested` only the
+    /// rules that have `apply_to_nested`.
+    pub async fn apply_scoped(&self, value: Value, shape: Shape, tool: Option<&str>, scope: Scope) -> Applied {
+        self.apply_scoped_within(value, shape, tool, scope, self.budget).await
+    }
+
+    /// The scan budget one call of [`Self::apply_scoped`] gets.
+    pub fn budget(&self) -> Duration {
+        self.budget
+    }
+
+    /// True when some enabled rule has `apply_to_nested` AND applies to `tool` (a `*` rule and the fail-closed handle apply to every
+    /// tool): the nested gateway pass runs, and its leaf cap holds, only for such a tool.
+    pub fn any_nested_for(&self, tool: &str) -> bool {
+        self.snap
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .rules
+            .iter()
+            .any(|r| Scope::Nested.selects(r.apply_to_nested) && r.tools.applies(Some(tool)))
+    }
+
+    /// [`Self::apply_scoped`] under an explicit `budget` (a pass that shares one budget over several scans). A zero budget with an
+    /// applicable rule is an overrun without a scan.
+    pub async fn apply_scoped_within(&self, value: Value, shape: Shape, tool: Option<&str>, scope: Scope, budget: Duration) -> Applied {
         let snap = self.snap.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let applicable: Vec<bool> = snap.rules.iter().map(|r| r.tools.applies(tool)).collect();
+        let applicable: Vec<bool> = snap.rules.iter().map(|r| scope.selects(r.apply_to_nested) && r.tools.applies(tool)).collect();
         if !applicable.iter().any(|a| *a) {
             return Applied { value, filtered: Filtered::None, hits: Vec::new(), dropped_rich: false, overrun: false };
         }
-        let ctx = Arc::new(Ctx::new(self.budget, self.hooks.clone()));
+        if budget.is_zero() {
+            return self.overrun(shape);
+        }
+        let ctx = Arc::new(Ctx::new(budget, self.hooks.clone()));
         let slots = self.slots.clone();
         let scan_ctx = ctx.clone();
         let scan = async move {
@@ -247,7 +296,7 @@ impl OutputRules {
             })
             .await
         };
-        match tokio::time::timeout(self.budget, scan).await {
+        match tokio::time::timeout(budget, scan).await {
             Ok(Ok(Ok(done))) => {
                 self.count(&done.hits);
                 Applied { value: done.value, filtered: done.filtered, hits: done.hits, dropped_rich: done.dropped_rich, overrun: false }

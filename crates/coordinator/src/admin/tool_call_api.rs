@@ -356,6 +356,7 @@ mod tests {
             approval_reachable: true,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             id: None,
             profile: TOOL_CALL_PROFILE.to_string(),
             mode: "background".to_string(),

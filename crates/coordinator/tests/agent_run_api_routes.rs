@@ -948,6 +948,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
         },
         w.deps.background.instance_id(),
         w.deps.background.agent_lease(),

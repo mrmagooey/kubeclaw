@@ -1087,12 +1087,16 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
             name: "peek".into(),
             description: "d".into(),
             input_schema: json!({"type": "object"}),
+            title: None,
+            output_schema: None,
+            annotations: None,
         }],
         HashMap::from([(
             "peek".to_string(),
             CallResult {
                 content: json!([{"type": "text", "text": "peeked"}]),
                 is_error: false,
+                structured_content: None,
             },
         )]),
     )
@@ -1102,6 +1106,7 @@ async fn an_attachment_turn_re_runs_its_hooks_discards_retained_text_and_charges
         CallResult {
             content: json!([{"type": "text", "text": "a red square"}]),
             is_error: false,
+            structured_content: None,
         },
         Some(json!({"kubeclaw/retain": [{"index": 0, "text": "RETAINED-AFTER-RESUME"}]})),
     );
@@ -1323,6 +1328,7 @@ async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_
             .mint_delegation(
                 &kubeclaw_broker::DelegationClaims {
                     agent_run: None,
+                    guard_hops: None,
                     sub: w.alice.0.to_string(),
                     via: "capability:echo".into(),
                     mode: kubeclaw_broker::DelegationMode::Turn,

@@ -458,6 +458,11 @@ impl Admin {
 
     /// `capability service-token mint|rotate summarise` -> the token, via `--credential-out`.
     fn service_token(&self, verb: &str, tag: &str) -> Result<String> {
+        self.service_token_for("summarise", verb, tag)
+    }
+
+    /// The same for an arbitrary capability.
+    fn service_token_for(&self, capability: &str, verb: &str, tag: &str) -> Result<String> {
         let out = std::env::temp_dir().join(format!(
             "kubeclaw-e2e-svc-token-{tag}-{}",
             std::process::id()
@@ -467,7 +472,7 @@ impl Admin {
             "capability",
             "service-token",
             verb,
-            "summarise",
+            capability,
             "--credential-out",
             out.to_str().unwrap(),
         ]);
@@ -1597,6 +1602,7 @@ fn the_depth_limit_is_enforced_at_the_gateway_before_the_callee_is_dialled() -> 
                 epoch: Some(epoch),
                 task_id: None,
                 agent_run: None,
+                guard_hops: None,
             },
             Duration::from_secs(120),
         )
@@ -2413,5 +2419,935 @@ fn the_llm_call_quota_is_shared_by_chat_for_a_service_principal() -> Result<()> 
         bucket_tokens(svc, "embedding_call")? < emb_before,
         "an embeddings call lowers embedding_call (so 'unchanged' above is a real reading)"
     );
+    Ok(())
+}
+
+// ---------- C2: gateway /mcp parity (schema check, unavailable callee, metrics) ----------
+
+/// The service token of `svc:summarise` for the echo composition, plus its principal id and the audit high-water mark.
+fn echo_service_token(admin: &Admin, tag: &str) -> Result<(String, String, i64)> {
+    admin.prepare_echo_service()?;
+    let token = admin.service_token("mint", tag)?;
+    let svc = principal_uuid("svc:summarise")?;
+    Ok((token, svc, audit_high_water()?))
+}
+
+/// Rows of `authz_audit` after `after_id` for `principal` whose reason is `reason`.
+fn audit_reason_rows(after_id: i64, principal: &str, reason: &str) -> Result<i64> {
+    Ok(psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE id > {after_id} AND principal = '{principal}' AND reason = '{reason}'"
+    ))?
+    .parse()?)
+}
+
+/// The text of the first content block of an `isError` result.
+fn result_text(v: &Value) -> String {
+    v["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A bad-arguments call through `/mcp` is refused with the callee's own schema message (a 200 isError result, as the turn path gives),
+/// audited `invalid_arguments`, and capability-echo is never dialled for it. Control: valid arguments are dialled.
+#[test]
+fn nested_call_with_invalid_arguments_is_refused_with_the_schema_message() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-badargs")?;
+    let _restore = RestoreSummarise(&admin);
+    let (token, svc, hw) = echo_service_token(&admin, "mcp-badargs")?;
+    let watch = EchoWatch::start(Some(&svc))?;
+    let call = |args: Value| {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": args}),
+        )
+    };
+
+    // echo's schema: {"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}.
+    let (s, v) = call(json!({"text": 42}))?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    let msg = result_text(&v);
+    assert!(
+        msg.starts_with("arguments for tool ") && msg.contains("do not match its input schema"),
+        "the isError text is the schema-check message naming the tool or the field: {v}"
+    );
+    let (s, v2) = call(json!({}))?;
+    assert_eq!(s, 200, "{v2}");
+    assert_eq!(v2["result"]["isError"], true, "{v2}");
+    assert_eq!(
+        watch.delta(&svc)?,
+        0,
+        "capability-echo must NOT be dialled for a call whose arguments violate its schema"
+    );
+    assert_eq!(
+        audit_reason_rows(hw, &svc, "invalid_arguments")?,
+        2,
+        "both refusals audited `invalid_arguments`"
+    );
+
+    let (s, v) = call(json!({"text": "schema control"}))?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        v["result"]["isError"], false,
+        "control: valid arguments go through: {v}"
+    );
+    assert!(
+        watch.delta(&svc)? >= 1,
+        "control: capability-echo was dialled for the valid call"
+    );
+    Ok(())
+}
+
+/// C5: capability-echo's `structured_echo` returns `structuredContent` ONLY (an empty `content` array) and lists an `outputSchema`. The
+/// turn path appends the compact JSON as one text block, so fake-llm (which echoes the tool result it received) shows the model got
+/// `{"echo":"model-sees-me"}` and not an empty result.
+#[test]
+fn model_receives_structured_result_as_text() -> Result<()> {
+    echo_ready()?;
+    let turn = drive_turn_with(
+        "structured-model",
+        &["capability:echo"],
+        &[("echo", ECHO_ENDPOINT, &[])],
+        &[],
+        r#"CALL_TOOL:echo__structured_echo:{"value":"model-sees-me"}"#,
+    )?;
+    assert!(
+        turn.text.contains(r#"{"echo":"model-sees-me"}"#),
+        "the model must see the structured result rendered as compact-JSON text: {:?}",
+        turn.text
+    );
+    Ok(())
+}
+
+/// C5: a nested `tools/call` through the gateway `/mcp` forwards `structuredContent` to the calling capability, and `tools/list` carries
+/// `title`, `outputSchema` and `annotations`. A result that violates the listed `outputSchema` is the fixed isError with no
+/// `structuredContent`.
+#[test]
+fn nested_call_returns_structured_content_to_the_caller() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-structured")?;
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-structured")?;
+
+    let (s, v) = mcp_post(&token, "tools/list", json!({}))?;
+    assert_eq!(s, 200, "{v}");
+    let listed = v["result"]["tools"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "echo__structured_echo"))
+        .unwrap_or_else(|| panic!("echo__structured_echo is listed: {v}"));
+    assert_eq!(listed["title"], "Structured echo", "{listed}");
+    assert_eq!(listed["outputSchema"]["required"], json!(["echo"]), "{listed}");
+    assert_eq!(listed["annotations"]["readOnlyHint"], true, "{listed}");
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "nested"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(
+        v["result"]["structuredContent"],
+        json!({"echo": "nested"}),
+        "the caller receives the structured content: {v}"
+    );
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "x", "bad": true}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    assert_eq!(
+        result_text(&v),
+        "tool returned structured content that does not match its output schema",
+        "{v}"
+    );
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a mismatching structuredContent is dropped: {v}"
+    );
+    Ok(())
+}
+
+/// Deletes a tool output rule on drop (pass or fail), so a failed test leaves no rule behind.
+struct OutputRuleGuard<'a>(&'a Admin, &'static str);
+
+impl Drop for OutputRuleGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.cli(&["tool-output-rule", "delete", self.1]) {
+            eprintln!("OutputRuleGuard: deleting rule {} failed: {e:#}", self.1);
+        }
+    }
+}
+
+/// PUTs a narrow rule (literal `nested-secret`, limited to the callee tool) and returns its cleanup guard. `apply_to_nested` is only
+/// sent when `Some`, so the omitted-field default is exercised too.
+fn put_echo_rule<'a>(
+    admin: &'a Admin,
+    name: &'static str,
+    action: &str,
+    apply_to_nested: Option<bool>,
+) -> Result<OutputRuleGuard<'a>> {
+    let mut body = json!({
+        "name": name,
+        "matcher": {"kind": "literal", "value": "nested-secret"},
+        "action": action,
+        "tools": ["echo__structured_echo"],
+    });
+    if let Some(flag) = apply_to_nested {
+        body["apply_to_nested"] = json!(flag);
+    }
+    let guard = OutputRuleGuard(admin, name);
+    let file = write_file(name, &body.to_string());
+    admin.cli(&[
+        "tool-output-rule",
+        "put",
+        "--file",
+        file.0.to_str().unwrap(),
+    ])?;
+    Ok(guard)
+}
+
+/// Best-effort delete of both C6 rule names, so a rule a SIGKILLed run left behind cannot skew the test.
+fn clear_c6_rules(admin: &Admin) {
+    for name in ["c6-nested-withhold", "c6-nested-unflagged"] {
+        let _ = admin.cli(&["tool-output-rule", "delete", name]);
+    }
+}
+
+/// A call to `echo__structured_echo` whose structured result carries the literal the rules match.
+fn nested_secret_call(token: &str) -> Result<Value> {
+    let (s, v) = mcp_post(
+        token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "has nested-secret inside"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    Ok(v)
+}
+
+/// C6: a `withhold` rule flagged `apply_to_nested` replaces a callee's nested result with the fixed withhold text, drops its
+/// `structuredContent`, and never names the rule. Control: an unmatched value still passes.
+#[test]
+fn nested_withhold_rule_hides_a_callee_result_from_the_caller() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-nested-withhold")?;
+    clear_c6_rules(&admin);
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-withhold")?;
+    let _rule = put_echo_rule(&admin, "c6-nested-withhold", "withhold", Some(true))?;
+
+    // A write reaches every replica within seconds: poll until the withhold shows.
+    let v = wait_until(
+        "the nested withhold",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok((v["result"]["isError"] == true).then_some(v))
+        },
+        || "the call stayed unfiltered".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "tool output withheld", "{v}");
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a withheld result keeps no structuredContent: {v}"
+    );
+    assert!(
+        !v.to_string().contains("nested-secret") && !v.to_string().contains("c6-nested-withhold"),
+        "neither the match nor the rule name reaches the caller: {v}"
+    );
+
+    let (s, v) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__structured_echo", "arguments": {"value": "plain"}}),
+    )?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    assert_eq!(v["result"]["structuredContent"], json!({"echo": "plain"}), "{v}");
+    Ok(())
+}
+
+/// C6: a `withhold` rule without `apply_to_nested` never touches a nested result; setting the flag on the same rule then does (so the
+/// earlier absence was the flag, not a rule that had not propagated).
+#[test]
+fn rule_without_the_flag_does_not_until_the_flag_is_set() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-nested-unflagged")?;
+    clear_c6_rules(&admin);
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-nested-unflagged")?;
+    let _rule = put_echo_rule(&admin, "c6-nested-unflagged", "withhold", None)?;
+    let got = admin.cli(&["tool-output-rule", "get", "c6-nested-unflagged"])?;
+    let got: Value = serde_json::from_str(&got).with_context(|| format!("rule get: {got}"))?;
+    assert_eq!(got["apply_to_nested"], false, "{got}");
+
+    // Give the rule time to reach every replica before asserting its absence, then probe repeatedly.
+    std::thread::sleep(Duration::from_secs(8));
+    for _ in 0..3 {
+        let v = nested_secret_call(&token)?;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        assert_eq!(
+            v["result"]["structuredContent"],
+            json!({"echo": "has nested-secret inside"}),
+            "an unflagged rule leaves the nested result alone: {v}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    // The same rule, now flagged (an upsert; its guard above still deletes it): the nested result is withheld.
+    std::mem::forget(put_echo_rule(&admin, "c6-nested-unflagged", "withhold", Some(true))?);
+    let v = wait_until(
+        "the nested withhold after the flag is set",
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        || {
+            let v = nested_secret_call(&token)?;
+            Ok((v["result"]["isError"] == true).then_some(v))
+        },
+        || "the call stayed unfiltered".to_string(),
+    )?;
+    assert_eq!(result_text(&v), "tool output withheld", "{v}");
+    assert!(
+        v["result"].get("structuredContent").is_none(),
+        "a withheld result keeps no structuredContent: {v}"
+    );
+    Ok(())
+}
+
+/// Restores capability-echo on drop (pass or fail) and waits until its health is `healthy` again, so later tests are unaffected.
+struct EchoScaledDown<'a>(&'a Admin);
+
+impl EchoScaledDown<'_> {
+    fn health(admin: &Admin) -> Result<String> {
+        let out = admin.cli(&["registry", "get", "capability", "--name", "echo"])?;
+        let v: Value = serde_json::from_str(&out)
+            .with_context(|| format!("registry get capability: {out}"))?;
+        Ok(v["health"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+}
+
+impl Drop for EchoScaledDown<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "scale",
+            "deployment/capability-echo",
+            "--replicas=1",
+        ]) {
+            eprintln!("EchoScaledDown: scaling capability-echo back to 1 failed: {e:#}");
+        }
+        if wait_for_deployment("capability-echo", Duration::from_secs(180)) != RolloutOutcome::Ready
+        {
+            eprintln!("EchoScaledDown: capability-echo did not become Ready again");
+        }
+        let admin = self.0;
+        let r = wait_until(
+            "capability echo health `healthy` again",
+            Duration::from_secs(120),
+            Duration::from_secs(2),
+            || Ok((Self::health(admin)? == "healthy").then_some(())),
+            || format!("{:?}", Self::health(admin)),
+        );
+        if let Err(e) = r {
+            eprintln!("EchoScaledDown: health did not return to `healthy`: {e:#}");
+        }
+    }
+}
+
+/// With capability-echo scaled to zero and its health `unreachable`, a call through `/mcp` is a 200 isError `capability unavailable`,
+/// audited `capability_unavailable`; after restoring it the same call works.
+#[test]
+fn nested_call_to_a_down_capability_is_refused_capability_unavailable() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-down")?;
+    let _restore = RestoreSummarise(&admin);
+    let (token, svc, hw) = echo_service_token(&admin, "mcp-down")?;
+    let call = || {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": "down probe"}}),
+        )
+    };
+    let (s, v) = call()?;
+    assert_eq!(s, 200, "control: echo is up: {v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+
+    {
+        let _restore_echo = EchoScaledDown(&admin);
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "scale",
+            "deployment/capability-echo",
+            "--replicas=0",
+        ])?;
+        wait_until(
+            "capability echo health `unreachable`",
+            ticks::probe_ticks(4) + Duration::from_secs(60),
+            ticks::SLOW_POLL,
+            || Ok((EchoScaledDown::health(&admin)? == "unreachable").then_some(())),
+            || format!("{:?}", EchoScaledDown::health(&admin)),
+        )?;
+        let (s, v) = call()?;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert_eq!(result_text(&v), "capability unavailable", "{v}");
+        assert_eq!(
+            audit_reason_rows(hw, &svc, "capability_unavailable")?,
+            1,
+            "audited `capability_unavailable`"
+        );
+    }
+
+    let (s, v) = call()?;
+    assert_eq!(s, 200, "echo is back: {v}");
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    Ok(())
+}
+
+/// The value of the first sample of `series` (a metric name with its exact label set) in a Prometheus text body.
+fn metric_sample(body: &str, series: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Scrapes the coordinator's metrics listener (9004) through a port-forward to the pod (the NetworkPolicy gates pod-to-pod scrapes, not
+/// the forward).
+fn scrape_coordinator_metrics() -> Result<String> {
+    let pf = PortForward::start_target(NAMESPACE, "deploy/coordinator", 9004)?;
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .context("GET the coordinator /metrics")?;
+    ensure!(
+        resp.status().is_success(),
+        "coordinator /metrics answered {}",
+        resp.status()
+    );
+    Ok(resp.text()?)
+}
+
+/// A successful nested call increases `kubeclaw_gateway_tool_calls_total{capability="echo",outcome="ok"}`, and the request counter and
+/// in-flight gauge are exported.
+#[test]
+fn gateway_metrics_count_nested_calls() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-metrics")?;
+    let _restore = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-metrics")?;
+    let calls = r#"kubeclaw_gateway_tool_calls_total{capability="echo",outcome="ok"}"#;
+    let before = metric_sample(&scrape_coordinator_metrics()?, calls).unwrap_or(0.0);
+    for i in 0..2 {
+        let (s, v) = mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": format!("metrics {i}")}}),
+        )?;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["result"]["isError"], false, "{v}");
+    }
+    // The counter is recorded when the handler finishes: retry the scrape within a bounded deadline until the delta shows.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (body, after) = loop {
+        let body = scrape_coordinator_metrics()?;
+        let after = metric_sample(&body, calls).unwrap_or(0.0);
+        if after >= before + 2.0 || Instant::now() >= deadline {
+            break (body, after);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    assert!(
+        after >= before + 2.0,
+        "`{calls}` went {before} -> {after}, expected at least +2: {body}"
+    );
+    let requests = body.lines().any(|l| {
+        l.starts_with("kubeclaw_gateway_requests_total{")
+            && l.contains(r#"route="mcp""#)
+            && l.contains(r#"outcome="ok""#)
+    });
+    assert!(
+        requests,
+        "kubeclaw_gateway_requests_total{{route=\"mcp\",outcome=\"ok\"}} is exported: {body}"
+    );
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        let series = format!(r#"kubeclaw_gateway_in_flight{{pool="{pool}"}}"#);
+        assert!(metric_sample(&body, &series).is_some(), "{series} is exported: {body}");
+    }
+    Ok(())
+}
+
+// ---------- C3: run and API-key scope on nested /mcp calls ----------
+
+const SCOPE_PROFILE: &str = "comp_scope_run";
+const OUTER_TOOL: &str = "summarise__summarise_via_echo";
+const RUN_SCOPE_ENV: &str = "KUBECLAW_GATEWAY_RUN_SCOPE";
+
+/// Removes the e2e profile (and its runs, which cascade from the conversation) even when the test fails.
+struct ScopeProfileGuard;
+
+impl Drop for ScopeProfileGuard {
+    fn drop(&mut self) {
+        if let Err(e) = psql_scalar(&format!(
+            "DELETE FROM agent_profile WHERE name = '{SCOPE_PROFILE}'"
+        )) {
+            eprintln!("capability_composition: could not delete profile {SCOPE_PROFILE}: {e:#}");
+        }
+    }
+}
+
+/// A turn whose model starts a subagent run of `SCOPE_PROFILE` (selecting `tools`); the run calls
+/// `summarise_via_echo`, which calls `echo` through `/mcp` inside the run's delegation. Returns the
+/// turn (its text carries the run's report) and the echo watch snapshotted before it.
+fn scoped_run_turn(
+    admin: &Admin,
+    tag: &str,
+    tools: &[&str],
+) -> Result<(Turn, EchoWatch, ScopeProfileGuard)> {
+    echo_ready()?;
+    let guard = ScopeProfileGuard;
+    let file = write_file(
+        &format!("scope-profile-{tag}"),
+        &json!({
+            "description": "e2e run-scope profile",
+            "system_prompt": "Complete the task you are given, then reply with a concise report.",
+            "tools": tools,
+            "modes": "both",
+        })
+        .to_string(),
+    );
+    let stored = admin.cli(&["agent-profile", "put", SCOPE_PROFILE, "--file", file.to_str().unwrap()])?;
+    let stored: Value = serde_json::from_str(&stored).context("agent-profile put output")?;
+    ensure!(stored["name"] == SCOPE_PROFILE, "stored profile: {stored}");
+    let watch = EchoWatch::start(None)?;
+    let task = format!(r#"CALL_TOOL:{OUTER_TOOL}:{}"#, json!({"text": "relay me"}));
+    let grants = [
+        "capability:summarise",
+        "capability:echo",
+        "llm:messages",
+        "tool:kubeclaw/run_agent",
+        &format!("agent:{SCOPE_PROFILE}"),
+    ];
+    let turn = drive_turn_with(
+        tag,
+        &grants,
+        &[("summarise", SUMMARISE_ENDPOINT, &[]), ("echo", ECHO_ENDPOINT, &[])],
+        &["--capability-uses", USES_ECHO],
+        &format!(
+            "CALL_TOOL:kubeclaw/run_agent:{}",
+            json!({"profile": SCOPE_PROFILE, "task": task})
+        ),
+    )?;
+    Ok((turn, watch, guard))
+}
+
+/// Fails loudly unless the coordinator enforces the run scope (the env var unset or `enforce`): a leaked `audit` (a failed restore of
+/// an earlier test) would make the refusal tests fail confusingly and the success tests pass vacuously.
+fn require_enforce_run_scope() -> Result<()> {
+    let live = live_coordinator_env(RUN_SCOPE_ENV)?;
+    anyhow::ensure!(
+        live.is_empty() || live == "enforce",
+        "{RUN_SCOPE_ENV}={live:?} on the coordinator: restore it (unset or enforce) before running the scope tests"
+    );
+    Ok(())
+}
+
+/// The run's profile selects the outer capability's tool only: the nested `echo` call is refused
+/// 403 `outside_run_scope` (audited, deny), the callee is never dialled, and the report shows it.
+/// Control: the same run with the nested capability selected is dialled (next test).
+#[test]
+fn narrowed_run_cannot_reach_a_nested_tool_outside_its_tools() -> Result<()> {
+    require_enforce_run_scope()?;
+    let admin = Admin::start("scope-n")?;
+    let (turn, watch, _g) = scoped_run_turn(&admin, "scope-narrow", &[OUTER_TOOL])?;
+    assert!(
+        turn.text.contains("403") && turn.text.contains("outside_run_scope"),
+        "the run's report must show the refusal: {:?}",
+        turn.text
+    );
+    assert!(!turn.text.contains("verified principal"), "{:?}", turn.text);
+    assert_eq!(
+        audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?,
+        1,
+        "exactly one outside_run_scope audit row"
+    );
+    assert!(audit_rows(&turn, "capability:echo", "deny", "capability:summarise")? >= 1);
+    assert_eq!(watch.delta(&turn.principal)?, 0, "echo must not be dialled");
+    Ok(())
+}
+
+/// Same run, but the profile also selects the nested capability's tools: the call goes through.
+#[test]
+fn the_same_run_succeeds_when_the_profile_selects_the_nested_capability() -> Result<()> {
+    require_enforce_run_scope()?;
+    let admin = Admin::start("scope-w")?;
+    let (turn, watch, _g) =
+        scoped_run_turn(&admin, "scope-wide", &[OUTER_TOOL, "echo__*"])?;
+    assert!(
+        turn.text.contains("relay me")
+            && turn.text.contains(&format!("verified principal: {}", turn.principal)),
+        "{:?}",
+        turn.text
+    );
+    assert!(!turn.text.contains("outside_run_scope"), "{:?}", turn.text);
+    assert_eq!(audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?, 0);
+    assert!(watch.delta(&turn.principal)? >= 1, "echo handled the nested call");
+    // A `*` profile is not narrowed either.
+    let (star, star_watch, _g2) = scoped_run_turn(&admin, "scope-star", &["*"])?;
+    assert!(star.text.contains("relay me"), "{:?}", star.text);
+    assert!(star_watch.delta(&star.principal)? >= 1);
+    Ok(())
+}
+
+fn live_coordinator_env(name: &str) -> Result<String> {
+    kubectl(&[
+        "-n", NAMESPACE, "get", "deployment/coordinator", "-o",
+        &format!("jsonpath={{.spec.template.spec.containers[0].env[?(@.name==\"{name}\")].value}}"),
+    ])
+    .map(|s| s.trim().to_string())
+}
+
+/// Sets (`Some`) or removes (`None`) a coordinator env var and rolls the Deployment, only when it differs.
+fn set_coordinator_env(name: &str, value: Option<&str>) -> Result<()> {
+    let live = live_coordinator_env(name)?;
+    let arg = match value {
+        Some(v) if live != v => format!("{name}={v}"),
+        None if !live.is_empty() => format!("{name}-"),
+        _ => return Ok(()),
+    };
+    kubectl(&["-n", NAMESPACE, "set", "env", "deployment/coordinator", &arg])
+        .context("kubectl set env on the coordinator")?;
+    restart_deployment_and_wait_stable("coordinator", "app=coordinator")
+}
+
+/// Restores the coordinator's run-scope env as it was, pass or fail.
+struct RestoreRunScopeEnv {
+    prior: String,
+}
+
+impl Drop for RestoreRunScopeEnv {
+    fn drop(&mut self) {
+        let prior = (!self.prior.is_empty()).then_some(self.prior.as_str());
+        if let Err(e) = set_coordinator_env(RUN_SCOPE_ENV, prior) {
+            eprintln!("capability_composition: FAILED to restore {RUN_SCOPE_ENV}={:?}: {e:#}", self.prior);
+        }
+    }
+}
+
+/// `KUBECLAW_GATEWAY_RUN_SCOPE=audit`: the narrowed run's nested call goes through (echo dialled),
+/// with exactly one allow row `outside_run_scope_audit` and no refusal row.
+#[test]
+fn audit_mode_lets_the_nested_call_through() -> Result<()> {
+    let _ = ring();
+    require_enforce_run_scope()?;
+    let _restore = RestoreRunScopeEnv { prior: live_coordinator_env(RUN_SCOPE_ENV)? };
+    set_coordinator_env(RUN_SCOPE_ENV, Some("audit"))?;
+    let admin = Admin::start("scope-a")?;
+    let (turn, watch, _g) = scoped_run_turn(&admin, "scope-audit", &[OUTER_TOOL])?;
+    assert!(
+        turn.text.contains("relay me") && !turn.text.contains("outside_run_scope"),
+        "audit mode lets the call through: {:?}",
+        turn.text
+    );
+    assert!(watch.delta(&turn.principal)? >= 1, "echo handled the nested call");
+    assert_eq!(
+        audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope_audit")?,
+        1
+    );
+    assert_eq!(audit_reason_rows(turn.audit_after_id, &turn.principal, "outside_run_scope")?, 0);
+    let verdict = psql_scalar(&format!(
+        "SELECT verdict FROM authz_audit WHERE id > {} AND principal = '{}' AND reason = 'outside_run_scope_audit'",
+        turn.audit_after_id, turn.principal
+    ))?;
+    assert_eq!(verdict, "allow");
+    Ok(())
+}
+
+// ---------- C4: gateway permit pools ----------
+
+const PER_CALLER_MCP_ENV: &str = "KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_MCP";
+
+/// Restores the coordinator's per-caller `mcp` cap as it was, pass or fail.
+struct RestorePerCallerMcpCap {
+    prior: String,
+}
+
+impl Drop for RestorePerCallerMcpCap {
+    fn drop(&mut self) {
+        let prior = (!self.prior.is_empty()).then_some(self.prior.as_str());
+        if let Err(e) = set_coordinator_env(PER_CALLER_MCP_ENV, prior) {
+            eprintln!("capability_composition: FAILED to restore {PER_CALLER_MCP_ENV}={:?}: {e:#}", self.prior);
+        }
+    }
+}
+
+/// Choice: the cap is set to 1 on the coordinator for the duration of this test only (the same
+/// flip-and-restore as the run-scope audit test; the rest of the suite never runs concurrently
+/// with it, `--test-threads=1`). One `via` (`capability:summarise`) holds its single `mcp`
+/// permit with a long `echo__sleep`; a second `/mcp` call by the same `via` is refused 429
+/// `concurrency_cap` and echo is not dialled for it. A different `via` is not
+/// refused for the cap, and the same `via` still gets an LLM answer (separate pool). Once the
+/// slow call ends the `via` is admitted again.
+#[test]
+fn per_caller_cap_returns_429_and_another_caller_still_succeeds() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let live = live_coordinator_env(PER_CALLER_MCP_ENV)?;
+    ensure!(
+        live.is_empty() || live == "8",
+        "{PER_CALLER_MCP_ENV}={live:?} on the coordinator: restore it (unset or 8) before running this test"
+    );
+    let _restore = RestorePerCallerMcpCap { prior: live };
+    set_coordinator_env(PER_CALLER_MCP_ENV, Some("1"))?;
+    let admin = Admin::start("mcp-cap")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    admin.prepare_echo_service()?;
+    let _ = admin.service_token("mint", "mcp-cap")?;
+    let svc = principal_uuid("svc:summarise")?;
+    let epoch: i32 = psql_scalar("SELECT token_epoch FROM \"user\" WHERE username = 'svc:summarise'")?.parse()?;
+    let token_via = |via: &str| -> Result<String> {
+        ring().mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                sub: svc.clone(),
+                via: via.into(),
+                mode: kubeclaw_broker::DelegationMode::Service,
+                turn_id: None,
+                channel_instance: None,
+                conversation_ref: None,
+                depth: 1,
+                epoch: Some(epoch),
+                task_id: None,
+                agent_run: None,
+                guard_hops: None,
+            },
+            Duration::from_secs(300),
+        )
+    };
+    let token = token_via("capability:summarise")?;
+    let sleep_call = |t: String, ms: u64| {
+        std::thread::spawn(move || {
+            mcp_post(&t, "tools/call", json!({"name": "echo__sleep", "arguments": {"ms": ms}}))
+        })
+    };
+    let slow = sleep_call(token.clone(), 8000);
+    // Wait (bounded) until the first call holds its /mcp permit.
+    let mcp_gauge = r#"kubeclaw_gateway_in_flight{pool="mcp"}"#;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline
+        && metric_sample(&scrape_coordinator_metrics()?, mcp_gauge).unwrap_or(0.0) < 1.0
+    {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // Second call by the same via while the first holds the only permit.
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!("http://127.0.0.1:{}/kubeclaw-gateway/mcp", pf.local_port))
+        .header("x-kubeclaw-delegation", &token)
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo__echo","arguments":{"text":"over the cap"}}}))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("second /mcp call")?;
+    let status = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body: Value = resp.json().unwrap_or(Value::Null);
+    assert_eq!(status, 429, "the via's second concurrent call is refused: {body}");
+    assert!(body.to_string().contains("concurrency_cap"), "{body}");
+    assert_eq!(retry_after.as_deref(), Some("1"), "the cap's 429 carries Retry-After: 1");
+
+    // Another via is not refused for the cap (it is refused for authorisation: it declares no uses).
+    let (s_other, v_other) = mcp_post(
+        &token_via("capability:echo")?,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "other caller"}}),
+    )?;
+    assert_ne!(s_other, 429, "a different via has its own sub-cap: {v_other}");
+
+    // The same via still gets an LLM answer: llm is a separate pool.
+    let (s_llm, v_llm) = gateway_post(&token)?;
+    assert_eq!(s_llm, 200, "llm pool unaffected by the mcp sub-cap: {v_llm}");
+
+    // The slow call finishes, then the via is admitted again.
+    let (s_slow, v_slow) = slow.join().map_err(|_| anyhow::anyhow!("slow call thread panicked"))??;
+    assert_eq!(s_slow, 200, "{v_slow}");
+    let (s_again, v_again) = mcp_post(
+        &token,
+        "tools/call",
+        json!({"name": "echo__echo", "arguments": {"text": "after release"}}),
+    )?;
+    assert_eq!(s_again, 200, "the permit was released: {v_again}");
+    Ok(())
+}
+
+// ---------- C8: service-mode gateway /mcp tools/call runs on_tool_call guards ----------
+
+const CALL_HOOK: &str = "kubeclaw.on_tool_call";
+
+impl Admin {
+    /// Registers `echo` declaring `hooks` with `hook_config` (a PUT is a full replace).
+    fn put_echo(&self, hooks: Value, hook_config: Value) -> Result<()> {
+        let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let echo = write_file(
+            "echo-manifest-c8",
+            &json!({
+                "name": "echo", "image": format!("ghcr.io/kubeclaw/echo@sha256:{dig}"),
+                "endpoint": ECHO_ENDPOINT, "credentials": [], "hooks": hooks, "hook_config": hook_config
+            })
+            .to_string(),
+        );
+        self.cli(&["registry", "put", "capability", "--file", echo.to_str().unwrap()])
+            .map(|_| ())
+    }
+}
+
+/// On drop, puts `echo` back to what `prepare_echo_service` registers (no tool-call hook, no hook_config).
+struct RestoreEchoHooks<'a>(&'a Admin);
+
+impl Drop for RestoreEchoHooks<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.put_echo(json!(["kubeclaw/on_turn_pre"]), json!({})) {
+            eprintln!("RestoreEchoHooks: restoring echo's manifest failed: {e:#}");
+        }
+    }
+}
+
+/// On drop, disables `svc:echo` (a test that minted its token must not leave a live service principal for the next suite).
+struct DisableSvcEcho<'a>(&'a Admin);
+
+impl Drop for DisableSvcEcho<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.cli_raw(&["user", "disable", "svc:echo"]) {
+            eprintln!("DisableSvcEcho: disabling svc:echo failed: {e:#}");
+        }
+    }
+}
+
+/// C8: echo declares an `all`-scope `on_tool_call` guard. A service-token call (`svc:summarise`) to `echo__echo` is judged: the
+/// deny-by-argument text is refused (isError `tool call refused by echo`, a `guard:echo` `call_denied` audit row; the refusal text and
+/// the single deny row are asserted, not echo's tool being undialled); a plain text passes and echo's tool runs (control).
+#[test]
+fn a_service_token_call_is_denied_by_an_all_guard() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-svc-guard")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    let (token, _svc, _hw) = echo_service_token(&admin, "mcp-svc-guard")?;
+    let _restore_echo = RestoreEchoHooks(&admin);
+    admin.put_echo(
+        json!([CALL_HOOK]),
+        json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
+    )?;
+    let call = |text: &str| {
+        mcp_post(
+            &token,
+            "tools/call",
+            json!({"name": "echo__echo", "arguments": {"text": text}}),
+        )
+    };
+    let guard_rows = |hw: i64, reason: &str| -> Result<i64> {
+        Ok(psql_scalar(&format!(
+            "SELECT count(*) FROM authz_audit WHERE id > {hw} AND resource = 'guard:echo' AND reason = '{reason}'"
+        ))?
+        .parse()?)
+    };
+
+    // The manifest write reaches every replica within seconds: poll until the guard denies.
+    let (v, hw) = {
+        let mut last = Value::Null;
+        let mut found = None;
+        for _ in 0..30 {
+            let hw = audit_high_water()?;
+            let (s, v) = call("guard-call-deny")?;
+            assert_eq!(s, 200, "{v}");
+            if v["result"]["isError"] == true {
+                found = Some((v, hw));
+                break;
+            }
+            last = v;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        found.unwrap_or_else(|| panic!("the all guard never denied the service call: {last}"))
+    };
+    assert!(
+        result_text(&v).starts_with("tool call refused by echo"),
+        "the guard's refusal reaches the calling capability: {v}"
+    );
+    assert_eq!(guard_rows(hw, "call_denied")?, 1, "one guard deny row: {v}");
+
+    // control: a plain call is judged (guard dialled) and allowed, so echo's own tool runs.
+    let (s, v) = call("plain service words")?;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["isError"], false, "a passing call goes through: {v}");
+    assert!(
+        result_text(&v).contains("plain service words (verified principal"),
+        "echo ran: {v}"
+    );
+    Ok(())
+}
+
+/// C8: a capability that declares an `on_tool_call` hook (echo) calling `/mcp` with its OWN service token is refused 403
+/// `guard_hops_required`; the same call by `svc:summarise` (no hook) is not.
+#[test]
+fn a_guard_own_token_call_is_refused_guard_hops_required() -> Result<()> {
+    summarise_ready()?;
+    echo_ready()?;
+    let admin = Admin::start("mcp-hops-req")?;
+    let _restore_summarise = RestoreSummarise(&admin);
+    let (control_token, _svc, _hw) = echo_service_token(&admin, "mcp-hops-ctl")?;
+    let _restore_echo = RestoreEchoHooks(&admin);
+    admin.put_echo(
+        json!([CALL_HOOK]),
+        json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
+    )?;
+    let _disable_echo = DisableSvcEcho(&admin);
+    let own = admin.service_token_for("echo", "mint", "mcp-hops-req")?;
+    let body = json!({"name": "echo__echo", "arguments": {"text": "x"}});
+
+    let (s, v) = {
+        let mut out = (0, Value::Null);
+        for _ in 0..30 {
+            out = mcp_post(&own, "tools/call", body.clone())?;
+            if out.0 == 403 {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        out
+    };
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "permission_error", "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        "guard_hops_required: a capability that declares an on_tool_call hook must call through the delegation it was handed, not its own token",
+        "{v}"
+    );
+
+    // control: the caller without the hook is not refused for hops (it may be guarded, but the call reaches the guard phase).
+    let (s, v) = mcp_post(&control_token, "tools/call", json!({"name": "echo__echo", "arguments": {"text": "plain"}}))?;
+    assert_eq!(s, 200, "a caller without the hook is not refused guard_hops_required: {v}");
     Ok(())
 }

@@ -65,6 +65,7 @@ pub fn turn_deps(pool: &PgPool, llm: Arc<dyn LlmProvider>, outbound: Arc<dyn Out
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),
@@ -846,7 +847,7 @@ async fn a_first_message_denied_by_an_on_turn_pre_guard_still_records_the_conver
     let guard = FakeCapability::new(vec![], HashMap::new()).with_endpoint_answer(
         "http://ga.test/mcp",
         "kubeclaw.on_turn_pre",
-        kubeclaw_coordinator::CallResult { content: serde_json::json!([]), is_error: false },
+        kubeclaw_coordinator::CallResult { content: serde_json::json!([]), is_error: false, structured_content: None },
         Some(serde_json::json!({"kubeclaw/verdict": "deny", "kubeclaw/user_message": "no"})),
     );
     let llm = Arc::new(FakeLlm::scripted(replies(1)));

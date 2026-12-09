@@ -211,6 +211,7 @@ fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> 
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1362,7 +1363,7 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
             "kubeclaw/on_turn_pre".to_string(),
             CallResult {
                 content: serde_json::json!([{"type": "text", "text": "H".repeat(200_000)}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let capabilities = Arc::new(FakeCapability::new(vec![], results));
@@ -1407,7 +1408,7 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
             "kubeclaw/on_turn_pre".to_string(),
             CallResult {
                 content: serde_json::json!([{"type": "text", "text": "H".repeat(1_000)}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let capabilities = Arc::new(FakeCapability::new(vec![], results));
@@ -1464,7 +1465,7 @@ async fn a_prompt_that_cannot_be_reduced_fails_without_calling_the_llm() {
             "kubeclaw/on_turn_pre".to_string(),
             CallResult {
                 content: serde_json::json!([{"type": "text", "text": "H".repeat(200_000)}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let capabilities = Arc::new(FakeCapability::new(vec![], results));

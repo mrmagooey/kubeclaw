@@ -222,6 +222,7 @@ fn test_deps_with_window(
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -533,7 +534,7 @@ async fn on_attachment_capability_output_is_spliced_and_a_failure_produces_a_tur
         "kubeclaw/on_attachment".to_string(),
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "injected context"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let working: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
@@ -703,7 +704,7 @@ async fn audio_with_no_on_attachment_hook_registered_produces_a_turn_error() {
         "kubeclaw/on_attachment".to_string(),
         CallResult {
             content: serde_json::json!([{"type": "text", "text": "transcript: hello"}]),
-            is_error: false,
+            is_error: false, structured_content: None,
         },
     );
     let working: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
@@ -767,7 +768,7 @@ async fn audio_handled_by_a_hook_that_returns_no_text_fails_the_turn() {
             "kubeclaw/on_attachment".to_string(),
             CallResult {
                 content,
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let caps: Arc<dyn kubeclaw_coordinator::CapabilityClient> =
@@ -928,6 +929,7 @@ fn workspace_test_deps(
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -2068,7 +2070,7 @@ async fn run_doc_turn_with(o: DocOpts<'_>) -> DocTurn {
             "kubeclaw/on_attachment",
             CallResult {
                 content,
-                is_error: false,
+                is_error: false, structured_content: None,
             },
             None,
         );

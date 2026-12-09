@@ -56,6 +56,7 @@ fn mint(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: id.to_string(),
                 via: format!("capability:{capability}"),
                 mode: DelegationMode::Service,

@@ -32,6 +32,7 @@ fn view(r: &ToolOutputRule) -> Value {
         "label": r.label,
         "rich": r.rich,
         "enabled": r.enabled,
+        "apply_to_nested": r.apply_to_nested,
         "created_at": timefmt::rfc3339(r.created_at),
         "updated_at": timefmt::rfc3339(r.updated_at),
     })
@@ -190,6 +191,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ("label", string()),
             ("rich", enum_of(&["keep", "drop"])),
             ("enabled", boolean()),
+            ("apply_to_nested", boolean()),
         ],
     );
     vec![

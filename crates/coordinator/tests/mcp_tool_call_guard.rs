@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::activity::{ActivityConfig, ActivityHub, ActivityTurn, EntryInfo, EntryKind};
+use kubeclaw_coordinator::output_rules::OutputRules;
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::LiveTurns;
 use kubeclaw_coordinator::{CallResult, FakeCapability, McpTool};
@@ -26,21 +28,21 @@ fn ep(name: &str) -> String {
     format!("http://{name}:8080/mcp")
 }
 fn text(t: &str) -> CallResult {
-    CallResult { content: json!([{"type": "text", "text": t}]), is_error: false }
+    CallResult { content: json!([{"type": "text", "text": t}]), is_error: false, structured_content: None }
 }
 /// The callee: tool `echo` answers `echoed`.
 fn base() -> FakeCapability {
     FakeCapability::new(
-        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
         HashMap::from([("echo".to_string(), text("echoed"))]),
     )
 }
 /// `guard` answers its `on_tool_call` with `meta` (None = pass).
 fn answer(cap: FakeCapability, guard: &str, meta: Option<Value>) -> FakeCapability {
-    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false }, meta)
+    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, meta)
 }
 fn failing(cap: FakeCapability, guard: &str) -> FakeCapability {
-    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: true }, None)
+    cap.with_endpoint_answer(&ep(guard), CALL, CallResult { content: json!([]), is_error: true, structured_content: None }, None)
 }
 fn deny() -> Option<Value> {
     Some(json!({"kubeclaw/verdict": "deny"}))
@@ -69,13 +71,21 @@ struct W {
     pool: PgPool,
     ring: KeyRing,
     fake: Arc<FakeCapability>,
+    hub: Arc<ActivityHub>,
+    rules: Arc<OutputRules>,
+    /// Keeps the activity entry of turn `t1` open.
+    _entry: ActivityTurn,
     user: Uuid,
     turn_token: String,
     service_token: String,
     _g: kubeclaw_test_support::Guard,
 }
 
-async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing) -> (std::net::SocketAddr, Arc<LiveTurns>) {
+async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>) -> (std::net::SocketAddr, Arc<LiveTurns>, Arc<OutputRules>) {
+    start_gateway_with(pool, fake, ring, hub, deadline, true).await
+}
+
+async fn start_gateway_with(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing, hub: Arc<ActivityHub>, deadline: Option<Duration>, service_guards: bool) -> (std::net::SocketAddr, Arc<LiveTurns>, Arc<OutputRules>) {
     let live = Arc::new(LiveTurns::default());
     let state = GatewayState::try_new(
         pool.clone(),
@@ -86,18 +96,27 @@ async fn start_gateway(pool: &PgPool, fake: Arc<FakeCapability>, ring: &KeyRing)
         "http://127.0.0.1:1",
     )
     .unwrap()
-    .with_capabilities(fake);
+    .with_capabilities(fake)
+    .with_service_guards(service_guards);
+    let state = match deadline {
+        Some(d) => state.with_mcp_deadline(d),
+        None => state,
+    };
+    state.set_activity(hub);
+    let rules = OutputRules::empty();
+    state.set_output_rules(rules.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (addr, live)
+    (addr, live, rules)
 }
 
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     match mode {
         DelegationMode::Service => DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -110,6 +129,7 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
         },
         _ => DelegationClaims {
             agent_run: None,
+            guard_hops: None,
             sub: sub.to_string(),
             via: "capability:summarise".into(),
             mode,
@@ -124,6 +144,15 @@ fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
 }
 
 async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) -> W {
+    world_with_deadline(None, guards, fake, grant_callee).await
+}
+
+async fn world_with_deadline(deadline: Option<Duration>, guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) -> W {
+    world_opts(deadline, true, guards, fake, grant_callee).await
+}
+
+/// `service_guards` is the gateway's `KUBECLAW_GATEWAY_SERVICE_GUARDS` switch.
+async fn world_opts(deadline: Option<Duration>, service_guards: bool, guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     common::insert_channel(&pool, CHAN).await;
     let user = common::insert_user(&pool, "u").await.0;
@@ -166,12 +195,30 @@ async fn world(guards: &[GuardDef], fake: FakeCapability, grant_callee: bool) ->
     common::grant_role(&pool, "user", &svc.to_string(), "invoke", "capability:echo").await;
     let fake = Arc::new(fake);
     let ring = KeyRing::generate("k1");
-    let (addr, live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let hub = ActivityHub::new(ActivityConfig::default());
+    let entry = hub.open(EntryInfo {
+        turn_id: "t1".into(),
+        kind: EntryKind::Inbound,
+        parent_turn_id: None,
+        run: None,
+        owner: PrincipalId(user),
+        owner_name: None,
+        owner_integration: false,
+        conversation_id: Uuid::new_v4(),
+        channel_instance: CHAN.into(),
+        conversation_ref: "conv".into(),
+        conversation_kind: kubeclaw_coordinator::activity::ConversationKind::Direct,
+        model: "m".into(),
+        context_window_tokens: 1000,
+        detail_allowed: true,
+        members_allowed: false,
+    });
+    let (addr, live, rules) = start_gateway_with(&pool, fake.clone(), &ring, hub.clone(), deadline, service_guards).await;
     std::mem::forget(live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap()); // the turn is live for the whole test
     let mint = |c: &DelegationClaims| ring.mint_delegation(c, Duration::from_secs(120)).unwrap();
     let turn_token = mint(&claims(user, DelegationMode::Turn));
     let service_token = mint(&claims(svc, DelegationMode::Service));
-    W { addr, pool, ring, fake, user, turn_token, service_token, _g: g }
+    W { addr, pool, ring, fake, hub, rules, _entry: entry, user, turn_token, service_token, _g: g }
 }
 
 async fn call(w: &W, token: &str, name: &str, args: Value) -> (u16, Value) {
@@ -235,6 +282,30 @@ async fn an_mcp_call_under_a_turn_delegation_is_denied_by_an_on_tool_call_guard(
     assert_eq!((hook_ctx.turn_id.as_deref(), hook_ctx.tool_use_id.as_deref()), (Some("t1"), None), "no kubeclaw/tool_use_id on /mcp");
 }
 
+/// N1 step 14: a guard refusal is counted as `guard_refused`, and a guard that asks as `approval_required`.
+#[tokio::test]
+async fn a_guard_refusal_and_a_guard_ask_are_counted_in_the_tool_call_metric() {
+    let series = |o: &str| format!(r#"kubeclaw_gateway_tool_calls_total{{capability="echo",outcome="{o}"}}"#);
+    let value = |s: &str| {
+        kubeclaw_coordinator::metrics::render_all()
+            .lines()
+            .find_map(|l| l.strip_prefix(s).and_then(|r| r.trim().parse::<f64>().ok()))
+            .unwrap_or(0.0)
+    };
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    let g0 = value(&series("guard_refused"));
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    // `>=`: the series is the callee `echo`'s and other tests of this binary refuse calls to it concurrently; "exactly once" is pinned
+    // with a capability name of its own in gateway_pipeline.rs (`mcp_metrics_count_a_quota_refusal_and_a_gated_tool_exactly_once`).
+    assert!(value(&series("guard_refused")) - g0 >= 1.0);
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
+    let a0 = value(&series("approval_required"));
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    assert!(value(&series("approval_required")) - a0 >= 1.0);
+}
+
 #[tokio::test]
 async fn a_passing_mcp_guard_leaves_the_call_unchanged_and_writes_nothing() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
@@ -282,16 +353,210 @@ async fn an_mcp_guard_failure_follows_on_error_and_a_non_object_rewrite_is_a_fai
 }
 
 #[tokio::test]
-async fn a_service_mode_mcp_call_is_not_guarded() {
+async fn a_service_mode_mcp_call_is_guarded_by_an_all_guard() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
     let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "tool call refused by ga");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0), "a capability acting as itself is judged; the callee was never dialled");
+    assert_eq!(guard_rows(&w).await, vec![row("guard:ga", "deny", "call_denied", "service:summarise", "gateway:capability:summarise")]);
+    let sent = hook_args(&w, "ga");
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0]["turn_kind"].as_str(), sent[0]["capability"].as_str()), (Some("gateway"), Some("echo")));
+    kubeclaw_proto::validate(SchemaKind::HookOnToolCallArgs, &sent[0]).expect("the payload is pinned to the schema");
+    let ctxs = w.fake.contexts();
+    let (_, hook_ctx) = ctxs.iter().find(|(t, _)| t == CALL).expect("the guard call");
+    assert_eq!(hook_ctx.turn_id, None, "a service call has no turn");
+    // positive control: a passing guard lets the same call through
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
     assert!(!is_error(&v), "{v}");
-    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (0, 1), "a capability acting as itself is the documented hole");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 1));
+}
+
+async fn svc_id(w: &W) -> Uuid {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'svc:summarise'"#).fetch_one(&w.pool).await.unwrap()
+}
+
+type AuditRow = (String, String, String, Option<String>, Option<String>);
+
+#[tokio::test]
+async fn a_granted_guard_judges_a_service_call_only_with_a_binding() {
+    let w = world(&[gd("gb", json!({}), false)], answer(base(), "gb", deny()), true).await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((guard_dials(&w, "gb"), callee_dials(&w)), (0, 1), "no binding for svc:summarise: the granted guard is not dialled and the call proceeds");
+    // positive control: bind the service principal to the guard and the same call is judged and refused
+    common::grant_role(&w.pool, "user", &svc_id(&w).await.to_string(), "invoke", "capability:gb").await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(v["result"]["content"][0]["text"], "tool call refused by gb");
+    assert_eq!((guard_dials(&w, "gb"), callee_dials(&w)), (1, 1), "dialled exactly once now, the callee not again");
+}
+
+#[tokio::test]
+async fn a_granted_guard_without_uses_is_dialled_without_a_delegation_for_a_service_call() {
+    let w = world(&[gd("gb", json!({}), false)], answer(base(), "gb", None), true).await;
+    common::grant_role(&w.pool, "user", &svc_id(&w).await.to_string(), "invoke", "capability:gb").await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    let got: Vec<Option<String>> = w.fake.calls_with_delegation().into_iter().filter(|((e, _, t), _)| e == &ep("gb") && t == CALL).map(|(_, d)| d).collect();
+    assert_eq!(got, vec![None], "dialled once, with no delegation (its manifest declares no uses)");
+    assert_eq!(callee_dials(&w), 1);
+}
+
+#[tokio::test]
+async fn a_service_mode_ask_is_refused_and_audited_as_service() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
+    let (status, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], ASK_REFUSAL);
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0));
+    assert_eq!(guard_rows(&w).await, vec![row("guard:ga", "allow", "call_asked", "service:summarise", "gateway:capability:summarise")]);
+    let rows: Vec<AuditRow> =
+        sqlx::query_as("SELECT resource, verdict, reason, turn_id, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![row("approval:echo__echo", "deny", "workload_call", "service:summarise", "capability:summarise")]);
+}
+
+#[tokio::test]
+async fn a_service_mode_rewrite_is_schema_checked_and_dialled() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(strict_callee(), "ga", rewrite(json!({"text": "y"}))), true).await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(callee_args(&w), vec![json!({"text": "y"})], "the callee received the rewritten arguments");
+    assert_eq!(v["result"]["content"][0]["text"], "arguments were modified by guard ga");
+    assert_eq!(guard_rows(&w).await, vec![row("guard:ga", "allow", "call_rewritten", "service:summarise", "gateway:capability:summarise")]);
+    // an invalid rewrite is refused by the schema re-check and never dialled
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(strict_callee(), "ga", rewrite(json!({"text": 5}))), true).await;
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(is_error(&v), "{v}");
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().starts_with("arguments for tool echo__echo do not match its input schema: "), "{v}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0));
+}
+
+#[tokio::test]
+async fn service_guards_off_restores_the_skip() {
+    // `summarise` declares the hook itself: with the switch on its own service token would be refused `guard_hops_required`.
+    let guards = [gd("ga", json!({"scope": "all"}), false), gd("summarise", json!({"scope": "all"}), false)];
+    let w = world_opts(None, false, &guards, answer(base(), "ga", deny()), true).await;
+    let (status, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (0, 1), "off: not guarded and no guard_hops_required");
     assert!(guard_rows(&w).await.is_empty());
-    // positive control: the same guard refuses the same call under a user-mode delegation
+    // positive control: a user-mode call is still guarded with the switch off
     let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(is_error(&v), "{v}");
-    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 1));
+    assert_eq!(guard_dials(&w, "ga"), 1);
+}
+
+#[tokio::test]
+async fn an_identity_claims_guard_gets_a_service_identity_token() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
+    sqlx::query("UPDATE capability_manifest SET identity_claims = '{\"username\": true}'::jsonb WHERE name = 'ga'").execute(&w.pool).await.unwrap();
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    let token = w.fake.calls().into_iter().find(|(e, _, t)| e == &ep("ga") && t == CALL).expect("ga was dialled").1;
+    let id = w.ring.verifying_only().verify_identity(&token, "ga").expect("the identity token verifies");
+    assert_eq!((id.channel_instance.as_str(), id.channel_verified), ("", None), "a service identity: no channel");
+    assert_eq!(id.username.as_deref(), Some("svc:summarise"), "the guarded principal is the service principal");
+}
+
+/// Two `all` guards that each call `/mcp` through their handed delegations: hops 1 and 2 are judged, hop 3 is refused.
+#[tokio::test]
+async fn two_all_guards_calling_through_their_delegations_stop_at_the_hop_limit() {
+    let uses = json!({"capabilities": ["echo"]});
+    let fake = answer(answer(base(), "ga", None), "gb", None);
+    let w = world(&[GuardDef { uses: uses.clone(), ..gd("ga", json!({"scope": "all"}), false) }, GuardDef { uses, ..gd("gb", json!({"scope": "all"}), false) }], fake, true).await;
+    for g in ["ga", "gb"] {
+        let id = common::seed_service_principal(&w.pool, g).await;
+        common::grant_role(&w.pool, "user", &id.0.to_string(), "invoke", "capability:echo").await;
+    }
+    let deleg = |w: &W, who: &str| -> String {
+        w.fake.calls_with_delegation().into_iter().rev().find(|((e, _, t), _)| e == &ep(who) && t == CALL).and_then(|(_, d)| d).unwrap_or_else(|| panic!("{who} got no delegation"))
+    };
+    // the summarise service call (no hops) is judged by both; each is handed hops 1
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((hook_delegation(&w, "ga").guard_hops, hook_delegation(&w, "gb").guard_hops), (Some(1), Some(1)));
+    // ga calls /mcp through its hop-1 delegation: judged by gb only (ga skips itself), which is handed hops 2
+    let (before_a, before_b) = (guard_dials(&w, "ga"), guard_dials(&w, "gb"));
+    let (_, v) = call(&w, &deleg(&w, "ga"), "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((guard_dials(&w, "ga") - before_a, guard_dials(&w, "gb") - before_b), (0, 1));
+    assert_eq!(hook_delegation(&w, "gb").guard_hops, Some(2));
+    // gb calls through its hop-2 delegation: judged by ga, which is handed hops 3
+    let (_, v) = call(&w, &deleg(&w, "gb"), "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(hook_delegation(&w, "ga").guard_hops, Some(3));
+    // ga calls through its hop-3 delegation: refused before any guard runs
+    let (dials, callee) = (guard_dials(&w, "ga") + guard_dials(&w, "gb"), callee_dials(&w));
+    let (status, v) = call(&w, &deleg(&w, "ga"), "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], "guard_chain_too_deep: the guard call chain is too deep");
+    assert_eq!((guard_dials(&w, "ga") + guard_dials(&w, "gb"), callee_dials(&w)), (dials, callee), "no guard ran and nothing was dialled");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'guard_chain_too_deep' AND verdict = 'deny'").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[tokio::test]
+async fn a_guard_calling_with_its_own_service_token_is_refused_guard_hops_required() {
+    let uses = json!({"capabilities": ["echo"]});
+    let w = world(&[GuardDef { uses, ..gd("ga", json!({"scope": "all"}), false) }], answer(base(), "ga", None), true).await;
+    let ga = common::seed_service_principal(&w.pool, "ga").await;
+    common::grant_role(&w.pool, "user", &ga.0.to_string(), "invoke", "capability:echo").await;
+    let mut c = claims(ga.0, DelegationMode::Service);
+    c.via = "capability:ga".into();
+    let own = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let (status, v) = call(&w, &own, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 403, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (0, 0), "refused before any guard and before the dial");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'guard_hops_required' AND verdict = 'deny'").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(rows, 1, "audited");
+    // twins: the same token with the claim passes the gate, and a caller that declares no guard needs none
+    c.guard_hops = Some(1);
+    let handed = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let (status, v) = call(&w, &handed, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(!is_error(&v), "{v}");
+    let (_, v) = call(&w, &w.service_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+}
+
+#[tokio::test]
+async fn a_service_call_whose_via_is_not_a_capability_is_refused_not_audited_as_empty() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
+    let mut c = claims(svc_id(&w).await, DelegationMode::Service);
+    c.via = "tool:scan".into();
+    common::insert_tool(&w.pool, "scan").await;
+    sqlx::query("UPDATE tool_manifest SET uses = $1 WHERE name = 'scan'").bind(json!({"capabilities": ["echo"]})).execute(&w.pool).await.unwrap();
+    let token = w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap();
+    let (status, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 401, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("invalid_token: "), "{v}");
+    assert_eq!(guard_dials(&w, "ga"), 0);
+    let empty: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE turn_id = ''").fetch_one(&w.pool).await.unwrap();
+    assert_eq!(empty, 0);
+}
+
+#[tokio::test]
+async fn a_turn_mode_granted_guards_in_hook_call_is_still_guarded() {
+    let fake = answer(answer(base(), "gb", None), "ga", None);
+    let w = world(&[GuardDef { uses: json!({"capabilities": ["echo"]}), ..gd("gb", json!({}), true) }, GuardDef { uses: json!({"llm": true}), ..gd("ga", json!({"scope": "all"}), false) }], fake, true).await;
+    common::seed_service_principal(&w.pool, "ga").await;
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    let gb_token = w.fake.calls_with_delegation().into_iter().find(|((e, _, t), _)| e == &ep("gb") && t == CALL).and_then(|(_, d)| d).expect("gb got a delegation");
+    let (a0, b0) = (guard_dials(&w, "ga"), guard_dials(&w, "gb"));
+    let (_, v) = call(&w, &gb_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((guard_dials(&w, "ga") - a0, guard_dials(&w, "gb") - b0), (1, 0), "the other guard judged gb's in-hook call; gb did not judge itself");
+    assert_eq!(hook_delegation(&w, "ga").guard_hops, Some(2));
 }
 
 #[tokio::test]
@@ -375,6 +640,74 @@ async fn guards_get_a_child_user_delegation_when_granted_and_a_service_delegatio
     assert_eq!((guard_dials(&w2, "ga"), callee_dials(&w2)), (0, 0));
 }
 
+/// A turn-mode delegation carrying `guard_hops`, the shape a guard's own hook call arrives with.
+fn hops_token(w: &W, hops: Option<u8>, via: &str) -> String {
+    let mut c = claims(w.user, DelegationMode::Turn);
+    c.via = via.into();
+    c.guard_hops = hops;
+    w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+}
+
+/// The delegation `who` received for its `on_tool_call` call, verified.
+fn hook_delegation(w: &W, who: &str) -> DelegationClaims {
+    let d = w
+        .fake
+        .calls_with_delegation()
+        .into_iter()
+        .rev()
+        .find(|((e, _, t), _)| e == &ep(who) && t == CALL)
+        .and_then(|(_, d)| d)
+        .unwrap_or_else(|| panic!("{who} got no delegation"));
+    w.ring.verify_delegation(&d).unwrap()
+}
+
+#[tokio::test]
+async fn hook_delegations_carry_judged_hops_plus_one() {
+    let uses = json!({"llm": true});
+    let fake = answer(answer(base(), "gb", None), "ga", None);
+    let w = world(
+        &[
+            GuardDef { uses: uses.clone(), ..gd("gb", json!({}), true) },
+            GuardDef { uses: uses.clone(), ..gd("ga", json!({"scope": "all"}), false) },
+        ],
+        fake,
+        true,
+    )
+    .await;
+    common::seed_service_principal(&w.pool, "ga").await;
+    // The judged call holds no hops: both guards' delegations carry 1.
+    let (_, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((hook_delegation(&w, "ga").guard_hops, hook_delegation(&w, "gb").guard_hops), (Some(1), Some(1)), "all and granted");
+    // The judged call is itself hop 1: both get 2.
+    let (_, v) = call(&w, &hops_token(&w, Some(1), "capability:summarise"), "echo__echo", json!({"text": "x"})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((hook_delegation(&w, "ga").guard_hops, hook_delegation(&w, "gb").guard_hops), (Some(2), Some(2)), "all and granted");
+}
+
+#[tokio::test]
+async fn mint_child_copies_guard_hops() {
+    let w = world(&[], base(), true).await;
+    sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"llm": true})).execute(&w.pool).await.unwrap();
+    let hops = |w: &W| -> Vec<Option<u8>> {
+        w.fake
+            .delegations()
+            .into_iter()
+            .flatten()
+            .map(|t| w.ring.verify_delegation(&t).unwrap())
+            .filter(|c| c.via == "capability:echo")
+            .map(|c| c.guard_hops)
+            .collect()
+    };
+    let (_, v) = call(&w, &hops_token(&w, Some(2), "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(hops(&w), vec![Some(2)], "the child carries the parent's hops");
+    // Twin: a parent without the claim yields a child without it.
+    let (_, v) = call(&w, &hops_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;
+    assert!(!is_error(&v), "{v}");
+    assert_eq!(hops(&w), vec![Some(2), None]);
+}
+
 #[tokio::test]
 async fn a_refused_mcp_call_is_never_shown_to_a_guard() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), false).await;
@@ -383,7 +716,7 @@ async fn a_refused_mcp_call_is_never_shown_to_a_guard() {
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(refused(s, &v), "{s} {v}");
     assert_eq!(guard_dials(&w, "ga"), 0, "an unauthorized call is not shown to a guard");
-    // (b) granted, but the tool is approval-gated: refused before any quota or guard
+    // (b) granted, but the tool is approval-gated: refused after the charge (N1 step 10) and BEFORE any guard (N1 amended 2026-12-07).
     common::grant_both(&w.pool, &PrincipalId(w.user), CHAN, "capability:echo").await;
     sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
@@ -394,6 +727,77 @@ async fn a_refused_mcp_call_is_never_shown_to_a_guard() {
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert!(!refused(s, &v), "{s} {v}");
     assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 1));
+}
+
+async fn tool_invocation_tokens(w: &W) -> f64 {
+    sqlx::query_scalar("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+async fn give_quota(w: &W) {
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 5, 5, 0)")
+        .bind(w.user)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+/// A callee whose `echo` requires a string `text`.
+fn strict_callee() -> FakeCapability {
+    FakeCapability::new(
+        vec![McpTool {
+            name: "echo".into(),
+            description: "d".into(),
+            input_schema: json!({"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}), title: None, output_schema: None, annotations: None,
+        }],
+        HashMap::from([("echo".to_string(), text("echoed"))]),
+    )
+}
+async fn audit_reason_rows(w: &W, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND resource = 'capability:echo' AND reason = $2")
+        .bind(w.user)
+        .bind(reason)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+/// N1 step 11: a rewrite is checked against the schema again; by then the quota (step 10) is spent and the guard has seen the call.
+#[tokio::test]
+async fn mcp_guard_rewrite_to_invalid_arguments_is_refused_after_quota() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(strict_callee(), "ga", rewrite(json!({"text": 5}))), true).await;
+    give_quota(&w).await;
+    let before = tool_invocation_tokens(&w).await;
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(is_error(&v), "{v}");
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("arguments for tool echo__echo do not match its input schema: "), "{text}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 0), "the guard saw the call; the callee was never dialled");
+    assert!(tool_invocation_tokens(&w).await < before, "the quota was already spent");
+    assert_eq!(audit_reason_rows(&w, "invalid_arguments").await, 1, "audited invalid_arguments");
+}
+
+/// N1 step 10 then the static gate (amended 2026-12-07): refused after the charge, before any guard (still `approval_required`, audited
+/// `workload_call`).
+#[tokio::test]
+async fn mcp_gated_tool_is_refused_without_any_guard_being_called() {
+    let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", None), true).await;
+    give_quota(&w).await;
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
+    let before = tool_invocation_tokens(&w).await;
+    let (status, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(v["error"]["message"], "approval_required: this tool requires user approval and cannot be called by a workload");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (0, 0), "no guard was called and the callee was never dialled");
+    assert!(tool_invocation_tokens(&w).await < before, "the quota is consumed");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = 'approval:echo__echo' AND reason = 'workload_call'")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
 }
 
 #[tokio::test]
@@ -411,17 +815,18 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(
         FakeCapability::new(
-            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
             HashMap::from([("ping".to_string(), text("pong"))]),
         )
-        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, deny()),
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, deny()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -454,6 +859,62 @@ async fn an_mcp_call_under_a_task_delegation_is_guarded_and_audited_with_the_tas
         rows,
         vec![("guard:ga".to_string(), "call_denied".to_string(), Some(format!("task:{}", task.id.0)), Some("gateway:capability:echo".to_string()))]
     );
+}
+
+/// C8 fix round 1: a task-mode call from a capability that declares `on_tool_call` must carry `guard_hops` (a task delegation fetched with
+/// the guard's own service token has none); a hook-derived one (hops copied) passes, and a capability without the hook is unaffected.
+#[tokio::test]
+async fn a_task_mode_call_from_a_guard_capability_needs_guard_hops() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = common::task_world(&pool, json!({"capabilities": ["other"]}), true).await;
+    common::seed_capability(&pool, "other", &ep("other"), &[]).await;
+    common::grant_both(&pool, &t.principal, "chan-1", "capability:other").await;
+    let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("ping".to_string(), text("pong"))]),
+    ));
+    let ring = KeyRing::generate("k1");
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let token = |hops: Option<u8>| {
+        let c = DelegationClaims {
+            agent_run: None,
+            guard_hops: hops,
+            sub: t.principal.0.to_string(),
+            via: "capability:echo".into(),
+            mode: DelegationMode::Task,
+            turn_id: None,
+            channel_instance: Some("chan-1".into()),
+            conversation_ref: Some("c1".into()),
+            depth: 1,
+            epoch: Some(0),
+            task_id: Some(task.id.0.to_string()),
+        };
+        ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+    };
+    let go = |tok: String| async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .header("x-kubeclaw-delegation", tok)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "other__ping", "arguments": {}}}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+    };
+    // control: echo declares no hook, so a hop-less task call is unaffected
+    let (st, v) = go(token(None)).await;
+    assert_eq!((st, is_error(&v)), (200, false), "{v}");
+    sqlx::query("UPDATE capability_manifest SET hooks = ARRAY['kubeclaw.on_tool_call'] WHERE name = 'echo'").execute(&pool).await.unwrap();
+    let (st, v) = go(token(None)).await;
+    assert_eq!(st, 403, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("guard_hops_required: "), "{v}");
+    // regression (fix round 2): a job-derived chain (a child of a tool Job's task delegation, depth 2) carries no hops and passes
+    let c = DelegationClaims { agent_run: None, guard_hops: None, sub: t.principal.0.to_string(), via: "capability:echo".into(), mode: DelegationMode::Task, turn_id: None, channel_instance: Some("chan-1".into()), conversation_ref: Some("c1".into()), depth: 2, epoch: Some(0), task_id: Some(task.id.0.to_string()) };
+    let (st, v) = go(ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()).await;
+    assert_eq!((st, is_error(&v)), (200, false), "a depth-2 task delegation (hand-built; the job chain is not reachable from this fixture) passes the gate: {v}");
+    let (st, v) = go(token(Some(1))).await;
+    assert_eq!((st, is_error(&v)), (200, false), "a hook-derived task delegation passes: {v}");
 }
 
 const ASK_REFUSAL: &str = "tool call refused: guard ga requires user approval, which a workload cannot give";
@@ -501,17 +962,18 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
     let fake = Arc::new(
         FakeCapability::new(
-            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}) }],
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
             HashMap::from([("ping".to_string(), text("pong"))]),
         )
-        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false }, ask()),
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, ask()),
     );
     let ring = KeyRing::generate("k1");
-    let (addr, _live) = start_gateway(&pool, fake.clone(), &ring).await;
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
     let token = ring
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: t.principal.0.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -552,6 +1014,114 @@ async fn an_mcp_ask_under_a_task_delegation_is_refused_and_audited_with_the_task
     );
 }
 
+/// N1 step 11: a task that ended while a guard ran is not dialled (the 5 s poll only starts with the dial).
+#[tokio::test]
+async fn an_mcp_call_for_a_task_that_ended_during_the_guards_is_not_dialled() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = common::task_world(&pool, json!({"capabilities": ["other"]}), true).await;
+    common::seed_capability(&pool, "other", &ep("other"), &[]).await;
+    common::grant_both(&pool, &t.principal, "chan-1", "capability:other").await;
+    common::seed_capability(&pool, "ga", &ep("ga"), &[CALL]).await;
+    sqlx::query(r#"UPDATE capability_manifest SET hook_config = '{"kubeclaw.on_tool_call": {"scope": "all"}}'::jsonb WHERE name = 'ga'"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
+    let fake = Arc::new(
+        FakeCapability::new(
+            vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+            HashMap::from([("ping".to_string(), text("pong"))]),
+        )
+        .with_endpoint_answer(&ep("ga"), CALL, CallResult { content: json!([]), is_error: false, structured_content: None }, None)
+        .with_delay(&ep("ga"), Duration::from_millis(600)),
+    );
+    let ring = KeyRing::generate("k1");
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let token = ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: t.principal.0.to_string(),
+                via: "capability:echo".into(),
+                mode: DelegationMode::Task,
+                turn_id: None,
+                channel_instance: Some("chan-1".into()),
+                conversation_ref: Some("c1".into()),
+                depth: 1,
+                epoch: Some(0),
+                task_id: Some(task.id.0.to_string()),
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        kubeclaw_store::task::admin_cancel_task(&pool, task.id, t.principal).await.unwrap();
+    };
+    let request = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("x-kubeclaw-delegation", &token)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "other__ping", "arguments": {}}}))
+        .send();
+    let (_, resp) = tokio::join!(cancel, request);
+    let v: Value = resp.unwrap().json().await.unwrap();
+    assert_eq!(v["result"]["content"][0]["text"], "capability call cancelled: the turn ended", "{v}");
+    assert!(fake.calls().iter().all(|(_, _, tool)| tool != "ping"), "a task that already ended is never dialled");
+}
+
+/// The static gate under a task delegation audits under `task:<id>`, as the guard path does.
+#[tokio::test]
+async fn an_mcp_gated_tool_under_a_task_delegation_is_audited_with_the_task_id() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = common::task_world(&pool, json!({"capabilities": ["other"]}), true).await;
+    common::seed_capability(&pool, "other", &ep("other"), &[]).await;
+    common::grant_both(&pool, &t.principal, "chan-1", "capability:other").await;
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["ping"]'::jsonb WHERE name = 'other'"#).execute(&pool).await.unwrap();
+    let task = common::running_task(&pool, t.principal, "c1", "ext-1").await;
+    let fake = Arc::new(FakeCapability::new(
+        vec![McpTool { name: "ping".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("ping".to_string(), text("pong"))]),
+    ));
+    let ring = KeyRing::generate("k1");
+    let (addr, _live, _rules) = start_gateway(&pool, fake.clone(), &ring, ActivityHub::new(ActivityConfig::default()), None).await;
+    let token = ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: t.principal.0.to_string(),
+                via: "capability:echo".into(),
+                mode: DelegationMode::Task,
+                turn_id: None,
+                channel_instance: Some("chan-1".into()),
+                conversation_ref: Some("c1".into()),
+                depth: 1,
+                epoch: Some(0),
+                task_id: Some(task.id.0.to_string()),
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .header("x-kubeclaw-delegation", &token)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "other__ping", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+    let rows: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT resource, reason, verdict, turn_id FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("approval:other__ping".to_string(), "workload_call".to_string(), "deny".to_string(), Some(format!("task:{}", task.id.0)))]
+    );
+}
+
 // ---- Subagents D3: run lineage on gateway audit rows -------------------------------------------------------------------------
 
 const RUN_ID: &str = "55555555-5555-5555-5555-555555555555";
@@ -560,6 +1130,49 @@ fn run_token(w: &W, run: Option<&str>, via: &str) -> String {
     c.agent_run = run.map(str::to_string);
     c.via = via.into();
     w.ring.mint_delegation(&c, Duration::from_secs(120)).unwrap()
+}
+/// The run row `RUN_ID` names, owned by the calling user with `echo__echo` among its tools: C3 reads the row of every nested call made
+/// under a run token, so a token that carries a run claim needs a real run behind it.
+async fn insert_run(w: &W) {
+    use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ($1, 'run-conv', $2) RETURNING id")
+        .bind(CHAN)
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    agent_run::insert(
+        &w.pool,
+        &NewRun {
+            id: Some(RUN_ID.parse().unwrap()),
+            profile: "general".into(),
+            mode: "foreground".into(),
+            principal: w.user,
+            conversation_id: conv,
+            channel_instance_id: CHAN.into(),
+            conversation_ref: "run-conv".into(),
+            parent_turn_id: "t1".into(),
+            parent_tool_use_id: "tu1".into(),
+            task_id: None,
+            status: RunStatus::Running,
+            profile_snapshot: json!({"name": "general"}),
+            effective_tools: json!(["echo__echo"]),
+            model: None,
+            task_text: "do".into(),
+            chain_depth: 0,
+            attachments: vec![],
+            started_by: StartedBy::Model,
+            started_via: None,
+            approval_reachable: false,
+            run_depth: 0,
+            parent_run_id: None,
+            api_key: None,
+        },
+        Uuid::new_v4(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
 }
 /// (resource, verdict, reason, agent_run_id) of every audit row of the calling user, excluding setup rows.
 async fn lineage_rows(w: &W) -> Vec<(String, String, String, Option<Uuid>)> {
@@ -572,6 +1185,7 @@ async fn lineage_rows(w: &W) -> Vec<(String, String, String, Option<Uuid>)> {
 #[tokio::test]
 async fn nested_mcp_call_under_a_run_audits_its_id() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", deny()), true).await;
+    insert_run(&w).await;
     let run: Uuid = RUN_ID.parse().unwrap();
     let token = run_token(&w, Some(RUN_ID), "capability:summarise");
     let (_, v) = call(&w, &token, "echo__echo", json!({"text": "x"})).await;
@@ -625,6 +1239,7 @@ fn child_runs(w: &W) -> Vec<Option<String>> {
 #[tokio::test]
 async fn mint_child_copies_the_agent_run_claim() {
     let w = world(&[], base(), true).await;
+    insert_run(&w).await;
     sqlx::query("UPDATE capability_manifest SET uses = $1 WHERE name = 'echo'").bind(json!({"llm": true})).execute(&w.pool).await.unwrap();
     let (_, v) = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
     assert!(!is_error(&v), "{v}");
@@ -638,6 +1253,7 @@ async fn mint_child_copies_the_agent_run_claim() {
 #[tokio::test]
 async fn approval_refusal_audit_under_a_run_carries_its_id() {
     let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", ask()), true).await;
+    insert_run(&w).await;
     let run: Uuid = RUN_ID.parse().unwrap();
     let _ = call(&w, &run_token(&w, Some(RUN_ID), "capability:summarise"), "echo__echo", json!({})).await;
     let _ = call(&w, &run_token(&w, None, "capability:summarise"), "echo__echo", json!({})).await;
@@ -647,4 +1263,123 @@ async fn approval_refusal_audit_under_a_run_carries_its_id() {
             .await
             .unwrap();
     assert_eq!(rows, vec![("workload_call".to_string(), Some(run)), ("workload_call".to_string(), None)]);
+}
+
+// ---- C2 Task 5: activity events for nested calls --------------------------------------------------------------------------
+
+/// The tool events of turn `t1` the hub published while `f` ran, in order (kind, projected detail-level JSON).
+async fn tool_events<F: std::future::Future>(w: &W, f: F) -> (F::Output, Vec<(&'static str, Value)>) {
+    use kubeclaw_coordinator::activity::access::Level;
+    use kubeclaw_coordinator::activity::event::project;
+    use kubeclaw_coordinator::activity::PublishedItem;
+    let mut rx = w.hub.subscribe();
+    let out = f.await;
+    let mut seen = vec![];
+    while let Ok(p) = rx.try_recv() {
+        if let PublishedItem::Event(e) = &p.item {
+            if e.turn_id == "t1" && e.body.kind().starts_with("tool.") {
+                seen.push((e.body.kind(), project(e, "ep", Level::Detail, true)));
+            }
+        }
+    }
+    (out, seen)
+}
+
+#[tokio::test]
+async fn nested_turn_mode_call_publishes_started_and_finished_with_via() {
+    let w = world(&[], base(), true).await;
+    give_quota(&w).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+    let kinds: Vec<_> = ev.iter().map(|e| e.0).collect();
+    assert_eq!(kinds, ["tool.started", "tool.finished"], "{ev:?}");
+    let (s, f) = (&ev[0].1, &ev[1].1);
+    assert_eq!((s["tool"].as_str(), s["via"].as_str()), (Some("echo__echo"), Some("capability:summarise")), "{s}");
+    assert_eq!(s["arguments_json"], json!({"text": "x"}).to_string());
+    assert!(s["call_id"].as_str().unwrap().starts_with("gw-") && s["call_index"].is_null(), "{s}");
+    assert_eq!((f["call_id"].clone(), f["ok"].clone(), f["via"].as_str(), f["filtered"].as_str()), (s["call_id"].clone(), json!(true), Some("capability:summarise"), Some("none")), "{f}");
+    assert!(f["code"].is_null() && f["refused_by"].is_null(), "{f}");
+}
+
+#[tokio::test]
+async fn nested_refusals_finish_with_their_refused_by() {
+    // static gate -> approval; guard deny -> guard; guard ask -> approval
+    let w = world(&[], base(), true).await;
+    give_quota(&w).await;
+    sqlx::query(r#"UPDATE capability_manifest SET approval_tools = '["echo"]'::jsonb WHERE name = 'echo'"#).execute(&w.pool).await.unwrap();
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+    assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+    assert_eq!((ev[1].1["ok"].clone(), ev[1].1["refused_by"].as_str(), ev[1].1["code"].as_str()), (json!(false), Some("approval"), Some("approval_required")), "{ev:?}");
+
+    for (verdict, by) in [(deny(), "guard"), (ask(), "approval")] {
+        let w = world(&[gd("ga", json!({"scope": "all"}), false)], answer(base(), "ga", verdict), true).await;
+        give_quota(&w).await;
+        let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+        assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+        assert_eq!((ev[1].1["ok"].clone(), ev[1].1["refused_by"].as_str()), (json!(false), Some(by)), "{ev:?}");
+    }
+}
+
+/// A handler future dropped mid-call (the request deadline) still closes the started row: one finish, with `via`, code `cancelled`.
+#[tokio::test]
+async fn a_dropped_nested_call_finishes_once_with_via_and_cancelled() {
+    let w = world_with_deadline(Some(Duration::from_millis(300)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
+    give_quota(&w).await;
+    let (_, ev) = tool_events(&w, async {
+        let _ = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    })
+    .await;
+    assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
+    let f = &ev[1].1;
+    assert_eq!((f["ok"].clone(), f["code"].as_str(), f["via"].as_str(), f["call_id"].clone()), (json!(false), Some("cancelled"), Some("capability:summarise"), ev[0].1["call_id"].clone()), "{f}");
+}
+
+#[tokio::test]
+async fn service_mode_nested_call_publishes_nothing() {
+    let w = world(&[], base(), true).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.service_token, "echo__echo", json!({"text": "x"}))).await;
+    assert!(ev.is_empty(), "{ev:?}");
+}
+
+#[tokio::test]
+async fn a_call_refused_before_the_charge_publishes_nothing() {
+    let w = world(&[], base(), true).await;
+    let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__missing", json!({}))).await;
+    assert!(ev.is_empty(), "{ev:?}");
+}
+
+/// C6 task 2: `tool.finished.filtered` follows the nested output rules pass (none, redacted, withheld).
+#[tokio::test]
+async fn activity_filtered_reflects_the_nested_pass() {
+    use chrono::Utc;
+    use kubeclaw_store::tool_output_rule::{Matcher, ToolOutputRule};
+    let cap = FakeCapability::new(
+        vec![McpTool { name: "echo".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }],
+        HashMap::from([("echo".to_string(), text("a SECRET b"))]),
+    );
+    let w = world(&[], cap, true).await;
+    give_quota(&w).await;
+    let rule = |name: &str, action: &str, nested: bool| ToolOutputRule {
+        name: name.into(),
+        matcher: Matcher { kind: "literal".into(), value: "SECRET".into() },
+        action: action.into(),
+        tools: vec!["echo__echo".into()],
+        label: None,
+        rich: "keep".into(),
+        enabled: true,
+        apply_to_nested: nested,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let mut seen = Vec::new();
+    for (rows, want) in [
+        (vec![rule("r", "redact", false)], "none"),
+        (vec![rule("r", "redact", true)], "redacted"),
+        (vec![rule("r", "withhold", true)], "withheld"),
+    ] {
+        w.rules.install_rows(rows);
+        let (_, ev) = tool_events(&w, call(&w, &w.turn_token, "echo__echo", json!({}))).await;
+        seen.push((ev[1].1["filtered"].as_str().unwrap_or("?").to_string(), want));
+    }
+    assert!(seen.iter().all(|(got, want)| got == want), "{seen:?}");
 }

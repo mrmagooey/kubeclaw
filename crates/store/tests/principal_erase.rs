@@ -552,3 +552,102 @@ async fn principal_erase_scrubs_rationale_on_audit_and_approval_rows_and_is_idem
     assert!(!again.audited);
     assert_eq!(audits(pool.clone()).await, before);
 }
+
+fn egress_event(principal: Option<Uuid>, workload: Option<Uuid>, dest: &str) -> kubeclaw_store::egress::NewEvent {
+    kubeclaw_store::egress::NewEvent {
+        source: "broker",
+        entry: "web".into(),
+        dest: dest.into(),
+        reason: "deny_list".into(),
+        workload: workload.map(|w| w.to_string()),
+        principal,
+        turn: Some("t-late".into()),
+        at: chrono::Utc::now(),
+        count: 1,
+    }
+}
+
+/// Erase deletes the user's egress events and workload rows (the bystander's stay), and what arrives afterwards is never attributed to the
+/// erased user: the erase takes the ingest write lock and sets `erased_at` in its own transaction, and `ingest` drops an event whose user
+/// (the token's, or the registered workload's) is erased. An event for a job that was registered before the erase is the "late backfill".
+#[tokio::test]
+async fn principal_erase_removes_egress_rows_including_a_late_backfill() {
+    use kubeclaw_store::egress::{ingest, register_workload, Workload};
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    let (job_v, job_b) = (Uuid::new_v4(), Uuid::new_v4());
+    for (job, who) in [(job_v, victim), (job_b, bystander)] {
+        register_workload(&pool, &Workload { job_id: job, principal: who, turn_id: Some("t1".into()), call_id: None, tool: Some("fetch".into()), task_id: None, agent_run_id: None }).await.unwrap();
+    }
+    // Stored before the erase: one under the victim's job, one with only the victim's principal, one under a not-yet-registered workload of the
+    // victim, and the bystander's.
+    let unregistered = Uuid::new_v4();
+    let got = ingest(
+        &pool,
+        &[
+            egress_event(Some(victim), Some(job_v), "a.example:443"),
+            egress_event(Some(victim), None, "b.example:443"),
+            egress_event(Some(victim), Some(unregistered), "c.example:443"),
+            egress_event(Some(bystander), Some(job_b), "d.example:443"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!((got.stored, got.dropped_erased), (4, 0));
+
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    assert_eq!(c.egress_rows_removed, 4, "three events and the victim's workload row");
+    let left: Vec<(String, Option<Uuid>)> = sqlx::query_as("SELECT dest, principal FROM egress_event ORDER BY dest").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![("d.example:443".to_string(), Some(bystander))]);
+    let jobs: Vec<Uuid> = sqlx::query_scalar("SELECT job_id FROM egress_workload").fetch_all(&pool).await.unwrap();
+    assert_eq!(jobs, vec![job_b]);
+
+    // Late: the broker still reports for the victim's (already registered, now deleted) job and for the victim's turn (both dropped), and for a job
+    // the victim tries to register after the erase (refused, so its event is parked unattributed). The bystander's event is stored.
+    let late_job = Uuid::new_v4();
+    register_workload(&pool, &Workload { job_id: late_job, principal: victim, turn_id: Some("t2".into()), call_id: None, tool: None, task_id: None, agent_run_id: None }).await.unwrap();
+    let got = ingest(
+        &pool,
+        &[
+            egress_event(Some(victim), Some(job_v), "a2.example:443"),
+            egress_event(Some(victim), None, "b2.example:443"),
+            egress_event(None, Some(late_job), "c2.example:443"),
+            egress_event(Some(bystander), Some(job_b), "e.example:443"),
+        ],
+    )
+    .await
+    .unwrap();
+    // The registration for the erased user was refused, so `c2` has no mapping: it is parked, unattributed. The other two are dropped.
+    assert_eq!((got.stored, got.dropped_erased), (2, 2));
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_event WHERE principal = $1 OR job_id = $2")
+        .bind(victim)
+        .bind(late_job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "nothing is attributed to the erased user again");
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    assert_eq!(again.egress_rows_removed, 0, "no workload row was registered after the erase");
+}
+
+/// Rows parked under `workload:<id>` (no user yet) stay put when the job's user is erased: the late registration is refused, and an
+/// ingest for the job neither backfills nor stores anything under the erased user.
+#[tokio::test]
+async fn an_erased_users_parked_rows_are_not_backfilled_and_no_late_registration_lands() {
+    use kubeclaw_store::egress::{ingest, register_workload, Workload};
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    let job = Uuid::new_v4();
+    // Parked: the event names the job, carries no user and no mapping exists yet.
+    let got = ingest(&pool, &[egress_event(None, Some(job), "parked.example:443")]).await.unwrap();
+    assert_eq!(got.stored, 1);
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    let wl = Workload { job_id: job, principal: victim, turn_id: Some("t".into()), call_id: None, tool: None, task_id: None, agent_run_id: None };
+    register_workload(&pool, &wl).await.unwrap();
+    let registered: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_workload WHERE job_id = $1").bind(job).fetch_one(&pool).await.unwrap();
+    assert_eq!(registered, 0, "no registration for an erased user");
+    // Even if a row existed (registered in the window before the erase committed), the ingest drops the event before it moves anything.
+    sqlx::query("INSERT INTO egress_workload (job_id, principal, turn_id) VALUES ($1, $2, 't')").bind(job).bind(victim).execute(&pool).await.unwrap();
+    let got = ingest(&pool, &[egress_event(Some(victim), Some(job), "late.example:443")]).await.unwrap();
+    assert_eq!((got.stored, got.dropped_erased), (0, 1));
+    let rows: Vec<(String, String, Option<Uuid>)> = sqlx::query_as("SELECT scope, dest, principal FROM egress_event ORDER BY id").fetch_all(&pool).await.unwrap();
+    assert_eq!(rows, vec![(format!("workload:{job}"), "parked.example:443".to_string(), None)], "the parked row was not moved under the erased user");
+}

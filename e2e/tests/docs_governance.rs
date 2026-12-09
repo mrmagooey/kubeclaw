@@ -12,14 +12,14 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     for n in 445..=448 {
         assert_risk_exists(n);
     }
-    // 481-493: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps).
-    for n in 481..=493 {
+    // 481-502: the RBAC review and the API programme's open items (scopes, conditional writes, transcript, CLI verbs, discovery gaps) the foreground Job cleanup risk, the run-scope risk, the gateway permit pools risk, the structured results risk, the nested approvals risk the service-mode guards risk, the open gateway review findings risk, the egress events risk and the flow reader risk.
+    for n in 481..=502 {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        493,
+        502,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(

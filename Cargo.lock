@@ -2244,6 +2244,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-flow-reader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hyper-util",
+ "k8s-openapi",
+ "kube",
+ "kubeclaw-metrics",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tower 0.4.13",
+ "uuid",
+]
+
+[[package]]
 name = "kubeclaw-metrics"
 version = "0.1.0"
 

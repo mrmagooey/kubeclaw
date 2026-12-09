@@ -34,6 +34,7 @@ pub(super) const MIN_ROWS: &[(&str, usize)] = &[
     ("/admin/agent-runs", 3),
     ("/admin/approvals", 3),
     ("/admin/audit/authz", 3),
+    ("/admin/egress-events", 3),
     ("/admin/usage/calls", 3),
     ("/admin/usage/budgets", 3),
     ("/admin/quota", 3),
@@ -380,6 +381,19 @@ async fn usage_and_volumes(w: &World) {
         .bind(id)
         .bind(owner)
         .bind(kubeclaw_store::volume::pvc_name(id))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    for (i, who) in ["alice", "bob", "carol"].into_iter().enumerate() {
+        let owner = dh::uid(pool, who).await;
+        sqlx::query(
+            "INSERT INTO egress_event (source, scope, entry, dest, reason, principal, count, first_seen, last_seen) \
+             VALUES ('broker', $1, 'web', $2, 'deny_list', $3, 2, now(), now())",
+        )
+        .bind(format!("principal:{owner}"))
+        .bind(format!("host{i}.example:443"))
+        .bind(owner)
         .execute(pool)
         .await
         .unwrap();

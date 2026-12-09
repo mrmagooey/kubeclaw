@@ -77,6 +77,7 @@ async fn start_on(
 fn svc_claims(svc: Uuid, capability: &str, epoch: i32) -> DelegationClaims {
     DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: format!("capability:{capability}"),
         mode: DelegationMode::Service,
@@ -419,6 +420,7 @@ async fn pre_lookup_refusals_never_write_into_a_task_trail_chosen_by_the_caller(
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -525,6 +527,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -543,6 +546,7 @@ async fn only_the_capabilitys_own_live_service_token_may_call_the_task_routes() 
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Task,
@@ -678,19 +682,8 @@ async fn untrusted_input_is_validated_before_any_database_access() {
         .await;
         assert_eq!(s, 400, "{what} on the delegation route");
     }
-    for (what, body) in [
-        ("duplicate keys", r#"{"content":[],"content":[]}"#),
-        ("isError not a boolean", r#"{"content":[],"isError":"no"}"#),
-        ("content not an array", r#"{"content":{}}"#),
-        ("not json", "{"),
-    ] {
-        let (s, b, _) = post(&gw, "/v1/tasks/ok-id/complete", Some(&token), body).await;
-        assert_eq!(
-            (s, gateway_code(&b).as_str()),
-            (400, "invalid_request_error"),
-            "{what}: {b}"
-        );
-    }
+    // (C9: the body cases moved to `completion_body_validation_runs_after_authority_and_before_the_write`: authority and the task row are
+    // now read BEFORE the permit and the body, so they need a reachable database.)
     // Positive control: the SAME well-formed request proceeds to the database, which is down: a 5xx, not a 4xx.
     let (s, _, _) = post(&gw, "/v1/tasks/ok-id/complete", Some(&token), &good).await;
     assert_eq!(
@@ -842,6 +835,7 @@ async fn a_wrong_kind_or_via_token_takes_no_completion_permit_and_forces_no_body
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -962,6 +956,24 @@ async fn a_task_delegation_is_minted_with_the_exact_claims_clamped_to_the_deadli
     let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1 AND reason = 'task delegation minted' AND via = 'capability:echo'")
         .bind(format!("task:{}", id.0)).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(audit, 1);
+}
+
+/// C8: a guard's own service token -> task delegation must not reset the guard hop chain.
+#[tokio::test]
+async fn a_task_delegation_minted_from_a_hops_carrying_service_token_keeps_the_hops() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "hops").await;
+    let mut c = svc_claims(gw.svc, "echo", 0);
+    c.guard_hops = Some(2);
+    let hops_token = gw.ring.mint_delegation(&c, Duration::from_secs(3600)).unwrap();
+    let hops_of = |b: &str| gw.ring.verify_delegation(serde_json::from_str::<Value>(b).unwrap()["delegation"].as_str().unwrap()).unwrap().guard_hops;
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&hops_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), Some(2), "the task delegation inherits the chain");
+    // twin: the plain service token yields no claim
+    let (s, b, _) = post(&gw, "/v1/tasks/hops/delegation", Some(&gw.svc_token), "").await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(hops_of(&b), None);
 }
 
 #[tokio::test]
@@ -1335,6 +1347,7 @@ async fn progress_with_a_turn_token_is_wrong_kind_without_uses_tasks_is_not_decl
         .mint_delegation(
             &DelegationClaims {
                 agent_run: None,
+                guard_hops: None,
                 sub: gw.user.to_string(),
                 via: "capability:echo".into(),
                 mode: DelegationMode::Turn,
@@ -1567,4 +1580,220 @@ async fn router_405_on_get_to_progress() {
         v["error"]["message"],
         "method_not_allowed: unsupported method"
     );
+}
+
+// ---- C9: gateway review fixes (G1 per-caller completion cap, G2 disabled user, G3 own service token only) ----
+
+/// Holds a completion open: the head and the first bytes of `body` are sent, the rest is withheld. The caller keeps the stream.
+async fn stalled_completion(gw: &Gw, token: &str, ext: &str, body: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/tasks/{ext}/complete HTTP/1.1\r\nhost: x\r\nx-kubeclaw-delegation: {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(&body.as_bytes()[..5]).await.unwrap();
+    s
+}
+
+async fn wait_available(gw: &Gw, n: usize) {
+    tokio::time::timeout(HANG, async {
+        while gw.state.completion_permits_available() != n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the server never reached the expected number of free completion permits");
+}
+
+async fn second_capability(gw: &Gw, name: &str) -> (Uuid, String) {
+    let svc = insert_user(&gw.pool, &format!("svc:{name}"), "service").await;
+    insert_capability(&gw.pool, name, json!({"tasks": true})).await;
+    let tok = gw.ring.mint_delegation(&svc_claims(svc, name, 0), Duration::from_secs(3600)).unwrap();
+    (svc, tok)
+}
+
+#[tokio::test]
+async fn a_caller_cannot_hold_more_than_two_completion_permits() {
+    let gw = world(None).await;
+    let (_, other_tok) = second_capability(&gw, "other").await;
+    for ext in ["a", "b", "c"] {
+        new_task(&gw, "echo", ext).await;
+    }
+    new_task(&gw, "other", "o").await;
+    let body = ok_body("x").to_string();
+    let _a = stalled_completion(&gw, &gw.svc_token, "a", &body).await;
+    let _b = stalled_completion(&gw, &gw.svc_token, "b", &body).await;
+    wait_available(&gw, 2).await;
+    let (s, b, h) = post(&gw, "/v1/tasks/c/complete", Some(&gw.svc_token), &body).await;
+    assert_eq!((s, gateway_code(&b).as_str()), (429, "concurrency_cap"), "{b}");
+    assert_eq!(h["retry-after"], "1");
+    assert_eq!(gw.state.completion_permits_available(), 2, "the refused third took no global permit");
+    // Another capability is unaffected although the global pool is half used.
+    assert_eq!(complete(&gw, &other_tok, "o", &ok_body("y")).await.0, 202);
+}
+
+#[tokio::test]
+async fn a_completion_for_an_unknown_task_takes_no_permit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let gw = world(None).await;
+    let before = gw.state.completion_permits_available();
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        let mut c = tokio::net::TcpStream::connect(gw.addr).await.unwrap();
+        let head = format!(
+            "POST /v1/tasks/ghost/complete HTTP/1.1\r\nhost: x\r\nx-kubeclaw-delegation: {}\r\ncontent-type: application/json\r\ncontent-length: 1000000\r\n\r\n{{\"cont",
+            gw.svc_token
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 12];
+        tokio::time::timeout(HANG, c.read_exact(&mut buf)).await.expect("answered without the body").unwrap();
+        assert_eq!(&buf[..], b"HTTP/1.1 404");
+        assert_eq!(gw.state.completion_permits_available(), before);
+        held.push(c);
+    }
+    new_task(&gw, "echo", "real").await;
+    assert_eq!(complete(&gw, &gw.svc_token, "real", &ok_body("fine")).await.0, 202);
+}
+
+fn task_token(gw: &Gw, id: TaskId, epoch: i32) -> String {
+    gw.ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: gw.user.to_string(),
+                via: "capability:echo".into(),
+                mode: DelegationMode::Task,
+                turn_id: None,
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: Some(epoch),
+                task_id: Some(id.0.to_string()),
+            },
+            Duration::from_secs(300),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_disabled_user_is_refused_with_a_capability_task_token() {
+    let upstream = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+            r#"{"id":"msg_1","type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#,
+            "application/json",
+        ))
+        .mount(&upstream)
+        .await;
+    let gw = world_with(None, &upstream.uri()).await;
+    let id = new_task(&gw, "echo", "dis").await;
+    let token = task_token(&gw, id, 0);
+    let llm = || async {
+        let r = reqwest::Client::new()
+            .post(format!("http://{}/v1/messages", gw.addr))
+            .header("x-api-key", &token)
+            .json(&json!({"model": "m", "max_tokens": 5, "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    assert_eq!(llm().await.0, 200, "positive control");
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(gw.user).execute(&gw.pool).await.unwrap();
+    let (s, b) = llm().await;
+    assert_eq!((s, gateway_code(&b).as_str()), (403, "principal_disabled"), "{b}");
+    let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE verdict = 'deny' AND reason = 'principal_disabled'")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert!(denied >= 1, "audited");
+}
+
+#[tokio::test]
+async fn task_routes_refuse_a_child_service_token_of_another_capability() {
+    let gw = world(None).await;
+    let (_, _other_tok) = second_capability(&gw, "other").await;
+    new_task(&gw, "other", "o-1").await;
+    // `mint_child`'s shape: the CALLER's sub and epoch (svc:echo), `via` = the callee.
+    for depth in [1u8, 2] {
+        let mut c = svc_claims(gw.svc, "other", 0);
+        c.depth = depth;
+        let tok = gw.ring.mint_delegation(&c, Duration::from_secs(300)).unwrap();
+        for path in ["/v1/tasks/o-1/complete", "/v1/tasks/o-1/delegation", "/v1/tasks/o-1/progress"] {
+            let (s, b, _) = post(&gw, path, Some(&tok), &ok_body("x").to_string()).await;
+            assert_eq!((s, gateway_code(&b).as_str()), (403, "wrong_kind"), "depth {depth} {path}: {b}");
+        }
+    }
+    assert_eq!(row(&gw, task::find_by_external_id(&gw.pool, "capability", "other", "o-1").await.unwrap().unwrap().id).await.status, TaskStatus::Running);
+}
+
+#[tokio::test]
+async fn task_routes_refuse_a_depth_two_token() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "d2").await;
+    let mut c = svc_claims(gw.svc, "echo", 0);
+    c.depth = 2;
+    let tok = gw.ring.mint_delegation(&c, Duration::from_secs(300)).unwrap();
+    let (s, b, _) = post(&gw, "/v1/tasks/d2/complete", Some(&tok), &ok_body("x").to_string()).await;
+    assert_eq!((s, gateway_code(&b).as_str()), (403, "wrong_kind"), "{b}");
+    assert_eq!(complete(&gw, &gw.svc_token, "d2", &ok_body("x")).await.0, 202, "positive control: depth 1");
+}
+
+#[tokio::test]
+async fn the_task_delegation_epoch_comes_from_the_capabilitys_service_principal() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "ep").await;
+    sqlx::query(r#"UPDATE "user" SET token_epoch = 1 WHERE id = $1"#).bind(gw.svc).execute(&gw.pool).await.unwrap();
+    // A service token minted with a HIGHER claimed epoch than the principal's (admission only requires claim >= current).
+    let high = gw.ring.mint_delegation(&svc_claims(gw.svc, "echo", 7), Duration::from_secs(300)).unwrap();
+    let (s, b, _) = post(&gw, "/v1/tasks/ep/delegation", Some(&high), "").await;
+    assert_eq!(s, 200, "{b}");
+    let claims = gw.ring.verify_delegation(serde_json::from_str::<Value>(&b).unwrap()["delegation"].as_str().unwrap()).unwrap();
+    assert_eq!(claims.epoch, Some(1), "the principal's current epoch, not the caller's claim");
+    // Rotating svc:echo refuses the delegation minted before the rotation.
+    sqlx::query(r#"UPDATE "user" SET token_epoch = 2 WHERE id = $1"#).bind(gw.svc).execute(&gw.pool).await.unwrap();
+    let r = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", serde_json::from_str::<Value>(&b).unwrap()["delegation"].as_str().unwrap())
+        .json(&json!({"model": "m", "max_tokens": 5, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn an_all_guard_hook_delegation_still_completes_its_own_task() {
+    let gw = world(None).await;
+    new_task(&gw, "echo", "hook").await;
+    // `service_delegation`: depth 1, `sub = svc:<guard>`, `via = capability:<guard>`, carrying a hop count.
+    let mut c = svc_claims(gw.svc, "echo", 0);
+    c.guard_hops = Some(1);
+    let tok = gw.ring.mint_delegation(&c, Duration::from_secs(300)).unwrap();
+    assert_eq!(complete(&gw, &tok, "hook", &ok_body("done")).await.0, 202);
+}
+
+/// C9-1 moved authority and the task-row read ahead of the completion permit and the body read, so malformed bodies are answered 400 by a
+/// gateway that has a database (the id checks of `untrusted_input_is_validated_before_any_database_access` still run before any query).
+#[tokio::test]
+async fn completion_body_validation_runs_after_authority_and_before_the_write() {
+    let gw = world(None).await;
+    let id = new_task(&gw, "echo", "ok-id").await;
+    for (what, body) in [
+        ("duplicate keys", r#"{"content":[],"content":[]}"#),
+        ("isError not a boolean", r#"{"content":[],"isError":"no"}"#),
+        ("content not an array", r#"{"content":{}}"#),
+        ("not json", "{"),
+    ] {
+        let (s, b, _) = post(&gw, "/v1/tasks/ok-id/complete", Some(&gw.svc_token), body).await;
+        assert_eq!(
+            (s, gateway_code(&b).as_str()),
+            (400, "invalid_request_error"),
+            "{what}: {b}"
+        );
+    }
+    assert_eq!(row(&gw, id).await.status, TaskStatus::Running, "nothing was stored");
 }

@@ -189,6 +189,7 @@ pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -711,6 +712,9 @@ pub fn tool(name: &str) -> kubeclaw_coordinator::McpTool {
         name: name.to_string(),
         description: "d".to_string(),
         input_schema: serde_json::json!({"type": "object"}),
+        title: None,
+        output_schema: None,
+        annotations: None,
     }
 }
 
@@ -882,6 +886,7 @@ pub fn rich_deps(
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         llm,
         capabilities,
         outbound,
@@ -1283,5 +1288,24 @@ pub fn wire_launcher(
     state
         .set_agents(Arc::downgrade(&as_dyn))
         .expect("the launcher is set once");
+    let approver: Arc<dyn kubeclaw_coordinator::gateway::GatewayApprover> = launcher.clone();
+    state
+        .set_approver(Arc::downgrade(&approver))
+        .expect("the approver is set once");
+    launcher
+}
+
+/// C7: the nested-call approver over `deps` (the SAME `Arc` the turns run with), wired into `state` as the production binary does.
+#[allow(dead_code)]
+pub fn wire_approver(
+    state: &kubeclaw_coordinator::gateway::GatewayState,
+    deps: Arc<TurnDeps>,
+) -> Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher> {
+    let launcher =
+        Arc::new(kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher::new(deps));
+    let approver: Arc<dyn kubeclaw_coordinator::gateway::GatewayApprover> = launcher.clone();
+    state
+        .set_approver(Arc::downgrade(&approver))
+        .expect("the approver is set once");
     launcher
 }

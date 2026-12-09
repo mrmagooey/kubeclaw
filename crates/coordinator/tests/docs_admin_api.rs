@@ -654,6 +654,7 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
         approval_reachable: true,
         run_depth: 0,
         parent_run_id: None,
+        api_key: None,
     };
     let run = ApiRun::fresh(&new, uuid::Uuid::nil(), now, now);
     let keys = |v: serde_json::Value| -> Set<String> { v.as_object().unwrap().keys().cloned().collect() };

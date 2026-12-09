@@ -110,6 +110,28 @@ async fn put_accepts_the_run_agent_opt_in_and_refuses_start_agent() {
 }
 
 #[tokio::test]
+async fn put_returns_the_uses_warning_and_still_stores_the_profile() {
+    let a = admin_with(&[("admin", "admin:agent_profiles"), ("admin", "admin:capabilities")]).await;
+    assert_eq!(put_capability(&a, "zcap", &manifest("zcap", None)).await.0, 201);
+    let mut y = manifest("ycap", None);
+    y["uses"] = json!({"capabilities": ["zcap"]});
+    let (st, v) = put_capability(&a, "ycap", &y).await;
+    assert_eq!(st, 201, "{v}");
+    let mut body = profile();
+    body["tools"] = json!(["ycap__*"]);
+    let (st, v) = put_profile(&a, "p", &body).await;
+    assert_eq!(st, 201, "{v}");
+    assert_eq!(
+        v["warnings"],
+        json!(["capability ycap calls capability zcap through /mcp, but no item of this profile selects a tool of zcap; such calls are refused in runs of this profile (KUBECLAW_GATEWAY_RUN_SCOPE=enforce)"])
+    );
+    assert_eq!(get_json(&a, "/admin/agent-profiles/p").await.1["tools"], json!(["ycap__*"]));
+    body["tools"] = json!(["*"]);
+    let (st, v) = put_profile(&a, "p", &body).await;
+    assert_eq!((st, v["warnings"].clone()), (200, json!([])), "{v}");
+}
+
+#[tokio::test]
 async fn put_warns_on_unmatched_tool_items() {
     let a = admin_with(&[
         ("admin", "admin:agent_profiles"),
@@ -298,6 +320,7 @@ async fn run_for(a: &Admin, user: Uuid, conv: Uuid, profile: &str, status: kubec
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![],
             id: None,
             profile: profile.into(),
@@ -448,6 +471,7 @@ async fn admin_run_view_lists_passed_attachments() {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key: None,
             attachments: vec![att.clone()],
             id: None,
             profile: "general".into(),

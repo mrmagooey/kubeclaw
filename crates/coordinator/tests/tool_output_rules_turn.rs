@@ -46,6 +46,7 @@ fn rule(name: &str, kind: &str, value: &str, action: &str, tools: &[&str], label
         label: label.map(str::to_string),
         rich: rich.to_string(),
         enabled: true,
+        apply_to_nested: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -133,11 +134,11 @@ impl BuiltinTool for Leak {
 }
 
 fn peek_tool() -> McpTool {
-    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}) }
+    McpTool { name: "peek".into(), description: "d".into(), input_schema: json!({"type": "object"}), title: None, output_schema: None, annotations: None }
 }
 
 fn text_result(t: &str, is_error: bool) -> CallResult {
-    CallResult { content: json!([{"type": "text", "text": t}]), is_error }
+    CallResult { content: json!([{"type": "text", "text": t}]), is_error, structured_content: None }
 }
 
 fn job_ok(text: &str) -> JobResult {
@@ -185,7 +186,7 @@ async fn world(router: Router, rows: Vec<ToolOutputRule>, peek: CallResult, guar
     if guard.is_some() || call_guard.is_some() {
         seed_capability(&pool, "guard", GUARD_URL, &[CALL_HOOK, RESULT_HOOK]).await;
         grant_both(&pool, &principal, CHAN, "capability:guard").await;
-        let ok = || CallResult { content: json!([]), is_error: false };
+        let ok = || CallResult { content: json!([]), is_error: false, structured_content: None };
         // The result guard opts in to the content so a test can read what it was shown.
         sqlx::query("UPDATE capability_manifest SET hook_config = $1 WHERE name = 'guard'")
             .bind(json!({RESULT_HOOK: {"include_content": true}}))
@@ -332,7 +333,7 @@ async fn guard_sees_redacted_text_never_the_secret() {
         Router::new(script),
         vec![key_rule(&["*"])],
         text_result(&format!("mail has {SECRET}"), false),
-        Some((CallResult { content: json!([]), is_error: false }, None)),
+        Some((CallResult { content: json!([]), is_error: false, structured_content: None }, None)),
         None,
     )
     .await;
@@ -347,7 +348,7 @@ async fn guard_replace_text_is_filtered_again() {
     let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
     // The guard "replaces" the result with text that holds a secret again.
     let replace = Some(json!({"kubeclaw/verdict": "replace"}));
-    let again = CallResult { content: json!([{"type": "text", "text": format!("summary: {SECRET}")}]), is_error: false };
+    let again = CallResult { content: json!([{"type": "text", "text": format!("summary: {SECRET}")}]), is_error: false, structured_content: None };
     let w = world(Router::new(script), vec![key_rule(&["*"])], text_result(&format!("mail has {SECRET}"), false), Some((again, replace)), None).await;
     let turn_id = turn(&w).await;
     let (text, _) = parent_saw(&w, 1, "c1");
@@ -366,7 +367,7 @@ async fn rule_withhold_shown_to_guard_as_fixed_text() {
         Router::new(script),
         vec![withhold],
         text_result(&format!("mail has {SECRET}"), false),
-        Some((CallResult { content: json!([]), is_error: false }, None)),
+        Some((CallResult { content: json!([]), is_error: false, structured_content: None }, None)),
         None,
     )
     .await;
@@ -387,7 +388,7 @@ async fn secret_only_in_a_text_resource_is_withheld_everywhere() {
     let withhold = rule("block", "literal", "sk-live-", "withhold", &["*"], None, "keep");
     let resource = CallResult {
         content: json!([{"type": "resource", "resource": {"uri": "file:///k.txt", "mimeType": "text/plain", "text": format!("key {SECRET}")}}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     let w = world(Router::new(script), vec![withhold], resource, None, None).await;
     let turn_id = turn(&w).await;
@@ -409,7 +410,7 @@ async fn secret_only_in_a_text_resource_is_redacted() {
     let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
     let resource = CallResult {
         content: json!([{"type": "resource", "resource": {"uri": "file:///k.txt", "mimeType": "text/plain", "text": format!("key {SECRET}")}}]),
-        is_error: false,
+        is_error: false, structured_content: None,
     };
     let w = world(Router::new(script), vec![key_rule(&["*"])], resource, None, None).await;
     let turn_id = turn(&w).await;
@@ -427,7 +428,7 @@ async fn guard_replace_after_a_rule_withhold_that_matches_is_withheld() {
     let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
     let withhold = rule("block", "literal", "FORBIDDEN", "withhold", &["*"], None, "keep");
     let replace = Some(json!({"kubeclaw/verdict": "replace"}));
-    let again = CallResult { content: json!([{"type": "text", "text": "summary: FORBIDDEN words"}]), is_error: false };
+    let again = CallResult { content: json!([{"type": "text", "text": "summary: FORBIDDEN words"}]), is_error: false, structured_content: None };
     let w = world(Router::new(script), vec![withhold], text_result("clean mail", false), Some((again, replace)), None).await;
     let turn_id = turn(&w).await;
     assert_eq!(parent_saw(&w, 1, "c1"), (WITHHELD.to_string(), true));
@@ -440,7 +441,7 @@ async fn guard_replace_over_a_rule_withheld_result_keeps_the_fixed_text() {
     let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
     let withhold = rule("block", "literal", "sk-live-", "withhold", &["*"], None, "keep");
     let replace = Some(json!({"kubeclaw/verdict": "replace"}));
-    let own = CallResult { content: json!([{"type": "text", "text": "guard words"}]), is_error: false };
+    let own = CallResult { content: json!([{"type": "text", "text": "guard words"}]), is_error: false, structured_content: None };
     let w = world(Router::new(script), vec![withhold], text_result(&format!("mail has {SECRET}"), false), Some((own, replace)), None).await;
     let turn_id = turn(&w).await;
     assert_eq!(guard_hits(&w), 1, "positive control: the guard ran");
@@ -484,7 +485,7 @@ async fn rich_keep_leaves_image_on_redact_and_drop_removes_it() {
     let one = |rich: &'static str, action: &'static str| async move {
         let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
         let row = rule("key", "regex", "sk-live-[a-z0-9]+", action, &["*"], Some("Key"), rich);
-        let w = world(Router::new(script), vec![row], CallResult { content: png_content(), is_error: false }, None, None).await;
+        let w = world(Router::new(script), vec![row], CallResult { content: png_content(), is_error: false, structured_content: None }, None, None).await;
         turn(&w).await;
         let attachments = w.sink.last_end().rich.attachments.len();
         let wire = serde_json::to_string(&parent_reqs(&w)[1].messages).unwrap();

@@ -948,6 +948,9 @@ struct Gw {
 
 fn gw_cfg() -> GatewayConfig {
     GatewayConfig {
+        run_scope: Default::default(),
+        max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
+        pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -1061,6 +1064,7 @@ async fn turn_world(gw: &Gw) -> (Uuid, String) {
     );
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: u.to_string(),
         via: "capability:rag".into(),
         mode: DelegationMode::Turn,
@@ -1087,6 +1091,7 @@ async fn service_token(gw: &Gw) -> (Uuid, String) {
     }
     let claims = DelegationClaims {
         agent_run: None,
+        guard_hops: None,
         sub: svc.to_string(),
         via: "capability:rag".into(),
         mode: DelegationMode::Service,
@@ -1614,6 +1619,7 @@ async fn the_usage_retention_classes_delete_old_ledger_and_rollup_rows_and_skip_
         usage_days: 0,
         usage_daily_days: 0,
         conversation_days: 0,
+        egress_event_days: 0,
     };
     let r = run_pass_with(&pool, &off, 100, 5).await;
     assert_eq!(

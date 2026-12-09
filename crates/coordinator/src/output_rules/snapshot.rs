@@ -44,6 +44,8 @@ pub(crate) struct CompiledRule {
     /// `[redacted]` or `[redacted: <label>]`, precomputed.
     pub marker: String,
     pub tools: Tools,
+    /// The stored `apply_to_nested` flag (a synthetic rule of an unwired handle sets it, so it fails closed in both scopes).
+    pub apply_to_nested: bool,
     pub source: Source,
 }
 
@@ -91,6 +93,7 @@ impl Snapshot {
             drop_rich: false,
             marker: marker(&None),
             tools: Tools::All,
+            apply_to_nested: true,
             source: Source::Any,
         });
         snap.any_rules.push(0);
@@ -164,6 +167,7 @@ pub(crate) fn build(mut rows: Vec<ToolOutputRule>, generation: u64) -> Snapshot 
             drop_rich: row.rich == "drop",
             marker: marker(&row.label),
             tools,
+            apply_to_nested: row.apply_to_nested,
             source: Source::Any,
         });
         pending.push(p);

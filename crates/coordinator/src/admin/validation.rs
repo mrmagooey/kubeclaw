@@ -1477,6 +1477,24 @@ pub fn agent_profile_tool_warnings(tools: &[String], tool_names: &[String], capa
         .collect()
 }
 
+/// C3-4: for each capability `Y` some profile item selects (`*`, `Y__*` or an exact `Y__...` item) and each `Z` in Y's live
+/// `uses.capabilities`, warn unless some item selects a tool of `Z`. `capabilities` is (name, live `uses.capabilities`). Advisory only.
+pub fn agent_profile_uses_warnings(items: &[String], capabilities: &[(String, Vec<String>)]) -> Vec<String> {
+    let selects = |cap: &str| items.iter().any(|i| crate::turn::agent::item_matches(i, &format!("{cap}__x"), Some(cap)) || i.starts_with(&format!("{cap}__")));
+    let mut out = Vec::new();
+    for (y, uses) in capabilities {
+        if !selects(y) {
+            continue;
+        }
+        for z in uses.iter().filter(|z| !selects(z)) {
+            out.push(format!(
+                "capability {y} calls capability {z} through /mcp, but no item of this profile selects a tool of {z}; such calls are refused in runs of this profile (KUBECLAW_GATEWAY_RUN_SCOPE=enforce)"
+            ));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4041,6 +4059,8 @@ mod workload_tests {
                     status: status.to_string(),
                     reason: reason.map(str::to_string),
                     description: String::new(),
+                    title: None,
+                    annotations: None,
                 })
                 .collect(),
         }
@@ -4243,5 +4263,40 @@ mod agent_profile_tests {
         let w = agent_profile_tool_warnings(&tools, &[], &[]);
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w[0].contains("kubeclaw/start_agent") && w[1].contains("kubeclaw/run_agent2"), "{w:?}");
+    }
+
+    fn uw(items: &[&str], caps: &[(&str, &[&str])]) -> Vec<String> {
+        let items: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+        let caps: Vec<(String, Vec<String>)> = caps.iter().map(|(n, u)| (n.to_string(), u.iter().map(|s| s.to_string()).collect())).collect();
+        agent_profile_uses_warnings(&items, &caps)
+    }
+
+    #[test]
+    fn uses_warning_names_the_uncovered_callee() {
+        let w = uw(&["y__go"], &[("y", &["z"])]);
+        assert_eq!(
+            w,
+            vec!["capability y calls capability z through /mcp, but no item of this profile selects a tool of z; such calls are refused in runs of this profile (KUBECLAW_GATEWAY_RUN_SCOPE=enforce)".to_string()]
+        );
+    }
+
+    #[test]
+    fn star_item_covers_everything() {
+        assert!(uw(&["*"], &[("y", &["z"])]).is_empty());
+    }
+
+    #[test]
+    fn cap_star_item_covers_its_callee() {
+        assert!(uw(&["y__*", "z__*"], &[("y", &["z"])]).is_empty());
+    }
+
+    #[test]
+    fn exact_item_covers_its_capability() {
+        assert!(uw(&["y__go", "z__one"], &[("y", &["z"])]).is_empty());
+    }
+
+    #[test]
+    fn capability_not_selected_by_the_profile_is_not_checked() {
+        assert!(uw(&["other__*"], &[("y", &["z"])]).is_empty());
     }
 }

@@ -432,6 +432,8 @@ fn tool_surface() -> Value {
         ("status", enum_of(&["admitted", "dropped"])),
         ("reason", nullable(enum_of(&super::enums::drop_reasons()))),
         ("description", string()),
+        ("title", nullable(string())),
+        ("annotations", nullable(open_obj(vec![]))),
     ]);
     obj(vec![
         ("checked_at", ts_or_null()),
@@ -456,6 +458,7 @@ fn tool_output_rule() -> Value {
         ("label", nullable(string())),
         ("rich", enum_of(&["keep", "drop"])),
         ("enabled", boolean()),
+        ("apply_to_nested", boolean()),
         ("created_at", ts()),
         ("updated_at", ts()),
     ])

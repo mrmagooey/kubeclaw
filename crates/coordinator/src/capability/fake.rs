@@ -469,7 +469,7 @@ mod tests {
         McpTool {
             name: name.to_string(),
             description: "a fake tool".to_string(),
-            input_schema: serde_json::json!({"type": "object"}),
+            input_schema: serde_json::json!({"type": "object"}), title: None, output_schema: None, annotations: None,
         }
     }
 
@@ -541,7 +541,7 @@ mod tests {
             "search".to_string(),
             CallResult {
                 content: serde_json::json!([{"type": "text", "text": "found it"}]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let fake = FakeCapability::new(vec![tool("search")], results);
@@ -672,7 +672,7 @@ mod tests {
                 t.to_string(),
                 CallResult {
                     content: serde_json::json!([]),
-                    is_error: false,
+                    is_error: false, structured_content: None,
                 },
             );
         }
@@ -711,7 +711,7 @@ mod tests {
             "a".to_string(),
             CallResult {
                 content: serde_json::json!([]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let fake = FakeCapability::new(vec![], results);
@@ -744,7 +744,7 @@ mod tests {
             "a".to_string(),
             CallResult {
                 content: serde_json::json!([]),
-                is_error: false,
+                is_error: false, structured_content: None,
             },
         );
         let fake = FakeCapability::new(vec![], results);
