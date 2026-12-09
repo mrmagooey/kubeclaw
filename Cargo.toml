@@ -10,6 +10,7 @@ members = [
     "crates/channel-sdk",
     "crates/coordinator",
     "crates/exec",
+    "crates/flow-reader",
     "crates/test-support",
     "reference/tool-http-get",
     "reference/tool-http-request",

@@ -1,0 +1,281 @@
+//! The Hubble Observer client over the agent's Unix socket, and the loop that keeps a `GetFlows` stream open.
+//!
+//! The agent serves the Observer gRPC API on `/var/run/cilium/hubble.sock` (mode `srw-rw---- root root`, hence the reader runs as
+//! root). tonic dials it through [`tonic::transport::Endpoint::connect_with_connector`] with a connector that opens a
+//! [`tokio::net::UnixStream`]; the endpoint URI is a placeholder that is never resolved.
+
+use crate::metrics::Metrics;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::time::Instant;
+use tonic::transport::{Channel, Endpoint, Uri};
+
+/// The generated protobuf and gRPC types (vendored from Cilium v1.20.1, see `proto/SOURCE`).
+#[allow(clippy::all, clippy::pedantic, clippy::nursery)]
+pub mod proto {
+    pub mod flow {
+        tonic::include_proto!("flow");
+    }
+    pub mod relay {
+        tonic::include_proto!("relay");
+    }
+    pub mod observer {
+        tonic::include_proto!("observer");
+    }
+}
+
+pub use proto::flow::{Flow, FlowFilter, TrafficDirection, Verdict};
+use proto::observer::{observer_client::ObserverClient, GetFlowsRequest};
+
+/// The first retry waits this long.
+pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+/// Retries never wait longer than this (a missing socket or a restarting agent costs one dial per 30 s at worst).
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A stream that stayed open this long counts as healthy: the next failure starts from [`INITIAL_BACKOFF`] again.
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(10);
+
+/// Dials the Observer service on the Unix socket at `path`.
+pub async fn connect(path: &Path) -> Result<ObserverClient<Channel>, tonic::transport::Error> {
+    let path: PathBuf = path.to_path_buf();
+    // The URI is required by the API and ignored by the connector.
+    let channel = Endpoint::try_from("http://hubble.invalid")?
+        .connect_with_connector(tower::service_fn(move |_: Uri| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(
+                    tokio::net::UnixStream::connect(path).await?,
+                ))
+            }
+        }))
+        .await?;
+    // A flow is small, but a lost-events or node-status frame must never hit the default 4 MiB cap and kill the stream.
+    Ok(ObserverClient::new(channel).max_decoding_message_size(16 * 1024 * 1024))
+}
+
+/// The server-side filter: dropped egress flows whose source pod is in `namespace` (`<namespace>/` is Hubble's prefix form). The
+/// reader still checks every field itself ([`crate::select`]); this only keeps the stream small.
+pub fn drop_filter(namespace: &str) -> FlowFilter {
+    FlowFilter {
+        source_pod: vec![format!("{namespace}/")],
+        verdict: vec![Verdict::Dropped as i32],
+        traffic_direction: vec![TrafficDirection::Egress as i32],
+        ..Default::default()
+    }
+}
+
+/// The request: follow new flows only (no history replay: a restarted reader must not re-post what it already did).
+pub fn follow_request(namespace: &str) -> GetFlowsRequest {
+    GetFlowsRequest {
+        follow: true,
+        whitelist: vec![drop_filter(namespace)],
+        ..Default::default()
+    }
+}
+
+/// The delay before retry number `attempt` (0 is the first): doubling from [`INITIAL_BACKOFF`] to [`MAX_BACKOFF`], then jittered
+/// to between half and all of it so many nodes do not redial an agent in step.
+pub fn backoff(attempt: u32, jitter: f64) -> Duration {
+    let base = INITIAL_BACKOFF
+        .saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX))
+        .min(MAX_BACKOFF);
+    base.mul_f64(0.5 + 0.5 * jitter.clamp(0.0, 1.0))
+}
+
+/// Why one connection ended.
+#[derive(Debug)]
+pub enum Ended {
+    /// The dial failed (no socket, permission, agent not listening).
+    Dial(String),
+    /// The stream could not be opened or broke.
+    Stream(String),
+    /// The server closed the stream cleanly.
+    Closed,
+}
+
+/// Keeps one `GetFlows` stream open: dial, read until it ends, back off, repeat. Every flow goes to `on_flow`. The `connected`
+/// gauge is 1 while a stream is open. Runs until `stop` resolves.
+pub async fn run(
+    socket: PathBuf,
+    namespace: String,
+    metrics: &Metrics,
+    on_flow: impl Fn(Flow),
+    stop: impl Future<Output = ()>,
+) {
+    let once = || stream_once(&socket, &namespace, metrics, &on_flow);
+    reconnect_loop(once, &socket, metrics, stop).await;
+}
+
+/// The retry policy around one connection attempt `once`: after it ends, wait [`backoff`] (restarting from the first step when the
+/// connection had stayed up for [`HEALTHY_AFTER`]) and try again, until `stop` resolves.
+pub async fn reconnect_loop<Fut: Future<Output = Ended>>(
+    once: impl Fn() -> Fut,
+    socket: &Path,
+    metrics: &Metrics,
+    stop: impl Future<Output = ()>,
+) {
+    tokio::pin!(stop);
+    let mut attempt: u32 = 0;
+    loop {
+        let started = Instant::now();
+        let ended = tokio::select! {
+            () = &mut stop => return,
+            e = once() => e,
+        };
+        metrics.connected(false);
+        if started.elapsed() >= HEALTHY_AFTER {
+            attempt = 0;
+        }
+        let wait = backoff(attempt, rand::random::<f64>());
+        attempt = attempt.saturating_add(1);
+        eprintln!(
+            "kubeclaw-flow-reader: hubble {} ended ({ended:?}); redialling in {wait:?}",
+            socket.display()
+        );
+        tokio::select! { () = &mut stop => return, () = tokio::time::sleep(wait) => {} }
+    }
+}
+
+async fn stream_once(
+    socket: &Path,
+    namespace: &str,
+    metrics: &Metrics,
+    on_flow: &impl Fn(Flow),
+) -> Ended {
+    let mut client = match connect(socket).await {
+        Ok(c) => c,
+        Err(e) => return Ended::Dial(e.to_string()),
+    };
+    let mut stream = match client.get_flows(follow_request(namespace)).await {
+        Ok(r) => r.into_inner(),
+        Err(e) => return Ended::Stream(e.to_string()),
+    };
+    metrics.connected(true);
+    loop {
+        match stream.message().await {
+            Ok(Some(resp)) => {
+                use proto::observer::get_flows_response::ResponseTypes;
+                match resp.response_types {
+                    Some(ResponseTypes::Flow(f)) => on_flow(f),
+                    Some(ResponseTypes::LostEvents(l)) => metrics.lost(l.num_events_lost),
+                    _ => {}
+                }
+            }
+            Ok(None) => return Ended::Closed,
+            Err(e) => return Ended::Stream(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+    use std::sync::Mutex;
+
+    #[test]
+    fn backoff_doubles_to_the_cap_with_bounded_jitter() {
+        let full: Vec<u64> = (0..9).map(|a| backoff(a, 1.0).as_millis() as u64).collect();
+        assert_eq!(
+            full,
+            [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]
+        );
+        assert_eq!(backoff(0, 0.0), Duration::from_millis(250));
+        assert_eq!(
+            backoff(40, 1.0),
+            MAX_BACKOFF,
+            "a huge attempt count must not overflow"
+        );
+        assert_eq!(backoff(3, 7.0), backoff(3, 1.0), "jitter is clamped");
+    }
+
+    #[test]
+    fn the_request_follows_and_filters_to_dropped_egress_of_the_namespace() {
+        let r = follow_request("kubeclaw");
+        assert!(r.follow);
+        assert_eq!(r.number, 0, "no history replay");
+        let f = &r.whitelist[0];
+        assert_eq!(f.source_pod, ["kubeclaw/"]);
+        assert_eq!(f.verdict, [Verdict::Dropped as i32]);
+        assert_eq!(f.traffic_direction, [TrafficDirection::Egress as i32]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnects_with_backoff_when_the_socket_is_missing() {
+        // The real dial against a path that does not exist, under a paused clock: the loop must keep redialling, spaced by the
+        // doubling jittered backoff, and report connected 0 throughout.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let metrics = Metrics::new();
+        let times = Mutex::new(Vec::<Instant>::new());
+        let once = || async {
+            times.lock().unwrap().push(Instant::now());
+            match connect(&socket).await {
+                Ok(_) => Ended::Closed,
+                Err(e) => Ended::Dial(e.to_string()),
+            }
+        };
+        let t0 = Instant::now();
+        reconnect_loop(
+            once,
+            &socket,
+            &metrics,
+            tokio::time::sleep(Duration::from_secs(300)),
+        )
+        .await;
+        let times = times.into_inner().unwrap();
+        assert!(
+            times.len() >= 10,
+            "it keeps redialling: {} dials",
+            times.len()
+        );
+        assert!(
+            times.len() <= 20,
+            "no tight loop: {} dials in 300 s",
+            times.len()
+        );
+        assert_eq!(times[0], t0, "the first dial is immediate");
+        for (i, w) in times.windows(2).enumerate() {
+            let gap = w[1] - w[0];
+            let max = backoff(i as u32, 1.0);
+            assert!(
+                gap >= max / 2 && gap <= max,
+                "gap {i} = {gap:?} not within [{:?}, {max:?}]",
+                max / 2
+            );
+        }
+        assert_eq!(metrics.connected_value(), 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_stayed_up_restarts_the_backoff() {
+        let metrics = Metrics::new();
+        let dials = Mutex::new(Vec::<Instant>::new());
+        let once = || async {
+            let n = {
+                let mut d = dials.lock().unwrap();
+                d.push(Instant::now());
+                d.len()
+            };
+            if n == 4 {
+                tokio::time::sleep(HEALTHY_AFTER + Duration::from_secs(1)).await;
+            }
+            Ended::Closed
+        };
+        reconnect_loop(
+            once,
+            Path::new("s"),
+            &metrics,
+            tokio::time::sleep(Duration::from_secs(120)),
+        )
+        .await;
+        let d = dials.into_inner().unwrap();
+        let gap_after_healthy = d[4] - d[3] - (HEALTHY_AFTER + Duration::from_secs(1));
+        assert!(
+            gap_after_healthy <= INITIAL_BACKOFF,
+            "the healthy stream's end waits the first step: {gap_after_healthy:?}"
+        );
+        // The failures before it had grown past it.
+        assert!(d[3] - d[2] > INITIAL_BACKOFF);
+    }
+}
