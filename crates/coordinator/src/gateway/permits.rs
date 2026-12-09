@@ -21,10 +21,17 @@ pub enum Pool {
     Mcp,
     McpNested,
     Other,
+    Egress,
 }
 
 impl Pool {
-    pub const ALL: [Pool; 4] = [Pool::Llm, Pool::Mcp, Pool::McpNested, Pool::Other];
+    pub const ALL: [Pool; 5] = [
+        Pool::Llm,
+        Pool::Mcp,
+        Pool::McpNested,
+        Pool::Other,
+        Pool::Egress,
+    ];
 
     /// The `pool` label of `kubeclaw_gateway_in_flight` and the env suffix (upper-cased).
     pub fn label(self) -> &'static str {
@@ -33,6 +40,7 @@ impl Pool {
             Pool::Mcp => "mcp",
             Pool::McpNested => "mcp_nested",
             Pool::Other => "other",
+            Pool::Egress => "egress",
         }
     }
 
@@ -52,6 +60,7 @@ impl Pool {
             Pool::Mcp => 1,
             Pool::McpNested => 2,
             Pool::Other => 3,
+            Pool::Egress => 4,
         }
     }
 
@@ -61,6 +70,7 @@ impl Pool {
             Pool::Mcp => "MCP",
             Pool::McpNested => "MCP_NESTED",
             Pool::Other => "OTHER",
+            Pool::Egress => "EGRESS",
         }
     }
 }
@@ -78,13 +88,14 @@ pub struct PoolLimits {
     pub per_caller: usize,
 }
 
-/// The four route pools' settings.
+/// The route pools' settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
     pub llm: PoolLimits,
     pub mcp: PoolLimits,
     pub mcp_nested: PoolLimits,
     pub other: PoolLimits,
+    pub egress: PoolLimits,
 }
 
 impl Default for PoolConfig {
@@ -95,6 +106,7 @@ impl Default for PoolConfig {
             mcp: l(32, 8),
             mcp_nested: l(16, 8),
             other: l(16, 8),
+            egress: l(8, 8),
         }
     }
 }
@@ -112,6 +124,7 @@ impl PoolConfig {
             mcp: l,
             mcp_nested: l,
             other: l,
+            egress: l,
         }
     }
 
@@ -121,6 +134,7 @@ impl PoolConfig {
             Pool::Mcp => self.mcp,
             Pool::McpNested => self.mcp_nested,
             Pool::Other => self.other,
+            Pool::Egress => self.egress,
         }
     }
 
@@ -130,6 +144,7 @@ impl PoolConfig {
             Pool::Mcp => &mut self.mcp,
             Pool::McpNested => &mut self.mcp_nested,
             Pool::Other => &mut self.other,
+            Pool::Egress => &mut self.egress,
         }
     }
 
@@ -234,9 +249,9 @@ struct PoolState {
     per_via: ViaCounter,
 }
 
-/// The four route pools.
+/// The five route pools.
 pub(crate) struct PoolSet {
-    pools: [PoolState; 4],
+    pools: [PoolState; 5],
 }
 
 /// A route pool permit, its per-`via` count and the in-flight gauge of its pool; all release on drop.
@@ -325,6 +340,7 @@ mod tests {
             mcp: l,
             mcp_nested: l,
             other: l,
+            egress: l,
         })
     }
 

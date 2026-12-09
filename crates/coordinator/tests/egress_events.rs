@@ -1,0 +1,830 @@
+//! `POST /v1/egress-events` (docs/specs/2026-12-09-v2-egress-visibility.md V3-V6), driven over HTTP against real Postgres: the route's
+//! authentication and refusals, the body and field caps, aggregation and the per-scope caps, the rate limits, the pool, and the backfill
+//! of events that arrived before their `egress_workload` row.
+mod common;
+use common::{gateway_code, insert_user};
+
+use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+use kubeclaw_coordinator::gateway::exchange::ManualClock;
+use kubeclaw_coordinator::gateway::permits::Pool;
+use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+use kubeclaw_coordinator::turn::live::LiveTurns;
+use kubeclaw_policy::SqlPolicyEngine;
+use kubeclaw_store::egress::{register_workload, Workload};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+struct Gw {
+    addr: std::net::SocketAddr,
+    pool: PgPool,
+    ring: KeyRing,
+    state: Arc<GatewayState>,
+    clock: ManualClock,
+    _g: kubeclaw_test_support::Guard,
+}
+
+async fn world_with(env: &'static [(&'static str, &'static str)]) -> Gw {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let ring = KeyRing::generate("k1");
+    let clock = ManualClock::default();
+    let cfg = GatewayConfig::from_lookup(|n| {
+        env.iter()
+            .find(|(k, _)| *k == n)
+            .map(|(_, v)| v.to_string())
+    })
+    .unwrap();
+    let state = Arc::new(
+        GatewayState::try_new(
+            pool.clone(),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            Some(ring.clone()),
+            Arc::new(LiveTurns::default()),
+            cfg,
+            "http://127.0.0.1:1",
+        )
+        .unwrap()
+        .with_egress_clock(clock.clock()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Gw {
+        addr,
+        pool,
+        ring,
+        state,
+        clock,
+        _g: g,
+    }
+}
+
+async fn world() -> Gw {
+    world_with(&[]).await
+}
+
+struct Got {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    text: String,
+}
+impl Got {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap_or(Value::Null)
+    }
+    fn code(&self) -> String {
+        gateway_code(&self.text)
+    }
+}
+
+async fn send(gw: &Gw, headers: &[(&str, String)], body: Vec<u8>) -> Got {
+    let mut req = reqwest::Client::new()
+        .post(format!("http://{}/v1/egress-events", gw.addr))
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, v);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(30), req.body(body).send())
+        .await
+        .expect("no hang")
+        .unwrap();
+    Got {
+        status: resp.status().as_u16(),
+        headers: resp.headers().clone(),
+        text: resp.text().await.unwrap(),
+    }
+}
+
+fn bearer(gw: &Gw) -> (&'static str, String) {
+    (
+        "authorization",
+        format!("Bearer {}", gw.ring.mint_egress_report().unwrap()),
+    )
+}
+
+async fn post(gw: &Gw, body: &Value) -> Got {
+    send(gw, &[bearer(gw)], serde_json::to_vec(body).unwrap()).await
+}
+
+fn ev(dest: &str) -> Value {
+    json!({"entry": "web-public", "dest": dest, "reason": "not_admitted", "workload": null, "principal": null, "turn": null, "at": "2026-12-08T10:13:20Z", "count": 1})
+}
+
+fn ev_with(
+    dest: &str,
+    workload: Option<&str>,
+    principal: Option<Uuid>,
+    turn: Option<&str>,
+) -> Value {
+    let mut e = ev(dest);
+    e["workload"] = json!(workload);
+    e["principal"] = json!(principal.map(|p| p.to_string()));
+    e["turn"] = json!(turn);
+    e
+}
+
+/// (scope, entry, dest, reason, count) of every row, ordered.
+async fn rows(pool: &PgPool) -> Vec<(String, String, String, String, i64)> {
+    sqlx::query_as("SELECT scope, entry, dest, reason, count FROM egress_event ORDER BY scope, entry, dest, reason").fetch_all(pool).await.unwrap()
+}
+
+async fn total_count(pool: &PgPool, scope_like: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(count), 0)::bigint FROM egress_event WHERE scope LIKE $1",
+    )
+    .bind(scope_like)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn workload(job_id: Uuid, principal: Uuid) -> Workload {
+    Workload {
+        job_id,
+        principal,
+        turn_id: Some("turn-w".into()),
+        call_id: Some("call-1".into()),
+        tool: Some("fetcher".into()),
+        task_id: None,
+        agent_run_id: None,
+    }
+}
+
+type Attributed = (
+    String,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+fn counter(name_with_labels: &str) -> u64 {
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(name_with_labels)
+                .and_then(|r| r.strip_prefix(' '))
+        })
+        .map_or(0, |v| v.parse().unwrap())
+}
+
+#[tokio::test]
+async fn an_egress_report_batch_is_stored_and_aggregated() {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let batch = json!({"events": [
+        ev("evil.example.net:443"),
+        {"entry": "web-public", "dest": "evil.example.net:443", "reason": "not_admitted", "workload": null, "principal": null, "turn": null, "at": "2026-12-08T10:13:25Z", "count": 2},
+        {"entry": "web-public", "dest": "evil.example.net:443", "reason": "deny_list", "at": "2026-12-08T10:13:30Z"},
+        ev_with("[2001:db8::1]:443", Some("capability:echo"), Some(user), Some("turn-9")),
+        ev_with("db.internal:5432", None, Some(user), None),
+    ]});
+    let got = post(&gw, &batch).await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(got.json()["accepted"], 5);
+    assert_eq!(
+        rows(&gw.pool).await,
+        vec![
+            (
+                "principal:".to_string() + &user.to_string(),
+                "web-public".into(),
+                "db.internal:5432".into(),
+                "not_admitted".into(),
+                1
+            ),
+            (
+                "turn:turn-9".into(),
+                "web-public".into(),
+                "[2001:db8::1]:443".into(),
+                "not_admitted".into(),
+                1
+            ),
+            (
+                "unattributed".into(),
+                "web-public".into(),
+                "evil.example.net:443".into(),
+                "deny_list".into(),
+                1
+            ),
+            (
+                "unattributed".into(),
+                "web-public".into(),
+                "evil.example.net:443".into(),
+                "not_admitted".into(),
+                3
+            ),
+        ]
+    );
+    let (first, last): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT first_seen, last_seen FROM egress_event WHERE reason = 'not_admitted' AND scope = 'unattributed'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(
+        (first.to_rfc3339(), last.to_rfc3339()),
+        (
+            "2026-12-08T10:13:20+00:00".to_string(),
+            "2026-12-08T10:13:25+00:00".to_string()
+        )
+    );
+    let (src, principal, workload_col): (String, Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT source, principal, workload FROM egress_event WHERE scope = 'turn:turn-9'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (src.as_str(), principal, workload_col.as_deref()),
+        ("broker", Some(user), Some("capability:echo"))
+    );
+    // A second batch adds to the same rows.
+    assert_eq!(
+        post(&gw, &json!({"events": [ev("evil.example.net:443")]}))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(total_count(&gw.pool, "unattributed").await, 5);
+}
+
+#[tokio::test]
+async fn a_delegation_token_cannot_post_egress_events() {
+    let gw = world().await;
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: Uuid::new_v4().to_string(),
+        via: "tool:t".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    let delegation = gw
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    let broker = gw
+        .ring
+        .mint(
+            "w",
+            &Uuid::new_v4().to_string(),
+            &[],
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let body = serde_json::to_vec(&json!({"events": [ev("a.example:443")]})).unwrap();
+    for (what, token) in [
+        ("delegation", delegation),
+        ("broker", broker),
+        ("garbage", "not.a.jwt".to_string()),
+    ] {
+        let got = send(
+            &gw,
+            &[("authorization", format!("Bearer {token}"))],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            (got.status, got.code().as_str()),
+            (401, "invalid_token"),
+            "{what}: {}",
+            got.text
+        );
+    }
+    assert_eq!(send(&gw, &[], body.clone()).await.status, 401, "no token");
+    assert_eq!(
+        send(&gw, &[("authorization", "Basic abc".into())], body.clone())
+            .await
+            .status,
+        401,
+        "not a bearer"
+    );
+    // And the converse: the egress-report token is no delegation (the gateway's other routes refuse it).
+    let egress = gw.ring.mint_egress_report().unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", &egress)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(rows(&gw.pool).await.is_empty(), "nothing was stored");
+}
+
+#[tokio::test]
+async fn the_route_refuses_requests_through_the_gateway_passthrough() {
+    let gw = world().await;
+    let body = serde_json::to_vec(&json!({"events": [ev("a.example:443")]})).unwrap();
+    let (name, authz) = bearer(&gw);
+    let egress = authz.trim_start_matches("Bearer ").to_string();
+    // The broker's passthrough strips `Authorization` and forwards the workload's own credential headers, so what arrives is a workload
+    // credential and no bearer: refused before any token is looked at. A workload cannot smuggle a report token in those headers either.
+    for h in ["x-api-key", "x-kubeclaw-delegation", "x-kubeclaw-token"] {
+        let got = send(&gw, &[(h, "a-workload-credential".into())], body.clone()).await;
+        assert_eq!(
+            (got.status, got.code().as_str()),
+            (403, "not_permitted"),
+            "{h}: {}",
+            got.text
+        );
+        let got = send(&gw, &[(h, egress.clone())], body.clone()).await;
+        assert_eq!(got.status, 403, "{h} carrying a report token");
+        // Even a valid bearer does not rescue a request that also carries a workload credential.
+        let got = send(&gw, &[(name, authz.clone()), (h, "x".into())], body.clone()).await;
+        assert_eq!(got.status, 403, "{h} next to a valid bearer");
+    }
+    assert!(rows(&gw.pool).await.is_empty());
+    // The broker's own reporter (a bearer and nothing else) is admitted.
+    assert_eq!(send(&gw, &[(name, authz)], body).await.status, 200);
+}
+
+#[tokio::test]
+async fn body_item_and_field_caps_are_enforced() {
+    let gw = world().await;
+    let many: Vec<Value> = (0..101).map(|i| ev(&format!("h{i}.example:443"))).collect();
+    let got = post(&gw, &json!({"events": many})).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (400, "invalid_request_error"),
+        "101 events: {}",
+        got.text
+    );
+    let hundred: Vec<Value> = (0..100).map(|i| ev(&format!("h{i}.example:443"))).collect();
+    assert_eq!(
+        post(&gw, &json!({"events": hundred})).await.status,
+        200,
+        "100 events is the limit"
+    );
+    // 64 KiB body cap: 413 (the broker drops it; its batches are far smaller).
+    let big = format!("{{\"events\": [], \"pad\": \"{}\"}}", "x".repeat(70 * 1024));
+    assert_eq!(
+        send(&gw, &[bearer(&gw)], big.into_bytes()).await.status,
+        413
+    );
+    // Malformed requests are 400.
+    for (what, body) in [
+        ("not json", b"nope".to_vec()),
+        ("no events", br#"{"other": []}"#.to_vec()),
+        ("events not an array", br#"{"events": 3}"#.to_vec()),
+        (
+            "repeated top-level key",
+            br#"{"events": [], "events": []}"#.to_vec(),
+        ),
+    ] {
+        let got = send(&gw, &[bearer(&gw)], body).await;
+        assert_eq!(got.status, 400, "{what}: {}", got.text);
+    }
+    // Field caps skip the event, keep the rest of the batch, and the batch is still accepted.
+    let mut long_dest = ev("ok.example:443");
+    long_dest["dest"] = json!(format!("{}:443", "a".repeat(252)));
+    assert!(long_dest["dest"].as_str().unwrap().len() > 255);
+    let mut long_entry = ev("e.example:443");
+    long_entry["entry"] = json!("e".repeat(129));
+    let mut long_workload = ev("w.example:443");
+    long_workload["workload"] = json!("w".repeat(129));
+    let mut bad_reason = ev("r.example:443");
+    bad_reason["reason"] = json!("because");
+    let mut zero = ev("z.example:443");
+    zero["count"] = json!(0);
+    let mut bad_at = ev("t.example:443");
+    bad_at["at"] = json!("yesterday");
+    let mut edge = ev("edge.example:443");
+    edge["entry"] = json!("e".repeat(128));
+    edge["workload"] = json!("w".repeat(128));
+    let got = post(&gw, &json!({"events": [long_dest.clone(), long_entry, long_workload, bad_reason, zero, bad_at, edge]})).await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(
+        (
+            got.json()["accepted"].clone(),
+            got.json()["invalid"].clone()
+        ),
+        (json!(1), json!(6))
+    );
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT dest FROM egress_event WHERE dest = 'edge.example:443'")
+            .fetch_all(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 1, "the event at every cap is stored");
+    // A non-empty batch with no valid event is a 400.
+    assert_eq!(post(&gw, &json!({"events": [long_dest]})).await.status, 400);
+}
+
+#[tokio::test]
+async fn dest_with_a_path_or_control_characters_is_refused() {
+    let gw = world().await;
+    for bad in [
+        "host.example:443/path",
+        "host.example:443?x=1",
+        "https://host.example:443",
+        "user@host.example:443",
+        "host.example",
+        "host.example:0",
+        "host.example:99999",
+        "host\n.example:443",
+        "host.example:44\t3",
+        "ho\u{0}st.example:443",
+        "host.example :443",
+        "host.example:443#f",
+        "[::1:443",
+    ] {
+        let got = post(&gw, &json!({"events": [ev(bad)]})).await;
+        assert_eq!(got.status, 400, "{bad:?}: {}", got.text);
+    }
+    let mut ctrl_entry = ev("host.example:443");
+    ctrl_entry["entry"] = json!("web\npublic");
+    assert_eq!(
+        post(&gw, &json!({"events": [ctrl_entry]})).await.status,
+        400
+    );
+    let mut ctrl_turn = ev("host.example:443");
+    ctrl_turn["turn"] = json!("t\u{7}");
+    assert_eq!(post(&gw, &json!({"events": [ctrl_turn]})).await.status, 400);
+    assert!(
+        rows(&gw.pool).await.is_empty(),
+        "no refused event was stored"
+    );
+    for good in ["host.example:443", "10.0.0.1:5432", "[2001:db8::1]:443"] {
+        assert_eq!(
+            post(&gw, &json!({"events": [ev(good)]})).await.status,
+            200,
+            "{good}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fifty_distinct_dests_per_job_then_fold() {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let (job, other_job) = (Uuid::new_v4(), Uuid::new_v4());
+    register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
+    register_workload(&gw.pool, &workload(other_job, user))
+        .await
+        .unwrap();
+    let job_s = job.to_string();
+    for chunk in 0..3 {
+        gw.clock.advance(Duration::from_secs(5));
+        let events: Vec<Value> = (chunk * 40..chunk * 40 + 40)
+            .map(|i| ev_with(&format!("d{i}.example:443"), Some(&job_s), None, None))
+            .collect();
+        assert_eq!(post(&gw, &json!({"events": events})).await.status, 200);
+    }
+    let scope = format!("job:{job}");
+    let in_scope: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT dest, reason, count FROM egress_event WHERE scope = $1 ORDER BY dest",
+    )
+    .bind(&scope)
+    .fetch_all(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(in_scope.len(), 51, "50 distinct rows plus the fold row");
+    let fold: Vec<_> = in_scope
+        .iter()
+        .filter(|(d, r, _)| d == "*" && r == "other")
+        .collect();
+    assert_eq!(fold.len(), 1);
+    assert_eq!(fold[0].2, 70, "120 events - 50 kept");
+    assert_eq!(
+        total_count(&gw.pool, &scope).await,
+        120,
+        "nothing is lost, only folded"
+    );
+    // A destination already stored keeps counting under its own row beyond the cap.
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("d0.example:443", Some(&job_s), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let d0: i64 = sqlx::query_scalar(
+        "SELECT count FROM egress_event WHERE scope = $1 AND dest = 'd0.example:443'",
+    )
+    .bind(&scope)
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(d0, 2);
+    // Another job has its own budget.
+    gw.clock.advance(Duration::from_secs(5));
+    assert_eq!(post(&gw, &json!({"events": [ev_with("fresh.example:443", Some(&other_job.to_string()), None, None)]})).await.status, 200);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_event WHERE scope = $1")
+        .bind(format!("job:{other_job}"))
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // Turn scope: the same rule for events that only name a turn.
+    for chunk in 0..2 {
+        gw.clock.advance(Duration::from_secs(5));
+        let events: Vec<Value> = (chunk * 40..chunk * 40 + 40)
+            .map(|i| ev_with(&format!("t{i}.example:443"), None, None, Some("turn-flood")))
+            .collect();
+        assert_eq!(post(&gw, &json!({"events": events})).await.status, 200);
+    }
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM egress_event WHERE scope = 'turn:turn-flood'")
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 51);
+    assert_eq!(total_count(&gw.pool, "turn:turn-flood").await, 80);
+}
+
+#[tokio::test]
+async fn unattributed_rows_cap_then_fold() {
+    let gw = world().await;
+    for chunk in 0..101 {
+        gw.clock.advance(Duration::from_secs(1));
+        let events: Vec<Value> = (chunk * 100..chunk * 100 + 100)
+            .map(|i| ev(&format!("h{i}.example:443")))
+            .collect();
+        let got = post(&gw, &json!({"events": events})).await;
+        assert_eq!(got.status, 200, "chunk {chunk}: {}", got.text);
+        assert_eq!(got.json()["rate_limited"], 0, "chunk {chunk}");
+    }
+    let (rows_n, sum): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), SUM(count)::bigint FROM egress_event WHERE scope = 'unattributed'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows_n, 10_001, "10000 distinct rows plus the fold row");
+    assert_eq!(sum, 10_100, "every event is counted");
+    let fold: i64 = sqlx::query_scalar("SELECT count FROM egress_event WHERE scope = 'unattributed' AND dest = '*' AND reason = 'other'").fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(fold, 100);
+}
+
+#[tokio::test]
+async fn per_principal_and_per_source_rate_limits_drop_and_count() {
+    let gw = world().await;
+    let (alice, bob) = (
+        insert_user(&gw.pool, "alice").await.0,
+        insert_user(&gw.pool, "bob").await.0,
+    );
+    let before = counter(r#"kubeclaw_egress_events_rate_limited_total{source="broker"}"#);
+    let batch = |n: usize, p: Uuid, tag: &str| json!({"events": (0..n).map(|i| ev_with(&format!("{tag}{i}.example:443"), None, Some(p), None)).collect::<Vec<_>>()});
+    let mut limited = 0u64;
+    for _ in 0..6 {
+        let got = post(&gw, &batch(100, alice, "a")).await;
+        assert_eq!(
+            got.status, 200,
+            "a limited batch is still accepted: {}",
+            got.text
+        );
+        limited += got.json()["rate_limited"].as_u64().unwrap();
+    }
+    assert_eq!(limited, 100, "burst 500 of 600");
+    assert_eq!(
+        total_count(&gw.pool, &format!("principal:{alice}")).await,
+        500
+    );
+    // Another principal is not affected.
+    assert_eq!(
+        post(&gw, &batch(100, bob, "b")).await.json()["rate_limited"],
+        0
+    );
+    // 100 per second come back.
+    gw.clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        post(&gw, &batch(100, alice, "c")).await.json()["rate_limited"],
+        0
+    );
+    assert_eq!(
+        post(&gw, &batch(1, alice, "d")).await.json()["rate_limited"],
+        1
+    );
+    assert_eq!(
+        counter(r#"kubeclaw_egress_events_rate_limited_total{source="broker"}"#) - before,
+        101
+    );
+    // Events with no principal share the per-source bucket: burst 1000, then 200 per second.
+    let anon = |tag: &str| json!({"events": (0..100).map(|i| ev(&format!("{tag}{i}.example:443"))).collect::<Vec<_>>()});
+    let mut limited = 0u64;
+    for i in 0..11 {
+        limited += post(&gw, &anon(&format!("s{i}-"))).await.json()["rate_limited"]
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(limited, 100);
+    assert_eq!(total_count(&gw.pool, "unattributed").await, 1000);
+    gw.clock.advance(Duration::from_secs(1));
+    assert_eq!(post(&gw, &anon("u1-")).await.json()["rate_limited"], 0);
+    assert_eq!(post(&gw, &anon("u2-")).await.json()["rate_limited"], 0);
+    assert_eq!(post(&gw, &anon("u3-")).await.json()["rate_limited"], 100);
+}
+
+#[tokio::test]
+async fn an_event_before_its_workload_row_is_backfilled_once() {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let job = Uuid::new_v4();
+    let js = job.to_string();
+    let upper = js.to_uppercase();
+    // Before the row exists: stored without attribution (one under the workload only, one that names a turn, one with an uppercase id).
+    let got = post(
+        &gw,
+        &json!({"events": [
+            ev_with("a.example:443", Some(&js), None, None),
+            ev_with("b.example:443", Some(&upper), None, Some("turn-evt")),
+            ev_with("a.example:443", Some(&js), None, None),
+        ]}),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM egress_event WHERE job_id IS NULL AND principal IS NULL"
+        )
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap(),
+        2
+    );
+    let moved = register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
+    assert_eq!(moved, 2);
+    let attributed: Vec<Attributed> =
+        sqlx::query_as("SELECT scope, dest, principal, job_id, turn_id, call_id, tool, count FROM egress_event ORDER BY dest").fetch_all(&gw.pool).await.unwrap();
+    let scope = format!("job:{job}");
+    assert_eq!(
+        attributed,
+        vec![
+            (
+                scope.clone(),
+                "a.example:443".into(),
+                Some(user),
+                Some(job),
+                Some("turn-w".into()),
+                Some("call-1".into()),
+                Some("fetcher".into()),
+                2
+            ),
+            // The turn the event itself named is kept (a set column is never overwritten); the rest is filled.
+            (
+                scope.clone(),
+                "b.example:443".into(),
+                Some(user),
+                Some(job),
+                Some("turn-evt".into()),
+                Some("call-1".into()),
+                Some("fetcher".into()),
+                1
+            ),
+        ]
+    );
+    // Exactly once: a second registration moves nothing and changes nothing.
+    assert_eq!(
+        register_workload(&gw.pool, &workload(job, user))
+            .await
+            .unwrap(),
+        0
+    );
+    let again: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT scope, dest, count FROM egress_event ORDER BY dest")
+            .fetch_all(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(again.iter().map(|r| r.2).sum::<i64>(), 3);
+    assert!(again.iter().all(|r| r.0 == scope));
+    // An event after the row is attributed at ingest, into the same row.
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("a.example:443", Some(&js), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let a: i64 = sqlx::query_scalar("SELECT count FROM egress_event WHERE dest = 'a.example:443'")
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(a, 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM egress_event")
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_backfill_respects_the_jobs_row_cap() {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let job = Uuid::new_v4();
+    let js = job.to_string();
+    for chunk in 0..2 {
+        gw.clock.advance(Duration::from_secs(1));
+        let events: Vec<Value> = (chunk * 40..chunk * 40 + 40)
+            .map(|i| ev_with(&format!("d{i}.example:443"), Some(&js), None, None))
+            .collect();
+        assert_eq!(post(&gw, &json!({"events": events})).await.status, 200);
+    }
+    assert_eq!(
+        register_workload(&gw.pool, &workload(job, user))
+            .await
+            .unwrap(),
+        80
+    );
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_event WHERE scope = $1")
+        .bind(format!("job:{job}"))
+        .fetch_one(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 51, "the moved rows are folded past 50");
+    assert_eq!(total_count(&gw.pool, &format!("job:{job}")).await, 80);
+}
+
+#[tokio::test]
+async fn egress_pool_429_with_retry_after() {
+    let gw = world_with(&[
+        ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_EGRESS", "1"),
+        ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS", "1"),
+    ])
+    .await;
+    assert_eq!(gw.state.pool_available(Pool::Egress), 1);
+    // A request whose body stalls holds the pool's only permit.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    let (addr, auth) = (gw.addr, bearer(&gw).1);
+    let stalled = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1/egress-events"))
+            .header("authorization", auth)
+            .body(reqwest::Body::wrap_stream(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ))
+            .send()
+            .await
+    });
+    tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
+    for _ in 0..500 {
+        if gw.state.pool_available(Pool::Egress) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        gw.state.pool_available(Pool::Egress),
+        0,
+        "the stalled request holds the permit"
+    );
+    let got = post(&gw, &json!({"events": [ev("a.example:443")]})).await;
+    assert_eq!(
+        (got.status, got.code().as_str()),
+        (429, "concurrency_cap"),
+        "{}",
+        got.text
+    );
+    assert_eq!(got.headers.get("retry-after").unwrap(), "1");
+    assert!(rows(&gw.pool).await.is_empty());
+    drop(tx);
+    let _ = stalled.await;
+    for _ in 0..500 {
+        if gw.state.pool_available(Pool::Egress) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        post(&gw, &json!({"events": [ev("a.example:443")]}))
+            .await
+            .status,
+        200,
+        "the permit came back"
+    );
+}
+
+#[tokio::test]
+async fn the_route_is_post_only_and_defaults_the_egress_pool_to_eight() {
+    let gw = world().await;
+    assert_eq!(gw.state.pool_available(Pool::Egress), 8);
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/v1/egress-events", gw.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 405);
+    let text = kubeclaw_coordinator::metrics::render_all();
+    assert!(
+        text.contains(r#"kubeclaw_gateway_in_flight{pool="egress"} "#),
+        "{text}"
+    );
+}

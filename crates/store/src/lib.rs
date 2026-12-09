@@ -28,6 +28,7 @@ pub mod capability_health;
 pub mod channel_outbound;
 pub mod conversation;
 pub mod db;
+pub mod egress;
 #[doc(hidden)]
 pub mod fixture;
 pub mod hook_config;

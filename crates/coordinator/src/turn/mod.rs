@@ -12,6 +12,7 @@ pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
 pub mod durable;
+pub(crate) mod egress;
 pub(crate) mod delegation;
 pub mod failure;
 mod body;
@@ -2388,6 +2389,7 @@ async fn dispatch_sandbox(
     snapshot: &sandbox::SandboxSnapshot,
     arguments: serde_json::Value,
     pre: Option<uuid::Uuid>,
+    tool_use_id: &str,
 ) -> anyhow::Result<DispatchResult> {
     let refused = |label: &str, outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(label, outcome);
@@ -2467,6 +2469,7 @@ async fn dispatch_sandbox(
             return Ok(refusal.result());
         }
     };
+    egress::register_job(deps, ctx, &row.name, Some(tool_use_id), &mut invocation).await;
     let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
     let ran = match held.as_mut() {
         Some(h) => match h.guarded(ran).await {
@@ -2620,7 +2623,7 @@ async fn dispatch_external_tool_call(
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
-        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre).await,
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre, tool_use_id).await,
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -2764,8 +2767,7 @@ async fn dispatch_external_tool_call(
             // V4-V7: the tool's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
             // barrier when this call ends, however it ends (a drop included).
             let mut held = match volume::prepare(
-                deps,
-                ctx,
+                deps, ctx,
                 &manifest.volumes,
                 &manifest.name,
                 &mut invocation,
@@ -2776,6 +2778,7 @@ async fn dispatch_external_tool_call(
                 Ok(h) => h,
                 Err(refusal) => return Ok(refusal.result()),
             };
+            egress::register_job(deps, ctx, &manifest.name, Some(tool_use_id), &mut invocation).await;
             let ran = deps.jobs.run_with_services(
                 manifest,
                 &invocation,

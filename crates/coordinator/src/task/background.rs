@@ -1195,6 +1195,7 @@ async fn start_inner(
     .await;
     match outcome {
         Ok(CreateOutcome::Created(row)) => {
+            crate::turn::egress::register_task(deps, ctx, name, task_id.0).await;
             let started = job_started_json(&row, name);
             let audited = row.clone();
             let req = BackgroundStart {

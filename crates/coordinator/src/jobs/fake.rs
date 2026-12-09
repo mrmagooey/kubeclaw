@@ -245,12 +245,27 @@ pub struct FakeJobRunner {
     /// listing, an admission and a dispatch).
     ready_hook: Mutex<Option<ReadyHook>>,
     ready_calls: std::sync::atomic::AtomicUsize,
+    /// (tool name, the Job id the call carried, whether its `egress_workload` row existed when `run` was entered). The second is checked only
+    /// when `probe_egress_workloads` gave this fake a pool.
+    job_ids: Mutex<Vec<RecordedJobId>>,
+    workload_probe: Mutex<Option<sqlx::PgPool>>,
 }
+
+/// (tool name, Job id, whether its egress workload row existed when `run` was entered) of one call.
+type RecordedJobId = (String, Option<uuid::Uuid>, Option<bool>);
 
 /// The type of the `sandbox_network_ready` test hook.
 pub type ReadyHook = Arc<dyn Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl FakeJobRunner {
+    /// From now on every `run` checks whether the call's `egress_workload` row exists (see `job_ids_for`).
+    pub fn probe_egress_workloads(&self, pool: sqlx::PgPool) {
+        *self.workload_probe.lock().unwrap() = Some(pool);
+    }
+    /// (job id, whether its egress workload row existed at dispatch; `None` unless probing) of every call to `tool_name`, in call order.
+    pub fn job_ids_for(&self, tool_name: &str) -> Vec<(Option<uuid::Uuid>, Option<bool>)> {
+        self.job_ids.lock().unwrap().iter().filter(|(n, ..)| n == tool_name).map(|(_, j, r)| (*j, *r)).collect()
+    }
     /// Installs (or removes) the `sandbox_network_ready` hook; the call counter restarts at zero.
     pub fn set_sandbox_ready_hook(&self, hook: Option<ReadyHook>) {
         self.ready_calls.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -418,6 +433,8 @@ impl FakeJobRunner {
             vols: Mutex::new(Vols::default()),
             ready_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
+            job_ids: Mutex::new(Vec::new()),
+            workload_probe: Mutex::new(None),
         }
     }
 
@@ -904,6 +921,12 @@ impl JobRunner for FakeJobRunner {
     ) -> anyhow::Result<JobResult> {
         crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(tool).await?;
+        let probe = self.workload_probe.lock().unwrap().clone();
+        let registered = match (probe, inv.job_id) {
+            (Some(pool), Some(id)) => kubeclaw_store::egress::workload_exists(&pool, id).await.ok(),
+            _ => None,
+        };
+        self.job_ids.lock().unwrap().push((tool.name.clone(), inv.job_id, registered));
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),

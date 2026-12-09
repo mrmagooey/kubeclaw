@@ -3,7 +3,7 @@
 //!
 //! - `kubeclaw_gateway_requests_total{route,outcome}` and `kubeclaw_gateway_request_seconds{route}`:
 //!   one observation per routed request, made by the `router()` middleware (`record_request`).
-//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit, by pool (`pre_auth`, `llm`, `mcp`, `mcp_nested`, `other`).
+//! - `kubeclaw_gateway_in_flight{pool}`: requests holding a gateway permit, by pool (`pre_auth`, `llm`, `mcp`, `mcp_nested`, `other`, `egress`).
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
@@ -21,7 +21,8 @@ const BUCKETS: &[f64] = &[
 ];
 
 /// The `route` label values.
-pub const ROUTES: [&str; 9] = [
+pub const ROUTES: [&str; 10] = [
+    "egress_events",
     "mcp",
     "messages",
     "chat",
@@ -50,7 +51,7 @@ static REQUEST_SECONDS: HistogramVec = HistogramVec::new(
 );
 static IN_FLIGHT: GaugeVec = GaugeVec::new(
     "kubeclaw_gateway_in_flight",
-    "Workload gateway requests currently holding a permit, by pool (pre_auth, llm, mcp, mcp_nested, other); a request holds pre_auth until it is authenticated and then its route pool, and a streamed response holds the route pool for the stream's lifetime.",
+    "Workload gateway requests currently holding a permit, by pool (pre_auth, llm, mcp, mcp_nested, other, egress); a request holds pre_auth until it is authenticated and then its route pool, and a streamed response holds the route pool for the stream's lifetime.",
     &["pool"],
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
@@ -64,6 +65,33 @@ static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(
     &["capability"],
     BUCKETS,
 );
+
+static EGRESS_RATE_LIMITED: CounterVec = CounterVec::new(
+    "kubeclaw_egress_events_rate_limited_total",
+    "Egress events (counting each event's repeat count) the coordinator dropped at ingest because a per-principal (100 per second, burst 500) or per-source (200 per second, burst 1000, events without a principal) rate limit was spent, by source (broker).",
+    &["source"],
+);
+static EGRESS_EVENTS: CounterVec = CounterVec::new(
+    "kubeclaw_egress_events_total",
+    "Egress events received on POST /v1/egress-events by result: stored (own row), folded (added to the job's, turn's or unattributed scope's fold row because the scope was over its cap) or invalid (skipped because a field failed validation).",
+    &["result"],
+);
+
+/// Egress event ingest counters.
+pub struct EgressCounts;
+
+impl EgressCounts {
+    pub fn rate_limited(source: &str, n: u64) {
+        EGRESS_RATE_LIMITED.add(&[source], n);
+    }
+    pub fn invalid(n: u64) {
+        EGRESS_EVENTS.add(&["invalid"], n);
+    }
+    pub fn ingested(stored: u64, folded: u64) {
+        EGRESS_EVENTS.add(&["stored"], stored);
+        EGRESS_EVENTS.add(&["folded"], folded);
+    }
+}
 
 /// Records one request. `route` is one of `ROUTES`.
 pub fn record_request(route: &'static str, outcome: &str, elapsed: Duration) {
@@ -136,6 +164,7 @@ pub fn route_label(path: &str) -> Option<&'static str> {
         "/v1/embeddings" => "embeddings",
         "/v1/service-token" => "exchange",
         "/v1/agent-runs" => "agent_runs",
+        "/v1/egress-events" => "egress_events",
         p if p.starts_with("/v1/attachments/") => "attachments",
         p if p.starts_with("/v1/tasks/self/") => "task_self",
         p if p.starts_with("/v1/tasks/") => "tasks",
@@ -186,14 +215,20 @@ pub async fn middleware(
 /// Appends the five families.
 pub fn render(out: &mut String) {
     // Every pool exists from the start so the gauge is scrapeable at 0.
-    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+    for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
         IN_FLIGHT.with(&[pool]);
+    }
+    EGRESS_RATE_LIMITED.with(&["broker"]);
+    for result in ["stored", "folded", "invalid"] {
+        EGRESS_EVENTS.with(&[result]);
     }
     REQUESTS.render(out);
     REQUEST_SECONDS.render(out);
     IN_FLIGHT.render(out);
     TOOL_CALLS.render(out);
     TOOL_CALL_SECONDS.render(out);
+    EGRESS_RATE_LIMITED.render(out);
+    EGRESS_EVENTS.render(out);
 }
 
 #[cfg(test)]
@@ -228,7 +263,7 @@ mod tests {
                 "{name}: {text}"
             );
         }
-        for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other"] {
+        for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
             assert!(
                 text.contains(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}} ")),
                 "{pool}: {text}"
