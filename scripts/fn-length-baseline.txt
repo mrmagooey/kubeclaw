@@ -43,9 +43,8 @@ crates/coordinator/src/turn/body.rs::run_turn_body 367
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
 # reason: egress visibility E1 (V6) registers the tool Job's id before dispatch
-crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 419
+crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 414
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 213
-crates/coordinator/src/turn/warm.rs::dispatch 206
 crates/store/src/conversation.rs::erase_attempt 390
 crates/store/src/fixture.rs::seed_e2e_fixture 212
 crates/store/src/principal_erase.rs::erase_principal_rows_once 214
