@@ -45,6 +45,7 @@
 18.00 capability_conformance 2
 18.00 schedule_lifecycle 1
 18.00 tool_pod_small 3
+109.33 egress_cni 1
 106.00 tool_direct_egress 1
 75.00 egress_events 1
 17.00 graceful_shutdown 2
