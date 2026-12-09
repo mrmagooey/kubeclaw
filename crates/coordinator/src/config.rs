@@ -809,7 +809,8 @@ impl CoordinatorConfig {
             retention_task_result_days,
             retention_agent_run_days,
             retention_turn_days,
-            retention_usage_days, retention_usage_daily_days,
+            retention_usage_days,
+            retention_usage_daily_days,
             retention_conversation_days,
             retention_egress_event_days: parse_retention_days("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", lookup("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS").as_deref(), 30, 1, 3650)?,
             model_prices,
@@ -1548,6 +1549,7 @@ mod tests {
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_EGRESS_EVENT_RETENTION_DAYS",
         "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
@@ -2790,6 +2792,7 @@ mod tests {
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
             ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
+            ("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", 30, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
@@ -2803,6 +2806,26 @@ mod tests {
         }
         let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
         assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn the_egress_event_retention_variable_reaches_its_setting_and_a_bad_value_aborts() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let days = |v: Option<&str>| {
+            match v {
+                Some(v) => std::env::set_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", v),
+                None => std::env::remove_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"),
+            }
+            CoordinatorConfig::from_env().map(|c| crate::retention::RetentionSettings::from_config(&c).egress_event_days)
+        };
+        assert_eq!((days(None).unwrap(), days(Some("0")).unwrap(), days(Some("1")).unwrap(), days(Some("3650")).unwrap()), (30, 0, 1, 3650));
+        for bad in ["3651", "x", "-1"] {
+            assert!(days(Some(bad)).unwrap_err().to_string().contains("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"), "{bad}");
+        }
+        clear_all();
     }
 
     #[test]

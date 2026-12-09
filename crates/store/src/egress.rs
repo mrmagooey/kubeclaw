@@ -160,9 +160,20 @@ fn timed_out(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// Records a tool Job's attribution BEFORE the Job is created: one INSERT, idempotent on `job_id`. A fresh job id has no earlier events,
-/// so nothing is backfilled here; events that arrived under `workload:<id>` anyway are moved by the next ingest that names it.
+/// Records a tool Job's attribution BEFORE the Job is created: idempotent on `job_id`, and never for an erased user. A fresh job id has no
+/// earlier events, so nothing is backfilled here; events that arrived under `workload:<id>` anyway are moved by the next ingest that names it.
+/// The user row is read `FOR SHARE` first: a principal erase holds it `FOR UPDATE` for its whole transaction, so a registration either
+/// commits before the erase (and the erase deletes it) or waits for the erase, sees `erased_at` and registers nothing.
 pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let erased: Option<bool> =
+        sqlx::query_scalar(r#"SELECT erased_at IS NOT NULL FROM "user" WHERE id = $1 FOR SHARE"#)
+            .bind(w.principal)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if erased == Some(true) {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO egress_workload (job_id, principal, turn_id, call_id, tool, task_id, agent_run_id) VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (job_id) DO NOTHING",
@@ -174,8 +185,9 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()
     .bind(&w.tool)
     .bind(w.task_id)
     .bind(w.agent_run_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -220,8 +232,10 @@ type StoredRow = (
 /// Rows moved per statement of a backfill.
 const BACKFILL_CHUNK: i64 = 500;
 
-/// Moves every row stored under `workload:<job>` under the job (re-scoping merges counts into the job's own rows and applies its cap),
-/// in chunks. The registered mapping wins over a column the row got from its event. Fold rows never carry a workload, so they are never here.
+/// Moves every row stored under `workload:<job>` under the job, in chunks, keeping each row's id (so a list walked by id does not skip or
+/// repeat it): a row whose target key does not exist is re-scoped in place when the job's scope has room (the registered mapping wins over
+/// a column the row got from its event); a row whose target key exists is merged into it and deleted; a row beyond the job's cap is added
+/// to the job's fold row and deleted. Fold rows never carry a workload, so they are never here.
 async fn backfill(
     conn: &mut PgConnection,
     w: &Attr,
@@ -232,8 +246,8 @@ async fn backfill(
     let mut moved = 0;
     loop {
         let rows: Vec<StoredRow> = sqlx::query_as(
-            "DELETE FROM egress_event WHERE id IN (SELECT id FROM egress_event WHERE scope = $1 ORDER BY id LIMIT $2) \
-             RETURNING id, source, entry, dest, reason, workload, principal, turn_id, call_id, tool, task_id, agent_run_id, count, first_seen, last_seen",
+            "SELECT id, source, entry, dest, reason, workload, principal, turn_id, call_id, tool, task_id, agent_run_id, count, first_seen, last_seen \
+             FROM egress_event WHERE scope = $1 ORDER BY id LIMIT $2",
         )
         .bind(&from)
         .bind(BACKFILL_CHUNK)
@@ -242,11 +256,11 @@ async fn backfill(
         if rows.is_empty() {
             break;
         }
-        // The unattributed group just lost rows: recount it before it is next used.
+        // The unattributed group is about to lose rows: recount it before it is next used.
         used.remove(UNATTRIBUTED);
         moved += rows.len() as u64;
         for (
-            _id,
+            id,
             source,
             entry,
             dest,
@@ -273,26 +287,55 @@ async fn backfill(
                 agent_run_id,
             };
             let attr = w.clone().or(&own);
-            add_row(
-                conn,
-                &Row {
-                    source: &source,
-                    entry: &entry,
-                    dest: &dest,
-                    reason: &reason,
-                    workload: workload.as_deref(),
-                    attr: &attr,
-                    count,
-                    first_seen,
-                    last_seen,
-                },
-                &to,
-                used,
-            )
-            .await?;
+            let row = Row {
+                source: &source,
+                entry: &entry,
+                dest: &dest,
+                reason: &reason,
+                workload: workload.as_deref(),
+                attr: &attr,
+                count,
+                first_seen,
+                last_seen,
+            };
+            if has_room(conn, &to, used).await? && !key_exists(conn, &to, &row).await? {
+                sqlx::query(
+                    "UPDATE egress_event SET scope = $2, principal = $3, job_id = $4, turn_id = $5, call_id = $6, tool = $7, task_id = $8, agent_run_id = $9 WHERE id = $1",
+                )
+                .bind(id)
+                .bind(&to)
+                .bind(attr.principal)
+                .bind(attr.job_id)
+                .bind(&attr.turn_id)
+                .bind(&attr.call_id)
+                .bind(&attr.tool)
+                .bind(attr.task_id)
+                .bind(attr.agent_run_id)
+                .execute(&mut *conn)
+                .await?;
+                note_added(&to, used);
+            } else {
+                // The key exists (merge) or the job is over its cap (fold): add the counts, then drop the source row.
+                add_row(conn, &row, &to, used).await?;
+                sqlx::query("DELETE FROM egress_event WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
+            }
         }
     }
     Ok(moved)
+}
+
+async fn key_exists(conn: &mut PgConnection, scope: &str, r: &Row<'_>) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM egress_event WHERE source = $1 AND scope = $2 AND entry = $3 AND dest = $4 AND reason = $5)")
+        .bind(r.source)
+        .bind(scope)
+        .bind(r.entry)
+        .bind(r.dest)
+        .bind(r.reason)
+        .fetch_one(conn)
+        .await?)
 }
 
 /// One distinct key of a batch: its events folded into one count.
@@ -324,6 +367,7 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
     let mut aggs: BTreeMap<(String, &'static str, String, String, String), Agg> = BTreeMap::new();
     let mut erased: HashMap<Uuid, bool> = HashMap::new();
     let mut out = Ingested::default();
+    let mut backfilled: std::collections::HashSet<String> = std::collections::HashSet::new();
     for e in events {
         let mapped = match &e.workload {
             Some(w) => {
@@ -332,10 +376,6 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
                         Ok(id) => workload_attr(&mut tx, id).await?,
                         Err(_) => None,
                     };
-                    if let Some(m) = &found {
-                        let job = m.job_id.expect("a mapping has its job");
-                        backfill(&mut tx, m, job, &mut used).await?;
-                    }
                     mappings.insert(w.clone(), found);
                 }
                 mappings[w].clone()
@@ -344,6 +384,7 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
         };
         // An erased user is never attributed again (principal erase keeps the user row as a tombstone with `erased_at` set, and this
         // check runs under the same lock the erase takes before it deletes the user's rows): the event is dropped, not stored anonymously.
+        // The check comes BEFORE the backfill, so rows parked under an erased user's job are never moved under it.
         let who = mapped.as_ref().and_then(|m| m.principal).or(e.principal);
         if let Some(who) = who {
             let gone = match erased.get(&who) {
@@ -357,6 +398,12 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
             if gone {
                 out.dropped_erased += 1;
                 continue;
+            }
+        }
+        if let (Some(m), Some(w)) = (&mapped, &e.workload) {
+            if backfilled.insert(w.clone()) {
+                let job = m.job_id.expect("a mapping has its job");
+                backfill(&mut tx, m, job, &mut used).await?;
             }
         }
         let own = Attr {
@@ -436,7 +483,13 @@ async fn is_erased(conn: &mut PgConnection, user: Uuid) -> anyhow::Result<bool> 
 /// Deletes every `egress_event` and `egress_workload` row of `user` inside the caller's erase transaction, and returns how many. Takes
 /// the ingest write lock first (held to the end of the erase), so an ingest either committed before this runs (its rows are deleted
 /// here) or runs after the erase committed (it sees `erased_at` and drops the event); nothing can be attributed in between.
+///
+/// The lock wait is bounded (`lock_timeout` 10 s for the rest of the erase transaction): a timeout is SQLSTATE 55P03, which
+/// `erase_principal_rows` retries like a deadlock; if every attempt times out the erase fails (nothing is committed) and can be re-run.
 pub async fn erase_principal(conn: &mut PgConnection, user: Uuid) -> Result<u64, sqlx::Error> {
+    sqlx::query("SET LOCAL lock_timeout = '10s'")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
         .execute(&mut *conn)
@@ -483,22 +536,26 @@ fn group_of(scope: &str) -> (&'static str, i64) {
     }
 }
 
-/// Adds `row` under `scope`: into its own row when one exists or the group has room, else into the group's fold row (no workload).
-/// `true` = folded. The caller holds the lock.
-async fn add_row(
+/// The key of `used` for a scope: its group, or the scope itself.
+fn used_key(scope: &str) -> String {
+    let (group, _) = group_of(scope);
+    if group.is_empty() {
+        scope.to_string()
+    } else {
+        group.to_string()
+    }
+}
+
+/// Whether the scope's cap group can take one more distinct (non-fold) row. Counted once per group per transaction (the lock is held, so
+/// nobody else adds rows meanwhile), then kept up to date by [`note_added`]. `LIMIT cap` bounds the count's work.
+async fn has_room(
     conn: &mut PgConnection,
-    row: &Row<'_>,
     scope: &str,
     used: &mut HashMap<String, i64>,
 ) -> anyhow::Result<bool> {
-    if upsert(conn, scope, row, row.entry, row.dest, row.reason).await? {
-        return Ok(false);
-    }
     let (group, cap) = group_of(scope);
-    let key = if group.is_empty() { scope } else { group };
-    // Counted once per group per transaction (the lock is held, so nobody else adds rows meanwhile), then kept up to date here.
-    // `LIMIT cap` bounds the count's work: all that matters is whether `cap` rows exist.
-    if !used.contains_key(key) {
+    let key = used_key(scope);
+    if !used.contains_key(&key) {
         let n: i64 = if group.is_empty() {
             sqlx::query_scalar(
                 "SELECT count(*) FROM (SELECT 1 FROM egress_event WHERE scope = $1 AND NOT (dest = '*' AND reason = 'other') LIMIT $2) t",
@@ -516,12 +573,32 @@ async fn add_row(
             .fetch_one(&mut *conn)
             .await?
         };
-        used.insert(key.to_string(), n);
+        used.insert(key.clone(), n);
     }
-    let n = used.get_mut(key).expect("just inserted");
-    if *n < cap {
-        insert(conn, scope, row, row.entry, row.dest, row.reason).await?;
+    Ok(used[&key] < cap)
+}
+
+fn note_added(scope: &str, used: &mut HashMap<String, i64>) {
+    if let Some(n) = used.get_mut(&used_key(scope)) {
         *n += 1;
+    }
+}
+
+/// Adds `row` under `scope`: into its own row when one exists or the group has room, else into the group's fold row (no workload).
+/// `true` = folded. The caller holds the lock.
+async fn add_row(
+    conn: &mut PgConnection,
+    row: &Row<'_>,
+    scope: &str,
+    used: &mut HashMap<String, i64>,
+) -> anyhow::Result<bool> {
+    if upsert(conn, scope, row, row.entry, row.dest, row.reason).await? {
+        return Ok(false);
+    }
+    let (group, _) = group_of(scope);
+    if has_room(conn, scope, used).await? {
+        insert(conn, scope, row, row.entry, row.dest, row.reason).await?;
+        note_added(scope, used);
         return Ok(false);
     }
     let none = Attr::default();

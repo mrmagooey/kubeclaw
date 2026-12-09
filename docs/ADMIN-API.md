@@ -166,6 +166,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_profile` | 400 | - | `profile` is not valid |
 | `invalid_query` | 400 | - | the query string is not valid |
 | `invalid_range` | 400 | - | the range starts after it ends |
+| `invalid_reason` | 400 | - | an unknown egress reason |
 | `invalid_refill` | 400 | - | the quota refill rate is not valid |
 | `invalid_request` | 400 | - | the request is malformed |
 | `invalid_resource` | 400 | - | an unknown admin resource |
@@ -190,7 +191,6 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_value` | 400 | - | the secret value is not valid |
 | `invalid_verb` | 400 | - | an unknown permission verb |
 | `invalid_verdict` | 400 | - | an unknown verdict |
-| `invalid_reason` | 400 | - | an unknown egress reason |
 | `invalid_volume` | 400 | - | the volume class does not validate |
 | `invalid_wait` | 400 | - | `wait` is not an integer from 0 to 25 |
 | `mandatory_guard_user_credentials` | 400 | - | a mandatory guard hook cannot use user credentials |
@@ -2025,7 +2025,7 @@ Grant `admin:audit`, read. The outbound attempts the tool broker refused or that
 | `count` | integer | how many attempts the row stands for |
 | `first_seen`, `last_seen` | RFC 3339 | the earliest and the latest attempt |
 
-A scope holds at most 50 distinct (`entry`, `dest`, `reason`) rows per job or turn, and 10,000 in `unattributed` and `workload:*` together; further attempts are added to one fold row of that scope (`entry` `*`, `dest` `*`, `reason` `other`, no workload). The route is admin-only (there is no `/v1` or delegated view), so the rows with no user (`scope` `unattributed` or `workload:*`) are visible only to a caller holding `admin:audit`. Filters: `user=<user id or username>` (`404` when a username is unknown), `turn=`, `tool=`, `reason=` (`400 invalid_reason`), `source=broker|cni` (`400 invalid_source`), `since=<RFC 3339>` (rows last seen at or after it, `400 invalid_since`). Unknown parameters are `400 unknown_parameter`. Rows are deleted `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` days (default 30) after `last_seen`, and with the user's other data on a principal erase. `kubeclaw-admin egress-events list`.
+A scope holds at most 50 distinct (`entry`, `dest`, `reason`) rows per job or turn, and 10,000 in `unattributed` and `workload:*` together; further attempts are added to one fold row of that scope (`entry` `*`, `dest` `*`, `reason` `other`, no workload). The route is admin-only (there is no `/v1` or delegated view), so the rows with no user (`scope` `unattributed` or `workload:*`) are visible only to a caller holding `admin:audit`. Filters: `user=<user id or username>` (`404` when a username is unknown), `turn=`, `tool=`, `reason=` (`400 invalid_reason`), `source=broker|cni` (`400 invalid_source`), `since=<RFC 3339>` (rows last seen at or after it, `400 invalid_since`). Unknown parameters are `400 unknown_parameter`. **Paging is not a snapshot:** the order is id descending and a walk by `cursor` is stable for the rows it has not reached, but a row can change between two pages: it gains a count and a later `last_seen` when more attempts arrive, and when a job's registration is first seen the rows stored under `workload:<id>` move to `job:<id>` (their `id` is kept, their `scope`, `user`, `turn_id` and the other attribution columns change). A row can therefore appear with newer values than the page before it showed, but it is not skipped or listed twice because of the move. Rows are deleted `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` days (default 30) after `last_seen`, and with the user's other data on a principal erase. `kubeclaw-admin egress-events list`.
 
 ### GET /admin/audit/authz/export
 

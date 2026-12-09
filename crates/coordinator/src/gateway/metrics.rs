@@ -77,6 +77,12 @@ static EGRESS_EVENTS: CounterVec = CounterVec::new(
     &["result"],
 );
 
+static EGRESS_DROPPED: CounterVec = CounterVec::new(
+    "kubeclaw_egress_events_dropped_total",
+    "Egress events the coordinator dropped at ingest instead of storing, by reason: erased (the event's user, or its registered job's user, has been erased, so it is never attributed to them again).",
+    &["reason"],
+);
+
 static EGRESS_REGISTRATION_FAILURES: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
     "kubeclaw_egress_workload_registration_failures_total",
     "Tool Jobs and background tasks whose egress attribution row could not be written; the call still ran and its denied egress is unattributed.",
@@ -93,6 +99,9 @@ pub struct EgressCounts;
 impl EgressCounts {
     pub fn rate_limited(source: &str, n: u64) {
         EGRESS_RATE_LIMITED.add(&[source], n);
+    }
+    pub fn dropped_erased(n: u64) {
+        EGRESS_DROPPED.add(&["erased"], n);
     }
     pub fn invalid(n: u64) {
         EGRESS_EVENTS.add(&["invalid"], n);
@@ -229,6 +238,7 @@ pub fn render(out: &mut String) {
         IN_FLIGHT.with(&[pool]);
     }
     EGRESS_RATE_LIMITED.with(&["broker"]);
+    EGRESS_DROPPED.with(&["erased"]);
     for result in ["stored", "folded", "invalid"] {
         EGRESS_EVENTS.with(&[result]);
     }
@@ -239,6 +249,7 @@ pub fn render(out: &mut String) {
     TOOL_CALL_SECONDS.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
+    EGRESS_DROPPED.render(out);
     EGRESS_REGISTRATION_FAILURES.render(out);
 }
 

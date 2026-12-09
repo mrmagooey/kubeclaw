@@ -426,3 +426,47 @@ async fn rows_older_than_retention_are_swept_with_their_workload_rows() {
     assert_eq!(count(&w.pool, "SELECT count(*) FROM egress_workload").await, 2);
     assert_eq!((deleted_total("egress_event") - ev0, deleted_total("egress_workload") - wl0), (5, 3));
 }
+
+/// V7: an `egress_workload` row is kept while an `egress_event` row still names it (by `job_id`, or by `workload` for an event stored
+/// before the registration), even when the row itself is older than the window; it goes in the pass after its last event ages out.
+#[tokio::test]
+async fn a_workload_row_outlives_the_events_it_attributes() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    let (by_job, by_text, bare) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    for job in [by_job, by_text, bare] {
+        sqlx::query("INSERT INTO egress_workload (job_id, principal, created_at) VALUES ($1, $2, now() - interval '40 days')")
+            .bind(job)
+            .bind(w.user)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    for (scope, job, workload, dest) in [
+        (format!("job:{by_job}"), Some(by_job), None, "a.example:443"),
+        (format!("workload:{by_text}"), None, Some(by_text.to_string()), "b.example:443"),
+    ] {
+        sqlx::query(
+            "INSERT INTO egress_event (source, scope, entry, dest, reason, job_id, workload, count, first_seen, last_seen) \
+             VALUES ('broker', $1, 'e', $2, 'deny_list', $3, $4, 1, now() - interval '40 days', now() - interval '1 day')",
+        )
+        .bind(scope)
+        .bind(dest)
+        .bind(job)
+        .bind(workload)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    let r = run_pass(&w.pool, &ALL).await;
+    assert!(!r.failed(), "{r:?}");
+    assert_eq!((r.deleted("egress_event"), r.deleted("egress_workload")), (0, 1), "only the row no event names goes");
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT job_id FROM egress_workload ORDER BY job_id").fetch_all(&w.pool).await.unwrap();
+    let mut want = vec![by_job, by_text];
+    want.sort();
+    assert_eq!(left, want);
+    // The events age out; the same pass removes them and then their rows.
+    sqlx::query("UPDATE egress_event SET last_seen = now() - interval '35 days'").execute(&w.pool).await.unwrap();
+    let r = run_pass(&w.pool, &ALL).await;
+    assert_eq!((r.deleted("egress_event"), r.deleted("egress_workload")), (2, 2));
+}

@@ -11,7 +11,7 @@
 //! broker's own reporter never sends one, and a request that has one came from a workload through the passthrough.
 //!
 //! Status codes (the broker drops a batch on a 4xx other than 408 and 429, and retries on 5xx, 408 and 429):
-//! - 200: the batch was accepted. Events that failed validation were skipped and counted, events over a rate limit were dropped and
+//! - 200: the batch was accepted (`accepted` counts the events stored; `dropped` those of an erased user). Events that failed validation were skipped and counted, events over a rate limit were dropped and
 //!   counted, so one bad event never loses the batch.
 //! - 400: the request is malformed (not JSON, a repeated top-level key, no `events` array, more than 100 events, or a non-empty batch
 //!   in which no event is valid).
@@ -380,7 +380,9 @@ async fn run(
         }
     };
     EgressCounts::ingested(stored.stored as u64, stored.folded as u64);
-    let body = serde_json::json!({"accepted": kept.len(), "folded": stored.folded, "invalid": invalid, "rate_limited": limited});
+    EgressCounts::dropped_erased(stored.dropped_erased as u64);
+    // `accepted` counts the events that were stored (own row or folded); the ones dropped because their user is erased are in `dropped`.
+    let body = serde_json::json!({"accepted": kept.len() - stored.dropped_erased as usize, "folded": stored.folded, "dropped": stored.dropped_erased, "invalid": invalid, "rate_limited": limited});
     Ok((StatusCode::OK, axum::Json(body)).into_response())
 }
 

@@ -718,6 +718,10 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
         .unwrap();
     assert_eq!(scopes(&gw.pool).await.len(), 2);
     assert!(scopes(&gw.pool).await.iter().all(|r| r.0 == ws));
+    let ids_before: Vec<i64> = sqlx::query_scalar("SELECT id FROM egress_event ORDER BY id")
+        .fetch_all(&gw.pool)
+        .await
+        .unwrap();
     // The next event for the workload moves the rows under the job, merges counts, and the mapping wins over the event's own turn.
     assert_eq!(
         post(
@@ -729,6 +733,14 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
         200
     );
     let scope = format!("job:{job}");
+    let ids_after: Vec<i64> = sqlx::query_scalar("SELECT id FROM egress_event ORDER BY id")
+        .fetch_all(&gw.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_after, ids_before,
+        "a backfill re-scopes the rows in place: their ids do not change"
+    );
     let attributed: Vec<Attributed> =
         sqlx::query_as("SELECT scope, dest, principal, job_id, turn_id, call_id, tool, count FROM egress_event ORDER BY dest").fetch_all(&gw.pool).await.unwrap();
     assert_eq!(
@@ -1034,4 +1046,35 @@ async fn the_route_is_post_only_and_defaults_the_egress_pool_to_eight() {
         text.contains(r#"kubeclaw_gateway_in_flight{pool="egress"} "#),
         "{text}"
     );
+}
+
+/// An event of an erased user is dropped, not stored: the answer counts it as `dropped` (not `accepted`) and the metric moves.
+#[tokio::test]
+async fn an_event_of_an_erased_user_is_dropped_and_counted() {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "erased-eve").await.0;
+    sqlx::query(r#"UPDATE "user" SET erased_at = now(), status = 'disabled' WHERE id = $1"#)
+        .bind(user)
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let before = counter(r#"kubeclaw_egress_events_dropped_total{reason="erased"}"#);
+    let got = post(
+        &gw,
+        &json!({"events": [ev_with("x.example:443", None, Some(user), None), ev("y.example:443")]}),
+    )
+    .await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    let b = got.json();
+    assert_eq!(
+        (b["accepted"].as_u64(), b["dropped"].as_u64()),
+        (Some(1), Some(1)),
+        "{b}"
+    );
+    assert_eq!(
+        rows(&gw.pool).await.len(),
+        1,
+        "only the event with no user is stored"
+    );
+    assert!(counter(r#"kubeclaw_egress_events_dropped_total{reason="erased"}"#) - before >= 1);
 }

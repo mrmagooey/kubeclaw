@@ -256,13 +256,17 @@ pub async fn prune_egress_events_batch(pool: &PgPool, older_than: Duration, limi
     Ok(r.rows_affected())
 }
 
-/// Deletes up to `limit` `egress_workload` rows created more than `older_than` ago, oldest first (the same window as the events, so a
-/// workload row outlives the events it attributes: the events' `last_seen` is never earlier than the row's `created_at`).
+/// Deletes up to `limit` `egress_workload` rows created more than `older_than` ago AND that no `egress_event` row still names (by
+/// `job_id`, or by `workload` for rows stored before the registration), oldest first. The workload row outlives the events it attributes
+/// (spec V7): an event is swept on its own `last_seen`, which can be much later than the row's `created_at` for a job that keeps
+/// retrying, and only then does the row go.
 pub async fn prune_egress_workloads_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
     let mut tx = begin_batch(pool).await?;
     let r = sqlx::query(
         "WITH picked AS MATERIALIZED ( \
-             SELECT job_id FROM egress_workload WHERE created_at < now() - $1 ORDER BY created_at, job_id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+             SELECT w.job_id FROM egress_workload w WHERE w.created_at < now() - $1 \
+               AND NOT EXISTS (SELECT 1 FROM egress_event e WHERE e.job_id = w.job_id OR e.workload = w.job_id::text) \
+             ORDER BY w.created_at, w.job_id LIMIT $2 FOR UPDATE OF w SKIP LOCKED) \
          DELETE FROM egress_workload w USING picked p WHERE w.job_id = p.job_id AND w.created_at < now() - $1",
     )
     .bind(older_than)

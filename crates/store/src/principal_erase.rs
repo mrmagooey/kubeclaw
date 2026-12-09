@@ -95,10 +95,18 @@ pub async fn erase_principal_rows(
     via: &str,
 ) -> Result<PrincipalEraseCounts, PrincipalEraseError> {
     crate::db::retry_tx(
-        |e: &PrincipalEraseError| matches!(e, PrincipalEraseError::Db(e) if crate::db::is_retryable_anyhow(e)),
+        |e: &PrincipalEraseError| matches!(e, PrincipalEraseError::Db(e) if crate::db::is_retryable_anyhow(e) || is_lock_timeout(e)),
         || erase_principal_rows_once(pool, user, actor, via),
     )
     .await
+}
+
+/// SQLSTATE 55P03 (`lock_not_available`): the egress write lock was not free within the erase's `lock_timeout`; the whole transaction is
+/// idempotent, so it is run again.
+fn is_lock_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<sqlx::Error>().and_then(|e| e.as_database_error()).and_then(|d| d.code()).is_some_and(|c| c == "55P03")
+    })
 }
 
 async fn erase_principal_rows_once(

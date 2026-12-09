@@ -46,3 +46,6 @@ CREATE INDEX egress_event_scope_idx ON egress_event (scope text_pattern_ops);
 CREATE INDEX egress_event_principal_idx ON egress_event (principal, last_seen DESC);
 CREATE INDEX egress_event_turn_idx ON egress_event (turn_id) WHERE turn_id IS NOT NULL;
 CREATE INDEX egress_event_last_seen_idx ON egress_event (last_seen);
+-- The workload sweep keeps a row while an event still names it (by job_id, or by workload for an event stored before the registration).
+CREATE INDEX egress_event_job_idx ON egress_event (job_id) WHERE job_id IS NOT NULL;
+CREATE INDEX egress_event_workload_idx ON egress_event (workload) WHERE workload IS NOT NULL;
