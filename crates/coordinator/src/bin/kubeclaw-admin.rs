@@ -166,6 +166,8 @@ enum Command {
     /// Read the authorization audit log (S3-T3, gap audit N3). Requires
     /// admin:audit. Read-only -- no escalation guard.
     Audit(AuditArgs),
+    /// List the outbound attempts the tool broker refused or that failed (`GET /admin/egress-events`). Requires admin:audit.
+    EgressEvents(EgressEventsArgs),
     /// List or cancel schedules (G2). Requires admin:schedules. `cancel` is a
     /// soft delete and idempotent; it is also the only way to cancel a
     /// schedule whose conversation or channel no longer exists, and the way
@@ -2136,6 +2138,40 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[derive(Args)]
+struct EgressEventsArgs {
+    #[command(subcommand)]
+    action: EgressEventsAction,
+}
+
+#[derive(Subcommand)]
+enum EgressEventsAction {
+    /// List stored egress events, newest first. Every filter is optional and combinable. All pages are fetched unless the global
+    /// `--limit` caps the row count.
+    List {
+        /// Filter to one user, by user id or username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// Only rows of this turn id.
+        #[arg(long)]
+        turn: Option<String>,
+        /// Only rows of this tool.
+        #[arg(long)]
+        tool: Option<String>,
+        /// Only rows with this reason (for example `deny_list`, `dns_failed`).
+        #[arg(long)]
+        reason: Option<String>,
+        /// `broker` or `cni`.
+        #[arg(long)]
+        source: Option<String>,
+        /// RFC3339 timestamp; only rows last seen at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -5535,6 +5571,21 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         },
+        Command::EgressEvents(EgressEventsArgs { action }) => match action {
+            EgressEventsAction::List { user, turn, tool, reason, source, since, token: TokenArg { token } } => {
+                let mut url = admin_url(&base_url, &["egress-events"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("user", &user), ("turn", &turn), ("tool", &tool), ("reason", &reason), ("source", &source), ("since", &since)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                }
+                let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
+                println!("{}", render_manifest_json(&all));
+            }
+        },
         Command::Audit(AuditArgs { action }) => match action {
             AuditAction::Authz {
                 user,
@@ -8338,6 +8389,8 @@ mod tests {
         ]));
         assert!(!parse(&["audit", "export", "--after-id", "x", "--token", "t"]));
         assert!(parse(&["audit", "authz", "--until", "2026-02-01T00:00:00Z", "--token", "t"]));
+        assert!(parse(&["egress-events", "list", "--user", "u", "--turn", "t", "--tool", "x", "--reason", "deny_list", "--source", "broker", "--since", "2026-01-01T00:00:00Z", "--token", "t"]));
+        assert!(!parse(&["egress-events", "list", "--bogus", "x", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "list", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "release", "--expected-orphans", "3", "--token", "t"]));
         assert!(parse(&["volume", "orphans", "release", "--expected", "0", "--token", "t"]));

@@ -173,7 +173,7 @@ struct RawEvent {
     count: Option<u64>,
 }
 
-/// Unicode format characters (category Cf): invisible, and able to reorder or hide text in a log or a terminal.
+/// Common Unicode format characters (a fixed list of the invisible, category Cf ones, not the whole category): invisible, and able to reorder or hide text in a log or a terminal.
 fn is_format_char(c: char) -> bool {
     matches!(c,
         '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{08E2}' | '\u{180E}'

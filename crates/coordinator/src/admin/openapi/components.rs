@@ -264,6 +264,28 @@ fn audit_row() -> Value {
     ])
 }
 
+fn egress_event() -> Value {
+    obj(vec![
+        ("id", integer()),
+        ("source", enum_of(&["broker", "cni"])),
+        ("scope", string()),
+        ("entry", string()),
+        ("dest", string()),
+        ("reason", string()),
+        ("workload", nullable(string())),
+        ("user", nullable(r("UserRef"))),
+        ("job_id", nullable(string())),
+        ("turn_id", nullable(string())),
+        ("call_id", nullable(string())),
+        ("tool", nullable(string())),
+        ("task_id", nullable(string())),
+        ("agent_run_id", nullable(string())),
+        ("count", integer()),
+        ("first_seen", ts()),
+        ("last_seen", ts()),
+    ])
+}
+
 fn usage_row() -> Value {
     obj(vec![
         ("key", string()),
@@ -598,6 +620,7 @@ fn build_schemas() -> Map<String, Value> {
     put("AccessGrant", access_grant());
     put("AccessGrantTargetView", access_grant_target_view());
     put("AuditRow", audit_row());
+    put("EgressEvent", egress_event());
     put("UsageRow", usage_row());
     put("UsageReport", usage_report());
     put("ActivityRun", activity_run());

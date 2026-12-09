@@ -28,6 +28,8 @@ pub struct PrincipalEraseCounts {
     /// `llm_usage` ledger plus `llm_usage_daily` rollup rows deleted for the principal (docs/specs/2026-12-01-v2-usage-budgets.md D24';
     /// the principal's user budgets go too but are not counted).
     pub usage_rows_removed: u64,
+    /// `egress_event` and `egress_workload` rows deleted for the principal (docs/specs/2026-12-09-v2-egress-visibility.md V7).
+    pub egress_rows_removed: u64,
     /// Parked approvals cancelled by this erase as `(id, run profile, run mode)` (the run row is deleted). The caller announces them.
     pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
     pub group_memberships_removed: u64,
@@ -301,10 +303,10 @@ async fn erase_principal_rows_once(
         .bind(format!("user:{user}"))
         .bind(format!(
             "principal data erased: native_identity_scrubbed={} schedules_removed={} tasks_scrubbed={} tasks_cancelled={} \
-             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} access_grants_removed={} delegate_decisions_cleared={} usage_rows_removed={} rationale_scrubbed={}",
+             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} access_grants_removed={} delegate_decisions_cleared={} usage_rows_removed={} egress_rows_removed={} rationale_scrubbed={}",
             c.native_identity_scrubbed, c.schedules_removed, c.tasks_scrubbed, c.tasks_cancelled,
             c.role_bindings_removed, c.api_keys_removed, c.link_codes_removed, c.quota_buckets_removed,
-            c.group_memberships_removed, c.conversation_members_removed, c.access_grants_removed, c.delegate_decisions_cleared, c.usage_rows_removed, c.rationale_scrubbed
+            c.group_memberships_removed, c.conversation_members_removed, c.access_grants_removed, c.delegate_decisions_cleared, c.usage_rows_removed, c.egress_rows_removed, c.rationale_scrubbed
         ))
         .bind(via)
         .execute(&mut *tx)
@@ -314,10 +316,12 @@ async fn erase_principal_rows_once(
     Ok(c)
 }
 
-/// The last two scrubs of an erase, with their counts: the delegate columns, then the model rationale.
+/// The last scrubs of an erase, with their counts: the delegate columns, the model rationale, then the egress rows (which take the ingest
+/// write lock, so no later egress event can be attributed to the user).
 async fn scrub_decisions_and_rationale(tx: &mut sqlx::PgConnection, user: uuid::Uuid, c: &mut PrincipalEraseCounts) -> Result<(), sqlx::Error> {
     c.delegate_decisions_cleared = clear_delegate_decisions(tx, user).await?;
     c.rationale_scrubbed = scrub_rationale(tx, user).await?;
+    c.egress_rows_removed = crate::egress::erase_principal(tx, user).await?;
     Ok(())
 }
 

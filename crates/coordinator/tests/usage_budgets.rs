@@ -1619,6 +1619,7 @@ async fn the_usage_retention_classes_delete_old_ledger_and_rollup_rows_and_skip_
         usage_days: 0,
         usage_daily_days: 0,
         conversation_days: 0,
+        egress_event_days: 0,
     };
     let r = run_pass_with(&pool, &off, 100, 5).await;
     assert_eq!(

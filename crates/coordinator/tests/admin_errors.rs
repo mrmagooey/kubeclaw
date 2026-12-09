@@ -71,6 +71,7 @@ async fn a_missing_grant_is_a_403_that_names_the_required_permission() {
         ("/admin/approvals", "admin:approvals"),
         ("/admin/groups", "admin:groups"),
         ("/admin/audit/authz", "admin:audit"),
+        ("/admin/egress-events", "admin:audit"),
     ] {
         let r = w
             .http

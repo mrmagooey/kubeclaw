@@ -238,3 +238,37 @@ pub async fn prune_usage_daily_batch(pool: &PgPool, older_than: Duration, limit:
     tx.commit().await?;
     Ok(n)
 }
+
+/// Deletes up to `limit` `egress_event` rows whose `last_seen` is more than `older_than` ago, oldest first (docs/specs/2026-12-09-v2-egress-visibility.md V7).
+/// Candidates are locked `FOR UPDATE SKIP LOCKED` and the DELETE repeats the predicate.
+pub async fn prune_egress_events_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
+    let r = sqlx::query(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT id FROM egress_event WHERE last_seen < now() - $1 ORDER BY last_seen, id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         DELETE FROM egress_event e USING picked p WHERE e.id = p.id AND e.last_seen < now() - $1",
+    )
+    .bind(older_than)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(r.rows_affected())
+}
+
+/// Deletes up to `limit` `egress_workload` rows created more than `older_than` ago, oldest first (the same window as the events, so a
+/// workload row outlives the events it attributes: the events' `last_seen` is never earlier than the row's `created_at`).
+pub async fn prune_egress_workloads_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
+    let r = sqlx::query(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT job_id FROM egress_workload WHERE created_at < now() - $1 ORDER BY created_at, job_id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         DELETE FROM egress_workload w USING picked p WHERE w.job_id = p.job_id AND w.created_at < now() - $1",
+    )
+    .bind(older_than)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(r.rows_affected())
+}

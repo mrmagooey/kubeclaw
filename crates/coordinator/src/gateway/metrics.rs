@@ -40,7 +40,7 @@ pub struct GatewayOutcome(pub &'static str);
 
 static REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_requests_total",
-    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
+    "Workload gateway requests by route (mcp, messages, chat, embeddings, attachments, exchange, tasks, task_self, agent_runs) and outcome (ok, the refusal's wire code, method_not_found or invalid_request for a JSON-RPC error answer on mcp, already_finished for a second finish on a task's self route, egress_busy when the egress event write lock stayed busy (503), or client_closed when the request was dropped before a response head); the outcome reflects the response head only, so a stream that fails later still counts by its head status.",
     &["route", "outcome"],
 );
 static REQUEST_SECONDS: HistogramVec = HistogramVec::new(

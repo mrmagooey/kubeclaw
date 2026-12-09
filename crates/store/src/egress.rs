@@ -60,6 +60,8 @@ pub struct Ingested {
     pub stored: u32,
     /// Events whose scope was over its cap, so they were added to the scope's fold row.
     pub folded: u32,
+    /// Events dropped because their user (the token's, or the registered workload's) is erased: an erased principal is never re-attributed.
+    pub dropped_erased: u32,
 }
 
 /// The attribution columns of a row, before the scope is derived.
@@ -320,6 +322,8 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
     let mut mappings: HashMap<String, Option<Attr>> = HashMap::new();
     let mut used: HashMap<String, i64> = HashMap::new();
     let mut aggs: BTreeMap<(String, &'static str, String, String, String), Agg> = BTreeMap::new();
+    let mut erased: HashMap<Uuid, bool> = HashMap::new();
+    let mut out = Ingested::default();
     for e in events {
         let mapped = match &e.workload {
             Some(w) => {
@@ -338,6 +342,23 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
             }
             None => None,
         };
+        // An erased user is never attributed again (principal erase keeps the user row as a tombstone with `erased_at` set, and this
+        // check runs under the same lock the erase takes before it deletes the user's rows): the event is dropped, not stored anonymously.
+        let who = mapped.as_ref().and_then(|m| m.principal).or(e.principal);
+        if let Some(who) = who {
+            let gone = match erased.get(&who) {
+                Some(g) => *g,
+                None => {
+                    let g = is_erased(&mut tx, who).await?;
+                    erased.insert(who, g);
+                    g
+                }
+            };
+            if gone {
+                out.dropped_erased += 1;
+                continue;
+            }
+        }
         let own = Attr {
             principal: e.principal,
             turn_id: e.turn.clone(),
@@ -381,7 +402,6 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
         a.first_seen = a.first_seen.min(e.at);
         a.last_seen = a.last_seen.max(e.at);
     }
-    let mut out = Ingested::default();
     for a in aggs.values() {
         let row = Row {
             source: a.source,
@@ -402,6 +422,36 @@ async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Inge
     }
     tx.commit().await?;
     Ok(out)
+}
+
+async fn is_erased(conn: &mut PgConnection, user: Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM "user" WHERE id = $1 AND erased_at IS NOT NULL)"#,
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Deletes every `egress_event` and `egress_workload` row of `user` inside the caller's erase transaction, and returns how many. Takes
+/// the ingest write lock first (held to the end of the erase), so an ingest either committed before this runs (its rows are deleted
+/// here) or runs after the erase committed (it sees `erased_at` and drops the event); nothing can be attributed in between.
+pub async fn erase_principal(conn: &mut PgConnection, user: Uuid) -> Result<u64, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK_KEY)
+        .execute(&mut *conn)
+        .await?;
+    let events = sqlx::query("DELETE FROM egress_event WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    let workloads = sqlx::query("DELETE FROM egress_workload WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(events + workloads)
 }
 
 async fn workload_attr(conn: &mut PgConnection, job_id: Uuid) -> anyhow::Result<Option<Attr>> {
@@ -567,4 +617,78 @@ async fn insert(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// The filters of [`list`]; every one is optional and they combine with AND.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilters {
+    pub principal: Option<Uuid>,
+    pub turn: Option<String>,
+    pub tool: Option<String>,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+    /// `last_seen >= since`.
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// One stored event with its principal's name (`None` when the user row is gone or erased).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EventRow {
+    pub id: i64,
+    pub source: String,
+    pub scope: String,
+    pub entry: String,
+    pub dest: String,
+    pub reason: String,
+    pub workload: Option<String>,
+    pub principal: Option<Uuid>,
+    pub principal_username: Option<String>,
+    pub principal_integration: Option<bool>,
+    pub job_id: Option<Uuid>,
+    pub turn_id: Option<String>,
+    pub call_id: Option<String>,
+    pub tool: Option<String>,
+    pub task_id: Option<Uuid>,
+    pub agent_run_id: Option<Uuid>,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// The stored events, newest id first (keyset: `id < before_id`), at most `limit`.
+pub async fn list(
+    pool: &PgPool,
+    f: &ListFilters,
+    before_id: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<Vec<EventRow>> {
+    let mut q = sqlx::QueryBuilder::new(
+        r#"SELECT e.id, e.source, e.scope, e.entry, e.dest, e.reason, e.workload, e.principal, u.username AS principal_username,
+                  u.integration AS principal_integration, e.job_id, e.turn_id, e.call_id, e.tool, e.task_id, e.agent_run_id,
+                  e.count, e.first_seen, e.last_seen
+           FROM egress_event e LEFT JOIN "user" u ON u.id = e.principal AND u.erased_at IS NULL WHERE TRUE"#,
+    );
+    if let Some(p) = f.principal {
+        q.push(" AND e.principal = ").push_bind(p);
+    }
+    if let Some(t) = &f.turn {
+        q.push(" AND e.turn_id = ").push_bind(t.clone());
+    }
+    if let Some(t) = &f.tool {
+        q.push(" AND e.tool = ").push_bind(t.clone());
+    }
+    if let Some(r) = &f.reason {
+        q.push(" AND e.reason = ").push_bind(r.clone());
+    }
+    if let Some(s) = &f.source {
+        q.push(" AND e.source = ").push_bind(s.clone());
+    }
+    if let Some(s) = f.since {
+        q.push(" AND e.last_seen >= ").push_bind(s);
+    }
+    if let Some(b) = before_id {
+        q.push(" AND e.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY e.id DESC LIMIT ").push_bind(limit);
+    Ok(q.build_query_as().fetch_all(pool).await?)
 }
