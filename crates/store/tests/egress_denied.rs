@@ -91,6 +91,11 @@ async fn denied_for_job_fold_only_has_count_and_no_items() {
         .collect();
     ingest(&pool, &evs).await.unwrap();
     // Drop the non-fold rows: only the fold row (count 2) is left.
+    let both = denied_for_job(&pool, job).await.unwrap().unwrap();
+    assert!(
+        both.fold && both.items.len() == 5 && both.count == 52,
+        "items and a fold row: {both:?}"
+    );
     sqlx::query("DELETE FROM egress_event WHERE job_id = $1 AND dest <> '*'")
         .bind(job)
         .execute(&pool)
@@ -98,7 +103,7 @@ async fn denied_for_job_fold_only_has_count_and_no_items() {
         .unwrap();
     let s = denied_for_job(&pool, job).await.unwrap().unwrap();
     assert_eq!(s.count, 2);
-    assert!(s.items.is_empty());
+    assert!(s.fold && s.items.is_empty());
 }
 
 #[tokio::test]

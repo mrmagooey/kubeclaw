@@ -54,64 +54,51 @@ async fn poll(
     }
 }
 
-/// The fixed phrase of a reason (V9). An unknown reason reads as `other`.
-fn phrase(reason: &str) -> &'static str {
-    match reason {
-        "not_admitted" => "destination not permitted for this tool",
-        "invalid_token" => "credential token rejected",
-        "no_credential" => "no credential available",
-        "deny_list" => "destination blocked by policy",
-        "dns_failed" => "name lookup failed",
-        "redirect_refused" => "redirect refused",
-        "cap_reached" => "connection limit reached",
-        "dial_failed" => "could not connect",
-        "upstream_error" => "upstream error",
-        "tls_failed" => "TLS failure",
-        "not_ipv4" => "address family not supported",
-        _ => "other refusals",
-    }
+/// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
+const PHRASES: [(&str, &str); 12] = [
+    ("not_admitted", "destination not permitted for this tool"),
+    ("invalid_token", "credential token rejected"),
+    ("no_credential", "no credential available"),
+    ("deny_list", "destination blocked by policy"),
+    ("dns_failed", "name lookup failed"),
+    ("redirect_refused", "redirect refused"),
+    ("cap_reached", "connection limit reached"),
+    ("dial_failed", "could not connect"),
+    ("upstream_error", "upstream error"),
+    ("tls_failed", "TLS failure"),
+    ("not_ipv4", "address family not supported"),
+    (OTHER, "other refusals"),
+];
+
+/// The known reason as its table entry; anything else is `other`.
+fn entry(reason: &str) -> &'static (&'static str, &'static str) {
+    PHRASES
+        .iter()
+        .find(|(r, _)| *r == reason)
+        .unwrap_or(&PHRASES[PHRASES.len() - 1])
 }
 
-/// Known reason enums as themselves, anything else as `other`.
-fn canonical(reason: &str) -> &'static str {
-    match reason {
-        "not_admitted" => "not_admitted",
-        "invalid_token" => "invalid_token",
-        "no_credential" => "no_credential",
-        "deny_list" => "deny_list",
-        "dns_failed" => "dns_failed",
-        "redirect_refused" => "redirect_refused",
-        "cap_reached" => "cap_reached",
-        "dial_failed" => "dial_failed",
-        "upstream_error" => "upstream_error",
-        "tls_failed" => "tls_failed",
-        "not_ipv4" => "not_ipv4",
-        _ => OTHER,
-    }
-}
-
-/// The distinct reasons of `summary`, in item order with `other` last. A summary with no items is the fold alone: `["other"]`.
+/// The distinct reasons of `summary`, in item order with `other` last; `other` is present when the summary has a fold row or no items.
 pub fn reasons(summary: &DeniedSummary) -> Vec<String> {
     let mut out: Vec<&'static str> = Vec::new();
     for item in &summary.items {
-        let r = canonical(&item.reason);
-        if !out.contains(&r) {
+        let r = entry(&item.reason).0;
+        if r != OTHER && !out.contains(&r) {
             out.push(r);
         }
     }
-    if out.is_empty() {
+    let other = summary.fold
+        || summary.items.is_empty()
+        || summary.items.iter().any(|i| entry(&i.reason).0 == OTHER);
+    if other {
         out.push(OTHER);
-    }
-    if let Some(i) = out.iter().position(|r| *r == OTHER) {
-        let o = out.remove(i);
-        out.push(o);
     }
     out.into_iter().map(str::to_string).collect()
 }
 
 /// The note appended to a failed tool result, on its own line: `[network: outbound connections were refused (<phrases>)]`.
 pub fn note(summary: &DeniedSummary) -> String {
-    let phrases: Vec<&str> = reasons(summary).iter().map(|r| phrase(r)).collect();
+    let phrases: Vec<&str> = reasons(summary).iter().map(|r| entry(r).1).collect();
     format!(
         "[network: outbound connections were refused ({})]",
         phrases.join("; ")
@@ -131,7 +118,11 @@ mod tests {
         }
     }
     fn summary(items: Vec<DeniedItem>) -> DeniedSummary {
-        DeniedSummary { count: 3, items }
+        DeniedSummary {
+            count: 3,
+            fold: false,
+            items,
+        }
     }
 
     #[test]
@@ -163,6 +154,20 @@ mod tests {
     }
 
     #[test]
+    fn items_plus_fold_ends_with_other_refusals() {
+        let mut s = summary(vec![item("a:1", "deny_list"), item("b:1", "dns_failed")]);
+        s.fold = true;
+        assert_eq!(reasons(&s), ["deny_list", "dns_failed", "other"]);
+        assert!(note(&s).ends_with("; other refusals)]"), "{}", note(&s));
+        s.items.push(item("c:1", "other"));
+        assert_eq!(
+            reasons(&s),
+            ["deny_list", "dns_failed", "other"],
+            "no duplicate other"
+        );
+    }
+
+    #[test]
     fn unknown_reason_maps_to_other() {
         let s = summary(vec![item("a:1", "made_up\u{202e}"), item("b:1", "other")]);
         assert_eq!(reasons(&s), ["other"]);
@@ -175,8 +180,8 @@ mod tests {
     #[test]
     fn every_broker_reason_has_its_own_phrase() {
         for r in kubeclaw_broker::egress_report::Reason::ALL {
-            assert_ne!(phrase(r.as_str()), "other refusals", "{}", r.as_str());
-            assert_eq!(canonical(r.as_str()), r.as_str());
+            assert_ne!(entry(r.as_str()).1, "other refusals", "{}", r.as_str());
+            assert_eq!(entry(r.as_str()).0, r.as_str());
         }
     }
 
