@@ -1,0 +1,16 @@
+# Pod Security `privileged` for this namespace ONLY: the reader mounts a hostPath directory and runs as root, which `baseline` and
+# `restricted` refuse. Because the labels sit on the Namespace object, a cluster admin applies them with the rest (the deployer cannot).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubeclaw-flow-reader
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeclaw-flow-reader
+  namespace: kubeclaw-flow-reader

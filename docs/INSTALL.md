@@ -1255,6 +1255,44 @@ Events are stored aggregated in the `egress_event` table: one row per source, at
 | `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (coordinator) | unset | The ServiceAccount of the Hubble flow reader, `<namespace>/<serviceaccount>` (DNS-1123 names; anything else aborts startup). Its projected token (audience `kubeclaw`) is TokenReviewed and, when it resolves to exactly this user, may post `source: cni` events to `POST /v1/egress-events`. Unset: CNI posting is off (`403`). See "Egress events". |
 | `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (coordinator) | `30` | Days after which stored egress events (by last seen) and their workload rows (by creation) are deleted; `0` keeps them; otherwise `1..=3650`. See "Retention" below. |
 
+### Egress events: Cilium drops (optional)
+
+The broker reports only what it refuses itself. A tool pod that dials out directly (an egress profile, a pod network that bypasses the broker) is stopped, if at all, by a NetworkPolicy, and the broker never sees that. With Cilium, an optional DaemonSet, the **flow reader**, reads Cilium Hubble's local socket on every node and reports those drops to the same coordinator route, so `kubeclaw-admin egress-events list` shows them with reason `network_policy`, entry `cni` and source `cni`, and a failed foreground tool call is tagged as for the broker ("Tagging a failed tool call").
+
+**Prerequisites.**
+- Cilium is the cluster's CNI **with Hubble enabled** (`hubble.enabled=true`). The reader uses the agent's node-local Hubble socket, `/var/run/cilium/hubble.sock`, the default path; no Hubble Relay and no Hubble UI are needed, and relay mode is not supported. A cluster whose agent puts the socket elsewhere needs `HUBBLE_SOCKET` and the hostPath changed in a copy of `deploy/components/hubble-egress/daemonset.yaml`.
+- The coordinator's pods are reachable from the reader's namespace on port 9003. The component adds the NetworkPolicy rule for that (below); a cluster with its own extra default-deny policies for the KubeClaw namespace must allow it too.
+- A cluster admin installs it. The component creates a Namespace and a ServiceAccount, and the Namespace is labelled Pod Security `privileged` because the pod mounts a hostPath. The least-privilege deployer must never carry it: `deploy/reference/admin-bootstrap.sh` refuses a render that includes it, and `deploy/components/single-namespace` refuses it too (the build fails, in either order). There is no other install mode for it than a plain apply by a cluster admin.
+
+**Install.** Include `deploy/components/hubble-egress` from a layer **above** the overlay that sets `namespace:` (as for `secret-backend-kubernetes`), do not set `namespace:` in that layer (it would move the reader's own objects), and list it **last** among the components:
+
+```yaml
+resources:
+  - ../production            # or your copy of it, which sets `namespace:`
+components:
+  - ../../components/hubble-egress
+```
+
+Set the image: the component's `images:` entry names `REGISTRY/kubeclaw-flow-reader:CHANGEME`; build it with `docker build -f crates/flow-reader/Dockerfile -t REGISTRY/kubeclaw-flow-reader:<tag> .` from the repository root, push it, and replace the name and tag in your layer (`images:`). Then, as cluster admin, run `kubectl kustomize <layer> | kubectl apply -f -` (or `kubectl apply -k <layer>`). The Namespace `kubeclaw-flow-reader` and its Pod Security labels arrive with the rest, so there is no separate label step. The component adds, and nothing else:
+- the Namespace `kubeclaw-flow-reader` (Pod Security `enforce`, `audit` and `warn` at `privileged`), the ServiceAccount `kubeclaw-flow-reader`, and a Role plus RoleBinding in the **KubeClaw namespace** that grant it `get` on `pods` (a lookup by name, no list, no watch) and nothing else; there is no ClusterRole;
+- the DaemonSet `kubeclaw-flow-reader`, on every node (it tolerates every taint): root (`runAsUser: 0`, because the socket is `srw-rw---- root root`), `readOnlyRootFilesystem`, `allowPrivilegeEscalation: false`, every capability dropped, seccomp `RuntimeDefault`, no host network, the host directory `/var/run/cilium` mounted **read-only** (hostPath type `Directory`), requests of 20m CPU and 32Mi and limits of 200m and 128Mi, and a **projected** ServiceAccount token (audience `kubeclaw`, bound to the pod, 3600 s, refreshed by the kubelet) that the reader sends as its bearer token;
+- on the coordinator, `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT=kubeclaw-flow-reader/kubeclaw-flow-reader` and one more ingress rule on `coordinator-gateway-ingress`: port 9003 from the pods labelled `app: kubeclaw-flow-reader` **in** the namespace `kubeclaw-flow-reader` (one peer holding both selectors).
+
+The reader's own pods need no egress policy: the base's default-deny egress policies select pods in the KubeClaw namespace only. Check it: `kubectl -n kubeclaw-flow-reader get ds kubeclaw-flow-reader` shows every node ready, and the reader's log and `kubeclaw_flow_reader_connected` (1 while its Hubble stream is up) say whether it is reading. If the agent restarts the reader reconnects with a backoff of 0.5 s growing to 30 s.
+
+**What it records.** A flow that Hubble reports as `DROPPED`, direction `EGRESS`, reason `POLICY_DENIED`, whose source pod is in the KubeClaw namespace and which has a TCP or UDP destination port, becomes one `network_policy` event: `entry` `cni`, `dest` the destination `ip:port` (IPv6 bracketed). It is aggregated per (pod, destination) over 10 s: the first drop is posted at once with count 1 (so the 1.5 s tagging grace of a failed tool call sees it), later drops of the same key in the window are summed and posted when it closes, and a node posts at most 200 events per window (the excess is counted in `kubeclaw_flow_reader_events_dropped_total{kind="cap"}`).
+
+Read these rows with the following in mind:
+- **`dest` is the backend pod's `ip:port`, not the Service address the tool dialled.** Cilium translates a Service address to a pod address before it applies policy, so a drop of a call to the coordinator, for example, names the coordinator pod's IP.
+- **Counts are approximate.** Hubble can report one SYN twice, and the reader does not de-duplicate.
+- **Attribution.** The reader looks the source pod up by name (a 60 s cache of at most 4096 pods) and reads the annotation `kubeclaw.io/job-id` that the coordinator puts on tool, sandbox and background-task Job pods: the event then belongs to that Job (an annotation, not a label, so a Job does not mint a Cilium identity). A pod with the label `kubeclaw.io/capability: <name>` is attributed to `capability:<name>`, but **only if you set that label yourself** on the capability's pods (KubeClaw does not). Any other pod, and a pod that is already gone when the lookup happens, is recorded unattributed; the reader never guesses.
+
+**What it does not record.** Allowed flows; drops of ingress traffic; drops with another reason (an explicit deny rule, an authentication requirement) and flows of other namespaces; anything that is not TCP or UDP; and anything on a cluster whose CNI is not Cilium, or whose Hubble is off. Events can be lost: the reader's queues and window are bounded, it keeps nothing across a restart, and the coordinator's caps and retention apply as for the broker ("Egress events"; PROJECT-STATE risk 501). It is a diagnostic, not a control and not an audit log: the NetworkPolicy is what blocks the traffic.
+
+**Trust.** The reader's ServiceAccount is a cluster-admin-installed identity with the same power as the broker over this route: the coordinator accepts `source: cni` events from exactly that ServiceAccount, with a pod-bound token of audience `kubeclaw`, and it takes the reader's word for the `workload` (a job id) of an event, so a compromised reader can tag any registered tool call with invented drops. It cannot post `source: broker` events, cannot attribute an event to a user (the reader's `principal` and `turn` are ignored). PROJECT-STATE risk 502 records the privileged namespace and the host directory mount.
+
+Metrics (the reader serves `GET /metrics` only if `KUBECLAW_FLOW_READER_METRICS_BIND` is set to an `ip:port`; the component does not set it): `kubeclaw_flow_reader_connected`, `kubeclaw_flow_reader_flows_total{kind}`, `kubeclaw_flow_reader_events_posted_total` and `kubeclaw_flow_reader_events_dropped_total{kind}`.
+
 ### A `tcp` entry (raw TCP CONNECT)
 
 A `tcp` entry approves raw TCP to named hosts and/or IPv4 CIDRs on explicit ports, for clients that are not HTTPS: a database, an SMTP relay, an LDAP server, an ssh jump host.

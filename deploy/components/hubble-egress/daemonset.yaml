@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kubeclaw-flow-reader
+  namespace: kubeclaw-flow-reader
+  labels:
+    app: kubeclaw-flow-reader
+spec:
+  selector:
+    matchLabels:
+      app: kubeclaw-flow-reader
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: kubeclaw-flow-reader
+    spec:
+      serviceAccountName: kubeclaw-flow-reader
+      hostNetwork: false
+      # The default API token stays mounted: the reader's pod lookups go through the apiserver. The coordinator is given a SEPARATE,
+      # audience-bound token below.
+      automountServiceAccountToken: true
+      # Every node, the control plane and tainted ones included: a drop is visible only in its own node's Hubble.
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: flow-reader
+          image: kubeclaw-flow-reader
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            # Root, and only because the Hubble socket is `srw-rw---- root root`: there is no group to join. Everything else is
+            # closed: no privilege escalation, no capability, the default seccomp profile, a read-only root filesystem, a read-only
+            # mount of the socket's directory and no host network.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: KUBECLAW_NAMESPACE
+              value: kubeclaw                 # replaced with the install's namespace
+            - name: KUBECLAW_EGRESS_REPORT_URL
+              value: http://coordinator.kubeclaw.svc:9003/v1/egress-events   # the namespace is replaced the same way
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: HUBBLE_SOCKET
+              value: /var/run/cilium/hubble.sock
+            - name: KUBECLAW_FLOW_READER_TOKEN_PATH
+              value: /var/run/secrets/kubeclaw/token
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: cilium-run
+              mountPath: /var/run/cilium
+              readOnly: true
+            - name: coordinator-token
+              mountPath: /var/run/secrets/kubeclaw
+              readOnly: true
+      volumes:
+        - name: cilium-run
+          hostPath:
+            path: /var/run/cilium
+            type: Directory
+        # Projected, so the token is bound to this pod and carries the audience the coordinator's TokenReview demands.
+        - name: coordinator-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: kubeclaw
+                  expirationSeconds: 3600
+                  path: token
