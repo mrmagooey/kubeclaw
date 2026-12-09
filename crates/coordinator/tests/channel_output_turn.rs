@@ -1874,6 +1874,7 @@ async fn tool_finished_carries_reasons_only(level: i32, max: &str) {
     let fin = seen.activity.iter().find(|e| e.phase == FINISHED).expect("a FINISHED frame");
     assert!(!fin.ok);
     assert_eq!(fin.egress_denied_reasons, vec!["not_admitted".to_string()]);
+    assert!(!format!("{:?}", seen.end).contains("evil.example"), "{:?}", seen.end);
     for e in &seen.activity {
         assert!(!every_field_text(e).contains("evil.example"), "{e:?}");
         if e.phase != FINISHED {
@@ -1903,10 +1904,28 @@ async fn tool_activity_finished_carries_reason_enums_only_at_detail() {
 
 #[tokio::test]
 async fn a_successful_call_has_no_reasons() {
-    let (_runner, opts) = failing_world_jobs();
-    let opts = with_output(Opts { declared: declares(0, DETAIL).declared, ..opts }, json!({"tool_activity_max": "detail"}));
-    let mut w = world(vec![one("", "c1", "reg", json!({})), say("done")], opts).await;
-    run(&w).await;
-    let seen = drain(&mut w);
-    assert!(seen.activity.iter().all(|e| e.egress_denied_reasons.is_empty()));
+    for (level, max) in [(STATUS, "status"), (DETAIL, "detail")] {
+        let (_runner, opts) = failing_world_jobs();
+        let opts = with_output(Opts { declared: declares(0, level).declared, ..opts }, json!({"tool_activity_max": max}));
+        let mut w = world(vec![one("", "c1", "reg", json!({})), say("done")], opts).await;
+        run(&w).await;
+        let seen = drain(&mut w);
+        assert!(!seen.activity.is_empty());
+        assert!(seen.activity.iter().all(|e| e.egress_denied_reasons.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn a_non_egress_failure_has_no_reasons() {
+    for (level, max) in [(STATUS, "status"), (DETAIL, "detail")] {
+        let (_runner, opts) = failing_world_jobs();
+        let opts = with_output(Opts { declared: declares(0, level).declared, ..opts }, json!({"tool_activity_max": max}));
+        let mut w = world(vec![one("", "c1", "failing", json!({})), say("done")], opts).await;
+        run(&w).await;
+        let seen = drain(&mut w);
+        let fin = seen.activity.iter().find(|e| e.phase == FINISHED).expect("a FINISHED frame");
+        assert!(!fin.ok);
+        assert!(fin.egress_denied_reasons.is_empty());
+        assert!(!fin.result_text.contains("[network:"), "{}", fin.result_text);
+    }
 }
