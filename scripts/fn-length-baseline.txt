@@ -26,7 +26,8 @@ crates/coordinator/src/channel/inbound_prep.rs::prepare 261
 crates/coordinator/src/channel/mod.rs::handle_connection_body 332
 crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
 crates/coordinator/src/channel/mod.rs::verify_inbound 210
-crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 250
+# reason: egress visibility E1 (V7) adds KUBECLAW_EGRESS_EVENT_RETENTION_DAYS
+crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 251
 crates/coordinator/src/gateway/error.rs::Reason::parts 209
 crates/coordinator/src/gateway/exchange.rs::run 235
 crates/coordinator/src/jobs/exec_template.rs::validate 243
