@@ -24,6 +24,9 @@ const IMAGE: &str = "tool-http-get:e2e";
 const TOOL: &str = "egress_events_get";
 /// The entry the tool's token does NOT admit.
 const OTHER_ENTRY: &str = "echo-credentialed";
+/// The fixed note E2 appends to a failed tool result the broker refused (reason not_admitted).
+const NOTE: &str =
+    "[network: outbound connections were refused (destination not permitted for this tool)]";
 
 struct Restore;
 
@@ -75,6 +78,60 @@ fn events_of(admin: &AdminSession, turn: &str) -> Result<Vec<Value>> {
     Ok(body["items"].as_array().cloned().unwrap_or_default())
 }
 
+/// The turn view `GET /v1/activity/turns/{turn}` (the admin may read any turn); its `tool.finished` events.
+fn finished_events(admin: &AdminSession, turn: &str) -> Result<Vec<Value>> {
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("{}/v1/activity/turns/{turn}", admin.addr))
+        .bearer_auth(&admin.token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("GET /v1/activity/turns/{turn}")?;
+    ensure!(
+        resp.status().is_success(),
+        "turn view: HTTP {}",
+        resp.status()
+    );
+    let body: Value = resp.json()?;
+    Ok(body["events"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|e| e["kind"] == "tool.finished")
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// The text of every `tool_result` block persisted for the conversation `conv`.
+fn persisted_tool_results(conv: &str) -> Result<Vec<String>> {
+    let out = psql_scalar(&format!(
+        "SELECT coalesce(string_agg(m.content::text, E'\\n' ORDER BY m.id), '') FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.channel_instance_id = '{CHANNEL}' AND c.conversation_ref = '{conv}' AND m.role = 'tool'"
+    ))?;
+    let mut texts = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let blocks: Value =
+            serde_json::from_str(line).context("tool message content is not JSON")?;
+        for b in blocks.as_array().cloned().unwrap_or_default() {
+            if b["type"] != "tool_result" {
+                continue;
+            }
+            let t = match &b["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(""),
+                other => other.to_string(),
+            };
+            texts.push(t);
+        }
+    }
+    Ok(texts)
+}
+
 #[test]
 fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
     ensure_control_plane()?;
@@ -98,7 +155,7 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
     )?;
     let admin = admin_session(ADMIN, ADMIN_PW)?;
 
-    let call = |args: Value| -> Result<(String, String)> {
+    let call = |args: Value| -> Result<(String, String, String)> {
         let conv = unique("ee-conv");
         let reply = adapter.say(
             NATIVE_USER,
@@ -106,18 +163,18 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
             &format!("CALL_TOOL:{TOOL}:{args}"),
             &unique("ee-key"),
         )?;
-        Ok((turn_of(&conv)?, reply))
+        Ok((turn_of(&conv)?, reply, conv))
     };
 
     // Positive control: an admitted request succeeds.
-    let (control_turn, control_reply) = call(json!({ "path": "/get" }))?;
+    let (control_turn, control_reply, control_conv) = call(json!({ "path": "/get" }))?;
     ensure!(
         control_reply.contains("\"headers\"") && !control_reply.contains("request failed"),
         "the admitted control did not succeed: {control_reply}"
     );
 
     // The refusal: `..` collapses the URL to `/echo-credentialed/get`, an entry the token does not admit.
-    let (turn, reply) = call(json!({ "path": format!("/../{OTHER_ENTRY}/get") }))?;
+    let (turn, reply, refused_conv) = call(json!({ "path": format!("/../{OTHER_ENTRY}/get") }))?;
     eprintln!("refused call reply: {reply}");
     ensure!(
         !reply.contains("\"headers\""),
@@ -189,5 +246,58 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
         control_rows.is_empty(),
         "an admitted request produced egress events: {control_rows:?}"
     );
+
+    // E2: the same refusal tags the failed call in the activity view and in the persisted transcript.
+    let finished = wait_until(
+        "the refused call's tool.finished",
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        || Ok(finished_events(&admin, &turn)?.into_iter().next()),
+        || format!("{:?}", finished_events(&admin, &turn)),
+    )?;
+    eprintln!("refused tool.finished: {finished}");
+    ensure!(
+        finished["ok"] == false,
+        "the refused call is not failed: {finished}"
+    );
+    let denied = &finished["egress_denied"];
+    ensure!(
+        denied["count"].as_i64().is_some_and(|c| c >= 1),
+        "egress_denied.count: {finished}"
+    );
+    let items = denied["items"].as_array().context("egress_denied.items")?;
+    ensure!(
+        items.iter().any(|i| i["reason"] == "not_admitted"
+            && i["dest"].as_str() == Some(dest)
+            && i["source"] == "broker"),
+        "no not_admitted broker item for {dest}: {denied}"
+    );
+    ensure!(
+        !denied.to_string().contains("principal"),
+        "egress_denied leaks a principal: {denied}"
+    );
+
+    let results = persisted_tool_results(&refused_conv)?;
+    eprintln!("persisted refused tool results: {results:?}");
+    ensure!(
+        results.iter().any(|t| t.trim_end().ends_with(NOTE)),
+        "no persisted tool result ends with the note: {results:?}"
+    );
+
+    // The control is not tagged, in the view or in the transcript.
+    let control_finished = finished_events(&admin, &control_turn)?;
+    ensure!(
+        !control_finished.is_empty(),
+        "the control has no tool.finished"
+    );
+    for f in &control_finished {
+        ensure!(f.get("egress_denied").is_none(), "control tagged: {f}");
+    }
+    for t in persisted_tool_results(&control_conv)? {
+        ensure!(
+            !t.contains("[network:"),
+            "control result carries a note: {t}"
+        );
+    }
     Ok(())
 }
