@@ -370,8 +370,15 @@ async fn authenticate(state: &Arc<GatewayState>, token: &str) -> Result<Source, 
     };
     match &state.flow_reader {
         Some(expected) => {
-            super::exchange::review_service_account(state, token, expected).await?;
-            Ok(Source::Cni)
+            match super::exchange::review_service_account(state, token, expected).await {
+                Ok(()) => Ok(Source::Cni),
+                Err(reason @ Reason::BadToken) => {
+                    // Neither an egress-report token nor a reviewable reader token. The token itself is never logged.
+                    tracing::warn!(error = ?e, "egress events refused a bearer: not an egress-report token and not a reviewable flow reader token");
+                    Err(reason)
+                }
+                Err(reason) => Err(reason),
+            }
         }
         None if super::exchange::service_account_claim(token).is_some() => {
             tracing::debug!("egress events refused a service account token: KUBECLAW_FLOW_READER_SERVICE_ACCOUNT is not set");

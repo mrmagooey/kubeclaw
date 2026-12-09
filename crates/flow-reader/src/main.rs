@@ -98,8 +98,8 @@ async fn main() -> anyhow::Result<()> {
     // Every task runs until the process ends; the first to finish (only a bug ends one) or a SIGTERM stops the others.
     tokio::select! {
         r = stream => {
+            // Returned from main, which prints it once.
             if let Err(e) = r {
-                eprintln!("kubeclaw-flow-reader: {e}");
                 return Err(e.into());
             }
         }

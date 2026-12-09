@@ -118,6 +118,9 @@ struct ReaderComponent;
 
 impl ReaderComponent {
     fn apply(&self) -> Result<()> {
+        if kubectl(&["get", "namespace", READER_NS, "-o", "name"]).is_ok() {
+            eprintln!("egress_cni: namespace {READER_NS} already exists (a crashed run?); applying over it, Drop cleans up");
+        }
         let rendered = layer_with_component()?;
         ensure!(
             rendered.contains("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT"),
@@ -153,26 +156,46 @@ impl ReaderComponent {
         wait_coordinator()
     }
 
+    /// Every step runs whatever an earlier one did; all errors are collected.
     fn restore(&self) -> Result<()> {
-        apply_rendered(&render("e2e/manifests")?)?;
-        kubectl(&[
-            "delete",
-            "namespace",
-            READER_NS,
-            "--ignore-not-found",
-            "--wait=true",
-        ])?;
-        for kind in ["role", "rolebinding"] {
+        let mut errors: Vec<String> = Vec::new();
+        let mut step = |what: &str, r: Result<()>| {
+            if let Err(e) = r {
+                errors.push(format!("{what}: {e:#}"));
+            }
+        };
+        step(
+            "delete the reader namespace",
             kubectl(&[
-                "-n",
-                NAMESPACE,
                 "delete",
-                kind,
-                "kubeclaw-flow-reader",
+                "namespace",
+                READER_NS,
                 "--ignore-not-found",
-            ])?;
+                "--wait=true",
+            ])
+            .map(drop),
+        );
+        for kind in ["role", "rolebinding"] {
+            step(
+                &format!("delete the {kind}"),
+                kubectl(&[
+                    "-n",
+                    NAMESPACE,
+                    "delete",
+                    kind,
+                    "kubeclaw-flow-reader",
+                    "--ignore-not-found",
+                ])
+                .map(drop),
+            );
         }
-        wait_coordinator()
+        step(
+            "re-apply the plain overlay",
+            render("e2e/manifests").and_then(|y| apply_rendered(&y)),
+        );
+        step("wait for the coordinator rollout", wait_coordinator());
+        ensure!(errors.is_empty(), "{}", errors.join("; "));
+        Ok(())
     }
 }
 

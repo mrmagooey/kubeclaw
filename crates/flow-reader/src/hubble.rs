@@ -356,37 +356,43 @@ mod tests {
         );
         assert!(err.to_string().contains("no such file") && err.to_string().contains("remounts"));
         assert!(*n.lock().unwrap() < 20);
-        // A dial that works (the stream then ends) restarts the clock: the loop gives up only 60 s after that success.
-        let calls = Mutex::new(Vec::<Instant>::new());
-        let once = || async {
-            let k = {
-                let mut c = calls.lock().unwrap();
-                c.push(Instant::now());
-                c.len()
+        // A dial that works (the stream then ends, closed or with a stream error) restarts the clock: the loop gives up only
+        // 60 s after that success.
+        for success in [Ended::Closed, Ended::Stream("reset by peer".into())] {
+            let calls = Mutex::new(Vec::<Instant>::new());
+            let once = || async {
+                let k = {
+                    let mut c = calls.lock().unwrap();
+                    c.push(Instant::now());
+                    c.len()
+                };
+                if k == 6 {
+                    match &success {
+                        Ended::Closed => Ended::Closed,
+                        other => Ended::Stream(format!("{other:?}")),
+                    }
+                } else {
+                    Ended::Dial("refused".into())
+                }
             };
-            if k == 6 {
-                Ended::Closed
-            } else {
-                Ended::Dial("refused".into())
-            }
-        };
-        let start = Instant::now();
-        let r = reconnect_loop(
-            once,
-            Path::new("s"),
-            &metrics,
-            Duration::from_secs(60),
-            std::future::pending(),
-        )
-        .await;
-        assert!(r.is_err());
-        let calls = calls.into_inner().unwrap();
-        let ok_at = calls[5] - start;
-        let end = Instant::now() - start;
-        assert!(
-            end - ok_at >= Duration::from_secs(60),
-            "clock restarted at the success: ok {ok_at:?} end {end:?}"
-        );
+            let start = Instant::now();
+            let r = reconnect_loop(
+                once,
+                Path::new("s"),
+                &metrics,
+                Duration::from_secs(60),
+                std::future::pending(),
+            )
+            .await;
+            assert!(r.is_err());
+            let calls = calls.into_inner().unwrap();
+            let ok_at = calls[5] - start;
+            let end = Instant::now() - start;
+            assert!(
+                end - ok_at >= Duration::from_secs(60),
+                "{success:?}: clock restarted at the success: ok {ok_at:?} end {end:?}"
+            );
+        }
     }
 
     // ---- a fake Hubble on a temp Unix socket ----

@@ -1241,6 +1241,54 @@ async fn a_capability_service_account_cannot_post_cni() {
 }
 
 #[tokio::test]
+async fn with_the_reader_configured_a_delegation_token_and_a_wrong_audience_token_are_401() {
+    let (gw, reviewer) = world_cni().await;
+    let body = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: Uuid::new_v4().to_string(),
+        via: "tool:t".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    let delegation = gw
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    let mut wrong_aud = sa_claims("kubeclaw-flow", "reader", 600);
+    wrong_aud["aud"] = json!(["https://kubernetes.default.svc"]);
+    for (what, token) in [
+        ("delegation", delegation),
+        ("wrong audience", sa_token(wrong_aud)),
+    ] {
+        let got = send(
+            &gw,
+            &[("authorization", format!("Bearer {token}"))],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            (got.status, got.code().as_str()),
+            (401, "invalid_token"),
+            "{what}: {}",
+            got.text
+        );
+    }
+    assert_eq!(
+        reviewer.calls(),
+        0,
+        "the pre-check rejects both before any TokenReview"
+    );
+    assert!(rows(&gw.pool).await.is_empty(), "nothing was stored");
+}
+
+#[tokio::test]
 async fn an_egress_report_token_cannot_post_cni_and_the_reader_cannot_post_broker() {
     let (gw, _) = world_cni().await;
     let cni = cni_batch(vec![cni_ev("10.244.0.28:9003", None)]);

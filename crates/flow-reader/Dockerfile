@@ -13,7 +13,7 @@ RUN cargo build --release -p kubeclaw-flow-reader
 
 # distroless static WITHOUT :nonroot: the Hubble socket is `srw-rw---- root root`, so the reader runs as root (uid 0). The pod
 # compensates (deploy/components/hubble-egress): read-only root filesystem, every capability dropped, seccomp RuntimeDefault, no
-# host network, the socket directory mounted read-only. The image has no shell or package manager.
+# host network, the single socket file mounted read-only. The image has no shell or package manager.
 FROM gcr.io/distroless/static-debian12
 COPY --from=builder /build/target/release/kubeclaw-flow-reader /usr/local/bin/kubeclaw-flow-reader
 USER 0:0
