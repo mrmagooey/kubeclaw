@@ -287,6 +287,7 @@ async fn run_turn_streams_a_tool_using_reply_and_only_shows_the_model_authorized
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -415,6 +416,7 @@ async fn a_quota_denied_turn_still_gets_an_outbound_start_before_its_terminal_en
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -600,6 +602,7 @@ async fn run_turn_denies_a_tool_revoked_between_visibility_and_invocation() {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -768,6 +771,7 @@ async fn run_turn_terminates_with_a_turn_error_instead_of_looping_forever() {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -874,6 +878,7 @@ async fn run_turn_sends_a_terminal_outbound_end_when_the_llm_call_itself_fails()
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -977,6 +982,7 @@ async fn deps_and_ctx_with_anthropic_provider(
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1234,6 +1240,7 @@ async fn a_builtin_calls_meta_group_size_matches_the_batchs_tool_use_count() {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1376,6 +1383,7 @@ async fn run_turn_surfaces_an_oom_killed_tool_as_a_tool_result_error_and_continu
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1540,6 +1548,7 @@ async fn run_credentials(declared: &[&str], granted: &[&str]) -> MultiScenario {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

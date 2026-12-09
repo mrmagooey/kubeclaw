@@ -100,6 +100,7 @@ mod tests {
             ("kubeclaw_turn_resumes_total", "counter"),
             ("kubeclaw_turn_rows_unfinished", "gauge"),
             ("kubeclaw_turn_seconds", "histogram"),
+            ("kubeclaw_egress_tag_wait_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),
             ("kubeclaw_llm_fallbacks_total", "counter"),

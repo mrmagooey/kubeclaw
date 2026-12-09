@@ -14,6 +14,7 @@ pub mod control;
 pub mod durable;
 pub(crate) mod delegation;
 pub(crate) mod egress;
+pub mod egress_tag;
 pub mod failure;
 mod body;
 pub mod stt;
@@ -643,6 +644,9 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices usage is costed with (`KUBECLAW_MODEL_PRICES`). `Default` (no prices) in tests that do not cost usage.
     pub usage: Arc<crate::usage::UsageSettings>,
+    /// `KUBECLAW_EGRESS_TAG_GRACE_MS`: how long a failed egress-declaring tool call waits for broker events before it is tagged (`egress_tag`).
+    /// Zero (the `Default`) in tests that do not exercise the tag.
+    pub egress_tag_grace: std::time::Duration,
 }
 
 /// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
@@ -6039,6 +6043,7 @@ mod claims_site_tests {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
+            egress_tag_grace: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),

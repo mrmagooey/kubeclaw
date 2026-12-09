@@ -609,6 +609,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         usage: usage.clone(),
+        egress_tag_grace: config.egress_tag_grace,
         background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
