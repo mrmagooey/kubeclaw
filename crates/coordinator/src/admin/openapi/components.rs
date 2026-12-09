@@ -448,6 +448,29 @@ fn activity_event() -> Value {
                     "via",
                     json!({ "type": "string", "description": "As on `tool.started`." }),
                 ),
+                (
+                    "egress_denied",
+                    json!({
+                        "type": "object",
+                        "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five destinations, most refused first. `items` is empty when only the folded row exists. Not tool output; never a principal.",
+                        "required": ["count", "items"],
+                        "properties": {
+                            "count": { "type": "integer" },
+                            "items": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["dest", "reason", "source"],
+                                    "properties": {
+                                        "dest": { "type": "string", "description": "`host:port` as the broker saw it; render as clipped text." },
+                                        "reason": { "type": "string", "description": "The broker's refusal reason (open-ended string)." },
+                                        "source": { "type": "string", "description": "`broker` or `cni`." }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                ),
                 ("result_text", string()),
                 ("result_truncated", boolean()),
             ],

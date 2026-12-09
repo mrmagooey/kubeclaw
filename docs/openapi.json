@@ -427,6 +427,44 @@
               "detail_dropped": {
                 "type": "boolean"
               },
+              "egress_denied": {
+                "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five destinations, most refused first. `items` is empty when only the folded row exists. Not tool output; never a principal.",
+                "properties": {
+                  "count": {
+                    "type": "integer"
+                  },
+                  "items": {
+                    "items": {
+                      "properties": {
+                        "dest": {
+                          "description": "`host:port` as the broker saw it; render as clipped text.",
+                          "type": "string"
+                        },
+                        "reason": {
+                          "description": "The broker's refusal reason (open-ended string).",
+                          "type": "string"
+                        },
+                        "source": {
+                          "description": "`broker` or `cni`.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "dest",
+                        "reason",
+                        "source"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "count",
+                  "items"
+                ],
+                "type": "object"
+              },
               "filtered": {
                 "enum": [
                   "none",
@@ -5136,6 +5174,44 @@
               },
               "detail_dropped": {
                 "type": "boolean"
+              },
+              "egress_denied": {
+                "description": "Present only on a failed tool Job the egress broker refused connections for, at both levels: the count of refusals and at most five destinations, most refused first. `items` is empty when only the folded row exists. Not tool output; never a principal.",
+                "properties": {
+                  "count": {
+                    "type": "integer"
+                  },
+                  "items": {
+                    "items": {
+                      "properties": {
+                        "dest": {
+                          "description": "`host:port` as the broker saw it; render as clipped text.",
+                          "type": "string"
+                        },
+                        "reason": {
+                          "description": "The broker's refusal reason (open-ended string).",
+                          "type": "string"
+                        },
+                        "source": {
+                          "description": "`broker` or `cni`.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "dest",
+                        "reason",
+                        "source"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "count",
+                  "items"
+                ],
+                "type": "object"
               },
               "filtered": {
                 "enum": [

@@ -82,6 +82,7 @@ impl ActivityTap {
         refused_by: Option<RefusedBy>,
         result_text: &str,
         filtered: crate::output_rules::Filtered,
+        egress_denied: Option<&kubeclaw_store::egress::DeniedSummary>,
     ) {
         if !self.hub.enabled() {
             return;
@@ -94,6 +95,7 @@ impl ActivityTap {
             code: failure.map(|f| f.code().to_string()),
             refused_by,
             filtered,
+            egress_denied: egress_denied.cloned(),
             via: None,
             detail: Some(ToolFinishedDetail::new(result_text)),
         });
@@ -111,6 +113,7 @@ impl ActivityTap {
                 None,
                 "",
                 crate::output_rules::Filtered::None,
+                None,
             );
         }
     }

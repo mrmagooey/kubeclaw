@@ -218,6 +218,9 @@ pub enum EventBody {
         refused_by: Option<RefusedBy>,
         /// What the tool output rules did to the result (`none`, `redacted`, `withheld`): a status field, no content, rule or count.
         filtered: crate::output_rules::Filtered,
+        /// E2: the egress broker's refusals for the failed Job of this call (a count and at most five destinations); `None` for any other call.
+        /// Not tool output: it is projected at both levels and survives detail stripping.
+        egress_denied: Option<kubeclaw_store::egress::DeniedSummary>,
         /// As on `ToolStarted`.
         via: Option<String>,
         detail: Option<ToolFinishedDetail>,
@@ -339,12 +342,19 @@ impl StoredEvent {
                 tool,
                 code,
                 detail,
+                egress_denied,
                 ..
             } => {
                 call_id.len()
                     + tool.len()
                     + opt(code)
                     + detail.as_ref().map_or(0, |d| d.result_text.len())
+                    + egress_denied.as_ref().map_or(0, |e| {
+                        e.items
+                            .iter()
+                            .map(|i| i.dest.len() + i.reason.len() + i.source.len())
+                            .sum()
+                    })
             }
             EventBody::ApprovalPending { tool, .. } => tool.len(),
             EventBody::ApprovalResolved {
@@ -393,6 +403,16 @@ pub fn summary_json(s: &TurnSummary) -> Value {
         "dropped": s.dropped,
         "level": s.level.as_str(),
     })
+}
+
+/// The `egress_denied` object of a `tool.finished`: the count and the destinations, never a principal.
+fn egress_denied_json(e: &kubeclaw_store::egress::DeniedSummary) -> Value {
+    let items: Vec<Value> = e
+        .items
+        .iter()
+        .map(|i| json!({"dest": i.dest, "reason": i.reason, "source": i.source}))
+        .collect();
+    json!({"count": e.count, "items": items})
 }
 
 /// The envelope and kind fields of spec 5.1 for a reader at `level`. `[detail]` fields appear only at `Detail`. `approval.created` and
@@ -472,6 +492,7 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             code,
             refused_by,
             filtered,
+            egress_denied,
             via,
             detail: d,
         } => {
@@ -485,6 +506,9 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             put("code", json!(code));
             put("refused_by", json!(refused_by.map(RefusedBy::as_str)));
             put("filtered", json!(filtered.as_str()));
+            if let Some(e) = egress_denied {
+                put("egress_denied", egress_denied_json(e));
+            }
             if let (true, Some(d)) = (detail, d) {
                 put("result_text", json!(d.result_text));
                 put("result_truncated", json!(d.result_truncated));
@@ -596,6 +620,7 @@ mod tests {
             code: None,
             refused_by: None,
             filtered: crate::output_rules::Filtered::None,
+            egress_denied: None,
             via: None,
             detail: Some(ToolFinishedDetail::new("hello")),
         })
@@ -618,6 +643,56 @@ mod tests {
             let some = with_via(mk(), Some("capability:x"));
             assert_eq!(some["via"], "capability:x", "{some}");
         }
+    }
+
+    fn denied() -> kubeclaw_store::egress::DeniedSummary {
+        use kubeclaw_store::egress::{DeniedItem, DeniedSummary};
+        DeniedSummary {
+            count: 9,
+            fold: false,
+            items: vec![DeniedItem {
+                dest: "evil.example:443".into(),
+                reason: "not_admitted".into(),
+                source: "broker".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn egress_denied_is_projected_at_both_levels_only_when_present() {
+        let mut e = detail_finished();
+        for level in [Level::Status, Level::Detail] {
+            assert!(project(&e, "ep", level, true)
+                .get("egress_denied")
+                .is_none());
+        }
+        match &mut e.body {
+            EventBody::ToolFinished { egress_denied, .. } => *egress_denied = Some(denied()),
+            _ => unreachable!(),
+        }
+        let want = json!({"count": 9, "items": [{"dest": "evil.example:443", "reason": "not_admitted", "source": "broker"}]});
+        for level in [Level::Status, Level::Detail] {
+            assert_eq!(project(&e, "ep", level, false)["egress_denied"], want);
+        }
+    }
+
+    #[test]
+    fn egress_denied_survives_detail_stripping_and_counts_in_estimated_bytes() {
+        let plain = detail_finished();
+        let mut tagged = detail_finished();
+        match &mut tagged.body {
+            EventBody::ToolFinished { egress_denied, .. } => *egress_denied = Some(denied()),
+            _ => unreachable!(),
+        }
+        assert!(tagged.estimated_bytes() > plain.estimated_bytes());
+        assert!(tagged.strip_detail());
+        assert!(
+            matches!(&tagged.body, EventBody::ToolFinished { egress_denied: Some(d), detail: None, .. } if d.count == 9)
+        );
+        assert_eq!(
+            project(&tagged, "ep", Level::Detail, true)["egress_denied"]["count"],
+            9
+        );
     }
 
     #[test]

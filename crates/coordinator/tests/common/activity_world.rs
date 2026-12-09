@@ -223,6 +223,7 @@ pub fn tool_pair(turn: &ActivityTurn, id: &str, args: Value) {
         None,
         "result-text",
         kubeclaw_coordinator::output_rules::Filtered::None,
+        None,
     );
 }
 

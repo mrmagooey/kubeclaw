@@ -69,4 +69,8 @@ Each cycle adds unit and integration tests and e2e on `kubeclaw-e2e-2` (fixture-
   - **Retention and erase (V7).** Two classes in the retention loop, `egress_event` (by `last_seen`) and `egress_workload` (by creation), one setting (`KUBECLAW_EGRESS_EVENT_RETENTION_DAYS`, default 30, `0` keeps). Principal erase deletes both tables' rows for the user under the ingest lock, and `ingest` drops any later event whose user (the token's or the registered job's) has `erased_at` set, so an event backfilled after the erase never lands under the erased user (the same tombstone rule the erase uses for other late writes).
   - **E2E (task 4).** `e2e/tests/egress_events.rs`: a tool's non-admitted broker request is listed by `GET /admin/egress-events` with scope `job:<id>`, `call_id`, tool and reason; the broker stderr line carries `reason=` and `workload=`.
 - [ ] E2
+  - **E2 (tasks 1-2, e2e pending).** Store `denied_for_job` (count, fold flag, at most 5 non-fold items); `turn::egress_tag::{lookup, note, reasons}`; `TurnDeps.egress_tag_grace` from `KUBECLAW_EGRESS_TAG_GRACE_MS`.
+    - `DispatchResult` and `Executed` carry `job_id` and `declares_egress`, set by the registry and sandbox Job paths only; `post_call` looks up after `normalize_tool_content` and before the tap, so the detail, the channel text and the stored row share the noted text.
+    - `EventBody::ToolFinished.egress_denied` reuses the store's `DeniedSummary`; it is projected at both levels as `{"count", "items": [{"dest", "reason", "source"}]}`, only when present, and survives detail stripping.
+    - A failed background task's stored result gets the note (one query, no wait). A warm sandbox, capability and nested gateway calls are not tagged.
 - [ ] E3
