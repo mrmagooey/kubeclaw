@@ -531,9 +531,10 @@ fn audit_line(who: Who<'_>, entry_id: &str, dest: &str, decision: &str, reason: 
     let principal = escape_for_audit_line(who.principal);
     let workload = escape_for_audit_line(who.workload);
     let dest_escaped = escape_for_audit_line(dest);
+    let entry_escaped = escape_for_audit_line(entry_id);
     let reason_word = reason_word(reason);
     log_line(format!(
-        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}"
+        "kubeclaw-broker: audit principal={principal} workload={workload} entry={entry_escaped} dest={dest_escaped} decision={decision} reason={reason_word}"
     ));
     if let Some(reason) = reason {
         crate::egress_report::report(entry_id, dest, reason, who);
@@ -601,7 +602,7 @@ pub(crate) fn public_audit_line(
 ) {
     log_line(public_audit_text(who, entry_id, host, port, decision, status, reason));
     if let (Some(reason), Some(port)) = (reason, port) {
-        crate::egress_report::report(entry_id, &format!("{host}:{port}"), reason, who);
+        crate::egress_report::report(entry_id, &crate::egress_report::host_port(host, port), reason, who);
     }
 }
 
@@ -895,8 +896,15 @@ fn destination_denied_response(
     entry_id: &str,
     dial_host: &str,
     dial_port: u16,
+    reason: Reason,
 ) -> Response {
-    audit_line(who, entry_id, &format!("{dial_host}:{dial_port}"), "denied", Some(Reason::DenyList));
+    audit_line(
+        who,
+        entry_id,
+        &crate::egress_report::host_port(dial_host, dial_port),
+        "denied",
+        Some(reason),
+    );
     opaque_error(
         StatusCode::FORBIDDEN,
         format!(
@@ -1254,7 +1262,7 @@ async fn proxy_inner(
             &state.internal_ranges,
             state.api_server,
         ) {
-            return destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port);
+            return destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::literal_denial_reason(&dial_host));
         }
     }
 
@@ -1300,10 +1308,10 @@ async fn proxy_inner(
     // *inside* `.send().await` (below), logging "allowed" here as well
     // produced two, contradictory audit lines for one request (one
     // "allowed", one "denied"). So this now only logs on an actual
-    // response (`Ok(resp)` below) -- an ordinary connection failure still
-    // gets no audit line at all, exactly as before (only `opaque_error`'s
-    // own log line), and a resolver/literal-IP denial gets exactly one
-    // line, "denied", never preceded by a spurious "allowed".
+    // response (`Ok(resp)` below) -- an ordinary upstream failure gets one
+    // "error" line (egress events, cycle E1; it used to get none), and a
+    // resolver/literal-IP denial gets exactly one line, "denied", never
+    // preceded by a spurious "allowed".
 
     // Reattach the query string (if any): the caller's verbatim unless a `query` position stamped it. Routing and the
     // traversal check above both operate on `uri.path()`/`upstream_path`
@@ -1382,7 +1390,7 @@ async fn proxy_inner(
                 // ordinary upstream failure, so it gets the same
                 // audit-line treatment every other denial in this
                 // function does (spec E11's own reasoning).
-                destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port)
+                destination_denied_response(Actor::who(&actor), &entry.id, &dial_host, dial_port, crate::egress_report::send_error_reason(&e))
             } else {
                 audit_line(
                     Actor::who(&actor),
@@ -1701,6 +1709,10 @@ mod tests {
         assert!(line.contains(" workload=wl\\ evil\\nentry\\=fake "), "workload is escaped: {line}");
         assert!(line.ends_with("decision=denied reason=not_admitted"), "{line}");
         assert_eq!(line.lines().count(), 1);
+        audit_line(Who::named("entry-esc"), "e x=1\nfake", "h.test:443", "denied", Some(Reason::DenyList));
+        let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
+        let line = logged.iter().find(|l| l.contains("principal=entry-esc ")).unwrap();
+        assert!(line.contains(" entry=e\\ x\\=1\\nfake dest="), "{line}");
     }
 
     #[test]

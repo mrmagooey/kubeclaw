@@ -190,7 +190,7 @@ pub(crate) async fn handle(
             relay_upstream_response(resp)
         }
         Err(e) if is_resolver_denied(&e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::DenyList));
+            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(send_error_reason(&e)));
             opaque_error(
                 StatusCode::FORBIDDEN,
                 format!("entry '{id}': every address for {host} was denied"),

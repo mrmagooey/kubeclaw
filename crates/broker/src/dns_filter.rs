@@ -265,6 +265,9 @@ mod filter_tests {
 #[derive(Debug)]
 pub struct ResolverDenied {
     pub host: String,
+    /// True when the answer was non-empty and every address in it was IPv6 (the broker dials IPv4 only): reported as
+    /// `not_ipv4` rather than `deny_list`.
+    pub not_ipv4: bool,
 }
 
 impl std::fmt::Display for ResolverDenied {
@@ -285,15 +288,25 @@ impl std::error::Error for ResolverDenied {}
 /// plain `downcast_ref` on `err` itself never matches; this walks
 /// `source()` until it finds the marker or runs out of chain.
 pub fn is_resolver_denied(err: &reqwest::Error) -> bool {
+    resolver_denied(err).is_some()
+}
+
+/// The [`ResolverDenied`] in `err`'s source chain, if any.
+pub fn resolver_denied(err: &reqwest::Error) -> Option<&ResolverDenied> {
     use std::error::Error as _;
     let mut source: Option<&(dyn std::error::Error + 'static)> = err.source();
     while let Some(e) = source {
-        if e.downcast_ref::<ResolverDenied>().is_some() {
-            return true;
+        if let Some(d) = e.downcast_ref::<ResolverDenied>() {
+            return Some(d);
         }
         source = e.source();
     }
-    false
+    None
+}
+
+/// True for a non-empty answer made only of IPv6 addresses.
+pub(crate) fn all_ipv6(addrs: &[SocketAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(SocketAddr::is_ipv6)
 }
 
 /// Installed as the broker's single outbound `reqwest::Client`'s DNS
@@ -335,10 +348,14 @@ impl Resolve for FilteringResolver {
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
+            let not_ipv4 = all_ipv6(&addrs);
             let survivors = filter_addrs(addrs, exempt, &internal_ranges, api_server);
             if survivors.is_empty() {
                 crate::metrics::dns_denied();
-                return Err(Box::new(ResolverDenied { host: host.clone() })
+                return Err(Box::new(ResolverDenied {
+                    host: host.clone(),
+                    not_ipv4,
+                })
                     as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(survivors.into_iter()) as Addrs)

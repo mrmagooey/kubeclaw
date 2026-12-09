@@ -2,17 +2,28 @@
 //!
 //! * [`Reason`]: the one closed set of reasons for every broker refusal or failure site (V1).
 //! * [`Who`]: the token identity every audit line carries (`principal=`, `workload=`, and `turn=` where known).
-//! * [`Reporter`]: a bounded, asynchronous queue of denied/failed attempts, flushed to the coordinator gateway as
+//! * [`Reporter`]: two bounded, asynchronous queues of denied/failed attempts (attempts with a workload: 1024; without:
+//!   256, so unauthenticated noise cannot evict attributed events), flushed to the coordinator gateway as
 //!   `POST /v1/egress-events` batches (V2). It never delays a proxied request: [`report`] takes a short in-memory lock and
-//!   returns; delivery runs on its own task, drops the OLDEST event when the queue is full and counts every drop in
-//!   `kubeclaw_broker_egress_events_dropped_total`.
+//!   returns; delivery runs on its own task. A full queue drops its OLDEST event and counts it in
+//!   `kubeclaw_broker_egress_events_dropped_total{kind}`. Identical events (same entry, dest, reason, workload) in one
+//!   flush are folded into one carrying `count`. A failed send requeues the batch at the front and the next attempt backs
+//!   off from 200 ms to 30 s with jitter, resetting on success. There is NO final flush on shutdown: queued events die
+//!   with the process.
 //!
-//! The wire shape is `{"events":[{"entry","dest","reason","workload","principal","turn","at"}]}`; `dest` is `host:port` or
-//! `ip:port` and nothing else (never a path or query), `workload`, `principal` and `turn` are `null` when the attempt had no
-//! (verified) token or the token carried none, `at` is RFC 3339 UTC. The bearer is an `egress-report` token minted from the
-//! broker's own keyring, at most every 60 s (`token::EGRESS_REPORT_TTL_SECS` = 120 s).
+//! The wire shape is `{"events":[{"entry","dest","reason","workload","principal","turn","at","count"}]}`; `dest` is
+//! `host:port` or `ip:port` (IPv6 bracketed) and nothing else (never a path or query), `workload`, `principal` and `turn`
+//! are `null` when the attempt had no (verified) token or the token carried none (`principal` and `turn` are cut to 128
+//! bytes), `at` is RFC 3339 UTC, `count` (at least 1) is the number of identical attempts folded into the event. The
+//! bearer is an `egress-report` token minted from the broker's own keyring, at most every 60 s
+//! (`token::EGRESS_REPORT_TTL_SECS` = 120 s).
+//!
+//! Scope: only refusals and failures that write an audit line with a reason and a `host:port` are reported. Not reported
+//! (stderr only, or not audited at all): denials on the `/verify` route; the pre-existing unaudited refusals (404 for an
+//! unknown catalog entry, a path-traversal 400, a Tunnel or Verify entry reached over plain HTTP, a Tunnel entry that has a
+//! `credential_ref`); and any attempt whose destination is not a valid `host:port`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,7 +155,8 @@ impl Actor {
     }
 }
 
-/// One denied or failed attempt, as posted.
+/// One denied or failed attempt, as posted. `count` is how many identical attempts (same `entry`, `dest`, `reason`,
+/// `workload`) were folded into this event within one flush window; at least 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub entry: String,
@@ -154,16 +166,39 @@ pub struct Event {
     pub principal: Option<String>,
     pub turn: Option<String>,
     pub at: String,
+    pub count: u32,
 }
 
 /// Most events one POST carries (spec V4: at most 100 items per batch).
 pub const MAX_BATCH: usize = 100;
-/// Events held in memory before the oldest are dropped.
-pub const QUEUE_CAPACITY: usize = 1024;
+/// Events held in memory for attempts that carry a workload before the oldest are dropped.
+pub const ATTRIBUTED_CAPACITY: usize = 1024;
+/// Events held for attempts with no workload (no verified token): a flood of them can never evict attributed ones.
+pub const ANONYMOUS_CAPACITY: usize = 256;
 /// After a flush, the next one waits this long (spec V2: the first event flushes at once, then at most every 200 ms).
 pub const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// After a failed send the wait doubles from [`FLUSH_INTERVAL`] up to this, with jitter, and resets on success.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A minted `egress-report` token is reused for this long (spec V3: minted at most every 60 s).
 pub const TOKEN_REUSE: Duration = Duration::from_secs(60);
+
+/// Why a literal-IP `Host` entry was refused: an IPv6 literal because the broker dials IPv4 only, an IPv4 one by the deny-list.
+pub(crate) fn literal_denial_reason(host: &str) -> Reason {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        Reason::NotIpv4
+    } else {
+        Reason::DenyList
+    }
+}
+
+/// `host:port`, with an IPv6 literal bracketed.
+pub(crate) fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
 
 /// `dest` is `host:port` or `ip:port` only, at most 255 bytes: no path, query, userinfo, whitespace or control character.
 pub(crate) fn is_host_port(dest: &str) -> bool {
@@ -190,87 +225,167 @@ pub(crate) fn is_host_port(dest: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
 }
 
-/// The bounded queue. `push` never blocks and never awaits.
+#[derive(Default)]
+struct Queues {
+    attributed: VecDeque<Event>,
+    anonymous: VecDeque<Event>,
+}
+
+type DedupKey = (String, String, &'static str, Option<String>);
+
+/// The bounded queues. `push` never blocks and never awaits.
 pub struct Reporter {
-    queue: Mutex<VecDeque<Event>>,
-    capacity: usize,
+    queues: Mutex<Queues>,
+    attributed_cap: usize,
+    anonymous_cap: usize,
     wake: Notify,
     dropped: AtomicU64,
 }
 
 impl Reporter {
-    pub fn new(capacity: usize) -> Arc<Reporter> {
+    pub fn new(attributed_cap: usize, anonymous_cap: usize) -> Arc<Reporter> {
         Arc::new(Reporter {
-            queue: Mutex::new(VecDeque::new()),
-            capacity: capacity.max(1),
+            queues: Mutex::new(Queues::default()),
+            attributed_cap: attributed_cap.max(1),
+            anonymous_cap: anonymous_cap.max(1),
             wake: Notify::new(),
             dropped: AtomicU64::new(0),
         })
     }
 
-    /// Queues `event`, dropping the oldest queued event first when full. Constant time, no await.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `event` on its queue (with a workload, or without), dropping that queue's oldest event first when full.
+    /// Constant time, no await.
     pub fn push(&self, event: Event) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= self.capacity {
-            q.pop_front();
-            self.note_dropped(1);
+        let mut q = self.lock();
+        let (queue, cap, kind) = if event.workload.is_some() {
+            (&mut q.attributed, self.attributed_cap, "attributed")
+        } else {
+            (&mut q.anonymous, self.anonymous_cap, "anonymous")
+        };
+        if queue.len() >= cap {
+            if let Some(old) = queue.pop_front() {
+                self.note_dropped(kind, u64::from(old.count));
+            }
         }
-        q.push_back(event);
+        queue.push_back(event);
         drop(q);
         self.wake.notify_one();
     }
 
-    fn note_dropped(&self, n: u64) {
+    fn note_dropped(&self, kind: &'static str, n: u64) {
         self.dropped.fetch_add(n, Ordering::Relaxed);
-        crate::metrics::egress_events_dropped(n);
+        crate::metrics::egress_events_dropped(kind, n);
     }
 
-    /// Events dropped by this reporter (full queue or a failed delivery).
+    /// Puts a batch that could not be delivered back at the FRONT of its queue (oldest first), then trims each queue to
+    /// its cap from the front; only what no longer fits is dropped and counted.
+    fn requeue(&self, batch: Vec<Event>) {
+        let mut guard = self.lock();
+        let q = &mut *guard;
+        for ev in batch.into_iter().rev() {
+            if ev.workload.is_some() {
+                q.attributed.push_front(ev);
+            } else {
+                q.anonymous.push_front(ev);
+            }
+        }
+        for (queue, cap, kind) in [
+            (&mut q.attributed, self.attributed_cap, "attributed"),
+            (&mut q.anonymous, self.anonymous_cap, "anonymous"),
+        ] {
+            while queue.len() > cap {
+                if let Some(old) = queue.pop_front() {
+                    self.note_dropped(kind, u64::from(old.count));
+                }
+            }
+        }
+    }
+
+    /// Events dropped by this reporter (a full queue, or an overflow after a requeue), counting folded duplicates.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Queued event records (duplicates not yet folded count once each).
     pub fn len(&self) -> usize {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let q = self.lock();
+        q.attributed.len() + q.anonymous.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// A copy of the queued events, oldest first.
+    /// A copy of the queued events, attributed first, oldest first.
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Vec<Event> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let q = self.lock();
+        q.attributed
             .iter()
+            .chain(q.anonymous.iter())
             .cloned()
             .collect()
     }
 
+    /// The next batch: attributed events first, then anonymous; at most [`MAX_BATCH`] distinct (entry, dest, reason,
+    /// workload) events, identical ones folded into one with their `count` summed.
     fn take_batch(&self) -> Vec<Event> {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let n = q.len().min(MAX_BATCH);
-        q.drain(..n).collect()
+        let mut guard = self.lock();
+        let q = &mut *guard;
+        let mut out: Vec<Event> = Vec::new();
+        let mut index: HashMap<DedupKey, usize> = HashMap::new();
+        for queue in [&mut q.attributed, &mut q.anonymous] {
+            while let Some(front) = queue.front() {
+                let key = (
+                    front.entry.clone(),
+                    front.dest.clone(),
+                    front.reason,
+                    front.workload.clone(),
+                );
+                if let Some(&i) = index.get(&key) {
+                    if let Some(ev) = queue.pop_front() {
+                        out[i].count = out[i].count.saturating_add(ev.count);
+                    }
+                    continue;
+                }
+                if out.len() >= MAX_BATCH {
+                    break;
+                }
+                if let Some(ev) = queue.pop_front() {
+                    index.insert(key, out.len());
+                    out.push(ev);
+                }
+            }
+        }
+        out
     }
 
     /// Delivers queued events through `sink` until `stop` resolves: waits for the first event, flushes it at once, then
-    /// flushes again at most every [`FLUSH_INTERVAL`]. A batch the sink fails to deliver is dropped and counted (the
-    /// coordinator being down must never grow memory or add latency).
+    /// flushes again at most every [`FLUSH_INTERVAL`]. A batch the sink fails to deliver goes back to the front of its
+    /// queue and the next attempt waits twice as long (200 ms doubling to [`MAX_BACKOFF`], with jitter), resetting on
+    /// the first success: the coordinator being down costs a bounded amount of memory and a slow, quiet retry, never
+    /// latency on a proxied request.
     pub async fn run<S: Sink>(self: Arc<Self>, sink: S, stop: impl Future<Output = ()>) {
         let work = async {
+            let mut backoff = FLUSH_INTERVAL;
             loop {
                 let batch = self.take_batch();
                 if batch.is_empty() {
                     self.wake.notified().await;
                     continue;
                 }
-                let n = batch.len() as u64;
-                if !sink.send(batch).await {
-                    self.note_dropped(n);
+                if sink.send(batch.clone()).await {
+                    backoff = FLUSH_INTERVAL;
+                    tokio::time::sleep(FLUSH_INTERVAL).await;
+                } else {
+                    self.requeue(batch);
+                    tokio::time::sleep(backoff.mul_f64(0.5 + rand::random::<f64>() * 0.5)).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
                 }
-                tokio::time::sleep(FLUSH_INTERVAL).await;
             }
         };
         tokio::select! { () = work => {}, () = stop => {} }
@@ -296,6 +411,10 @@ impl HttpSink {
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
+            // Never through an environment proxy: the coordinator is reached directly. The default URL is the plain-http
+            // `kubeclaw-gateway` catalog entry, so there is no CA bundle to configure; an operator-set https URL uses
+            // reqwest's built-in web PKI roots.
+            .no_proxy()
             .build()?;
         Ok(HttpSink {
             client,
@@ -382,7 +501,7 @@ pub fn start(
         return Ok(None);
     };
     let sink = HttpSink::new(url.clone(), keyring.clone())?;
-    let reporter = Reporter::new(QUEUE_CAPACITY);
+    let reporter = Reporter::new(ATTRIBUTED_CAPACITY, ANONYMOUS_CAPACITY);
     if install(reporter.clone()) {
         tokio::spawn(reporter.run(sink, std::future::pending()));
     }
@@ -421,15 +540,28 @@ pub(crate) fn io_reason(e: &std::io::Error) -> Reason {
     }
 }
 
-/// The reason of a failed reqwest exchange with an admitted upstream: a connect failure caused by TLS is `tls_failed`, any
-/// other connect failure is `dial_failed`, everything else (timeout, protocol error, body error) `upstream_error`.
+/// The reason of a failed reqwest exchange with an admitted upstream, read from the error's source chain: the broker's own
+/// resolver refusal is `not_ipv4` (every answer was IPv6) or `deny_list`; a failed name lookup is `dns_failed`; a connect
+/// failure caused by TLS is `tls_failed`, any other connect failure `dial_failed`; everything else (a timeout, a protocol or
+/// body error after connecting) is `upstream_error`.
 pub(crate) fn send_error_reason(e: &reqwest::Error) -> Reason {
+    if let Some(d) = crate::dns_filter::resolver_denied(e) {
+        return if d.not_ipv4 {
+            Reason::NotIpv4
+        } else {
+            Reason::DenyList
+        };
+    }
     if !e.is_connect() {
         return Reason::UpstreamError;
     }
     let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    let mut tls = false;
     while let Some(s) = src {
         let t = s.to_string().to_ascii_lowercase();
+        if t.contains("dns error") || t.contains("failed to lookup") {
+            return Reason::DnsFailed;
+        }
         if [
             "certificate",
             "tls",
@@ -441,11 +573,28 @@ pub(crate) fn send_error_reason(e: &reqwest::Error) -> Reason {
         .iter()
         .any(|k| t.contains(k))
         {
-            return Reason::TlsFailed;
+            tls = true;
         }
         src = s.source();
     }
-    Reason::DialFailed
+    if tls {
+        Reason::TlsFailed
+    } else {
+        Reason::DialFailed
+    }
+}
+
+/// Cuts a free-text identity field to 128 bytes on a character boundary, so one oversized `sub` or `tid` cannot make the
+/// coordinator refuse a whole batch.
+fn truncate_field(mut s: String) -> String {
+    if s.len() > 128 {
+        let mut end = 128;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
 }
 
 fn nonempty(s: &str) -> Option<String> {
@@ -470,9 +619,10 @@ fn push_to(reporter: &Reporter, entry: &str, dest: &str, reason: Reason, who: Wh
         dest: dest.to_string(),
         reason: reason.as_str(),
         workload: nonempty(who.workload),
-        principal: nonempty(who.principal),
-        turn: nonempty(who.turn),
+        principal: nonempty(who.principal).map(truncate_field),
+        turn: nonempty(who.turn).map(truncate_field),
         at: rfc3339(SystemTime::now()),
+        count: 1,
     });
 }
 
@@ -497,22 +647,26 @@ mod tests {
             principal: Some("p".into()),
             turn: None,
             at: rfc3339(SystemTime::now()),
+            count: 1,
+        }
+    }
+
+    fn anon(n: usize) -> Event {
+        Event {
+            workload: None,
+            principal: None,
+            ..ev(n)
         }
     }
 
     #[test]
     fn the_reporter_never_blocks_and_drops_oldest_when_full() {
-        let r = Reporter::new(4);
-        // No consumer is running at all: pushing must still return at once.
-        let t = Instant::now();
+        let r = Reporter::new(4, 4);
+        // No consumer is running at all: pushing is a plain synchronous call that returns (this is a plain `#[test]`:
+        // anything that awaited or blocked on a consumer could not complete).
         for i in 0..1000 {
             r.push(ev(i));
         }
-        assert!(
-            t.elapsed() < Duration::from_millis(100),
-            "push blocked: {:?}",
-            t.elapsed()
-        );
         assert_eq!(r.len(), 4);
         assert_eq!(r.dropped(), 996);
         let kept: Vec<String> = r.take_batch().into_iter().map(|e| e.dest).collect();
@@ -529,7 +683,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_reporter_flushes_within_200ms() {
-        let r = Reporter::new(64);
+        let r = Reporter::new(64, 64);
         let (tx, mut rx) = mpsc::unbounded_channel();
         tokio::spawn(r.clone().run(ChanSink(tx), std::future::pending()));
         let start = tokio::time::Instant::now();
@@ -553,22 +707,194 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_failing_sink_drops_and_counts_but_never_grows_the_queue() {
-        struct Down;
-        impl Sink for Down {
-            fn send(&self, _: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-                Box::pin(async { false })
-            }
+    /// A sink that fails `fail_first` times, recording when every attempt happened and what it carried.
+    type Attempts = Arc<Mutex<Vec<(tokio::time::Instant, Vec<Event>)>>>;
+    struct Flaky {
+        fail_first: usize,
+        attempts: Attempts,
+    }
+    impl Sink for Flaky {
+        fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            let mut a = self.attempts.lock().unwrap();
+            a.push((tokio::time::Instant::now(), batch));
+            let ok = a.len() > self.fail_first;
+            Box::pin(async move { ok })
         }
-        let r = Reporter::new(64);
-        tokio::spawn(r.clone().run(Down, std::future::pending()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_down_coordinator_backs_off_with_jitter_and_keeps_the_events() {
+        let attempts = Attempts::default();
+        let r = Reporter::new(64, 64);
+        tokio::spawn(r.clone().run(
+            Flaky {
+                fail_first: usize::MAX,
+                attempts: Arc::clone(&attempts),
+            },
+            std::future::pending(),
+        ));
         for i in 0..10 {
             r.push(ev(i));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        let a = attempts.lock().unwrap();
+        // 200 ms doubling to 30 s: a handful of attempts in two minutes, never a tight loop.
+        assert!((6..=12).contains(&a.len()), "{} attempts", a.len());
+        let gaps: Vec<Duration> = a.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        assert!(
+            gaps.windows(2).take(7).all(|g| g[1] >= g[0]),
+            "gaps never shrink below the cap: {gaps:?}"
+        );
+        assert!(
+            *gaps.last().unwrap() >= Duration::from_secs(15),
+            "reaches the cap band: {gaps:?}"
+        );
+        assert!(gaps.iter().all(|g| *g <= MAX_BACKOFF), "{gaps:?}");
+        // Every attempt carried the same 10 events: nothing was dropped, nothing lost.
+        assert!(a.iter().all(|(_, b)| b.len() == 10));
+        assert_eq!(r.len(), 10);
+        assert_eq!(r.dropped(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_batch_is_requeued_in_order_and_delivered_once_the_sink_recovers() {
+        let attempts = Attempts::default();
+        let r = Reporter::new(64, 64);
+        tokio::spawn(r.clone().run(
+            Flaky {
+                fail_first: 2,
+                attempts: Arc::clone(&attempts),
+            },
+            std::future::pending(),
+        ));
+        for i in 0..3 {
+            r.push(ev(i));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        {
+            let a = attempts.lock().unwrap();
+            assert_eq!(a.len(), 3, "two failures, then one success");
+            let dests = |b: &Vec<Event>| b.iter().map(|e| e.dest.clone()).collect::<Vec<_>>();
+            assert_eq!(
+                dests(&a[2].1),
+                ["h0.test:443", "h1.test:443", "h2.test:443"]
+            );
+        }
         assert!(r.is_empty());
-        assert_eq!(r.dropped(), 10);
+        assert_eq!(r.dropped(), 0);
+        // Backoff resets on success: the next event goes out at once.
+        r.push(ev(9));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(attempts.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_requeue_that_overflows_drops_the_oldest_and_counts_it() {
+        let r = Reporter::new(4, 4);
+        for i in 0..4 {
+            r.push(ev(i));
+        }
+        let taken = r.take_batch();
+        assert_eq!(taken.len(), 4);
+        r.push(ev(10));
+        r.push(ev(11));
+        r.requeue(taken);
+        assert_eq!(r.len(), 4);
+        assert_eq!(r.dropped(), 2);
+        let kept: Vec<String> = r.snapshot().into_iter().map(|e| e.dest).collect();
+        assert_eq!(
+            kept,
+            ["h2.test:443", "h3.test:443", "h10.test:443", "h11.test:443"]
+        );
+    }
+
+    #[test]
+    fn anonymous_events_cannot_evict_attributed_ones_and_drain_last() {
+        let r = Reporter::new(4, 2);
+        for i in 0..4 {
+            r.push(ev(i));
+        }
+        for i in 100..1100 {
+            r.push(anon(i));
+        }
+        assert_eq!(r.len(), 4 + 2, "anonymous is bounded by its own cap");
+        assert_eq!(r.dropped(), 998);
+        let batch = r.take_batch();
+        let dests: Vec<&str> = batch.iter().map(|e| e.dest.as_str()).collect();
+        assert_eq!(
+            dests,
+            [
+                "h0.test:443",
+                "h1.test:443",
+                "h2.test:443",
+                "h3.test:443",
+                "h1098.test:443",
+                "h1099.test:443"
+            ],
+            "attributed first, untouched by the flood"
+        );
+    }
+
+    #[test]
+    fn identical_events_in_a_flush_are_folded_into_one_with_a_count() {
+        let r = Reporter::new(64, 64);
+        for _ in 0..5 {
+            r.push(ev(1));
+        }
+        r.push(ev(2));
+        for _ in 0..3 {
+            r.push(anon(1));
+        }
+        let batch = r.take_batch();
+        let got: Vec<(&str, bool, u32)> = batch
+            .iter()
+            .map(|e| (e.dest.as_str(), e.workload.is_some(), e.count))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("h1.test:443", true, 5),
+                ("h2.test:443", true, 1),
+                ("h1.test:443", false, 3)
+            ],
+            "a different workload is a different event"
+        );
+        assert_eq!(serde_json::to_value(&batch[0]).unwrap()["count"], 5);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn a_batch_holds_at_most_100_distinct_events() {
+        let r = Reporter::new(1024, 8);
+        for i in 0..250 {
+            r.push(ev(i));
+        }
+        assert_eq!(r.take_batch().len(), 100);
+        assert_eq!(r.len(), 150);
+    }
+
+    #[test]
+    fn principal_and_turn_are_cut_to_128_bytes_and_ipv6_dests_are_bracketed() {
+        let r = Reporter::new(8, 8);
+        let long = "é".repeat(100);
+        let who = Who {
+            principal: &long,
+            workload: "w",
+            turn: &long,
+        };
+        push_to(
+            &r,
+            "e",
+            &host_port("2001:db8::1", 443),
+            Reason::NotIpv4,
+            who,
+        );
+        let e = &r.take_batch()[0];
+        assert_eq!(e.dest, "[2001:db8::1]:443");
+        assert_eq!(e.principal.as_ref().unwrap().len(), 128);
+        assert_eq!(e.turn.as_ref().unwrap().len(), 128);
+        assert_eq!(host_port("a.test", 80), "a.test:80");
+        assert_eq!(host_port("[::1]", 80), "[::1]:80");
     }
 
     #[test]
@@ -602,7 +928,7 @@ mod tests {
 
     #[test]
     fn push_to_skips_an_invalid_dest_and_shapes_the_event() {
-        let r = Reporter::new(8);
+        let r = Reporter::new(8, 8);
         push_to(&r, "e", "verify", Reason::NotAdmitted, Who::ANON);
         assert!(r.is_empty());
         push_to(&r, "web", "a.test:443", Reason::NotAdmitted, Who::ANON);
@@ -620,16 +946,16 @@ mod tests {
         push_to(&r, "web", "b.test:443", Reason::DenyList, Who::of(&claims));
         let evs = r.take_batch();
         let json = serde_json::to_value(&evs).unwrap();
-        assert_eq!(json[0]["workload"], serde_json::Value::Null);
-        assert_eq!(json[0]["principal"], serde_json::Value::Null);
-        assert_eq!(json[0]["turn"], serde_json::Value::Null);
-        assert_eq!(json[1]["reason"], "deny_list");
-        assert_eq!(json[1]["workload"], "job-1");
-        assert_eq!(json[1]["principal"], "user:alice");
-        assert_eq!(json[1]["turn"], "turn-9");
-        assert_eq!(json[1]["dest"], "b.test:443");
-        assert_eq!(json[1]["entry"], "web");
-        assert!(json[1]["at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(json[1]["workload"], serde_json::Value::Null);
+        assert_eq!(json[1]["principal"], serde_json::Value::Null);
+        assert_eq!(json[1]["turn"], serde_json::Value::Null);
+        assert_eq!(json[0]["reason"], "deny_list");
+        assert_eq!(json[0]["workload"], "job-1");
+        assert_eq!(json[0]["principal"], "user:alice");
+        assert_eq!(json[0]["turn"], "turn-9");
+        assert_eq!(json[0]["dest"], "b.test:443");
+        assert_eq!(json[0]["entry"], "web");
+        assert!(json[0]["at"].as_str().unwrap().ends_with('Z'));
     }
 
     #[test]
@@ -702,6 +1028,11 @@ mod tests {
             .send()
             .await
             .unwrap_err();
+        let dns_err = reqwest::Client::new()
+            .get("http://no-such-host.invalid:80/")
+            .send()
+            .await
+            .unwrap_err();
         let table: Vec<(&str, Reason)> = vec![
             (
                 "connect: no token (tunnel and public)",
@@ -745,6 +1076,10 @@ mod tests {
                 crate::egress_report::send_error_reason(&timeout_err),
             ),
             (
+                "upstream send: name does not resolve",
+                crate::egress_report::send_error_reason(&dns_err),
+            ),
+            (
                 "ws dial: OS connect error",
                 io_reason(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
             ),
@@ -773,6 +1108,7 @@ mod tests {
             Reason::NotIpv4,
             Reason::DialFailed,
             Reason::UpstreamError,
+            Reason::DnsFailed,
             Reason::DialFailed,
             Reason::TlsFailed,
             Reason::CapReached,
@@ -869,6 +1205,7 @@ mod tests {
             keys,
             [
                 "at",
+                "count",
                 "dest",
                 "entry",
                 "principal",

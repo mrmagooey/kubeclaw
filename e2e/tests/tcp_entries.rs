@@ -169,9 +169,11 @@ fn parse_probe(name: &str, logs: &str) -> Result<Probe> {
 
 /// The pinned T10 audit shape, selected by kind, principal, entry, host and the decision tail.
 fn open_line(l: &str, principal: &str, entry: &str, host: &str, tail: &str) -> bool {
+    // `workload=` (the token's workload claim: the probe's, or a tool Job's own) sits between principal and entry.
     l.contains(&format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal={principal} entry={entry} host={host} "
-    )) && l.contains(tail)
+        "kubeclaw-broker: tunnel_audit event=connect kind=tcp principal={principal} workload="
+    )) && l.contains(&format!(" entry={entry} host={host} "))
+        && l.contains(tail)
 }
 
 #[test]
@@ -183,7 +185,7 @@ fn curl_tunnels_raw_bytes_to_a_fixture_by_ip_literal_and_is_audited_kind_tcp() -
     let before = count_matching_log_lines("broker", |l| open_line(l, &pr, LITERAL_ENTRY, FIXTURE, &tail))?;
     let is_close = |l: &str| {
         l.contains(&format!(
-            "event=close kind=tcp principal={pr} entry={LITERAL_ENTRY} host={FIXTURE} "
+            "event=close kind=tcp principal={pr} workload=tcp-entries-workload entry={LITERAL_ENTRY} host={FIXTURE} "
         )) && l.contains(" bytes_sent=")
             && l.ends_with(" decision=closed reason=-")
     };
@@ -413,9 +415,10 @@ fn a_tool_job_naming_a_tcp_entry_gets_the_hostport_var_and_reaches_the_https_fix
     // Control: the same URL from a tool whose credential is only the PUBLIC entry is refused at CONNECT (the public
     // entry's hosts do not name x.tcp.acme.test), so the success above was the tcp entry's admission and nothing else.
     let denied = |l: &str| {
-        l.contains(&format!(
-            "kind=public principal={principal_id} entry=unknown host={host} dest=- decision=denied reason=not_admitted"
-        ))
+        l.contains(&format!("kind=public principal={principal_id} workload="))
+            && l.contains(&format!(
+                " entry=unknown host={host} dest=- decision=denied reason=not_admitted"
+            ))
     };
     let denied_before = count_matching_log_lines("broker", denied)?;
     let ctl = adapter.say(

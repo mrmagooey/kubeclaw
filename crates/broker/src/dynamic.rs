@@ -646,6 +646,7 @@ impl Resolve for DynamicResolver {
                 .lookup(&host, 0)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let not_ipv4 = crate::dns_filter::all_ipv6(&addrs);
             let (survivors, discarded) =
                 filter_dynamic_addrs(addrs, &internal_ranges, api_server, &allow_private);
             if discarded > 0 {
@@ -655,7 +656,10 @@ impl Resolve for DynamicResolver {
                 ));
             }
             if survivors.is_empty() {
-                return Err(Box::new(ResolverDenied { host: host.clone() })
+                return Err(Box::new(ResolverDenied {
+                    host: host.clone(),
+                    not_ipv4,
+                })
                     as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(survivors.into_iter()) as Addrs)
@@ -987,7 +991,7 @@ pub(crate) async fn handle(
             relay_upstream_response(resp)
         }
         Err(e) if is_resolver_denied(&e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::DenyList));
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(send_error_reason(&e)));
             coded(
                 StatusCode::FORBIDDEN,
                 CODE_DESTINATION_DENIED,
@@ -2111,6 +2115,37 @@ mod resolver_tests {
         ] {
             assert!(denied(&e, host).await, "{host} must be a resolver denial");
         }
+    }
+
+    async fn denial_reason(e: &DynamicEgress, host: &str) -> crate::egress_report::Reason {
+        let err = e
+            .client
+            .get(format!("https://{host}:1/"))
+            .send()
+            .await
+            .expect_err("nothing may be reachable in this test");
+        crate::egress_report::send_error_reason(&err)
+    }
+
+    /// Cycle E1 fix round 1: the resolver refusal says WHY, so an all-IPv6 answer is `not_ipv4` and every other refusal
+    /// (an internal address, a mixed answer with no survivor) is `deny_list`; a name that does not resolve is `dns_failed`.
+    #[tokio::test]
+    async fn resolver_refusals_are_split_into_not_ipv4_deny_list_and_dns_failed() {
+        use crate::egress_report::Reason;
+        let e = egress(
+            &[
+                ("cluster.acme.test", vec![v4("10.96.5.5")]),
+                ("six.acme.test", vec![v6("2001:db8::1")]),
+                ("mapped.acme.test", vec![v6("::ffff:10.96.5.5")]),
+                ("mixed-bad.acme.test", vec![v4("10.96.5.5"), v6("2001:db8::1")]),
+            ],
+            vec![],
+        );
+        assert_eq!(denial_reason(&e, "cluster.acme.test").await, Reason::DenyList);
+        assert_eq!(denial_reason(&e, "six.acme.test").await, Reason::NotIpv4);
+        assert_eq!(denial_reason(&e, "mapped.acme.test").await, Reason::NotIpv4);
+        assert_eq!(denial_reason(&e, "mixed-bad.acme.test").await, Reason::DenyList);
+        assert_eq!(denial_reason(&e, "unknown.acme.test").await, Reason::DnsFailed);
     }
 
     #[tokio::test]

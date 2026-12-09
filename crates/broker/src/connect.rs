@@ -1390,7 +1390,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_connect_is_queued_for_the_coordinator() {
         let reporter = crate::egress_report::installed().cloned().unwrap_or_else(|| {
-            let r = crate::egress_report::Reporter::new(1024);
+            let r = crate::egress_report::Reporter::new(1024, 256);
             crate::egress_report::install(r.clone());
             crate::egress_report::installed().unwrap().clone()
         });

@@ -149,7 +149,8 @@ fn run_probe_job_logs(name: &str, url: &str, token: Option<&str>) -> Result<Stri
 
 fn line_matches(l: &str, principal: &str, entry: &str, tail: &str) -> bool {
     l.contains("kubeclaw-broker: audit ")
-        && l.contains(&format!("audit principal={principal} entry={entry} kind=public "))
+        && l.contains(&format!("audit principal={principal} workload="))
+        && l.contains(&format!(" entry={entry} kind=public "))
         && l.contains(tail)
 }
 
@@ -181,7 +182,7 @@ fn public_allowed_fetch_succeeds() -> Result<()> {
     let ring = shared_ring();
     let tok = token(ring, &pr, &[PROBE_ENTRY])?;
     for host in ["api.acme.test", "x.pub.acme.test"] {
-        let tail = format!("host={host} port={PORT} decision=allowed status=200");
+        let tail = format!("host={host} port={PORT} decision=allowed status=200 reason=-");
         let before = count_lines(&pr, PROBE_ENTRY, &tail)?;
         let p = run_probe("allowed", &broker_url(&format!("/{PROBE_ENTRY}/{host}:{PORT}/get?probe=1")), Some(&tok))?;
         ensure!(p.status == 200, "{host}: expected 200, got {} ({})", p.status, p.body);
@@ -197,7 +198,7 @@ fn public_host_outside_globs_is_refused() -> Result<()> {
     ensure_control_plane()?;
     let pr = principal("host_outside_globs_is_refused");
     let ring = shared_ring();
-    let tail = format!("host=other.acme.test port={PORT} decision=denied status=-");
+    let tail = format!("host=other.acme.test port={PORT} decision=denied status=- reason=not_admitted");
     let before = count_lines(&pr, PROBE_ENTRY, &tail)?;
     let p = run_probe("glob", &broker_url(&format!("/{PROBE_ENTRY}/other.acme.test:{PORT}/get")), Some(&token(ring, &pr, &[PROBE_ENTRY])?))?;
     ensure!(p.status == 403 && p.body.trim() == "destination not allowed", "expected 403 destination not allowed, got {} ({})", p.status, p.body);
@@ -217,14 +218,14 @@ fn public_internal_and_cluster_names_are_refused() -> Result<()> {
     for name in ["cluster.acme.test", "private.acme.test"] {
         // cluster.acme.test -> 10.96.0.60 (inside KUBECLAW_INTERNAL_RANGES); private.acme.test -> 192.168.58.14 (private
         // space the entry did not open: only .13 is in its allow_private_cidrs).
-        let tail = format!("host={name} port={PORT} decision=denied status=-");
+        let tail = format!("host={name} port={PORT} decision=denied status=- reason=deny_list");
         let before = count_lines(&pr, OPEN_ENTRY, &tail)?;
         let p = run_probe("internal", &broker_url(&format!("/{OPEN_ENTRY}/{name}:{PORT}/get")), Some(&tok))?;
         ensure!(p.status == 403 && p.body.trim() == "destination not allowed", "{name}: got {} ({})", p.status, p.body);
         expect_new_line(&pr, OPEN_ENTRY, &tail, before)?;
     }
     // An IP literal (the fixture's own address) is refused before any resolution: host=- port=-.
-    let tail = "host=- port=- decision=denied status=-";
+    let tail = "host=- port=- decision=denied status=- reason=not_admitted";
     let before = count_lines(&pr, OPEN_ENTRY, tail)?;
     let p = run_probe("literal", &broker_url(&format!("/{OPEN_ENTRY}/192.168.58.13:{PORT}/get")), Some(&tok))?;
     ensure!(p.status == 403, "an IP literal must be refused, got {} ({})", p.status, p.body);
@@ -290,7 +291,7 @@ fn public_certificate_name_mismatch_is_refused() -> Result<()> {
     let ring = shared_ring();
     let tok = token(ring, &pr, &[PROBE_ENTRY])?;
     // bad.pub.acme.test is admitted by the *.pub.acme.test glob and resolves to the fixture, but is not in the leaf's SANs.
-    let tail = format!("host=bad.pub.acme.test port={PORT} decision=error status=-");
+    let tail = format!("host=bad.pub.acme.test port={PORT} decision=error status=- reason=tls_failed");
     let before = count_lines(&pr, PROBE_ENTRY, &tail)?;
     let p = run_probe("badcert", &broker_url(&format!("/{PROBE_ENTRY}/bad.pub.acme.test:{PORT}/get")), Some(&tok))?;
     ensure!(p.status == 502 && p.body.trim() == "upstream request failed", "expected 502 upstream request failed, got {} ({})", p.status, p.body);
@@ -309,7 +310,7 @@ fn public_audit_line_in_broker_logs_has_no_path_or_query() -> Result<()> {
     let tok = token(ring, &pr, &[PROBE_ENTRY])?;
     let secret_segment = format!("secret-segment-{}", std::process::id());
     let secret_query = format!("s3cretq-{}", std::process::id());
-    let tail = format!("host=api.acme.test port={PORT} decision=allowed status=200");
+    let tail = format!("host=api.acme.test port={PORT} decision=allowed status=200 reason=-");
     let before = count_lines(&pr, PROBE_ENTRY, &tail)?;
     let p = run_probe(
         "leak",
