@@ -168,7 +168,9 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()
     let mut tx = pool.begin().await?;
     // Bounded: an erase holds this user row while it waits for the ingest lock; a tool dispatch must not stall behind it
     // (the caller fails open on the 55P03 this produces).
-    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
     let erased: Option<bool> =
         sqlx::query_scalar(r#"SELECT erased_at IS NOT NULL FROM "user" WHERE id = $1 FOR SHARE"#)
             .bind(w.principal)
