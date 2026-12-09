@@ -137,20 +137,20 @@ fn answers_through_forward(target: &str, remote_port: u16, probe: &[u8]) -> Resu
 
 /// The tool's TRANSPORT failure for a direct attempt that never connected. "Any failure" is not enough (an unknown tool,
 /// a grant error or a Job-deadline kill would also lack a response): `tool-http-get` prints `request failed: <reqwest
-/// error chain>` and a dropped SYN surfaces as its timeout text (`operation timed out`, the vehicle's own client
-/// timeouts; observed here: `client error (Connect): tcp connect error: deadline has elapsed`) or, for a reset, `Connection refused`. A response body or status, a resolver
-/// error (the target is a literal IP) or ANY TLS error (a certificate or handshake failure means the TCP connect
-/// SUCCEEDED, so for the https API server it would be a leak, not a block) is the wrong failure.
+/// error chain>`. A dropped SYN or a reset surfaces in the CONNECT phase: `client error (Connect): tcp connect error: ...`
+/// (observed: `deadline has elapsed`; a reset reads `Connection refused`). A bare `operation timed out` is NOT accepted:
+/// it is the vehicle's 30 s total timeout, which also fires when the connect SUCCEEDED and the server then went silent
+/// (Postgres or a gRPC port given an HTTP/1 request), i.e. a leak. A response body or status, a resolver error (the
+/// target is a literal IP) or ANY TLS error (a certificate or handshake failure means the TCP connect SUCCEEDED, so for
+/// the https API server it would be a leak, not a block) is the wrong failure.
 fn ensure_blocked_at_connect(label: &str, text: &str) -> Result<()> {
     ensure!(
         text.contains("request failed"),
         "{label}: the tool did not fail in its own request: {text}"
     );
     ensure!(
-        text.contains("timed out")
-            || text.contains("client error (Connect)")
-            || text.contains("refused"),
-        "{label}: expected a connect timeout or refusal, got: {text}"
+        text.contains("client error (Connect)") && text.contains("tcp connect error"),
+        "{label}: expected a failure in the TCP connect phase, got: {text}"
     );
     let lower = text.to_lowercase();
     for bad in [
