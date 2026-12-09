@@ -3511,8 +3511,7 @@ async fn tag_egress(env: &CallEnv<'_>, done: &Executed, text: &mut String) -> Op
     };
     let wait = done.declares_egress && code != failure::FailureCode::ToolTimedOut;
     let found = egress_tag::lookup(&env.deps.pool, job, env.deps.egress_tag_grace, wait).await?;
-    text.push('\n');
-    text.push_str(&egress_tag::note(&found));
+    egress_tag::append_note(text, &found);
     Some(found)
 }
 

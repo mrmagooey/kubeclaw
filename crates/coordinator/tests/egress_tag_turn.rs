@@ -41,6 +41,11 @@ fn stderr_job() -> JobResult {
 
 /// alice with the registry tool `http_get`, whose Job answers `result`. `declares` makes the tool declare egress (a credential).
 async fn world(result: JobResult, declares: bool, grace: Duration) -> W {
+    world_held(result, declares, grace, Duration::ZERO).await
+}
+
+/// As `world`, with the Job staying in flight `hold` before it answers.
+async fn world_held(result: JobResult, declares: bool, grace: Duration, hold: Duration) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "alice").await;
     insert_channel(&pool, CHAN).await;
@@ -69,10 +74,10 @@ async fn world(result: JobResult, declares: bool, grace: Duration) -> W {
             },
         ],
     ]));
-    let runner = Arc::new(FakeJobRunner::new(HashMap::from([(
-        "http_get".to_string(),
-        result,
-    )])));
+    let runner = Arc::new(
+        FakeJobRunner::new(HashMap::from([("http_get".to_string(), result)]))
+            .with_hold("http_get", hold),
+    );
     let cap = Arc::new(FakeCapability::new(vec![], HashMap::new()));
     let mut deps = rich_deps(
         pool.clone(),
@@ -373,6 +378,25 @@ async fn a_failed_background_task_result_carries_the_note() {
         .join("\n");
     assert!(
         text.ends_with("[network: outbound connections were refused (could not connect)]"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_job_with_events_is_tagged_by_its_one_query_without_waiting() {
+    let grace = Duration::from_secs(4);
+    let w = world_held(JobResult::Timeout, true, grace, Duration::from_millis(800)).await;
+    let h = emit(&w, Duration::ZERO, &TWO);
+    let (id, took) = turn(&w).await;
+    h.await.unwrap();
+    assert!(took < grace, "no wait: {took:?}");
+    let (ok, denied, text) = finished(&w, &id);
+    assert!(
+        !ok && denied.as_ref().is_some_and(|d| d.count == 4),
+        "{ok} {denied:?} {text}"
+    );
+    assert!(
+        text.contains("[network: outbound connections were refused ("),
         "{text}"
     );
 }

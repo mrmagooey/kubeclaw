@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 /// How often the wait re-queries.
 const POLL: Duration = Duration::from_millis(100);
+/// The longest one query may take: a locked or overloaded store must not hold a tool result back (the lookup is at most `grace` plus this).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// The reason of a fold row, and of anything this build does not know.
 const OTHER: &str = "other";
 
@@ -38,10 +40,14 @@ async fn poll(
     start: Instant,
 ) -> Option<DeniedSummary> {
     loop {
-        match denied_for_job(pool, job_id).await {
-            Ok(Some(s)) => return Some(s),
-            Ok(None) => {}
-            Err(e) => {
+        match tokio::time::timeout(QUERY_TIMEOUT, denied_for_job(pool, job_id)).await {
+            Ok(Ok(Some(s))) => return Some(s),
+            Ok(Ok(None)) => {}
+            Err(_) => {
+                tracing::warn!(job = %job_id, "reading the egress events of a failed tool call timed out; the call is not tagged");
+                return None;
+            }
+            Ok(Err(e)) => {
                 tracing::warn!(error = ?e, job = %job_id, "reading the egress events of a failed tool call failed; the call is not tagged");
                 return None;
             }
@@ -52,6 +58,14 @@ async fn poll(
         }
         tokio::time::sleep(left.min(POLL)).await;
     }
+}
+
+/// Adds the note to `text` on its own line: a newline first only when `text` is non-empty and does not already end with one.
+pub fn append_note(text: &mut String, found: &DeniedSummary) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&note(found));
 }
 
 /// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
@@ -130,6 +144,21 @@ mod tests {
         let n = note(&summary(vec![item("evil.example:443", "not_admitted")]));
         assert_eq!(n, "[network: outbound connections were refused (destination not permitted for this tool)]");
         assert!(!n.contains("evil"));
+    }
+
+    #[test]
+    fn the_note_goes_on_its_own_line_without_a_doubled_or_leading_newline() {
+        let s = summary(vec![item("a:1", "deny_list")]);
+        let n = note(&s);
+        let mut t = "boom".to_string();
+        append_note(&mut t, &s);
+        assert_eq!(t, format!("boom\n{n}"));
+        let mut t = "boom\n".to_string();
+        append_note(&mut t, &s);
+        assert_eq!(t, format!("boom\n{n}"));
+        let mut t = String::new();
+        append_note(&mut t, &s);
+        assert_eq!(t, n);
     }
 
     #[test]
@@ -270,6 +299,31 @@ mod tests {
             t.elapsed() < Duration::from_millis(1000),
             "an error ends the wait: {:?}",
             t.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn lookup_gives_up_on_a_query_that_cannot_answer_in_time() {
+        let (pool, _g, job, user) = job_with_pool().await;
+        ingest(&pool, &[event(job, user)]).await.unwrap();
+        // An open transaction holding ACCESS EXCLUSIVE on the table blocks every read until it ends.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE egress_event IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let grace = Duration::from_millis(500);
+        let t = Instant::now();
+        assert!(lookup(&pool, job, grace, true).await.is_none());
+        let took = t.elapsed();
+        assert!(
+            took >= QUERY_TIMEOUT && took < grace + QUERY_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        tx.rollback().await.unwrap();
+        assert!(
+            lookup(&pool, job, grace, true).await.is_some(),
+            "the lookup works again once the lock is gone"
         );
     }
 
