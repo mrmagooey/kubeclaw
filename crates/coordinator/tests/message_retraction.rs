@@ -65,6 +65,7 @@ pub fn turn_deps(pool: &PgPool, llm: Arc<dyn LlmProvider>, outbound: Arc<dyn Out
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),

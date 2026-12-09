@@ -180,6 +180,7 @@ fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) 
     TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

@@ -516,6 +516,7 @@ async fn a_capability_call_presents_an_identity_token_for_that_capability() {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -624,6 +625,7 @@ async fn run_search_batch(
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -967,6 +969,7 @@ async fn one_call_turn(
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),

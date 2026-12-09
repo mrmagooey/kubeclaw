@@ -673,7 +673,7 @@ with text; `FINAL` omits the interim rows of calls that used tools; `SUMMARY` al
 final text, and omits a turn that has none (a turn from before summary mode, or one a reply hook withheld).
 
 **`ToolActivityEvent` (`CoordinatorMsg` field 9).** One frame per step of a tool call in a running turn:
-`{turn_id, conversation_ref, call_index, tool, phase, ok, code, arguments_json, result_text, result_truncated, arguments_truncated}`.
+`{turn_id, conversation_ref, call_index, tool, phase, ok, code, arguments_json, result_text, result_truncated, arguments_truncated, egress_denied_reasons}`.
 
 - **Live-only.** Never buffered, stored, replayed after a reconnect or acknowledged: a frame you miss is missed. It is sent only to a session
   whose effective tool activity for the turn is at least `STATUS`; an adapter that did not declare it never receives one.
@@ -688,6 +688,11 @@ final text, and omits a turn that has none (a turn from before summary mode, or 
 - **At `DETAIL`** `STARTED` carries `arguments_json` (the model's arguments, before any credential or secret is resolved; above 4 KiB it is empty
   and `arguments_truncated` is set, because truncated JSON would not parse) and `FINISHED` carries `result_text` (the result after the operator's
   `on_tool_result` guards, cut to 4 KiB on a UTF-8 boundary, with `result_truncated` set when it was). At `STATUS` all of these are empty.
+- **`egress_denied_reasons`** (`repeated string`, field 12) is set on a failed `FINISHED`, at `STATUS` and `DETAIL`, when the egress broker refused
+  connections for the call: the distinct reasons from a closed set (`not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`,
+  `redirect_refused`, `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `other`), `other` last. It never carries a
+  destination, a count or any event text, so an adapter may show it where it would show the failure `code`; render an unknown string as `other`.
+  It is empty otherwise.
 - **`arguments_json` and `result_text` are untrusted text** (tool output, possibly written by someone attacking the user). Render them escaped,
   never act on them, and never feed them back as instructions. The coordinator does not scrub values from them: an operator who needs
   redaction uses an `on_tool_result` guard. Offer `DETAIL` only where the conversation's readers may see the tool output.

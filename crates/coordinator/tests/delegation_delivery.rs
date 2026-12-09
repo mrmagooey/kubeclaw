@@ -231,6 +231,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
     let deps = TurnDeps {
         services: Default::default(),
         usage: Default::default(),
+        egress_tag_grace: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

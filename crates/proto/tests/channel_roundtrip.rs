@@ -882,6 +882,7 @@ fn tool_activity_event_roundtrips_as_coordinator_msg_field_9() {
         result_text: "r".into(),
         result_truncated: true,
         arguments_truncated: true,
+        egress_denied_reasons: vec!["not_admitted".into(), "other".into()],
     };
     let msg = CoordinatorMsg { payload: Some(coordinator_msg::Payload::ToolActivityEvent(ev.clone())) };
     let bytes = msg.encode_to_vec();

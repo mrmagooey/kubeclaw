@@ -347,6 +347,20 @@ pub fn set_rows_unfinished(n: i64) {
     TURN_ROWS_UNFINISHED.set(n as f64);
 }
 
+/// The egress tag's wait for broker events after a failed call (at most the 10 s config ceiling).
+const EGRESS_TAG_BUCKETS: &[f64] = &[0.01, 0.1, 0.25, 0.5, 1.0, 1.5, 2.5, 5.0, 10.0];
+
+static EGRESS_TAG_WAIT_SECONDS: Histogram = Histogram::new(
+    "kubeclaw_egress_tag_wait_seconds",
+    "Seconds a failed tool call waited for the egress broker's refusal events before it was tagged (docs/specs/2026-12-09-v2-egress-visibility.md V8); observed once per call whose wait applied, however it ended.",
+    EGRESS_TAG_BUCKETS,
+);
+
+/// Records one egress-tag lookup's wait.
+pub fn observe_egress_tag_wait(secs: f64) {
+    EGRESS_TAG_WAIT_SECONDS.observe(secs);
+}
+
 static TURN_SECONDS: Histogram = Histogram::new(
     "kubeclaw_turn_seconds",
     "Execution time of a turn in seconds, from the start of its execution to its end; time spent queued for its conversation is not included.",
@@ -608,6 +622,7 @@ pub fn render(out: &mut String) {
     TURN_RESUMES.render(out);
     TURN_ROWS_UNFINISHED.render(out);
     TURN_SECONDS.render(out);
+    EGRESS_TAG_WAIT_SECONDS.render(out);
     LLM_REQUESTS.render(out);
     LLM_SECONDS.render(out);
     LLM_FALLBACKS.render(out);

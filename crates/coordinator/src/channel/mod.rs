@@ -3284,6 +3284,7 @@ mod prepare_admit_tests {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
+            egress_tag_grace: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),

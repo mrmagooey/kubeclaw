@@ -215,6 +215,8 @@ pub(super) struct Finished<'a> {
     pub reported_tool: &'a str,
     pub failure: Option<FailureCode>,
     pub result_text: &'a str,
+    /// The egress broker's refusal reasons for this call (`egress_tag::reasons`), enums only; empty when the call was not tagged.
+    pub egress_denied_reasons: &'a [String],
 }
 
 /// `base + position + 1`: 1-based within the turn, continuing across batches.
@@ -285,6 +287,7 @@ impl ToolActivity {
             phase: ToolActivityPhase::Finished as i32,
             ok: f.failure.is_none(),
             code: code.unwrap_or_default().to_string(),
+            egress_denied_reasons: f.egress_denied_reasons.to_vec(),
             ..Default::default()
         };
         let mut excerpt = None;

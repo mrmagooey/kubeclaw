@@ -774,3 +774,66 @@ pub async fn list(
     q.push(" ORDER BY e.id DESC LIMIT ").push_bind(limit);
     Ok(q.build_query_as().fetch_all(pool).await?)
 }
+
+/// How many denied destinations a job's summary lists.
+pub const SUMMARY_ITEMS: i64 = 5;
+
+/// One refused destination of a job, as the tool-call tag shows it (never a principal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedItem {
+    pub dest: String,
+    pub reason: String,
+    pub source: String,
+}
+
+/// What a job's egress events add up to: `count` is the sum over every row of the job (the fold row included); `items` are at most
+/// [`SUMMARY_ITEMS`] non-fold rows, most refused first; `fold` is whether the job has a fold row (refusals beyond its row cap).
+/// A job with only fold rows has `count > 0`, `fold` and no items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedSummary {
+    pub count: i64,
+    pub fold: bool,
+    pub items: Vec<DeniedItem>,
+}
+
+/// The summary of `job_id`'s egress events (`None` when it has none), read in one REPEATABLE READ transaction so the total, the fold flag
+/// and the items agree. A background task's job id is its task id (docs/specs/2026-12-09-v2-egress-visibility.md V6).
+pub async fn denied_for_job(pool: &PgPool, job_id: Uuid) -> anyhow::Result<Option<DeniedSummary>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let (total, fold): (Option<i64>, Option<bool>) = sqlx::query_as(
+        "SELECT SUM(count)::BIGINT, bool_or(dest = $2) FROM egress_event WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .bind(FOLD_DEST)
+    .fetch_one(&mut *tx)
+    .await?;
+    let count = total.unwrap_or(0);
+    if count <= 0 {
+        return Ok(None);
+    }
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT dest, reason, source FROM egress_event WHERE job_id = $1 AND dest <> $2 \
+         ORDER BY count DESC, last_seen DESC, id LIMIT $3",
+    )
+    .bind(job_id)
+    .bind(FOLD_DEST)
+    .bind(SUMMARY_ITEMS)
+    .fetch_all(&mut *tx)
+    .await?;
+    let items = rows
+        .into_iter()
+        .map(|(dest, reason, source)| DeniedItem {
+            dest,
+            reason,
+            source,
+        })
+        .collect();
+    Ok(Some(DeniedSummary {
+        count,
+        fold: fold.unwrap_or(false),
+        items,
+    }))
+}

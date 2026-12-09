@@ -14,6 +14,7 @@ pub mod control;
 pub mod durable;
 pub(crate) mod delegation;
 pub(crate) mod egress;
+pub mod egress_tag;
 pub mod failure;
 mod body;
 pub mod stt;
@@ -643,6 +644,9 @@ pub struct TurnDeps {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices usage is costed with (`KUBECLAW_MODEL_PRICES`). `Default` (no prices) in tests that do not cost usage.
     pub usage: Arc<crate::usage::UsageSettings>,
+    /// `KUBECLAW_EGRESS_TAG_GRACE_MS`: how long a failed egress-declaring tool call waits for broker events before it is tagged (`egress_tag`).
+    /// Zero (the `Default`) in tests that do not exercise the tag.
+    pub egress_tag_grace: std::time::Duration,
 }
 
 /// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
@@ -1742,6 +1746,9 @@ struct Executed {
     agent_deliveries: Vec<rich::OutboundBlob>,
     /// What the tool output rules did to this result (the stronger of the result pass and a guard replacement's pass).
     filtered: crate::output_rules::Filtered,
+    /// E2: the dispatched Job's id and whether its tool declares egress; `post_call` tags a failure from them.
+    job_id: Option<uuid::Uuid>,
+    declares_egress: bool,
 }
 
 /// What execute yields for one call.
@@ -1766,16 +1773,38 @@ pub(crate) struct DispatchResult {
     /// `post_call` offers them to the parent's `TurnRichState` in call order. The parent's `on_tool_result` guard sees only the run's report
     /// text, not these bytes: the run's inner `on_tool_result` guards reviewed the files, and the turn-end reply guard sees them (`include_rich`).
     pub agent_deliveries: Vec<rich::OutboundBlob>,
+    /// E2: the Job this call ran (a registry or sandbox Job path only), so `post_call` can tag a failure with the broker's refusals.
+    pub job_id: Option<uuid::Uuid>,
+    /// E2: the tool declares egress (credentials, services or a network), so a failed call is worth the short wait for broker events.
+    pub declares_egress: bool,
 }
 
 impl DispatchResult {
+    /// A result with a typed outcome (or none) and nothing else.
+    fn of(result: serde_json::Value, failure: Option<failure::FailureCode>) -> Self {
+        DispatchResult {
+            result,
+            failure,
+            agent_run: None,
+            agent_notices: Vec::new(),
+            agent_deliveries: Vec::new(),
+            job_id: None,
+            declares_egress: false,
+        }
+    }
     /// A result with no typed failure.
     fn ok(result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: None, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() }
+        Self::of(result, None)
     }
     /// A failed call: the model-visible `isError` result and its typed code.
     fn failed(code: failure::FailureCode, result: serde_json::Value) -> Self {
-        DispatchResult { result, failure: Some(code), agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() }
+        Self::of(result, Some(code))
+    }
+    /// E2: names the Job this result came from.
+    fn with_job(mut self, job_id: Option<uuid::Uuid>, declares_egress: bool) -> Self {
+        self.job_id = job_id;
+        self.declares_egress = declares_egress;
+        self
     }
 }
 
@@ -2495,13 +2524,8 @@ async fn dispatch_sandbox(
     if failure.is_some() && !grant.per_user_names.is_empty() && crate::secrets::resolve::broker_refusal_code(&content).is_some() {
         failure = Some(failure::FailureCode::CredentialRequired);
     }
-    Ok(DispatchResult {
-        result: crate::secrets::resolve::map_broker_codes(content, &grant),
-        failure,
-        agent_run: None,
-        agent_notices: Vec::new(),
-        agent_deliveries: Vec::new(),
-    })
+    let declares = entry.network != crate::jobs::SandboxNetwork::None;
+    Ok(DispatchResult::of(crate::secrets::resolve::map_broker_codes(content, &grant), failure).with_job(invocation.job_id, declares))
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -2717,7 +2741,7 @@ async fn dispatch_external_tool_call(
                 }
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
-                return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() });
+                return Ok(DispatchResult::of(result, failure));
             }
             // Spec §4.6: a tool with a non-empty `uses` gets a delegation
             // (TTL covers the Job's full lifetime). A mint failure fails only
@@ -2821,13 +2845,8 @@ async fn dispatch_external_tool_call(
             {
                 failure = Some(failure::FailureCode::CredentialRequired);
             }
-            Ok(DispatchResult {
-                result: crate::secrets::resolve::map_broker_codes(content, &grant),
-                failure,
-                agent_run: None,
-                agent_notices: Vec::new(),
-                agent_deliveries: Vec::new(),
-            })
+            let declares = !manifest.credentials.is_empty() || manifest.user_services || !grant.service_ids.is_empty();
+            Ok(DispatchResult::of(crate::secrets::resolve::map_broker_codes(content, &grant), failure).with_job(invocation.job_id, declares))
         }
         ToolSource::Capability {
             capability,
@@ -3009,7 +3028,7 @@ async fn dispatch_external_tool_call(
                     if broker_refused {
                         failure = Some(failure::FailureCode::CredentialRequired);
                     }
-                    Ok(DispatchResult { result: value, failure, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() })
+                    Ok(DispatchResult::of(value, failure))
                 }
                 Err(e) => {
                     tracing::warn!(error = ?e, capability = %capability.name, tool = %raw_tool_name, "capability tool call failed");
@@ -3253,6 +3272,8 @@ where
             withheld_read: false,
             agent_deliveries: Vec::new(),
             filtered: crate::output_rules::Filtered::None,
+            job_id: None,
+            declares_egress: false,
         }),
         Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
         Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
@@ -3290,7 +3311,7 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { result, failure, agent_run, agent_notices, agent_deliveries } = match dispatched {
+    let DispatchResult { result, failure, agent_run, agent_notices, agent_deliveries, job_id, declares_egress } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
@@ -3374,6 +3395,8 @@ async fn finish_call(
         // A5: withheld, rewritten and held results forward nothing: the buffer is dropped here.
         agent_deliveries: if passed { agent_deliveries } else { Vec::new() },
         filtered,
+        job_id,
+        declares_egress,
     })
 }
 
@@ -3442,6 +3465,8 @@ async fn post_call(
         normalized.text.push('\n');
         normalized.text.push_str(&line);
     }
+    let egress_denied = tag_egress(&env, &done, &mut normalized.text).await;
+    let egress_reasons = egress_denied.as_ref().map(egress_tag::reasons).unwrap_or_default();
     env.tap.tool_finished(
         call.id,
         tool_call_index(env, call.idx),
@@ -3450,6 +3475,7 @@ async fn post_call(
         done.refused_by,
         &normalized.text,
         done.filtered,
+        egress_denied.as_ref(),
     );
     // O10: FINISHED, serial and in call order; the text is the guard-vetted result the model sees (cut by the frame builder).
     if let Some(activity) = env.activity {
@@ -3464,6 +3490,7 @@ async fn post_call(
                     reported_tool: &reported_name,
                     failure: done.failure,
                     result_text: &normalized.text,
+                    egress_denied_reasons: &egress_reasons,
                 },
             )
             .await;
@@ -3475,6 +3502,19 @@ async fn post_call(
         .context("persisting a real tool_result")?;
     ctxw.messages.push(StoredMessage { id: tool_id, role: StoreRole::Tool, content: tool_content, prompt_tokens: None });
     Ok(())
+}
+
+/// E2 (V8, V9): a FAILED dispatched Job is tagged with the broker's refusals for it. The note (fixed phrases only) goes on its own line at the
+/// end of the result text, so the tap detail, the channel text and the stored row agree. The wait for the broker's events applies only to a tool
+/// that declares egress and did not time out (a timed-out Job gets one query). Best effort: no events or a store error leave the text as it was.
+async fn tag_egress(env: &CallEnv<'_>, done: &Executed, text: &mut String) -> Option<kubeclaw_store::egress::DeniedSummary> {
+    let (Some(job), Some(code)) = (done.job_id, done.failure) else {
+        return None;
+    };
+    let wait = done.declares_egress && code != failure::FailureCode::ToolTimedOut;
+    let found = egress_tag::lookup(&env.deps.pool, job, env.deps.egress_tag_grace, wait).await?;
+    egress_tag::append_note(text, &found);
+    Some(found)
 }
 
 /// A call that ended in an infrastructure `Err`: one `Error` tool metric for it, with the duration from the start of its own admission.
@@ -3515,6 +3555,7 @@ async fn settle(
                     None,
                     "",
                     crate::output_rules::Filtered::None,
+                    None,
                 );
             }
             // O10: an infrastructure failure still closes the call's STARTED (when there was one) with a FINISHED, not ok.
@@ -3532,6 +3573,7 @@ async fn settle(
                             reported_tool: &reported,
                             failure: Some(failure::FailureCode::InternalError),
                             result_text: "",
+                            egress_denied_reasons: &[],
                         },
                     )
                     .await;
@@ -6039,6 +6081,7 @@ mod claims_site_tests {
         TurnDeps {
             services: Default::default(),
             usage: Default::default(),
+            egress_tag_grace: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),

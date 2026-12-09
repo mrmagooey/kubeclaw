@@ -917,6 +917,7 @@ impl NestedActivity {
             code: code.map(str::to_string),
             refused_by,
             filtered,
+            egress_denied: None,
             via: Some(self.via.clone()),
             detail: Some(ToolFinishedDetail::new(text)),
         };

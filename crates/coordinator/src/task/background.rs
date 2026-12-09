@@ -665,6 +665,17 @@ pub async fn finish_with_rules(
     finish_reporting(pool, rules, None, row, result, backoffs).await
 }
 
+/// E2 (V9): a failed task's result gets the egress note when the broker refused connections for it (the task id is its Job id; one
+/// query, no wait; a task that failed within the broker's flush window (about 200 ms) can miss events that have not arrived yet). The note is a fixed-phrase text block; a store error adds nothing.
+async fn add_egress_note(pool: &PgPool, task_id: uuid::Uuid, content: &mut serde_json::Value) {
+    let Some(found) = crate::turn::egress_tag::lookup(pool, task_id, Duration::ZERO, false).await else {
+        return;
+    };
+    if let Some(blocks) = content.as_array_mut() {
+        blocks.push(serde_json::json!({"type": "text", "text": crate::turn::egress_tag::note(&found)}));
+    }
+}
+
 /// `finish_with`, publishing `task.settled` to the origin turn's activity entry once the row is completed.
 async fn finish_reporting(
     pool: &PgPool,
@@ -695,10 +706,13 @@ async fn finish_reporting(
         .get("isError")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    let content = wrapped
+    let mut content = wrapped
         .get("content")
         .cloned()
         .unwrap_or_else(|| serde_json::json!([]));
+    if is_error {
+        add_egress_note(pool, row.id.0, &mut content).await;
+    }
     // The scan runs ONCE, before the retry loop: a retry never rescans or double counts. The replacement above is core text and is
     // never scanned. A failed scan stores nothing (the reconciler retries the row).
     let writer = super::store_result::Writer::for_row(row);
