@@ -2,18 +2,19 @@
 //!
 //! `register_workload` records which user, turn, call and tool a tool Job (or background task) belongs to, before the Job exists.
 //! `ingest` stores a batch of broker events aggregated by (source, scope, entry, dest, reason), where the scope is the attribution key:
-//! the job, else the turn, else the principal, else `unattributed`. Per-scope caps (50 distinct rows per job or turn, 10000 unattributed)
-//! fold the excess into one `*`/`other` row. An event stored before its workload row existed is moved under the job once the row appears.
+//! a registered job, else (an event that names a workload with no row yet) `workload:<id>`, else the turn, else the principal, else
+//! `unattributed`. Per-scope caps (50 distinct rows per job or turn; 10000 for `unattributed` and `workload:*` together) fold the excess into
+//! one `*`/`other` row. Rows stored under `workload:<id>` are moved under the job by the first ingest that finds the workload registered.
 //!
-//! Every write of `egress_event` holds one transaction-level advisory lock, so the cap checks cannot race and a backfill cannot miss a row
-//! an ingest is still committing; the mapping lookup of an ingest happens after the lock is held.
+//! Every write of `egress_event` holds one transaction-level advisory lock (taken with a 2 s `lock_timeout`; a timeout is `LockTimeout`),
+//! so the cap checks cannot race; the mapping lookup of an ingest happens after the lock is held.
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
-/// Distinct (dest, reason) rows one job or turn may hold before the fold row takes the rest.
+/// Distinct (entry, dest, reason) rows one job or turn may hold before the fold row takes the rest.
 pub const MAX_ROWS_PER_SCOPE: i64 = 50;
 /// Distinct rows of the `unattributed` scope before the fold row takes the rest.
 pub const MAX_UNATTRIBUTED_ROWS: i64 = 10_000;
@@ -74,18 +75,6 @@ struct Attr {
 }
 
 impl Attr {
-    fn of_workload(w: &Workload) -> Attr {
-        Attr {
-            principal: Some(w.principal),
-            job_id: Some(w.job_id),
-            turn_id: w.turn_id.clone(),
-            call_id: w.call_id.clone(),
-            tool: w.tool.clone(),
-            task_id: w.task_id,
-            agent_run_id: w.agent_run_id,
-        }
-    }
-
     /// `self` wins where it is set; `other` fills the rest.
     fn or(self, other: &Attr) -> Attr {
         Attr {
@@ -114,6 +103,7 @@ impl Attr {
 }
 
 /// One row to add: the key columns, the attribution and the count.
+#[derive(Clone, Copy)]
 struct Row<'a> {
     source: &'a str,
     entry: &'a str,
@@ -126,7 +116,24 @@ struct Row<'a> {
     last_seen: DateTime<Utc>,
 }
 
+/// The ingest could not get the write lock in time; the caller answers 503 and the broker retries.
+#[derive(Debug)]
+pub struct LockTimeout;
+
+impl std::fmt::Display for LockTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the egress event write lock timed out")
+    }
+}
+impl std::error::Error for LockTimeout {}
+
+/// How long an ingest waits for the write lock (and any row lock) before it gives up.
+const LOCK_TIMEOUT: &str = "2s";
+
 async fn lock(conn: &mut PgConnection) -> anyhow::Result<()> {
+    sqlx::query(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_KEY)
         .execute(conn)
@@ -134,9 +141,26 @@ async fn lock(conn: &mut PgConnection) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Records a tool Job's attribution BEFORE the Job is created (idempotent on `job_id`), then moves any events that were stored for
-/// this workload before the row existed. Returns how many stored rows were backfilled.
-pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<u64> {
+/// The advisory key an ingest serialises on (a test holds it to provoke the timeout).
+#[doc(hidden)]
+pub const WRITE_LOCK_KEY: i64 = LOCK_KEY;
+
+fn timed_out(e: anyhow::Error) -> anyhow::Error {
+    let lock_not_available = e
+        .downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "55P03");
+    if lock_not_available {
+        LockTimeout.into()
+    } else {
+        e
+    }
+}
+
+/// Records a tool Job's attribution BEFORE the Job is created: one INSERT, idempotent on `job_id`. A fresh job id has no earlier events,
+/// so nothing is backfilled here; events that arrived under `workload:<id>` anyway are moved by the next ingest that names it.
+pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO egress_workload (job_id, principal, turn_id, call_id, tool, task_id, agent_run_id) VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (job_id) DO NOTHING",
@@ -150,21 +174,7 @@ pub async fn register_workload(pool: &PgPool, w: &Workload) -> anyhow::Result<u6
     .bind(w.agent_run_id)
     .execute(pool)
     .await?;
-    // The common case has nothing to backfill: one indexed probe, no lock.
-    let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM egress_event WHERE workload = $1 AND job_id IS NULL)",
-    )
-    .bind(w.job_id.to_string())
-    .fetch_one(pool)
-    .await?;
-    if !waiting {
-        return Ok(0);
-    }
-    let mut tx = pool.begin().await?;
-    lock(&mut tx).await?;
-    let moved = backfill(&mut tx, w).await?;
-    tx.commit().await?;
-    Ok(moved)
+    Ok(())
 }
 
 /// `principal, turn_id, call_id, tool, task_id, agent_run_id` of an `egress_workload` row.
@@ -188,6 +198,7 @@ pub async fn workload_exists(pool: &PgPool, job_id: Uuid) -> anyhow::Result<bool
 }
 
 type StoredRow = (
+    i64,
     String,
     String,
     String,
@@ -204,73 +215,111 @@ type StoredRow = (
     DateTime<Utc>,
 );
 
-/// Moves every row of `w`'s workload that has no job under the job, merging into the job's own rows and respecting its cap. Columns already
-/// set on a row are kept; a row that already has a job is never touched, so a second run moves nothing.
-async fn backfill(conn: &mut PgConnection, w: &Workload) -> anyhow::Result<u64> {
-    let rows: Vec<StoredRow> = sqlx::query_as(
-        "DELETE FROM egress_event WHERE workload = $1 AND job_id IS NULL \
-         RETURNING source, entry, dest, reason, workload, principal, turn_id, call_id, tool, task_id, agent_run_id, count, first_seen, last_seen",
-    )
-    .bind(w.job_id.to_string())
-    .fetch_all(&mut *conn)
-    .await?;
-    let mapping = Attr::of_workload(w);
-    let mut used = HashMap::new();
-    let moved = rows.len() as u64;
-    for (
-        source,
-        entry,
-        dest,
-        reason,
-        workload,
-        principal,
-        turn_id,
-        call_id,
-        tool,
-        task_id,
-        agent_run_id,
-        count,
-        first_seen,
-        last_seen,
-    ) in rows
-    {
-        let own = Attr {
+/// Rows moved per statement of a backfill.
+const BACKFILL_CHUNK: i64 = 500;
+
+/// Moves every row stored under `workload:<job>` under the job (re-scoping merges counts into the job's own rows and applies its cap),
+/// in chunks. The registered mapping wins over a column the row got from its event. Fold rows never carry a workload, so they are never here.
+async fn backfill(
+    conn: &mut PgConnection,
+    w: &Attr,
+    job: Uuid,
+    used: &mut HashMap<String, i64>,
+) -> anyhow::Result<u64> {
+    let (from, to) = (format!("workload:{job}"), format!("job:{job}"));
+    let mut moved = 0;
+    loop {
+        let rows: Vec<StoredRow> = sqlx::query_as(
+            "DELETE FROM egress_event WHERE id IN (SELECT id FROM egress_event WHERE scope = $1 ORDER BY id LIMIT $2) \
+             RETURNING id, source, entry, dest, reason, workload, principal, turn_id, call_id, tool, task_id, agent_run_id, count, first_seen, last_seen",
+        )
+        .bind(&from)
+        .bind(BACKFILL_CHUNK)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        // The unattributed group just lost rows: recount it before it is next used.
+        used.remove(UNATTRIBUTED);
+        moved += rows.len() as u64;
+        for (
+            _id,
+            source,
+            entry,
+            dest,
+            reason,
+            workload,
             principal,
-            job_id: None,
             turn_id,
             call_id,
             tool,
             task_id,
             agent_run_id,
-        };
-        let attr = own.or(&mapping);
-        add_row(
-            conn,
-            &Row {
-                source: &source,
-                entry: &entry,
-                dest: &dest,
-                reason: &reason,
-                workload: workload.as_deref(),
-                attr: &attr,
-                count,
-                first_seen,
-                last_seen,
-            },
-            &mut used,
-        )
-        .await?;
+            count,
+            first_seen,
+            last_seen,
+        ) in rows
+        {
+            let own = Attr {
+                principal,
+                job_id: None,
+                turn_id,
+                call_id,
+                tool,
+                task_id,
+                agent_run_id,
+            };
+            let attr = w.clone().or(&own);
+            add_row(
+                conn,
+                &Row {
+                    source: &source,
+                    entry: &entry,
+                    dest: &dest,
+                    reason: &reason,
+                    workload: workload.as_deref(),
+                    attr: &attr,
+                    count,
+                    first_seen,
+                    last_seen,
+                },
+                &to,
+                used,
+            )
+            .await?;
+        }
     }
     Ok(moved)
 }
 
-/// Stores a batch: attribution, aggregation and caps, in one transaction.
+/// One distinct key of a batch: its events folded into one count.
+struct Agg {
+    source: &'static str,
+    entry: String,
+    dest: String,
+    reason: String,
+    workload: Option<String>,
+    attr: Attr,
+    scope: String,
+    count: i64,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+    events: u32,
+}
+
+/// Stores a batch in one transaction: attribution, then one write per distinct (scope, source, entry, dest, reason), with caps.
+/// A registered workload's mapping wins over the event's own user and turn, and moves rows stored under `workload:<id>` under the job.
 pub async fn ingest(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Ingested> {
+    ingest_inner(pool, events).await.map_err(timed_out)
+}
+
+async fn ingest_inner(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Ingested> {
     let mut tx = pool.begin().await?;
     lock(&mut tx).await?;
-    let mut out = Ingested::default();
     let mut mappings: HashMap<String, Option<Attr>> = HashMap::new();
     let mut used: HashMap<String, i64> = HashMap::new();
+    let mut aggs: BTreeMap<(String, &'static str, String, String, String), Agg> = BTreeMap::new();
     for e in events {
         let mapped = match &e.workload {
             Some(w) => {
@@ -279,6 +328,10 @@ pub async fn ingest(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Ingest
                         Ok(id) => workload_attr(&mut tx, id).await?,
                         Err(_) => None,
                     };
+                    if let Some(m) = &found {
+                        let job = m.job_id.expect("a mapping has its job");
+                        backfill(&mut tx, m, job, &mut used).await?;
+                    }
                     mappings.insert(w.clone(), found);
                 }
                 mappings[w].clone()
@@ -290,26 +343,61 @@ pub async fn ingest(pool: &PgPool, events: &[NewEvent]) -> anyhow::Result<Ingest
             turn_id: e.turn.clone(),
             ..Attr::default()
         };
-        // A registered workload is authoritative for the user and the turn; the event only fills what the mapping lacks.
-        let attr = match mapped {
-            Some(m) => m.or(&own),
-            None => own,
+        let (attr, scope) = match (mapped, &e.workload) {
+            (Some(m), _) => {
+                let a = m.or(&own);
+                let sc = a.scope();
+                (a, sc)
+            }
+            // Only a job id can ever be registered; `capability:<name>` and other workloads attribute by turn, principal or nothing.
+            (None, Some(w)) if Uuid::parse_str(w).is_ok() => (own, format!("workload:{w}")),
+            (None, _) => {
+                let sc = own.scope();
+                (own, sc)
+            }
         };
-        let row = Row {
+        let key = (
+            scope.clone(),
+            e.source,
+            e.entry.clone(),
+            e.dest.clone(),
+            e.reason.clone(),
+        );
+        let a = aggs.entry(key).or_insert_with(|| Agg {
             source: e.source,
-            entry: &e.entry,
-            dest: &e.dest,
-            reason: &e.reason,
-            workload: e.workload.as_deref(),
-            attr: &attr,
-            count: e.count,
+            entry: e.entry.clone(),
+            dest: e.dest.clone(),
+            reason: e.reason.clone(),
+            workload: e.workload.clone(),
+            attr,
+            scope,
+            count: 0,
             first_seen: e.at,
             last_seen: e.at,
+            events: 0,
+        });
+        a.count += e.count;
+        a.events += 1;
+        a.first_seen = a.first_seen.min(e.at);
+        a.last_seen = a.last_seen.max(e.at);
+    }
+    let mut out = Ingested::default();
+    for a in aggs.values() {
+        let row = Row {
+            source: a.source,
+            entry: &a.entry,
+            dest: &a.dest,
+            reason: &a.reason,
+            workload: a.workload.as_deref(),
+            attr: &a.attr,
+            count: a.count,
+            first_seen: a.first_seen,
+            last_seen: a.last_seen,
         };
-        if add_row(&mut tx, &row, &mut used).await? {
-            out.folded += 1;
+        if add_row(&mut tx, &row, &a.scope, &mut used).await? {
+            out.folded += a.events;
         } else {
-            out.stored += 1;
+            out.stored += a.events;
         }
     }
     tx.commit().await?;
@@ -335,47 +423,80 @@ async fn workload_attr(conn: &mut PgConnection, job_id: Uuid) -> anyhow::Result<
     ))
 }
 
-/// Adds `row` to its scope: into its own row when one exists or the scope has room, else into the scope's fold row. `true` = folded.
-/// The caller holds the lock.
+/// The cap group of a scope: the rows that share one budget, its size, and the scope that holds the group's fold row. Workload scopes
+/// count against the unattributed budget and fold into the unattributed row.
+fn group_of(scope: &str) -> (&'static str, i64) {
+    if scope == UNATTRIBUTED || scope.starts_with("workload:") {
+        (UNATTRIBUTED, MAX_UNATTRIBUTED_ROWS)
+    } else {
+        ("", MAX_ROWS_PER_SCOPE)
+    }
+}
+
+/// Adds `row` under `scope`: into its own row when one exists or the group has room, else into the group's fold row (no workload).
+/// `true` = folded. The caller holds the lock.
 async fn add_row(
     conn: &mut PgConnection,
     row: &Row<'_>,
+    scope: &str,
     used: &mut HashMap<String, i64>,
 ) -> anyhow::Result<bool> {
-    let scope = row.attr.scope();
-    if upsert(conn, &scope, row, row.entry, row.dest, row.reason).await? {
+    if upsert(conn, scope, row, row.entry, row.dest, row.reason).await? {
         return Ok(false);
     }
-    let is_fold = row.dest == FOLD_DEST && row.reason == FOLD_REASON;
-    let cap = if scope == UNATTRIBUTED {
-        MAX_UNATTRIBUTED_ROWS
-    } else {
-        MAX_ROWS_PER_SCOPE
-    };
-    if !is_fold {
-        // Counted once per scope per transaction (the lock is held, so nobody else adds rows meanwhile), then kept up to date here.
-        // `LIMIT cap` bounds the count's work: all that matters is whether `cap` rows exist.
-        if !used.contains_key(&scope) {
-            let n: i64 = sqlx::query_scalar(
+    let (group, cap) = group_of(scope);
+    let key = if group.is_empty() { scope } else { group };
+    // Counted once per group per transaction (the lock is held, so nobody else adds rows meanwhile), then kept up to date here.
+    // `LIMIT cap` bounds the count's work: all that matters is whether `cap` rows exist.
+    if !used.contains_key(key) {
+        let n: i64 = if group.is_empty() {
+            sqlx::query_scalar(
                 "SELECT count(*) FROM (SELECT 1 FROM egress_event WHERE scope = $1 AND NOT (dest = '*' AND reason = 'other') LIMIT $2) t",
             )
-            .bind(&scope)
+            .bind(scope)
             .bind(cap)
             .fetch_one(&mut *conn)
-            .await?;
-            used.insert(scope.clone(), n);
-        }
-        let n = used.get_mut(&scope).expect("just inserted");
-        if *n < cap {
-            insert(conn, &scope, row, row.entry, row.dest, row.reason).await?;
-            *n += 1;
-            return Ok(false);
-        }
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM (SELECT 1 FROM egress_event WHERE (scope = 'unattributed' OR scope LIKE 'workload:%') \
+                 AND NOT (dest = '*' AND reason = 'other') LIMIT $1) t",
+            )
+            .bind(cap)
+            .fetch_one(&mut *conn)
+            .await?
+        };
+        used.insert(key.to_string(), n);
     }
-    if !upsert(conn, &scope, row, FOLD_ENTRY, FOLD_DEST, FOLD_REASON).await? {
-        insert(conn, &scope, row, FOLD_ENTRY, FOLD_DEST, FOLD_REASON).await?;
+    let n = used.get_mut(key).expect("just inserted");
+    if *n < cap {
+        insert(conn, scope, row, row.entry, row.dest, row.reason).await?;
+        *n += 1;
+        return Ok(false);
     }
-    Ok(!is_fold)
+    let none = Attr::default();
+    let (fold_scope, fold) = if group.is_empty() {
+        (
+            scope,
+            Row {
+                workload: None,
+                ..*row
+            },
+        )
+    } else {
+        (
+            UNATTRIBUTED,
+            Row {
+                workload: None,
+                attr: &none,
+                ..*row
+            },
+        )
+    };
+    if !upsert(conn, fold_scope, &fold, FOLD_ENTRY, FOLD_DEST, FOLD_REASON).await? {
+        insert(conn, fold_scope, &fold, FOLD_ENTRY, FOLD_DEST, FOLD_REASON).await?;
+    }
+    Ok(true)
 }
 
 /// Adds to an existing row of the key; `false` when there is none. Columns already set are kept; empty ones are filled.

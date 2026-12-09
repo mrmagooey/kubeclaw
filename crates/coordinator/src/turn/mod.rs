@@ -12,8 +12,8 @@ pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
 pub mod durable;
-pub(crate) mod egress;
 pub(crate) mod delegation;
+pub(crate) mod egress;
 pub mod failure;
 mod body;
 pub mod stt;
@@ -2767,7 +2767,8 @@ async fn dispatch_external_tool_call(
             // V4-V7: the tool's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
             // barrier when this call ends, however it ends (a drop included).
             let mut held = match volume::prepare(
-                deps, ctx,
+                deps,
+                ctx,
                 &manifest.volumes,
                 &manifest.name,
                 &mut invocation,

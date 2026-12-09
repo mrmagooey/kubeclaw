@@ -127,7 +127,8 @@ async fn a_background_task_registers_its_workload() {
         Arc::new(FakeCapability::new(vec![], HashMap::new())),
         Arc::new(RecordingSink::default()),
     );
-    d.jobs = fake;
+    fake.probe_egress_workloads(pool.clone());
+    d.jobs = fake.clone();
     d.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         max_jobs: 32,
         max_deadline_seconds: 86_400,

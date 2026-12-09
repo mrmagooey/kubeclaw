@@ -55,6 +55,8 @@ pub struct StartRecord {
     pub delegation: Option<String>,
     /// The identity token, if one was minted.
     pub identity: Option<String>,
+    /// Whether the task's `egress_workload` row existed when `start_background` was entered (`None` unless probing).
+    pub egress_registered: Option<bool>,
     /// The effective deadline (declared value clamped to the operator ceiling).
     pub deadline_seconds: u64,
     /// The service grant the request carried.
@@ -1016,6 +1018,11 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn start_background(&self, req: &BackgroundStart) -> anyhow::Result<StartOutcome> {
+        let probe = self.workload_probe.lock().unwrap().clone();
+        let egress_registered = match probe {
+            Some(pool) => kubeclaw_store::egress::workload_exists(&pool, req.task.0).await.ok(),
+            None => None,
+        };
         let script = {
             let mut g = self.bg.lock().unwrap();
             g.started.push(StartRecord {
@@ -1026,6 +1033,7 @@ impl JobRunner for FakeJobRunner {
                 attachments: req.attachments.len(),
                 delegation: req.delegation.clone(),
                 identity: req.identity.clone(),
+                egress_registered,
                 deadline_seconds: req.deadline_seconds,
                 services: req.services.clone(),
             });

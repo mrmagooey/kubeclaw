@@ -77,6 +77,16 @@ static EGRESS_EVENTS: CounterVec = CounterVec::new(
     &["result"],
 );
 
+static EGRESS_REGISTRATION_FAILURES: kubeclaw_metrics::Counter = kubeclaw_metrics::Counter::new(
+    "kubeclaw_egress_workload_registration_failures_total",
+    "Tool Jobs and background tasks whose egress attribution row could not be written; the call still ran and its denied egress is unattributed.",
+);
+
+/// Counts one failed egress workload registration.
+pub fn registration_failed() {
+    EGRESS_REGISTRATION_FAILURES.inc();
+}
+
 /// Egress event ingest counters.
 pub struct EgressCounts;
 
@@ -229,6 +239,7 @@ pub fn render(out: &mut String) {
     TOOL_CALL_SECONDS.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
+    EGRESS_REGISTRATION_FAILURES.render(out);
 }
 
 #[cfg(test)]

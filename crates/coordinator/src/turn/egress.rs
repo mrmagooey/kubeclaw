@@ -42,6 +42,7 @@ async fn register(
         agent_run_id: ctx.agent_run(),
     };
     if let Err(e) = register_workload(&deps.pool, &w).await {
+        crate::gateway::metrics::registration_failed();
         tracing::warn!(error = ?e, tool, job = %job_id, "registering the egress workload failed; denied egress of this call will not be attributed");
     }
 }

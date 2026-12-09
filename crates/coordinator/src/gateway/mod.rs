@@ -747,6 +747,12 @@ impl GatewayState {
         self.pre_auth.available_permits()
     }
 
+    /// Test hook: holds one permit of `pool` for `via` until the returned value is dropped; `None` when the pool or the cap is full.
+    #[doc(hidden)]
+    pub fn hold_route_permit(&self, pool: permits::Pool, via: &str) -> Option<Box<dyn std::any::Any + Send>> {
+        self.take_route_via(pool, 1, via).ok().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>)
+    }
+
     /// Test hook: free permits of a route pool right now.
     #[doc(hidden)]
     pub fn pool_available(&self, pool: permits::Pool) -> usize {

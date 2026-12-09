@@ -566,6 +566,54 @@ async fn unattributed_rows_cap_then_fold() {
     assert_eq!(sum, 10_100, "every event is counted");
     let fold: i64 = sqlx::query_scalar("SELECT count FROM egress_event WHERE scope = 'unattributed' AND dest = '*' AND reason = 'other'").fetch_one(&gw.pool).await.unwrap();
     assert_eq!(fold, 100);
+    // A workload event over the full budget folds into the unattributed fold row (no workload on it), and the fold row is never re-scoped.
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let (job, js) = {
+        let j = Uuid::new_v4();
+        (j, j.to_string())
+    };
+    gw.clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("wl.example:443", Some(&js), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let (fold_n, fold_wl): (i64, Option<String>) = sqlx::query_as(
+        "SELECT count, workload FROM egress_event WHERE scope = 'unattributed' AND dest = '*'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!((fold_n, fold_wl), (101, None));
+    assert_eq!(
+        total_count(&gw.pool, "workload:%").await,
+        0,
+        "no row was added under the workload"
+    );
+    register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("wl.example:443", Some(&js), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let after: i64 = sqlx::query_scalar(
+        "SELECT count FROM egress_event WHERE scope = 'unattributed' AND dest = '*'",
+    )
+    .fetch_one(&gw.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, 101, "the fold row stayed where it was");
+    assert_eq!(total_count(&gw.pool, &format!("job:{job}")).await, 1);
 }
 
 #[tokio::test]
@@ -607,9 +655,9 @@ async fn per_principal_and_per_source_rate_limits_drop_and_count() {
         post(&gw, &batch(1, alice, "d")).await.json()["rate_limited"],
         1
     );
-    assert_eq!(
-        counter(r#"kubeclaw_egress_events_rate_limited_total{source="broker"}"#) - before,
-        101
+    assert!(
+        counter(r#"kubeclaw_egress_events_rate_limited_total{source="broker"}"#) - before >= 101,
+        "counted in the metric (process-wide counter)"
     );
     // Events with no principal share the per-source bucket: burst 1000, then 200 per second.
     let anon = |tag: &str| json!({"events": (0..100).map(|i| ev(&format!("{tag}{i}.example:443"))).collect::<Vec<_>>()});
@@ -627,6 +675,14 @@ async fn per_principal_and_per_source_rate_limits_drop_and_count() {
     assert_eq!(post(&gw, &anon("u3-")).await.json()["rate_limited"], 100);
 }
 
+/// (scope, dest, count) of every row, ordered.
+async fn scopes(pool: &PgPool) -> Vec<(String, String, i64)> {
+    sqlx::query_as("SELECT scope, dest, count FROM egress_event ORDER BY scope, dest")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn an_event_before_its_workload_row_is_backfilled_once() {
     let gw = world().await;
@@ -634,7 +690,7 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
     let job = Uuid::new_v4();
     let js = job.to_string();
     let upper = js.to_uppercase();
-    // Before the row exists: stored without attribution (one under the workload only, one that names a turn, one with an uppercase id).
+    // Before the row exists: stored under the workload (one with a turn of its own, one with an uppercase id).
     let got = post(
         &gw,
         &json!({"events": [
@@ -645,22 +701,36 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
     )
     .await;
     assert_eq!(got.status, 200);
+    let ws = format!("workload:{job}");
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM egress_event WHERE job_id IS NULL AND principal IS NULL"
-        )
-        .fetch_one(&gw.pool)
-        .await
-        .unwrap(),
-        2
+        scopes(&gw.pool).await,
+        vec![
+            (ws.clone(), "a.example:443".into(), 2),
+            (ws.clone(), "b.example:443".into(), 1)
+        ]
     );
-    let moved = register_workload(&gw.pool, &workload(job, user))
+    // Registering only inserts the row (idempotent) and moves nothing.
+    register_workload(&gw.pool, &workload(job, user))
         .await
         .unwrap();
-    assert_eq!(moved, 2);
+    register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
+    assert_eq!(scopes(&gw.pool).await.len(), 2);
+    assert!(scopes(&gw.pool).await.iter().all(|r| r.0 == ws));
+    // The next event for the workload moves the rows under the job, merges counts, and the mapping wins over the event's own turn.
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("a.example:443", Some(&js), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let scope = format!("job:{job}");
     let attributed: Vec<Attributed> =
         sqlx::query_as("SELECT scope, dest, principal, job_id, turn_id, call_id, tool, count FROM egress_event ORDER BY dest").fetch_all(&gw.pool).await.unwrap();
-    let scope = format!("job:{job}");
     assert_eq!(
         attributed,
         vec![
@@ -672,57 +742,98 @@ async fn an_event_before_its_workload_row_is_backfilled_once() {
                 Some("turn-w".into()),
                 Some("call-1".into()),
                 Some("fetcher".into()),
-                2
+                3
             ),
-            // The turn the event itself named is kept (a set column is never overwritten); the rest is filled.
             (
                 scope.clone(),
                 "b.example:443".into(),
                 Some(user),
                 Some(job),
-                Some("turn-evt".into()),
+                Some("turn-w".into()),
                 Some("call-1".into()),
                 Some("fetcher".into()),
                 1
             ),
         ]
     );
-    // Exactly once: a second registration moves nothing and changes nothing.
-    assert_eq!(
-        register_workload(&gw.pool, &workload(job, user))
-            .await
-            .unwrap(),
-        0
-    );
-    let again: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT scope, dest, count FROM egress_event ORDER BY dest")
-            .fetch_all(&gw.pool)
-            .await
-            .unwrap();
-    assert_eq!(again.iter().map(|r| r.2).sum::<i64>(), 3);
-    assert!(again.iter().all(|r| r.0 == scope));
-    // An event after the row is attributed at ingest, into the same row.
+    // Once: later events only add to the same rows and nothing is left under the workload.
     assert_eq!(
         post(
             &gw,
-            &json!({"events": [ev_with("a.example:443", Some(&js), None, None)]})
+            &json!({"events": [ev_with("a.example:443", Some(&js), None, Some("other-turn"))]})
         )
         .await
         .status,
         200
     );
-    let a: i64 = sqlx::query_scalar("SELECT count FROM egress_event WHERE dest = 'a.example:443'")
-        .fetch_one(&gw.pool)
+    let after = scopes(&gw.pool).await;
+    assert_eq!(
+        after,
+        vec![
+            (scope.clone(), "a.example:443".into(), 4),
+            (scope, "b.example:443".into(), 1)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn two_unregistered_workloads_of_one_turn_stay_separate_and_each_moves_on_its_own_registration(
+) {
+    let gw = world().await;
+    let user = insert_user(&gw.pool, "alice").await.0;
+    let (j1, j2) = (Uuid::new_v4(), Uuid::new_v4());
+    let (s1, s2) = (j1.to_string(), j2.to_string());
+    let got = post(
+        &gw,
+        &json!({"events": [ev_with("same.example:443", Some(&s1), None, Some("turn-x")), ev_with("same.example:443", Some(&s2), None, Some("turn-x"))]}),
+    )
+    .await;
+    assert_eq!(got.status, 200);
+    let rows = scopes(&gw.pool).await;
+    assert_eq!(rows.len(), 2, "not merged under the turn: {rows:?}");
+    assert!(rows
+        .iter()
+        .all(|r| r.0.starts_with("workload:") && r.2 == 1));
+    register_workload(&gw.pool, &workload(j1, user))
         .await
         .unwrap();
-    assert_eq!(a, 3);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM egress_event")
-            .fetch_one(&gw.pool)
-            .await
-            .unwrap(),
-        2
+        post(
+            &gw,
+            &json!({"events": [ev_with("same.example:443", Some(&s1), None, None)]})
+        )
+        .await
+        .status,
+        200
     );
+    let rows = scopes(&gw.pool).await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.contains(&(format!("job:{j1}"), "same.example:443".into(), 2)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(format!("workload:{j2}"), "same.example:443".into(), 1)),
+        "the other workload did not move: {rows:?}"
+    );
+    register_workload(&gw.pool, &workload(j2, user))
+        .await
+        .unwrap();
+    assert_eq!(
+        post(
+            &gw,
+            &json!({"events": [ev_with("same.example:443", Some(&s2), None, None)]})
+        )
+        .await
+        .status,
+        200
+    );
+    let rows = scopes(&gw.pool).await;
+    assert!(
+        rows.contains(&(format!("job:{j2}"), "same.example:443".into(), 2)),
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.0.starts_with("job:")));
 }
 
 #[tokio::test]
@@ -738,11 +849,17 @@ async fn a_backfill_respects_the_jobs_row_cap() {
             .collect();
         assert_eq!(post(&gw, &json!({"events": events})).await.status, 200);
     }
+    register_workload(&gw.pool, &workload(job, user))
+        .await
+        .unwrap();
     assert_eq!(
-        register_workload(&gw.pool, &workload(job, user))
-            .await
-            .unwrap(),
-        80
+        post(
+            &gw,
+            &json!({"events": [ev_with("d0.example:443", Some(&js), None, None)]})
+        )
+        .await
+        .status,
+        200
     );
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM egress_event WHERE scope = $1")
         .bind(format!("job:{job}"))
@@ -750,7 +867,83 @@ async fn a_backfill_respects_the_jobs_row_cap() {
         .await
         .unwrap();
     assert_eq!(n, 51, "the moved rows are folded past 50");
-    assert_eq!(total_count(&gw.pool, &format!("job:{job}")).await, 80);
+    assert_eq!(total_count(&gw.pool, &format!("job:{job}")).await, 81);
+    assert_eq!(
+        total_count(&gw.pool, "workload:%").await,
+        0,
+        "nothing is left under the workload"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_ingest_of_the_same_key_makes_one_row_with_the_summed_count() {
+    let gw = world().await;
+    let at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    let mk = move || kubeclaw_store::egress::NewEvent {
+        source: "broker",
+        entry: "web-public".into(),
+        dest: "race.example:443".into(),
+        reason: "deny_list".into(),
+        workload: None,
+        principal: None,
+        turn: Some("turn-race".into()),
+        at,
+        count: 1,
+    };
+    let run = move |pool: PgPool| async move {
+        for _ in 0..15 {
+            kubeclaw_store::egress::ingest(&pool, &[mk(), mk()])
+                .await
+                .unwrap();
+        }
+    };
+    let (a, b) = tokio::join!(
+        tokio::spawn(run(gw.pool.clone())),
+        tokio::spawn(run(gw.pool.clone()))
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        scopes(&gw.pool).await,
+        vec![(
+            "turn:turn-race".to_string(),
+            "race.example:443".to_string(),
+            60
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_busy_write_lock_is_a_503_the_broker_retries() {
+    let gw = world().await;
+    let mut holder = gw.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(kubeclaw_store::egress::WRITE_LOCK_KEY)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let got = post(&gw, &json!({"events": [ev("a.example:443")]})).await;
+    assert_eq!(got.status, 503, "{}", got.text);
+    assert_eq!(got.headers.get("retry-after").unwrap(), "1");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "it waited for the lock timeout first"
+    );
+    holder.rollback().await.unwrap();
+    assert!(rows(&gw.pool).await.is_empty());
+    assert_eq!(
+        post(&gw, &json!({"events": [ev("a.example:443")]}))
+            .await
+            .status,
+        200,
+        "free again"
+    );
+    assert_eq!(
+        gw.state.pool_available(Pool::Egress),
+        8,
+        "the permit was released"
+    );
 }
 
 #[tokio::test]
@@ -761,31 +954,12 @@ async fn egress_pool_429_with_retry_after() {
     ])
     .await;
     assert_eq!(gw.state.pool_available(Pool::Egress), 1);
-    // A request whose body stalls holds the pool's only permit.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
-    let (addr, auth) = (gw.addr, bearer(&gw).1);
-    let stalled = tokio::spawn(async move {
-        reqwest::Client::new()
-            .post(format!("http://{addr}/v1/egress-events"))
-            .header("authorization", auth)
-            .body(reqwest::Body::wrap_stream(
-                tokio_stream::wrappers::ReceiverStream::new(rx),
-            ))
-            .send()
-            .await
-    });
-    tx.send(Ok(bytes::Bytes::from_static(b"{"))).await.unwrap();
-    for _ in 0..500 {
-        if gw.state.pool_available(Pool::Egress) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        gw.state.pool_available(Pool::Egress),
-        0,
-        "the stalled request holds the permit"
-    );
+    // The pool's only permit is held explicitly: no timing involved.
+    let held = gw
+        .state
+        .hold_route_permit(Pool::Egress, "egress-report")
+        .expect("the pool is free");
+    assert_eq!(gw.state.pool_available(Pool::Egress), 0);
     let got = post(&gw, &json!({"events": [ev("a.example:443")]})).await;
     assert_eq!(
         (got.status, got.code().as_str()),
@@ -795,20 +969,53 @@ async fn egress_pool_429_with_retry_after() {
     );
     assert_eq!(got.headers.get("retry-after").unwrap(), "1");
     assert!(rows(&gw.pool).await.is_empty());
-    drop(tx);
-    let _ = stalled.await;
-    for _ in 0..500 {
-        if gw.state.pool_available(Pool::Egress) == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    drop(held);
+    assert_eq!(gw.state.pool_available(Pool::Egress), 1);
     assert_eq!(
         post(&gw, &json!({"events": [ev("a.example:443")]}))
             .await
             .status,
         200,
         "the permit came back"
+    );
+}
+
+#[tokio::test]
+async fn text_is_cleaned_and_one_big_count_is_charged_at_most_one_burst() {
+    let gw = world().await;
+    let mut e = ev("MiXeD.Example.NET:443");
+    e["entry"] = json!("web\u{200b}-public\u{202e}");
+    e["turn"] = json!("t\u{feff}urn-z");
+    e["count"] = json!(5000);
+    assert_eq!(
+        post(&gw, &json!({"events": [e.clone()]})).await.json()["rate_limited"],
+        0,
+        "one event over a burst still passes once"
+    );
+    let (entry, dest, turn, count): (String, String, Option<String>, i64) =
+        sqlx::query_as("SELECT entry, dest, turn_id, count FROM egress_event")
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (entry.as_str(), dest.as_str(), turn.as_deref(), count),
+        ("web-public", "mixed.example.net:443", Some("turn-z"), 5000)
+    );
+    // `at` is clamped against the injected clock: a time just under the clock's now plus the skew is kept, further ahead is pulled back.
+    gw.clock.advance(Duration::from_secs(3600));
+    let future = (chrono::Utc::now() + chrono::Duration::seconds(3600 + 1000)).to_rfc3339();
+    let mut f = ev("future.example:443");
+    f["at"] = json!(future);
+    assert_eq!(post(&gw, &json!({"events": [f]})).await.status, 200);
+    let seen: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen FROM egress_event WHERE dest = 'future.example:443'")
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap();
+    let ahead = (seen - chrono::Utc::now()).num_seconds();
+    assert!(
+        (3600 + 200..=3600 + 310).contains(&ahead),
+        "pulled back to the injected clock plus the 5 minute skew: {ahead}"
     );
 }
 

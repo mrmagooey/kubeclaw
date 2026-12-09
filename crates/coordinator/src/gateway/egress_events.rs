@@ -70,6 +70,10 @@ struct Bucket {
 /// Token buckets weighted by event count, per principal and one for events without a principal.
 pub struct EgressLimits {
     clock: super::exchange::Clock,
+    /// The wall time at construction and the clock's reading then: `now_utc` is their sum with the clock's progress, so a test clock
+    /// moves the `at` clamp too.
+    base_utc: DateTime<Utc>,
+    base_instant: Instant,
     principals: Mutex<HashMap<String, Bucket>>,
     source: Mutex<Bucket>,
 }
@@ -79,12 +83,20 @@ impl EgressLimits {
         let now = clock();
         EgressLimits {
             clock,
+            base_utc: Utc::now(),
+            base_instant: now,
             principals: Mutex::default(),
             source: Mutex::new(Bucket {
                 tokens: SOURCE_BURST,
                 last: now,
             }),
         }
+    }
+
+    /// The current time from the injected clock.
+    fn now_utc(&self) -> DateTime<Utc> {
+        let elapsed = (self.clock)().saturating_duration_since(self.base_instant);
+        self.base_utc + chrono::Duration::from_std(elapsed).unwrap_or_default()
     }
 
     fn take(b: &mut Bucket, now: Instant, rate: f64, burst: f64, n: f64) -> bool {
@@ -99,16 +111,18 @@ impl EgressLimits {
         }
     }
 
-    /// Takes `n` events from the bucket of `principal` (`None`: the source bucket).
+    /// Takes `n` events from the bucket of `principal` (`None`: the source bucket). An event is charged at most one burst, so an event
+    /// whose folded count is larger than the burst still passes once on a full bucket.
     fn allow(&self, principal: Option<&str>, n: u64) -> bool {
-        let (now, n) = ((self.clock)(), n as f64);
+        let now = (self.clock)();
+        let n = n as f64;
         let Some(p) = principal else {
             return Self::take(
                 &mut self.source.lock().unwrap_or_else(|e| e.into_inner()),
                 now,
                 SOURCE_RATE,
                 SOURCE_BURST,
-                n,
+                n.min(SOURCE_BURST),
             );
         };
         let mut map = self.principals.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,7 +142,13 @@ impl EgressLimits {
             tokens: PRINCIPAL_BURST,
             last: now,
         });
-        Self::take(b, now, PRINCIPAL_RATE, PRINCIPAL_BURST, n)
+        Self::take(
+            b,
+            now,
+            PRINCIPAL_RATE,
+            PRINCIPAL_BURST,
+            n.min(PRINCIPAL_BURST),
+        )
     }
 }
 
@@ -153,13 +173,26 @@ struct RawEvent {
     count: Option<u64>,
 }
 
+/// Unicode format characters (category Cf): invisible, and able to reorder or hide text in a log or a terminal.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{08E2}' | '\u{180E}'
+        | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+fn strip_format(s: &str) -> String {
+    s.chars().filter(|c| !is_format_char(*c)).collect()
+}
+
 fn clean_field(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
 
 /// An optional attribution field: absent, `null` and empty are all "none"; anything else must be a short control-free string.
 fn optional(s: Option<String>) -> Result<Option<String>, ()> {
-    match s {
+    match s.map(|s| strip_format(&s)) {
         None => Ok(None),
         Some(s) if s.is_empty() => Ok(None),
         Some(s) if clean_field(&s, MAX_FIELD_BYTES) => Ok(Some(s)),
@@ -194,7 +227,8 @@ pub fn valid_dest(dest: &str) -> bool {
 /// Why an event was skipped. Never echoed to the caller beyond a count.
 fn validate(v: serde_json::Value, now: DateTime<Utc>) -> Result<NewEvent, &'static str> {
     let raw: RawEvent = serde_json::from_value(v).map_err(|_| "shape")?;
-    if !clean_field(&raw.entry, MAX_FIELD_BYTES) {
+    let entry = strip_format(&raw.entry);
+    if !clean_field(&entry, MAX_FIELD_BYTES) {
         return Err("entry");
     }
     if !valid_dest(&raw.dest) {
@@ -219,8 +253,9 @@ fn validate(v: serde_json::Value, now: DateTime<Utc>) -> Result<NewEvent, &'stat
     let turn = optional(raw.turn).map_err(|()| "turn")?;
     Ok(NewEvent {
         source: "broker",
-        entry: raw.entry,
-        dest: raw.dest,
+        entry,
+        // Host names are case-insensitive: one row per destination, not per spelling.
+        dest: raw.dest.to_ascii_lowercase(),
         reason: reason.as_str().to_string(),
         workload,
         principal: principal_raw
@@ -245,6 +280,18 @@ fn bearer(headers: &HeaderMap) -> Result<&str, Reason> {
     Ok(token)
 }
 
+/// 503 for an ingest that could not get the write lock in time; the broker retries a 5xx.
+fn busy() -> Response {
+    tracing::warn!("egress events: the write lock was not available within the timeout");
+    let body = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": "egress_busy: the event store is busy; retry"}});
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from(1u64));
+    resp.extensions_mut()
+        .insert(super::metrics::GatewayOutcome("egress_busy"));
+    resp
+}
+
 pub(crate) async fn handler(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
@@ -267,7 +314,7 @@ async fn run(
         .iter()
         .any(|h| headers.contains_key(*h))
     {
-        tracing::warn!("egress events refused: the request carries a workload credential header (it came through the broker passthrough)");
+        tracing::debug!("egress events refused: the request carries a workload credential header (it came through the broker passthrough)");
         return Err(Reason::NotPermitted);
     }
     let token = bearer(&headers)?;
@@ -294,7 +341,7 @@ async fn run(
         return Err(MALFORMED);
     }
     let sent = batch.events.len();
-    let now = Utc::now();
+    let now = state.egress_limits.now_utc();
     let mut valid = Vec::with_capacity(sent);
     let mut invalid = 0usize;
     for v in batch.events {
@@ -323,9 +370,15 @@ async fn run(
     }
     EgressCounts::rate_limited("broker", limited);
     EgressCounts::invalid(invalid as u64);
-    let stored = egress::ingest(&state.pool, &kept)
-        .await
-        .map_err(super::internal("storing egress events failed"))?;
+    let stored = if kept.is_empty() {
+        egress::Ingested::default()
+    } else {
+        match egress::ingest(&state.pool, &kept).await {
+            Ok(n) => n,
+            Err(e) if e.downcast_ref::<egress::LockTimeout>().is_some() => return Ok(busy()),
+            Err(e) => return Err(super::internal("storing egress events failed")(e)),
+        }
+    };
     EgressCounts::ingested(stored.stored as u64, stored.folded as u64);
     let body = serde_json::json!({"accepted": kept.len(), "folded": stored.folded, "invalid": invalid, "rate_limited": limited});
     Ok((StatusCode::OK, axum::Json(body)).into_response())
