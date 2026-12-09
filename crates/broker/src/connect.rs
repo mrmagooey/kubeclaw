@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
+use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::proxy::{escape_for_audit_line, AppState};
 use crate::public::{connect_candidates, connect_credential, parse_ipv4_literal, pick_connect_dial};
 use kubeclaw_proto::TOKEN_HEADER;
@@ -270,17 +271,22 @@ pub(crate) fn emit(line: String) {
 /// escaping/formatting discipline.
 pub(crate) fn audit_tunnel(
     event: &str,
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     dest: &str,
     decision: &str,
-    reason: &str,
+    reason: Option<Reason>,
 ) {
-    let principal = escape_for_audit_line(principal);
-    let dest = escape_for_audit_line(dest);
+    let principal = escape_for_audit_line(who.principal);
+    let workload = escape_for_audit_line(who.workload);
+    let dest_escaped = escape_for_audit_line(dest);
+    let reason_word = reason_word(reason);
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event={event} principal={principal} entry={entry_id} dest={dest} decision={decision} reason={reason}"
+        "kubeclaw-broker: tunnel_audit event={event} principal={principal} workload={workload} entry={entry_id} dest={dest_escaped} decision={decision} reason={reason_word}"
     ));
+    if let Some(reason) = reason {
+        crate::egress_report::report(entry_id, dest, reason, who);
+    }
 }
 
 /// Follow-up fix (fu-batch item 1): a separate, small close-audit fn rather
@@ -298,17 +304,18 @@ pub(crate) fn audit_tunnel(
 /// `pub(crate)`: D3 Task 4's `websocket::handle` reuses this exact shape
 /// for its own pipe-close audit line (W9).
 pub(crate) fn audit_tunnel_close(
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     dest: &str,
     bytes_sent: u64,
     bytes_received: u64,
     duration_ms: u128,
 ) {
-    let principal = escape_for_audit_line(principal);
+    let principal = escape_for_audit_line(who.principal);
+    let workload = escape_for_audit_line(who.workload);
     let dest = escape_for_audit_line(dest);
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close principal={principal} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
+        "kubeclaw-broker: tunnel_audit event=close principal={principal} workload={workload} entry={entry_id} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-"
     ));
 }
 
@@ -352,25 +359,30 @@ impl ConnectKind {
 /// `host` is the requested `host:port` (attacker-influenced, so escaped like `dest`).
 pub(crate) fn audit_public_connect(
     kind: ConnectKind,
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     host: &str,
     dest: &str,
     decision: &str,
-    reason: &str,
+    reason: Option<Reason>,
 ) {
-    let (principal, entry_id) = (escape_for_audit_line(principal), escape_for_audit_line(entry_id));
-    let (host, dest) = (escape_for_audit_line(host), escape_for_audit_line(dest));
+    let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
+    let (entry_escaped, host_escaped, dest) = (escape_for_audit_line(entry_id), escape_for_audit_line(host), escape_for_audit_line(dest));
+    let reason_word = reason_word(reason);
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} entry={entry_id} host={host} dest={dest} decision={decision} reason={reason}",
+        "kubeclaw-broker: tunnel_audit event=connect kind={} principal={principal} workload={workload} entry={entry_escaped} host={host_escaped} dest={dest} decision={decision} reason={reason_word}",
         kind.as_str()
     ));
+    if let Some(reason) = reason {
+        // The requested `host:port` is what an operator needs to see; `dest` (the pinned address) is `-` on most refusals.
+        crate::egress_report::report(entry_id, host, reason, who);
+    }
 }
 
 /// H11: the close line, with the byte counts and duration of `audit_tunnel_close`.
 pub(crate) fn audit_public_close(
     kind: ConnectKind,
-    principal: &str,
+    who: Who<'_>,
     entry_id: &str,
     host: &str,
     dest: &str,
@@ -378,10 +390,11 @@ pub(crate) fn audit_public_close(
     bytes_received: u64,
     duration_ms: u128,
 ) {
-    let (principal, entry_id) = (escape_for_audit_line(principal), escape_for_audit_line(entry_id));
+    let (principal, workload) = (escape_for_audit_line(who.principal), escape_for_audit_line(who.workload));
+    let entry_id = escape_for_audit_line(entry_id);
     let (host, dest) = (escape_for_audit_line(host), escape_for_audit_line(dest));
     emit(format!(
-        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-",
+        "kubeclaw-broker: tunnel_audit event=close kind={} principal={principal} workload={workload} entry={entry_id} host={host} dest={dest} bytes_sent={bytes_sent} bytes_received={bytes_received} duration_ms={duration_ms} decision=closed reason=-",
         kind.as_str()
     ));
 }
@@ -425,11 +438,11 @@ impl CheckError {
     ///
     /// `pub(crate)`: D3 Task 4's `websocket::handle` logs this on its own
     /// denial audit line the same way `connect::handle` does.
-    pub(crate) fn reason(&self) -> &'static str {
+    pub(crate) fn reason(&self) -> Reason {
         match self {
-            CheckError::Resolution(_) => "dns_failed",
-            CheckError::Denied { .. } => "deny_list",
-            CheckError::NotIpv4 { .. } => "not_ipv4",
+            CheckError::Resolution(_) => Reason::DnsFailed,
+            CheckError::Denied { .. } => Reason::DenyList,
+            CheckError::NotIpv4 { .. } => Reason::NotIpv4,
         }
     }
 }
@@ -621,11 +634,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     else {
         audit_tunnel(
             "connect",
-            "anonymous",
+            Who::ANON,
             &entry_id,
             &format!("{host}:{port}"),
             "denied",
-            "-",
+            Some(Reason::NoCredential),
         );
         return plain_response(StatusCode::UNAUTHORIZED);
     };
@@ -635,11 +648,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
             crate::metrics::token_rejected(&e);
             audit_tunnel(
                 "connect",
-                "anonymous",
+                Who::ANON,
                 &entry_id,
                 &format!("{host}:{port}"),
                 "denied",
-                "-",
+                Some(Reason::InvalidToken),
             );
             return plain_response(StatusCode::FORBIDDEN);
         }
@@ -648,11 +661,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
         crate::metrics::token_rejected_with("not_authorized");
         audit_tunnel(
             "connect",
-            &claims.sub,
+            Who::of(&claims),
             &entry_id,
             &format!("{host}:{port}"),
             "denied",
-            "-",
+            Some(Reason::NotAdmitted),
         );
         return plain_response(StatusCode::FORBIDDEN);
     }
@@ -695,7 +708,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
                 }
                 CheckError::Denied { addr } | CheckError::NotIpv4 { addr } => addr.to_string(),
             };
-            audit_tunnel("connect", &claims.sub, &entry_id, &dest, "denied", reason);
+            audit_tunnel("connect", Who::of(&claims), &entry_id, &dest, "denied", Some(reason));
             return plain_response(StatusCode::FORBIDDEN);
         }
     };
@@ -706,11 +719,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     let Some(permit) = TunnelConcurrency::try_acquire(&state.tunnel_concurrency, &entry_id) else {
         audit_tunnel(
             "connect",
-            &claims.sub,
+            Who::of(&claims),
             &entry_id,
             &dial_addr.to_string(),
             "denied",
-            "-",
+            Some(Reason::CapReached),
         );
         return plain_response(StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -720,25 +733,18 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
         Err(_) => {
             audit_tunnel(
                 "connect",
-                &claims.sub,
+                Who::of(&claims),
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
-                "-",
+                Some(Reason::DialFailed),
             );
             return plain_response(StatusCode::BAD_GATEWAY);
         }
     };
 
-    audit_tunnel(
-        "connect",
-        &claims.sub,
-        &entry_id,
-        &dial_addr.to_string(),
-        "allowed",
-        "-",
-    );
-    let principal = claims.sub.clone();
+    audit_tunnel("connect", Who::of(&claims), &entry_id, &dial_addr.to_string(), "allowed", None);
+    let actor = Actor::of(&claims);
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
 
@@ -778,7 +784,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
             copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
         drop(permit);
         audit_tunnel_close(
-            &principal,
+            Who::of_actor(&actor),
             &entry_id,
             &dial_addr.to_string(),
             sent,
@@ -806,7 +812,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
 
     // (a) H3/H6: no credential -> the standard proxy challenge, the same for every authority.
     let Some(token) = connect_credential(req.headers()) else {
-        audit_public_connect(denied_kind, "anonymous", "unknown", &hp, "-", "denied", "no_credential");
+        audit_public_connect(denied_kind, Who::ANON, "unknown", &hp, "-", "denied", Some(Reason::NoCredential));
         let mut resp = plain_response(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         resp.headers_mut().insert(
             header::PROXY_AUTHENTICATE,
@@ -822,25 +828,26 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
             // Plan ruling S4 (item 2): a tunnel holder naming an authority that matches no Tunnel entry keeps its
             // old 404 and the old Tunnel-style denial line.
             if state.keyring.verify_tunnel(&token).is_ok() {
-                audit_tunnel("connect", "anonymous", "unknown", &hp, "denied", "-");
+                audit_tunnel("connect", Who::ANON, "unknown", &hp, "denied", Some(Reason::InvalidToken));
                 return plain_response(StatusCode::NOT_FOUND);
             }
-            audit_public_connect(denied_kind, "anonymous", "unknown", &hp, "-", "denied", "invalid_token");
+            audit_public_connect(denied_kind, Who::ANON, "unknown", &hp, "-", "denied", Some(Reason::InvalidToken));
             return plain_response(StatusCode::FORBIDDEN);
         }
     };
     let sub = claims.sub.as_str();
+    let who = Who::of(&claims);
     // (c) T3: a strict IPv4 literal or a DNS name (`normalize_authority` already lowercased and stripped one trailing
     // dot). Non-strict numeric spellings (`127.1`, `0x7f.1`) are not literals and fail `validate_host`: bad_host,
     // kind=public.
     if literal.is_none() && crate::dynamic::validate_host(&host).is_err() {
-        audit_public_connect(ConnectKind::Public, sub, "unknown", &hp, "-", "denied", "bad_host");
+        audit_public_connect(ConnectKind::Public, who, "unknown", &hp, "-", "denied", Some(Reason::NotAdmitted));
         return plain_response(StatusCode::FORBIDDEN);
     }
     // (d) T8: Public and Tcp candidates in catalog order.
     let candidates = connect_candidates(&state.catalog, &claims.creds, &host, port);
     if candidates.is_empty() {
-        audit_public_connect(denied_kind, sub, "unknown", &hp, "-", "denied", "not_admitted");
+        audit_public_connect(denied_kind, who, "unknown", &hp, "-", "denied", Some(Reason::NotAdmitted));
         return plain_response(StatusCode::FORBIDDEN);
     }
     let miss_kind = ConnectKind::denial(literal.is_some(), &candidates);
@@ -854,7 +861,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
                 if let Err(e) = other {
                     eprintln!("kubeclaw-broker: connect lookup for '{host}' failed: {e}");
                 }
-                audit_public_connect(miss_kind, sub, "unknown", &hp, "-", "denied", "dns_failed");
+                audit_public_connect(miss_kind, who, "unknown", &hp, "-", "denied", Some(Reason::DnsFailed));
                 return plain_response(StatusCode::FORBIDDEN);
             }
         },
@@ -863,7 +870,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         match pick_connect_dial(&addrs, &candidates, &state.internal_ranges, state.api_server) {
             Ok(p) => p,
             Err(e) => {
-                audit_public_connect(miss_kind, sub, "unknown", &hp, "-", "denied", e.reason());
+                audit_public_connect(miss_kind, who, "unknown", &hp, "-", "denied", Some(e.reason()));
                 return plain_response(StatusCode::FORBIDDEN);
             }
         };
@@ -880,20 +887,20 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         &key,
         MAX_PUBLIC_CONNECTS_PER_PRINCIPAL,
     ) else {
-        audit_public_connect(kind, sub, &entry_id, &hp, &dest, "denied", "cap_reached");
+        audit_public_connect(kind, who, &entry_id, &hp, &dest, "denied", Some(Reason::CapReached));
         return plain_response(StatusCode::SERVICE_UNAVAILABLE);
     };
     // (g) H10: pinned dial, 10 s.
     let upstream = match tokio::time::timeout(PUBLIC_CONNECT_TIMEOUT, TcpStream::connect(dial_addr)).await {
         Ok(Ok(s)) => s,
         _ => {
-            audit_public_connect(kind, sub, &entry_id, &hp, &dest, "denied", "dial_failed");
+            audit_public_connect(kind, who, &entry_id, &hp, &dest, "denied", Some(Reason::DialFailed));
             return plain_response(StatusCode::BAD_GATEWAY);
         }
     };
     // (h) The 200 is the upgrade signal; the token is not re-checked once the pipe is open (T8/H10).
-    audit_public_connect(kind, sub, &entry_id, &hp, &dest, "allowed", "-");
-    let principal = claims.sub.clone();
+    audit_public_connect(kind, who, &entry_id, &hp, &dest, "allowed", None);
+    let actor = Actor::of(&claims);
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
     tokio::spawn(async move {
@@ -913,7 +920,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         let mut upstream = upstream;
         let (sent, received) = copy_with_idle_timeout(&mut upgraded, &mut upstream, idle_timeout).await;
         drop(permit);
-        audit_public_close(kind, &principal, &entry_id, &hp, &dest, sent, received, started.elapsed().as_millis());
+        audit_public_close(kind, Who::of_actor(&actor), &entry_id, &hp, &dest, sent, received, started.elapsed().as_millis());
     });
     plain_response(StatusCode::OK)
 }
@@ -1366,17 +1373,43 @@ mod tests {
     #[test]
     fn the_public_audit_lines_have_the_pinned_format() {
         crate::proxy::LOG_LINES.get_or_init(|| Mutex::new(Vec::new()));
-        audit_public_connect(ConnectKind::Public, "fmt-p1", "fmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", "-");
-        audit_public_connect(ConnectKind::Public, "anonymous", "unknown", "fmt-evil\n.test:443", "-", "denied", "no_credential");
-        audit_public_close(ConnectKind::Public, "fmt-p1", "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
-        audit_public_connect(ConnectKind::Tcp, "fmt-p2", "fmt-t", "10.1.2.3:22", "10.1.2.3:22", "allowed", "-");
-        audit_public_close(ConnectKind::Tcp, "fmt-p2", "fmt-t", "10.1.2.3:22", "10.1.2.3:22", 6, 7, 8);
+        audit_public_connect(ConnectKind::Public, Who::named("fmt-p1"), "fmt-e", "a.b.test:443", "1.2.3.4:443", "allowed", None);
+        audit_public_connect(ConnectKind::Public, Who::ANON, "unknown", "fmt-evil\n.test:443", "-", "denied", Some(Reason::NoCredential));
+        audit_public_close(ConnectKind::Public, Who { principal: "fmt-p1", workload: "job-3", turn: "" }, "fmt-e", "a.b.test:443", "1.2.3.4:443", 3, 4, 5);
+        audit_public_connect(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", "allowed", None);
+        audit_public_close(ConnectKind::Tcp, Who::named("fmt-p2"), "fmt-t", "10.1.2.3:22", "10.1.2.3:22", 6, 7, 8);
         let all = audit_lines_with("fmt-");
-        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=public principal=fmt-p1 entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 decision=allowed reason=-".to_string()), "{all:#?}");
-        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=public principal=anonymous entry=unknown host=fmt-evil\\n.test:443 dest=- decision=denied reason=no_credential".to_string()), "host is escaped: {all:#?}");
-        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=public principal=fmt-p1 entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 bytes_sent=3 bytes_received=4 duration_ms=5 decision=closed reason=-".to_string()), "{all:#?}");
-        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=fmt-p2 entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 decision=allowed reason=-".to_string()), "{all:#?}");
-        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=tcp principal=fmt-p2 entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 bytes_sent=6 bytes_received=7 duration_ms=8 decision=closed reason=-".to_string()), "{all:#?}");
+        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=public principal=fmt-p1 workload=- entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 decision=allowed reason=-".to_string()), "{all:#?}");
+        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=public principal=anonymous workload=- entry=unknown host=fmt-evil\\n.test:443 dest=- decision=denied reason=no_credential".to_string()), "host is escaped: {all:#?}");
+        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=public principal=fmt-p1 workload=job-3 entry=fmt-e host=a.b.test:443 dest=1.2.3.4:443 bytes_sent=3 bytes_received=4 duration_ms=5 decision=closed reason=-".to_string()), "{all:#?}");
+        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=connect kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 decision=allowed reason=-".to_string()), "{all:#?}");
+        assert!(all.contains(&"kubeclaw-broker: tunnel_audit event=close kind=tcp principal=fmt-p2 workload=- entry=fmt-t host=10.1.2.3:22 dest=10.1.2.3:22 bytes_sent=6 bytes_received=7 duration_ms=8 decision=closed reason=-".to_string()), "{all:#?}");
+    }
+
+    /// A refused CONNECT queues exactly one event, shaped for the coordinator, and an allowed one queues none.
+    #[tokio::test]
+    async fn a_refused_connect_is_queued_for_the_coordinator() {
+        let reporter = crate::egress_report::installed().cloned().unwrap_or_else(|| {
+            let r = crate::egress_report::Reporter::new(1024);
+            crate::egress_report::install(r.clone());
+            crate::egress_report::installed().unwrap().clone()
+        });
+        let (state, keyring) = pstate(vec![pub_entry("q-e", &["api.q1.test"], false, &[443], &[] as &[&str])], Arc::new(FixedResolver(vec![])));
+        let t = tok(&keyring, "q-p", &["q-e"]);
+        // Not admitted: the port is outside the entry's `ports`.
+        let resp = handle(state.clone(), connect_req("api.q1.test:9999", &[("x-kubeclaw-token", &t)])).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let mine: Vec<_> = reporter.snapshot().into_iter().filter(|e| e.dest == "api.q1.test:9999").collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        let e = &mine[0];
+        assert_eq!((e.entry.as_str(), e.reason), ("unknown", "not_admitted"));
+        assert_eq!((e.principal.as_deref(), e.workload.as_deref(), e.turn.as_deref()), (Some("q-p"), Some("job-1"), None));
+        // Unauthenticated: no credential, no attribution.
+        let resp = handle(state, connect_req("api.q1.test:443", &[])).await;
+        assert_eq!(resp.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+        let anon: Vec<_> = reporter.snapshot().into_iter().filter(|e| e.dest == "api.q1.test:443").collect();
+        assert_eq!(anon.len(), 1, "{anon:?}");
+        assert_eq!((anon[0].reason, anon[0].principal.as_deref(), anon[0].workload.as_deref()), ("no_credential", None, None));
     }
 
     #[tokio::test]
@@ -1390,7 +1423,7 @@ mod tests {
         let resp = handle(state, connect_req("nothing.u2.test:443", &[])).await;
         assert_eq!(resp.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
         assert!(audit_lines_with(" host=nothing.u2.test:443 ").iter().any(|l| {
-            l.contains("principal=anonymous entry=unknown") && l.ends_with("dest=- decision=denied reason=no_credential")
+            l.contains("principal=anonymous workload=- entry=unknown") && l.ends_with("dest=- decision=denied reason=no_credential")
         }));
     }
 
@@ -1411,7 +1444,7 @@ mod tests {
         assert_eq!(handle(state.clone(), garbage).await.status(), StatusCode::FORBIDDEN);
         let lines = audit_lines_with(" host=api.i1.test:443 ");
         assert_eq!(lines.len(), 1, "{lines:#?}");
-        assert!(lines[0].contains("kind=public principal=anonymous entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
+        assert!(lines[0].contains("kind=public principal=anonymous workload=- entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
         // A validly signed token of another typ (identity), not a tunnel token: `verify` rejects it, so 403 + invalid_token.
         let (state, keyring) = pstate(vec![pub_entry("i-e2", &["api.i2.test"], false, &[443], &[] as &[&str])], Arc::new(FixedResolver(vec![])));
         let identity = keyring.mint_identity("i-p2", "chan", "conv", "aud", Duration::from_secs(60)).unwrap();
@@ -1419,7 +1452,7 @@ mod tests {
         assert_eq!(handle(state, req).await.status(), StatusCode::FORBIDDEN);
         let lines = audit_lines_with(" host=api.i2.test:443 ");
         assert_eq!(lines.len(), 1, "{lines:#?}");
-        assert!(lines[0].contains("kind=public principal=anonymous entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
+        assert!(lines[0].contains("kind=public principal=anonymous workload=- entry=unknown") && lines[0].ends_with("decision=denied reason=invalid_token"));
     }
 
     /// Plan ruling S4: a tunnel token fails `verify` (H2) so it never opens a public CONNECT, and on a non-Tunnel
@@ -1434,7 +1467,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:#?}");
         assert_eq!(
             lines[0],
-            "kubeclaw-broker: tunnel_audit event=connect principal=anonymous entry=unknown dest=api.tt1.test:443 decision=denied reason=-"
+            "kubeclaw-broker: tunnel_audit event=connect principal=anonymous workload=- entry=unknown dest=api.tt1.test:443 decision=denied reason=invalid_token"
         );
         // Control: a garbage token on the same authority is 403, not 404.
         let req = connect_req("api.tt1.test:443", &[("x-kubeclaw-token", "not.a.jwt")]);
@@ -1467,11 +1500,11 @@ mod tests {
         let lines = audit_lines_with(" principal=h-p ");
         for (host, reason) in [
             ("127.0.0.1:443", "not_admitted"), // plan ruling 1: a strict literal is not_admitted, kind=tcp
-            ("[::1]:443", "bad_host"),
-            ("localhost:443", "bad_host"),
-            ("api.h1.test.:443", "bad_host"),           // two trailing dots: one stripped, one left
+            ("[::1]:443", "not_admitted"),
+            ("localhost:443", "not_admitted"),
+            ("api.h1.test.:443", "not_admitted"),           // two trailing dots: one stripped, one left
             ("api.h1.test:9999", "not_admitted"),       // port not in `ports`
-            ("api.h1.test:443", "denied"),              // admitted by the rule, refused by the address filter
+            ("api.h1.test:443", "deny_list"),              // admitted by the rule, refused by the address filter
         ] {
             assert!(
                 lines.iter().any(|l| l.contains(&format!(" host={host} ")) && l.ends_with(&format!("decision=denied reason={reason}"))),
@@ -1493,7 +1526,7 @@ mod tests {
         for (resolver, reason) in [
             (Arc::new(FixedResolver(vec![])) as Arc<dyn Resolver>, "dns_failed"),
             (Arc::new(FixedResolver(vec!["[2001:db8::1]:443".parse().unwrap()])), "not_ipv4"),
-            (Arc::new(FixedResolver(vec!["10.96.5.5:443".parse().unwrap()])), "denied"),
+            (Arc::new(FixedResolver(vec!["10.96.5.5:443".parse().unwrap()])), "deny_list"),
             (Arc::new(crate::dynamic::HostMapResolver(Default::default())), "dns_failed"), // the lookup itself errors
         ] {
             let (state, keyring) = pstate(entries(), resolver);
@@ -1522,19 +1555,19 @@ mod tests {
             // inside the tcp entry's cidrs, but the token does not name it
             ("198.51.100.9:22", "tcp", "not_admitted"),
             ("127.0.0.1:443", "tcp", "not_admitted"),
-            ("127.1:443", "public", "bad_host"),
-            ("0x7f.0.0.1:443", "public", "bad_host"),
-            ("010.0.0.1:443", "public", "bad_host"),
-            ("2130706433:443", "public", "bad_host"),
-            ("1.2.3.4.5:443", "public", "bad_host"),
-            ("localhost:443", "public", "bad_host"),
+            ("127.1:443", "public", "not_admitted"),
+            ("0x7f.0.0.1:443", "public", "not_admitted"),
+            ("010.0.0.1:443", "public", "not_admitted"),
+            ("2130706433:443", "public", "not_admitted"),
+            ("1.2.3.4.5:443", "public", "not_admitted"),
+            ("localhost:443", "public", "not_admitted"),
         ] {
             let resp = handle(state.clone(), connect_req(authority, &[("x-kubeclaw-token", &only_public)])).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{authority}");
             let lines = audit_lines_with(" principal=l-p ");
             assert!(
                 lines.iter().any(|l| {
-                    l.contains(&format!("kind={kind} principal=l-p entry=unknown host={authority} dest=- "))
+                    l.contains(&format!("kind={kind} principal=l-p workload=job-1 entry=unknown host={authority} dest=- "))
                         && l.ends_with(&format!("decision=denied reason={reason}"))
                 }),
                 "{authority}: {lines:#?}"
@@ -1557,11 +1590,11 @@ mod tests {
         // (resolver, creds, authority, kind, reason)
         let rows: [(Arc<dyn Resolver>, &[&str], &str, &str, &str); 5] = [
             // tcp candidate, all filtered
-            (denied_answer.clone(), &["k-tcp"], "db.k1.test:5432", "tcp", "denied"),
+            (denied_answer.clone(), &["k-tcp"], "db.k1.test:5432", "tcp", "deny_list"),
             // item 2's line, unchanged
-            (denied_answer.clone(), &["k-pub"], "db.k1.test:5432", "public", "denied"),
+            (denied_answer.clone(), &["k-pub"], "db.k1.test:5432", "public", "deny_list"),
             // mixed: ruling 3
-            (denied_answer.clone(), &["k-pub", "k-tcp"], "db.k1.test:5432", "tcp", "denied"),
+            (denied_answer.clone(), &["k-pub", "k-tcp"], "db.k1.test:5432", "tcp", "deny_list"),
             (failing.clone(), &["k-tcp"], "db.k1.test:5432", "tcp", "dns_failed"),
             (failing, &["k-pub"], "db.k1.test:5432", "public", "dns_failed"),
         ];
@@ -1599,7 +1632,7 @@ mod tests {
             assert!(audit_lines_with(&format!(" host={authority} "))
                 .iter()
                 .any(|l| {
-                    l.contains(&format!("kind={kind} principal=anonymous entry=unknown"))
+                    l.contains(&format!("kind={kind} principal=anonymous workload=- entry=unknown"))
                         && l.ends_with("reason=no_credential")
                 }));
         }
@@ -1626,7 +1659,7 @@ mod tests {
         assert_eq!(state.public_connect_concurrency.tracked_keys(), 0, "permit released, key removed");
         assert!(audit_lines_with(" principal=n-p ").iter().any(|l| {
             l.contains(&format!(
-                "kind=tcp principal=n-p entry=n-t host={authority} dest={authority} decision=denied reason=dial_failed"
+                "kind=tcp principal=n-p workload=job-1 entry=n-t host={authority} dest={authority} decision=denied reason=dial_failed"
             ))
         }));
     }

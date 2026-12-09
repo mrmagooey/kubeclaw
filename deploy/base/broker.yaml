@@ -103,6 +103,9 @@ spec:
               # not the 192.168.49.0/24 driver default) -- that disjointness
               # is what lets range-probe load at all.
               value: "10.244.0.0/16,10.96.0.0/12"
+            # Egress events (cycle E1): where denied and failed attempts are posted. Unset (as here) derives
+            # http://coordinator.<ns>.svc.cluster.local:9003/v1/egress-events from the `kubeclaw-gateway` catalog entry,
+            # so overlays that rewrite that entry's host need no change; set it to an empty string to turn reporting off.
           volumeMounts:
             # Scratch for the read-only root filesystem (#103); nothing in the process writes here today.
             - name: tmp

@@ -282,7 +282,7 @@ async fn basic_auth_opens_a_pipe_and_a_tls_round_trip_with_open_and_close_audit(
     let body = tls_get(sock, &r.pki, "api.pub.test", "/hello").await;
     assert!(body.contains("\"path\":\"/hello\""), "TLS ran end to end through the pipe: {body}");
     let want_open = format!(
-        "kubeclaw-broker: tunnel_audit event=connect kind=public principal=pc-basic-p entry=pc-basic host={authority} dest={}:{} decision=allowed reason=-",
+        "kubeclaw-broker: tunnel_audit event=connect kind=public principal=pc-basic-p workload=job-1 entry=pc-basic host={authority} dest={}:{} decision=allowed reason=-",
         local_non_loopback_ipv4(),
         r.port
     );
@@ -320,7 +320,7 @@ async fn no_credential_gets_407_with_the_challenge_and_an_anonymous_audit_line()
     assert!(head.to_ascii_lowercase().contains("proxy-authenticate: basic realm=\"kubeclaw\""), "{head}");
     let want = format!(" host=nocred.pub.test:{} ", r.port);
     assert!(lines(|l| l.contains(&want)).iter().any(|l| {
-        l.contains("principal=anonymous entry=unknown") && l.ends_with("dest=- decision=denied reason=no_credential")
+        l.contains("principal=anonymous workload=- entry=unknown") && l.ends_with("dest=- decision=denied reason=no_credential")
     }));
     // Control: the same broker with a credential for an admitted name is not a 407.
     let tok = token(&r.keyring, "pc-407-p", &["pc-407"]);
@@ -343,7 +343,7 @@ async fn refusals_are_403_with_a_positive_control() {
         ("host outside hosts", format!("other.pub.test:{port}"), good.clone(), "pc-403-p", "not_admitted"),
         ("port not listed", format!("api.pub.test:{bad_port}"), good.clone(), "pc-403-p", "not_admitted"),
         ("token not naming the entry", format!("api.pub.test:{port}"), other_entry, "pc-403-other", "not_admitted"),
-        ("a single-label name", format!("localhost:{port}"), good.clone(), "pc-403-p", "bad_host"),
+        ("a single-label name", format!("localhost:{port}"), good.clone(), "pc-403-p", "not_admitted"),
         ("an invalid token", format!("api.pub.test:{port}"), "not.a.jwt".to_string(), "anonymous", "invalid_token"),
     ] {
         let (head, _s) = connect_raw(r.broker, &authority, &[("x-kubeclaw-token", tok)]).await;
@@ -360,7 +360,7 @@ async fn refusals_are_403_with_a_positive_control() {
     let (head, _s) = connect_raw(r.broker, &literal, &[("x-kubeclaw-token", good.clone())]).await;
     assert_eq!(status(&head), 403, "{head}");
     assert!(LOG_LINES.get().unwrap().lock().unwrap().iter().any(|l| {
-        l.contains(" kind=tcp principal=pc-403-p entry=unknown ")
+        l.contains(" kind=tcp principal=pc-403-p workload=job-1 entry=unknown ")
             && l.contains(&format!(" host={literal} "))
             && l.ends_with("decision=denied reason=not_admitted")
     }));
@@ -372,7 +372,7 @@ async fn refusals_are_403_with_a_positive_control() {
     let (head, _s) = connect_raw(r.broker, &format!("api.pub.test:{port}"), &[("x-kubeclaw-token", tunnel_tok)]).await;
     assert_eq!(status(&head), 404, "{head}");
     assert!(LOG_LINES.get().unwrap().lock().unwrap().iter().any(|l| {
-        l.ends_with(&format!("tunnel_audit event=connect principal=anonymous entry=unknown dest=api.pub.test:{port} decision=denied reason=-"))
+        l.ends_with(&format!("tunnel_audit event=connect principal=anonymous workload=- entry=unknown dest=api.pub.test:{port} decision=denied reason=invalid_token"))
     }));
 }
 
@@ -455,7 +455,7 @@ async fn tunnel_authorities_are_unchanged_and_ignore_proxy_authorization() {
         .lock()
         .unwrap()
         .iter()
-        .any(|l| l.contains("tunnel_audit event=connect principal=anonymous entry=pc-tun ")));
+        .any(|l| l.contains("tunnel_audit event=connect principal=anonymous workload=- entry=pc-tun ")));
 }
 
 /// H8: ONE lookup, and the dial goes to the first surviving address of that single answer.
@@ -513,7 +513,7 @@ async fn h4_fallback_dials_through_the_entry_that_opens_the_address() {
     let only_any = token(&keyring, "pc-h4-q", &["pc-h4-a-any"]);
     let (head, _s) = connect_raw(broker, &format!("api.pub.test:{port}"), &[("x-kubeclaw-token", only_any)]).await;
     assert_eq!(status(&head), 403, "{head}");
-    assert!(for_principal("pc-h4-q").iter().any(|l| l.ends_with("decision=denied reason=denied")));
+    assert!(for_principal("pc-h4-q").iter().any(|l| l.ends_with("decision=denied reason=deny_list")));
 }
 
 /// Review Focus 3 (H9): 32 pipes for one principal are fine, the 33rd is 503, another principal is unaffected, and

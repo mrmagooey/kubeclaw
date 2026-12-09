@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod connect;
 pub mod dns_filter;
 pub mod dynamic;
+pub mod egress_report;
 pub mod internal;
 pub mod metrics;
 pub mod position;

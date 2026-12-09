@@ -253,6 +253,13 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    // Cycle E1: denied/failed attempts are reported to the coordinator (KUBECLAW_EGRESS_REPORT_URL; unset derives it from the
+    // `kubeclaw-gateway` catalog entry, empty turns reporting off). The stderr audit lines are written either way.
+    match kubeclaw_broker::egress_report::start(env_opt("KUBECLAW_EGRESS_REPORT_URL")?.as_deref(), &public_catalog.entries, &keyring)? {
+        Some(url) => println!("kubeclaw-broker: egress events reported to {url}"),
+        None => println!("kubeclaw-broker: egress event reporting is off"),
+    }
+
     let cache_ttl = parse_cache_ttl(env_opt("KUBECLAW_SECRET_CACHE_SECONDS")?.as_deref())?;
     let secrets = build_secret_store(backend, &secrets_dir, cache_ttl).await?;
     println!(

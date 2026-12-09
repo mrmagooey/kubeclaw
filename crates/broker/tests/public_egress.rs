@@ -399,7 +399,7 @@ async fn allowed_host_fetch_returns_the_upstream_body_over_validated_tls() {
     assert_eq!(lines.len(), 2, "one audit line per request: {lines:?}");
     assert_eq!(
         lines[0],
-        format!("kubeclaw-broker: audit principal=pallowed entry=t-allowed kind=public host=api.pub.test port={} decision=allowed status=200", r.port)
+        format!("kubeclaw-broker: audit principal=pallowed workload=job-1 entry=t-allowed kind=public host=api.pub.test port={} decision=allowed status=200 reason=-", r.port)
     );
 }
 
@@ -426,7 +426,7 @@ async fn host_outside_the_globs_is_refused_before_dialling() {
     );
     assert_eq!(hits(&r.hits), 0, "nothing was dialled");
     assert!(audit_lines("t-glob")[0].ends_with(&format!(
-        "host=evil.example.net port={} decision=denied status=-",
+        "host=evil.example.net port={} decision=denied status=- reason=not_admitted",
         r.port
     )));
     // Control: the same request shape on a name the glob admits succeeds.
@@ -458,7 +458,7 @@ async fn ip_literal_host_is_refused() {
     assert!(
         lines
             .iter()
-            .all(|l| l.ends_with("host=- port=- decision=denied status=-")),
+            .all(|l| l.ends_with("host=- port=- decision=denied status=- reason=not_admitted")),
         "{lines:?}"
     );
     // Control: a name under the very same any_public entry works.
@@ -491,7 +491,7 @@ async fn a_name_resolving_to_a_denied_range_is_refused_with_an_audit_line() {
         );
         let last = audit_lines("t-ranges").pop().unwrap();
         assert!(
-            last.ends_with(&format!("host={name} port={} decision=denied status=-", r.port)),
+            last.ends_with(&format!("host={name} port={} decision=denied status=- reason=deny_list", r.port)),
             "{last}"
         );
     }
@@ -652,7 +652,7 @@ async fn a_redirect_is_returned_to_the_caller_unfollowed() {
         (1, 0),
         "the Location target was never dialled"
     );
-    assert!(audit_lines("t-redirect")[0].ends_with(&format!("port={} decision=allowed status=302", redirector.port())));
+    assert!(audit_lines("t-redirect")[0].ends_with(&format!("port={} decision=allowed status=302 reason=-", redirector.port())));
     // Control: the counter does move when the target IS requested through the broker.
     let direct = get(
         broker,
@@ -682,7 +682,7 @@ async fn no_token_is_401_for_a_valid_and_an_invalid_destination_alike() {
     let lines = audit_lines("t-token");
     assert_eq!(lines.len(), 3);
     for l in &lines {
-        assert_eq!(l, "kubeclaw-broker: audit principal=anonymous entry=t-token kind=public host=- port=- decision=denied status=-");
+        assert_eq!(l, "kubeclaw-broker: audit principal=anonymous workload=- entry=t-token kind=public host=- port=- decision=denied status=- reason=no_credential");
     }
     // A token naming another entry: 403 credential not authorized, still host=-.
     let other = token(&r.keyring, "pother", &["some-other-entry"]);
@@ -698,7 +698,7 @@ async fn no_token_is_401_for_a_valid_and_an_invalid_destination_alike() {
         (StatusCode::FORBIDDEN, "credential not authorized")
     );
     assert!(audit_lines("t-token").pop().unwrap().starts_with(
-        "kubeclaw-broker: audit principal=pother entry=t-token kind=public host=- port=- decision=denied"
+        "kubeclaw-broker: audit principal=pother workload=job-1 entry=t-token kind=public host=- port=- decision=denied"
     ));
     let garbage = get(
         r.broker,
@@ -737,11 +737,11 @@ async fn a_port_outside_ports_is_refused_including_the_default_443() {
     assert_eq!(hits(&r.hits), 0);
     let lines = audit_lines("t-port");
     assert!(
-        lines[0].ends_with("host=api.pub.test port=1 decision=denied status=-"),
+        lines[0].ends_with("host=api.pub.test port=1 decision=denied status=- reason=not_admitted"),
         "{lines:?}"
     );
     assert!(
-        lines[1].ends_with("host=api.pub.test port=443 decision=denied status=-"),
+        lines[1].ends_with("host=api.pub.test port=443 decision=denied status=- reason=not_admitted"),
         "{lines:?}"
     );
     let ok = get(r.broker, &format!("/t-port/api.pub.test:{}/", r.port), Some(&tok), &[]).await;
@@ -815,7 +815,7 @@ async fn a_plaintext_upstream_is_refused() {
         "the TLS ClientHello is not an HTTP request: the plaintext handler never ran"
     );
     assert!(audit_lines("t-plain")[0].ends_with(&format!(
-        "host=plain.pub.test port={} decision=error status=-",
+        "host=plain.pub.test port={} decision=error status=- reason=tls_failed",
         plain.port()
     )));
 }
@@ -841,7 +841,7 @@ async fn a_certificate_for_another_name_is_refused() {
         (reply.status, reply.body.as_str()),
         (StatusCode::BAD_GATEWAY, "upstream request failed")
     );
-    assert!(audit_lines("t-cert")[0].ends_with(&format!("host=wrong.pub.test port={} decision=error status=-", r.port)));
+    assert!(audit_lines("t-cert")[0].ends_with(&format!("host=wrong.pub.test port={} decision=error status=- reason=tls_failed", r.port)));
     // Control: the same server, a name its certificate covers.
     let ok = get(r.broker, &format!("/t-cert/x.pub.test:{}/", r.port), Some(&tok), &[]).await;
     assert_eq!(ok.status, StatusCode::OK);

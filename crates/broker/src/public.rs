@@ -19,6 +19,7 @@ use kubeclaw_proto::TOKEN_HEADER;
 use crate::catalog::{parse_public_target, Catalog, CatalogEntry, Destination, PublicError, ServableCatalog};
 use crate::connect::Resolver;
 use crate::dns_filter::is_resolver_denied;
+use crate::egress_report::{send_error_reason, Actor, Reason};
 use crate::dynamic::{build_dynamic_client, validate_allow_private_cidrs, DynamicResolver};
 use crate::proxy::{
     drop_proxy_authorization, opaque_error, public_audit_line, relay_upstream_response, AppState, PublicDecision,
@@ -81,14 +82,14 @@ impl PublicEgress {
 pub(crate) async fn handle(
     state: &AppState,
     entry: &CatalogEntry,
-    principal: Option<String>,
+    actor: Option<Actor>,
     method: Method,
     query: Option<&str>,
     upstream_path: &str,
     mut out_headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let who = principal.as_deref().unwrap_or("anonymous");
+    let who = Actor::who(&actor);
     let id = entry.id.as_str();
 
     let (host, port, path) = match entry.resolve_public_destination(upstream_path) {
@@ -101,7 +102,7 @@ pub(crate) async fn handle(
                     .map(|(h, p, _)| (h, Some(p)))
                     .unwrap_or(("-".to_string(), None)),
             };
-            public_audit_line(who, id, &host, port, PublicDecision::Denied, None);
+            public_audit_line(who, id, &host, port, PublicDecision::Denied, None, Some(Reason::NotAdmitted));
             return opaque_error(
                 StatusCode::FORBIDDEN,
                 format!("entry '{id}': destination rejected: {e:?}"),
@@ -111,7 +112,7 @@ pub(crate) async fn handle(
     };
 
     let Some(client) = state.public.as_ref().and_then(|p| p.client(id)) else {
-        public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None);
+        public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None, Some(Reason::UpstreamError));
         return opaque_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("entry '{id}': no public egress client (never falling back to the static client)"),
@@ -128,7 +129,7 @@ pub(crate) async fn handle(
     let parsed = match reqwest::Url::parse(&url) {
         Ok(u) => u,
         Err(e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None);
+            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::NotAdmitted));
             return opaque_error(
                 StatusCode::BAD_REQUEST,
                 format!("entry '{id}': upstream URL does not parse: {e}"),
@@ -141,7 +142,7 @@ pub(crate) async fn handle(
         || parsed.host_str() != Some(host.as_str())
         || parsed.port_or_known_default() != Some(port)
     {
-        public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None);
+        public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!("entry '{id}': parsed upstream URL does not match the validated destination"),
@@ -168,6 +169,7 @@ pub(crate) async fn handle(
                     Some(port),
                     PublicDecision::Denied,
                     Some(status.as_u16()),
+                    Some(Reason::UpstreamError),
                 );
                 return opaque_error(
                     StatusCode::BAD_GATEWAY,
@@ -182,12 +184,13 @@ pub(crate) async fn handle(
                 Some(port),
                 PublicDecision::Allowed,
                 Some(status.as_u16()),
+                None,
             );
             // A 3xx and its Location pass through unfollowed.
             relay_upstream_response(resp)
         }
         Err(e) if is_resolver_denied(&e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None);
+            public_audit_line(who, id, &host, Some(port), PublicDecision::Denied, None, Some(Reason::DenyList));
             opaque_error(
                 StatusCode::FORBIDDEN,
                 format!("entry '{id}': every address for {host} was denied"),
@@ -195,7 +198,7 @@ pub(crate) async fn handle(
             )
         }
         Err(e) => {
-            public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None);
+            public_audit_line(who, id, &host, Some(port), PublicDecision::Error, None, Some(send_error_reason(&e)));
             opaque_error(
                 StatusCode::BAD_GATEWAY,
                 format!("entry '{id}': upstream request failed: {}", e.without_url()),
@@ -294,10 +297,10 @@ pub(crate) enum PickError {
 
 impl PickError {
     /// The audit `reason=` value.
-    pub(crate) fn reason(&self) -> &'static str {
+    pub(crate) fn reason(&self) -> Reason {
         match self {
-            PickError::Denied => "denied",
-            PickError::NotIpv4 => "not_ipv4",
+            PickError::Denied => Reason::DenyList,
+            PickError::NotIpv4 => Reason::NotIpv4,
         }
     }
 }
@@ -752,8 +755,8 @@ mod connect_tests {
         let any = pe("a-any", &[], true, &[443], &[]);
         let v6 = [sa("[2001:db8::1]:443"), sa("[::ffff:8.8.4.4]:443")];
         assert_eq!(pick_connect_dial(&v6, &[&any], &[], None), Err(PickError::NotIpv4));
-        assert_eq!(PickError::NotIpv4.reason(), "not_ipv4");
-        assert_eq!(PickError::Denied.reason(), "denied");
+        assert_eq!(PickError::NotIpv4.reason(), Reason::NotIpv4);
+        assert_eq!(PickError::Denied.reason(), Reason::DenyList);
         let mixed = [sa("[2001:db8::1]:443"), sa("8.8.4.4:443")];
         assert_eq!(
             pick_connect_dial(&mixed, &[&any], &[], None).unwrap().1,
