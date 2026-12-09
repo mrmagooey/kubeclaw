@@ -690,7 +690,7 @@ final text, and omits a turn that has none (a turn from before summary mode, or 
   `on_tool_result` guards, cut to 4 KiB on a UTF-8 boundary, with `result_truncated` set when it was). At `STATUS` all of these are empty.
 - **`egress_denied_reasons`** (`repeated string`, field 12) is set on a failed `FINISHED`, at `STATUS` and `DETAIL`, when the egress broker refused
   connections for the call: the distinct reasons from a closed set (`not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`,
-  `redirect_refused`, `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `other`), `other` last. It never carries a
+  `redirect_refused`, `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `network_policy`, `other`), `other` last. It never carries a
   destination, a count or any event text, so an adapter may show it where it would show the failure `code`; render an unknown string as `other`.
   It is empty otherwise.
 - **`arguments_json` and `result_text` are untrusted text** (tool output, possibly written by someone attacking the user). Render them escaped,

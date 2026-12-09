@@ -16,6 +16,9 @@
       "backoffLimit": 0,
       "template": {
         "metadata": {
+          "annotations": {
+            "kubeclaw.io/job-id": "00000000-0000-0000-0000-000000000001"
+          },
           "labels": {
             "kubeclaw.io/tier": "t3",
             "kubeclaw.io/tool": "http_get",

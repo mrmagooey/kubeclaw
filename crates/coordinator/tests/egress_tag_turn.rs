@@ -400,3 +400,101 @@ async fn a_timed_out_job_with_events_is_tagged_by_its_one_query_without_waiting(
         "{text}"
     );
 }
+
+/// E3: a CNI drop that the flow reader posts for the Job's id (over the real route, with the reader's token) tags the failed call exactly as a
+/// broker refusal does, and the stored row is scoped to the job.
+#[tokio::test]
+async fn cni_event_with_a_job_workload_is_scoped_to_the_job_and_tags_the_failed_call() {
+    use kubeclaw_broker::KeyRing;
+    use kubeclaw_coordinator::gateway::exchange::ManualClock;
+    use kubeclaw_coordinator::gateway::token_review::FakeTokenReviewer;
+    use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+    use kubeclaw_coordinator::turn::live::LiveTurns;
+    use kubeclaw_policy::SqlPolicyEngine;
+
+    let w = world(stderr_job(), true, Duration::from_secs(5)).await;
+    let state = Arc::new(
+        GatewayState::try_new(
+            w.pool.clone(),
+            Arc::new(SqlPolicyEngine::new(w.pool.clone())),
+            Some(KeyRing::generate("k1")),
+            Arc::new(LiveTurns::default()),
+            GatewayConfig::from_lookup(|_| None).unwrap(),
+            "http://127.0.0.1:1",
+        )
+        .unwrap()
+        .with_egress_clock(ManualClock::default().clock())
+        .with_token_reviewer(FakeTokenReviewer::trusting())
+        .with_flow_reader(
+            kubeclaw_coordinator::config::parse_flow_reader_service_account(Some(
+                "kubeclaw-flow/reader",
+            ))
+            .unwrap(),
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(state);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (runner, pool) = (w.runner.clone(), w.pool.clone());
+    let reader = tokio::spawn(async move {
+        let give_up = Instant::now() + Duration::from_secs(20);
+        let job = loop {
+            if let Some((Some(job), _)) = runner.job_ids_for("http_get").first().copied() {
+                break job;
+            }
+            assert!(Instant::now() < give_up, "the Job never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let token = common::sa_token(common::sa_claims("kubeclaw-flow", "reader", 600));
+        let body = serde_json::json!({"source": "cni", "events": [
+            {"entry": "cni", "dest": "10.244.0.28:9003", "reason": "network_policy", "workload": job.to_string(), "at": chrono::Utc::now().to_rfc3339(), "count": 2}
+        ]});
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/egress-events"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "{}",
+            resp.text().await.unwrap()
+        );
+        let scope: String =
+            sqlx::query_scalar("SELECT scope FROM egress_event WHERE source = 'cni'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(scope, format!("job:{job}"));
+    });
+    let (id, _) = turn(&w).await;
+    reader.await.unwrap();
+    let (ok, denied, text) = finished(&w, &id);
+    assert!(!ok);
+    let d = denied.expect("tagged");
+    assert_eq!((d.count, d.items.len()), (2, 1));
+    assert_eq!(
+        (d.items[0].source.as_str(), d.items[0].reason.as_str()),
+        ("cni", "network_policy")
+    );
+    let seen = model_saw(&w);
+    assert!(
+        seen.lines()
+            .last()
+            .unwrap()
+            .contains("destination blocked by network policy"),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("10.244.0.28"),
+        "a destination never reaches the model: {seen}"
+    );
+    assert!(
+        text.contains("destination blocked by network policy"),
+        "{text}"
+    );
+}

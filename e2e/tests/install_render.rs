@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("502. **")),
-        "unexpected risk 502: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-501 in docs_governance.rs)"
+        !doc.lines().any(|l| l.starts_with("503. **")),
+        "unexpected risk 503: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-502 in docs_governance.rs)"
     );
 }
 
@@ -3724,4 +3724,330 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
         conf.contains("%2e") && conf.contains("return 404;"),
         "encoded and dot-segment paths are refused"
     );
+}
+
+// ---- v2 egress visibility E3: the opt-in Cilium flow reader (deploy/components/hubble-egress) ----
+//
+// The component patches the coordinator, so it renders over the production overlay from a layer ABOVE the one that sets `namespace:`
+// (its own objects live in `kubeclaw-flow-reader`, which a `namespace:` in the including layer would overwrite).
+
+fn flow_reader_layer(components: &[&str]) -> String {
+    let mut k = String::from("resources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    for c in components {
+        k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
+    }
+    k
+}
+
+fn try_render_layer(name: &str, text: &str) -> Result<String, String> {
+    let id = format!("render-{name}-{}", std::process::id());
+    let dir = repo_root().join("e2e/target").join(&id);
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    std::fs::write(dir.join("kustomization.yaml"), text).expect("write fixture");
+    let out = support::kubectl_cmd()
+        .args(["kustomize", &format!("e2e/target/{id}")])
+        .current_dir(repo_root())
+        .output()
+        .expect("spawn kubectl kustomize");
+    if out.status.success() {
+        Ok(String::from_utf8(out.stdout).expect("utf-8"))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+fn flow_reader_docs() -> Vec<Value> {
+    yaml_docs(
+        &try_render_layer("flow-reader", &flow_reader_layer(&["hubble-egress"]))
+            .expect("the component renders"),
+    )
+}
+
+#[test]
+fn the_flow_reader_component_renders_its_namespace_account_role_and_daemonset() {
+    let docs = flow_reader_docs();
+    let ns = find(&docs, "Namespace", "kubeclaw-flow-reader");
+    for (k, v) in [
+        ("pod-security.kubernetes.io/enforce", "privileged"),
+        ("pod-security.kubernetes.io/audit", "privileged"),
+        ("pod-security.kubernetes.io/warn", "privileged"),
+    ] {
+        assert_eq!(str_at(ns, &["metadata", "labels", k]), v);
+    }
+    let sa = find(&docs, "ServiceAccount", "kubeclaw-flow-reader");
+    assert_eq!(
+        str_at(sa, &["metadata", "namespace"]),
+        "kubeclaw-flow-reader"
+    );
+    // The Role: `get` on pods in the KubeClaw namespace and nothing else; no ClusterRole.
+    let role = find(&docs, "Role", "kubeclaw-flow-reader");
+    assert_eq!(str_at(role, &["metadata", "namespace"]), "kubeclaw");
+    let rules = role["rules"].as_sequence().expect("rules");
+    assert_eq!(rules.len(), 1, "{rules:?}");
+    assert_eq!(
+        rules[0]["resources"],
+        serde_yaml::from_str::<Value>("[pods]").unwrap()
+    );
+    assert_eq!(
+        rules[0]["verbs"],
+        serde_yaml::from_str::<Value>("[get]").unwrap()
+    );
+    let binding = find(&docs, "RoleBinding", "kubeclaw-flow-reader");
+    assert_eq!(str_at(binding, &["metadata", "namespace"]), "kubeclaw");
+    assert_eq!(
+        str_at(binding, &["subjects", "0", "name"]),
+        "kubeclaw-flow-reader"
+    );
+    assert_eq!(
+        str_at(binding, &["subjects", "0", "namespace"]),
+        "kubeclaw-flow-reader"
+    );
+    assert!(
+        !cluster_names(&docs)
+            .iter()
+            .any(|n| n.contains("flow-reader")),
+        "no cluster-scoped RBAC for the reader"
+    );
+}
+
+#[test]
+fn the_flow_reader_daemonset_is_hardened_and_mounts_only_the_hubble_socket() {
+    let docs = flow_reader_docs();
+    let ds = find(&docs, "DaemonSet", "kubeclaw-flow-reader");
+    assert_eq!(
+        str_at(ds, &["metadata", "namespace"]),
+        "kubeclaw-flow-reader"
+    );
+    let pod = &ds["spec"]["template"]["spec"];
+    assert_eq!(pod["hostNetwork"], false);
+    assert_eq!(pod["hostPID"], serde_yaml::Value::Null, "no hostPID");
+    assert_eq!(str_at(pod, &["serviceAccountName"]), "kubeclaw-flow-reader");
+    let c = &pod["containers"][0];
+    let sc = &c["securityContext"];
+    assert_eq!(sc["readOnlyRootFilesystem"], true);
+    assert_eq!(sc["allowPrivilegeEscalation"], false);
+    assert_eq!(sc["privileged"], serde_yaml::Value::Null);
+    assert_eq!(sc["runAsUser"], 0);
+    assert_eq!(
+        sc["capabilities"]["drop"],
+        serde_yaml::from_str::<Value>("[ALL]").unwrap()
+    );
+    assert_eq!(sc["capabilities"]["add"], serde_yaml::Value::Null);
+    assert_eq!(str_at(sc, &["seccompProfile", "type"]), "RuntimeDefault");
+    for r in ["requests", "limits"] {
+        assert!(
+            c["resources"][r]["cpu"].is_string() && c["resources"][r]["memory"].is_string(),
+            "{r}"
+        );
+    }
+    // Every node: an operator toleration, so the reader also runs on tainted (control-plane) nodes.
+    assert!(pod["tolerations"]
+        .as_sequence()
+        .is_some_and(|t| t.iter().any(|t| t["operator"] == "Exists")));
+    // Volumes: exactly ONE hostPath, the Hubble socket FILE (type Socket), read-only. The directory /var/run/cilium is never mounted:
+    // it also holds cilium.sock, the agent API, and a read-only mount does not stop connect() on a Unix socket.
+    let vols = pod["volumes"].as_sequence().expect("volumes");
+    let host: Vec<_> = vols.iter().filter(|v| !v["hostPath"].is_null()).collect();
+    assert_eq!(host.len(), 1);
+    assert_eq!(
+        str_at(host[0], &["hostPath", "path"]),
+        "/var/run/cilium/hubble.sock"
+    );
+    assert_eq!(str_at(host[0], &["hostPath", "type"]), "Socket");
+    assert!(
+        !vols
+            .iter()
+            .any(|v| v["hostPath"]["path"] == "/var/run/cilium"
+                || v["hostPath"]["type"] == "Directory"),
+        "no hostPath of the cilium directory"
+    );
+    let mounts = c["volumeMounts"].as_sequence().expect("mounts");
+    let m = mounts
+        .iter()
+        .find(|m| m["name"] == host[0]["name"])
+        .expect("hubble mount");
+    assert_eq!(m["readOnly"], true);
+    assert_eq!(str_at(m, &["mountPath"]), "/run/hubble/hubble.sock");
+    let tok = vols
+        .iter()
+        .find(|v| !v["projected"].is_null())
+        .expect("projected token volume");
+    let sat = &tok["projected"]["sources"][0]["serviceAccountToken"];
+    assert_eq!(str_at(sat, &["audience"]), "kubeclaw");
+    assert!(sat["expirationSeconds"].as_u64().is_some_and(|s| s >= 600));
+    // Config: the namespace it watches, the coordinator route, the node, the token path and the socket.
+    let env = |n: &str| {
+        let e = c["env"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == n)
+            .unwrap_or_else(|| panic!("no env {n}"));
+        e.clone()
+    };
+    assert_eq!(str_at(&env("KUBECLAW_NAMESPACE"), &["value"]), "kubeclaw");
+    assert_eq!(
+        str_at(&env("KUBECLAW_EGRESS_REPORT_URL"), &["value"]),
+        "http://coordinator.kubeclaw.svc:9003/v1/egress-events"
+    );
+    assert_eq!(
+        str_at(&env("NODE_NAME"), &["valueFrom", "fieldRef", "fieldPath"]),
+        "spec.nodeName"
+    );
+    assert_eq!(
+        str_at(&env("HUBBLE_SOCKET"), &["value"]),
+        "/run/hubble/hubble.sock"
+    );
+    let tp = str_at(&env("KUBECLAW_FLOW_READER_TOKEN_PATH"), &["value"]).to_string();
+    let tm = mounts
+        .iter()
+        .find(|m| m["name"] == tok["name"])
+        .expect("token mount");
+    assert!(tp.starts_with(str_at(tm, &["mountPath"])), "{tp}");
+    assert_eq!(tm["readOnly"], true);
+    // Annotation-based attribution (R1): the reader needs no pod label, so nothing else is rendered for it.
+}
+
+#[test]
+fn the_flow_reader_component_opens_coordinator_9003_to_its_namespace_and_names_its_account() {
+    let docs = flow_reader_docs();
+    let np = find(&docs, "NetworkPolicy", "coordinator-gateway-ingress");
+    let rules = np["spec"]["ingress"].as_sequence().expect("ingress");
+    let rule = rules
+        .iter()
+        .find(|r| {
+            r["from"].as_sequence().is_some_and(|f| {
+                f.iter().any(|p| {
+                    p["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                        == "kubeclaw-flow-reader"
+                })
+            })
+        })
+        .expect("a peer for the reader namespace");
+    let from = rule["from"].as_sequence().unwrap();
+    assert_eq!(
+        from.len(),
+        1,
+        "ONE peer carrying both selectors (two peers would be an OR)"
+    );
+    assert_eq!(
+        str_at(&from[0], &["podSelector", "matchLabels", "app"]),
+        "kubeclaw-flow-reader"
+    );
+    assert_eq!(
+        rule["ports"],
+        serde_yaml::from_str::<Value>("[{protocol: TCP, port: 9003}]").unwrap()
+    );
+    // The base's rules are untouched.
+    assert!(rules.len() >= 4);
+    let coord = find(&docs, "Deployment", "coordinator");
+    assert_eq!(
+        container_env(coord, "KUBECLAW_FLOW_READER_SERVICE_ACCOUNT"),
+        "kubeclaw-flow-reader/kubeclaw-flow-reader"
+    );
+    // Off by default.
+    let base = yaml_docs(&try_render_layer("flow-reader-off", &flow_reader_layer(&[])).unwrap());
+    assert!(base
+        .iter()
+        .all(|d| d["metadata"]["name"] != "kubeclaw-flow-reader"));
+    let coord_off = find(&base, "Deployment", "coordinator");
+    assert!(!serde_yaml::to_string(coord_off)
+        .unwrap()
+        .contains("FLOW_READER"));
+}
+
+#[test]
+fn the_flow_reader_component_follows_the_install_namespace() {
+    let dir = tenant_copy("flow-tenant", "tenant-a", "10.96.1.53", "10.96.1.54");
+    let k =
+        "resources:\n  - flow-tenant\ncomponents:\n  - ../../../deploy/components/hubble-egress\n";
+    std::fs::write(
+        repo_root()
+            .join("e2e/target")
+            .join(&dir.id)
+            .join("kustomization.yaml"),
+        k,
+    )
+    .unwrap();
+    let docs = yaml_docs(&kustomize(&dir.root_rel()));
+    assert_eq!(
+        str_at(
+            find(&docs, "Role", "kubeclaw-flow-reader"),
+            &["metadata", "namespace"]
+        ),
+        "tenant-a"
+    );
+    assert_eq!(
+        str_at(
+            find(&docs, "RoleBinding", "kubeclaw-flow-reader"),
+            &["metadata", "namespace"]
+        ),
+        "tenant-a"
+    );
+    let c = &find(&docs, "DaemonSet", "kubeclaw-flow-reader")["spec"]["template"]["spec"]
+        ["containers"][0];
+    let url = c["env"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "KUBECLAW_EGRESS_REPORT_URL")
+        .unwrap();
+    assert_eq!(
+        str_at(url, &["value"]),
+        "http://coordinator.tenant-a.svc:9003/v1/egress-events"
+    );
+}
+
+#[test]
+fn the_flow_reader_component_is_refused_with_single_namespace_in_either_order() {
+    for (name, order) in [
+        ("fr-sn-a", ["hubble-egress", "single-namespace"]),
+        ("fr-sn-b", ["single-namespace", "hubble-egress"]),
+    ] {
+        let err = try_render_layer(name, &flow_reader_layer(&order)).expect_err("must not render");
+        // hubble-egress last: its `test` on the rule single-namespace removed fails. single-namespace last: its Namespace-sourced
+        // replacement meets two Namespaces. Either way the build fails.
+        assert!(
+            err.contains("capability-namespace") || err.contains("multiple matches"),
+            "{order:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn admin_bootstrap_refuses_a_render_with_the_flow_reader_namespace() {
+    // Runs the real script with a stub `kubectl` on PATH: `create --dry-run` yields the List the real one would for a render holding
+    // the reader's Namespace; `apply` and `label` would fail the test.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("stub-kubectl-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = dir.join(["kube", "ctl"].concat());
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\ncase \"$1\" in\n  create) echo '{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"kubeclaw-flow-reader\"}}]}';;\n  apply|label) echo \"UNEXPECTED $*\" >&2; exit 9;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = std::process::Command::new("bash")
+        .arg(repo_root().join("deploy/reference/admin-bootstrap.sh"))
+        .arg(repo_root().join("deploy/overlays/production"))
+        .env("PATH", path)
+        .output()
+        .expect("run admin-bootstrap.sh");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must refuse: {err}");
+    assert!(
+        err.contains("hubble-egress") && err.contains("least-privilege"),
+        "{err}"
+    );
+    assert!(!err.contains("UNEXPECTED"), "nothing was applied: {err}");
 }

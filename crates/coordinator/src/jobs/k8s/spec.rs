@@ -37,6 +37,9 @@ pub struct BackgroundSpec {
     pub deadline_seconds: u64,
 }
 
+/// The pod-template annotation carrying the egress job id (E3 R1; the flow reader reads it from the pod object).
+pub const JOB_ID_ANNOTATION: &str = "kubeclaw.io/job-id";
+
 /// The init containers' fixed resources (requests == limits, so the pod's QoS class never changes).
 const WORKSPACE_INIT_CPU: &str = "200m";
 const WORKSPACE_INIT_MEMORY: &str = "128Mi";
@@ -492,7 +495,18 @@ fn build_job_json(
         apply_foreground_lifecycle(&mut job_json);
     }
 
-    Ok(job_json)
+    Ok(with_job_id_annotation(job_json, bg, inv))
+}
+
+/// E3 (R1): the id the egress registry knows this Job by, as a pod-template ANNOTATION (a label would give every Job its own Cilium
+/// security identity); the flow reader attributes a Hubble drop to a Job through it. A background Job's workload is its task id; with
+/// neither (a call that never registered) the annotation is omitted and the drop is unattributed.
+fn with_job_id_annotation(mut job_json: serde_json::Value, bg: Option<&BackgroundSpec>, inv: &ToolInvocation) -> serde_json::Value {
+    let id = bg.map(|b| b.task_id.clone()).or_else(|| inv.job_id.map(|j| j.to_string()));
+    if let Some(id) = id {
+        job_json["spec"]["template"]["metadata"]["annotations"] = serde_json::json!({ (JOB_ID_ANNOTATION): id });
+    }
+    job_json
 }
 
 /// C1: a foreground Job is labelled so and reaped by the TTL-after-finished controller (the coordinator's own delete is
@@ -2178,6 +2192,31 @@ mod spec_tests {
         );
     }
 
+    /// E3 R1: a tool Job carries its egress job id as an annotation (the task id for a background Job), never a label.
+    #[test]
+    fn a_tool_job_pod_carries_the_job_id_annotation_foreground_and_background() {
+        let id = uuid::Uuid::from_u128(0xabc);
+        let mut inv = invocation();
+        inv.job_id = Some(id);
+        let build = |inv: &ToolInvocation, bg: Option<&BackgroundSpec>| {
+            as_json(
+                &build_job_spec_with(
+                    "kubeclaw", "job-1", &tool(), inv, "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, bg,
+                    crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+                )
+                .unwrap(),
+            )
+        };
+        let v = build(&inv, None);
+        assert_eq!(v["spec"]["template"]["metadata"]["annotations"]["kubeclaw.io/job-id"], id.to_string());
+        assert!(v["spec"]["template"]["metadata"]["labels"].get("kubeclaw.io/job-id").is_none());
+        let v = build(&invocation(), None);
+        assert!(v["spec"]["template"]["metadata"].get("annotations").is_none(), "no id, no annotation");
+        let bg = BackgroundSpec { task_id: id.to_string(), deadline_seconds: 100 };
+        let v = build(&invocation(), Some(&bg));
+        assert_eq!(v["spec"]["template"]["metadata"]["annotations"]["kubeclaw.io/job-id"], id.to_string());
+    }
+
     /// C1: a foreground Job is reaped by the TTL-after-finished controller and labelled so; background keeps its own.
     #[test]
     fn foreground_job_has_ttl_and_source_label() {
@@ -3118,6 +3157,31 @@ pub(super) mod sandbox_tests {
     }
     fn labels(v: &Value) -> &Value {
         &v["spec"]["template"]["metadata"]["labels"]
+    }
+
+    #[test]
+    fn tool_and_sandbox_pod_templates_carry_the_job_id_annotation_and_no_job_id_label() {
+        let id = uuid::Uuid::from_u128(0xabc);
+        let mut with_id = inv();
+        with_id.job_id = Some(id);
+        let build = |t: &ToolManifestRow, i: &ToolInvocation| {
+            let j = build_job_spec_with(
+                "ns", "job-1", t, i, "tok", &BTreeMap::new(), "10.96.0.53", "img", WorkspaceSizing::None, false, false, None,
+                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+            )
+            .unwrap();
+            serde_json::to_value(j).unwrap()
+        };
+        let annotation = |v: &Value| v["spec"]["template"]["metadata"]["annotations"]["kubeclaw.io/job-id"].clone();
+        for n in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let v = build(&sandbox_row(n, None), &with_id);
+            assert_eq!(annotation(&v), json!(id.to_string()), "{n:?}");
+            assert!(labels(&v).get("kubeclaw.io/job-id").is_none(), "no job-id label: {}", labels(&v));
+            assert!(v["metadata"].get("annotations").is_none());
+        }
+        // Without an id (a call that never registered) the annotation is omitted.
+        let v = build(&sandbox_row(SandboxNetwork::Broker, None), &inv());
+        assert!(v["spec"]["template"]["metadata"].get("annotations").is_none());
     }
 
     #[test]

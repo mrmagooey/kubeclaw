@@ -69,7 +69,7 @@ pub fn append_note(text: &mut String, found: &DeniedSummary) {
 }
 
 /// The closed reason set and the fixed phrase of each (V9). `other` is the fold's reason and the reading of anything unknown.
-const PHRASES: [(&str, &str); 12] = [
+const PHRASES: [(&str, &str); 13] = [
     ("not_admitted", "destination not permitted for this tool"),
     ("invalid_token", "credential token rejected"),
     ("no_credential", "no credential available"),
@@ -81,6 +81,7 @@ const PHRASES: [(&str, &str); 12] = [
     ("upstream_error", "upstream error"),
     ("tls_failed", "TLS failure"),
     ("not_ipv4", "address family not supported"),
+    ("network_policy", "destination blocked by network policy"),
     (OTHER, "other refusals"),
 ];
 
@@ -212,6 +213,17 @@ mod tests {
             assert_ne!(entry(r.as_str()).1, "other refusals", "{}", r.as_str());
             assert_eq!(entry(r.as_str()).0, r.as_str());
         }
+    }
+
+    #[test]
+    fn network_policy_reason_has_its_phrase() {
+        let s = summary(vec![item("10.1.2.3:443", "network_policy")]);
+        assert_eq!(reasons(&s), ["network_policy"]);
+        assert_eq!(
+            note(&s),
+            "[network: outbound connections were refused (destination blocked by network policy)]"
+        );
+        assert_eq!(entry("other").0, "other", "the fallback row stays last");
     }
 
     async fn job_with_pool() -> (PgPool, kubeclaw_test_support::Guard, Uuid, Uuid) {

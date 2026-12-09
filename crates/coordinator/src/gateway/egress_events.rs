@@ -4,6 +4,12 @@
 //! Authentication is an `egress-report` token (type `egress-report`, audience `coordinator`) in `Authorization: Bearer`; no other token
 //! type verifies, and a delegation, broker, tool or identity token is a 401. Only the broker mints one.
 //!
+//! **Two callers (E3).** The body's top-level `source` is `broker` (the default when absent) or `cni`, and it must match the caller: an
+//! `egress-report` token posts `broker` only, and the Hubble flow reader, a ServiceAccount token TokenReview resolves to
+//! `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (`system:serviceaccount:<ns>:<sa>`, audience `kubeclaw`, through `exchange::review_service_account`),
+//! posts `cni` only. A mismatch is 403, as is any other ServiceAccount (it costs no TokenReview), and every ServiceAccount token when the
+//! variable is unset (CNI posting is off). `network_policy` is a reason of `cni` events alone, and `cni` events carry no other reason.
+//!
 //! **No passthrough.** A workload reaches the coordinator's gateway listener only through the broker's `kubeclaw-gateway` passthrough
 //! route (the NetworkPolicy admits the broker alone on 9003), and the passthrough strips the caller's `Authorization` header and
 //! forwards everything else, so a workload's request can never carry a bearer token here. As defence in depth the route also refuses
@@ -13,9 +19,9 @@
 //! Status codes (the broker drops a batch on a 4xx other than 408 and 429, and retries on 5xx, 408 and 429):
 //! - 200: the batch was accepted (`accepted` counts the events stored; `dropped` those of an erased user). Events that failed validation were skipped and counted, events over a rate limit were dropped and
 //!   counted, so one bad event never loses the batch.
-//! - 400: the request is malformed (not JSON, a repeated top-level key, no `events` array, more than 100 events, or a non-empty batch
+//! - 400: the request is malformed (not JSON, an unknown `source`, a repeated top-level key, no `events` array, more than 100 events, or a non-empty batch
 //!   in which no event is valid).
-//! - 401: no token, or a token that is not a valid `egress-report` token. 403: workload credential headers (see above).
+//! - 401: no token, or a token that is neither a valid `egress-report` token nor the flow reader's. 403: workload credential headers (see above), a `source` that is not the caller's, another ServiceAccount.
 //! - 413 / 408: body over 64 KiB / a stalled body. 429 with `Retry-After: 1`: the `egress` pool or its per-caller cap is full.
 //! - 500: the database failed (the broker retries).
 
@@ -42,8 +48,9 @@ pub const BODY_CAP_BYTES: usize = 64 * 1024;
 pub const MAX_EVENTS: usize = 100;
 pub const MAX_DEST_BYTES: usize = 255;
 pub const MAX_FIELD_BYTES: usize = 128;
-/// The per-caller key of the `egress` pool: every report comes from the broker.
+/// The per-caller key of the `egress` pool for the broker's reports, and for the flow reader's.
 const VIA: &str = "egress-report";
+const VIA_CNI: &str = "flow-reader";
 /// Headers a workload's own credentials travel in; a request carrying one came through the passthrough.
 const WORKLOAD_CREDENTIAL_HEADERS: [&str; 3] =
     ["x-api-key", "x-kubeclaw-delegation", "x-kubeclaw-token"];
@@ -62,6 +69,36 @@ const MAX_FUTURE_SKEW: i64 = 300;
 /// A count above this is clamped (the broker folds one flush's identical attempts, so a real count is small).
 const MAX_COUNT: u64 = 1_000_000;
 
+/// Who reported an event (`source` in the body, and the column): the broker, or the Hubble flow reader (`cni`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Source {
+    Broker,
+    Cni,
+}
+
+impl Source {
+    fn as_str(self) -> &'static str {
+        match self {
+            Source::Broker => "broker",
+            Source::Cni => "cni",
+        }
+    }
+
+    /// Absent is `broker`, so the broker's reporter needs no change.
+    fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            None | Some("broker") => Some(Source::Broker),
+            Some("cni") => Some(Source::Cni),
+            Some(_) => None,
+        }
+    }
+
+    /// The reason set of each source: the broker reports every reason but `network_policy`; the flow reader only that one.
+    fn takes(self, reason: EgressReason) -> bool {
+        (reason == EgressReason::NetworkPolicy) == (self == Source::Cni)
+    }
+}
+
 struct Bucket {
     tokens: f64,
     last: Instant,
@@ -75,7 +112,8 @@ pub struct EgressLimits {
     base_utc: DateTime<Utc>,
     base_instant: Instant,
     principals: Mutex<HashMap<String, Bucket>>,
-    source: Mutex<Bucket>,
+    /// Events with no principal, one bucket per source (a CNI flood must not spend the broker's allowance).
+    source: [Mutex<Bucket>; 2],
 }
 
 impl EgressLimits {
@@ -86,9 +124,11 @@ impl EgressLimits {
             base_utc: Utc::now(),
             base_instant: now,
             principals: Mutex::default(),
-            source: Mutex::new(Bucket {
-                tokens: SOURCE_BURST,
-                last: now,
+            source: [(); 2].map(|()| {
+                Mutex::new(Bucket {
+                    tokens: SOURCE_BURST,
+                    last: now,
+                })
             }),
         }
     }
@@ -111,14 +151,16 @@ impl EgressLimits {
         }
     }
 
-    /// Takes `n` events from the bucket of `principal` (`None`: the source bucket). An event is charged at most one burst, so an event
+    /// Takes `n` events from the bucket of `principal` (`None`: the bucket of `source`). An event is charged at most one burst, so an event
     /// whose folded count is larger than the burst still passes once on a full bucket.
-    fn allow(&self, principal: Option<&str>, n: u64) -> bool {
+    fn allow(&self, source: Source, principal: Option<&str>, n: u64) -> bool {
         let now = (self.clock)();
         let n = n as f64;
         let Some(p) = principal else {
             return Self::take(
-                &mut self.source.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut self.source[source as usize]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
                 now,
                 SOURCE_RATE,
                 SOURCE_BURST,
@@ -154,6 +196,9 @@ impl EgressLimits {
 
 #[derive(Deserialize)]
 struct Batch {
+    /// `broker` (the default) or `cni`; must match the caller's identity.
+    #[serde(default)]
+    source: Option<String>,
     events: Vec<serde_json::Value>,
 }
 
@@ -225,7 +270,11 @@ pub fn valid_dest(dest: &str) -> bool {
 }
 
 /// Why an event was skipped. Never echoed to the caller beyond a count.
-fn validate(v: serde_json::Value, now: DateTime<Utc>) -> Result<NewEvent, &'static str> {
+fn validate(
+    v: serde_json::Value,
+    now: DateTime<Utc>,
+    source: Source,
+) -> Result<NewEvent, &'static str> {
     let raw: RawEvent = serde_json::from_value(v).map_err(|_| "shape")?;
     let entry = strip_format(&raw.entry);
     if !clean_field(&entry, MAX_FIELD_BYTES) {
@@ -234,7 +283,10 @@ fn validate(v: serde_json::Value, now: DateTime<Utc>) -> Result<NewEvent, &'stat
     if !valid_dest(&raw.dest) {
         return Err("dest");
     }
-    let Some(reason) = EgressReason::ALL.iter().find(|r| r.as_str() == raw.reason) else {
+    let Some(reason) = EgressReason::ALL
+        .iter()
+        .find(|r| r.as_str() == raw.reason && source.takes(**r))
+    else {
         return Err("reason");
     };
     let at = DateTime::parse_from_rfc3339(&raw.at)
@@ -251,8 +303,13 @@ fn validate(v: serde_json::Value, now: DateTime<Utc>) -> Result<NewEvent, &'stat
     let workload = workload.map(|w| uuid::Uuid::parse_str(&w).map_or(w, |u| u.to_string()));
     let principal_raw = optional(raw.principal).map_err(|()| "principal")?;
     let turn = optional(raw.turn).map_err(|()| "turn")?;
+    // A flow reader names a Job at most; who it belongs to is whatever the Job's registration says, never the reader's claim.
+    let (principal_raw, turn) = match source {
+        Source::Broker => (principal_raw, turn),
+        Source::Cni => (None, None),
+    };
     Ok(NewEvent {
-        source: "broker",
+        source: source.as_str(),
         entry,
         // Host names are case-insensitive: one row per destination, not per spelling.
         dest: raw.dest.to_ascii_lowercase(),
@@ -303,6 +360,37 @@ pub(crate) async fn handler(
     }
 }
 
+/// Who the bearer is: the broker (an `egress-report` token), or the flow reader (a ServiceAccount token that TokenReview resolves to
+/// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT`). Without that variable CNI posting is off: a ServiceAccount-shaped token is `403`, anything
+/// else `401`. With it, any other identity is `403` (no review is spent on it) and a token the apiserver refuses is `401`.
+async fn authenticate(state: &Arc<GatewayState>, token: &str) -> Result<Source, Reason> {
+    let broker = state.keyring.verifying_only().verify_egress_report(token);
+    let Err(e) = broker else {
+        return Ok(Source::Broker);
+    };
+    match &state.flow_reader {
+        Some(expected) => {
+            match super::exchange::review_service_account(state, token, expected).await {
+                Ok(()) => Ok(Source::Cni),
+                Err(reason @ Reason::BadToken) => {
+                    // Neither an egress-report token nor a reviewable reader token. The token itself is never logged.
+                    tracing::warn!(error = ?e, "egress events refused a bearer: not an egress-report token and not a reviewable flow reader token");
+                    Err(reason)
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+        None if super::exchange::service_account_claim(token).is_some() => {
+            tracing::debug!("egress events refused a service account token: KUBECLAW_FLOW_READER_SERVICE_ACCOUNT is not set");
+            Err(Reason::NotPermitted)
+        }
+        None => {
+            tracing::warn!(error = ?e, "egress events refused an egress-report token");
+            Err(Reason::BadToken)
+        }
+    }
+}
+
 /// Everything after the credentials: the pool permit is held for the rest of the request.
 async fn run(
     state: &Arc<GatewayState>,
@@ -318,15 +406,15 @@ async fn run(
         return Err(Reason::NotPermitted);
     }
     let token = bearer(&headers)?;
-    state
-        .keyring
-        .verifying_only()
-        .verify_egress_report(token)
-        .map_err(|e| {
-            tracing::warn!(error = ?e, "egress events refused an egress-report token");
-            Reason::BadToken
-        })?;
-    let _route = state.promote(pre_auth, Pool::Egress, VIA)?;
+    let caller = authenticate(state, token).await?;
+    let _route = state.promote(
+        pre_auth,
+        Pool::Egress,
+        match caller {
+            Source::Broker => VIA,
+            Source::Cni => VIA_CNI,
+        },
+    )?;
     let bytes = read_capped_body_with(state, &headers, body, BODY_CAP_BYTES).await?;
     const MALFORMED: Reason = Reason::InvalidRequest(
         "invalid_request_error: the body must be {\"events\": [...]} with at most 100 events",
@@ -340,12 +428,21 @@ async fn run(
     if batch.events.len() > MAX_EVENTS {
         return Err(MALFORMED);
     }
+    let source = Source::parse(batch.source.as_deref()).ok_or(MALFORMED)?;
+    if source != caller {
+        tracing::warn!(
+            caller = caller.as_str(),
+            source = source.as_str(),
+            "egress events refused: the source does not match the caller's identity"
+        );
+        return Err(Reason::NotPermitted);
+    }
     let sent = batch.events.len();
     let now = state.egress_limits.now_utc();
     let mut valid = Vec::with_capacity(sent);
     let mut invalid = 0usize;
     for v in batch.events {
-        match validate(v, now) {
+        match validate(v, now, source) {
             Ok(e) => valid.push(e),
             Err(why) => {
                 invalid += 1;
@@ -362,13 +459,16 @@ async fn run(
     let (mut limited, mut kept) = (0u64, Vec::with_capacity(valid.len()));
     for e in valid {
         let key = e.principal.map(|p| p.to_string());
-        if state.egress_limits.allow(key.as_deref(), e.count as u64) {
+        if state
+            .egress_limits
+            .allow(source, key.as_deref(), e.count as u64)
+        {
             kept.push(e);
         } else {
             limited += e.count as u64;
         }
     }
-    EgressCounts::rate_limited("broker", limited);
+    EgressCounts::rate_limited(source.as_str(), limited);
     EgressCounts::invalid(invalid as u64);
     let stored = if kept.is_empty() {
         egress::Ingested::default()
@@ -428,23 +528,40 @@ mod tests {
     }
 
     #[test]
+    fn each_source_takes_only_its_own_reasons() {
+        for r in EgressReason::ALL {
+            let cni = r == EgressReason::NetworkPolicy;
+            assert_eq!(Source::Cni.takes(r), cni, "{r:?}");
+            assert_eq!(Source::Broker.takes(r), !cni, "{r:?}");
+        }
+        assert_eq!(Source::parse(None), Some(Source::Broker));
+        assert_eq!(Source::parse(Some("cni")), Some(Source::Cni));
+        assert_eq!(Source::parse(Some("CNI")), None);
+        assert_eq!(Source::parse(Some("")), None);
+    }
+
+    #[test]
     fn the_buckets_refill_and_a_principal_cannot_spend_anothers() {
         let clock = super::super::exchange::ManualClock::default();
         let l = EgressLimits::new(clock.clock());
-        assert!(l.allow(Some("a"), 500));
-        assert!(!l.allow(Some("a"), 1), "burst spent");
+        assert!(l.allow(Source::Broker, Some("a"), 500));
+        assert!(!l.allow(Source::Broker, Some("a"), 1), "burst spent");
         assert!(
-            l.allow(Some("b"), 1),
+            l.allow(Source::Broker, Some("b"), 1),
             "another principal has its own bucket"
         );
         clock.advance(Duration::from_secs(1));
         assert!(
-            l.allow(Some("a"), 100) && !l.allow(Some("a"), 1),
+            l.allow(Source::Broker, Some("a"), 100) && !l.allow(Source::Broker, Some("a"), 1),
             "100 per second refill"
         );
         assert!(
-            l.allow(None, 1000) && !l.allow(None, 1),
+            l.allow(Source::Broker, None, 1000) && !l.allow(Source::Broker, None, 1),
             "the source bucket is separate"
+        );
+        assert!(
+            l.allow(Source::Cni, None, 1000) && !l.allow(Source::Cni, None, 1),
+            "and so is each source's"
         );
     }
 }

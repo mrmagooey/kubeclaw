@@ -627,6 +627,75 @@ impl ExchangeState {
     }
 }
 
+// ---------- a ServiceAccount identity for another route (E3: the Hubble flow reader) ----------
+
+/// The claim of a ServiceAccount token that carries the workload audience, unverified (`precheck`, with the real clock). `None` for
+/// anything that is not one.
+pub(crate) fn service_account_claim(token: &str) -> Option<Claimed> {
+    precheck(token, unix_secs(SystemTime::now())).ok()
+}
+
+/// Verifies that `token` is a valid, pod-bound, `kubeclaw`-audience ServiceAccount token of the user `expected`
+/// (`system:serviceaccount:<ns>:<sa>`), through the same TokenReview seam, positive-review cache and global review bucket as the
+/// workload exchange. An identity other than `expected` is `NotPermitted` and costs no TokenReview; a token the apiserver does not
+/// vouch for is `BadToken`; no answer is `TokenReviewUnavailable` (503, retried). Nothing is written to the exchange audit.
+pub(crate) async fn review_service_account(
+    state: &GatewayState,
+    token: &str,
+    expected: &str,
+) -> Result<(), Reason> {
+    let ex = &state.exchange;
+    let now = unix_secs(SystemTime::now());
+    let claim = precheck(token, now).map_err(|_| Reason::BadToken)?;
+    if claim.subject != expected {
+        return Err(Reason::NotPermitted);
+    }
+    let hash = token_key(token);
+    if ex.cache.get(&hash, now).as_deref() == Some(expected) {
+        return Ok(());
+    }
+    let Some(reviewer) = ex.reviewer.clone() else {
+        return Err(Reason::TokenReviewUnavailable);
+    };
+    let t = (ex.clock)();
+    let taken = ex
+        .global
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .try_take(t);
+    if let Err(wait) = taken {
+        return Err(Reason::ExchangeRateLimited {
+            retry_after_secs: retry_after_secs(wait),
+        });
+    }
+    let outcome = match tokio::time::timeout(ex.review_timeout, reviewer.review(token)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %scrub(&format!("{e:#}"), token), "TokenReview failed");
+            return Err(Reason::TokenReviewUnavailable);
+        }
+        Err(_elapsed) => {
+            tracing::warn!("TokenReview timed out");
+            return Err(Reason::TokenReviewUnavailable);
+        }
+    };
+    if let Err(failure) = validate_review(&outcome, &claim) {
+        tracing::warn!(reason = failure.reason(), "service account token refused");
+        return Err(Reason::BadToken);
+    }
+    // `validate_review` pinned the reviewed username to the claimed subject; the exact comparison is the gate.
+    if outcome.username.as_deref() != Some(expected) {
+        return Err(Reason::BadToken);
+    }
+    ex.cache.insert(
+        hash,
+        expected.to_string(),
+        review_cache_exp(claim.exp, now),
+        now,
+    );
+    Ok(())
+}
+
 // ---------- the route (spec §7.1-7.3) ----------
 
 const BODY_MESSAGE: &str =

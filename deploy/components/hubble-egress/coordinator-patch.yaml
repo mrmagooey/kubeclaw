@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+        - name: coordinator
+          env:
+            # <namespace>/<serviceaccount>: the ONLY identity that may post `source: cni` events (a TokenReview with audience `kubeclaw`).
+            - name: KUBECLAW_FLOW_READER_SERVICE_ACCOUNT
+              value: kubeclaw-flow-reader/kubeclaw-flow-reader

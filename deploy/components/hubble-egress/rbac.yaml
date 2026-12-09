@@ -1,0 +1,23 @@
+# The reader looks a flow's source pod up by name (`get`, never list or watch) to read its `kubeclaw.io/job-id` annotation. The Role and
+# RoleBinding live in the KubeClaw namespace (a kustomize replacement sets it); there is no ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-flow-reader
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-flow-reader
+subjects:
+  - kind: ServiceAccount
+    name: kubeclaw-flow-reader
+    namespace: kubeclaw-flow-reader
+roleRef:
+  kind: Role
+  name: kubeclaw-flow-reader
+  apiGroup: rbac.authorization.k8s.io

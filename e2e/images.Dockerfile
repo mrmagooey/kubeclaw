@@ -47,12 +47,12 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
       -p capability-echo -p capability-summarise -p capability-external \
       -p capability-auth-proxy \
       -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p echo-args -p fake-llm \
-      -p kubeclaw-store \
+      -p kubeclaw-store -p kubeclaw-flow-reader \
       -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability \
  && cargo-fresh.sh commit \
  && case "${KUBECLAW_E2E_CARGO_PROFILE}" in dev) PROFILE_DIR=debug ;; *) PROFILE_DIR="${KUBECLAW_E2E_CARGO_PROFILE}" ;; esac \
  && mkdir /out \
- && for b in kubeclaw-broker kubeclaw-coordinator kubeclaw-exec kubeclaw-admin kubeclaw-store capability-echo capability-summarise capability-external \
+ && for b in kubeclaw-broker kubeclaw-coordinator kubeclaw-exec kubeclaw-admin kubeclaw-store kubeclaw-flow-reader capability-echo capability-summarise capability-external \
              capability-auth-proxy fake-upstream-mcp \
              tool-http-get tool-http-request tool-workspace-read tool-slow echo-args fake-llm \
              kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
@@ -93,6 +93,12 @@ COPY --from=builder-musl /out/kubeclaw-coordinator /usr/local/bin/kubeclaw-coord
 COPY --from=builder-musl /out/kubeclaw-exec /usr/local/bin/kubeclaw-exec
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/kubeclaw-coordinator"]
+
+# Root on purpose: the Hubble socket is `srw-rw---- root root` (deploy/components/hubble-egress hardens the pod around it).
+FROM gcr.io/distroless/static-debian12 AS kubeclaw-flow-reader
+COPY --from=builder-musl /out/kubeclaw-flow-reader /usr/local/bin/kubeclaw-flow-reader
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/kubeclaw-flow-reader"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS capability-echo
 COPY --from=builder-musl /out/capability-echo /usr/local/bin/capability-echo

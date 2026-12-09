@@ -513,6 +513,9 @@ pub struct GatewayState {
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
+    /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3) as the TokenReview username `system:serviceaccount:<ns>:<sa>`: the one identity that may
+    /// post `source: cni` to `/v1/egress-events`. `None`: CNI posting is off.
+    pub(crate) flow_reader: Option<String>,
 }
 
 impl GatewayState {
@@ -637,12 +640,19 @@ impl GatewayState {
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
             service_guards,
+            flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
         })
     }
 
     /// Test and startup override of the service-guard switch (production reads `KUBECLAW_GATEWAY_SERVICE_GUARDS` in `try_new`).
     pub fn with_service_guards(mut self, on: bool) -> Self {
         self.service_guards = on;
+        self
+    }
+
+    /// E3: the flow reader's TokenReview username (production reads `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` in `try_new`); `None` leaves CNI posting off.
+    pub fn with_flow_reader(mut self, username: Option<String>) -> Self {
+        self.flow_reader = username;
         self
     }
 

@@ -51,11 +51,14 @@ pub enum Reason {
     UpstreamError,
     TlsFailed,
     NotIpv4,
+    /// E3: a CNI (Cilium/Hubble) policy drop. Only the flow reader reports it, as `source: cni`; the broker never constructs it, and the
+    /// coordinator accepts it from no other source.
+    NetworkPolicy,
 }
 
 impl Reason {
     /// Every value, for the tests.
-    pub const ALL: [Reason; 11] = [
+    pub const ALL: [Reason; 12] = [
         Reason::NotAdmitted,
         Reason::InvalidToken,
         Reason::NoCredential,
@@ -67,6 +70,7 @@ impl Reason {
         Reason::UpstreamError,
         Reason::TlsFailed,
         Reason::NotIpv4,
+        Reason::NetworkPolicy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -82,6 +86,7 @@ impl Reason {
             Reason::UpstreamError => "upstream_error",
             Reason::TlsFailed => "tls_failed",
             Reason::NotIpv4 => "not_ipv4",
+            Reason::NetworkPolicy => "network_policy",
         }
     }
 }
@@ -1296,17 +1301,50 @@ mod tests {
                 "dial_failed",
                 "upstream_error",
                 "tls_failed",
-                "not_ipv4"
+                "not_ipv4",
+                "network_policy"
             ]
         );
         let covered: std::collections::HashSet<Reason> = table.iter().map(|(_, r)| *r).collect();
         for r in Reason::ALL {
             // `redirect_refused` is reserved: the broker returns a 3xx to the caller unfollowed and has no refusing site.
+            // `network_policy` is the CNI reader's alone (see `the_broker_never_constructs_network_policy`).
             assert!(
-                covered.contains(&r) || r == Reason::RedirectRefused,
+                covered.contains(&r) || r == Reason::RedirectRefused || r == Reason::NetworkPolicy,
                 "{r:?} has no site"
             );
         }
+    }
+
+    /// E3: `network_policy` belongs to the CNI flow reader. No broker source file names the variant in production code outside the enum's own two arms (`ALL` and `as_str`).
+    #[test]
+    fn the_broker_never_constructs_network_policy() {
+        let needle = format!("{}::{}", "Reason", "NetworkPolicy");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            // Production code only: everything before the file's test module.
+            let text = std::fs::read_to_string(&path).unwrap();
+            let n = text
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap()
+                .matches(&needle)
+                .count();
+            let allowed = if path.ends_with("egress_report.rs") {
+                2
+            } else {
+                0
+            };
+            assert_eq!(n, allowed, "{} names {needle}", path.display());
+            seen += 1;
+        }
+        assert!(seen > 5, "the scan found the broker sources");
+        assert_eq!(Reason::NetworkPolicy.as_str(), "network_policy");
     }
 
     /// The wire contract Task 2's route receives: bearer token, JSON body, shape of an event.

@@ -935,6 +935,25 @@ impl AdminOidcConfig {
     }
 }
 
+/// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3): the ServiceAccount of the Hubble flow reader, `<namespace>/<serviceaccount>` with
+/// DNS-1123 parts. Unset or empty: `None`, and `POST /v1/egress-events` refuses `source: cni`. The value returned is the exact
+/// TokenReview username (`system:serviceaccount:<ns>:<sa>`) the reader's token must resolve to. Invalid is a startup error.
+pub fn parse_flow_reader_service_account(raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    const NAME: &str = "KUBECLAW_FLOW_READER_SERVICE_ACCOUNT";
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.split_once('/') {
+        Some((ns, sa))
+            if kubeclaw_store::registry::valid_workload_namespace(ns)
+                && kubeclaw_store::registry::valid_workload_service_account(sa) =>
+        {
+            Ok(Some(format!("system:serviceaccount:{ns}:{sa}")))
+        }
+        _ => anyhow::bail!("{NAME} must be <namespace>/<serviceaccount> (DNS-1123 names), got {raw:?}"),
+    }
+}
+
 /// Default for `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h).
 pub const DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS: u64 = 86_400;
 
@@ -1533,6 +1552,18 @@ pub(crate) use tests::{clear_all, ENV_LOCK};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flow_reader_service_account_is_namespace_slash_name() {
+        let ok = |v: &str| parse_flow_reader_service_account(Some(v)).unwrap();
+        assert_eq!(ok("kubeclaw-flow/reader"), Some("system:serviceaccount:kubeclaw-flow:reader".into()));
+        assert_eq!(ok(" kc/a.b-c "), Some("system:serviceaccount:kc:a.b-c".into()));
+        assert_eq!(parse_flow_reader_service_account(None).unwrap(), None);
+        assert_eq!(ok(""), None);
+        for bad in ["reader", "/reader", "ns/", "ns/sa/extra", "NS/sa", "ns/Sa", "ns:sa", "a.b/sa", "ns/-sa", "system:serviceaccount:ns:sa"] {
+            assert!(parse_flow_reader_service_account(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     /// Env vars are process-global, so every test in this module clears
     /// the full surface first and clears it again on the way out -- the
