@@ -27,6 +27,8 @@ pub const SOURCE: &str = "cni";
 pub const REASON: &str = "network_policy";
 pub const FIRST_BACKOFF: Duration = Duration::from_millis(200);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A batch that keeps failing is logged on its first failure and then every this many attempts.
+const RETRY_LOG_EVERY: u32 = 10;
 
 /// One event as posted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -54,8 +56,16 @@ impl Event {
 }
 
 /// RFC 3339 UTC, whole seconds (the broker's format).
+/// A time outside chrono's range (or before the epoch) is reported as now: it never panics.
 pub fn rfc3339(t: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
+    let dt = secs
+        .and_then(|s| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0))
+        .unwrap_or_else(chrono::Utc::now);
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// The request body for `events`.
@@ -175,6 +185,13 @@ pub async fn run(
                     break;
                 }
                 Outcome::Retry => {
+                    if attempt.is_multiple_of(RETRY_LOG_EVERY) {
+                        eprintln!(
+                            "kubeclaw-flow-reader: delivering {} event(s) failed (attempt {}); retrying with backoff",
+                            batch.len(),
+                            attempt + 1
+                        );
+                    }
                     let wait = backoff(attempt, rand::random::<f64>());
                     attempt = attempt.saturating_add(1);
                     tokio::select! { () = &mut stop => return, () = tokio::time::sleep(wait) => {} }
@@ -245,6 +262,13 @@ mod tests {
         }
         // A count of zero is never sent.
         assert_eq!(ev("1.1.1.1:1", None, 0).count, 1);
+    }
+
+    #[test]
+    fn rfc3339_never_panics_on_out_of_range_times() {
+        let far = std::time::UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+        assert!(rfc3339(far).ends_with('Z'));
+        assert!(rfc3339(std::time::UNIX_EPOCH - Duration::from_secs(5)).ends_with('Z'));
     }
 
     #[test]

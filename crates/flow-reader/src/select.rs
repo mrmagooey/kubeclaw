@@ -61,11 +61,17 @@ fn dest_port(flow: &Flow) -> Option<u16> {
     u16::try_from(port).ok().filter(|p| *p != 0)
 }
 
+/// Latest instant accepted from a flow (year 9999); anything beyond it, or before the epoch, is a malformed time.
+const MAX_FLOW_SECONDS: i64 = 253_402_300_799;
+
 fn flow_time(flow: &Flow) -> SystemTime {
     match flow.time.as_ref() {
-        Some(t) if t.seconds > 0 => {
-            UNIX_EPOCH + Duration::new(t.seconds as u64, t.nanos.clamp(0, 999_999_999) as u32)
-        }
+        Some(t) if t.seconds > 0 && t.seconds <= MAX_FLOW_SECONDS => UNIX_EPOCH
+            .checked_add(Duration::new(
+                t.seconds as u64,
+                t.nanos.clamp(0, 999_999_999) as u32,
+            ))
+            .unwrap_or_else(SystemTime::now),
         _ => SystemTime::now(),
     }
 }
@@ -205,6 +211,25 @@ mod tests {
             select(&dropped("kubeclaw", "p", "", 80), "kubeclaw"),
             Err(Ignore::NonL4)
         );
+    }
+
+    #[test]
+    fn a_malformed_flow_time_falls_back_to_now() {
+        let before = SystemTime::now();
+        for seconds in [i64::MAX, i64::MIN, -1, 0, MAX_FLOW_SECONDS + 1] {
+            let mut f = dropped("kubeclaw", "p", "10.0.0.1", 80);
+            f.time = Some(prost_types::Timestamp {
+                seconds,
+                nanos: i32::MAX,
+            });
+            let at = select(&f, "kubeclaw").unwrap().at;
+            assert!(
+                at >= before && at <= SystemTime::now() + Duration::from_secs(1),
+                "{seconds}"
+            );
+            // And the posted form never panics.
+            let _ = crate::post::rfc3339(at);
+        }
     }
 
     #[test]

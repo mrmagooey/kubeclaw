@@ -3,7 +3,9 @@
 //! * The first drop of a key in a window is emitted at once with count 1 (E2 tags a Job's pods for 1.5 s only: a trailing 10 s
 //!   window alone would always miss it).
 //! * Later drops of the key in the same window are summed and emitted when the window closes.
-//! * At most `cap` events are emitted per window (leading and closing together); the excess is counted, not emitted.
+//! * At most `cap` events are emitted per window (leading and closing together); the excess is counted, not emitted. The cap and
+//!   `events_dropped_total{kind="cap"}` count EVENTS (one per leading or closing emit), not flows: a refused closing event may
+//!   stand for many folded drops.
 //! * The map never holds more than `max_keys` keys: a key that would not fit is counted and not tracked. A key is only tracked
 //!   when its leading event was emitted, so the map is also bounded by `cap` per window.
 //!

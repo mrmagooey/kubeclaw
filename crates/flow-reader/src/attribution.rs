@@ -8,6 +8,10 @@
 //!
 //! A pod that is already gone (a short Job's pod is deleted within seconds) is unattributed. Answers, "gone" included, are cached
 //! for 60 s, at most 4096 of them.
+//!
+//! Caveat: a flow carries the pod's name, not its UID. If a pod is deleted and another pod of the SAME name is created within the
+//! 60 s TTL (a StatefulSet or a hand-named pod; Job pods have random suffixes), the cached answer, attribution or "gone", is
+//! served for the new pod until the entry expires.
 
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};

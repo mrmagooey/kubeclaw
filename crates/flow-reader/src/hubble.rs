@@ -28,6 +28,10 @@ pub mod proto {
 pub use proto::flow::{Flow, FlowFilter, TrafficDirection, Verdict};
 use proto::observer::{observer_client::ObserverClient, GetFlowsRequest};
 
+/// A dial that takes longer than this fails (and is retried with backoff).
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The first retry waits this long.
 pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 /// Retries never wait longer than this (a missing socket or a restarting agent costs one dial per 30 s at worst).
@@ -40,6 +44,11 @@ pub async fn connect(path: &Path) -> Result<ObserverClient<Channel>, tonic::tran
     let path: PathBuf = path.to_path_buf();
     // The URI is required by the API and ignored by the connector.
     let channel = Endpoint::try_from("http://hubble.invalid")?
+        .connect_timeout(DIAL_TIMEOUT)
+        // A half-dead agent connection (the stream is idle for long stretches) is detected by keepalive pings.
+        .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .connect_with_connector(tower::service_fn(move |_: Uri| {
             let path = path.clone();
             async move {
@@ -119,7 +128,10 @@ pub async fn reconnect_loop<Fut: Future<Output = Ended>>(
     loop {
         let started = Instant::now();
         let ended = tokio::select! {
-            () = &mut stop => return,
+            () = &mut stop => {
+                metrics.connected(false);
+                return;
+            }
             e = once() => e,
         };
         metrics.connected(false);
@@ -146,11 +158,13 @@ async fn stream_once(
         Ok(c) => c,
         Err(e) => return Ended::Dial(e.to_string()),
     };
+    // Connected means the dial succeeded: Hubble sends no response headers until its first flow, so `get_flows` may stay pending
+    // for as long as the node is quiet, and the gauge must not wait for it.
+    metrics.connected(true);
     let mut stream = match client.get_flows(follow_request(namespace)).await {
         Ok(r) => r.into_inner(),
         Err(e) => return Ended::Stream(e.to_string()),
     };
-    metrics.connected(true);
     loop {
         match stream.message().await {
             Ok(Some(resp)) => {
@@ -171,7 +185,7 @@ async fn stream_once(
 mod tests {
     use super::*;
     use crate::metrics::Metrics;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn backoff_doubles_to_the_cap_with_bounded_jitter() {
@@ -277,5 +291,178 @@ mod tests {
         );
         // The failures before it had grown past it.
         assert!(d[3] - d[2] > INITIAL_BACKOFF);
+    }
+
+    // ---- a fake Hubble on a temp Unix socket ----
+
+    use super::proto::flow::{LostEvent, Verdict as V};
+    use super::proto::observer::{
+        get_flows_response::ResponseTypes,
+        observer_server::{Observer, ObserverServer},
+        GetAgentEventsRequest, GetAgentEventsResponse, GetDebugEventsRequest,
+        GetDebugEventsResponse, GetFlowsResponse, GetNamespacesRequest, GetNamespacesResponse,
+        GetNodesRequest, GetNodesResponse, ServerStatusRequest, ServerStatusResponse,
+    };
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
+    use tonic::{Request, Response, Status};
+
+    type Item = Result<GetFlowsResponse, Status>;
+    type Boxed<T> = Pin<Box<dyn tokio_stream::Stream<Item = Result<T, Status>> + Send>>;
+
+    /// Each `GetFlows` call takes the next prepared stream, and the request is recorded.
+    struct FakeHubble {
+        streams: Mutex<VecDeque<mpsc::Receiver<Item>>>,
+        requests: Arc<Mutex<Vec<GetFlowsRequest>>>,
+    }
+
+    #[tonic::async_trait]
+    impl Observer for FakeHubble {
+        type GetFlowsStream = ReceiverStream<Item>;
+        type GetAgentEventsStream = Boxed<GetAgentEventsResponse>;
+        type GetDebugEventsStream = Boxed<GetDebugEventsResponse>;
+
+        async fn get_flows(
+            &self,
+            req: Request<GetFlowsRequest>,
+        ) -> Result<Response<Self::GetFlowsStream>, Status> {
+            self.requests.lock().unwrap().push(req.into_inner());
+            let rx = self
+                .streams
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| Status::unavailable("no more streams"))?;
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
+        async fn get_agent_events(
+            &self,
+            _: Request<GetAgentEventsRequest>,
+        ) -> Result<Response<Self::GetAgentEventsStream>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn get_debug_events(
+            &self,
+            _: Request<GetDebugEventsRequest>,
+        ) -> Result<Response<Self::GetDebugEventsStream>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn get_nodes(
+            &self,
+            _: Request<GetNodesRequest>,
+        ) -> Result<Response<GetNodesResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn get_namespaces(
+            &self,
+            _: Request<GetNamespacesRequest>,
+        ) -> Result<Response<GetNamespacesResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+        async fn server_status(
+            &self,
+            _: Request<ServerStatusRequest>,
+        ) -> Result<Response<ServerStatusResponse>, Status> {
+            Err(Status::unimplemented("fake"))
+        }
+    }
+
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn streams_against_a_fake_hubble_and_tracks_connected_flows_lost_events_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hubble.sock");
+        let (tx1, rx1) = mpsc::channel::<Item>(8);
+        let (tx2, rx2) = mpsc::channel::<Item>(8);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakeHubble {
+            streams: Mutex::new([rx1, rx2].into()),
+            requests: requests.clone(),
+        };
+        let listener = UnixListenerStream::new(tokio::net::UnixListener::bind(&socket).unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ObserverServer::new(fake))
+                .serve_with_incoming(listener),
+        );
+
+        let metrics = Metrics::new();
+        let flows = Mutex::new(Vec::<Flow>::new());
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader = run(
+            socket.clone(),
+            "kubeclaw".into(),
+            &metrics,
+            |f| flows.lock().unwrap().push(f),
+            async {
+                let _ = stop_rx.await;
+            },
+        );
+        let driver = async {
+            // The stream is open but the node is quiet (the fake sends nothing, not even headers): connected is already 1.
+            until("connected while idle", || metrics.connected_value() == 1.0).await;
+            assert!(flows.lock().unwrap().is_empty());
+            assert_eq!(requests.lock().unwrap()[0], follow_request("kubeclaw"));
+            // A flow is delivered.
+            let flow = Flow {
+                verdict: V::Dropped as i32,
+                ..Default::default()
+            };
+            tx1.send(Ok(GetFlowsResponse {
+                response_types: Some(ResponseTypes::Flow(flow)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            until("the flow", || flows.lock().unwrap().len() == 1).await;
+            assert_eq!(flows.lock().unwrap()[0].verdict(), V::Dropped);
+            // Lost events count as drops, and the stream carries on.
+            let lost = LostEvent {
+                num_events_lost: 7,
+                ..Default::default()
+            };
+            tx1.send(Ok(GetFlowsResponse {
+                response_types: Some(ResponseTypes::LostEvents(lost)),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            until("lost events", || metrics.dropped_value("lost") == 7).await;
+            assert_eq!(metrics.connected_value(), 1.0);
+            // EOF: the gauge drops to 0 and the reader redials the next stream.
+            drop(tx1);
+            until("connected 0 after EOF", || metrics.connected_value() == 0.0).await;
+            until("redial after EOF", || requests.lock().unwrap().len() == 2).await;
+            until("connected again", || metrics.connected_value() == 1.0).await;
+            tx2.send(Ok(GetFlowsResponse {
+                response_types: Some(ResponseTypes::Flow(Flow::default())),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            until("the second stream's flow", || {
+                flows.lock().unwrap().len() == 2
+            })
+            .await;
+            drop(tx2);
+            let _ = stop_tx.send(());
+        };
+        tokio::join!(reader, driver);
+        assert_eq!(
+            metrics.connected_value(),
+            0.0,
+            "the gauge is 0 once the reader stopped on a closed stream"
+        );
     }
 }
