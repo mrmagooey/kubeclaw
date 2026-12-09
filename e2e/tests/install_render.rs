@@ -3812,7 +3812,7 @@ fn the_flow_reader_component_renders_its_namespace_account_role_and_daemonset() 
 }
 
 #[test]
-fn the_flow_reader_daemonset_is_hardened_and_reads_only_the_hubble_directory() {
+fn the_flow_reader_daemonset_is_hardened_and_mounts_only_the_hubble_socket() {
     let docs = flow_reader_docs();
     let ds = find(&docs, "DaemonSet", "kubeclaw-flow-reader");
     assert_eq!(
@@ -3845,18 +3845,30 @@ fn the_flow_reader_daemonset_is_hardened_and_reads_only_the_hubble_directory() {
     assert!(pod["tolerations"]
         .as_sequence()
         .is_some_and(|t| t.iter().any(|t| t["operator"] == "Exists")));
-    // Volumes: the Hubble directory (hostPath Directory, read-only) and a projected, audience-bound token. Nothing else from the host.
+    // Volumes: exactly ONE hostPath, the Hubble socket FILE (type Socket), read-only. The directory /var/run/cilium is never mounted:
+    // it also holds cilium.sock, the agent API, and a read-only mount does not stop connect() on a Unix socket.
     let vols = pod["volumes"].as_sequence().expect("volumes");
     let host: Vec<_> = vols.iter().filter(|v| !v["hostPath"].is_null()).collect();
     assert_eq!(host.len(), 1);
-    assert_eq!(str_at(host[0], &["hostPath", "path"]), "/var/run/cilium");
-    assert_eq!(str_at(host[0], &["hostPath", "type"]), "Directory");
+    assert_eq!(
+        str_at(host[0], &["hostPath", "path"]),
+        "/var/run/cilium/hubble.sock"
+    );
+    assert_eq!(str_at(host[0], &["hostPath", "type"]), "Socket");
+    assert!(
+        !vols
+            .iter()
+            .any(|v| v["hostPath"]["path"] == "/var/run/cilium"
+                || v["hostPath"]["type"] == "Directory"),
+        "no hostPath of the cilium directory"
+    );
     let mounts = c["volumeMounts"].as_sequence().expect("mounts");
     let m = mounts
         .iter()
         .find(|m| m["name"] == host[0]["name"])
         .expect("hubble mount");
     assert_eq!(m["readOnly"], true);
+    assert_eq!(str_at(m, &["mountPath"]), "/run/hubble/hubble.sock");
     let tok = vols
         .iter()
         .find(|v| !v["projected"].is_null())
@@ -3885,7 +3897,7 @@ fn the_flow_reader_daemonset_is_hardened_and_reads_only_the_hubble_directory() {
     );
     assert_eq!(
         str_at(&env("HUBBLE_SOCKET"), &["value"]),
-        "/var/run/cilium/hubble.sock"
+        "/run/hubble/hubble.sock"
     );
     let tp = str_at(&env("KUBECLAW_FLOW_READER_TOKEN_PATH"), &["value"]).to_string();
     let tm = mounts
@@ -3939,14 +3951,6 @@ fn the_flow_reader_component_opens_coordinator_9003_to_its_namespace_and_names_i
     assert!(base
         .iter()
         .all(|d| d["metadata"]["name"] != "kubeclaw-flow-reader"));
-    assert!(!str_at(
-        &base
-            .iter()
-            .find(|d| d["kind"] == "Deployment" && d["metadata"]["name"] == "coordinator")
-            .unwrap()["spec"]["template"]["spec"]["containers"][0],
-        &["name"]
-    )
-    .is_empty());
     let coord_off = find(&base, "Deployment", "coordinator");
     assert!(!serde_yaml::to_string(coord_off)
         .unwrap()
@@ -4013,10 +4017,37 @@ fn the_flow_reader_component_is_refused_with_single_namespace_in_either_order() 
 
 #[test]
 fn admin_bootstrap_refuses_a_render_with_the_flow_reader_namespace() {
-    let src =
-        std::fs::read_to_string(repo_root().join("deploy/reference/admin-bootstrap.sh")).unwrap();
-    assert!(
-        src.contains("kubeclaw-flow-reader") && src.contains("least-privilege"),
-        "admin-bootstrap.sh must refuse the hubble-egress component with a clear message"
+    // Runs the real script with a stub `kubectl` on PATH: `create --dry-run` yields the List the real one would for a render holding
+    // the reader's Namespace; `apply` and `label` would fail the test.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("stub-kubectl-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let stub = dir.join(["kube", "ctl"].concat());
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\ncase \"$1\" in\n  create) echo '{\"apiVersion\":\"v1\",\"kind\":\"List\",\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"kubeclaw-flow-reader\"}}]}';;\n  apply|label) echo \"UNEXPECTED $*\" >&2; exit 9;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
     );
+    let out = std::process::Command::new("bash")
+        .arg(repo_root().join("deploy/reference/admin-bootstrap.sh"))
+        .arg(repo_root().join("deploy/overlays/production"))
+        .env("PATH", path)
+        .output()
+        .expect("run admin-bootstrap.sh");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "must refuse: {err}");
+    assert!(
+        err.contains("hubble-egress") && err.contains("least-privilege"),
+        "{err}"
+    );
+    assert!(!err.contains("UNEXPECTED"), "nothing was applied: {err}");
 }

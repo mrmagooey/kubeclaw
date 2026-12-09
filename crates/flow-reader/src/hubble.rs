@@ -38,6 +38,24 @@ pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// A stream that stayed open this long counts as healthy: the next failure starts from [`INITIAL_BACKOFF`] again.
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// Default for how long dialling may fail continuously before the reader exits (see [`Unreachable`]).
+pub const EXIT_AFTER: Duration = Duration::from_secs(60);
+
+/// No dial succeeded for the configured time. The pod mounts only the socket FILE, a bind mount that pins the inode it saw at start;
+/// the Cilium agent recreates `hubble.sock` when it restarts, so from then on every dial fails until the container is restarted
+/// and remounts the new socket. The reader therefore exits non-zero and lets the kubelet do that.
+#[derive(Debug)]
+pub struct Unreachable {
+    pub after: Duration,
+    pub last: String,
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no successful dial of the Hubble socket for {:?} (last error: {}); exiting so the kubelet restarts the container and remounts the socket", self.after, self.last)
+    }
+}
+impl std::error::Error for Unreachable {}
 
 /// Dials the Observer service on the Unix socket at `path`.
 pub async fn connect(path: &Path) -> Result<ObserverClient<Channel>, tonic::transport::Error> {
@@ -103,38 +121,53 @@ pub enum Ended {
 }
 
 /// Keeps one `GetFlows` stream open: dial, read until it ends, back off, repeat. Every flow goes to `on_flow`. The `connected`
-/// gauge is 1 while a stream is open. Runs until `stop` resolves.
+/// gauge is 1 while a stream is open. Runs until `stop` resolves, or returns [`Unreachable`] after `exit_after` of failed dials.
 pub async fn run(
     socket: PathBuf,
     namespace: String,
     metrics: &Metrics,
     on_flow: impl Fn(Flow),
+    exit_after: Duration,
     stop: impl Future<Output = ()>,
-) {
+) -> Result<(), Unreachable> {
     let once = || stream_once(&socket, &namespace, metrics, &on_flow);
-    reconnect_loop(once, &socket, metrics, stop).await;
+    reconnect_loop(once, &socket, metrics, exit_after, stop).await
 }
 
 /// The retry policy around one connection attempt `once`: after it ends, wait [`backoff`] (restarting from the first step when the
-/// connection had stayed up for [`HEALTHY_AFTER`]) and try again, until `stop` resolves.
+/// connection had stayed up for [`HEALTHY_AFTER`]) and try again, until `stop` resolves. If dialling fails for `exit_after` without a
+/// single success (any attempt that got past the dial resets the clock) it returns [`Unreachable`].
 pub async fn reconnect_loop<Fut: Future<Output = Ended>>(
     once: impl Fn() -> Fut,
     socket: &Path,
     metrics: &Metrics,
+    exit_after: Duration,
     stop: impl Future<Output = ()>,
-) {
+) -> Result<(), Unreachable> {
     tokio::pin!(stop);
     let mut attempt: u32 = 0;
+    let mut last_dial_ok = Instant::now();
     loop {
         let started = Instant::now();
         let ended = tokio::select! {
             () = &mut stop => {
                 metrics.connected(false);
-                return;
+                return Ok(());
             }
             e = once() => e,
         };
         metrics.connected(false);
+        match &ended {
+            Ended::Dial(why) => {
+                if last_dial_ok.elapsed() >= exit_after {
+                    return Err(Unreachable {
+                        after: exit_after,
+                        last: why.clone(),
+                    });
+                }
+            }
+            _ => last_dial_ok = Instant::now(),
+        }
         if started.elapsed() >= HEALTHY_AFTER {
             attempt = 0;
         }
@@ -144,7 +177,7 @@ pub async fn reconnect_loop<Fut: Future<Output = Ended>>(
             "kubeclaw-flow-reader: hubble {} ended ({ended:?}); redialling in {wait:?}",
             socket.display()
         );
-        tokio::select! { () = &mut stop => return, () = tokio::time::sleep(wait) => {} }
+        tokio::select! { () = &mut stop => return Ok(()), () = tokio::time::sleep(wait) => {} }
     }
 }
 
@@ -234,9 +267,11 @@ mod tests {
             once,
             &socket,
             &metrics,
+            Duration::from_secs(100_000),
             tokio::time::sleep(Duration::from_secs(300)),
         )
-        .await;
+        .await
+        .unwrap();
         let times = times.into_inner().unwrap();
         assert!(
             times.len() >= 10,
@@ -280,9 +315,11 @@ mod tests {
             once,
             Path::new("s"),
             &metrics,
+            Duration::from_secs(100_000),
             tokio::time::sleep(Duration::from_secs(120)),
         )
-        .await;
+        .await
+        .unwrap();
         let d = dials.into_inner().unwrap();
         let gap_after_healthy = d[4] - d[3] - (HEALTHY_AFTER + Duration::from_secs(1));
         assert!(
@@ -291,6 +328,65 @@ mod tests {
         );
         // The failures before it had grown past it.
         assert!(d[3] - d[2] > INITIAL_BACKOFF);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sustained_dial_failure_exits_and_a_success_resets_the_clock() {
+        let metrics = Metrics::new();
+        // Always failing: returns an error after the limit, not before, and does not redial tightly.
+        let t0 = Instant::now();
+        let n = Mutex::new(0u32);
+        let fail = || async {
+            *n.lock().unwrap() += 1;
+            Ended::Dial("no such file".into())
+        };
+        let err = reconnect_loop(
+            fail,
+            Path::new("s"),
+            &metrics,
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await
+        .expect_err("must give up");
+        let waited = Instant::now() - t0;
+        assert!(
+            waited >= Duration::from_secs(60) && waited < Duration::from_secs(95),
+            "{waited:?}"
+        );
+        assert!(err.to_string().contains("no such file") && err.to_string().contains("remounts"));
+        assert!(*n.lock().unwrap() < 20);
+        // A dial that works (the stream then ends) restarts the clock: the loop gives up only 60 s after that success.
+        let calls = Mutex::new(Vec::<Instant>::new());
+        let once = || async {
+            let k = {
+                let mut c = calls.lock().unwrap();
+                c.push(Instant::now());
+                c.len()
+            };
+            if k == 6 {
+                Ended::Closed
+            } else {
+                Ended::Dial("refused".into())
+            }
+        };
+        let start = Instant::now();
+        let r = reconnect_loop(
+            once,
+            Path::new("s"),
+            &metrics,
+            Duration::from_secs(60),
+            std::future::pending(),
+        )
+        .await;
+        assert!(r.is_err());
+        let calls = calls.into_inner().unwrap();
+        let ok_at = calls[5] - start;
+        let end = Instant::now() - start;
+        assert!(
+            end - ok_at >= Duration::from_secs(60),
+            "clock restarted at the success: ok {ok_at:?} end {end:?}"
+        );
     }
 
     // ---- a fake Hubble on a temp Unix socket ----
@@ -413,6 +509,7 @@ mod tests {
             "kubeclaw".into(),
             &metrics,
             |f| flows.lock().unwrap().push(f),
+            Duration::from_secs(100_000),
             async {
                 let _ = stop_rx.await;
             },
@@ -474,7 +571,8 @@ mod tests {
             drop(tx2);
             let _ = stop_tx.send(());
         };
-        tokio::join!(reader, driver);
+        let (stopped, ()) = tokio::join!(reader, driver);
+        stopped.expect("stopped by `stop`, not by giving up");
         assert_eq!(
             metrics.connected_value(),
             0.0,

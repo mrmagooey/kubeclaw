@@ -60,6 +60,17 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    // Sustained dial failure ends the process (non-zero): see `hubble::Unreachable`. Overridable for tests and slow agents.
+    let exit_after = match std::env::var("KUBECLAW_FLOW_READER_EXIT_AFTER_SECS") {
+        Ok(v) => Duration::from_secs(
+            v.trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|s| *s >= 1)
+                .ok_or_else(|| anyhow::anyhow!("KUBECLAW_FLOW_READER_EXIT_AFTER_SECS must be a whole number of seconds >= 1"))?,
+        ),
+        Err(_) => hubble::EXIT_AFTER,
+    };
     let stream = {
         let (intake, metrics) = (intake.clone(), metrics.clone());
         let (socket, namespace) = (cfg.socket.clone(), cfg.namespace.clone());
@@ -69,9 +80,10 @@ async fn main() -> anyhow::Result<()> {
                 namespace,
                 &metrics,
                 |f| intake.on_flow(&f),
+                exit_after,
                 std::future::pending(),
             )
-            .await;
+            .await
         }
     };
     let attribute = {
@@ -85,7 +97,12 @@ async fn main() -> anyhow::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Every task runs until the process ends; the first to finish (only a bug ends one) or a SIGTERM stops the others.
     tokio::select! {
-        () = stream => {}
+        r = stream => {
+            if let Err(e) = r {
+                eprintln!("kubeclaw-flow-reader: {e}");
+                return Err(e.into());
+            }
+        }
         () = ticker => {}
         () = attribute => {}
         () = poster => {}

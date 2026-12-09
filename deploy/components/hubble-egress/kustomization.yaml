@@ -15,7 +15,8 @@
 # KUBECLAW_FLOW_READER_SERVICE_ACCOUNT plus one more ingress rule on `coordinator-gateway-ingress` (port 9003 from the reader's namespace).
 # Nothing here needs an egress policy for the reader: the base's default-deny egress policies select pods in the KubeClaw namespace only.
 #
-# ACCEPTED RISK (PROJECT-STATE risk 502): a privileged namespace runs a root pod with a host directory mounted read-only. A cluster admin
+# ACCEPTED RISK (PROJECT-STATE risk 502): a privileged namespace runs a root pod with ONE host socket (hubble.sock) mounted; the
+# directory, and with it the agent API socket cilium.sock, is deliberately not mounted. A cluster admin
 # applies this (the Namespace and the RBAC are cluster-admin objects); the least-privilege deployer must never carry it.
 #
 # List it LAST in `components:`. A second Namespace in the render makes the `source: kind: Namespace` replacement of any component listed
@@ -57,6 +58,8 @@ patches:
           ports:
             - protocol: TCP
               port: 9003
+  # Depends on deploy/base/coordinator.yaml, NetworkPolicy `coordinator-egress`: egress rule index 3, its second `to` peer (index 1) is the
+  # capability-namespace selector. Keep the index in step with that file (single-namespace removes the same peer).
   # Refuse an install that already applied single-namespace (listed BEFORE this component): that component removes the second peer
   # of coordinator-egress rule 3, so this `test` fails the build (error: "test operation does not apply ... capability-namespace").
   # With single-namespace listed AFTER this component its own Namespace-sourced replacement fails instead ("multiple matches").

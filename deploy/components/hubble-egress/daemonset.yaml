@@ -32,8 +32,9 @@ spec:
           imagePullPolicy: IfNotPresent
           securityContext:
             # Root, and only because the Hubble socket is `srw-rw---- root root`: there is no group to join. Everything else is
-            # closed: no privilege escalation, no capability, the default seccomp profile, a read-only root filesystem, a read-only
-            # mount of the socket's directory and no host network.
+            # closed: no privilege escalation, no capability, the default seccomp profile, a read-only root filesystem and no host
+            # network. Only hubble.sock is mounted, NEVER the directory: /var/run/cilium also holds cilium.sock, the agent's API (it
+            # can change policy and endpoints), and a read-only mount does not stop connect() on a Unix socket.
             runAsUser: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -51,7 +52,7 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
             - name: HUBBLE_SOCKET
-              value: /var/run/cilium/hubble.sock
+              value: /run/hubble/hubble.sock
             - name: KUBECLAW_FLOW_READER_TOKEN_PATH
               value: /var/run/secrets/kubeclaw/token
           resources:
@@ -62,17 +63,20 @@ spec:
               cpu: 200m
               memory: 128Mi
           volumeMounts:
-            - name: cilium-run
-              mountPath: /var/run/cilium
+            - name: hubble-sock
+              mountPath: /run/hubble/hubble.sock
               readOnly: true
             - name: coordinator-token
               mountPath: /var/run/secrets/kubeclaw
               readOnly: true
       volumes:
-        - name: cilium-run
+        # `type: Socket` makes the pod wait in ContainerCreating while the agent is down at pod start. A single-file bind mount pins the
+        # socket's inode, and the agent recreates hubble.sock when it restarts: the reader then fails to dial and, after 60 s
+        # (KUBECLAW_FLOW_READER_EXIT_AFTER_SECS), exits so the kubelet restarts the container onto the new socket.
+        - name: hubble-sock
           hostPath:
-            path: /var/run/cilium
-            type: Directory
+            path: /var/run/cilium/hubble.sock
+            type: Socket
         # Projected, so the token is bound to this pod and carries the audience the coordinator's TokenReview demands.
         - name: coordinator-token
           projected:

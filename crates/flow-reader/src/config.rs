@@ -5,6 +5,7 @@
 //! | `KUBECLAW_NAMESPACE` | required: the namespace whose pods' drops are reported |
 //! | `KUBECLAW_EGRESS_REPORT_URL` | required: the coordinator's `POST /v1/egress-events` URL (gateway listener, 9003) |
 //! | `KUBECLAW_FLOW_READER_TOKEN_PATH` | required: the projected ServiceAccount token the POST authenticates with |
+//! | `KUBECLAW_FLOW_READER_EXIT_AFTER_SECS` | read by `main`: exit non-zero after this long without a successful dial (default 60) |
 //! | `HUBBLE_SOCKET` | the agent's Hubble socket (default `/var/run/cilium/hubble.sock`) |
 //! | `NODE_NAME` | this node's name (logging only) |
 //! | `KUBECLAW_FLOW_READER_METRICS_BIND` | optional `ip:port` for `GET /metrics` (unset or empty: no listener) |
