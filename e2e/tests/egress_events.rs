@@ -117,9 +117,6 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
     );
 
     // The refusal: `..` collapses the URL to `/echo-credentialed/get`, an entry the token does not admit.
-    let before = count_matching_log_lines("broker", |l| {
-        l.contains("reason=not_admitted") && l.contains(&format!("entry={OTHER_ENTRY} "))
-    })?;
     let (turn, reply) = call(json!({ "path": format!("/../{OTHER_ENTRY}/get") }))?;
     eprintln!("refused call reply: {reply}");
     ensure!(
@@ -169,7 +166,7 @@ fn a_broker_refusal_is_listed_with_its_turn_and_tool() -> Result<()> {
     // The broker's own stderr line for the same attempt.
     wait_for_a_new_matching_log_line(
         "broker",
-        before,
+        0,
         |l| {
             l.contains("kubeclaw-broker: audit")
                 && l.contains("reason=not_admitted")

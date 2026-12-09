@@ -47,6 +47,9 @@ crates/coordinator/src/bin/* @full
 crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy attachment_handles task_complete_hook small_interface_items guard_hooks hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions attachment_hook_contract subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates tool_output_rules
 crates/policy/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval subagents
 crates/broker/src/proxy* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket capability_upstream
+crates/store/src/egress.rs egress_events
+crates/store/migrations/0109* egress_events
+crates/coordinator/src/admin/egress_routes.rs egress_events
 crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket

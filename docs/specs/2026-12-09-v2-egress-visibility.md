@@ -67,5 +67,6 @@ Each cycle adds unit and integration tests and e2e on `kubeclaw-e2e-2` (fixture-
   - **New error code** `invalid_reason` (400) on the admin route.
   - **Admin route (V7).** `GET /admin/egress-events` returns the user under the key `user` (a user reference), not `principal`: API convention 8 removed that key name. The `user` filter takes a user id or a username. `since` compares `last_seen`. Unattributed rows (`unattributed`, `workload:*`) are returned to the same admin grant; there is no other view. CLI: `kubeclaw-admin egress-events list`.
   - **Retention and erase (V7).** Two classes in the retention loop, `egress_event` (by `last_seen`) and `egress_workload` (by creation), one setting (`KUBECLAW_EGRESS_EVENT_RETENTION_DAYS`, default 30, `0` keeps). Principal erase deletes both tables' rows for the user under the ingest lock, and `ingest` drops any later event whose user (the token's or the registered job's) has `erased_at` set, so an event backfilled after the erase never lands under the erased user (the same tombstone rule the erase uses for other late writes).
+  - **E2E (task 4).** `e2e/tests/egress_events.rs`: a tool's non-admitted broker request is listed by `GET /admin/egress-events` with scope `job:<id>`, `call_id`, tool and reason; the broker stderr line carries `reason=` and `workload=`.
 - [ ] E2
 - [ ] E3

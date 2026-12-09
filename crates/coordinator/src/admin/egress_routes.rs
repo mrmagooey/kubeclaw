@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::Json;
+use kubeclaw_broker::egress_report::Reason as EgressReason;
 use kubeclaw_store::egress;
 use serde::{Deserialize, Serialize};
 
@@ -19,21 +20,14 @@ use super::pagination::{exactly, invalid_cursor, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::AdminState;
 
-/// The reasons the broker reports (spec V1); `reason` outside this set is refused.
-const REASONS: &[&str] = &[
-    "not_admitted",
-    "invalid_token",
-    "no_credential",
-    "deny_list",
-    "dns_failed",
-    "redirect_refused",
-    "cap_reached",
-    "dial_failed",
-    "upstream_error",
-    "tls_failed",
-    "not_ipv4",
-    "other",
-];
+/// The reasons the broker reports (spec V1) plus `other` (the fold row's reason); `reason` outside this set is refused.
+fn reasons() -> Vec<&'static str> {
+    EgressReason::ALL
+        .iter()
+        .map(|r| r.as_str())
+        .chain(["other"])
+        .collect()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,7 +101,7 @@ pub async fn list_egress_events_route(
     StrictQuery(q): StrictQuery<ListEgressQuery>,
 ) -> Result<Json<Page<EgressEventResponse>>, AdminError> {
     if let Some(r) = q.reason.as_deref() {
-        if !REASONS.contains(&r) {
+        if !reasons().contains(&r) {
             return Err(AdminError::bad_request(
                 "invalid_reason",
                 "reason is not one of the broker's egress reasons",
@@ -171,7 +165,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     )
     .query("turn", string(), "Only rows of this turn.")
     .query("tool", string(), "Only rows of this tool.")
-    .query("reason", enum_of(REASONS), "Only rows with this reason.")
+    .query("reason", enum_of(&reasons()), "Only rows with this reason.")
     .query(
         "source",
         enum_of(&["broker", "cni"]),

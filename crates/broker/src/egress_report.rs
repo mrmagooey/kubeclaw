@@ -6,7 +6,7 @@
 //!   256, so unauthenticated noise cannot evict attributed events), flushed to the coordinator gateway as
 //!   `POST /v1/egress-events` batches (V2). It never delays a proxied request: [`report`] takes a short in-memory lock and
 //!   returns; delivery runs on its own task. A full queue drops its OLDEST event and counts it in
-//!   `kubeclaw_broker_egress_events_dropped_total{kind}`. Identical events (same entry, dest, reason, workload) in one
+//!   `kubeclaw_broker_egress_events_dropped_total{kind}`. Identical events (same entry, dest, reason, workload, principal, turn) in one
 //!   flush are folded into one carrying `count`. A send that fails for a transient reason (network error, 5xx, 408, 429) requeues the batch at the front and the next
 //!   attempt backs off from 200 ms to 30 s with jitter, resetting on success; a batch the coordinator rejects (any other
 //!   4xx) is dropped and counted as `kind="rejected"`, so it can never block newer events. There is NO final flush on shutdown: queued events die
@@ -157,7 +157,7 @@ impl Actor {
 }
 
 /// One denied or failed attempt, as posted. `count` is how many identical attempts (same `entry`, `dest`, `reason`,
-/// `workload`) were folded into this event within one flush window; at least 1.
+/// `workload`, `principal`, `turn`) were folded into this event within one flush window; at least 1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Event {
     pub entry: String,
@@ -232,7 +232,14 @@ struct Queues {
     anonymous: VecDeque<Event>,
 }
 
-type DedupKey = (String, String, &'static str, Option<String>);
+type DedupKey = (
+    String,
+    String,
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 /// The bounded queues. `push` never blocks and never awaits.
 pub struct Reporter {
@@ -333,7 +340,7 @@ impl Reporter {
     }
 
     /// The next batch: attributed events first, then anonymous; at most [`MAX_BATCH`] distinct (entry, dest, reason,
-    /// workload) events, identical ones folded into one with their `count` summed.
+    /// workload, principal, turn) events, identical ones folded into one with their `count` summed.
     fn take_batch(&self) -> Vec<Event> {
         let mut guard = self.lock();
         let q = &mut *guard;
@@ -346,6 +353,8 @@ impl Reporter {
                     front.dest.clone(),
                     front.reason,
                     front.workload.clone(),
+                    front.principal.clone(),
+                    front.turn.clone(),
                 );
                 if let Some(&i) = index.get(&key) {
                     if let Some(ev) = queue.pop_front() {
@@ -985,6 +994,37 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&batch[0]).unwrap()["count"], 5);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn events_differing_in_principal_or_turn_are_not_folded() {
+        let r = Reporter::new(64, 64);
+        let cap = |principal: &str, turn: &str| Event {
+            workload: Some("capability:tool".into()),
+            principal: Some(principal.into()),
+            turn: Some(turn.into()),
+            ..ev(1)
+        };
+        r.push(cap("alice", "t1"));
+        r.push(cap("bob", "t1"));
+        r.push(cap("alice", "t2"));
+        r.push(cap("alice", "t1"));
+        let batch = r.take_batch();
+        let got: Vec<(&str, &str, u32)> = batch
+            .iter()
+            .map(|e| {
+                (
+                    e.principal.as_deref().unwrap(),
+                    e.turn.as_deref().unwrap(),
+                    e.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [("alice", "t1", 2), ("bob", "t1", 1), ("alice", "t2", 1)],
+            "principal and turn are part of the fold key; identical events still fold"
+        );
     }
 
     #[test]
