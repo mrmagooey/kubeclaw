@@ -1808,3 +1808,105 @@ async fn defaults_send_no_thinking_frames() {
     assert!(seen.thinking.is_empty());
     assert_eq!(seen.end.text, "looking done");
 }
+
+// ---------- E2: egress refusal reasons on FINISHED ----------
+
+const EVIL_DEST: &str = "evil.example:443";
+
+/// The `failing` job (held in flight 600 ms) gets one broker refusal for `EVIL_DEST` ingested 100 ms after its Job is known.
+fn failing_world_jobs() -> (Arc<FakeJobRunner>, Opts) {
+    let runner = Arc::new(
+        FakeJobRunner::new(HashMap::from([
+            ("reg".to_string(), text_result("job-ok")),
+            (
+                "failing".to_string(),
+                JobResult::Error { exit_code: 2, stderr_tail: "disk full".into() },
+            ),
+        ]))
+        .with_hold("failing", Duration::from_millis(600)),
+    );
+    (runner.clone(), Opts { jobs: Some(runner), ..Default::default() })
+}
+
+fn ingest_for_failing(w: &W, runner: Arc<FakeJobRunner>) -> tokio::task::JoinHandle<()> {
+    let (pool, principal) = (w.pool.clone(), w.alice.0);
+    tokio::spawn(async move {
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        let job = loop {
+            if let Some((Some(job), _)) = runner.job_ids_for("failing").first().copied() {
+                break job;
+            }
+            assert!(std::time::Instant::now() < give_up, "the Job never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        kubeclaw_store::egress::ingest(
+            &pool,
+            &[kubeclaw_store::egress::NewEvent {
+                source: "broker",
+                entry: "web".into(),
+                dest: EVIL_DEST.into(),
+                reason: "not_admitted".into(),
+                workload: Some(job.to_string()),
+                principal: Some(principal),
+                turn: None,
+                at: chrono::Utc::now(),
+                count: 1,
+            }],
+        )
+        .await
+        .expect("ingest");
+    })
+}
+
+fn every_field_text(e: &ToolActivityEvent) -> String {
+    format!("{e:?}")
+}
+
+async fn tool_finished_carries_reasons_only(level: i32, max: &str) {
+    let (runner, opts) = failing_world_jobs();
+    let opts = with_output(Opts { declared: declares(0, level).declared, ..opts }, json!({"tool_activity_max": max}));
+    let mut w = world(vec![one("", "c1", "failing", json!({})), say("done")], opts).await;
+    let h = ingest_for_failing(&w, runner);
+    run(&w).await;
+    h.await.unwrap();
+    let seen = drain(&mut w);
+    let fin = seen.activity.iter().find(|e| e.phase == FINISHED).expect("a FINISHED frame");
+    assert!(!fin.ok);
+    assert_eq!(fin.egress_denied_reasons, vec!["not_admitted".to_string()]);
+    for e in &seen.activity {
+        assert!(!every_field_text(e).contains("evil.example"), "{e:?}");
+        if e.phase != FINISHED {
+            assert!(e.egress_denied_reasons.is_empty());
+        }
+    }
+    if level == DETAIL {
+        assert!(
+            fin.result_text.contains("[network: outbound connections were refused ("),
+            "{}",
+            fin.result_text
+        );
+    } else {
+        assert!(fin.result_text.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tool_activity_finished_carries_reason_enums_only_at_status() {
+    tool_finished_carries_reasons_only(STATUS, "status").await;
+}
+
+#[tokio::test]
+async fn tool_activity_finished_carries_reason_enums_only_at_detail() {
+    tool_finished_carries_reasons_only(DETAIL, "detail").await;
+}
+
+#[tokio::test]
+async fn a_successful_call_has_no_reasons() {
+    let (_runner, opts) = failing_world_jobs();
+    let opts = with_output(Opts { declared: declares(0, DETAIL).declared, ..opts }, json!({"tool_activity_max": "detail"}));
+    let mut w = world(vec![one("", "c1", "reg", json!({})), say("done")], opts).await;
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert!(seen.activity.iter().all(|e| e.egress_denied_reasons.is_empty()));
+}

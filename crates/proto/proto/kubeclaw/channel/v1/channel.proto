@@ -206,6 +206,11 @@ message ToolActivityEvent {
   bool result_truncated = 10;
   // DETAIL only, STARTED: the serialized arguments exceeded 4 KiB, so `arguments_json` is empty (truncated JSON would not parse).
   bool arguments_truncated = 11;
+  // FINISHED and not ok only, at STATUS and DETAIL: the refusal reasons of the egress broker for this call (E2), a closed set of
+  // enum strings (`not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused`, `cap_reached`,
+  // `dial_failed`, `upstream_error`, `tls_failed`, `not_ipv4`, `other`), de-duplicated, `other` last. NEVER a destination, a count
+  // or any event text; empty when the call has no egress refusals. Treat an unknown string as `other`.
+  repeated string egress_denied_reasons = 12;
 }
 
 message Register {

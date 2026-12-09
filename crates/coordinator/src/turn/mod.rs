@@ -3466,6 +3466,7 @@ async fn post_call(
         normalized.text.push_str(&line);
     }
     let egress_denied = tag_egress(&env, &done, &mut normalized.text).await;
+    let egress_reasons = egress_denied.as_ref().map(egress_tag::reasons).unwrap_or_default();
     env.tap.tool_finished(
         call.id,
         tool_call_index(env, call.idx),
@@ -3489,6 +3490,7 @@ async fn post_call(
                     reported_tool: &reported_name,
                     failure: done.failure,
                     result_text: &normalized.text,
+                    egress_denied_reasons: &egress_reasons,
                 },
             )
             .await;
@@ -3571,6 +3573,7 @@ async fn settle(
                             reported_tool: &reported,
                             failure: Some(failure::FailureCode::InternalError),
                             result_text: "",
+                            egress_denied_reasons: &[],
                         },
                     )
                     .await;
