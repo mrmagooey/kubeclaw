@@ -862,3 +862,17 @@ async fn a_profile_with_a_star_never_gets_the_sandbox_tool() {
         .collect();
     assert!(!star_tools.is_empty() && star_tools.iter().all(Vec::is_empty), "{star_tools:?}");
 }
+
+#[tokio::test]
+async fn a_sandbox_call_registers_its_job_before_the_runner_is_entered() {
+    let w = world(vec![batch(vec![call("c-reg", args("reg_sb", json!(["/bin/cat"])))]), done()], vec![sb("reg_sb", "never", any())], Opts::default()).await;
+    w.jobs.probe_egress_workloads(w.pool.clone());
+    run(&w).await;
+    let ids = w.jobs.job_ids_for("sandbox-reg_sb");
+    assert_eq!(ids.len(), 1);
+    let (Some(job), registered) = ids[0] else { panic!("no job id: {ids:?}") };
+    assert_eq!(registered, Some(true), "the row existed when the runner was entered");
+    let row: (uuid::Uuid, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT principal, call_id, tool FROM egress_workload WHERE job_id = $1").bind(job).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(row, (w.alice.0, Some("c-reg".into()), Some("sandbox-reg_sb".into())));
+}

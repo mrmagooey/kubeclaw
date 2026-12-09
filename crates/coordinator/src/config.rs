@@ -213,6 +213,9 @@ pub struct CoordinatorConfig {
     /// conversation is erased as a whole; a channel instance's `conversation_retention_days` overrides it
     /// (docs/specs/2026-12-01-v2-data-governance.md D4).
     pub retention_conversation_days: u32,
+    /// `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (default 30; 0 = keep forever; else `1..=3650`): `egress_event` rows whose `last_seen`, and
+    /// `egress_workload` rows whose `created_at`, are older than this are deleted (docs/specs/2026-12-09-v2-egress-visibility.md V7).
+    pub retention_egress_event_days: u32,
     /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
     /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
     pub model_prices: crate::usage::ModelPrices,
@@ -386,6 +389,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_usage_days", &self.retention_usage_days)
             .field("retention_usage_daily_days", &self.retention_usage_daily_days)
             .field("retention_conversation_days", &self.retention_conversation_days)
+            .field("retention_egress_event_days", &self.retention_egress_event_days)
             .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
@@ -808,6 +812,7 @@ impl CoordinatorConfig {
             retention_usage_days,
             retention_usage_daily_days,
             retention_conversation_days,
+            retention_egress_event_days: parse_retention_days("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", lookup("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS").as_deref(), 30, 1, 3650)?,
             model_prices,
             turn_recovery_max_age_secs,
             turn_max_resumes,
@@ -1544,6 +1549,7 @@ mod tests {
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_EGRESS_EVENT_RETENTION_DAYS",
         "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
@@ -1902,6 +1908,7 @@ mod tests {
             retention_usage_days: 90,
             retention_usage_daily_days: 400,
             retention_conversation_days: 0,
+            retention_egress_event_days: 30,
             model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
@@ -1988,7 +1995,7 @@ mod tests {
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88, egress_event_days: 30 });
         clear_all();
     }
 
@@ -2785,6 +2792,7 @@ mod tests {
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
             ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
+            ("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", 30, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
@@ -2798,6 +2806,26 @@ mod tests {
         }
         let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
         assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn the_egress_event_retention_variable_reaches_its_setting_and_a_bad_value_aborts() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let days = |v: Option<&str>| {
+            match v {
+                Some(v) => std::env::set_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS", v),
+                None => std::env::remove_var("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"),
+            }
+            CoordinatorConfig::from_env().map(|c| crate::retention::RetentionSettings::from_config(&c).egress_event_days)
+        };
+        assert_eq!((days(None).unwrap(), days(Some("0")).unwrap(), days(Some("1")).unwrap(), days(Some("3650")).unwrap()), (30, 0, 1, 3650));
+        for bad in ["3651", "x", "-1"] {
+            assert!(days(Some(bad)).unwrap_err().to_string().contains("KUBECLAW_EGRESS_EVENT_RETENTION_DAYS"), "{bad}");
+        }
+        clear_all();
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::connect::{
     audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit, resolve_and_check,
     TunnelConcurrency,
 };
+use crate::egress_report::{Actor, Reason, Who};
 use crate::proxy::{
     opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names,
     strip_inbound_auth_headers, verify_capability_token, AppState,
@@ -333,7 +334,14 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         port: dial_port,
     } = &entry.destination
     else {
-        audit_tunnel("ws", "anonymous", &entry_id, uri.path(), "denied", "-");
+        audit_tunnel(
+            "ws",
+            Who::ANON,
+            &entry_id,
+            uri.path(),
+            "denied",
+            Some(Reason::NotAdmitted),
+        );
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!(
@@ -344,9 +352,17 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     };
     let dial_host = dial_host.clone();
     let dial_port = *dial_port;
+    let dial_host_port = format!("{dial_host}:{dial_port}");
 
     if !entry.websocket {
-        audit_tunnel("ws", "anonymous", &entry_id, &dial_host, "denied", "-");
+        audit_tunnel(
+            "ws",
+            Who::ANON,
+            &entry_id,
+            &dial_host_port,
+            "denied",
+            Some(Reason::NotAdmitted),
+        );
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!("entry '{entry_id}' has not opted into websocket upgrades"),
@@ -359,24 +375,24 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     // to be checked the identical way (a websocket entry may still have no
     // credential_ref -- auth_required() is credential_ref.is_some(), exactly
     // as for an ordinary Host entry).
-    let mut principal: Option<String> = None;
+    let mut actor: Option<Actor> = None;
     if entry.auth_required() {
         match verify_capability_token(&headers, &state.keyring, &entry_id) {
-            Ok(claims) => principal = Some(claims.sub),
+            Ok(claims) => actor = Some(Actor::of(&claims)),
             Err(refusal) => {
                 audit_tunnel(
                     "ws",
-                    refusal.principal.as_deref().unwrap_or("anonymous"),
+                    Actor::who(&refusal.actor),
                     &entry_id,
-                    &dial_host,
+                    &dial_host_port,
                     "denied",
-                    "-",
+                    Some(refusal.reason),
                 );
                 return refusal.response;
             }
         }
     }
-    let principal = principal.unwrap_or_else(|| "anonymous".to_string());
+    let who = Actor::who(&actor);
 
     // I10/T4/T5 parity: resolve + deny-list check, reusing the exact
     // Tunnel pattern rather than reqwest's FilteringResolver (reqwest is
@@ -406,11 +422,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         Err(err) => {
             audit_tunnel(
                 "ws",
-                &principal,
+                who,
                 &entry_id,
-                &dial_host,
+                &dial_host_port,
                 "denied",
-                err.reason(),
+                Some(err.reason()),
             );
             return opaque_error(
                 StatusCode::FORBIDDEN,
@@ -423,11 +439,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     let Some(permit) = TunnelConcurrency::try_acquire(&state.ws_concurrency, &entry_id) else {
         audit_tunnel(
             "ws",
-            &principal,
+            who,
             &entry_id,
             &dial_addr.to_string(),
             "denied",
-            "-",
+            Some(Reason::CapReached),
         );
         return plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -454,11 +470,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         {
             audit_tunnel(
                 "ws",
-                &principal,
+                who,
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
-                "-",
+                Some(Reason::NoCredential),
             );
             return resp;
         }
@@ -482,11 +498,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         Err(e) => {
             audit_tunnel(
                 "ws",
-                &principal,
+                who,
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
-                "-",
+                Some(crate::egress_report::io_reason(&e)),
             );
             return opaque_error(
                 StatusCode::BAD_GATEWAY,
@@ -504,11 +520,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         Err(e) => {
             audit_tunnel(
                 "ws",
-                &principal,
+                who,
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
-                "-",
+                Some(Reason::UpstreamError),
             );
             return opaque_error(
                 StatusCode::BAD_GATEWAY,
@@ -555,11 +571,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         Err(e) => {
             audit_tunnel(
                 "ws",
-                &principal,
+                who,
                 &entry_id,
                 &dial_addr.to_string(),
                 "denied",
-                "-",
+                Some(Reason::UpstreamError),
             );
             return opaque_error(
                 StatusCode::BAD_GATEWAY,
@@ -585,11 +601,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         // always includes).
         audit_tunnel(
             "ws",
-            &principal,
+            who,
             &entry_id,
             &dial_addr.to_string(),
             "relayed",
-            "-",
+            None,
         );
         let status = upstream_resp.status();
         let resp_headers = upstream_resp.headers().clone();
@@ -637,12 +653,13 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
 
     audit_tunnel(
         "ws",
-        &principal,
+        who,
         &entry_id,
         &dial_addr.to_string(),
         "allowed",
-        "-",
+        None,
     );
+    let pipe_actor = actor.clone();
 
     let workload_upgrade = hyper::upgrade::on(req);
     let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
@@ -669,7 +686,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
             copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout).await;
         drop(permit);
         audit_tunnel_close(
-            &principal,
+            Actor::who(&pipe_actor),
             &entry_id,
             &dial_addr.to_string(),
             sent,

@@ -10,6 +10,7 @@ pub mod agent_runs;
 pub mod attachments;
 pub mod chat;
 pub mod credentials;
+pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
@@ -487,6 +488,8 @@ pub struct GatewayState {
     pub(crate) task_poll_interval: std::time::Duration,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
+    /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
+    pub(crate) egress_limits: egress_events::EgressLimits,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices gateway calls are costed with (production: the SAME `Arc` as `TurnDeps.usage`); no prices when unset.
@@ -620,6 +623,7 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
+            egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
             pending_attachments: Default::default(),
@@ -693,6 +697,12 @@ impl GatewayState {
         self
     }
 
+    /// Test hook: the clock the egress-event ingest rate limits read.
+    pub fn with_egress_clock(mut self, clock: exchange::Clock) -> Self {
+        self.egress_limits = egress_events::EgressLimits::new(clock);
+        self
+    }
+
     /// Test hook (the production value is `exchange::TOKEN_REVIEW_TIMEOUT`).
     pub fn with_review_timeout(mut self, d: std::time::Duration) -> Self {
         self.exchange.review_timeout = d;
@@ -735,6 +745,12 @@ impl GatewayState {
     #[doc(hidden)]
     pub fn pre_auth_available(&self) -> usize {
         self.pre_auth.available_permits()
+    }
+
+    /// Test hook: holds one permit of `pool` for `via` until the returned value is dropped; `None` when the pool or the cap is full.
+    #[doc(hidden)]
+    pub fn hold_route_permit(&self, pool: permits::Pool, via: &str) -> Option<Box<dyn std::any::Any + Send>> {
+        self.take_route_via(pool, 1, via).ok().map(|p| Box::new(p) as Box<dyn std::any::Any + Send>)
     }
 
     /// Test hook: free permits of a route pool right now.
@@ -1339,7 +1355,7 @@ async fn method_not_allowed() -> Response {
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
-/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, the Job-side routes
+/// `POST /v1/tasks/:external_id/delegation`, `POST /v1/tasks/:external_id/progress`, `POST /v1/egress-events` (the broker's egress reports), the Job-side routes
 /// `POST /v1/tasks/self/progress`, `POST /v1/tasks/self/output` and `POST /v1/tasks/self/output/finish`
 /// (keyed by the delegation's own task id; the static `self` segment wins for these three paths only: matchit
 /// backtracks to `:external_id` for `/v1/tasks/self/complete` and `/self/delegation`. `self` is still a reserved
@@ -1394,6 +1410,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/attachments/:handle",
             get(attachments::handler).fallback(method_not_allowed),
+        )
+        .route(
+            "/v1/egress-events",
+            post(egress_events::handler).fallback(method_not_allowed),
         )
         .route(
             "/v1/service-token",
@@ -1684,7 +1704,7 @@ mod tests {
         let d = with_env(&[]).unwrap();
         assert_eq!(d.max_pre_auth, 64);
         let got = |c: &GatewayConfig| Pool::ALL.map(|p| (c.pools.limits(p).total, c.pools.limits(p).per_caller));
-        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8)]);
+        assert_eq!(got(&d), [(48, 16), (32, 8), (16, 8), (16, 8), (8, 8)]);
         let o = with_env(&[
             ("KUBECLAW_GATEWAY_MAX_PRE_AUTH", "1024"),
             ("KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM", "5"),
@@ -1696,7 +1716,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.max_pre_auth, 1024);
-        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2)]);
+        assert_eq!(got(&o), [(5, 5), (1, 1), (1024, 8), (16, 2), (8, 8)]);
     }
 
     #[test]

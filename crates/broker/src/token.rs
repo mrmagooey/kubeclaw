@@ -864,6 +864,76 @@ impl SecretAdminVerify for VerifyingKeyRing {
     }
 }
 
+/// `typ` of the broker-to-coordinator egress-event report token (cycle E1, spec V3).
+pub const TYP_EGRESS_REPORT: &str = "egress-report";
+/// The `aud` an `egress-report` token is pinned to.
+pub const EGRESS_REPORT_AUDIENCE: &str = "coordinator";
+/// How long a minted `egress-report` token lives (spec V3: 120 s; the reporter re-mints at most every 60 s).
+pub const EGRESS_REPORT_TTL_SECS: i64 = 120;
+const EGRESS_REPORT_MAX_JTI_LEN: usize = 64;
+
+/// Claims of an `egress-report` token: `{typ:"egress-report", aud:"coordinator", jti, iat, exp}` and nothing else. It
+/// authorises exactly one thing: posting a batch of denied-egress events to the coordinator's `/v1/egress-events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressReportClaims {
+    pub typ: String,
+    pub aud: String,
+    pub jti: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
+impl KeyRing {
+    /// Mints an `egress-report` token (`typ` `egress-report`, `aud` `coordinator`, 120 s TTL). No other verifier accepts it.
+    pub fn mint_egress_report(&self) -> anyhow::Result<String> {
+        let iat = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::ZERO)?;
+        let exp = iat
+            .checked_add(EGRESS_REPORT_TTL_SECS)
+            .ok_or_else(|| anyhow::anyhow!("egress-report token expiry overflows i64"))?;
+        self.sign(&EgressReportClaims {
+            typ: TYP_EGRESS_REPORT.to_string(),
+            aud: EGRESS_REPORT_AUDIENCE.to_string(),
+            jti: uuid::Uuid::new_v4().to_string(),
+            iat,
+            exp,
+        })
+    }
+}
+
+/// The coordinator-side verifier of `egress-report` tokens, as an extension trait on the SDK's `VerifyingKeyRing`.
+pub trait EgressReportVerify {
+    /// Fully fail-closed verification against the current clock.
+    fn verify_egress_report(&self, token: &str) -> anyhow::Result<EgressReportClaims>;
+}
+
+impl EgressReportVerify for VerifyingKeyRing {
+    /// Unknown `kid`, bad signature, expiry (zero leeway), `aud != coordinator`, `typ != egress-report`, a lifetime
+    /// outside `1..=120` seconds, or a missing/oversized `jti` are all `Err`.
+    fn verify_egress_report(&self, token: &str) -> anyhow::Result<EgressReportClaims> {
+        let decoding_key = self.decoding_key(token)?;
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.leeway = 0;
+        validation.set_audience(&[EGRESS_REPORT_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        let claims =
+            jsonwebtoken::decode::<EgressReportClaims>(token, &decoding_key, &validation)?.claims;
+        if claims.typ != TYP_EGRESS_REPORT {
+            anyhow::bail!("token typ '{}' is not an egress-report token", claims.typ);
+        }
+        let lifetime = claims
+            .exp
+            .checked_sub(claims.iat)
+            .ok_or_else(|| anyhow::anyhow!("egress-report token timestamps overflow"))?;
+        if !(1..=EGRESS_REPORT_TTL_SECS).contains(&lifetime) {
+            anyhow::bail!("egress-report token lifetime {lifetime}s is outside 1..={EGRESS_REPORT_TTL_SECS}s");
+        }
+        if claims.jti.is_empty() || claims.jti.len() > EGRESS_REPORT_MAX_JTI_LEN {
+            anyhow::bail!("egress-report token has no usable jti");
+        }
+        Ok(claims)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3234,4 +3304,86 @@ mod tests {
 
     // ---- the identity token's wire format as documented (docs/capability-author-guide.md, section 5b) ----
 
+
+    #[test]
+    fn egress_report_tokens_are_refused_by_every_other_verifier() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let token = ring.mint_egress_report().unwrap();
+        let claims = vr.verify_egress_report(&token).expect("positive control");
+        assert_eq!(claims.typ, "egress-report");
+        assert_eq!(claims.aud, "coordinator");
+        assert_eq!(claims.exp - claims.iat, 120);
+        assert!(ring.verify(&token).is_err(), "broker verifier");
+        assert!(ring.verify_tunnel(&token).is_err(), "tunnel verifier");
+        assert!(ring.verify_delegation(&token).is_err(), "delegation verifier");
+        assert!(vr.verify_secret_admin(&token).is_err(), "secret-admin verifier");
+        assert!(vr.verify_identity(&token, EGRESS_REPORT_AUDIENCE).is_err(), "identity verifier");
+        assert!(vr.verify_identity(&token, GATEWAY_AUDIENCE).is_err(), "identity verifier");
+    }
+
+    #[test]
+    fn other_tokens_are_refused_by_the_egress_report_verifier() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let broker = ring
+            .mint("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
+            .unwrap();
+        let tunnel = ring
+            .mint_tunnel("w", "p", &[CredentialId("a".into())], Duration::from_secs(60))
+            .unwrap();
+        let identity = ring
+            .mint_identity("p", "chan", "conv", EGRESS_REPORT_AUDIENCE, Duration::from_secs(60))
+            .unwrap();
+        let delegation = ring
+            .mint_delegation(
+                &DelegationClaims {
+                    agent_run: None,
+                    guard_hops: None,
+                    sub: "p".into(),
+                    via: "capability:docs".into(),
+                    mode: DelegationMode::Service,
+                    turn_id: None,
+                    channel_instance: None,
+                    conversation_ref: None,
+                    depth: 1,
+                    epoch: Some(0),
+                    task_id: None,
+                },
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let admin = ring.mint_secret_admin(&"a".repeat(64)).unwrap();
+        for (name, token) in [
+            ("broker", &broker),
+            ("tunnel", &tunnel),
+            ("identity", &identity),
+            ("delegation", &delegation),
+            ("secret-admin", &admin),
+        ] {
+            assert!(
+                vr.verify_egress_report(token).is_err(),
+                "a {name} token must not be accepted as an egress-report token"
+            );
+        }
+    }
+
+    #[test]
+    fn an_egress_report_token_with_the_wrong_audience_or_typ_is_refused() {
+        let ring = KeyRing::generate("k1");
+        let vr = ring.verifying_only();
+        let iat = sdk_expiry_secs(Duration::ZERO).unwrap();
+        for (typ, aud) in [("egress-report", "kubeclaw-gateway"), ("delegation", "coordinator")] {
+            let t = ring
+                .sign(&EgressReportClaims {
+                    typ: typ.into(),
+                    aud: aud.into(),
+                    jti: "j".into(),
+                    iat,
+                    exp: iat + 60,
+                })
+                .unwrap();
+            assert!(vr.verify_egress_report(&t).is_err(), "{typ}/{aud}");
+        }
+    }
 }

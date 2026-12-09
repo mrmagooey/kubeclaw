@@ -41,6 +41,7 @@ pub mod approval_api;
 mod approval_routes;
 pub mod audit_export;
 mod audit_routes;
+mod egress_routes;
 mod binding_routes;
 pub mod catalog_drift;
 mod channel_instance_routes;
@@ -797,6 +798,7 @@ fn router_routes() -> AdminRoutes {
         .put("/admin/groups/:name/members/:username", group_routes::add_group_member_route, Access::admin("admin:groups"))
         .delete("/admin/groups/:name/members/:username", group_routes::remove_group_member_route, Access::admin("admin:groups"))
         .get("/admin/audit/authz", audit_routes::list_authz_audit_route, Access::read("admin:audit"))
+        .get("/admin/egress-events", egress_routes::list_egress_events_route, Access::read("admin:audit"))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

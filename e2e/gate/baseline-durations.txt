@@ -46,6 +46,7 @@
 18.00 schedule_lifecycle 1
 18.00 tool_pod_small 3
 106.00 tool_direct_egress 1
+75.00 egress_events 1
 17.00 graceful_shutdown 2
 16.00 capability_credentials 5
 16.00 https_proxy 6

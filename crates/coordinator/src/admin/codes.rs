@@ -314,6 +314,7 @@ pub const CODES: &[CodeSpec] = &[
         "the subject kind is not `user` or `group`",
     ),
     c("invalid_verdict", 400, "an unknown verdict"),
+    c("invalid_reason", 400, "an unknown egress reason"),
     c(
         "invalid_entries",
         400,
@@ -653,7 +654,7 @@ pub const CODES: &[CodeSpec] = &[
         400,
         "the date range is longer than 400 days",
     ),
-    c("invalid_source", 400, "an unknown usage source"),
+    c("invalid_source", 400, "an unknown usage or egress event source"),
     c("invalid_group_by", 400, "an unknown `group_by`"),
     c("invalid_metric", 400, "an unknown budget metric"),
     c("invalid_period", 400, "an unknown budget period"),

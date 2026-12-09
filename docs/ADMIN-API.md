@@ -166,6 +166,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_profile` | 400 | - | `profile` is not valid |
 | `invalid_query` | 400 | - | the query string is not valid |
 | `invalid_range` | 400 | - | the range starts after it ends |
+| `invalid_reason` | 400 | - | an unknown egress reason |
 | `invalid_refill` | 400 | - | the quota refill rate is not valid |
 | `invalid_request` | 400 | - | the request is malformed |
 | `invalid_resource` | 400 | - | an unknown admin resource |
@@ -174,7 +175,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_sandbox` | 400 | - | the sandbox does not validate |
 | `invalid_secret_mode` | 400 | - | exactly one of `secret` and `per_user` is required |
 | `invalid_since` | 400 | - | `since` is not an RFC 3339 timestamp |
-| `invalid_source` | 400 | - | an unknown usage source |
+| `invalid_source` | 400 | - | an unknown usage or egress event source |
 | `invalid_status` | 400 | - | an unknown status |
 | `invalid_subject` | 400 | - | the subject names none or both of its alternatives, or does not exist as written |
 | `invalid_subject_kind` | 400 | - | the subject kind is not `user` or `group` |
@@ -2005,6 +2006,26 @@ the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always pres
 | `created_at` | RFC 3339 | when the row was written |
 
 Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource=` (exact match), `since=<RFC 3339>` (at or after), `until=<RFC 3339>` (before).
+
+### GET /admin/egress-events
+
+Grant `admin:audit`, read. The outbound attempts the tool broker refused or that failed (INSTALL, "Egress events"), aggregated: one row per source, attribution scope, `entry`, `dest` and `reason`, with a `count` and the first and last time seen. Newest id first, keyset-paged (`limit`, `cursor`; the same defaults and maximum as [GET /admin/audit/authz](#get-adminauditauthz)). A row carries these keys, always present:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | integer | the row id (the cursor is keyset on it) |
+| `source` | string | `broker` (`cni` is reserved for a later cycle) |
+| `scope` | string | the attribution key: `job:<id>` (a registered tool Job or background task), `workload:<id>` (the broker token named a workload no row exists for yet), `turn:<id>`, `principal:<id>` or `unattributed` |
+| `entry` | string | the broker entry the attempt came through (a catalog target name, or the proxy entry) |
+| `dest` | string | `host:port` or `ip:port` only, lower-cased; `*` on a fold row |
+| `reason` | string | `not_admitted`, `invalid_token`, `no_credential`, `deny_list`, `dns_failed`, `redirect_refused` (reserved: no broker site reports it yet), `cap_reached`, `dial_failed`, `upstream_error`, `tls_failed` or `not_ipv4`; `other` on a fold row |
+| `workload` | string or `null` | the broker token's `workload` claim |
+| `user` | user reference or `null` | the user (the table column is `principal`; the API key follows convention 8); `null` for an unattributed row; `username` inside it is `null` once the user is gone |
+| `job_id`, `turn_id`, `call_id`, `tool`, `task_id`, `agent_run_id` | string or `null` | the attribution the job's registration gave (a mapping always wins over what the event itself said) |
+| `count` | integer | how many attempts the row stands for |
+| `first_seen`, `last_seen` | RFC 3339 | the earliest and the latest attempt |
+
+A scope holds at most 50 distinct (`entry`, `dest`, `reason`) rows per job or turn, and 10,000 in `unattributed` and `workload:*` together; further attempts are added to one fold row of that scope (`entry` `*`, `dest` `*`, `reason` `other`, no workload). The route is admin-only (there is no `/v1` or delegated view), so the rows with no user (`scope` `unattributed` or `workload:*`) are visible only to a caller holding `admin:audit`. Filters: `user=<user id or username>` (`404` when a username is unknown), `turn=`, `tool=`, `reason=` (`400 invalid_reason`), `source=broker|cni` (`400 invalid_source`), `since=<RFC 3339>` (rows last seen at or after it, `400 invalid_since`). Unknown parameters are `400 unknown_parameter`. **Paging is not a snapshot:** the order is id descending and a walk by `cursor` is stable for the rows it has not reached, but a row can change between two pages: it gains a count and a later `last_seen` when more attempts arrive, and when a job's registration is first seen the rows stored under `workload:<id>` move to `job:<id>` (their `id` is kept, their `scope`, `user`, `turn_id` and the other attribution columns change). A row can therefore appear with newer values than the page before it showed, but it is not skipped or listed twice because of the move. Rows are deleted `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` days (default 30) after `last_seen`, and with the user's other data on a principal erase. `kubeclaw-admin egress-events list`.
 
 ### GET /admin/audit/authz/export
 

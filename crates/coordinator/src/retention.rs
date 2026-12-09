@@ -1,7 +1,7 @@
 //! The `retention` loop (docs/specs/2026-11-29-v2-retention.md T2-T8, T12): one pass deletes aged operational rows class by class in
 //! bounded batches, so lock time and WAL per statement stay small. The pass is [`run_pass`], callable from tests.
 //!
-//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`. A class whose day setting
+//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `egress_event`, `egress_workload`, `blob`. A class whose day setting
 //! is 0 is skipped (`blob` has no setting: the orphan sweep always runs). Each class has its own error scope: an error ends that class
 //! for this pass, is recorded in the report and the next class still runs.
 //!
@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The `class` label values, in pass order.
-pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "usage", "usage_daily", "blob"];
+pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "usage", "usage_daily", "egress_event", "egress_workload", "blob"];
 
 /// The `class` label value of the conversation step (its series is created at 0 with the store classes').
 pub const CONVERSATION_CLASS: &str = "conversation";
@@ -78,6 +78,8 @@ pub struct RetentionSettings {
     pub usage_days: u32,
     /// The `llm_usage_daily` rollup (`KUBECLAW_RETENTION_USAGE_DAILY_DAYS`, default 400, at least 32 when set).
     pub usage_daily_days: u32,
+    /// `KUBECLAW_EGRESS_EVENT_RETENTION_DAYS` (default 30): both egress tables (`egress_event` by `last_seen`, `egress_workload` by `created_at`).
+    pub egress_event_days: u32,
     /// `KUBECLAW_RETENTION_CONVERSATION_DAYS`: the deployment default idle age of a conversation (0 = keep). Used only by the
     /// coordinator-side conversation step ([`run_conversation_pass`]), never by [`run_pass_until`]'s store classes.
     pub conversation_days: u32,
@@ -93,6 +95,7 @@ impl RetentionSettings {
             turn_days: c.retention_turn_days,
             usage_days: c.retention_usage_days,
             usage_daily_days: c.retention_usage_daily_days,
+            egress_event_days: c.retention_egress_event_days,
             conversation_days: c.retention_conversation_days,
         }
     }
@@ -204,6 +207,7 @@ pub async fn run_pass_until(pool: &PgPool, settings: &RetentionSettings, opts: P
             "turn" => settings.turn_days > 0,
             "usage" => settings.usage_days > 0,
             "usage_daily" => settings.usage_daily_days > 0,
+            "egress_event" | "egress_workload" => settings.egress_event_days > 0,
             _ => true,
         };
         let error = if enabled {
@@ -331,6 +335,22 @@ async fn run_class(
                     store::prune_usage_batch(pool, days(s.usage_days), batch).await?
                 } else {
                     store::prune_usage_daily_batch(pool, days(s.usage_daily_days), batch).await?
+                };
+                p.record(class, n);
+                if counted_done(n, batch) {
+                    break;
+                }
+            }
+        }
+        "egress_event" | "egress_workload" => {
+            while !cap_reached(p.batches, opts.max_batches) {
+                if p.batches > 0 && before_next_batch(opts, stop).await {
+                    return Ok(true);
+                }
+                let n = if class == "egress_event" {
+                    store::prune_egress_events_batch(pool, days(s.egress_event_days), batch).await?
+                } else {
+                    store::prune_egress_workloads_batch(pool, days(s.egress_event_days), batch).await?
                 };
                 p.record(class, n);
                 if counted_done(n, batch) {
@@ -503,6 +523,8 @@ pub fn keep_forever_classes(s: &RetentionSettings) -> Vec<&'static str> {
         ("turn", s.turn_days),
         ("usage", s.usage_days),
         ("usage_daily", s.usage_daily_days),
+        ("egress_event", s.egress_event_days),
+        ("egress_workload", s.egress_event_days),
         (CONVERSATION_CLASS, s.conversation_days),
     ]
     .into_iter()
@@ -598,7 +620,7 @@ mod tests {
     }
 
     fn settings(days: u32) -> RetentionSettings {
-        RetentionSettings { audit_days: days, outbox_days: days, task_result_days: days, agent_run_days: days, turn_days: days, usage_days: days, usage_daily_days: days, conversation_days: days }
+        RetentionSettings { audit_days: days, outbox_days: days, task_result_days: days, agent_run_days: days, turn_days: days, usage_days: days, usage_daily_days: days, conversation_days: days, egress_event_days: days }
     }
 
     #[test]
@@ -612,6 +634,7 @@ mod tests {
             usage_days: 90,
             usage_daily_days: 400,
             conversation_days: 0,
+            egress_event_days: 30,
         };
         assert_eq!(keep_forever_classes(&defaults), ["audit", "task_result", "agent_run", "conversation"]);
         assert!(keep_forever_classes(&settings(7)).is_empty(), "every class set: nothing to log");

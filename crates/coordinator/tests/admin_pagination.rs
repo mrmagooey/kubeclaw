@@ -27,6 +27,7 @@ const LIST_ROUTES: &[&str] = &[
     "/admin/turns",
     "/admin/groups",
     "/admin/audit/authz",
+    "/admin/egress-events",
 ];
 
 async fn setup() -> (

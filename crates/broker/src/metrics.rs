@@ -12,6 +12,9 @@
 //! * `kubeclaw_broker_tunnels_active`: CONNECT pipes open now (public, tcp and tunnel entries alike).
 //! * `kubeclaw_broker_token_rejections_total{reason}`: one per presented token a verifier refused, on either listener.
 //! * `kubeclaw_broker_dns_denied_total`: DNS answers the filtering resolver refused (every address denied or non-IPv4).
+//! * `kubeclaw_broker_egress_events_dropped_total{kind}`: denied/failed-attempt events the coordinator reporter dropped because
+//!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`; `rejected` counts events in a batch the
+//!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried.
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
 //! upstream replied and the broker's own status:
@@ -57,6 +60,12 @@ static TOKEN_REJECTIONS: CounterVec = CounterVec::new(
 static DNS_DENIED: Counter = Counter::new(
     "kubeclaw_broker_dns_denied_total",
     "DNS answers refused by the broker's filtering resolver.",
+);
+
+static EGRESS_EVENTS_DROPPED: CounterVec = CounterVec::new(
+    "kubeclaw_broker_egress_events_dropped_total",
+    "Egress events the coordinator reporter dropped because its queue was full, by queue kind.",
+    &["kind"],
 );
 
 /// The closed set of `outcome` label values.
@@ -148,6 +157,11 @@ pub(crate) fn dns_denied() {
     DNS_DENIED.inc();
 }
 
+/// Counts `n` egress events the reporter dropped from the `attributed` or `anonymous` queue.
+pub(crate) fn egress_events_dropped(kind: &'static str, n: u64) {
+    EGRESS_EVENTS_DROPPED.add(&[kind], n);
+}
+
 /// Counts a token refused with a fixed reason word.
 pub(crate) fn token_rejected_with(reason: &'static str) {
     TOKEN_REJECTIONS.inc(&[reason]);
@@ -232,13 +246,14 @@ pub fn parse_bind(raw: Option<&str>) -> anyhow::Result<Option<std::net::SocketAd
     }
 }
 
-/// All four families.
+/// All families.
 pub fn render_all() -> String {
     let mut out = String::new();
     REQUESTS.render(&mut out);
     TUNNELS_ACTIVE.render(&mut out);
     TOKEN_REJECTIONS.render(&mut out);
     DNS_DENIED.render(&mut out);
+    EGRESS_EVENTS_DROPPED.render(&mut out);
     out
 }
 
@@ -279,6 +294,7 @@ mod tests {
             ("kubeclaw_broker_tunnels_active", "gauge"),
             ("kubeclaw_broker_token_rejections_total", "counter"),
             ("kubeclaw_broker_dns_denied_total", "counter"),
+            ("kubeclaw_broker_egress_events_dropped_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

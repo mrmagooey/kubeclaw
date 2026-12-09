@@ -373,6 +373,7 @@ fn instances_runtime_views() -> Vec<R> {
             .q("resource=admin:roles")
             .collection(),
         r("GET", "/admin/audit/authz/export", Root, Stream).stream(),
+        r("GET", "/admin/egress-events", Root, LIST).collection(),
     ]
 }
 

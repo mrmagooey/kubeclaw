@@ -1795,7 +1795,7 @@ async fn a_hostile_principal_cannot_forge_an_audit_record_or_field() {
     // mistaken for the real fields.
     assert!(
         line.ends_with(&format!(
-            "entry=ranged dest={dest_ip}:{} decision=allowed",
+            "workload=test-workload entry=ranged dest={dest_ip}:{} decision=allowed reason=-",
             upstream.port()
         )),
         "the real entry/dest/decision fields were not the ones at the end of the line: {line}"

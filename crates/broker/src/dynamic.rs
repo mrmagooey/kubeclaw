@@ -43,6 +43,7 @@ use zeroize::Zeroizing;
 use crate::catalog::{deny_list, ipv4_is_denied, Catalog};
 use crate::connect::Resolver;
 use crate::dns_filter::{is_resolver_denied, ResolverDenied};
+use crate::egress_report::{reason_word, send_error_reason, Reason, Who};
 use crate::proxy::{
     coded_refusal, escape_for_audit_line, has_dotdot_segment, opaque_error,
     relay_upstream_response, strip_hop_by_hop_and_ws_header_names, strip_inbound_auth_headers,
@@ -504,14 +505,15 @@ fn log_line(line: String) {
 /// principal (`sub`), the token's `pri`, service id, owner, destination and
 /// the decision. Never a value, never a token.
 pub(crate) fn dynamic_audit_text(
-    sub: &str,
+    who: Who<'_>,
     pri: &str,
     svc: Uuid,
     owner: Option<Uuid>,
     dest: &str,
     decision: &str,
-    tid: &str,
+    reason: Option<Reason>,
 ) -> String {
+    let tid = who.turn;
     let owner = owner.map_or_else(|| "-".to_string(), |u| u.to_string());
     let pri = if pri.is_empty() { "-" } else { pri };
     // Appended LAST so every existing prefix match (tests, e2e, operators' greps) still holds.
@@ -521,10 +523,12 @@ pub(crate) fn dynamic_audit_text(
         format!(" turn={}", escape_for_audit_line(tid))
     };
     format!(
-        "kubeclaw-broker: audit principal={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision}{turn}",
-        escape_for_audit_line(sub),
+        "kubeclaw-broker: audit principal={} workload={} pri={} entry=svc:{svc} owner={owner} dest={} decision={decision} reason={}{turn}",
+        escape_for_audit_line(who.principal),
+        escape_for_audit_line(who.workload),
         escape_for_audit_line(pri),
         escape_for_audit_line(dest),
+        reason_word(reason),
     )
 }
 
@@ -642,6 +646,7 @@ impl Resolve for DynamicResolver {
                 .lookup(&host, 0)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let not_ipv4 = crate::dns_filter::all_ipv6(&addrs);
             let (survivors, discarded) =
                 filter_dynamic_addrs(addrs, &internal_ranges, api_server, &allow_private);
             if discarded > 0 {
@@ -651,7 +656,10 @@ impl Resolve for DynamicResolver {
                 ));
             }
             if survivors.is_empty() {
-                return Err(Box::new(ResolverDenied { host: host.clone() })
+                return Err(Box::new(ResolverDenied {
+                    host: host.clone(),
+                    not_ipv4,
+                })
                     as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(survivors.into_iter()) as Addrs)
@@ -769,16 +777,13 @@ fn audit(
     owner: Option<Uuid>,
     dest: &str,
     decision: &str,
+    reason: Option<Reason>,
 ) {
-    log_line(dynamic_audit_text(
-        &claims.sub,
-        &claims.pri,
-        svc,
-        owner,
-        dest,
-        decision,
-        &claims.tid,
-    ));
+    let who = Who::of(claims);
+    log_line(dynamic_audit_text(who, &claims.pri, svc, owner, dest, decision, reason));
+    if let Some(reason) = reason {
+        crate::egress_report::report(&format!("svc:{svc}"), dest, reason, who);
+    }
 }
 
 /// Handles one dynamic-service request. Called from `proxy_handler` for any
@@ -816,7 +821,7 @@ pub(crate) async fn handle(
     };
 
     if claims.svc.len() > MAX_SVC_ON_VERIFY {
-        audit(&claims, svc_id, None, "-", "denied");
+        audit(&claims, svc_id, None, "-", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!(
@@ -827,7 +832,7 @@ pub(crate) async fn handle(
         );
     }
     let Some(desc) = claims.svc.iter().find(|d| d.id == svc_id) else {
-        audit(&claims, svc_id, None, "-", "denied");
+        audit(&claims, svc_id, None, "-", "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::FORBIDDEN,
             format!("token does not carry a descriptor for service {svc_id}"),
@@ -839,7 +844,8 @@ pub(crate) async fn handle(
     let authorized = match check_descriptor(desc, &claims.pri, dynamic.policy()) {
         Ok(a) => a,
         Err(refusal) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            let reason = if refusal == DescriptorRefusal::IpLiteralHost { Reason::DenyList } else { Reason::NotAdmitted };
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(reason));
             let detail = format!("dynamic service {svc_id}: descriptor refused: {refusal:?}");
             return match refusal.code() {
                 Some(code) => coded(StatusCode::FORBIDDEN, code, detail),
@@ -851,7 +857,7 @@ pub(crate) async fn handle(
     // The forwarded path is never percent-decoded; reject traversal on the
     // decoded form, and a raw backslash (the `url` crate treats it as `/`).
     if has_dotdot_segment(rest) || rest.contains('\\') {
-        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
         return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
     }
     let mut url = format!(
@@ -867,7 +873,7 @@ pub(crate) async fn handle(
     let mut parsed = match reqwest::Url::parse(&url) {
         Ok(u) => u,
         Err(e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
             return opaque_error(
                 StatusCode::BAD_REQUEST,
                 format!("dynamic service {svc_id}: upstream URL does not parse: {e}"),
@@ -881,7 +887,7 @@ pub(crate) async fn handle(
         || parsed.host_str() != Some(desc.host.as_str())
         || parsed.port_or_known_default() != Some(desc.port)
     {
-        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
         return coded(
             StatusCode::FORBIDDEN,
             CODE_DESTINATION_DENIED,
@@ -897,7 +903,7 @@ pub(crate) async fn handle(
     if matches!(desc.position, ServicePosition::JsonBody { .. })
         && crate::position::check_json_request(&out_headers, &body).is_err()
     {
-        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NotAdmitted));
         return opaque_error(
             StatusCode::BAD_REQUEST,
             format!("dynamic service {svc_id}: request body is not a JSON object"),
@@ -908,7 +914,7 @@ pub(crate) async fn handle(
     let stored = match state.secrets.get(&authorized.locator).await {
         Ok(s) => s,
         Err(SecretError::NotFound) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
             return coded(
                 StatusCode::FAILED_DEPENDENCY,
                 CODE_SECRET_MISSING,
@@ -916,7 +922,7 @@ pub(crate) async fn handle(
             );
         }
         Err(SecretError::Denied) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
             return opaque_error(
                 StatusCode::FORBIDDEN,
                 format!("dynamic service {svc_id}: secret store refused the locator"),
@@ -924,7 +930,7 @@ pub(crate) async fn handle(
             );
         }
         Err(SecretError::Unavailable(detail)) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
             return coded(
                 StatusCode::SERVICE_UNAVAILABLE,
                 CODE_SECRET_STORE_UNAVAILABLE,
@@ -936,7 +942,7 @@ pub(crate) async fn handle(
         authorized.required_binding.as_ref(),
         stored.binding.as_ref(),
     ) {
-        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
         return coded(
             StatusCode::FORBIDDEN,
             CODE_BINDING_MISMATCH,
@@ -946,7 +952,7 @@ pub(crate) async fn handle(
 
     let mut query: Option<String> = uri.query().map(str::to_owned);
     if let Err(e) = stamp_dynamic(&desc.position, &stored.value, &mut query, &mut body, &mut out_headers) {
-        audit(&claims, svc_id, desc.owner, &dest, "denied");
+        audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::NoCredential));
         return match e {
             StampError::Secret(why) => opaque_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -972,7 +978,7 @@ pub(crate) async fn handle(
     match upstream_req.send().await {
         Ok(resp) => {
             if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
-                audit(&claims, svc_id, desc.owner, &dest, "denied");
+                audit(&claims, svc_id, desc.owner, &dest, "denied", Some(Reason::UpstreamError));
                 return opaque_error(
                     StatusCode::BAD_GATEWAY,
                     format!(
@@ -981,11 +987,11 @@ pub(crate) async fn handle(
                     "upstream request failed",
                 );
             }
-            audit(&claims, svc_id, desc.owner, &dest, "allowed");
+            audit(&claims, svc_id, desc.owner, &dest, "allowed", None);
             relay_upstream_response(resp)
         }
         Err(e) if is_resolver_denied(&e) => {
-            audit(&claims, svc_id, desc.owner, &dest, "denied");
+            audit(&claims, svc_id, desc.owner, &dest, "denied", Some(send_error_reason(&e)));
             coded(
                 StatusCode::FORBIDDEN,
                 CODE_DESTINATION_DENIED,
@@ -995,11 +1001,14 @@ pub(crate) async fn handle(
                 ),
             )
         }
-        Err(e) => opaque_error(
+        Err(e) => {
+            audit(&claims, svc_id, desc.owner, &dest, "error", Some(send_error_reason(&e)));
+            opaque_error(
             StatusCode::BAD_GATEWAY,
             format!("dynamic service {svc_id}: upstream request failed: {}", e.without_url()),
             "upstream request failed",
-        ),
+            )
+        }
     }
 }
 
@@ -1931,13 +1940,13 @@ mod tests {
         let id = uid(9);
         let owner = uid(1);
         let line = dynamic_audit_text(
-            "user:al ice\nentry=fake",
+            Who::named("user:al ice\nentry=fake"),
             &owner.to_string(),
             id,
             Some(owner),
             "api.acme.test:443",
             "allowed",
-            "",
+            None,
         );
         assert!(!line.contains('\n'));
         assert!(line.contains(&format!("entry=svc:{id}")), "{line}");
@@ -1945,8 +1954,9 @@ mod tests {
         assert!(line.contains("dest=api.acme.test:443"), "{line}");
         assert!(line.contains("decision=allowed"), "{line}");
         assert!(line.contains("user:al\\ ice\\nentry\\=fake"), "{line}");
-        let none = dynamic_audit_text("sub", "", id, None, "-", "denied", "");
+        let none = dynamic_audit_text(Who::named("sub"), "", id, None, "-", "denied", Some(Reason::NotAdmitted));
         assert!(none.contains("pri=-") && none.contains("owner=-"), "{none}");
+        assert!(none.contains("workload=-") && none.contains("decision=denied reason=not_admitted"), "{none}");
     }
 
     #[test]
@@ -1954,30 +1964,31 @@ mod tests {
         let id = uid(9);
         let owner = uid(1);
         let with = dynamic_audit_text(
-            "sub",
+            Who { principal: "sub", workload: "wl-1", turn: "turn-7f3a" },
             &owner.to_string(),
             id,
             Some(owner),
             "api.acme.test:443",
             "allowed",
-            "turn-7f3a",
+            None,
         );
-        assert!(with.ends_with(" decision=allowed turn=turn-7f3a"), "{with}");
+        assert!(with.ends_with(" decision=allowed reason=- turn=turn-7f3a"), "{with}");
+        assert!(with.contains(" principal=sub workload=wl-1 pri="), "{with}");
         let without = dynamic_audit_text(
-            "sub",
+            Who::named("sub"),
             &owner.to_string(),
             id,
             Some(owner),
             "api.acme.test:443",
             "allowed",
-            "",
+            None,
         );
         assert!(!without.contains("turn="), "{without}");
         assert!(
-            without.ends_with("decision=allowed"),
+            without.ends_with("decision=allowed reason=-"),
             "prefix matches in tests and e2e still hold: {without}"
         );
-        let evil = dynamic_audit_text("sub", "", id, None, "-", "allowed", "t 1\nentry=fake");
+        let evil = dynamic_audit_text(Who { principal: "sub", workload: "-", turn: "t 1\nentry=fake" }, "", id, None, "-", "allowed", None);
         assert!(!evil.contains('\n'), "{evil}");
         assert!(evil.ends_with("turn=t\\ 1\\nentry\\=fake"), "{evil}");
     }
@@ -2104,6 +2115,37 @@ mod resolver_tests {
         ] {
             assert!(denied(&e, host).await, "{host} must be a resolver denial");
         }
+    }
+
+    async fn denial_reason(e: &DynamicEgress, host: &str) -> crate::egress_report::Reason {
+        let err = e
+            .client
+            .get(format!("https://{host}:1/"))
+            .send()
+            .await
+            .expect_err("nothing may be reachable in this test");
+        crate::egress_report::send_error_reason(&err)
+    }
+
+    /// Cycle E1 fix round 1: the resolver refusal says WHY, so an all-IPv6 answer is `not_ipv4` and every other refusal
+    /// (an internal address, a mixed answer with no survivor) is `deny_list`; a name that does not resolve is `dns_failed`.
+    #[tokio::test]
+    async fn resolver_refusals_are_split_into_not_ipv4_deny_list_and_dns_failed() {
+        use crate::egress_report::Reason;
+        let e = egress(
+            &[
+                ("cluster.acme.test", vec![v4("10.96.5.5")]),
+                ("six.acme.test", vec![v6("2001:db8::1")]),
+                ("mapped.acme.test", vec![v6("::ffff:10.96.5.5")]),
+                ("mixed-bad.acme.test", vec![v4("10.96.5.5"), v6("2001:db8::1")]),
+            ],
+            vec![],
+        );
+        assert_eq!(denial_reason(&e, "cluster.acme.test").await, Reason::DenyList);
+        assert_eq!(denial_reason(&e, "six.acme.test").await, Reason::NotIpv4);
+        assert_eq!(denial_reason(&e, "mapped.acme.test").await, Reason::NotIpv4);
+        assert_eq!(denial_reason(&e, "mixed-bad.acme.test").await, Reason::DenyList);
+        assert_eq!(denial_reason(&e, "unknown.acme.test").await, Reason::DnsFailed);
     }
 
     #[tokio::test]
