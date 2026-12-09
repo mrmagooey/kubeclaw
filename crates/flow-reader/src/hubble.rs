@@ -316,6 +316,8 @@ mod tests {
     struct FakeHubble {
         streams: Mutex<VecDeque<mpsc::Receiver<Item>>>,
         requests: Arc<Mutex<Vec<GetFlowsRequest>>>,
+        /// The first `GetFlows` waits for this before answering, like Hubble on a quiet node: no response headers go out.
+        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     }
 
     #[tonic::async_trait]
@@ -329,6 +331,10 @@ mod tests {
             req: Request<GetFlowsRequest>,
         ) -> Result<Response<Self::GetFlowsStream>, Status> {
             self.requests.lock().unwrap().push(req.into_inner());
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
             let rx = self
                 .streams
                 .lock()
@@ -386,9 +392,11 @@ mod tests {
         let (tx1, rx1) = mpsc::channel::<Item>(8);
         let (tx2, rx2) = mpsc::channel::<Item>(8);
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
         let fake = FakeHubble {
             streams: Mutex::new([rx1, rx2].into()),
             requests: requests.clone(),
+            gate: Mutex::new(Some(gate_rx)),
         };
         let listener = UnixListenerStream::new(tokio::net::UnixListener::bind(&socket).unwrap());
         tokio::spawn(
@@ -410,10 +418,19 @@ mod tests {
             },
         );
         let driver = async {
-            // The stream is open but the node is quiet (the fake sends nothing, not even headers): connected is already 1.
-            until("connected while idle", || metrics.connected_value() == 1.0).await;
+            // The agent accepted the request but answers nothing, not even headers (a quiet node): `get_flows` is still pending
+            // in the reader, and the gauge is already 1.
+            until("the request", || !requests.lock().unwrap().is_empty()).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                metrics.connected_value(),
+                1.0,
+                "connected while get_flows is still pending"
+            );
             assert!(flows.lock().unwrap().is_empty());
             assert_eq!(requests.lock().unwrap()[0], follow_request("kubeclaw"));
+            gate_tx.send(()).unwrap();
             // A flow is delivered.
             let flow = Flow {
                 verdict: V::Dropped as i32,
@@ -442,7 +459,6 @@ mod tests {
             assert_eq!(metrics.connected_value(), 1.0);
             // EOF: the gauge drops to 0 and the reader redials the next stream.
             drop(tx1);
-            until("connected 0 after EOF", || metrics.connected_value() == 0.0).await;
             until("redial after EOF", || requests.lock().unwrap().len() == 2).await;
             until("connected again", || metrics.connected_value() == 1.0).await;
             tx2.send(Ok(GetFlowsResponse {

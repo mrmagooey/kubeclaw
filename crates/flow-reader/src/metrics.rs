@@ -1,7 +1,7 @@
 //! Prometheus families (opt-in `KUBECLAW_FLOW_READER_METRICS_BIND`, like the broker's). Labels are fixed words only; never a pod,
 //! destination, namespace or workload.
 //!
-//! * `kubeclaw_flow_reader_connected`: 1 while a Hubble `GetFlows` stream is open, else 0.
+//! * `kubeclaw_flow_reader_connected`: 1 from a successful dial until the stream ends, else 0.
 //! * `kubeclaw_flow_reader_flows_total{kind}`: flows read, by what became of them (`selected` or the [`crate::select::Ignore`] word).
 //! * `kubeclaw_flow_reader_events_posted_total`: events the coordinator accepted.
 //! * `kubeclaw_flow_reader_events_dropped_total{kind}`: events never delivered: `cap` (over the per-node window cap), `window_full`
@@ -14,11 +14,16 @@ use axum::routing::any;
 use axum::Router;
 use kubeclaw_metrics::{Counter, CounterVec, Gauge};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub struct Metrics {
     connected: Gauge,
+    /// Every `connected` call, in order (tests assert transitions, not polled snapshots).
+    #[cfg(test)]
+    pub(crate) history: Mutex<Vec<bool>>,
     flows: CounterVec,
     posted: Counter,
     dropped: CounterVec,
@@ -33,6 +38,8 @@ impl Default for Metrics {
 impl Metrics {
     pub const fn new() -> Self {
         Metrics {
+            #[cfg(test)]
+            history: Mutex::new(Vec::new()),
             connected: Gauge::new(
                 "kubeclaw_flow_reader_connected",
                 "1 while a Hubble flow stream is open.",
@@ -55,6 +62,8 @@ impl Metrics {
     }
 
     pub fn connected(&self, up: bool) {
+        #[cfg(test)]
+        self.history.lock().unwrap().push(up);
         self.connected.set(if up { 1.0 } else { 0.0 });
     }
 
