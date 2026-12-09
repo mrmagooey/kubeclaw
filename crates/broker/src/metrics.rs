@@ -13,8 +13,8 @@
 //! * `kubeclaw_broker_token_rejections_total{reason}`: one per presented token a verifier refused, on either listener.
 //! * `kubeclaw_broker_dns_denied_total`: DNS answers the filtering resolver refused (every address denied or non-IPv4).
 //! * `kubeclaw_broker_egress_events_dropped_total{kind}`: denied/failed-attempt events the coordinator reporter dropped because
-//!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`. A batch the
-//!   coordinator does not accept is requeued, not dropped.
+//!   a queue was full (oldest first); `kind` is `attributed` (the attempt had a workload) or `anonymous`; `rejected` counts events in a batch the
+//!   coordinator refused for good (a 4xx other than 408 and 429), which is dropped, not retried.
 //!
 //! `outcome` is a closed set decided at ONE point per front door (the wrapper around the handler), from whether an
 //! upstream replied and the broker's own status:

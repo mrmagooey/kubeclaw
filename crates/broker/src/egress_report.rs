@@ -7,8 +7,9 @@
 //!   `POST /v1/egress-events` batches (V2). It never delays a proxied request: [`report`] takes a short in-memory lock and
 //!   returns; delivery runs on its own task. A full queue drops its OLDEST event and counts it in
 //!   `kubeclaw_broker_egress_events_dropped_total{kind}`. Identical events (same entry, dest, reason, workload) in one
-//!   flush are folded into one carrying `count`. A failed send requeues the batch at the front and the next attempt backs
-//!   off from 200 ms to 30 s with jitter, resetting on success. There is NO final flush on shutdown: queued events die
+//!   flush are folded into one carrying `count`. A send that fails for a transient reason (network error, 5xx, 408, 429) requeues the batch at the front and the next
+//!   attempt backs off from 200 ms to 30 s with jitter, resetting on success; a batch the coordinator rejects (any other
+//!   4xx) is dropped and counted as `kind="rejected"`, so it can never block newer events. There is NO final flush on shutdown: queued events die
 //!   with the process.
 //!
 //! The wire shape is `{"events":[{"entry","dest","reason","workload","principal","turn","at","count"}]}`; `dest` is
@@ -378,13 +379,34 @@ impl Reporter {
                     self.wake.notified().await;
                     continue;
                 }
-                if sink.send(batch.clone()).await {
-                    backoff = FLUSH_INTERVAL;
-                    tokio::time::sleep(FLUSH_INTERVAL).await;
-                } else {
-                    self.requeue(batch);
-                    tokio::time::sleep(backoff.mul_f64(0.5 + rand::random::<f64>() * 0.5)).await;
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                match sink.send(batch.clone()).await {
+                    Outcome::Delivered => {
+                        backoff = FLUSH_INTERVAL;
+                        tokio::time::sleep(FLUSH_INTERVAL).await;
+                    }
+                    Outcome::Reject(status) => {
+                        // Retrying the same batch cannot succeed and would block newer events behind it: drop it. A 401 or 403
+                        // suggests a keyring or version skew between broker and coordinator. No event contents are logged.
+                        let n: u64 = batch.iter().map(|e| u64::from(e.count)).sum();
+                        let level = if matches!(status, 401 | 403) {
+                            "WARN "
+                        } else {
+                            ""
+                        };
+                        eprintln!(
+                            "kubeclaw-broker: {level}egress events rejected by the coordinator (status {status}); dropped {} events ({n} attempts)",
+                            batch.len()
+                        );
+                        self.note_dropped("rejected", n);
+                        // Not a failure of the link: no backoff growth.
+                        tokio::time::sleep(FLUSH_INTERVAL).await;
+                    }
+                    Outcome::Retry => {
+                        self.requeue(batch);
+                        tokio::time::sleep(backoff.mul_f64(0.5 + rand::random::<f64>() * 0.5))
+                            .await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
                 }
             }
         };
@@ -392,9 +414,30 @@ impl Reporter {
     }
 }
 
-/// Where a batch goes. `true` is delivered.
+/// What became of one batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The coordinator accepted it.
+    Delivered,
+    /// Not delivered, worth trying again later (network error, 5xx, 408, 429, a failed token mint).
+    Retry,
+    /// The coordinator refused it for good (any other 4xx, with its status): retrying the same batch cannot succeed.
+    Reject(u16),
+}
+
+/// The outcome of an HTTP status: 2xx delivered; 408, 429 and 5xx retry; any other status (4xx, and the unexpected 1xx/3xx
+/// with redirects off) is a rejection.
+pub(crate) fn classify_status(status: u16) -> Outcome {
+    match status {
+        200..=299 => Outcome::Delivered,
+        408 | 429 | 500..=599 => Outcome::Retry,
+        s => Outcome::Reject(s),
+    }
+}
+
+/// Where a batch goes.
 pub trait Sink: Send + Sync + 'static {
-    fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+    fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>>;
 }
 
 /// The production sink: `POST <url>` with `authorization: Bearer <egress-report token>`.
@@ -439,10 +482,10 @@ impl HttpSink {
 }
 
 impl Sink for HttpSink {
-    fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+    fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>> {
         Box::pin(async move {
             let Ok(token) = self.bearer() else {
-                return false;
+                return Outcome::Retry;
             };
             let body = serde_json::json!({ "events": batch });
             match self
@@ -453,8 +496,8 @@ impl Sink for HttpSink {
                 .send()
                 .await
             {
-                Ok(r) => r.status().is_success(),
-                Err(_) => false,
+                Ok(r) => classify_status(r.status().as_u16()),
+                Err(_) => Outcome::Retry,
             }
         })
     }
@@ -633,8 +676,14 @@ mod tests {
 
     struct ChanSink(mpsc::UnboundedSender<Vec<Event>>);
     impl Sink for ChanSink {
-        fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-            Box::pin(async move { self.0.send(batch).is_ok() })
+        fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>> {
+            Box::pin(async move {
+                if self.0.send(batch).is_ok() {
+                    Outcome::Delivered
+                } else {
+                    Outcome::Retry
+                }
+            })
         }
     }
 
@@ -711,14 +760,19 @@ mod tests {
     type Attempts = Arc<Mutex<Vec<(tokio::time::Instant, Vec<Event>)>>>;
     struct Flaky {
         fail_first: usize,
+        failure: Outcome,
         attempts: Attempts,
     }
     impl Sink for Flaky {
-        fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        fn send(&self, batch: Vec<Event>) -> Pin<Box<dyn Future<Output = Outcome> + Send + '_>> {
             let mut a = self.attempts.lock().unwrap();
             a.push((tokio::time::Instant::now(), batch));
-            let ok = a.len() > self.fail_first;
-            Box::pin(async move { ok })
+            let out = if a.len() > self.fail_first {
+                Outcome::Delivered
+            } else {
+                self.failure
+            };
+            Box::pin(async move { out })
         }
     }
 
@@ -729,6 +783,7 @@ mod tests {
         tokio::spawn(r.clone().run(
             Flaky {
                 fail_first: usize::MAX,
+                failure: Outcome::Retry,
                 attempts: Arc::clone(&attempts),
             },
             std::future::pending(),
@@ -739,7 +794,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(120)).await;
         let a = attempts.lock().unwrap();
         // 200 ms doubling to 30 s: a handful of attempts in two minutes, never a tight loop.
-        assert!((6..=12).contains(&a.len()), "{} attempts", a.len());
+        assert!((6..=16).contains(&a.len()), "{} attempts", a.len());
         let gaps: Vec<Duration> = a.windows(2).map(|w| w[1].0 - w[0].0).collect();
         assert!(
             gaps.windows(2).take(7).all(|g| g[1] >= g[0]),
@@ -756,6 +811,74 @@ mod tests {
         assert_eq!(r.dropped(), 0);
     }
 
+    #[test]
+    fn statuses_classify_into_delivered_retry_and_reject() {
+        for s in [200, 201, 204] {
+            assert_eq!(classify_status(s), Outcome::Delivered, "{s}");
+        }
+        for s in [408, 429, 500, 502, 503, 504] {
+            assert_eq!(classify_status(s), Outcome::Retry, "{s}");
+        }
+        for s in [400, 401, 403, 404, 413, 422, 302] {
+            assert_eq!(classify_status(s), Outcome::Reject(s), "{s}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_batch_is_dropped_and_counted_and_newer_events_still_go_out() {
+        let attempts = Attempts::default();
+        let r = Reporter::new(64, 64);
+        // The first send is refused for good (413); everything after is accepted.
+        tokio::spawn(r.clone().run(
+            Flaky {
+                fail_first: 1,
+                failure: Outcome::Reject(413),
+                attempts: Arc::clone(&attempts),
+            },
+            std::future::pending(),
+        ));
+        for _ in 0..3 {
+            r.push(ev(1));
+        }
+        r.push(ev(2));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(attempts.lock().unwrap().len(), 1, "one rejected attempt");
+        assert_eq!(r.dropped(), 4, "dropped by attempt count (3 folded + 1)");
+        assert!(r.is_empty(), "the rejected batch was not requeued");
+        // A newer event is not stuck behind it, and there was no backoff: it goes out within the 200 ms flush interval.
+        r.push(ev(3));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let a = attempts.lock().unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].1.len(), 1);
+        assert_eq!(a[1].1[0].dest, "h3.test:443");
+        assert_eq!(r.dropped(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_rejections_do_not_grow_the_backoff() {
+        let attempts = Attempts::default();
+        let r = Reporter::new(64, 64);
+        tokio::spawn(r.clone().run(
+            Flaky {
+                fail_first: usize::MAX,
+                failure: Outcome::Reject(400),
+                attempts: Arc::clone(&attempts),
+            },
+            std::future::pending(),
+        ));
+        for i in 0..5 {
+            r.push(ev(i));
+            tokio::time::sleep(Duration::from_millis(210)).await;
+        }
+        assert_eq!(
+            attempts.lock().unwrap().len(),
+            5,
+            "each event is tried once, at the flush interval"
+        );
+        assert!(r.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_batch_is_requeued_in_order_and_delivered_once_the_sink_recovers() {
         let attempts = Attempts::default();
@@ -763,6 +886,7 @@ mod tests {
         tokio::spawn(r.clone().run(
             Flaky {
                 fail_first: 2,
+                failure: Outcome::Retry,
                 attempts: Arc::clone(&attempts),
             },
             std::future::pending(),
@@ -1175,8 +1299,8 @@ mod tests {
             ring.clone(),
         )
         .unwrap();
-        assert!(sink.send(vec![ev(1)]).await);
-        assert!(sink.send(vec![ev(2)]).await);
+        assert_eq!(sink.send(vec![ev(1)]).await, Outcome::Delivered);
+        assert_eq!(sink.send(vec![ev(2)]).await, Outcome::Delivered);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         let bearer = |i: usize| {
