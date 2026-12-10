@@ -111,11 +111,10 @@ async fn applied_schema_version_is_the_highest_migration_number() {
     let (pool, _g) = fresh_db().await;
     let v = applied_schema_version(&pool).await.unwrap();
     assert!(v >= 110, "{v}");
-    let max: i64 =
-        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let max: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(i64::from(v), max);
 }
 
@@ -153,7 +152,10 @@ async fn lock_takeable_is_false_while_a_session_holds_the_key_and_true_after_it_
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert!(takeable, "the lock was still held 2 s after the holder closed");
+    assert!(
+        takeable,
+        "the lock was still held 2 s after the holder closed"
+    );
     // B did not keep the lock: a third connection can take it.
     let mut c = PgConnection::connect(&url).await.unwrap();
     assert!(try_lock(&mut c, key).await.unwrap());
