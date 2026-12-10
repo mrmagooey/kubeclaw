@@ -3408,12 +3408,16 @@ Be clear about what this install is: **a single-instance deployment that recover
   (it looks like a crash loop while the first coordinator is alive: intended, scale back to one). A SIGTERM while it waits ends it at once with exit code 0. A Postgres that is reachable but not ready (starting up, shutting down, too many connections) is waited for the same way, retrying every 2 s with a WARN every 30 s; an unreachable host (refused, unresolvable), wrong credentials or a malformed URL stop the process at once and the kubelet restarts it with backoff.
   The holder keeps serving untouched. Any loss of the lock connection restarts the coordinator: if the lock session stops answering (a ping, at once and then
   every 3 s under a 5 s timeout, fails or times out) or the database dropped it (a Postgres restart included), the coordinator logs an ERROR and exits with
-  code 70 at once, without draining (within about 8 s of the loss) and without trying to re-take the lock (a re-taken lock could not rule out that another coordinator held it in
+  code 70 at once, without draining (within about 8 s of the loss: the ping runs every 3 s, and the wait for the connection is inside its 5 s timeout, so a busy connection does not stretch the bound) and without trying to re-take the lock (a re-taken lock could not rule out that another coordinator held it in
   between), so the kubelet restarts it; durable turns resume, and it waits behind a new holder if there is one. A SIGTERM already under way ends it normally instead. A coordinator that loses a node releases the lock when Postgres notices the dead connection (keepalives, about 25 s, at once
   when the socket resets). **Requirements.** The lock connection needs a SESSION-mode connection to Postgres: behind a transaction pooler (PgBouncer in
-  transaction mode) an advisory lock means nothing and nothing detects it, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
+  transaction mode) an advisory lock means nothing; the pooler check logs a WARN when it sees the connection change sessions, but it cannot see every pooler, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
   connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections`.
-  Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
+  **The per-replica lock and row.** Every coordinator process also takes a second session lock, one of its own, and writes a `coordinator_instance` row (its id, pod, ports, mode and
+  a heartbeat every 5 s; a clean stop marks it stopped, and rows older than 7 days are pruned). Losing that second session exits the process with code 70 the same way. The row is
+  informational today and never changes how one coordinator behaves. The coordinator mode is not a setting to flip on a running install: a change of mode in either direction is a
+  full stop (scale to 0, change the mode, scale up), never a rolling change.   Early in start-up the coordinator answers `/healthz` (200) and `/readyz` (503 `starting: <phase>`) on the blob port (9001) while it migrates, so a long migration is not a failed
+  liveness probe; the startupProbe still applies, and the pod becomes Ready only when the coordinator serves. Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
   (risks 111, 169, 420; the lock's own residuals are risks 417 and 443).
 - **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
   the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per
@@ -3473,7 +3477,7 @@ process resumes every row the dead one owned, with no lease to wait out.
   scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
   the missed occurrences collapsed. The singleton lock above keeps a second process from starting beside the first; a frozen owner now waits behind the lock
   too. What remains (risk 417) is the time between the database dropping the owner's session (a Postgres restart, `pg_terminate_backend`, a partition) and
-  the owner noticing it, at most about 15 s, during which a successor may hold the lock while the old process still writes.
+  the owner noticing it, at most about 8 s (a database-side drop of a client that died is found by the server keepalives in about 25 s), during which a successor may hold the lock while the old process still writes.
 
 The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
 replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".

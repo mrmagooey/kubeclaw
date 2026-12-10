@@ -29,6 +29,9 @@ fn install_documents_the_singleton_lock_and_what_a_second_pod_does() {
             "`kubeclaw_coordinator_singleton_held`",
             "kubeclaw_coordinator_singleton_held == 0",
             "about 25 s",
+            "within about 8 s of the loss",
+            "at most about 8 s",
+            "a change of mode in either direction is a full stop",
         ],
     );
 }
