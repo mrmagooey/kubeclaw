@@ -154,6 +154,12 @@ mod tests {
     }
 
     #[test]
+    fn active_mode_without_the_gate_stops_startup_before_the_configuration_is_otherwise_used() {
+        let e = err_of(&[("KUBECLAW_COORDINATOR_MODE", "active")]);
+        assert!(e.contains("KUBECLAW_COORDINATOR_MODE") && e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{e}");
+    }
+
+    #[test]
     fn unset_parameters_take_their_defaults() {
         let p = from_env_with(&[]).unwrap();
         assert_eq!(

@@ -241,6 +241,10 @@ pub struct CoordinatorConfig {
     /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
     #[doc(hidden)]
     pub singleton_lock: bool,
+    /// `KUBECLAW_COORDINATOR_MODE` (`single` default | `active`; `active` needs the hidden `KUBECLAW_UNSTABLE_ALLOW_ACTIVE=1`).
+    pub mode: CoordinatorMode,
+    /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
+    pub leader_poll: std::time::Duration,
     /// `KUBECLAW_RETENTION_TICK_SECS` (`1..=3600`): both the initial delay and the period of the retention loop. `None` (unset):
     /// 300 s initial delay, 3600 s period. A short period only makes passes more frequent; the batch limits are unchanged.
     pub retention_tick_secs: Option<u64>,
@@ -400,6 +404,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
             .field("startup_claim_all", &self.startup_claim_all)
             .field("singleton_lock", &self.singleton_lock)
+            .field("mode", &self.mode)
+            .field("leader_poll", &self.leader_poll)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -608,24 +614,8 @@ impl CoordinatorConfig {
     /// passes `std::env::var_os`, tests pass a map. A string setting whose value is not UTF-8 reads as unset, as `std::env::var(..).ok()` did.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
         let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
-        let grpc_bind = var("KUBECLAW_GRPC_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9000".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_GRPC_BIND must be a socket address: {e}"))?;
-        let database_url = var("KUBECLAW_DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
-        let blob_bind = var("KUBECLAW_BLOB_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9001".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_BLOB_BIND must be a socket address: {e}"))?;
-        let admin_bind = var("KUBECLAW_ADMIN_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9002".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_ADMIN_BIND must be a socket address: {e}"))?;
-        let gateway_bind = var("KUBECLAW_GATEWAY_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9003".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
+        let (grpc_bind, blob_bind, admin_bind, gateway_bind, database_url) = parse_binds(&var)?;
+        let (mode, leader_poll) = ReplicaSettings::from_lookup(lookup)?;
         let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
@@ -845,6 +835,8 @@ impl CoordinatorConfig {
             turn_resume_max_age_secs,
             startup_claim_all: true,
             singleton_lock: true,
+            mode,
+            leader_poll,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1119,6 +1111,76 @@ impl BackgroundConfig {
     pub fn effective_deadline(&self, manifest_seconds: u32) -> u64 {
         u64::from(manifest_seconds).min(self.max_deadline_seconds)
     }
+}
+
+/// Whether this process runs alone (`single`, the default) or beside peer replicas (`active`, HA-D27). `as_str` is also the value
+/// stored in `coordinator_instance.mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorMode {
+    Single,
+    Active,
+}
+
+impl CoordinatorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoordinatorMode::Single => "single",
+            CoordinatorMode::Active => "active",
+        }
+    }
+}
+
+/// The hidden gate for `active` mode: honoured only when exactly `1`. Not documented in INSTALL until R11 (HA-D27).
+pub const ALLOW_ACTIVE_VAR: &str = "KUBECLAW_UNSTABLE_ALLOW_ACTIVE";
+
+/// `KUBECLAW_COORDINATOR_MODE`: unset or empty = `single`; exactly `single` or `active` (case-sensitive); `active` needs `allow_active`.
+pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::Result<CoordinatorMode> {
+    let Some(raw) = raw else { return Ok(CoordinatorMode::Single) };
+    match raw.to_str() {
+        Some("") | Some("single") => Ok(CoordinatorMode::Single),
+        Some("active") if allow_active => Ok(CoordinatorMode::Active),
+        Some("active") => Err(anyhow::anyhow!(
+            "KUBECLAW_COORDINATOR_MODE=active is not enabled: it needs {ALLOW_ACTIVE_VAR}=1"
+        )),
+        _ => Err(anyhow::anyhow!("KUBECLAW_COORDINATOR_MODE must be `single` or `active`, got {raw:?}")),
+    }
+}
+
+/// `KUBECLAW_COORDINATOR_LEADER_POLL_MS`: default 2000, `500..=10000`.
+pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
+/// The replica-identity settings (mode, gate, leader poll), read together so `CoordinatorConfig::from_lookup` stays short.
+pub struct ReplicaSettings;
+
+impl ReplicaSettings {
+    pub fn from_lookup(
+        lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration)> {
+        let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
+        let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
+        let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
+        Ok((mode, leader_poll))
+    }
+}
+
+/// The four listener binds and the database URL, parsed from `var`.
+fn parse_binds(
+    var: &dyn Fn(&str) -> Result<String, ()>,
+) -> anyhow::Result<(SocketAddr, SocketAddr, SocketAddr, SocketAddr, String)> {
+    let bind = |name: &str, default: &str| -> anyhow::Result<SocketAddr> {
+        var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{name} must be a socket address: {e}"))
+    };
+    let grpc_bind = bind("KUBECLAW_GRPC_BIND", "0.0.0.0:9000")?;
+    let database_url = var("KUBECLAW_DATABASE_URL").map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
+    let blob_bind = bind("KUBECLAW_BLOB_BIND", "0.0.0.0:9001")?;
+    let admin_bind = bind("KUBECLAW_ADMIN_BIND", "0.0.0.0:9002")?;
+    let gateway_bind = bind("KUBECLAW_GATEWAY_BIND", "0.0.0.0:9003")?;
+    Ok((grpc_bind, blob_bind, admin_bind, gateway_bind, database_url))
 }
 
 /// The strict digits-only parser of `parse_turn_max`, generalised: unset = `default`; otherwise ASCII digits only
@@ -1572,6 +1634,9 @@ mod tests {
     /// versa) depending on test execution order.
     const ALL_VARS: &[&str] = &[
         "KUBECLAW_JOB_RUNNER",
+        "KUBECLAW_COORDINATOR_MODE",
+        "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
+        "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
@@ -1665,6 +1730,70 @@ mod tests {
         "KUBECLAW_BROKER_PROXY_URL",
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
+
+    fn os(s: &str) -> std::ffi::OsString {
+        s.into()
+    }
+
+    #[test]
+    fn mode_defaults_to_single_and_empty_is_single() {
+        assert_eq!(parse_mode(None, false).unwrap(), CoordinatorMode::Single);
+        assert_eq!(parse_mode(Some(&os("")), false).unwrap(), CoordinatorMode::Single);
+        assert_eq!(CoordinatorMode::Single.as_str(), "single");
+        assert_eq!(CoordinatorMode::Active.as_str(), "active");
+    }
+
+    #[test]
+    fn active_needs_the_gate_and_the_error_names_both_variables() {
+        let e = parse_mode(Some(&os("active")), false).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_COORDINATOR_MODE") && e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{e}");
+        assert_eq!(parse_mode(Some(&os("active")), true).unwrap(), CoordinatorMode::Active);
+    }
+
+    #[test]
+    fn any_other_value_is_refused_naming_the_variable() {
+        for bad in ["Active", "ha", "true", " active", "ACTIVE"] {
+            for gate in [false, true] {
+                let e = parse_mode(Some(&os(bad)), gate).unwrap_err().to_string();
+                assert!(e.contains("KUBECLAW_COORDINATOR_MODE"), "{bad}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_alone_changes_nothing() {
+        assert_eq!(parse_mode(None, true).unwrap(), CoordinatorMode::Single);
+    }
+
+    #[test]
+    fn leader_poll_parses_within_bounds_and_names_the_variable() {
+        assert_eq!(parse_leader_poll(None).unwrap(), std::time::Duration::from_millis(2000));
+        assert_eq!(parse_leader_poll(Some(&os("500"))).unwrap(), std::time::Duration::from_millis(500));
+        assert_eq!(parse_leader_poll(Some(&os("10000"))).unwrap(), std::time::Duration::from_millis(10000));
+        for bad in ["499", "10001", "abc"] {
+            let e = parse_leader_poll(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_LEADER_POLL_MS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn from_lookup_reads_the_gate_only_as_exactly_1() {
+        let lookup = |gate: Option<&'static str>| {
+            move |k: &str| -> Option<std::ffi::OsString> {
+                match k {
+                    "KUBECLAW_COORDINATOR_MODE" => Some(os("active")),
+                    ALLOW_ACTIVE_VAR => gate.map(os),
+                    _ => None,
+                }
+            }
+        };
+        for g in [None, Some("0"), Some("true"), Some("")] {
+            let e = ReplicaSettings::from_lookup(&lookup(g)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{g:?}: {e}");
+        }
+        let (m, _) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
+        assert_eq!(m, CoordinatorMode::Active);
+    }
 
     pub(crate) fn clear_all() {
         for v in ALL_VARS {
@@ -1975,6 +2104,8 @@ mod tests {
             turn_resume_max_age_secs: 3600,
             startup_claim_all: true,
             singleton_lock: true,
+            mode: CoordinatorMode::Single,
+            leader_poll: std::time::Duration::from_millis(2000),
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -2978,6 +3109,8 @@ mod tests {
         let c = CoordinatorConfig::from_env().unwrap();
         assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
         assert!(c.singleton_lock, "the singleton lock hook defaults on");
+        assert_eq!(c.mode, CoordinatorMode::Single);
+        assert_eq!(c.leader_poll, std::time::Duration::from_millis(2000));
         for (v, want) in [("0", 0), ("10", 10), ("1", 1)] {
             std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", v);
             assert_eq!(CoordinatorConfig::from_env().unwrap().turn_max_resumes, want);
