@@ -31,7 +31,7 @@ crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 252
 crates/coordinator/src/gateway/error.rs::Reason::parts 209
 crates/coordinator/src/gateway/exchange.rs::run 235
 crates/coordinator/src/jobs/exec_template.rs::validate 243
-crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409
+crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 406
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
 crates/coordinator/src/schedule/mod.rs::prepare_fire 246
 # reason: egress visibility E2 (V8) wires the tag grace into TurnDeps

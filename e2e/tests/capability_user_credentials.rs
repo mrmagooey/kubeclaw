@@ -521,9 +521,10 @@ fn the_deployed_coordinator_refuses_seventeen_distinct_user_credentials_and_an_i
         None,
     )?;
     // The schema's item pattern now mirrors `valid_service_name` (#134), so the
-    // refusal arrives from schema validation, naming the item and its pattern.
+    // refusal arrives from schema validation, naming the field (`user_credentials.0`) and
+    // the pattern. The message is fixed text: it no longer echoes the rejected value.
     ensure!(
-        !ok && err.contains("/user_credentials/0") && err.contains("Bad_Name"),
+        !ok && err.contains("user_credentials.0") && err.contains("pattern"),
         "{err}"
     );
     Ok(())
