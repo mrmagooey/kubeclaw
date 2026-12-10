@@ -58,7 +58,7 @@ static IN_FLIGHT: GaugeVec = GaugeVec::new(
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_tool_calls_total",
-    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled when the turn or task ended, client_cancelled when the caller sent notifications/cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code such as outside_run_scope or outside_key_scope); every exit from the check phase on is counted once.",
+    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled when the turn or task ended, client_cancelled when the caller sent notifications/cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, deadline when no time was left after the guards, timed_out when the dial did not answer in time, gateway_timeout when the request deadline ended the call, or a refusal's wire code such as outside_run_scope or outside_key_scope); every exit from the check phase on is counted once.",
     &["capability", "outcome"],
 );
 static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(

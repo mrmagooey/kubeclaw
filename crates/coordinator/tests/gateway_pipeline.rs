@@ -7150,8 +7150,14 @@ async fn until_dialled(rec: &Recorder, n: usize) {
 }
 
 async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'cancelled' AND verdict = 'deny'")
+    reason_rows(pool, principal, "cancelled").await
+}
+
+/// The `deny` audit rows of `principal` with `reason`.
+async fn reason_rows(pool: &PgPool, principal: Uuid, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = $2 AND verdict = 'deny'")
         .bind(principal)
+        .bind(reason)
         .fetch_one(pool)
         .await
         .unwrap()
@@ -7293,6 +7299,7 @@ async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
     let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_cancelled"}"#;
     let m0 = metric_value(series);
+    let cancelled0 = metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#);
     let driver = async {
         until_dialled(&rec, 1).await;
         assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
@@ -7304,15 +7311,19 @@ async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
     assert_eq!((v["result"]["isError"].clone(), cancel_text(&v)), (json!(true), json!(CLIENT_CANCELLED_TEXT)), "{v}");
     assert_eq!(v["id"], 41);
     assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (it receives notifications/cancelled)");
-    assert_eq!(cancelled_rows(&gw.pool, user).await, 1, "audited like any cancelled call");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1, "audited `client_cancelled`");
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 0, "not under the turn-end code `cancelled`");
     assert_eq!(metric_value(series) - m0, 1.0, "counted as client_cancelled");
+    assert_eq!(metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#), cancelled0, "the turn-end series did not move");
 }
 
 #[tokio::test]
-async fn a_cancel_from_another_sub_via_depth_or_id_type_has_no_effect() {
+async fn a_cancel_from_another_sub_via_depth_turn_or_id_type_has_no_effect() {
     let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
     let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
     let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    // a second live turn, so a token for it is admitted and its cancel is judged by the registry key alone
+    let _live2 = gw.live.register("t2", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
     let other = insert_user(&gw.pool, "mallory", "human").await;
     let other_sub = mint(&gw.ring, &turn_claims(other, "capability:summarise", "t1", "chan"));
     let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'ursula'"#).fetch_one(&gw.pool).await.unwrap();
@@ -7320,9 +7331,11 @@ async fn a_cancel_from_another_sub_via_depth_or_id_type_has_no_effect() {
     let mut deeper = turn_claims(user, "capability:summarise", "t1", "chan");
     deeper.depth = 2;
     let other_depth = mint(&gw.ring, &deeper);
+    // same sub, via and depth, but another turn: the scope differs, so the cancel finds nothing
+    let other_turn = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t2", "chan"));
     let driver = async {
         until_dialled(&rec, 1).await;
-        for t in [&other_sub, &other_via, &other_depth] {
+        for t in [&other_sub, &other_via, &other_depth, &other_turn] {
             assert_eq!(cancel_with(&gw, t, json!({"requestId": 41})).await, 202);
         }
         // the right caller with the wrong id type, an unknown id, and malformed params
@@ -7358,6 +7371,68 @@ async fn a_duplicate_live_id_runs_uncancellable_and_never_displaces_the_first() 
     let (second, first) = tokio::join!(driver, call_with_id(&gw, &tok, json!(5), "rag__lookup"));
     assert_eq!(cancel_text(&first.1), json!(CLIENT_CANCELLED_TEXT), "the first entry is the one the cancel ends: {}", first.1);
     assert_eq!(cancel_text(&second.1), json!(CANCELLED_TEXT), "the second ran uncancellable, so only the turn end stopped it: {}", second.1);
+}
+
+/// A call that ended in an error leaves nothing behind: a cancel for it is a no-op and a later call reusing the id is cancellable.
+#[tokio::test]
+async fn a_call_reusing_the_id_of_an_errored_call_is_cancellable() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call_with_id(&gw, &tok, json!(8), "rag__no_such_tool").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(true)), "the first call errored: {v}");
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202, "a cancel after the errored call");
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(8), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "the second call under the id was cancellable: {v}");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1);
+}
+
+/// D7, pre-charge check: a call cancelled while its (slow) listing runs spends no quota unit and no nested budget.
+#[tokio::test]
+async fn a_call_cancelled_during_its_listing_spends_no_quota_and_no_nested_budget() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder { generic: true, list_delay: Duration::from_millis(1500), ..Recorder::default() };
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 1, 1, 0)").bind(user).execute(&gw.pool).await.unwrap();
+    let tokens = || async {
+        sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap()
+    };
+    let listing_started = || async {
+        for _ in 0..500 {
+            if !rec.list_identities.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the callee was never listed");
+    };
+    let driver = async {
+        listing_started().await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 61})).await, 202);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(61), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "{v}");
+    assert_eq!(rec.calls().len(), 0, "never dialled");
+    assert_eq!(tokens().await, 1.0, "the quota unit was not spent");
+    // the nested budget is 1: had the cancelled call been charged, this second call would be refused `nested_budget_exceeded`
+    let (s, v) = call_with_id(&gw, &tok, json!(62), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "the budget was not spent: {v}");
+    assert_eq!(tokens().await, 0.0, "the second call is the one that was charged");
 }
 
 #[tokio::test]

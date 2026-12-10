@@ -223,7 +223,7 @@ pub(crate) async fn list_once(
     let identity = if target.is_broker() {
         String::new()
     } else {
-        super::mcp::identity_for(state, claims, capability, true)
+        super::mcp::identity_for(state, claims, capability)
             .map_err(|_: Reason| ResolveFailure::Internal)?
     };
     let epoch = state.health.epoch(capability);

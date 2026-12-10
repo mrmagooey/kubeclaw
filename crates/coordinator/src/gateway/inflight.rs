@@ -34,11 +34,18 @@ pub(crate) fn normalise_id(id: &Value) -> Option<String> {
     }
 }
 
-/// The key of the call `claims` make with JSON-RPC id `id`; `None` when the id has no normal form.
+/// The key of the call `claims` make with JSON-RPC id `id`; `None` when the id has no normal form, or when a turn-mode token has no
+/// `turn_id` / a task-mode token has no `task_id` (such a call is not registered, so no cancel can reach it).
 pub(crate) fn key_for(claims: &DelegationClaims, id: &Value) -> Option<CallKey> {
     let scope = match claims.mode {
-        DelegationMode::Turn => format!("turn:{}", claims.turn_id.as_deref().unwrap_or_default()),
-        DelegationMode::Task => format!("task:{}", claims.task_id.as_deref().unwrap_or_default()),
+        DelegationMode::Turn => format!(
+            "turn:{}",
+            claims.turn_id.as_deref().filter(|t| !t.is_empty())?
+        ),
+        DelegationMode::Task => format!(
+            "task:{}",
+            claims.task_id.as_deref().filter(|t| !t.is_empty())?
+        ),
         DelegationMode::Service => "service".to_string(),
     };
     Some((
@@ -128,6 +135,38 @@ mod tests {
         assert_eq!(normalise_id(&json!(1.5)).as_deref(), Some("1.5"));
         for other in [json!(null), json!(true), json!([1]), json!({"a": 1})] {
             assert_eq!(normalise_id(&other), None);
+        }
+    }
+
+    fn claims(mode: DelegationMode, turn: Option<&str>, task: Option<&str>) -> DelegationClaims {
+        DelegationClaims {
+            agent_run: None,
+            guard_hops: None,
+            sub: "u".into(),
+            via: "capability:a".into(),
+            mode,
+            turn_id: turn.map(str::to_string),
+            channel_instance: None,
+            conversation_ref: None,
+            depth: 1,
+            epoch: Some(0),
+            task_id: task.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_turn_token_without_a_turn_id_or_a_task_token_without_a_task_id_has_no_key() {
+        let id = json!(1);
+        assert!(key_for(&claims(DelegationMode::Turn, Some("t1"), None), &id).is_some());
+        assert!(key_for(&claims(DelegationMode::Task, None, Some("k1")), &id).is_some());
+        assert!(key_for(&claims(DelegationMode::Service, None, None), &id).is_some());
+        for bad in [
+            claims(DelegationMode::Turn, None, None),
+            claims(DelegationMode::Turn, Some(""), None),
+            claims(DelegationMode::Task, Some("t1"), None),
+            claims(DelegationMode::Task, None, Some("")),
+        ] {
+            assert_eq!(key_for(&bad, &id), None);
         }
     }
 

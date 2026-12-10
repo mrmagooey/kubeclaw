@@ -393,23 +393,12 @@ fn bound_capabilities(state: &GatewayState, via: &str, uses: &mut registry::Uses
     }
 }
 
-/// A claim-free identity token for `audience`. `listing` (D6): a callee's listing is cached per (capability, principal, epoch), so it is
-/// taken with NO channel and NO conversation (both ""), the form service mode uses; a call's own identity is `callee_identity`.
-pub(crate) fn identity_for(
-    state: &GatewayState,
-    claims: &DelegationClaims,
-    audience: &str,
-    listing: bool,
-) -> Result<String, Reason> {
+/// A claim-free identity token for `audience`, for a callee's LISTING only (every caller is a listing call, D6): a listing is cached per
+/// (capability, principal, epoch), so it is taken with NO channel and NO conversation (both ""), the form service mode uses. A call's own
+/// identity is `callee_identity`.
+pub(crate) fn identity_for(state: &GatewayState, claims: &DelegationClaims, audience: &str) -> Result<String, Reason> {
     // Service mode: both context strings are "" (the identity token has no optional fields, §4.9).
-    let (channel, conversation) = if listing {
-        ("", "")
-    } else {
-        (
-            claims.channel_instance.as_deref().unwrap_or(""),
-            claims.conversation_ref.as_deref().unwrap_or(""),
-        )
-    };
+    let (channel, conversation) = ("", "");
     state
         .keyring
         .mint_identity(
@@ -546,6 +535,9 @@ async fn tools_list(
                 }
             }
             // Fail open on enumeration (fail closed per call), as for hooks. The failure was logged and observed by the listing.
+            Err(super::listing::ResolveFailure::Internal) => {
+                tracing::warn!(capability = ?y, "gateway tools/list: a capability's listing failed internally (identity mint); skipped");
+            }
             Err(_) => tracing::debug!(capability = ?y, "gateway tools/list: a capability was unreachable; skipped"),
         }
     }
@@ -692,7 +684,10 @@ pub(super) const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the tur
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 /// The `code` of a nested call's `tool.finished` (open-ended: model-call codes are FailureCodes, these are gateway outcomes).
 const CODE_CALLEE_ERROR: &str = "callee_error";
+/// The `code` (and metric outcome, and audit reason) of a call whose turn or task ended while it was in flight.
 pub(super) const CODE_CANCELLED: &str = "cancelled";
+/// C10 D7: the `code` of a call its own caller cancelled with `notifications/cancelled`; distinct from `CODE_CANCELLED`.
+const CODE_CLIENT_CANCELLED: &str = "client_cancelled";
 const CODE_GUARD_REFUSED: &str = "guard_refused";
 const CODE_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep";
 /// `isError` text of a call past the guard hop limit (C8).
@@ -846,7 +841,7 @@ async fn checked_call(
     check_arguments(state, claims, principal, &plan, tool, &check).await?;
     // C10 D7: a call cancelled while it was listed spends nothing.
     if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CLIENT_CANCELLED).await);
+        return Err(tool_exit(state, claims, principal, &plan, CODE_CLIENT_CANCELLED, TEXT_CLIENT_CANCELLED).await);
     }
     // Step 8: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
@@ -867,7 +862,7 @@ async fn checked_call(
     };
     let out = match ran {
         Some(out) => out,
-        None => Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CLIENT_CANCELLED).await),
+        None => Err(tool_exit(state, claims, principal, &plan, CODE_CLIENT_CANCELLED, TEXT_CLIENT_CANCELLED).await),
     };
     if let Some(a) = activity {
         a.finished(&out, plan.filtered);
@@ -935,7 +930,6 @@ impl CallMetric {
             Ok(v) if v["isError"] == true => CODE_CALLEE_ERROR,
             Ok(_) => "ok",
             Err(Early::Result(_)) => CODE_CALLEE_ERROR,
-            Err(Early::Tagged { value, .. }) if result_text(value) == TEXT_CLIENT_CANCELLED => "client_cancelled",
             Err(Early::Tagged { code, .. }) => code,
             Err(Early::Reason(r)) => r.code(),
         };
@@ -1589,6 +1583,11 @@ mod tests {
             epoch: Some(0),
             task_id: None,
         }
+    }
+
+    #[test]
+    fn deadline_remaining_is_none_outside_a_run() {
+        assert_eq!(deadline_remaining(), None);
     }
 
     #[tokio::test]

@@ -1396,6 +1396,8 @@ async fn an_mcp_tools_list_records_its_outcome_and_dials_a_degraded_capability()
     }
     // ... a degraded (not unreachable) capability is still dialled and still listed once it answers ...
     fake.set_list_error(None);
+    // Wait out LISTING_FAILURE_TTL (D2's 2 s failure memo): until it lapses the failed listings are answered from the memo, not dialled.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     let dials_before = fake.calls().len();
     let (_, v) = rpc(&gw, "tools/list", json!({})).await;
     assert_eq!(listed(&v), vec!["down__search", "up__search"]);

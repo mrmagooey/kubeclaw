@@ -1390,6 +1390,15 @@ async fn activity_filtered_reflects_the_nested_pass() {
 const NO_TIME_TEXT: &str = "the call had no time left after its guards";
 const TIMED_OUT_TEXT: &str = "the capability did not answer in time";
 
+/// The `kubeclaw_gateway_tool_calls_total{capability="echo",outcome}` series, read from the process-wide metrics (0 when absent).
+fn echo_outcome(outcome: &str) -> f64 {
+    let series = format!(r#"kubeclaw_gateway_tool_calls_total{{capability="echo",outcome="{outcome}"}}"#);
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(series.as_str()).and_then(|r| r.trim().parse::<f64>().ok()))
+        .unwrap_or(0.0)
+}
+
 fn slow_guard_cfg() -> GuardDef {
     gd("ga", json!({"scope": "all", "budget_secs": 30}), false)
 }
@@ -1399,7 +1408,7 @@ fn slow_guard_cfg() -> GuardDef {
 #[tokio::test]
 async fn a_slow_guard_inside_its_budget_does_not_end_the_call_in_a_504_and_the_call_is_dialled() {
     let cap = answer(base(), "ga", None).with_delay(&ep("ga"), Duration::from_millis(3500));
-    let w = world_with_deadline(Some(Duration::from_secs(3)), &[slow_guard_cfg()], cap, true).await;
+    let w = world_with_deadline(Some(Duration::from_secs(4)), &[slow_guard_cfg()], cap, true).await;
     give_quota(&w).await;
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(s, 200, "{v}");
@@ -1415,10 +1424,13 @@ async fn a_guard_that_leaves_less_than_two_seconds_ends_the_call_deadline_after_
     let w = world_with_deadline(Some(Duration::from_millis(1500)), &[slow_guard_cfg()], cap, true).await;
     give_quota(&w).await;
     let before = tool_invocation_tokens(&w).await;
+    let series0 = echo_outcome("deadline");
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(s, 200, "a clean tool result, not a 504: {v}");
     assert!(is_error(&v), "{v}");
     assert_eq!(v["result"]["content"][0]["text"], NO_TIME_TEXT, "{v}");
+    // `>=`: other tests of this binary count outcomes of the same callee concurrently.
+    assert!(echo_outcome("deadline") >= series0 + 1.0, "the `deadline` series incremented");
     assert_eq!(guard_dials(&w, "ga"), 1, "the guard ran");
     assert_eq!(callee_dials(&w), 0, "never dialled");
     assert_eq!(tool_invocation_tokens(&w).await, before - 1.0, "the quota unit stays spent");
@@ -1428,13 +1440,15 @@ async fn a_guard_that_leaves_less_than_two_seconds_ends_the_call_deadline_after_
 /// A dial that outlasts the remaining time ends as `timed_out` before the request deadline fires.
 #[tokio::test]
 async fn a_dial_that_outlasts_the_remaining_time_is_call_timed_out_after_the_charge() {
-    let w = world_with_deadline(Some(Duration::from_secs(3)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
+    let w = world_with_deadline(Some(Duration::from_secs(4)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
     give_quota(&w).await;
     let before = tool_invocation_tokens(&w).await;
+    let series0 = echo_outcome("timed_out");
     let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
     assert_eq!(s, 200, "a clean tool result, not a 504: {v}");
     assert!(is_error(&v), "{v}");
     assert_eq!(v["result"]["content"][0]["text"], TIMED_OUT_TEXT, "{v}");
+    assert!(echo_outcome("timed_out") >= series0 + 1.0, "the `timed_out` series incremented");
     assert_eq!(tool_invocation_tokens(&w).await, before - 1.0, "the quota unit stays spent");
     assert_eq!(audit_reason_rows(&w, "timed_out").await, 1);
 }

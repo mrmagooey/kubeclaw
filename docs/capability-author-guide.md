@@ -425,7 +425,8 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   `could not verify the tool definition` (`tool_unverified`: the listing failed,
   timed out or was incomplete), and `arguments for tool <Y>__<tool> do not match
   its input schema: ...` (`invalid_arguments`: at most five violations, argument
-  values are never echoed). A schema that does not compile cannot validate and
+  values are never echoed), and `the caller cancelled the call`
+  (`client_cancelled`, below; a call whose turn or task ended is `cancelled`). A schema that does not compile cannot validate and
   lets the call through. A pinned tool whose fresh listing no longer matches its
   pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A pinned
   tool lists fresh on every call, so a caller the charge would refuse (a spent turn
@@ -455,12 +456,17 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   at once, wherever it is after the check phase (the guards, an approval prompt,
   the dial); the callee receives MCP `notifications/cancelled`, and a stretch the
   guards held on the deadline is given back. The caller of the cancelled call gets
-  the `isError` result `the caller cancelled the call`, audited as `cancelled` and
-  counted as outcome `client_cancelled`. A call cancelled before the charge spends
-  nothing; after the charge the quota unit and nested budget stay spent. The
-  notification is always answered 202, whether or not it found a call: an id that
-  is unknown, finished, not yet registered, mistyped or another caller's has no
-  effect. The `id` matches by type: a number and the same digits as a string are
+  the `isError` result `the caller cancelled the call`, audited as
+  `client_cancelled` (its own code: `cancelled` stays the code of a call whose turn
+  or task ended) and counted as outcome `client_cancelled`. A cancel is seen only
+  after the listing (step 7), at the check just before the charge, or after the
+  charge; while the listing runs the call carries on to that check. A call
+  cancelled at that check spends nothing; after the charge the quota unit and
+  nested budget stay spent. A notification that the gateway admits (a valid token
+  of a live turn, a running task or a service) is always answered 202, whether
+  or not it found a call: an id that is unknown, finished, not yet registered,
+  mistyped or another caller's has no effect. An ended turn or a bad token gets
+  its normal refusal, not 202. The `id` matches by type: a number and the same digits as a string are
   different ids. A caller that reuses a JSON-RPC id while the first call with it
   is still in flight loses cancellation for the second call (the first stays
   cancellable and is never displaced), so use a fresh id per call. Cancellation
@@ -474,8 +480,12 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   less than 2 s is left once they finish the call is not dialled and ends as an
   `isError` result `the call had no time left after its guards` (`deadline`),
   and a dial that does not answer in time ends as `the capability did not answer
-  in time` (`timed_out`, a failed health observation); both are audited and
-  counted, and the quota unit and nested budget stay spent. Callee
+  in time` (`timed_out`, a failed health observation; any dial timeout, the client's
+  own 120 s one included, ends this way, where it used to end as `capability call
+  failed`); both are audited and counted, and the quota unit and nested budget
+  stay spent. The stretch is bounded by the single longest guard budget, so
+  several sequential slow guards can still exceed it: "no 504 after the charge"
+  holds only up to that point. Callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object
