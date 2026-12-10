@@ -2483,10 +2483,21 @@ fn nested_call_with_invalid_arguments_is_refused_with_the_schema_message() -> Re
         0,
         "capability-echo must NOT be dialled for a call whose arguments violate its schema"
     );
-    assert_eq!(
-        audit_reason_rows(hw, &svc, "invalid_arguments")?,
-        2,
-        "both refusals audited `invalid_arguments`"
+    // Gateway gaps D9: refusal audit rows are rate-limited to one per (code, via, principal, resource) per 60 s, so the two
+    // identical refusals write at most one new row, and a rerun within a minute may write none (the earlier row covers it).
+    // So: at most one new row, and at least one `invalid_arguments` row for this key in the last ~65 s.
+    assert!(
+        audit_reason_rows(hw, &svc, "invalid_arguments")? <= 1,
+        "the repeated refusal is rate-limited to one audit row per minute"
+    );
+    let recent: i64 = psql_scalar(&format!(
+        "SELECT count(*) FROM authz_audit WHERE principal = '{svc}' AND reason = 'invalid_arguments' \
+         AND created_at > now() - interval '65 seconds'"
+    ))?
+    .parse()?;
+    assert!(
+        recent >= 1,
+        "the refusal is audited `invalid_arguments` (one row per key per minute)"
     );
 
     let (s, v) = call(json!({"text": "schema control"}))?;
