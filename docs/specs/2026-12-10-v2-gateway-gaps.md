@@ -170,7 +170,11 @@ Unchanged:
 - The body is forwarded byte for byte: the request is refused, never rewritten.
 - `tool_choice` cannot add tools.
 - `anthropic-beta` is not forwarded today (only `anthropic-version` is), so header-enabled server features are already closed.
-- `/v1/chat/completions` keeps its `function`-only tools, pinned by a test.
+- **Chat (amended 2026-12-10, during C11 task 1).** The original premise was wrong: `/v1/chat/completions` passed `tools` through without checking them. The chat route now applies the same rules, and the knob covers both routes.
+  - A top-level key that folds to `tools` must be exactly `tools`.
+  - `tools` must be an array of objects, and duplicate or case-folded keys inside an entry are refused.
+  - Each entry's `type` must be exactly `function`, or start with an allow-listed prefix.
+  - Any top-level key that folds to `web_search_options` is refused unless the prefix `web_search` is allow-listed.
 
 Metric: `kubeclaw_gateway_requests_total{outcome="invalid_request"}`, which already exists.
 
