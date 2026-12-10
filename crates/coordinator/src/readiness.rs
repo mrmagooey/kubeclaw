@@ -24,6 +24,11 @@ struct State {
     ready: bool,
     failures: u32,
     last_check: Option<Instant>,
+    /// The startup phase last named by [`Readiness::set_phase`]; setting one also arms the `started` latch requirement.
+    phase: Option<&'static str>,
+    /// Whether `serve` has marked the coordinator started. Only consulted once a phase was set (a `Readiness` that never had one
+    /// follows the database check alone, as before).
+    started: bool,
 }
 
 /// Shared readiness state (cheap to clone).
@@ -41,6 +46,8 @@ impl Readiness {
                 ready: false,
                 failures: 0,
                 last_check: None,
+                phase: None,
+                started: false,
             })),
             interval,
         }
@@ -70,8 +77,32 @@ impl Readiness {
         s.last_check = Some(now);
     }
 
+    /// Names the startup phase (`/readyz` answers `starting: <phase>` until [`mark_started`](Self::mark_started)). The first call also
+    /// makes readiness wait for that latch.
+    pub fn set_phase(&self, phase: &'static str) {
+        self.state().phase = Some(phase);
+    }
+
+    /// The latch: `serve` calls it right before it awaits the gRPC server. Idempotent.
+    pub fn mark_started(&self) {
+        self.state().started = true;
+    }
+
+    /// The startup phase while the coordinator has not started (`None` once it has, or when no phase was ever set).
+    pub fn starting_phase(&self) -> Option<&'static str> {
+        let s = self.state();
+        if s.started {
+            None
+        } else {
+            s.phase
+        }
+    }
+
     pub fn is_ready(&self, now: Instant) -> bool {
         let s = self.state();
+        if s.phase.is_some() && !s.started {
+            return false;
+        }
         let Some(last) = s.last_check else {
             return false;
         };
@@ -202,6 +233,53 @@ mod tests {
         let st = resp.status();
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         (st, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_phase_is_the_503_body_until_started() {
+        let r = Readiness::new(I);
+        r.set_phase("migrating");
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "starting: migrating".into()
+            )
+        );
+        r.set_phase("starting");
+        assert_eq!(status(&r).await.1, "starting: starting");
+        r.mark_started();
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database unavailable".into()
+            )
+        );
+    }
+
+    #[test]
+    fn ready_requires_the_started_latch_even_after_a_check_succeeds() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.set_phase("starting");
+        r.record_success(t);
+        assert!(!r.is_ready(t));
+        r.mark_started();
+        assert!(r.is_ready(t));
+    }
+
+    #[tokio::test]
+    async fn with_no_phase_the_body_is_still_database_unavailable() {
+        let r = Readiness::new(I);
+        r.mark_started();
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database unavailable".into()
+            )
+        );
     }
 
     #[tokio::test]

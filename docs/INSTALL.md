@@ -319,7 +319,7 @@ Every one must fall inside your cluster's real Service CIDR, or be the right add
 | the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
 | `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
 | `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
-| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 323) |
+| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 325) |
 | the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
 | the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
 | the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
@@ -2294,7 +2294,7 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 | Where | Probe |
 |---|---|
 | Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication; `503` with `{"status":"loop_ended","loops":[...]}` once a background loop ended unexpectedly ("Background loops") |
-| Coordinator 9001 (blob) | also `GET /readyz`: 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
+| Coordinator 9001 (blob) | also `GET /readyz`: 503 `starting: <phase>` (`migrating`, then `starting`) until the coordinator serves, then 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
 | Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
 | Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
@@ -2306,7 +2306,9 @@ background loops ended unexpectedly (a loop that registered and then ended outsi
 names); it does not report the state of Postgres or the broker. The 9003 (gateway) `/healthz` is its own handler and stays a constant `ok`.
 The kubelet's liveness probe on 9001 therefore restarts a coordinator whose loop died (after the probe's `failureThreshold`, 3 probes 10 s apart, by default).
 
-**Readiness (`/readyz`, 9001 only).** A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
+**Readiness (`/readyz`, 9001 only).** Until the coordinator has started serving (its locks held, migrations applied, the replica row registered)
+`/readyz` answers 503 with the body `starting: <phase>` (`migrating` during the migrations, then `starting`); only then does it follow the database
+check described next. A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
 one-connection pool, so a busy main pool never makes the pod unready and a probe never queries the database. The pod is unready
 until the first check succeeds, after 3 consecutive failures (database unreachable, or the checker's dedicated connection cannot be
 obtained, for example because Postgres is out of connection slots), and when no check has completed for 9 s (a dead checker cannot hold the
@@ -2511,9 +2513,10 @@ broker:8443, postgres:5432 and restricted-dns:53 not). The recorded run (2026-12
   `KUBECLAW_ADMIN_OIDC_AUDIENCE` returns `501` with code `admin_oidc_disabled`, instead of a bare `401`. The check runs before the
   login limiter, so it is neither counted as a failed login nor audited as one. The trade-off: anyone who can reach the admin
   port can learn that admin OIDC login is disabled. The coordinator also logs this once at startup.
-- **The coordinator has a `startupProbe`.** Nothing listens on 9001 until the first-boot migrations have finished, because the
-  listeners bind after `run_migrations`; the liveness and readiness probes therefore start only after the `startupProbe`
-  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes so that a slow disk or a long migration is
+- **The coordinator has a `startupProbe`.** Once the coordinator holds its locks, a health-only listener binds 9001 BEFORE the first-boot
+  migrations: `GET /healthz` answers 200 during them and `GET /readyz` answers 503 `starting: migrating`, so the pod is not Ready until the
+  coordinator serves (the full listeners take over 9001 without a gap). The liveness and readiness probes start only after the `startupProbe`
+  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes kept so that a slow disk or a long migration is
   not killed at about 30 seconds. With listener TLS on, add `scheme: HTTPS` to the `startupProbe` as well as to the readiness
   and liveness probes (see "Network exposure and listener TLS").
 
@@ -5037,7 +5040,7 @@ The broker serves its own families on a separate opt-in listener, with no databa
 The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
 
 - **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler`, `retention` (the retention pass, see "Retention"), `turn_lease` and `turn_recovery` (the durable-turn loops, see "Operating turn control (G5a)").
-- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled), `singleton_lock` (the singleton lock's 3 s liveness ping; on in every shipped coordinator, see "High availability and restarts"), `instance_heartbeat` (the per-replica row's 5 s heartbeat; every coordinator that registers a replica row), `instance_lock` (the per-replica lock's 3 s liveness ping; every coordinator with the lock hook on) `leader_lock` (the leader connection's ping; active mode only, which no shipped install reaches yet) and `leader_try` (the leader election attempts, every `leader_poll`; active mode only).
+- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled), `singleton_lock` (the singleton lock's 3 s liveness ping; on in every shipped coordinator, see "High availability and restarts"), `instance_heartbeat` (the per-replica row's 5 s heartbeat; every coordinator that registers a replica row), `instance_lock` (the per-replica lock's 3 s liveness ping; every coordinator with the lock hook on), `leader_lock` (the leader connection's ping; active mode only, which no shipped install reaches yet) and `leader_try` (the leader election attempts, every `leader_poll`; active mode only).
 - **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends outside shutdown is logged as an error, is not restarted inside the process, and turns `/healthz` on 9001 and 9002 into `503 {"status":"loop_ended","loops":[...]}` (a conditional loop that never started cannot fail it), so the kubelet's liveness probe restarts the pod; a loop that fails persistently on start therefore shows as CrashLoopBackOff (risk 442) and in the `kubeclaw_loop_*` series. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
 **Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.

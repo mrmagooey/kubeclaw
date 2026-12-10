@@ -31,6 +31,27 @@ pub const PRUNE_EVERY_TICKS: u64 = 720;
 /// Rows stopped or silent for longer than this are pruned (7 days, spec HA-D15).
 pub const PRUNE_AFTER_HOURS: i64 = 168;
 
+/// A startup refusal that ends the process with `code` (the binary's `main` maps it; every other startup error exits 1). Carried as an
+/// `anyhow` source under a context that says why.
+#[derive(Debug)]
+pub struct StartupRefused {
+    pub code: i32,
+}
+
+impl std::fmt::Display for StartupRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "startup refused (exit code {})", self.code)
+    }
+}
+
+impl std::error::Error for StartupRefused {}
+
+/// Test hook: makes [`InstanceSession::pooler_ok`] report a failed check. Set only by tests (process-global, so tests that set it
+/// take a lock and clear it).
+#[doc(hidden)]
+pub static FORCE_POOLER_CHECK_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The instance session before its lock is taken.
 pub struct InstanceSession {
     id: Uuid,
@@ -65,6 +86,9 @@ impl InstanceSession {
 
     /// HA-D4 step 2: whether the session is session-mode (no transaction pooler in front of it).
     pub async fn pooler_ok(&self) -> anyhow::Result<bool> {
+        if FORCE_POOLER_CHECK_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(false);
+        }
         self.lock
             .pooler_self_check(&format!("kubeclaw-pooler-check:{}", self.id))
             .await

@@ -162,7 +162,17 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
-    run_server().await
+    match run_server().await {
+        Err(e) => match e.downcast_ref::<kubeclaw_coordinator::replica::StartupRefused>() {
+            // A refusal with its own exit code (the pooler check in active mode exits 70); every other startup error exits 1.
+            Some(refused) => {
+                tracing::error!("{e:#}");
+                std::process::exit(refused.code);
+            }
+            None => Err(e),
+        },
+        ok => ok,
+    }
 }
 
 // ---------- mint-workload-token ----------
@@ -398,6 +408,8 @@ async fn run_server_inner(
             pool: db.pool,
             readiness: db.readiness,
             singleton: db.singleton,
+            replica: db.replica,
+            early_health: db.early_health,
             catalog: stage.catalog,
             keyring: stage.keyring,
             egress_profiles: stage.egress_profiles,

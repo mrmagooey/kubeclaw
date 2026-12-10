@@ -20,7 +20,7 @@ use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 /// to reach it) -- guards against a client that trickles the request
 /// line/headers themselves (slowloris). NOT applied to the gRPC listener,
 /// see `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment below.
-const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long open gRPC `Session` streams get to wind down after SIGTERM before
 /// they are severed (see `serve`).
@@ -149,56 +149,7 @@ pub async fn serve(
     // phase 1 fires the gate. `_turn_lease_loop` resolves once the `turn_lease` loop has stopped on shutdown; recovery's `release_leases`
     // (T9) awaits it.
     let (background_for_shutdown, turn_lease_loop) = spawn_background_loops(&wiring, &shutdown, phase1_gate.clone());
-    // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
-    // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
-    // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
-    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
-    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots; every foreign row is dead because this process holds
-    // the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1) runs as its own task holding a signal that fires the
-    // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
-    let recovery = crate::turn::recovery::Recovery::new(
-        deps.clone(),
-        wiring.sink.clone(),
-        std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
-    )
-    .with_resume(
-        config.turn_max_resumes,
-        std::time::Duration::from_secs(config.turn_resume_max_age_secs),
-        config.startup_claim_all,
-    )
-    // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
-    .await_startup();
-    {
-        let recovery = recovery.clone();
-        let signal = phase1_gate.signal();
-        tokio::spawn(async move {
-            match crate::turn::recovery::recover_startup(&recovery, signal).await {
-                Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
-                Ok(_) => {}
-                // Not fatal, but not retried either: the claim was already retried with backoff, and the 30 s loop only SETTLES what is left
-                // (it ends a `running` row `interrupted` and never resumes it); the lazy heal still covers an orphan `tool_use`.
-                Err(e) => tracing::error!(error = %e, "startup turn recovery failed after its retries; the rows it did not reach will be ended interrupted by the periodic turn_recovery loop (it does not resume them)"),
-            }
-        });
-    }
-    // (4) A bounded WAIT for phase 1, never a cancellation: the task keeps running past the cap and finishes its sends and admissions
-    // (cancelling it after its claim transaction committed would leave rows ended with no End routed and taken-over rows never admitted).
-    // On the cap the gate is fired here so the scheduler and the listeners are not held back by a slow database.
-    if !crate::turn::durable::wait_gate_or_fire(&phase1_gate, STARTUP_PHASE1_CAP).await {
-        tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
-    }
-    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished once, after phase 1, off the serving path.
-    // Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told it was happening.
-    {
-        let deps = deps.clone();
-        let writer = secret_writer.clone();
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            crate::self_erase::resume_interrupted(&deps, writer, &|| stop.is_triggered()).await;
-        });
-    }
-    // (5) The periodic loop, then the listeners below.
-    let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
+    start_recovery(&wiring, &shutdown, &phase1_gate).await;
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
     // `build_wiring`) has its own `SqlPolicyEngine` handle (a thin wrapper over a cloned `PgPool`, cheap to build a second of)
     // rather than sharing `deps.policy`'s: that field's declared type (`Arc<dyn PolicyEngine + Send + Sync>`, see
@@ -220,8 +171,9 @@ pub async fn serve(
     let blob_bind = config.blob_bind;
     let blob_shutdown = shutdown.clone();
     let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
+    let early_health = wiring.early_health.take();
     let blob_task = tokio::spawn(async move {
-        if let Err(e) = serve_blob(blob_bind, blob_state, readiness, blob_shutdown, blob_tls, blob_bound).await {
+        if let Err(e) = serve_blob(blob_bind, blob_state, readiness, blob_shutdown, blob_tls, blob_bound, early_health).await {
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
@@ -233,6 +185,7 @@ pub async fn serve(
     // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
     // down and are then severed (adapters reconnect, as after any restart).
     let router = grpc_router(listener_tls.as_ref(), service).await?;
+    mark_started(&wiring).await?;
     let grpc_signal = shutdown.clone().wait();
     // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
     // bind is made here (tokio bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
@@ -265,6 +218,78 @@ pub async fn serve(
         ),
     }
     shutdown_sequence(&mut wiring, shutdown, (admin_task, blob_task, gateway_task), background_for_shutdown, turn_lease_loop).await;
+    Ok(())
+}
+
+/// Startup turn recovery (turn resume spec 7, steps 3 to 5) and the durable self-erase resume, started once before the listeners below.
+async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crate::turn::durable::Phase1Gate) {
+    let config = &wiring.config;
+    let deps = &wiring.deps;
+    let secret_writer = &wiring.secret_writer;
+    // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
+    // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
+    // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
+    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
+    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots; every foreign row is dead because this process holds
+    // the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1) runs as its own task holding a signal that fires the
+    // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
+    let recovery = crate::turn::recovery::Recovery::new(
+        deps.clone(),
+        wiring.sink.clone(),
+        std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
+    )
+    .with_resume(
+        config.turn_max_resumes,
+        std::time::Duration::from_secs(config.turn_resume_max_age_secs),
+        startup_claim_all(config),
+    )
+    // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
+    .await_startup();
+    {
+        let recovery = recovery.clone();
+        let signal = phase1_gate.signal();
+        tokio::spawn(async move {
+            match crate::turn::recovery::recover_startup(&recovery, signal).await {
+                Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
+                Ok(_) => {}
+                // Not fatal, but not retried either: the claim was already retried with backoff, and the 30 s loop only SETTLES what is left
+                // (it ends a `running` row `interrupted` and never resumes it); the lazy heal still covers an orphan `tool_use`.
+                Err(e) => tracing::error!(error = %e, "startup turn recovery failed after its retries; the rows it did not reach will be ended interrupted by the periodic turn_recovery loop (it does not resume them)"),
+            }
+        });
+    }
+    // (4) A bounded WAIT for phase 1, never a cancellation: the task keeps running past the cap and finishes its sends and admissions
+    // (cancelling it after its claim transaction committed would leave rows ended with no End routed and taken-over rows never admitted).
+    // On the cap the gate is fired here so the scheduler and the listeners are not held back by a slow database.
+    if !crate::turn::durable::wait_gate_or_fire(phase1_gate, STARTUP_PHASE1_CAP).await {
+        tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
+    }
+    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished once, after phase 1, off the serving path.
+    // Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told it was happening.
+    {
+        let deps = deps.clone();
+        let writer = secret_writer.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            crate::self_erase::resume_interrupted(&deps, writer, &|| stop.is_triggered()).await;
+        });
+    }
+    // (5) The periodic loop, then the listeners below.
+    crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
+}
+
+/// Whether startup recovery claims every foreign unfinished turn row. Active mode never does: a live peer owns its rows, and R3 replaces
+/// the claim-all (and `sweep_on_start`) with per-replica ownership.
+fn startup_claim_all(config: &crate::CoordinatorConfig) -> bool {
+    config.startup_claim_all && config.mode == crate::config::CoordinatorMode::Single
+}
+
+/// HA-D4 step 6, right before the gRPC server is awaited: the replica row becomes ready, and `/readyz` may follow the database check.
+async fn mark_started(wiring: &Wiring) -> anyhow::Result<()> {
+    if let Some(replica) = &wiring.replica {
+        replica.mark_ready(&wiring.pool).await?;
+    }
+    wiring.readiness.mark_started();
     Ok(())
 }
 
@@ -383,6 +408,11 @@ async fn shutdown_sequence(
         Ok(n) => tracing::info!(rows = n, "released this process's turn leases"),
         Err(e) => tracing::warn!(error = %e, "releasing the turn leases failed; they lapse after one lease"),
     }
+    // The replica row: `stopped_at` set, the leader session and then the instance lock released (peers see a stopped row before a takeable
+    // lock), still before the singleton lock.
+    if let Some(replica) = wiring.replica.take() {
+        replica.stop(pool).await;
+    }
     // Last: a successor may claim this process's rows only once nothing here writes any more (docs/specs/2026-12-02-v2-runtime-safety.md S3).
     // The `singleton_lock` loop stopped on the shutdown signal above; an early return from `serve` drops the lock instead, which closes
     // its connection.
@@ -430,9 +460,17 @@ async fn serve_blob(
     shutdown: Shutdown,
     tls: Option<tokio_rustls::TlsAcceptor>,
     bound: Option<Arc<watch::Sender<BoundAddrs>>>,
+    early_health: Option<super::EarlyHealth>,
 ) -> anyhow::Result<()> {
     // `/readyz` merges outside the router's timeout and concurrency layers, like the `/healthz` already merged by `blob_router`.
     let app = crate::blob_router(state).merge(crate::net::readyz_router(readiness));
+    // The health-only listener already holds the port: the real router takes it over with no gap (its serving task ends on shutdown).
+    if let Some(early) = early_health {
+        publish(&bound, |b| b.blob = Some(early.addr()));
+        tracing::info!(bind = %early.addr(), "attachment blob upload server listening");
+        early.handoff(app).await.context("serving attachment blob upload server")?;
+        return Ok(());
+    }
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;
@@ -493,6 +531,22 @@ async fn serve_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_mode_never_claims_every_foreign_row_at_startup() {
+        let mut config = crate::config::CoordinatorConfig::from_lookup(&|k| match k {
+            "KUBECLAW_DATABASE_URL" => Some("postgres://u:p@h/k".into()),
+            "KUBECLAW_JOB_RUNNER" => Some("none".into()),
+            "KUBECLAW_CATALOG_PATH" => Some("/c.json".into()),
+            "KUBECLAW_KEYRING_PATH" => Some("/k.json".into()),
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => Some("http://b/anthropic".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(startup_claim_all(&config), "single mode keeps the claim-all");
+        config.mode = crate::config::CoordinatorMode::Active;
+        assert!(!startup_claim_all(&config));
+    }
 
     #[tokio::test]
     async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {
