@@ -193,7 +193,7 @@ What it writes and returns:
 - A suppressed refusal still returns its own reason.
 
 Never limited:
-- `bad_token`, `principal_disabled`, `token_revoked`, `wrong_kind` and `outside_run_scope`. These are security-relevant.
+- The `Reason::code()` strings `invalid_token` (the bad-token refusal), `principal_disabled`, `token_revoked`, `wrong_kind`, `outside_run_scope`, `outside_key_scope` and `invalid_workload_token`. These are security-relevant. The exempt set is derived from the `Reason` variants, so a rename cannot drift. Amended in C11 task 2: the bad-token code is `invalid_token`, and the two key and workload codes were added.
 - A holder of a valid token can trigger `bad_token` once per request, for example through a broken run row. That is accepted: the per-caller pools bound concurrency and the rows are needed for forensics.
 
 Also outside the limiter, and documented as not covered:
