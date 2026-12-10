@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use crate::replica::Replica;
 use kubeclaw_broker::{Catalog, KeyRing};
 use sqlx::PgPool;
 
@@ -560,14 +561,36 @@ fn build_blob_state(
 
 /// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
 /// listener binds. Binds nothing.
-pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+///
+/// The replica and the early health listener travel through unchanged; when any step fails, the replica is stopped (its row marked
+/// stopped, its locks released) before the error returns.
+pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+    let (replica, early_health) = (base.replica.take(), base.early_health.take());
+    let pool = base.pool.clone();
+    match build_components(base, externals, replica.as_ref()).await {
+        Ok(mut wiring) => {
+            wiring.replica = replica;
+            wiring.early_health = early_health;
+            Ok(wiring)
+        }
+        Err(e) => {
+            if let Some(r) = replica {
+                r.stop(&pool).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
+async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
         params,
         pool,
         readiness,
         singleton,
-        replica,
-        early_health,
+        replica: _,
+        early_health: _,
         catalog,
         keyring,
         egress_profiles,
@@ -651,7 +674,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         services: service_ctx.clone(),
         usage: usage.clone(),
         egress_tag_grace: config.egress_tag_grace,
-        background: background_jobs(&config, &output_rules, replica.as_ref()),
+        background: background_jobs(&config, &output_rules, replica),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -763,8 +786,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         pool,
         readiness,
         singleton,
-        replica,
-        early_health,
+        replica: None,
+        early_health: None,
         keyring,
         registry,
         sink,

@@ -45,7 +45,7 @@ fn config(url: &str, mode: CoordinatorMode) -> CoordinatorConfig {
     let mut cfg = server_world::config();
     cfg.database_url = url.to_string();
     cfg.mode = mode;
-    cfg.blob_bind = free_addr();
+    cfg.blob_bind = "127.0.0.1:0".parse().unwrap();
     cfg
 }
 
@@ -109,7 +109,9 @@ async fn http(addr: std::net::SocketAddr, path: &str) -> Option<(u16, String)> {
 async fn open_database_in_single_mode_registers_a_row_and_serves_health_before_migrations_end() {
     let _s = serial().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let cfg = config(&url, CoordinatorMode::Single);
+    let mut cfg = config(&url, CoordinatorMode::Single);
+    // The address must be known before `open_database` returns, so a free port is picked up front.
+    cfg.blob_bind = free_addr();
     let early = cfg.blob_bind;
     // Migrations block on `_sqlx_migrations` until this transaction ends.
     let mut blocker = PgConnection::connect(&url).await.unwrap();
@@ -293,4 +295,59 @@ async fn a_failed_pooler_check_in_active_mode_is_an_error_naming_the_requirement
         .expect("single mode only warns");
     db.replica.unwrap().stop(&db.pool).await;
     db.singleton.unwrap().release().await;
+}
+
+#[tokio::test]
+async fn a_failure_after_register_marks_the_row_stopped_and_frees_the_locks() {
+    use kubeclaw_broker::{Catalog, KeyRing};
+    use kubeclaw_coordinator::server::{build_wiring, Base, Externals};
+    let _s = serial().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let (_t, shutdown) = Shutdown::channel();
+    let cfg = config(&url, CoordinatorMode::Single);
+    let db = opened(&cfg, shutdown).await.unwrap();
+    let id = db.replica.as_ref().unwrap().id();
+    // An undefined voice upstream fails `build_wiring` long after the row was written.
+    std::env::set_var("KUBECLAW_STT_UPSTREAM", "nope");
+    let built = build_wiring(
+        Base {
+            params: server_world::params(cfg),
+            pool: db.pool.clone(),
+            readiness: db.readiness.clone(),
+            singleton: db.singleton,
+            replica: db.replica,
+            early_health: db.early_health,
+            catalog: Catalog::default(),
+            keyring: KeyRing::generate("k1"),
+            egress_profiles: std::sync::Arc::new(
+                kubeclaw_coordinator::egress::EgressProfiles::default(),
+            ),
+        },
+        Externals {
+            jobs: std::sync::Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(
+                std::collections::HashMap::new(),
+            )),
+            token_reviewer:
+                kubeclaw_coordinator::gateway::token_review::FakeTokenReviewer::trusting(),
+            llm: std::sync::Arc::new(kubeclaw_coordinator::FakeLlm::scripted(vec![])),
+        },
+    )
+    .await;
+    std::env::remove_var("KUBECLAW_STT_UPSTREAM");
+    let err = built.err().expect("build_wiring fails");
+    assert!(
+        format!("{err:#}").contains("KUBECLAW_STT_UPSTREAM"),
+        "{err:#}"
+    );
+    let (ready, stopped): (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as("SELECT ready_since, stopped_at FROM coordinator_instance WHERE id = $1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(ready.is_none() && stopped.is_some(), "the row is stopped");
+    assert!(
+        !instance_lock_is_held(&url, id).await,
+        "the instance lock is released"
+    );
 }

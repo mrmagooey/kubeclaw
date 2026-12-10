@@ -91,23 +91,19 @@ async fn lock_stage(
     }))
 }
 
-/// HA-D4 step 4: the health-only listener, with the readiness phase `migrating`. TLS follows the configuration; a TLS file that
-/// cannot be loaded binds nothing (the real listener will fail on it as before).
-async fn health_stage(
-    config: &CoordinatorConfig,
-    readiness: &Readiness,
-    shutdown: Shutdown,
-) -> Option<EarlyHealth> {
-    readiness.set_phase("migrating");
-    let tls = match &config.listener_tls {
-        Some(f) => Some(
-            crate::net::ListenerTls::load(&f.cert_file, &f.key_file)
-                .ok()?
-                .acceptor,
-        ),
-        None => None,
-    };
-    EarlyHealth::bind(config, tls, readiness.clone(), shutdown).await
+/// The listener TLS acceptor `open_database` loads itself when its caller has none (a failed load is logged and means no early listener:
+/// the real listener will fail on the same files).
+fn load_tls(config: &CoordinatorConfig) -> Result<Option<tokio_rustls::TlsAcceptor>, ()> {
+    match &config.listener_tls {
+        None => Ok(None),
+        Some(f) => match crate::net::ListenerTls::load(&f.cert_file, &f.key_file) {
+            Ok(t) => Ok(Some(t.acceptor)),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "listener TLS did not load for the early health listener; binding none");
+                Err(())
+            }
+        },
+    }
 }
 
 /// HA-D4 step 5 and what follows: the pool, migrations, the replica row (after the migrations, so `schema_version` is the post-migration
@@ -139,8 +135,13 @@ async fn database_stage(
     crate::outbox_metrics::spawn_sampler(pool.clone(), crate::outbox_metrics::SAMPLE_INTERVAL);
     // Spec V3: the dedicated readiness checker (own one-connection pool, outside the main pool's limit) starts before any listener
     // serves; `/readyz` on the blob listener reads its state.
-    crate::readiness::spawn_checker(readiness.clone(), &config.database_url)
-        .context("starting the readiness checker")?;
+    if let Err(e) = crate::readiness::spawn_checker(readiness.clone(), &config.database_url) {
+        // The row is written: mark it stopped (and release the locks) before the error returns.
+        if let Some(r) = replica {
+            r.stop(&pool).await;
+        }
+        return Err(e.context("starting the readiness checker"));
+    }
     // No live approval registry survives a restart, so every `pending` approval row is stale. Single mode only: it is correct only
     // because no other coordinator is alive (the singleton lock taken in the lock stage, deploy/base/coordinator.yaml's one replica
     // with `Recreate`), so no peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3). In
@@ -157,19 +158,55 @@ async fn database_stage(
     })
 }
 
-/// Takes the locks (waiting while another coordinator holds the singleton lock; a shutdown signal during the wait is
-/// [`Opened::Shutdown`]), binds the health-only listener, then connects, migrates, registers the replica, starts the pool and outbox
-/// samplers and the readiness checker, and (single mode) sweeps stale pending approvals.
+/// [`open_database_with_tls`] with the listener TLS loaded from `config.listener_tls` here (tests; the binary passes the acceptor
+/// `StartupParams` already loaded).
 pub async fn open_database(
     config: &CoordinatorConfig,
     shutdown: Shutdown,
+) -> anyhow::Result<Opened> {
+    match load_tls(config) {
+        Ok(tls) => open_with(config, shutdown, tls, true).await,
+        Err(()) => open_with(config, shutdown, None, false).await,
+    }
+}
+
+/// Takes the locks (waiting while another coordinator holds the singleton lock; a shutdown signal during the wait is
+/// [`Opened::Shutdown`]), binds the health-only listener (through `tls` when set), then connects, migrates, registers the replica,
+/// starts the pool and outbox samplers and the readiness checker, and (single mode) sweeps stale pending approvals.
+pub async fn open_database_with_tls(
+    config: &CoordinatorConfig,
+    shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> anyhow::Result<Opened> {
+    open_with(config, shutdown, tls, true).await
+}
+
+async fn open_with(
+    config: &CoordinatorConfig,
+    shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    bind_early: bool,
 ) -> anyhow::Result<Opened> {
     let Some(locks) = lock_stage(config, shutdown.clone()).await? else {
         return Ok(Opened::Shutdown);
     };
     let readiness = Readiness::new(crate::readiness::CHECK_INTERVAL);
-    let early_health = health_stage(config, &readiness, shutdown).await;
+    readiness.set_phase("migrating");
+    let early_health = if bind_early {
+        EarlyHealth::bind(config, tls, readiness.clone(), shutdown).await
+    } else {
+        None
+    };
     Ok(Opened::Ready(
         database_stage(config, locks, readiness, early_health).await?,
     ))
+}
+
+impl Database {
+    /// Stops the replica (row `stopped_at`, locks released) for a startup error after `open_database`; the pool stays usable.
+    pub async fn stop_replica(&mut self) {
+        if let Some(r) = self.replica.take() {
+            r.stop(&self.pool).await;
+        }
+    }
 }
