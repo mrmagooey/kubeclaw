@@ -130,27 +130,36 @@ async fn nap(shutdown: &Shutdown, d: Duration) -> bool {
     }
 }
 
-/// The try loop: while not leader, one bounded `try_take` per `poll` on the leader session. Ends on shutdown or when the session is
-/// released. A failed attempt is logged and retried; a lost session is ended by the session's own ping loop (process exit).
-pub(crate) async fn try_loop(gate: LeaderGate, poll: Duration, shutdown: Shutdown) {
+/// The supervised `leader_try` loop: while not leader, one bounded `try_take` per `poll` on the leader session (each attempt is a
+/// pass: `Failed` when the attempt errors). Ends on shutdown. A lost session is ended by the session's own ping loop (process exit).
+pub(crate) async fn try_loop(h: LoopHandle, gate: LeaderGate, poll: Duration, shutdown: Shutdown) {
     let Some(session) = gate.session().cloned() else {
+        h.finish();
         return;
     };
     loop {
         if shutdown.is_triggered() {
+            h.finish();
             return;
         }
-        if !gate.state.leader.load(Ordering::SeqCst) {
+        if gate.state.leader.load(Ordering::SeqCst) {
+            h.pass(PassResult::Ok);
+        } else {
             match session.try_take().await {
                 Ok(true) => {
                     tracing::info!("this coordinator is now the leader");
                     gate.promote();
+                    h.pass(PassResult::Ok);
                 }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), "leader try failed"),
+                Ok(false) => h.pass(PassResult::Ok),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "leader try failed");
+                    h.pass(PassResult::Failed);
+                }
             }
         }
         if nap(&shutdown, poll).await {
+            h.finish();
             return;
         }
     }

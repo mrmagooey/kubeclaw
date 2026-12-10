@@ -243,15 +243,26 @@ impl SingletonLock {
         self.inner.identity.pid
     }
 
-    /// One bounded `pg_try_advisory_lock` of this session's own key (HA-D4 step 3 for an instance). `false` means another session holds
-    /// it: for an instance key (a fresh uuid) the caller treats that as an error, never a wait. Sets `HELD` only for the singleton kind.
-    /// Call it before [`spawn_loop`](Self::spawn_loop) on this session: it holds the connection mutex across a bounded statement.
+    /// One `pg_try_advisory_lock` of this session's own key (HA-D4 step 3 for an instance; the leader try for a leader session). `false`
+    /// means another session holds it: for an instance key (a fresh uuid) the caller treats that as an error, never a wait. Sets `HELD`
+    /// only for the singleton kind.
+    ///
+    /// The connection mutex wait AND the statement sit inside ONE [`STATEMENT_TIMEOUT`], the same discipline as the ping, so it may run
+    /// while [`spawn_loop`](Self::spawn_loop) is running (the leader try does). Residual bound: an attempt that is slow but answers
+    /// holds the mutex for up to 5 s, and a ping queued behind it still gives up at its own 5 s bound, so a try plus a ping that
+    /// together exceed 5 s read as a lost session (exit 70); a lost session is noticed within `ping_every + ping_timeout` either way.
     pub async fn try_take(&self) -> anyhow::Result<bool> {
-        let mut guard = self.inner.conn.lock().await;
-        let conn = guard.as_mut().context("the lock session is closed")?;
-        let got = bounded(try_lock(conn, self.inner.key))
-            .await
-            .context("taking the session lock")?;
+        let attempt = async {
+            let mut guard = self.inner.conn.lock().await;
+            let conn = guard.as_mut().context("the lock session is closed")?;
+            try_lock(conn, self.inner.key)
+                .await
+                .context("taking the session lock")
+        };
+        let got = match tokio::time::timeout(STATEMENT_TIMEOUT, attempt).await {
+            Ok(r) => r?,
+            Err(_) => return Err(anyhow::Error::from(TimedOut(STATEMENT_TIMEOUT)).context("taking the session lock")),
+        };
         if got && self.inner.kind == LockKind::Singleton {
             HELD.set(1.0);
         }

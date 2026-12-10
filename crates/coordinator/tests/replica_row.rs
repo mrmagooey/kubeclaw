@@ -61,7 +61,10 @@ fn fast() -> ReplicaTiming {
 
 async fn replica(pool: &PgPool, url: &str, mode: CoordinatorMode) -> Replica {
     let id = Uuid::new_v4();
-    let s = open_instance_session(url, id).await.unwrap();
+    let mut s = open_instance_session(url, id).await.unwrap();
+    if mode == CoordinatorMode::Active {
+        s = s.open_leader(url).await.unwrap();
+    }
     assert!(s.pooler_ok().await.unwrap());
     let held = s.take().await.unwrap();
     Replica::register(pool, held, &config(url, "500"), mode)
@@ -296,12 +299,17 @@ async fn two_replicas_elect_exactly_one_leader() {
     assert!(wait_until(Duration::from_secs(5), || ga.is_leader() || gb.is_leader()).await);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(ga.is_leader() ^ gb.is_leader(), "exactly one leader");
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 AND pid = $1")
-        .bind(leader_pid(&url).await.unwrap())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(n >= 1);
+    let mut c = plain(&url).await;
+    let key = lock_key(&mut c).await.unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+         AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
+    )
+    .bind(key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "the singleton key is granted exactly once");
     let winner = if ga.is_leader() { &ga } else { &gb };
     assert!(winner.verify().await);
     trigger.fire();
@@ -377,6 +385,52 @@ async fn verify_is_false_after_the_leader_session_is_lost() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!g.verify().await);
     assert!(!g.is_leader());
+    trigger.fire();
+    for h in handles {
+        h.await.unwrap();
+    }
+    a.stop(&pool).await;
+}
+
+#[tokio::test]
+async fn a_register_that_fails_after_the_row_is_written_marks_it_stopped() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    let id = Uuid::new_v4();
+    // Active mode without the leader session opened first: the gate cannot be built after the insert.
+    let held = open_instance_session(&url, id)
+        .await
+        .unwrap()
+        .take()
+        .await
+        .unwrap();
+    assert!(
+        Replica::register(&pool, held, &config(&url, "500"), CoordinatorMode::Active)
+            .await
+            .is_err()
+    );
+    let rows = ci::list(&pool).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].stopped_at.is_some());
+}
+
+#[tokio::test]
+async fn the_leader_try_loop_is_supervised_and_reports_passes() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    let a = replica(&pool, &url, CoordinatorMode::Active).await;
+    let (trigger, shutdown) = Shutdown::channel();
+    let (loss, _rx) = recorder();
+    let handles = a.spawn_loops_with(pool.clone(), shutdown, loss, fast());
+    let g = a.gate();
+    assert!(wait_until(Duration::from_secs(5), || g.is_leader()).await);
+    let mut out = String::new();
+    kubeclaw_coordinator::supervise::render(&mut out);
+    assert!(
+        out.contains("kubeclaw_loop_running{loop=\"leader_try\"} 1"),
+        "{out}"
+    );
+    assert!(out.contains("kubeclaw_loop_passes_total{loop=\"leader_try\",result=\"ok\"}"));
     trigger.fire();
     for h in handles {
         h.await.unwrap();

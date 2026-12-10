@@ -35,21 +35,34 @@ pub const PRUNE_AFTER_HOURS: i64 = 168;
 pub struct InstanceSession {
     id: Uuid,
     lock: SingletonLock,
+    leader: Option<SingletonLock>,
 }
 
 /// Proof that the instance lock is held. [`Replica::register`] takes it.
 pub struct InstanceLockHeld {
     id: Uuid,
     lock: SingletonLock,
+    leader: Option<SingletonLock>,
 }
 
 /// HA-D4 step 1: the dedicated instance session for `id`. No lock yet.
 pub async fn open_instance_session(url: &str, id: Uuid) -> anyhow::Result<InstanceSession> {
     let lock = open_session(url, LockKind::Instance, &instance_lock_name(id)).await?;
-    Ok(InstanceSession { id, lock })
+    Ok(InstanceSession {
+        id,
+        lock,
+        leader: None,
+    })
 }
 
 impl InstanceSession {
+    /// HA-D4 step 1 for active mode: also opens the leader session (same connect path and keepalives, no lock), so both sessions exist
+    /// before the instance lock is taken. Pass the instance session through [`take`](Self::take) to [`Replica::register`].
+    pub async fn open_leader(mut self, url: &str) -> anyhow::Result<InstanceSession> {
+        self.leader = Some(open_session(url, LockKind::Leader, LOCK_NAME).await?);
+        Ok(self)
+    }
+
     /// HA-D4 step 2: whether the session is session-mode (no transaction pooler in front of it).
     pub async fn pooler_ok(&self) -> anyhow::Result<bool> {
         self.lock
@@ -67,6 +80,7 @@ impl InstanceSession {
         Ok(InstanceLockHeld {
             id: self.id,
             lock: self.lock,
+            leader: self.leader,
         })
     }
 }
@@ -110,7 +124,8 @@ pub struct Replica {
 }
 
 impl Replica {
-    /// HA-D4 step 5: writes the (not ready) row, then, in active mode, opens the leader session. Consumes the lock token.
+    /// HA-D4 step 5: writes the (not ready) row and builds the gate from the leader session opened earlier (active mode). Consumes the
+    /// lock token. A failure after the row is written marks the row stopped before the error returns.
     pub async fn register(
         pool: &PgPool,
         lock: InstanceLockHeld,
@@ -139,20 +154,31 @@ impl Replica {
             .await
             .context("registering the coordinator instance timed out")?
             .context("registering the coordinator instance")?;
-        let gate = match mode {
-            CoordinatorMode::Single => {
-                crate::leader::set_single_gauge();
-                LeaderGate::always()
-            }
-            CoordinatorMode::Active => {
-                let s = open_session(&config.database_url, LockKind::Leader, LOCK_NAME).await?;
-                LeaderGate::contending(std::sync::Arc::new(s))
+        let InstanceLockHeld {
+            id,
+            lock: instance,
+            leader,
+        } = lock;
+        // Everything after the insert can fail only here; a failure marks the row stopped before the error returns.
+        let gate = match build_gate(mode, leader) {
+            Ok(g) => g,
+            Err(e) => {
+                match tokio::time::timeout(HEARTBEAT_BOUND, store::mark_stopped(pool, id)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e2)) => {
+                        tracing::warn!(error = %e2, "marking the half-registered instance stopped failed")
+                    }
+                    Err(_) => {
+                        tracing::warn!("marking the half-registered instance stopped timed out")
+                    }
+                }
+                return Err(e);
             }
         };
         Ok(Replica {
-            id: lock.id,
+            id,
             mode,
-            instance: lock.lock,
+            instance,
             gate,
             leader_poll: config.leader_poll,
         })
@@ -206,11 +232,10 @@ impl Replica {
                 on_loss();
             });
             handles.push(session.spawn_loop(shutdown.clone(), loss, timing.lock_ping));
-            handles.push(tokio::spawn(crate::leader::try_loop(
-                self.gate.clone(),
-                self.leader_poll,
-                shutdown,
-            )));
+            let (gate, poll) = (self.gate.clone(), self.leader_poll);
+            handles.push(crate::supervise::spawn_loop("leader_try", move |h| {
+                crate::leader::try_loop(h, gate, poll, shutdown)
+            }));
         }
         handles
     }
@@ -246,6 +271,20 @@ impl Replica {
             s.release_shared().await;
         }
         self.instance.release().await;
+    }
+}
+
+/// The gate of `mode`: always-leader for single, contending on the pre-opened leader session for active.
+fn build_gate(mode: CoordinatorMode, leader: Option<SingletonLock>) -> anyhow::Result<LeaderGate> {
+    match (mode, leader) {
+        (CoordinatorMode::Single, _) => {
+            crate::leader::set_single_gauge();
+            Ok(LeaderGate::always())
+        }
+        (CoordinatorMode::Active, Some(s)) => Ok(LeaderGate::contending(std::sync::Arc::new(s))),
+        (CoordinatorMode::Active, None) => {
+            anyhow::bail!("active mode needs the leader session opened before the instance lock is taken (InstanceSession::open_leader)")
+        }
     }
 }
 
@@ -303,7 +342,9 @@ async fn heartbeat_loop(
         }
         ticks += 1;
         if ticks % PRUNE_EVERY_TICKS == 0 {
-            prune(&pool).await;
+            // Detached (and bounded inside): a slow prune never delays the next heartbeat.
+            let p = pool.clone();
+            tokio::spawn(async move { prune(&p).await });
         }
         tokio::select! {
             _ = shutdown.clone().wait() => {}
