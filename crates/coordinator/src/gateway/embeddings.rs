@@ -350,6 +350,9 @@ impl Operation for Embeddings {
             },
         })
     }
+    fn reserve_estimate(_: &ParsedEmbeddings, body_len: usize) -> crate::usage::Estimate {
+        crate::usage::Estimate::of_body(body_len, 0)
+    }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         tracing::info!(
@@ -372,6 +375,8 @@ mod tests {
             run_scope: Default::default(),
             max_pre_auth: crate::gateway::permits::DEFAULT_MAX_PRE_AUTH,
             pools: crate::gateway::permits::PoolConfig::default(),
+            messages_server_tools: vec![],
+            max_service_calls_per_minute: 3000,
             allowed_models: vec![],
             max_tokens_cap: 1,
             max_nested_calls_per_turn: 1,
@@ -680,5 +685,12 @@ mod tests {
             );
         }
         assert!(Embeddings::forward_headers(&h).is_empty());
+    }
+
+    #[test]
+    fn the_reserve_estimate_is_the_body_over_four_and_no_output() {
+        let e =
+            <Embeddings as Operation>::reserve_estimate(&ParsedEmbeddings { model: "m".into() }, 9);
+        assert_eq!((e.input_tokens, e.output_tokens), (3, 0));
     }
 }

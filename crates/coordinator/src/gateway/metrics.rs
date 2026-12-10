@@ -74,6 +74,12 @@ static LISTINGS: CounterVec = CounterVec::new(
     &["result"],
 );
 
+static AUDIT_SUPPRESSED: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_audit_suppressed_total",
+    "Gateway refusal audit rows not written because the same (code, via, principal, resource) already wrote one inside the 60 s window, by the refusal's code; invalid_token, principal_disabled, token_revoked, wrong_kind, outside_run_scope, outside_key_scope and invalid_workload_token are never suppressed. Codes are a closed set of Reason codes and /mcp tool exit codes.",
+    &["reason"],
+);
+
 static STREAM_CUTS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_stream_cuts_total",
     "LLM proxy streams (messages, chat) the gateway cut after the response started because the caller's turn or task ended, by route and outcome (turn_ended or task_ended). The request counter counts such a stream by its 200 head.",
@@ -151,6 +157,11 @@ pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
 /// Records one LLM stream cut after its response started; `outcome` is `turn_ended` or `task_ended`.
 pub fn record_stream_cut(route: &str, outcome: &str) {
     STREAM_CUTS.inc(&[route, outcome]);
+}
+
+/// Counts one suppressed refusal audit row; `reason` is the refusal's code.
+pub fn record_audit_suppressed(reason: &str) {
+    AUDIT_SUPPRESSED.inc(&[reason]);
 }
 
 /// Records one cached-listing resolution; `result` is `hit`, `miss` or `failed`.
@@ -281,6 +292,7 @@ pub fn render(out: &mut String) {
     TOOL_CALL_SECONDS.render(out);
     LISTINGS.render(out);
     STREAM_CUTS.render(out);
+    AUDIT_SUPPRESSED.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);

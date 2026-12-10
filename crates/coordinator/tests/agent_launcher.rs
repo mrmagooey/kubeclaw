@@ -287,6 +287,8 @@ async fn launcher_unset_or_dropped_is_unavailable_and_a_second_set_fails() {
             run_scope: Default::default(),
             max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
             pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+            messages_server_tools: vec![],
+            max_service_calls_per_minute: 3000,
             allowed_models: vec!["m".into()],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 32,

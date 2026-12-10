@@ -9,7 +9,7 @@ use kubeclaw_metrics::{Counter, CounterVec};
 use kubeclaw_store::usage::{self as store, Exhausted, Metric, Period, Source, SubjectKind};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 static TOKENS: CounterVec = CounterVec::new(
@@ -443,6 +443,8 @@ pub struct RecordOnDrop {
     pub usage: CallUsage,
     /// A usage the call site measured itself; wins over `usage`.
     measured: Option<Measured>,
+    /// The call's in-flight budget reservation (D11); released once the record is written, or at once when nothing is recorded.
+    reservation: Option<Reservation>,
     done: bool,
 }
 
@@ -460,8 +462,16 @@ impl RecordOnDrop {
             model: model.to_string(),
             usage: CallUsage::default(),
             measured: None,
+            reservation: None,
             done: false,
         }
+    }
+
+    /// Hands the guard the call's budget reservation: it is released by whichever way the guard ends (`finish` or drop), after the
+    /// usage row is written, so the spend and the reservation are never both missing from a concurrent check.
+    pub fn with_reservation(mut self, reservation: Option<Reservation>) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     /// Replaces the measured usage (`None` clears it): for callers that scan the usage out of a response themselves.
@@ -490,6 +500,7 @@ impl RecordOnDrop {
     /// Disarms the guard and starts the record; `None` when nothing was measured (counted unmeasured) or there is no runtime.
     fn settle(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.done = true;
+        let reservation = self.reservation.take();
         let Some(m) = self.current() else {
             unmeasured(self.ctx.source);
             return None;
@@ -499,7 +510,10 @@ impl RecordOnDrop {
             return None;
         };
         let (pool, settings, ctx) = (self.pool.clone(), self.settings.clone(), self.ctx.clone());
-        Some(rt.spawn(async move { record(&pool, &settings, &ctx, &m).await }))
+        Some(rt.spawn(async move {
+            record(&pool, &settings, &ctx, &m).await;
+            drop(reservation);
+        }))
     }
 
     /// The call ended: record it (or count it unmeasured) and disarm the guard.
@@ -602,12 +616,306 @@ pub async fn check(
     }
 }
 
+/// What one call may use at most (D11), in both budget units. Cost is 0 for an unpriced model, as unpriced usage is recorded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reserved {
+    pub tokens: i64,
+    pub cost_microusd: i64,
+}
+
+/// A call's worst case before it runs: the tokens it may send and receive (a route's `reserve_estimate`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Estimate {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl Estimate {
+    /// `ceil(body bytes / 4)` input tokens and `output_tokens` of output.
+    pub fn of_body(body_len: usize, output_tokens: u64) -> Self {
+        Estimate {
+            input_tokens: (body_len as u64).div_ceil(4),
+            output_tokens,
+        }
+    }
+
+    /// The estimate at `model`'s price. An unpriced model reserves no cost.
+    pub fn reserved(&self, prices: &ModelPrices, model: &str) -> Reserved {
+        let clamp = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let cost = prices
+            .cost_microusd(
+                model,
+                &Split {
+                    uncached_input: clamp(self.input_tokens),
+                    output: clamp(self.output_tokens),
+                    ..Split::default()
+                },
+            )
+            .unwrap_or(0);
+        Reserved {
+            tokens: i64::try_from(self.input_tokens.saturating_add(self.output_tokens))
+                .unwrap_or(i64::MAX),
+            cost_microusd: cost,
+        }
+    }
+}
+
+type ScopeKey = (&'static str, String);
+
+/// The in-flight reservations of the gateway's LLM calls, per budget scope (a user, a group or a channel instance), in memory
+/// (single replica, like the gateway's other limiters).
+#[derive(Debug, Default)]
+pub struct Reservations(Mutex<BTreeMap<ScopeKey, Reserved>>);
+
+impl Reservations {
+    /// What other in-flight calls hold for `scope` (observability and tests).
+    pub fn held(&self, kind: SubjectKind, label: &str) -> Reserved {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&(kind.as_str(), label.to_string()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The atomic check and reserve. Under ONE lock: every budget in `budgets` must satisfy `spent + the others' reservations <
+    /// limit` (the call's own amount is never part of its own check); if any refuses, that budget is returned and nothing is
+    /// inserted, otherwise `amount` is inserted for every distinct scope in the same critical section.
+    pub fn check_and_reserve<'a>(
+        self: &Arc<Self>,
+        budgets: &'a [store::BudgetWithSpend],
+        amount: Reserved,
+    ) -> Result<Reservation, &'a store::BudgetWithSpend> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for b in budgets {
+            let held = map
+                .get(&(b.subject_kind.as_str(), b.subject_label.clone()))
+                .copied()
+                .unwrap_or_default();
+            let others = match b.metric {
+                Metric::Tokens => held.tokens,
+                Metric::CostUsd => held.cost_microusd,
+            };
+            if b.spent.saturating_add(others) >= b.limit {
+                return Err(b);
+            }
+        }
+        let mut scopes: Vec<ScopeKey> = Vec::new();
+        for b in budgets {
+            let key = (b.subject_kind.as_str(), b.subject_label.clone());
+            if !scopes.contains(&key) {
+                let e = map.entry(key.clone()).or_default();
+                e.tokens = e.tokens.saturating_add(amount.tokens);
+                e.cost_microusd = e.cost_microusd.saturating_add(amount.cost_microusd);
+                scopes.push(key);
+            }
+        }
+        Ok(Reservation {
+            owner: self.clone(),
+            scopes,
+            amount,
+        })
+    }
+}
+
+/// One call's reservation; released when dropped (the usage guard holds it until the usage row is written).
+#[derive(Debug)]
+pub struct Reservation {
+    owner: Arc<Reservations>,
+    scopes: Vec<ScopeKey>,
+    amount: Reserved,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut map = self.owner.0.lock().unwrap_or_else(|e| e.into_inner());
+        for key in self.scopes.drain(..) {
+            if let Some(e) = map.get_mut(&key) {
+                e.tokens = e.tokens.saturating_sub(self.amount.tokens);
+                e.cost_microusd = e.cost_microusd.saturating_sub(self.amount.cost_microusd);
+                if *e == Reserved::default() {
+                    map.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// The gateway's budget check with reservations (D11): reads the budgets that apply and their `spent` (a failing read fails open,
+/// logged and counted, with no reservation), then checks and reserves under the reservations lock. `Err` = refused (counted in
+/// `kubeclaw_budget_refusals_total`); `Ok(Some)` holds `amount` against every scope that has a budget until it is dropped.
+pub async fn check_and_reserve(
+    pool: &PgPool,
+    reservations: &Arc<Reservations>,
+    principal: Uuid,
+    channel_instance: Option<&str>,
+    now: DateTime<Utc>,
+    amount: Reserved,
+) -> Result<Option<Reservation>, UsageBudgetExceeded> {
+    let budgets = match store::applicable_budgets(pool, principal, channel_instance, now).await {
+        Ok(b) => b,
+        Err(e) => {
+            CHECK_FAILURES.inc();
+            tracing::error!(error = %format!("{e:#}"), "usage budget check failed; the call proceeds (fail open)");
+            return Ok(None);
+        }
+    };
+    if budgets.is_empty() {
+        return Ok(None);
+    }
+    match reservations.check_and_reserve(&budgets, amount) {
+        Ok(r) => Ok(Some(r)),
+        Err(b) => {
+            REFUSALS.inc(&[b.subject_kind.as_str(), b.metric.as_str()]);
+            Err(UsageBudgetExceeded {
+                subject_kind: b.subject_kind,
+                subject_label: b.subject_label.clone(),
+                metric: b.metric,
+                period: b.period,
+                resets_at: b.resets_at,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn prices() -> ModelPrices {
         ModelPrices::parse("claude-sonnet-4-5=3,15,3.75,0.30;claude-haiku-4-5=1,5,1.25,0.10;embed-small=0.02,0,0,0").unwrap()
+    }
+
+    fn budget_of(
+        kind: SubjectKind,
+        label: &str,
+        metric: Metric,
+        spent: i64,
+        limit: i64,
+    ) -> store::BudgetWithSpend {
+        store::BudgetWithSpend {
+            id: Uuid::new_v4(),
+            subject_kind: kind,
+            subject_label: label.into(),
+            metric,
+            period: Period::Month,
+            limit,
+            spent,
+            unpriced_calls: 0,
+            resets_at: "2026-01-01T00:00:00Z".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_estimate_is_input_bytes_over_four_rounded_up_plus_output_at_the_models_price() {
+        let e = Estimate::of_body(10, 100);
+        assert_eq!((e.input_tokens, e.output_tokens), (3, 100));
+        assert_eq!(Estimate::of_body(0, 0).input_tokens, 0);
+        assert_eq!(Estimate::of_body(8, 0).input_tokens, 2);
+        let p = prices();
+        // sonnet: 3 USD in, 15 USD out per million tokens: 3 * 3 + 100 * 15 micro-USD
+        assert_eq!(
+            e.reserved(&p, "claude-sonnet-4-5"),
+            Reserved {
+                tokens: 103,
+                cost_microusd: 9 + 1500
+            }
+        );
+        // an unpriced model reserves no cost (its tokens still count against token budgets)
+        assert_eq!(
+            e.reserved(&p, "unpriced"),
+            Reserved {
+                tokens: 103,
+                cost_microusd: 0
+            }
+        );
+        // an embeddings estimate has no output
+        assert_eq!(
+            Estimate::of_body(40, 0).reserved(&p, "embed-small").tokens,
+            10
+        );
+    }
+
+    #[test]
+    fn the_check_excludes_the_calls_own_amount_and_includes_the_others() {
+        let r = Arc::new(Reservations::default());
+        let b = [budget_of(SubjectKind::User, "u", Metric::Tokens, 0, 100)];
+        let amt = Reserved {
+            tokens: 60,
+            cost_microusd: 0,
+        };
+        // 60 < 100 on its own; and even an amount over the limit runs when nothing else is in flight
+        let a = r.check_and_reserve(&b, amt).unwrap();
+        assert_eq!(r.held(SubjectKind::User, "u").tokens, 60);
+        // one other (60 < 100): admitted; two others (120 >= 100): refused
+        let c = r.check_and_reserve(&b, amt).unwrap();
+        assert_eq!(r.held(SubjectKind::User, "u").tokens, 120);
+        assert!(r.check_and_reserve(&b, amt).is_err());
+        assert_eq!(
+            r.held(SubjectKind::User, "u").tokens,
+            120,
+            "a refusal inserts nothing"
+        );
+        drop(a);
+        assert_eq!(r.held(SubjectKind::User, "u").tokens, 60);
+        drop(c);
+        assert_eq!(r.held(SubjectKind::User, "u"), Reserved::default());
+        let huge = Reserved {
+            tokens: 1_000,
+            cost_microusd: 0,
+        };
+        assert!(
+            r.check_and_reserve(&b, huge).is_ok(),
+            "a budget smaller than one worst case still admits the first call"
+        );
+    }
+
+    #[test]
+    fn spent_counts_with_the_reservations_and_each_metric_uses_its_own_unit() {
+        let r = Arc::new(Reservations::default());
+        let tokens = budget_of(SubjectKind::User, "u", Metric::Tokens, 40, 100);
+        let cost = budget_of(SubjectKind::User, "u", Metric::CostUsd, 0, 50);
+        let amt = Reserved {
+            tokens: 30,
+            cost_microusd: 25,
+        };
+        let both = [tokens.clone(), cost.clone()];
+        let _a = r.check_and_reserve(&both, amt).unwrap(); // 40 + 0 < 100, 0 + 0 < 50
+        let _b = r.check_and_reserve(&both, amt).unwrap(); // 40 + 30 < 100, 0 + 25 < 50
+                                                           // 40 + 60 >= 100 refuses on tokens; cost (50 >= 50) would too
+        let refused = r.check_and_reserve(&both, amt).unwrap_err();
+        assert_eq!(
+            refused.metric,
+            Metric::Tokens,
+            "the first refusing budget in order"
+        );
+        let only_cost = [cost];
+        assert_eq!(
+            r.check_and_reserve(&only_cost, amt).unwrap_err().metric,
+            Metric::CostUsd
+        );
+    }
+
+    #[test]
+    fn any_refusing_scope_inserts_nothing_in_any_scope() {
+        let r = Arc::new(Reservations::default());
+        let user = budget_of(SubjectKind::User, "u", Metric::Tokens, 0, 1000);
+        let group = budget_of(SubjectKind::Group, "g", Metric::Tokens, 100, 100);
+        let amt = Reserved {
+            tokens: 5,
+            cost_microusd: 0,
+        };
+        let both = [user.clone(), group];
+        let e = r.check_and_reserve(&both, amt).unwrap_err();
+        assert_eq!(e.subject_kind, SubjectKind::Group);
+        assert_eq!(r.held(SubjectKind::User, "u"), Reserved::default());
+        assert_eq!(r.held(SubjectKind::Group, "g"), Reserved::default());
+        // two budgets of one scope reserve it once
+        let month = budget_of(SubjectKind::User, "u", Metric::Tokens, 0, 1000);
+        let day = store::BudgetWithSpend {
+            period: Period::Day,
+            ..month.clone()
+        };
+        let _g = r.check_and_reserve(&[day, month], amt).unwrap();
+        assert_eq!(r.held(SubjectKind::User, "u").tokens, 5);
     }
 
     #[tokio::test]

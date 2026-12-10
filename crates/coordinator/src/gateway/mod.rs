@@ -24,6 +24,7 @@ pub mod messages;
 pub mod operation;
 pub mod permits;
 pub mod scope;
+pub(crate) mod service_window;
 pub mod task_self;
 pub mod tasks;
 pub mod token_review;
@@ -266,6 +267,13 @@ pub struct GatewayConfig {
     pub max_pre_auth: usize,
     /// The route pools and their per-caller caps (C4).
     pub pools: permits::PoolConfig,
+    /// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (D8): tool `type` prefixes the gateway lets through on
+    /// `/v1/messages` and `/v1/chat/completions` (case-sensitive; empty = only user-defined and `custom`
+    /// tools on messages, only `function` on chat). The prefix `web_search` also allows chat's `web_search_options`.
+    pub messages_server_tools: Vec<String>,
+    /// `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` (D12): the charged calls (LLM, embeddings, chat, `/mcp` `tools/call`) one
+    /// service principal may make through one capability in a fixed 60 s window; over it, 429 `service_budget_exceeded`.
+    pub max_service_calls_per_minute: u32,
 }
 
 /// The switch for guards on service-mode `/mcp` calls (C8).
@@ -279,6 +287,9 @@ fn parse_service_guards(raw: Option<String>) -> anyhow::Result<bool> {
         Some(other) => anyhow::bail!("{SERVICE_GUARDS_ENV} must be `on` or `off`, got {other:?}"),
     }
 }
+
+/// The operator allow-list of `/v1/messages` tool type prefixes (D8), parsed like `parse_models`.
+pub const MESSAGES_SERVER_TOOLS_ENV: &str = "KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS";
 
 /// A comma-separated model list: trimmed, empty entries dropped.
 fn parse_models(raw: Option<String>) -> Vec<String> {
@@ -395,6 +406,13 @@ impl GatewayConfig {
             run_scope: scope::ScopeMode::parse(get("KUBECLAW_GATEWAY_RUN_SCOPE"))?,
             max_pre_auth: permits::bounded(permits::MAX_PRE_AUTH_ENV, &get, permits::DEFAULT_MAX_PRE_AUTH)?,
             pools: permits::PoolConfig::from_lookup(&get)?,
+            messages_server_tools: parse_models(get(MESSAGES_SERVER_TOOLS_ENV)),
+            max_service_calls_per_minute: parse_num(
+                "KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE",
+                get("KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE"),
+                3000u32,
+                1,
+            )?,
         })
     }
 
@@ -483,6 +501,8 @@ pub struct GatewayState {
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
     pub(crate) task_output_max_bytes: u64,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
+    /// C11 D9: one refusal audit row per (code, via, principal, resource) per window. Gateway-owned, not shared with registration's.
+    pub(crate) audit_limiter: crate::registration::Limiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
     /// How often a nested call polls its task's liveness (production 5 s).
@@ -497,6 +517,8 @@ pub struct GatewayState {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices gateway calls are costed with (production: the SAME `Arc` as `TurnDeps.usage`); no prices when unset.
     pub usage: Arc<crate::usage::UsageSettings>,
+    /// D11: the in-flight reservations of LLM calls against usage budgets (single replica).
+    pub reservations: Arc<crate::usage::Reservations>,
     /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
@@ -519,6 +541,8 @@ pub struct GatewayState {
     /// `KUBECLAW_FLOW_READER_SERVICE_ACCOUNT` (E3) as the TokenReview username `system:serviceaccount:<ns>:<sa>`: the one identity that may
     /// post `source: cni` to `/v1/egress-events`. `None`: CNI posting is off.
     pub(crate) flow_reader: Option<String>,
+    /// D12: the service-mode call rate window per (`sub`, `via`), in memory (single replica).
+    pub(crate) service_window: service_window::ServiceWindow,
 }
 
 impl GatewayState {
@@ -625,6 +649,7 @@ impl GatewayState {
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
+            audit_limiter: crate::registration::Limiter::new(crate::registration::AUDIT_WINDOW, crate::registration::LIMITER_CAP),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
@@ -633,6 +658,7 @@ impl GatewayState {
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
+            reservations: Default::default(),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
@@ -645,6 +671,7 @@ impl GatewayState {
             output_rules: std::sync::OnceLock::new(),
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
+            service_window: service_window::ServiceWindow::new(exchange::system_clock()),
         })
     }
 
@@ -928,22 +955,46 @@ pub(crate) async fn refuse(
     reason: Reason,
     agent_run: Option<uuid::Uuid>,
 ) -> Reason {
-    match kubeclaw_store::audit::write_gateway_refusal(
-        &state.pool,
-        principal.0,
-        via,
-        resource,
-        reason.code(),
-        agent_run,
-    )
-    .await
-    {
+    match write_refusal_row(state, principal, via, resource, reason.code(), agent_run).await {
         Ok(()) => reason,
         Err(e) => {
             tracing::error!(error = ?e, "writing a gateway refusal audit row failed; failing closed");
             Reason::Internal
         }
     }
+}
+
+/// The resource part of the limiter key is cut here; it goes last, after the bounded parts.
+const AUDIT_KEY_RESOURCE_CHARS: usize = 120;
+
+/// Writes one refusal row, at most once per (code, via, principal, resource) per window (C11 D9). A suppressed row counts in
+/// `kubeclaw_gateway_audit_suppressed_total{reason}` and returns `Ok`. A failed write releases the slot, so the next refusal writes.
+/// `policy.authorize` rows, approval rows and audit-mode notes are not rate-limited here.
+pub(super) async fn write_refusal_row(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+    code: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    let key = (!Reason::code_is_never_audit_limited(code)).then(|| {
+        let tail: String = resource.chars().take(AUDIT_KEY_RESOURCE_CHARS).collect();
+        crate::registration::limiter_key(code, via, &format!("{}|{tail}", principal.0))
+    });
+    if let Some(key) = &key {
+        if !state.audit_limiter.allow(key, std::time::Instant::now()) {
+            metrics::record_audit_suppressed(code);
+            return Ok(());
+        }
+    }
+    let written = kubeclaw_store::audit::write_gateway_refusal(&state.pool, principal.0, via, resource, code, agent_run).await;
+    if written.is_err() {
+        if let Some(key) = &key {
+            state.audit_limiter.forget(key);
+        }
+    }
+    written
 }
 
 /// The subagent run a verified Turn-mode delegation was minted inside (lineage only). Any other mode yields `None`: the claim
@@ -1321,6 +1372,17 @@ pub(crate) async fn admit_target_charge(
         }
     }
 
+    // D12: a service-mode call counts in the (`sub`, `via`) window, before the quota. A refused call counts nothing.
+    if claims.mode == DelegationMode::Service && charge.is_some() {
+        if let Err(retry_after_secs) = state.service_window.admit(
+            &claims.sub,
+            &claims.via,
+            state.config.max_service_calls_per_minute,
+        ) {
+            return Err(Reason::ServiceBudgetExceeded { retry_after_secs });
+        }
+    }
+
     // Step 9: quota. LLM calls charge the principal AND (turn mode) the channel;
     // `/mcp tools/call` charges `tool_invocation` against `sub` only.
     if let Some(kind) = charge {
@@ -1369,6 +1431,13 @@ pub(crate) async fn precheck_target_charge(
             kubeclaw_store::task::TaskBudget::Allowed { .. } => {}
             kubeclaw_store::task::TaskBudget::Exceeded => return Err(Reason::TaskBudgetExceeded),
             kubeclaw_store::task::TaskBudget::NotRunning => return Err(Reason::TaskEnded),
+        }
+    }
+    if claims.mode == DelegationMode::Service {
+        if let Err(retry_after_secs) =
+            state.service_window.check(&claims.sub, &claims.via, state.config.max_service_calls_per_minute)
+        {
+            return Err(Reason::ServiceBudgetExceeded { retry_after_secs });
         }
     }
     let ch = if charge.charges_channel() { channel.as_ref().map(|c| c.0.as_str()) } else { None };
@@ -1725,6 +1794,39 @@ mod tests {
             vec!["a", "b", "c"],
             "explicit list wins"
         );
+    }
+
+    #[test]
+    fn the_messages_server_tools_allow_list_defaults_empty_overrides_and_trims() {
+        let get = |v: Option<&'static str>| {
+            GatewayConfig::from_lookup(move |k| {
+                (k == "KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS")
+                    .then(|| v.map(String::from))
+                    .flatten()
+            })
+            .unwrap()
+            .messages_server_tools
+        };
+        assert!(get(None).is_empty(), "default: nothing allowed");
+        assert!(get(Some("")).is_empty());
+        assert!(get(Some(" , ,")).is_empty(), "empty entries dropped");
+        assert_eq!(
+            get(Some(" web_search_ , bash_,,Text_")),
+            vec!["web_search_", "bash_", "Text_"],
+            "trimmed, order and case kept"
+        );
+    }
+
+    #[test]
+    fn the_service_call_rate_defaults_to_3000_overrides_and_rejects_zero() {
+        assert_eq!(GatewayConfig::from_lookup(|_| None).unwrap().max_service_calls_per_minute, 3000);
+        let k = "KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE";
+        let set = |v: &'static str| GatewayConfig::from_lookup(move |n| (n == k).then(|| v.to_string()));
+        assert_eq!(set("5").unwrap().max_service_calls_per_minute, 5);
+        assert_eq!(set("1").unwrap().max_service_calls_per_minute, 1, "the minimum");
+        assert!(set("0").is_err(), "a zero rate would refuse every service call");
+        assert!(set("lots").is_err());
+        assert!(set("-1").is_err());
     }
 
     #[test]

@@ -117,6 +117,260 @@ impl<'de, const CHECK_PARAMS: bool> serde::Deserialize<'de> for UniqueTopLevelKe
     }
 }
 
+/// What the `/v1/messages` key scan found wrong (first violation wins). Each is a fixed 400 text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessagesKeyViolation {
+    /// A top-level key that folds to `mcp_servers` (any spelling).
+    McpServers,
+    /// A top-level key that folds to `tools` but is not exactly `tools`.
+    ToolsKeySpelling,
+    /// A repeated or case-fold-equal key inside one `tools[]` object.
+    ToolKeyDuplicate,
+    /// A key inside a `tools[]` object that folds to `type` but is not exactly `type`.
+    ToolTypeKeySpelling,
+    /// (chat) A top-level key that folds to `web_search_options`.
+    WebSearchOptions,
+    /// The body did not parse: fail closed.
+    Malformed,
+}
+
+type Found = Option<MessagesKeyViolation>;
+
+/// Keeps the first violation, except that the soft `WebSearchOptions` one (an operator may allow it)
+/// never masks a later real violation: key order must not matter.
+fn merge_found(found: Found, new: Found) -> Found {
+    match (found, new) {
+        (None, n) => n,
+        (Some(MessagesKeyViolation::WebSearchOptions), Some(n)) => Some(n),
+        (f, _) => f,
+    }
+}
+
+/// One `tools[]` entry: its keys are checked for repeats under `fold_key` and for a `type`
+/// spelled any other way. Anything but an object yields nothing (shape is checked on the `Value`).
+struct ToolEntryKeys(Found);
+
+impl<'de> Deserialize<'de> for ToolEntryKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolEntryKeys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<ToolEntryKeys, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                let mut found: Found = None;
+                while let Some(k) = m.next_key::<String>()? {
+                    let folded = fold_key(&k);
+                    if !seen.insert(folded.clone()) {
+                        found = found.or(Some(MessagesKeyViolation::ToolKeyDuplicate));
+                    } else if folded == "type" && k != "type" {
+                        found = found.or(Some(MessagesKeyViolation::ToolTypeKeySpelling));
+                    }
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(ToolEntryKeys(found))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<ToolEntryKeys, A::Error> {
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_unit<E>(self) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The value of a top-level `tools` key: when it is an array, every entry is scanned.
+struct ToolsKeys(Found);
+
+impl<'de> Deserialize<'de> for ToolsKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolsKeys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<ToolsKeys, A::Error> {
+                let mut found: Found = None;
+                while let Some(ToolEntryKeys(f)) = s.next_element::<ToolEntryKeys>()? {
+                    found = found.or(f);
+                }
+                Ok(ToolsKeys(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<ToolsKeys, A::Error> {
+                drain_map(a)?;
+                Ok(ToolsKeys(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_unit<E>(self) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The top-level object of a `/v1/messages` (`CHAT` false) or `/v1/chat/completions` (`CHAT` true) body,
+/// scanned for the D8 key rules.
+struct MessagesKeys<const CHAT: bool>(Found);
+
+impl<'de, const CHAT: bool> Deserialize<'de> for MessagesKeys<CHAT> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<const C: bool>;
+        impl<'de, const C: bool> Visitor<'de> for V<C> {
+            type Value = MessagesKeys<C>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<MessagesKeys<C>, A::Error> {
+                let mut found: Found = None;
+                while let Some(k) = m.next_key::<String>()? {
+                    match fold_key(&k).as_str() {
+                        "web_search_options" if C => {
+                            found =
+                                merge_found(found, Some(MessagesKeyViolation::WebSearchOptions));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "mcp_servers" if !C => {
+                            found = merge_found(found, Some(MessagesKeyViolation::McpServers));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "tools" if k != "tools" => {
+                            found =
+                                merge_found(found, Some(MessagesKeyViolation::ToolsKeySpelling));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "tools" => found = merge_found(found, m.next_value::<ToolsKeys>()?.0),
+                        _ => {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MessagesKeys(found))
+            }
+        }
+        d.deserialize_map(V::<CHAT>)
+    }
+}
+
+/// D8 key rules, shared by `/v1/messages` and (`chat`) `/v1/chat/completions`: the first violation
+/// in the body, or `None`. A body that does not parse fails closed. Run after
+/// `has_duplicate_top_level_key`, so a top-level key appears once under the fold.
+pub(crate) fn tool_key_violation(body: &[u8], chat: bool) -> Option<MessagesKeyViolation> {
+    let r = if chat {
+        serde_json::from_slice::<MessagesKeys<true>>(body).map(|k| k.0)
+    } else {
+        serde_json::from_slice::<MessagesKeys<false>>(body).map(|k| k.0)
+    };
+    r.unwrap_or(Some(MessagesKeyViolation::Malformed))
+}
+
+/// D8 tool policy (gateway gaps G7), the one implementation behind both routes. `prefixes` is
+/// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS`; `builtin` is the type always allowed (`custom` on
+/// messages, `function` on chat). A tool without `type` is allowed on messages (user-defined) and
+/// is not special on chat. The body is only read, never rewritten.
+pub(crate) fn check_tool_policy(
+    body: &[u8],
+    prefixes: &[String],
+    chat: bool,
+) -> Result<(), Reason> {
+    let builtin = if chat { "function" } else { "custom" };
+    let allowed = |ty: &str| ty == builtin || prefixes.iter().any(|p| ty.starts_with(p.as_str()));
+    match tool_key_violation(body, chat) {
+        None => {}
+        Some(MessagesKeyViolation::McpServers) => {
+            return Err(bad(
+                "invalid_request_error: mcp_servers is not accepted on this route",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolsKeySpelling) => {
+            return Err(bad(
+                "invalid_request_error: the tools key must be spelled exactly `tools`",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolKeyDuplicate) => {
+            return Err(bad(
+                "invalid_request_error: duplicate keys in a tools entry",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolTypeKeySpelling) => {
+            return Err(bad(
+                "invalid_request_error: a tools entry's type key must be spelled exactly `type`",
+            ))
+        }
+        Some(MessagesKeyViolation::WebSearchOptions) => {
+            if !allowed("web_search") {
+                return Err(bad(
+                    "invalid_request_error: web_search_options is not allowed on this gateway",
+                ));
+            }
+        }
+        Some(MessagesKeyViolation::Malformed) => {
+            return Err(bad("invalid_request_error: body is not valid JSON"))
+        }
+    }
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| bad("invalid_request_error: body is not valid JSON"))?;
+    let Some(tools) = v.get("tools") else {
+        return Ok(());
+    };
+    let shape = "invalid_request_error: tools must be an array of objects";
+    for entry in tools.as_array().ok_or_else(|| bad(shape))? {
+        let entry = entry.as_object().ok_or_else(|| bad(shape))?;
+        let ty = match entry.get("type") {
+            None if !chat => continue,
+            None => {
+                return Err(bad(
+                    "invalid_request_error: a tools entry's type must be a non-empty string",
+                ))
+            }
+            Some(t) => t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
+                bad("invalid_request_error: a tools entry's type must be a non-empty string")
+            })?,
+        };
+        if !allowed(ty) {
+            return Err(bad(
+                "invalid_request_error: this tool type is not allowed on this gateway",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {
     serde_json::from_slice::<UniqueTopLevelKeys<false>>(body).is_err()
 }

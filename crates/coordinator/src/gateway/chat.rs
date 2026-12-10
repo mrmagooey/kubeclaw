@@ -26,6 +26,8 @@ pub(crate) struct ParsedChat {
     pub upstream_body: Option<bytes::Bytes>,
     /// The caller itself asked for the usage chunk; when not, the gateway drops it from the stream it relays.
     pub caller_wants_usage: bool,
+    /// The larger of `max_completion_tokens` and `max_tokens` (whichever are present): the most output the call can produce (D11's reservation).
+    pub max_output: u64,
 }
 
 /// `body` with `stream_options.include_usage = true` merged in (other options kept), and whether the caller already had it `true`.
@@ -216,12 +218,15 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
             "invalid_request_error: stream_options must be an object",
         ));
     }
+    wire::check_tool_policy(body, &config.messages_server_tools, true)?;
     let rewritten = if stream {
         with_include_usage(body)
     } else {
         None
     };
+    let max_output = bounds[0].max(bounds[1]).unwrap_or(0);
     Ok(ParsedChat {
+        max_output,
         model,
         stream,
         caller_wants_usage: rewritten.as_ref().is_some_and(|(_, asked)| *asked),
@@ -320,6 +325,9 @@ impl Operation for Chat {
             },
         })
     }
+    fn reserve_estimate(parsed: &ParsedChat, body_len: usize) -> crate::usage::Estimate {
+        crate::usage::Estimate::of_body(body_len, parsed.max_output)
+    }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         tracing::info!(
@@ -343,6 +351,8 @@ mod tests {
             run_scope: Default::default(),
             max_pre_auth: crate::gateway::permits::DEFAULT_MAX_PRE_AUTH,
             pools: crate::gateway::permits::PoolConfig::default(),
+            messages_server_tools: vec![],
+            max_service_calls_per_minute: 3000,
             allowed_models: vec![],
             max_tokens_cap: 100,
             max_nested_calls_per_turn: 1,
@@ -656,7 +666,6 @@ mod tests {
                 serde_json::json!({"type": "json_object"}),
             ),
             ("logprobs", serde_json::json!(true)),
-            ("web_search_options", serde_json::json!({})),
             ("store", serde_json::json!(true)),
             ("user", serde_json::json!(5)),
             ("x_anything", serde_json::json!({"a": [1, 2]})),
@@ -664,6 +673,128 @@ mod tests {
             b[k] = val;
         }
         assert!(v(b).is_ok(), "R12: not inspected");
+    }
+
+    fn tools_cfg(prefixes: &[&str]) -> GatewayConfig {
+        GatewayConfig {
+            messages_server_tools: prefixes.iter().map(|p| p.to_string()).collect(),
+            ..cfg()
+        }
+    }
+    fn chat_raw(extra: &str) -> String {
+        format!(
+            r#"{{"model":"m","max_tokens":5,"messages":[{{"role":"user","content":"x"}}]{extra}}}"#
+        )
+    }
+    fn chat_refused(c: &GatewayConfig, extra: &str, needle: &str) {
+        match validate(c, chat_raw(extra).as_bytes()) {
+            Err(Reason::InvalidRequest(m)) => assert!(m.contains(needle), "{extra}: {m}"),
+            other => panic!("{extra}: expected a refusal, got {:?}", other.err()),
+        }
+    }
+    fn chat_ok(c: &GatewayConfig, extra: &str) {
+        assert!(validate(c, chat_raw(extra).as_bytes()).is_ok(), "{extra}");
+    }
+
+    #[test]
+    fn chat_tools_are_function_only_unless_a_prefix_is_allow_listed() {
+        let c = cfg();
+        chat_ok(
+            &c,
+            r#","tools":[{"type":"function","function":{"name":"f"}}]"#,
+        );
+        chat_ok(&c, r#","tools":[]"#);
+        chat_ok(&c, "");
+        for ty in [
+            "web_search_preview",
+            "custom",
+            "Function",
+            "function ",
+            "mcp",
+            "bash_20250124",
+        ] {
+            chat_refused(
+                &c,
+                &format!(r#","tools":[{{"type":"{ty}"}}]"#),
+                "not allowed",
+            );
+        }
+        chat_refused(
+            &c,
+            r#","tools":[{"function":{"name":"f"}}]"#,
+            "non-empty string",
+        );
+        chat_refused(&c, r#","tools":[{"type":""}]"#, "non-empty string");
+        chat_refused(&c, r#","tools":[{"type":1}]"#, "non-empty string");
+        let p = tools_cfg(&["mcp"]);
+        chat_ok(&p, r#","tools":[{"type":"function"},{"type":"mcp"}]"#);
+        chat_refused(&p, r#","tools":[{"type":"MCP"}]"#, "not allowed");
+    }
+
+    #[test]
+    fn chat_tools_shape_and_key_rules() {
+        let c = tools_cfg(&["mcp"]);
+        for t in ["{}", r#""x""#, "1", "null", "[1]", "[null]", "[[]]"] {
+            chat_refused(&c, &format!(r#","tools":{t}"#), "array of objects");
+        }
+        chat_refused(&c, r#","TOOLS":[]"#, "exactly `tools`");
+        chat_refused(&c, ",\"tool\u{17F}\":[]", "exactly `tools`");
+        chat_refused(
+            &c,
+            r#","tools":[{"type":"function","type":"mcp"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        chat_refused(
+            &c,
+            r#","tools":[{"type":"function","FUNCTION":1,"function":{}}]"#,
+            "duplicate keys in a tools entry",
+        );
+        chat_refused(&c, r#","tools":[{"TYPE":"mcp"}]"#, "exactly `type`");
+        // the mcp_servers refusal is a /v1/messages rule, not a chat one
+        chat_ok(&c, r#","mcp_servers":[]"#);
+    }
+
+    #[test]
+    fn chat_web_search_options_needs_the_web_search_prefix() {
+        let c = cfg();
+        chat_refused(&c, r#","web_search_options":{}"#, "web_search_options");
+        chat_refused(&c, r#","WEB_SEARCH_OPTIONS":{}"#, "web_search_options");
+        chat_refused(
+            &tools_cfg(&["bash_"]),
+            r#","web_search_options":{}"#,
+            "web_search_options",
+        );
+        let p = tools_cfg(&["web_search"]);
+        chat_ok(&p, r#","web_search_options":{}"#);
+        chat_ok(&p, r#","WEB_SEARCH_OPTIONS":{}"#);
+    }
+
+    #[test]
+    fn web_search_options_never_masks_another_violation_whatever_the_key_order() {
+        let p = tools_cfg(&["web_search", "mcp"]);
+        let wso = r#""web_search_options":{}"#;
+        for bad in [
+            r#""TOOLS":[{"type":"function"}]"#,
+            r#""tools":[{"type":"bash_20250124"}]"#,
+            r#""tools":[{"type":"mcp","type":"function"}]"#,
+            r#""tools":[{"TYPE":"mcp"}]"#,
+            r#""tools":{}"#,
+        ] {
+            chat_refused(&p, &format!(",{wso},{bad}"), "invalid_request_error");
+            chat_refused(&p, &format!(",{bad},{wso}"), "invalid_request_error");
+            chat_refused(
+                &p,
+                &format!(",{wso},{bad},\"WEB_SEARCH_OPTIONS\":1"),
+                "keys",
+            );
+        }
+        chat_ok(&p, &format!(",{wso},\"tools\":[{{\"type\":\"mcp\"}}]"));
+        // not allow-listed: the options key itself is the refusal, in either order
+        chat_refused(
+            &cfg(),
+            &format!(",{wso},\"tools\":[]"),
+            "web_search_options",
+        );
     }
 
     #[test]
@@ -859,13 +990,15 @@ mod tests {
             model: "m".into(),
             stream: true,
             upstream_body: None,
-            caller_wants_usage: false
+            caller_wants_usage: false,
+            max_output: 1
         }));
         assert!(!Chat::wants_stream(&ParsedChat {
             model: "m".into(),
             stream: false,
             upstream_body: None,
-            caller_wants_usage: false
+            caller_wants_usage: false,
+            max_output: 1
         }));
         // No caller header is derived for the upstream, whatever the caller sent (R5, D9).
         let mut h = HeaderMap::new();
@@ -960,5 +1093,38 @@ mod tests {
         let u =
             usage_from_chat_json(br#"{"usage":{"prompt_tokens":5,"prompt_tokens_details":"x"}}"#);
         assert_eq!(Chat::measured(&u, "m").unwrap().split.uncached_input, 5);
+    }
+
+    #[test]
+    fn the_reserve_estimate_uses_the_larger_of_the_two_output_bounds() {
+        let est = |extra: serde_json::Value| {
+            let mut b =
+                serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+            for (k, val) in extra.as_object().unwrap() {
+                b[k] = val.clone();
+            }
+            let bytes = b.to_string().into_bytes();
+            let p = validate(&cfg(), &bytes).unwrap();
+            <Chat as Operation>::reserve_estimate(&p, bytes.len())
+        };
+        let input = |e: crate::usage::Estimate| e.input_tokens;
+        let a = est(serde_json::json!({"max_completion_tokens": 7}));
+        assert_eq!(a.output_tokens, 7);
+        assert!(input(a) > 0);
+        assert_eq!(est(serde_json::json!({"max_tokens": 9})).output_tokens, 9);
+        assert_eq!(
+            est(serde_json::json!({"max_tokens": 9, "max_completion_tokens": 7})).output_tokens,
+            9
+        );
+        assert_eq!(
+            est(serde_json::json!({"max_tokens": 7, "max_completion_tokens": 9})).output_tokens,
+            9
+        );
+        let body = br#"{"model":"m","max_tokens":1,"messages":[{}]}"#;
+        assert_eq!(
+            <Chat as Operation>::reserve_estimate(&validate(&cfg(), body).unwrap(), 400)
+                .input_tokens,
+            100
+        );
     }
 }

@@ -1136,15 +1136,7 @@ pub(super) async fn tool_exit(
     reason: &'static str,
     text: &str,
 ) -> Early {
-    let written = kubeclaw_store::audit::write_gateway_refusal(
-        &state.pool,
-        principal.0,
-        &claims.via,
-        &plan.resource,
-        reason,
-        run_of(claims),
-    )
-    .await;
+    let written = super::write_refusal_row(state, principal, &claims.via, &plan.resource, reason, run_of(claims)).await;
     if let Err(e) = written {
         tracing::error!(error = ?e, reason, "writing a gateway tool refusal audit row failed; failing closed");
         return Early::Reason(Reason::Internal);

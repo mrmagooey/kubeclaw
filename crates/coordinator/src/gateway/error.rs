@@ -94,6 +94,11 @@ pub enum Reason {
     UsageBudgetExceeded {
         retry_after_secs: u64,
     },
+    /// C11 D12: a service-mode call over `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` for its (`sub`, `via`); `Retry-After` is the
+    /// seconds left in the 60 s window. A flood code, so its audit rows stay rate-limited (not in `NEVER_AUDIT_LIMITED`).
+    ServiceBudgetExceeded {
+        retry_after_secs: u64,
+    },
 }
 
 impl Reason {
@@ -265,6 +270,7 @@ impl Reason {
                 "rate_limit_error",
                 "quota_exceeded: quota exhausted; see retry-after",
             ),
+            Reason::ServiceBudgetExceeded { .. } => (S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded: the capability's service call rate is exhausted"),
             Reason::InvalidWorkloadToken => (
                 S::UNAUTHORIZED,
                 "authentication_error",
@@ -317,11 +323,7 @@ impl Reason {
                 "rate_limit_error",
                 "usage_budget_exceeded: a usage budget is exhausted; see retry-after",
             ),
-            Reason::ConcurrencyCap => (
-                S::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                "concurrency_cap: too many requests in flight",
-            ),
+            Reason::ConcurrencyCap => (S::TOO_MANY_REQUESTS, "rate_limit_error", "concurrency_cap: too many requests in flight"),
             Reason::UpstreamTransport => (
                 S::BAD_GATEWAY,
                 "api_error",
@@ -350,6 +352,26 @@ impl Reason {
     pub fn error_type(self) -> &'static str {
         self.parts().1
     }
+    /// The refusals whose audit rows are never rate-limited (C11 D9): security-relevant, so every occurrence is recorded.
+    pub const NEVER_AUDIT_LIMITED: [Reason; 7] = [
+        Reason::BadToken,
+        Reason::PrincipalDisabled,
+        Reason::TokenRevoked,
+        Reason::WrongKind,
+        Reason::OutsideRunScope,
+        Reason::OutsideKeyScope,
+        Reason::InvalidWorkloadToken,
+    ];
+
+    pub fn is_never_audit_limited(self) -> bool {
+        Self::NEVER_AUDIT_LIMITED.contains(&self)
+    }
+
+    /// The same set by wire code, for the `/mcp` tool exits that carry a code string. Derived from the variants, so a rename cannot drift.
+    pub fn code_is_never_audit_limited(code: &str) -> bool {
+        Self::NEVER_AUDIT_LIMITED.iter().any(|r| r.code() == code)
+    }
+
     /// The message prefix before the first ':' -- what an audit row records.
     pub fn code(self) -> &'static str {
         self.parts().2.split(':').next().unwrap_or("")
@@ -391,6 +413,7 @@ impl Reason {
             BudgetExceeded
             | TaskBudgetExceeded
             | QuotaExceeded { .. }
+            | ServiceBudgetExceeded { .. }
             | UsageBudgetExceeded { .. }
             | ExchangeRateLimited { .. }
             | TaskProgressRateLimited { .. }
@@ -439,6 +462,7 @@ impl Reason {
                 .into_response(),
         };
         if let Reason::QuotaExceeded { retry_after_secs }
+        | Reason::ServiceBudgetExceeded { retry_after_secs }
         | Reason::UsageBudgetExceeded { retry_after_secs }
         | Reason::ExchangeRateLimited { retry_after_secs }
         | Reason::TaskProgressRateLimited { retry_after_secs } = self
@@ -581,6 +605,11 @@ mod tests {
                 "rate_limit_error",
             ),
             (
+                Reason::ServiceBudgetExceeded { retry_after_secs: 1 },
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+            ),
+            (
                 Reason::TokenRevoked,
                 S::UNAUTHORIZED,
                 "authentication_error",
@@ -679,6 +708,30 @@ mod tests {
             .headers()
             .get("retry-after")
             .is_none());
+    }
+
+    #[test]
+    fn the_never_audit_limited_set_is_exactly_the_security_relevant_variants() {
+        let codes: Vec<&str> = Reason::NEVER_AUDIT_LIMITED.iter().map(|r| r.code()).collect();
+        assert_eq!(
+            codes,
+            ["invalid_token", "principal_disabled", "token_revoked", "wrong_kind", "outside_run_scope", "outside_key_scope", "invalid_workload_token"]
+        );
+        for r in Reason::NEVER_AUDIT_LIMITED {
+            assert!(r.is_never_audit_limited() && Reason::code_is_never_audit_limited(r.code()), "{r:?}");
+        }
+        // D12: a flood code, so its audit rows stay rate-limited like every other flood refusal.
+        for r in [
+            Reason::NotDeclared,
+            Reason::TurnEnded,
+            Reason::DepthExceeded,
+            Reason::NotPermitted,
+            Reason::ToolNotAllowed,
+            Reason::ServiceBudgetExceeded { retry_after_secs: 5 },
+        ] {
+            assert!(!r.is_never_audit_limited() && !Reason::code_is_never_audit_limited(r.code()), "{r:?}");
+        }
+        assert!(!Reason::code_is_never_audit_limited("bad_token"), "the old wrong spelling is not exempt");
     }
 
     #[test]
@@ -963,6 +1016,7 @@ mod tests {
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "invalid_request_error", "output_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "server_error", "output_busy"),
             (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
+            (Reason::ServiceBudgetExceeded { retry_after_secs: 9 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded"),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -1015,12 +1069,13 @@ mod tests {
             Reason::OutsideRunScope => 45,
             Reason::OutsideKeyScope => 46,
             Reason::GuardHopsRequired => 47,
+            Reason::ServiceBudgetExceeded { .. } => 48,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..48).collect::<Vec<_>>(),
+            (0..49).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -1032,6 +1087,7 @@ mod tests {
                 matches!(
                     reason,
                     Reason::QuotaExceeded { .. }
+                        | Reason::ServiceBudgetExceeded { .. }
                         | Reason::UsageBudgetExceeded { .. }
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
@@ -1058,6 +1114,31 @@ mod tests {
                 "{reason:?}"
             );
         }
+    }
+
+    /// D12: the refusal in both envelopes: the fixed text, the `rate_limit_error` type, and `Retry-After` carrying the seconds left.
+    #[tokio::test]
+    async fn service_budget_exceeded_renders_in_both_envelopes_with_retry_after() {
+        const M: &str = "service_budget_exceeded: the capability's service call rate is exhausted";
+        let r = Reason::ServiceBudgetExceeded { retry_after_secs: 37 };
+        assert_eq!(r.code(), "service_budget_exceeded");
+        assert_eq!((r.status(), r.error_type()), (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"));
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = r.render(shape);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "37", "{shape:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let expect = match shape {
+                ErrorShape::Anthropic => serde_json::json!({"type":"error","error":{"type":"rate_limit_error","message":M}}),
+                ErrorShape::OpenAi => serde_json::json!({"error":{"message":M,"type":"rate_limit_error","code":"service_budget_exceeded"}}),
+            };
+            assert_eq!(v, expect, "{shape:?}");
+        }
+        // the /mcp route renders a Reason through into_response (the Anthropic shape)
+        let resp = r.into_response();
+        assert_eq!(resp.headers().get(RETRY_AFTER).unwrap(), "37");
+        assert_eq!(resp.extensions().get::<super::super::metrics::GatewayOutcome>().map(|o| o.0), Some("service_budget_exceeded"));
     }
 
     #[test]

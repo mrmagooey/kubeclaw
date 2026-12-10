@@ -88,6 +88,8 @@ pub(crate) trait Operation: Send + Sync + 'static {
     fn is_usage_only_event(_block: &str) -> bool {
         false
     }
+    /// D11: the call's worst case, reserved against the budgets while it is in flight. `body_len` is the caller's body size.
+    fn reserve_estimate(parsed: &Self::Parsed, body_len: usize) -> crate::usage::Estimate;
     /// The operation's own tracing target/line.
     fn log_completed(log: &RequestLog, usage: Self::Usage);
 }
@@ -132,23 +134,16 @@ async fn run<Op: Operation>(
     // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
     // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
     let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
-    if let Some(l) = &ledger {
-        let now = chrono::Utc::now();
-        if let Err(refused) = crate::usage::check(
-            &state.pool,
-            l.ctx.principal,
-            l.ctx.channel_instance.as_deref(),
-            now,
-        )
-        .await
-        {
-            tracing::info!(target: "gateway.usage", sub = %admitted.claims.sub, via = %admitted.via, "gateway request refused: usage budget reached");
-            let reason = Reason::UsageBudgetExceeded {
-                retry_after_secs: refused.retry_after_secs(now),
-            };
-            return Ok(reason.render_with_message(Op::ERROR_SHAPE, &refused.gateway_text()));
+    let reservation = match &ledger {
+        Some(l) => {
+            let estimate = Op::reserve_estimate(&parsed, bytes.len());
+            match reserve_budget::<Op>(state, l, &admitted, estimate).await {
+                Ok(r) => r,
+                Err(refusal) => return Ok(*refusal),
+            }
         }
-    }
+        None => None,
+    };
     perform::<Op>(
         state,
         &route,
@@ -156,9 +151,37 @@ async fn run<Op: Operation>(
         parsed,
         bytes,
         headers,
-        (permit, ledger.map(Ledger::into_guard)),
+        (permit, ledger.map(|l| l.into_guard(reservation))),
     )
     .await
+}
+
+/// The budget gate (D11): checks every budget that applies against `spent + the other in-flight calls' reservations` and, if all
+/// pass, reserves this call's worst case in the same step. `Err` is the finished 429 response; a failing budget read fails open.
+async fn reserve_budget<Op: Operation>(
+    state: &Arc<GatewayState>,
+    l: &Ledger,
+    admitted: &super::Admitted,
+    estimate: crate::usage::Estimate,
+) -> Result<Option<crate::usage::Reservation>, Box<Response>> {
+    let now = chrono::Utc::now();
+    let amount = estimate.reserved(&state.usage.prices, &l.model);
+    crate::usage::check_and_reserve(
+        &state.pool,
+        &state.reservations,
+        l.ctx.principal,
+        l.ctx.channel_instance.as_deref(),
+        now,
+        amount,
+    )
+    .await
+    .map_err(|refused| {
+        tracing::info!(target: "gateway.usage", sub = %admitted.claims.sub, via = %admitted.via, "gateway request refused: usage budget reached");
+        let reason = Reason::UsageBudgetExceeded {
+            retry_after_secs: refused.retry_after_secs(now),
+        };
+        Box::new(reason.render_with_message(Op::ERROR_SHAPE, &refused.gateway_text()))
+    })
 }
 
 /// What records one gateway call in the usage ledger: the state (pool and prices), who and what, and the request's model (the id sent
@@ -202,8 +225,12 @@ impl Ledger {
 
     /// The guard that records this call exactly once however the request ends (the response ends, the client disconnects and drops
     /// the handler or the stream): see [`crate::usage::RecordOnDrop`].
-    fn into_guard(self) -> crate::usage::RecordOnDrop {
+    fn into_guard(
+        self,
+        reservation: Option<crate::usage::Reservation>,
+    ) -> crate::usage::RecordOnDrop {
         crate::usage::RecordOnDrop::new(&self.state.pool, &self.state.usage, self.ctx, &self.model)
+            .with_reservation(reservation)
     }
 }
 

@@ -159,6 +159,17 @@ No custom client code is required. Set `max_tokens` (the gateway refuses a
 missing value or one above its cap) and use a model from the install's
 allow-list.
 
+**Tools on `/v1/messages`.** The gateway refuses provider server tools and typed tools by default; the request is never rewritten, and
+a refusal is a 400 `invalid_request_error` that never reaches the provider:
+- A tool with no `type`, or with `type` exactly `custom`, is a user-defined tool and is allowed.
+- Any other `type` (`web_search_*`, `web_fetch_*`, `code_execution_*`, `bash_*`, `text_editor_*`, `computer_*`, `memory_*`) is refused
+  unless the operator lists a prefix of it in `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (a comma list, empty by default, matched
+  case-sensitively as a prefix). The list is deployment-wide: ask your operator.
+- `mcp_servers` is always refused, and so is any top-level key that differs from `tools` only by case.
+- `tools` must be an array of objects (`"tools": null` is a 400 on both routes); `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
+  differ only by case, such as `type` and `TYPE`) is refused.
+- `/v1/chat/completions` follows the same rules with the same knob: each `tools` entry's `type` must be exactly `function` (not `custom`) or start with an allow-listed prefix, `tools` must be an array of objects with no repeated or case-folded keys, and `web_search_options` (any case) is refused unless the entry `web_search` (or a shorter prefix of it) is allow-listed; `web_search_` alone enables only messages' typed tools. `mcp_servers` is a `/v1/messages` rule only.
+
 ## 3a. Embeddings (`POST /v1/embeddings`)
 
 Declare `"uses": {"embeddings": true}`. **`/v1/embeddings` and `/v1/chat/completions` (section 3b) are the OpenAI-shaped routes**;
@@ -254,7 +265,8 @@ content-type: application/json
 - `n` must be absent or exactly `1`. `stream` and `stream_options`, when present, must be a boolean and an object.
   `messages` must be a non-empty array of objects. Duplicate top-level keys are refused, and so are two top-level keys
   that differ only by case (`model` and `MODEL`). The body cap is 4 MiB.
-- Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
+- `tools` and `web_search_options` are checked (section 3, "Tools on `/v1/messages`"): `function` tools only unless the operator allow-lists more.
+- Everything else (`tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`,
   `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
 - **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
   ends or you disconnect). The gateway always asks the upstream for usage on a streamed call (it sets
@@ -325,6 +337,13 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
   `/v1/chat/completions` spends).
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.
+- A service-mode call has no nested-call budget, but it has a rate: at most
+  `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` (default 3000) charged calls in a fixed 60 s window per
+  (your service principal, your capability). One window covers `/v1/messages`, `/v1/embeddings`,
+  `/v1/chat/completions` and `/mcp` `tools/call` together, so a burst of tool calls can use up the window your
+  embedding calls need. `tools/list` is not counted, and a refused call does not count. Over the rate the call is
+  429 `service_budget_exceeded` with `Retry-After` set to the seconds left in the window: wait that long (a
+  batch job should pace itself). The window is in the coordinator's memory, so it restarts empty.
 - There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
   get 401 `token_revoked`; if the operator disables `svc:<cap>` you get 403
   `principal_disabled`; deleting the capability retires the principal.
@@ -931,7 +950,7 @@ Group conversations: every conversation participant's capability can fetch any a
 A capability tool may list an `outputSchema` (a JSON Schema, up to 64 KiB; a larger one is ignored) and return `structuredContent` (a JSON value) next to `content`. KubeClaw keeps both, with these rules.
 
 - **Validation.** A result with `structuredContent` is checked against the tool's listed `outputSchema`. Valid: it passes. Invalid: the WHOLE result becomes `{"content":[{"type":"text","text":"tool returned structured content that does not match its output schema"}],"isError":true}` (failure code `capability_error` on a turn, `callee_error` on `/mcp`) and the structured data is dropped; the schema violations and your values are never echoed, only logged by tool name. The check is lenient: an `outputSchema` with no `structuredContent` on a non-error result only logs a warning (capability and tool names) and the result passes; a schema that does not compile (an external `$ref` is one) is not enforced; an `isError: true` result is never validated.
-- **Forwarding on `/mcp`.** The callee's `structuredContent` is forwarded as it came when no `outputSchema` is listed, when the schema does not compile, and on an `isError: true` result; it is dropped only on a validation mismatch. Output rules are applied to a nested `/mcp` result only by rules the operator flagged `apply_to_nested`: they filter `content` and every string leaf of `structuredContent` (a redaction keeps the JSON shape), and a withhold replaces the whole result with `tool output withheld` (`isError: true`, no `structuredContent`). A caller must therefore expect redacted or withheld text from a callee; it cannot tell which rule fired.
+- **Forwarding on `/mcp`.** The callee's `structuredContent` is forwarded as it came when no `outputSchema` is listed, when the schema does not compile, and on an `isError: true` result; it is dropped only on a validation mismatch. Output rules are applied to a nested `/mcp` result only by rules the operator flagged `apply_to_nested`: they filter `content` and every string leaf of `structuredContent` (a redaction keeps the JSON shape); a second pass also scans every object key and every number of `structuredContent` (booleans and null are skipped), and any hit there withholds, because a key or a number cannot be redacted in place. Keys and numbers count toward the same 4096-item cap as string leaves, so a large result with many keys can be withheld. A withhold replaces the whole result with `tool output withheld` (`isError: true`, no `structuredContent`). A caller must therefore expect redacted or withheld text from a callee; it cannot tell which rule fired.
 - **What the model sees.** The model, the output rules and the `on_tool_result` guards see `content` only, and the transcript stores `content` only. When a result has `structuredContent` and NO `text` block in `content` (an empty `content` array, or only images), KubeClaw appends one text block with the structured value as compact JSON, so the model never reads an empty result. When `content` already has a text block, nothing is appended: put the model-facing summary in `content`. The tool-call API returns that same rendered `content`.
 - **Through `/mcp`.** A capability that calls yours through the workload gateway (section 5a) sees `title`, `outputSchema` and `annotations` in `tools/list` when you listed them, and `structuredContent` in a `tools/call` result after the check above; it gets your own `content`, not the rendering.
 - **`title` and `annotations` are untrusted hints.** They are shown to operators (`GET /admin/registry/capabilities/:name/tools`) and forwarded as you sent them. They are not part of the pin digest (below), and no approval, parallelism or permission decision reads them: a tool that must be gated is gated by the operator with `approval_tools`, whatever `destructiveHint` says.
@@ -2795,6 +2814,7 @@ Common causes:
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
 | 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
 | 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
+| 429 `service_budget_exceeded` | a service-mode caller made `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` charged calls in the current 60 s window (all call kinds share it); wait `Retry-After` seconds. No audit row of its own is written by the charge |
 | 401 `invalid_workload_token` on the token exchange | the exchange refused the token; every cause renders this one body. The operator finds the cause with `kubeclaw-admin audit authz --resource service-token:<cap>` (or `service-token:unknown`); the reasons are `precheck_*`, `review_*` and `mapping_missing`. Causes: wrong audience (must be `kubeclaw`); expired or under 5 s left; not pod-bound (use a projected volume, not a Secret token or a bare `kubectl create token`); a ServiceAccount no manifest declares; a manifest whose `workload` was removed |
 | 403 `principal_disabled` on the token exchange | `svc:<cap>` is disabled: `kubeclaw-admin user enable svc:<cap>` |
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |
