@@ -7,6 +7,8 @@
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
+//! - `kubeclaw_gateway_listing_total{result}`: one count per cached callee listing, `hit`, `miss` or `failed` (D2).
+//!
 //! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
 //! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
 //! and `client_closed` (request dropped before its response head).
@@ -64,6 +66,12 @@ static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(
     "Duration of a gateway /mcp tool call in seconds by callee capability, from admission to the result.",
     &["capability"],
     BUCKETS,
+);
+
+static LISTINGS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_listing_total",
+    "Callee tool listings the gateway resolved through its listing cache (tools/list and the tools/call validation listing; a pinned tool's fresh listing is not counted) by result: hit (served from the cache, no dial), miss (this caller dialled the callee) or failed (the listing failed, timed out or is a remembered failure).",
+    &["result"],
 );
 
 static EGRESS_RATE_LIMITED: CounterVec = CounterVec::new(
@@ -132,6 +140,11 @@ fn record_request_into(
 pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
     TOOL_CALLS.inc(&[capability, outcome]);
     TOOL_CALL_SECONDS.observe(&[capability], elapsed.as_secs_f64());
+}
+
+/// Records one cached-listing resolution; `result` is `hit`, `miss` or `failed`.
+pub fn record_listing(result: &str) {
+    LISTINGS.inc(&[result]);
 }
 
 /// Entry point of the in-flight gauge.
@@ -237,6 +250,9 @@ pub fn render(out: &mut String) {
     for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
         IN_FLIGHT.with(&[pool]);
     }
+    for result in ["hit", "miss", "failed"] {
+        LISTINGS.with(&[result]);
+    }
     EGRESS_RATE_LIMITED.with(&["broker"]);
     EGRESS_DROPPED.with(&["erased"]);
     for result in ["stored", "folded", "invalid"] {
@@ -247,6 +263,7 @@ pub fn render(out: &mut String) {
     IN_FLIGHT.render(out);
     TOOL_CALLS.render(out);
     TOOL_CALL_SECONDS.render(out);
+    LISTINGS.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);

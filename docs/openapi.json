@@ -3404,6 +3404,7 @@
                   "pattern": "^[a-z0-9_]+$",
                   "type": "string"
                 },
+                "maxItems": 32,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -9992,6 +9993,7 @@
                   "pattern": "^[a-z0-9_]+$",
                   "type": "string"
                 },
+                "maxItems": 32,
                 "type": "array",
                 "uniqueItems": true
               },

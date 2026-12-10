@@ -35,7 +35,7 @@ means nothing is declared):
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Lets you start subagent runs from a live turn through `POST /v1/agent-runs` for exactly those profiles (section 5q). Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
-- `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
+- `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
 - A tool with `uses.llm` must not declare a credential whose catalog entry
@@ -351,7 +351,14 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Naming: a tool is `<Y>__<tool>` (double underscore; `/` is not used), where
   `Y` is a capability in your `uses.capabilities`. `tools/list` returns only
   capabilities that are both declared and permitted for the invoking user;
-  it is not charged against quota or the nested budget. `kubeclaw/` hook names
+  it is not charged against quota or the nested budget. A stored manifest over
+  the 32-name cap lists, and may call, only its first 32 names in sorted order
+  (a call to the 33rd is `not_declared`); it cannot be registered again, for any edit,
+  until the list is trimmed. Each callee's listing is taken at most once per
+  10 seconds per (callee, user, epoch) and shared with `tools/call`, with at most
+  8 callees dialled at once, so `tools/list` costs no dial on a hit. It still reads
+  the registry and writes one authorize audit row per declared callee.
+  `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
 - Each `tools/call` is checked, in this order: the session (token, depth, and
@@ -401,7 +408,12 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   `KUBECLAW_GATEWAY_RUN_SCOPE=audit` to allow such calls while migrating; each one is then audited as `outside_run_scope_audit`.
 - The tool definition is fetched with one listing of the callee per call
   (with the identity `tools/list` would use), kept for 10 seconds per
-  (callee, user, health state) and shared by concurrent calls, so a burst of
+  (callee, user, epoch) and shared by concurrent calls (and by `tools/list`). The epoch
+  changes when the capability is registered (a new or changed manifest, the endpoint
+  included), not when its health changes, so a listing is reused across health
+  transitions within the 10 seconds. The identity token of a listing carries no
+  channel and no conversation (only the call's own token does), so a callee's
+  `tools/list` must not depend on either: it never sees them. A burst of
   calls to one callee costs one listing. A tool you pin in `tools.pins` is
   always listed fresh. A listing that fails, times out (4 s) or is cut short
   never reads as "unknown tool", and a failed listing is remembered for 2 s so a

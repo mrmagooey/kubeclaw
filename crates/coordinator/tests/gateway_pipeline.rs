@@ -1838,6 +1838,9 @@ struct Recorder {
     hang: bool,
     /// Delay of every list_tools answer.
     list_delay: Duration,
+    /// The listings in flight now, and the most that ever ran at once.
+    list_active: std::sync::atomic::AtomicUsize,
+    list_max_active: std::sync::atomic::AtomicUsize,
     /// (endpoint, identity token) of every list_tools call.
     list_identities: std::sync::Mutex<Vec<(String, String)>>,
     /// Every endpoint without its own `tools` entry lists `GENERIC_TOOLS` (a call's tool is resolved against the listing, N1 step 9).
@@ -1905,7 +1908,10 @@ impl CapabilityClient for Recorder {
         if self.hang {
             std::future::pending::<()>().await;
         }
+        let now = self.list_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.list_max_active.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(self.list_delay).await;
+        self.list_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match self.tools.get(endpoint) {
             Some(tools) => Ok(tools.clone()),
             None if self.generic => Ok(GENERIC_TOOLS.iter().map(|t| Self::tool(t)).collect()),
@@ -7651,4 +7657,109 @@ async fn a_flagged_rule_for_another_tool_leaves_a_big_result_untouched() {
     assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
     assert_eq!(rows, 0);
+}
+
+// ---------- C10 D2/D3/D6: tools/list is cached, bounded and claim-free ----------
+
+/// `n` callees `name00..`, each registered, granted and listing the one tool `t`, declared by the caller `summarise`.
+async fn many_callees(gw: &Gw, n: usize) -> (Uuid, String, Vec<String>) {
+    let names: Vec<String> = (1..=n).map(|i| format!("cc{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let registered: Vec<(&str, Value)> = refs.iter().map(|n| (*n, json!({}))).collect();
+    let (svc, tok) = mcp_world(gw, &refs, &registered, &refs).await;
+    (svc, tok, names)
+}
+fn many_recorder(n: usize) -> Recorder {
+    (1..=n).fold(Recorder::default(), |r, i| r.with_tools(&ep(&format!("cc{i:02}")), &["t"]))
+}
+
+#[tokio::test]
+async fn tools_list_within_the_ttl_does_not_dial_a_second_time() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(3)).await;
+    let (_svc, tok, _) = many_callees(&gw, 3).await;
+    let (s, first) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{first}");
+    assert_eq!(first["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the first list dials each callee once");
+    let (_, second) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(second["result"]["tools"], first["result"]["tools"], "the same answer");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the second list is served from the cache: no dial");
+    // the listing tools/call validates against is the same cache entry
+    let (s, v) = call(&gw, &tok, "cc01__t").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "tools/call reads the listing tools/list took");
+}
+
+#[tokio::test]
+async fn tools_list_runs_at_most_eight_dials_at_once() {
+    let rec = Recorder { list_delay: Duration::from_millis(150), ..many_recorder(20) };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok, _) = many_callees(&gw, 20).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        rec.list_max_active.load(std::sync::atomic::Ordering::SeqCst),
+        8,
+        "20 callees list 8 at a time (and 8 do run at once: the bound is reached)"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_manifest_over_the_cap_lists_32_and_refuses_the_33rd_call_not_declared() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(33)).await;
+    let (_svc, tok, _) = many_callees(&gw, 33).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 32, "{names:?}");
+    assert!(names.contains(&"cc32__t") && !names.contains(&"cc33__t"), "the first 32 in sorted order: {names:?}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 32, "the 33rd callee is never dialled");
+    let (s, v) = call(&gw, &tok, "cc33__t").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "not_declared"), "{v}");
+    let (s, v) = call(&gw, &tok, "cc32__t").await;
+    assert_eq!(s, 200, "control: the 32nd is callable: {v}");
+}
+
+#[tokio::test]
+async fn the_listing_identity_carries_no_channel_or_conversation_while_the_call_identity_does() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{v}");
+    let listed = rec.list_identities.lock().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let verifier = gw.ring.verifying_only();
+    let l = verifier.verify_identity(&listed[0].1, "rag").unwrap();
+    assert_eq!((l.channel_instance.as_str(), l.conversation_ref.as_str()), ("", ""), "the listing token has neither");
+    let c = verifier.verify_identity(&rec.calls().pop().unwrap().identity, "rag").unwrap();
+    assert_eq!((c.channel_instance.as_str(), c.conversation_ref.as_str()), ("chan", "conv"), "the call token keeps both");
+    // tools/list mints the same claim-free form
+    let (s, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200);
+}
+
+#[tokio::test]
+async fn the_listing_metric_counts_hit_miss_and_failed() {
+    // `bad` has no listing entry (and the recorder is not generic): its listing fails.
+    let rec = Recorder::default().with_tools(&ep("good"), &["t"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["good", "bad"], &[("good", json!({})), ("bad", json!({}))], &["good", "bad"]).await;
+    let series = |r: &str| format!(r#"kubeclaw_gateway_listing_total{{result="{r}"}}"#);
+    let (h0, m0, f0) = (metric_value(&series("hit")), metric_value(&series("miss")), metric_value(&series("failed")));
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (0.0, 1.0, 1.0),
+        "one dialled listing, one failed"
+    );
+    let (_, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (1.0, 1.0, 2.0),
+        "the good callee now hits; the bad one is served its remembered failure (still failed)"
+    );
 }

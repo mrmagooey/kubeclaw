@@ -32,6 +32,7 @@ use kubeclaw_store::capability::CapabilityRow;
 use kubeclaw_store::registry::IdentityClaimsDecl;
 use kubeclaw_store::{registry, PrincipalId};
 use serde_json::{json, Value};
+use futures::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -334,23 +335,62 @@ async fn live_uses(
         Reason::Internal
     })?;
     match found {
-        Some(u) => Ok(u),
+        Some(mut u) => {
+            bound_capabilities(state, via, &mut u);
+            Ok(u)
+        }
         None => Err(refuse(state, principal, via, audit_resource, Reason::ViaUnknown, agent_run).await),
     }
 }
 
+/// D2: a stored manifest over `MAX_USES_CAPABILITIES` keeps only its first 32 `uses.capabilities` in sorted order, for `tools/list` and
+/// `tools/call` alike (the 33rd is `not_declared`). Warns once per (manifest, capability epoch).
+fn bound_capabilities(state: &GatewayState, via: &str, uses: &mut registry::Uses) {
+    let max = registry::MAX_USES_CAPABILITIES;
+    if uses.capabilities.len() <= max {
+        return;
+    }
+    let declared = uses.capabilities.len();
+    uses.capabilities.sort();
+    uses.capabilities.truncate(max);
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
+    let epoch = via.strip_prefix("capability:").map_or(0, |name| state.health.epoch(name));
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        let set = seen.get_or_insert_with(Default::default);
+        if set.len() >= 1024 {
+            set.clear();
+        }
+        set.insert((via.to_string(), epoch))
+    };
+    if first {
+        tracing::warn!(via = %via, declared, max, "uses.capabilities is over the cap; only the first {max} (sorted) are listed and callable");
+    }
+}
+
+/// A claim-free identity token for `audience`. `listing` (D6): a callee's listing is cached per (capability, principal, epoch), so it is
+/// taken with NO channel and NO conversation (both ""), the form service mode uses; a call's own identity is `callee_identity`.
 pub(crate) fn identity_for(
     state: &GatewayState,
     claims: &DelegationClaims,
     audience: &str,
+    listing: bool,
 ) -> Result<String, Reason> {
     // Service mode: both context strings are "" (the identity token has no optional fields, §4.9).
+    let (channel, conversation) = if listing {
+        ("", "")
+    } else {
+        (
+            claims.channel_instance.as_deref().unwrap_or(""),
+            claims.conversation_ref.as_deref().unwrap_or(""),
+        )
+    };
     state
         .keyring
         .mint_identity(
             &claims.sub,
-            claims.channel_instance.as_deref().unwrap_or(""),
-            claims.conversation_ref.as_deref().unwrap_or(""),
+            channel,
+            conversation,
             audience,
             delegation_ttl(),
         )
@@ -405,6 +445,9 @@ async fn callee_identity(
     .map(|minted| minted.token)
 }
 
+/// The most listing dials one `tools/list` runs at once (D2).
+const LIST_CONCURRENCY: usize = 8;
+
 async fn tools_list(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -451,45 +494,34 @@ async fn tools_list(
             tracing::debug!(capability = ?y, "gateway tools/list: capability health is unreachable; not dialled");
             continue;
         }
-        let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = ?e, capability = ?y, "gateway tools/list: the transport could not be resolved; capability skipped");
-                continue;
-            }
-        };
-        // An upstream callee is sent no identity token.
-        let identity = if target.is_broker() { String::new() } else { identity_for(state, &claims, y)? };
-        dials.push((y.clone(), target, identity, state.health.epoch(y), cap.approval_tools, cap.tools));
+        dials.push((y.clone(), cap));
     }
-    // Direct callees keep today's `list_tools` call EXACTLY; only a broker target uses the new surface.
-    let listed = futures::future::join_all(dials.iter().map(|(_, target, identity, _, _, _)| async move {
-        match target {
-            McpTarget::Direct { endpoint } => state.capabilities.list_tools(endpoint, identity).await,
-            McpTarget::Broker { .. } => state.capabilities.list_tools_at(target, identity).await,
-        }
-    }))
-    .await;
-    for ((y, _, _, epoch, approval_tools, policy), result) in dials.iter().zip(listed) {
-        state
-            .health
-            .record_outcome(y, *epoch, Source::Listing, &result);
+    // D2: each listing comes from the shared cache (10 s TTL, single-flight, 2 s failure memo), at most 8 dials at once. The identity of
+    // a listing carries no channel or conversation (D6), which is what makes the cache key complete.
+    let (st, cl) = (&**state, &claims);
+    let listed: Vec<_> = futures::stream::iter(dials)
+        .map(|(y, cap)| async move {
+            let result = super::listing::cached_listing(st, cl, principal, &y, &cap).await;
+            (y, cap, result)
+        })
+        .buffer_unordered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    for (y, cap, result) in listed {
         match result {
-            Ok(tools) => {
-                for item in crate::turn::tools::unmatched_items(approval_tools, &tools) {
+            Ok(listing) => {
+                let tools = listing.report.tools.clone();
+                for item in crate::turn::tools::unmatched_items(&cap.approval_tools, &tools) {
                     tracing::warn!(capability = %y, item = %item, "approval_tools item matches no tool in this listing");
                 }
                 for (qualified, t) in
-                    crate::capability::tool_policy::admit_capability_tools(y, policy.as_ref(), tools).kept
+                    crate::capability::tool_policy::admit_capability_tools(&y, cap.tools.as_ref(), tools).kept
                 {
                     producers.entry(qualified).or_default().push(t);
                 }
             }
-            // Fail open on enumeration (fail closed per call), as for hooks.
-            Err(e) => tracing::warn!(
-                error = ?e, capability = ?y,
-                "gateway tools/list: a capability was unreachable; skipped"
-            ),
+            // Fail open on enumeration (fail closed per call), as for hooks. The failure was logged and observed by the listing.
+            Err(_) => tracing::debug!(capability = ?y, "gateway tools/list: a capability was unreachable; skipped"),
         }
     }
     // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule); collisions are judged over the

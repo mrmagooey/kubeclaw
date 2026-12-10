@@ -68,6 +68,13 @@ pub fn user_services_schema_error(args_json_schema: &serde_json::Value) -> Optio
 /// capability is registered) lives in `registry_routes.rs`.
 pub fn uses_name_errors(own_name: &str, uses: &Uses) -> Vec<String> {
     let mut errs = Vec::new();
+    if uses.capabilities.len() > kubeclaw_store::registry::MAX_USES_CAPABILITIES {
+        errs.push(format!(
+            "uses.capabilities lists {} capabilities, at most {} are allowed",
+            uses.capabilities.len(),
+            kubeclaw_store::registry::MAX_USES_CAPABILITIES
+        ));
+    }
     for name in &uses.capabilities {
         if name == own_name {
             errs.push("uses.capabilities names the manifest's own name".to_string());
@@ -2521,6 +2528,18 @@ mod tests {
         let mut twenty_one = twenty;
         twenty_one.push("p20".into());
         assert_eq!(uses_name_errors("c", &with(twenty_one)).len(), 1, "21 is refused");
+    }
+
+    #[test]
+    fn uses_capabilities_is_capped_at_32() {
+        let with = |n: usize| Uses {
+            capabilities: (0..n).map(|i| format!("c{i}")).collect(),
+            ..Uses::default()
+        };
+        assert!(uses_name_errors("own", &with(32)).is_empty(), "32 is allowed");
+        let errs = uses_name_errors("own", &with(33));
+        assert_eq!(errs.len(), 1, "33 is refused: {errs:?}");
+        assert!(errs[0].contains("33") && errs[0].contains("32"), "{errs:?}");
     }
 
     #[test]
