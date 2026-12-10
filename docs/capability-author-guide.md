@@ -337,6 +337,13 @@ token (`x-api-key` or `x-kubeclaw-delegation`).
   `/v1/chat/completions` spends).
 - Your manifest's `uses` still applies: anything not declared is refused even
   if the principal is granted it.
+- A service-mode call has no nested-call budget, but it has a rate: at most
+  `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` (default 3000) charged calls in a fixed 60 s window per
+  (your service principal, your capability). One window covers `/v1/messages`, `/v1/embeddings`,
+  `/v1/chat/completions` and `/mcp` `tools/call` together, so a burst of tool calls can use up the window your
+  embedding calls need. `tools/list` is not counted, and a refused call does not count. Over the rate the call is
+  429 `service_budget_exceeded` with `Retry-After` set to the seconds left in the window: wait that long (a
+  batch job should pace itself). The window is in the coordinator's memory, so it restarts empty.
 - There is no turn, so there is no `turn_ended`. After `rotate`, older tokens
   get 401 `token_revoked`; if the operator disables `svc:<cap>` you get 403
   `principal_disabled`; deleting the capability retires the principal.
@@ -2807,6 +2814,7 @@ Common causes:
 | 404 with an empty body on `/v1/tasks/...` | unknown id or another capability's id; right after `tools/call` retry for 30 s ([section 5g](#5g-background-tasks)). The probe is audited under `task-probe:<your capability>` (at most one row per minute) |
 | 401 `task_ended` | the task ended: stop using its task delegation; ask the operator (`kubeclaw-admin task get <id>`) why |
 | 429 `task_budget_exceeded` | the task made `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` nested calls |
+| 429 `service_budget_exceeded` | a service-mode caller made `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` charged calls in the current 60 s window (all call kinds share it); wait `Retry-After` seconds. No audit row of its own is written by the charge |
 | 401 `invalid_workload_token` on the token exchange | the exchange refused the token; every cause renders this one body. The operator finds the cause with `kubeclaw-admin audit authz --resource service-token:<cap>` (or `service-token:unknown`); the reasons are `precheck_*`, `review_*` and `mapping_missing`. Causes: wrong audience (must be `kubeclaw`); expired or under 5 s left; not pod-bound (use a projected volume, not a Secret token or a bare `kubectl create token`); a ServiceAccount no manifest declares; a manifest whose `workload` was removed |
 | 403 `principal_disabled` on the token exchange | `svc:<cap>` is disabled: `kubeclaw-admin user enable svc:<cap>` |
 | 429 `exchange_rate_limited` | too many failed (or too many) exchanges for this ServiceAccount, or the cluster-wide review budget is used up: honour `Retry-After`, and exchange once per token lifetime rather than per request |

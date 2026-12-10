@@ -376,6 +376,7 @@ mod tests {
             max_pre_auth: crate::gateway::permits::DEFAULT_MAX_PRE_AUTH,
             pools: crate::gateway::permits::PoolConfig::default(),
             messages_server_tools: vec![],
+            max_service_calls_per_minute: 3000,
             allowed_models: vec![],
             max_tokens_cap: 1,
             max_nested_calls_per_turn: 1,

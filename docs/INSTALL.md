@@ -3198,6 +3198,7 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
    | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
    | `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (comma list) | empty (no server or typed tools; both LLM routes) |
+   | `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` | 3000 (minimum 1; service-mode calls per `sub` and `via` in a fixed 60 s window) |
    | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS` | `8` | Requests of one `via` in the `egress` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` (`off` skips guards on service-mode `/mcp` calls; see "What mandatory does not cover") |
    | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` (`audit` allows and notes; see "Run scope on nested calls") |
@@ -3633,6 +3634,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` | unset (empty) | Comma list of tool `type` prefixes (case-sensitive, e.g. `web_search_,bash_`) that `/v1/messages` and `/v1/chat/completions` let through. By default `/v1/messages` passes only user-defined and `custom` tools and `/v1/chat/completions` only `function` tools; provider server tools, typed client tools, `mcp_servers` (messages) and `web_search_options` (chat) are refused with 400 `invalid_request_error`. Chat's `web_search_options` is allowed only by an entry `web_search` (or a shorter prefix of it): `web_search_` alone enables messages' typed `web_search_*` tools but NOT `web_search_options`. | all |
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
+| `KUBECLAW_GATEWAY_MAX_SERVICE_CALLS_PER_MINUTE` | `3000` | Charged calls (`/v1/messages`, `/v1/embeddings`, `/v1/chat/completions` and `/mcp` `tools/call`) one service principal may make through one capability in a fixed 60 s window; minimum 1. Over it the call is `429 service_budget_exceeded` with `Retry-After` set to the seconds left in the window. Turn and task calls are not counted (they have their own budgets), nor is `tools/list`. The `svc:<capability>` quota buckets still apply. In memory on one coordinator replica: a restart empties the windows. The default (50/s) is generous for batch embedding. | all |
 | `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |
 | `KUBECLAW_GATEWAY_MAX_PRE_AUTH` | `64` | Gateway requests that may be reading a body or verifying a token at once, `1..=1024`; a refusal is `429 concurrency_cap`. | all |
 | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_LLM` | `48` | Route pool of `/v1/messages`, `/v1/chat/completions` and `/v1/embeddings`, `1..=1024`. | all |

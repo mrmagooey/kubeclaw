@@ -155,6 +155,7 @@ fn cfg() -> GatewayConfig {
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
         messages_server_tools: vec![],
+        max_service_calls_per_minute: 3000,
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -8784,4 +8785,170 @@ async fn d9_mcp_tool_exits_are_limited_per_resource() {
     let (s, _) = call(&gw, &tok, "other__kubeclaw/on_turn_pre").await;
     assert_eq!(s, 403);
     assert_eq!(refusal_rows(&gw.pool, svc, "hook_not_callable").await, 2);
+}
+
+// ---------- C11 D12: the service-mode call rate window ----------
+
+fn cfg_rate(limit: u32) -> GatewayConfig {
+    GatewayConfig { max_service_calls_per_minute: limit, ..cfg_all() }
+}
+
+/// A service principal `svc:<cap>` whose capability `<cap>` declares every charged call kind plus `echo`, granted all of them. Returns
+/// the principal and its service token (via `capability:<cap>`).
+async fn rate_world(gw: &Gw, cap: &str, sub: Uuid) -> String {
+    insert_capability(
+        &gw.pool,
+        cap,
+        json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]}),
+    )
+    .await;
+    mint(&gw.ring, &service_claims(sub, &format!("capability:{cap}"), 0))
+}
+
+async fn rate_principal(gw: &Gw, name: &str) -> Uuid {
+    let svc = insert_user(&gw.pool, name, "service").await;
+    for r in ["llm:messages", "llm:embeddings", "llm:chat", "capability:echo"] {
+        grant(&gw.pool, "user", &svc.to_string(), r).await;
+    }
+    svc
+}
+
+fn is_service_budget(s: u16, v: &Value) -> bool {
+    s == 429 && code_of(v) == "service_budget_exceeded" || s == 429 && msg(v).starts_with("service_budget_exceeded")
+}
+
+/// The boundary: the Nth call passes, the N+1th is 429 `service_budget_exceeded` with a Retry-After inside the window, in the
+/// Anthropic envelope on `/mcp` and `/v1/messages` and the OpenAI one on embeddings and chat.
+#[tokio::test]
+async fn service_calls_over_the_window_limit_are_429_with_retry_after_in_every_envelope() {
+    let (gw, _rec) = start_mcp(cfg_rate(2), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let svc = rate_principal(&gw, "svc:summarise").await;
+    let tok = rate_world(&gw, "summarise", svc).await;
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200);
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200);
+    // /mcp: the HTTP 429 carries the fixed text
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", &tok)
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "echo__a", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 429);
+    let retry: u64 = resp.headers().get("retry-after").unwrap().to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry), "Retry-After is the seconds left in the 60 s window: {retry}");
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "rate_limit_error");
+    assert_eq!(
+        msg(&v),
+        "service_budget_exceeded: the capability's service call rate is exhausted"
+    );
+    // /v1/messages: Anthropic shape
+    let (s, v, h) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
+    assert_eq!(v["type"], "error");
+    assert!(h.get("retry-after").is_some());
+    // embeddings and chat: OpenAI shape
+    for op in [&EMB_OP, &CHAT_OP] {
+        let (s, v, h) = post_op(&gw, op, &[("x-api-key", &tok)], &(op.body)()).await;
+        assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{}: {v}", op.name);
+        assert_eq!(v["error"]["type"], "rate_limit_error");
+        assert!(v.get("type").is_none(), "no Anthropic envelope");
+        let retry: u64 = h.get("retry-after").unwrap().to_str().unwrap().parse().unwrap();
+        assert!((1..=60).contains(&retry), "{retry}");
+    }
+}
+
+/// LLM, embeddings, chat and `/mcp` `tools/call` share ONE window; `tools/list` is not counted; a refused call is not counted
+/// (so the window stays full, never over).
+#[tokio::test]
+async fn every_charged_service_call_kind_shares_one_window_and_tools_list_is_free() {
+    let (gw, _rec) = start_mcp(cfg_rate(4), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let svc = rate_principal(&gw, "svc:summarise").await;
+    let tok = rate_world(&gw, "summarise", svc).await;
+    for _ in 0..6 {
+        let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+        assert_eq!(s, 200, "tools/list is never counted: {v}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(!is_service_budget(s, &v), "messages is call 1: {s} {v}");
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_ne!(code_of(&v), "service_budget_exceeded", "embeddings is call 2: {s} {v}");
+    let (s, v) = post_op_tok(&gw, &CHAT_OP, &tok).await;
+    assert_ne!(code_of(&v), "service_budget_exceeded", "chat is call 3: {s} {v}");
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200, "the tools/call is call 4");
+    // the window is full: every kind is refused, tools/list still is not
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{v}");
+    let (s, v) = post_op_tok(&gw, &CHAT_OP, &tok).await;
+    assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{v}");
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 429);
+    assert_eq!(rpc(&gw, &tok, "tools/list", json!({})).await.0, 200, "tools/list is not charged");
+}
+
+/// One window per (`sub`, `via`): another via of the same sub, and another sub of the same via, are unaffected.
+#[tokio::test]
+async fn the_service_window_is_per_sub_and_via() {
+    let (gw, _rec) = start_mcp(cfg_rate(1), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let a = rate_principal(&gw, "svc:summarise").await;
+    let b = rate_principal(&gw, "svc:other").await;
+    let a_summarise = rate_world(&gw, "summarise", a).await;
+    let a_other = mint(&gw.ring, &service_claims(a, "capability:other", 0));
+    insert_capability(&gw.pool, "other", json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]})).await;
+    let b_summarise = mint(&gw.ring, &service_claims(b, "capability:summarise", 0));
+    assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 200);
+    assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 429, "(a, summarise) is spent");
+    assert_eq!(call(&gw, &a_other, "echo__a").await.0, 200, "same sub, another via");
+    assert_eq!(call(&gw, &b_summarise, "echo__a").await.0, 200, "same via, another sub");
+    assert_eq!(call(&gw, &a_other, "echo__a").await.0, 429);
+    assert_eq!(call(&gw, &b_summarise, "echo__a").await.0, 429);
+}
+
+/// Turn-mode calls are never counted by the service window (they have their own nested budget).
+#[tokio::test]
+async fn turn_mode_calls_are_not_counted_by_the_service_window() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 1, ..cfg() }, None).await;
+    let (_user, turn_tok) = turn_world(&gw, "oidc_jwt", json!({"llm": true}), &["llm:messages"]).await;
+    for n in 1..=4 {
+        assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED, "turn-mode call {n}");
+    }
+}
+
+/// Task-mode calls are never counted either (the per-task budget governs them).
+#[tokio::test]
+async fn task_mode_calls_are_not_counted_by_the_service_window() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 1, ..cfg() }, None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "d12").await;
+    let tok = task_token(&gw, user, id);
+    for n in 1..=4 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "task-mode call {n}");
+    }
+}
+
+/// The window admits first (limit 2), then the quota (1 token) refuses the second call with its own `quota_exceeded`, and the third is the window's.
+#[tokio::test]
+async fn the_service_window_runs_before_the_quota_which_still_applies() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 2, ..cfg() }, None).await;
+    let (svc, tok) = rag_with_llm(&gw).await;
+    kubeclaw_coordinator::quota::ensure_principal_bucket(
+        &gw.pool,
+        svc,
+        kubeclaw_coordinator::quota::QuotaKind::LlmCall,
+        1.0,
+        0.0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(s == 429 && msg(&v).starts_with("quota_exceeded"), "the window (2) admitted it, the quota (1) refused: {s} {v}");
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
 }

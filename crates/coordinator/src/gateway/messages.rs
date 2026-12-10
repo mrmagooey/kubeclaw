@@ -292,6 +292,7 @@ mod tests {
             embeddings: None,
             chat: None,
             messages_server_tools: vec![],
+            max_service_calls_per_minute: 3000,
         }
     }
     fn check(v: serde_json::Value) -> Result<ParsedRequest, Reason> {
