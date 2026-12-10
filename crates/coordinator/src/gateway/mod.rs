@@ -507,6 +507,8 @@ pub struct GatewayState {
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
     /// The model prices gateway calls are costed with (production: the SAME `Arc` as `TurnDeps.usage`); no prices when unset.
     pub usage: Arc<crate::usage::UsageSettings>,
+    /// D11: the in-flight reservations of LLM calls against usage budgets (single replica).
+    pub reservations: Arc<crate::usage::Reservations>,
     /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
@@ -644,6 +646,7 @@ impl GatewayState {
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
             usage: Default::default(),
+            reservations: Default::default(),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),

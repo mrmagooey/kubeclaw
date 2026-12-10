@@ -26,6 +26,8 @@ pub(crate) struct ParsedChat {
     pub upstream_body: Option<bytes::Bytes>,
     /// The caller itself asked for the usage chunk; when not, the gateway drops it from the stream it relays.
     pub caller_wants_usage: bool,
+    /// `max_completion_tokens`, else `max_tokens`: the most output the call can produce (D11's reservation).
+    pub max_output: u64,
 }
 
 /// `body` with `stream_options.include_usage = true` merged in (other options kept), and whether the caller already had it `true`.
@@ -222,7 +224,9 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
     } else {
         None
     };
+    let max_output = bounds[1].or(bounds[0]).unwrap_or(0);
     Ok(ParsedChat {
+        max_output,
         model,
         stream,
         caller_wants_usage: rewritten.as_ref().is_some_and(|(_, asked)| *asked),
@@ -320,6 +324,9 @@ impl Operation for Chat {
                 output: sat(usage.completion_tokens),
             },
         })
+    }
+    fn reserve_estimate(parsed: &ParsedChat, body_len: usize) -> crate::usage::Estimate {
+        crate::usage::Estimate::of_body(body_len, parsed.max_output)
     }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
@@ -982,13 +989,15 @@ mod tests {
             model: "m".into(),
             stream: true,
             upstream_body: None,
-            caller_wants_usage: false
+            caller_wants_usage: false,
+            max_output: 1
         }));
         assert!(!Chat::wants_stream(&ParsedChat {
             model: "m".into(),
             stream: false,
             upstream_body: None,
-            caller_wants_usage: false
+            caller_wants_usage: false,
+            max_output: 1
         }));
         // No caller header is derived for the upstream, whatever the caller sent (R5, D9).
         let mut h = HeaderMap::new();

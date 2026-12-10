@@ -489,6 +489,33 @@ pub fn check_budgets_sql() -> String {
     )
 }
 
+/// Every budget that applies to a call (the user's, those of every group the principal currently belongs to and, when
+/// `channel_instance` is set, that channel instance's) with its spend for the periods containing `now`, exhausted or not. The
+/// gateway's reservation check sums in-flight reservations onto each `spent` itself, so it needs them all. Ordered like
+/// [`check_budgets`]: user, group, channel; day before month; then group name, metric, id.
+pub async fn applicable_budgets(
+    pool: &PgPool,
+    principal: Uuid,
+    channel_instance: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<BudgetWithSpend>> {
+    let sql = format!(
+        "{BUDGET_SPEND_SQL} \
+         WHERE (b.user_id = $2 \
+                OR b.group_id IN (SELECT gm.group_id FROM group_member gm WHERE gm.user_id = $2) \
+                OR ($3::text IS NOT NULL AND b.channel_instance_id = $3)) \
+         ORDER BY CASE b.subject_kind WHEN 'user' THEN 0 WHEN 'group' THEN 1 ELSE 2 END, \
+                  CASE b.period WHEN 'day' THEN 0 ELSE 1 END, g.name, b.metric, b.id"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(now.date_naive())
+        .bind(principal)
+        .bind(channel_instance)
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(|r| budget_from_row(r, now)).collect()
+}
+
 /// The budget check: ONE query over the user's budgets, the budgets of every group the principal currently belongs to and (when
 /// `channel_instance` is set) that channel instance's budgets, against the rollup for the UTC day and month containing `now`.
 /// Returns the first exhausted (`spent >= limit`) budget in the order user, group, channel; day before month; then group name,

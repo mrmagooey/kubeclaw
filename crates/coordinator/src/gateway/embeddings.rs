@@ -350,6 +350,9 @@ impl Operation for Embeddings {
             },
         })
     }
+    fn reserve_estimate(_: &ParsedEmbeddings, body_len: usize) -> crate::usage::Estimate {
+        crate::usage::Estimate::of_body(body_len, 0)
+    }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         tracing::info!(

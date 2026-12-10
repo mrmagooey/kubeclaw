@@ -4186,6 +4186,17 @@ A quota bucket (`kubeclaw-admin quota set`, "Operating quota buckets") limits th
 calendar period and does not refill within it. They are independent and both apply. Order at the gateway: the `llm_call` (or `embedding_call`) quota is charged at admission, then the usage budget is checked, so **a gateway call refused
 for a usage budget still costs one `llm_call` quota unit**.
 
+### In-flight reservations at the gateway
+
+Gateway LLM calls (`/v1/messages`, `/v1/chat/completions`, `/v1/embeddings`) reserve their worst-case cost against the budgets while they run, so concurrent calls cannot all pass the check before the first one is recorded.
+
+- The scopes are the calling user, every group of the user that has a budget, and the channel instance when the call carries one. A scope with no budget reserves nothing.
+- A call is refused when `spent + the reservations of the OTHER in-flight calls >= limit` for any budget that applies. The call's own estimate is never part of its own check, so a budget smaller than one call's worst case still lets the first call run. The check and the reservation are one step, and a refusal reserves nothing. The refusal is the same `429 usage_budget_exceeded` with the same `Retry-After` as before.
+- The estimate, at the model's price: `/v1/messages` is `max_tokens` output tokens plus `ceil(request body bytes / 4)` input tokens; `/v1/chat/completions` is `max_completion_tokens` (else `max_tokens`) output tokens plus the same input estimate; `/v1/embeddings` is the input estimate alone. A model without a price in `KUBECLAW_MODEL_PRICES` reserves no cost (its tokens still count against token budgets).
+- The reservation is released when the call's usage is recorded: on success, on an upstream error, when the client drops the call, and when a stream is cut because its turn or task ended.
+
+Behaviour to expect: while other calls are in flight, a new call is refused if their worst-case estimates would use up the budget, even if their actual cost would have left room. A long stream holds its reservation until it ends. In return, the overshoot is bounded by one call's actual cost instead of by the gateway's concurrency. The reservations are in memory, per coordinator replica (single replica only), and are lost on restart.
+
 ### Operating budgets
 
 ```bash

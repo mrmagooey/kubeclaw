@@ -1040,3 +1040,80 @@ async fn budget_check_plan_uses_the_principal_and_channel_indexes() {
         "user branch must use llm_usage_daily_principal_day:\n{plan}"
     );
 }
+
+#[tokio::test]
+async fn applicable_budgets_lists_every_budget_of_the_user_and_channel_with_spend_exhausted_or_not()
+{
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "c1", "none").await;
+    insert_channel(&pool, "c2", "none").await;
+    insert_user(&pool, "bob", None, "active").await;
+    let u = insert_user(&pool, "alice", None, "active").await;
+    record(
+        &pool,
+        &row(u, Some("c1"), "m", Source::Turn, [4, 0, 0, 4], Some(9)),
+    )
+    .await
+    .unwrap();
+    let now = Utc::now();
+    for (subject, metric, period, limit) in [
+        (
+            BudgetSubject::User("alice".into()),
+            Metric::Tokens,
+            Period::Month,
+            1000,
+        ),
+        (
+            BudgetSubject::User("alice".into()),
+            Metric::Tokens,
+            Period::Day,
+            8,
+        ),
+        (
+            BudgetSubject::User("bob".into()),
+            Metric::Tokens,
+            Period::Day,
+            1,
+        ),
+        (
+            BudgetSubject::ChannelInstance("c1".into()),
+            Metric::CostUsd,
+            Period::Day,
+            100,
+        ),
+        (
+            BudgetSubject::ChannelInstance("c2".into()),
+            Metric::Tokens,
+            Period::Day,
+            1,
+        ),
+    ] {
+        put_budget(&pool, &subject, metric, period, limit)
+            .await
+            .unwrap();
+    }
+    let got = applicable_budgets(&pool, u, Some("c1"), now).await.unwrap();
+    let seen: Vec<_> = got
+        .iter()
+        .map(|b| {
+            (
+                b.subject_kind,
+                b.subject_label.as_str(),
+                b.period,
+                b.spent,
+                b.limit,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (SubjectKind::User, "alice", Period::Day, 8, 8),
+            (SubjectKind::User, "alice", Period::Month, 8, 1000),
+            (SubjectKind::ChannelInstance, "c1", Period::Day, 9, 100),
+        ],
+        "user budgets (day first), then the call's channel; nobody else's; below the limit as well as at it"
+    );
+    let no_channel = applicable_budgets(&pool, u, None, now).await.unwrap();
+    assert_eq!(no_channel.len(), 2);
+}

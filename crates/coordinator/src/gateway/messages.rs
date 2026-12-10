@@ -15,6 +15,8 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 pub(crate) struct ParsedRequest {
     pub model: String,
     pub stream: bool,
+    /// `max_tokens`: the most output the call can produce (D11's reservation).
+    pub max_output: u64,
 }
 
 /// §4.7 step 3a / §4.8: the body must parse as a JSON object; `model` a
@@ -61,6 +63,7 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
     Ok(ParsedRequest {
         model: model.to_string(),
         stream: obj.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
+        max_output: max_tokens,
     })
 }
 
@@ -188,6 +191,9 @@ impl Operation for Messages {
     }
     fn measured(usage: &Usage, model: &str) -> Option<crate::usage::Measured> {
         measured_from(usage, model)
+    }
+    fn reserve_estimate(parsed: &ParsedRequest, body_len: usize) -> crate::usage::Estimate {
+        crate::usage::Estimate::of_body(body_len, parsed.max_output)
     }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
