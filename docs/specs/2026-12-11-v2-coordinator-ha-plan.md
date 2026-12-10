@@ -1,3 +1,5 @@
+> Superseded by docs/specs/2026-12-11-v2-coordinator-ha.md (active/active, no homing, no standby).
+
 # V2 coordinator high availability: plan
 
 Status: plan, 2026-12-11. Nothing here is built. Written against `main` 5e883cfe (branch `plan/coordinator-ha`). Code was read, not run: no build, no test and no cluster was used. Every claim about current behaviour cites `file:line`; section 9 lists what could not be verified.
