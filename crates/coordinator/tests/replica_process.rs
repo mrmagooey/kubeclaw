@@ -94,13 +94,22 @@ async fn single_mode_registers_a_row_holds_both_locks_and_reports_ready() {
     let r = ready_row(&pool, all[0].id).await;
     assert_eq!(r.mode, "single");
     let since = chrono::Utc::now() - r.ready_since.unwrap();
-    assert!(since < chrono::Duration::seconds(60), "ready_since is stale: {since}");
+    assert!(
+        since < chrono::Duration::seconds(60),
+        "ready_since is stale: {since}"
+    );
     assert!(r.stopped_at.is_none());
     assert_eq!(http_get(&c.blob, "/readyz").map(|r| r.0), Some(200));
     assert_eq!(c.metric("kubeclaw_coordinator_singleton_held"), Some(1.0));
     let mut conn = PgConnection::connect(&url).await.unwrap();
-    assert!(!singleton_takeable(&mut conn).await, "the singleton lock is held");
-    assert!(!instance_takeable(&mut conn, r.id).await, "the instance lock is held");
+    assert!(
+        !singleton_takeable(&mut conn).await,
+        "the singleton lock is held"
+    );
+    assert!(
+        !instance_takeable(&mut conn, r.id).await,
+        "the instance lock is held"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,27 +139,36 @@ async fn two_active_processes_register_distinct_rows_and_elect_one_leader() {
     let key = lock_key(&mut conn).await.unwrap();
     let (a_ref, b_ref) = (&a, &b);
     until(START, "exactly one leader", || async {
-        let n = a_ref.metric("kubeclaw_coordinator_leader")? + b_ref.metric("kubeclaw_coordinator_leader")?;
+        let n = a_ref.metric("kubeclaw_coordinator_leader")?
+            + b_ref.metric("kubeclaw_coordinator_leader")?;
         (n == 1.0).then_some(())
     })
     .await;
-    assert_eq!(holders(&mut conn, key).await, 1, "the singleton key is granted exactly once");
+    assert_eq!(
+        holders(&mut conn, key).await,
+        1,
+        "the singleton key is granted exactly once"
+    );
     // Stable: still exactly one a moment later.
-    let n = a.metric("kubeclaw_coordinator_leader").unwrap() + b.metric("kubeclaw_coordinator_leader").unwrap();
+    let n = a.metric("kubeclaw_coordinator_leader").unwrap()
+        + b.metric("kubeclaw_coordinator_leader").unwrap();
     assert_eq!(n, 1.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn terminating_an_active_replicas_instance_session_exits_it_70_and_the_peer_sees_it_dead() {
+async fn terminating_an_active_replicas_instance_session_exits_it_70_and_frees_its_lock() {
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut a = Coordinator::launch_active(&url);
     a.wait_ready(START);
     let pool = pool_of(&url).await;
     let id = rows(&pool, 1, "the row").await[0].id;
     let mut conn = PgConnection::connect(&url).await.unwrap();
-    let key = lock_key_for(&mut conn, &instance_lock_name(id)).await.unwrap();
+    let key = lock_key_for(&mut conn, &instance_lock_name(id))
+        .await
+        .unwrap();
     let pid: i32 = sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND classid = (($1::bigint >> 32) & 4294967295)::bigint::oid AND objid = ($1::bigint & 4294967295)::bigint::oid",
     )
     .bind(key)
@@ -158,12 +176,27 @@ async fn terminating_an_active_replicas_instance_session_exits_it_70_and_the_pee
     .await
     .expect("one backend holds the instance key");
     assert!(lock_held_by(&mut conn, pid, key).await.unwrap());
-    sqlx::query("SELECT pg_terminate_backend($1)").bind(pid).execute(&mut conn).await.unwrap();
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     let st = a.wait_exit(Duration::from_secs(15));
     assert_eq!(st.code(), Some(70), "{st}\n{}", a.log());
-    assert!(instance_takeable(&mut conn, id).await, "its instance lock is free");
-    let row = ci::list(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap();
-    assert!(row.stopped_at.is_none(), "a lost session leaves the row unstopped");
+    assert!(
+        instance_takeable(&mut conn, id).await,
+        "its instance lock is free"
+    );
+    let row = ci::list(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    assert!(
+        row.stopped_at.is_none(),
+        "a lost session leaves the row unstopped"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -172,11 +205,18 @@ async fn sigterm_stops_cleanly_sets_stopped_at_and_frees_the_instance_lock() {
     let mut c = Coordinator::launch(&url, &[]);
     c.wait_ready(START);
     let pool = pool_of(&url).await;
-    let id = ready_row(&pool, rows(&pool, 1, "the row").await[0].id).await.id;
+    let id = ready_row(&pool, rows(&pool, 1, "the row").await[0].id)
+        .await
+        .id;
     c.sigterm();
     let st = c.wait_exit(Duration::from_secs(60));
     assert_eq!(st.code(), Some(0), "{st}\n{}", c.log());
-    let row = ci::list(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap();
+    let row = ci::list(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
     assert!(row.stopped_at.is_some(), "stopped_at is set");
     assert!(row.ready_since.is_none(), "ready_since is cleared");
     let mut conn = PgConnection::connect(&url).await.unwrap();
@@ -195,16 +235,28 @@ async fn a_crash_after_the_row_exists_leaves_a_row_peers_see_as_dead() {
     let mut conn = PgConnection::connect(&url).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !instance_takeable(&mut conn, id).await {
-        assert!(Instant::now() < deadline, "the instance lock never became takeable");
+        assert!(
+            Instant::now() < deadline,
+            "the instance lock never became takeable"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let row = ci::list(&pool).await.unwrap().into_iter().find(|r| r.id == id).unwrap();
+    let row = ci::list(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
     assert!(row.stopped_at.is_none(), "a crash never writes stopped_at");
-    assert!(ci::is_alive(&pool, id).await.unwrap(), "the row stays inside the 15 s window");
+    assert!(
+        ci::is_alive(&pool, id).await.unwrap(),
+        "the row stays inside the 15 s window"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and_names_both_variables() {
+async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and_names_both_variables(
+) {
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
     let mut c = Coordinator::launch(&url, &[("KUBECLAW_COORDINATOR_MODE", "active")]);
     let st = c.wait_exit(Duration::from_secs(30));
@@ -216,10 +268,11 @@ async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and
     );
     assert!(!c.grpc_accepts());
     let pool = pool_of(&url).await;
-    let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let migrated: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(migrated.is_none(), "the database was touched");
 }
 
@@ -229,18 +282,26 @@ async fn an_unknown_mode_value_is_refused() {
     for bad in ["Active", "ha", "true"] {
         let mut c = Coordinator::launch(
             &url,
-            &[("KUBECLAW_COORDINATOR_MODE", bad), ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1")],
+            &[
+                ("KUBECLAW_COORDINATOR_MODE", bad),
+                ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+            ],
         );
         let st = c.wait_exit(Duration::from_secs(30));
         assert!(!st.success(), "{bad}: {st}");
-        assert!(c.log().contains("KUBECLAW_COORDINATOR_MODE"), "{bad}: {}", c.log());
+        assert!(
+            c.log().contains("KUBECLAW_COORDINATOR_MODE"),
+            "{bad}: {}",
+            c.log()
+        );
         assert!(!c.grpc_accepts());
     }
     let pool = pool_of(&url).await;
-    let migrated: Option<String> = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let migrated: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(migrated.is_none(), "the database was touched");
 }
 
@@ -269,13 +330,23 @@ async fn seed_turn_and_approval(pool: &PgPool, owner: Uuid) -> (Uuid, Uuid) {
         .execute(pool)
         .await
         .unwrap();
-    let conv = match claim_or_load(pool, "proc-chan", "conv-1", user, true).await.unwrap() {
+    let conv = match claim_or_load(pool, "proc-chan", "conv-1", user, true)
+        .await
+        .unwrap()
+    {
         Claimed::Owned(row) => row.id,
         other => panic!("{other:?}"),
     };
     let turn = Uuid::new_v4();
     let new = kubeclaw_coordinator::turn::durable::running_row(
-        owner, TurnKind::Inbound, turn, "proc-chan", "conv-1", user, conv.0, "src-1".into(),
+        owner,
+        TurnKind::Inbound,
+        turn,
+        "proc-chan",
+        "conv-1",
+        user,
+        conv.0,
+        "src-1".into(),
     );
     let mut conn = pool.acquire().await.unwrap();
     turn_store::insert_running(&mut conn, &new).await.unwrap();
@@ -306,13 +377,22 @@ async fn seed_turn_and_approval(pool: &PgPool, owner: Uuid) -> (Uuid, Uuid) {
 
 type TurnSnap = (String, Uuid, chrono::DateTime<chrono::Utc>, Option<String>);
 
-async fn snapshot(pool: &PgPool, turn: Uuid, approval: Uuid) -> (TurnSnap, (String, Option<String>)) {
-    let t = sqlx::query_as("SELECT state, owner_instance, lease_until, end_reason FROM turn WHERE id = $1")
-        .bind(turn)
-        .fetch_one(pool)
+async fn snapshot(
+    pool: &PgPool,
+    turn: Uuid,
+    approval: Uuid,
+) -> (TurnSnap, (String, Option<String>)) {
+    let t = sqlx::query_as(
+        "SELECT state, owner_instance, lease_until, end_reason FROM turn WHERE id = $1",
+    )
+    .bind(turn)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let a = kubeclaw_store::approval_request::get(pool, approval)
         .await
+        .unwrap()
         .unwrap();
-    let a = kubeclaw_store::approval_request::get(pool, approval).await.unwrap().unwrap();
     (t, (a.state, a.resolution))
 }
 
@@ -322,16 +402,26 @@ async fn an_active_starter_leaves_a_live_peers_running_turn_and_pending_approval
     let pool = pool_of(&url).await;
     let mut a = Coordinator::launch_active(&url);
     a.wait_ready(START);
-    let a_id = ready_row(&pool, rows(&pool, 1, "A's row").await[0].id).await.id;
+    let a_id = ready_row(&pool, rows(&pool, 1, "A's row").await[0].id)
+        .await
+        .id;
     let (turn, approval) = seed_turn_and_approval(&pool, a_id).await;
     let before = snapshot(&pool, turn, approval).await;
     assert_eq!(before.0 .0, "running");
     assert_eq!(before.1 .0, "pending");
     let mut b = Coordinator::launch_active(&url);
     b.wait_ready(START);
-    assert_eq!(snapshot(&pool, turn, approval).await, before, "B's startup touched A's rows");
+    assert_eq!(
+        snapshot(&pool, turn, approval).await,
+        before,
+        "B's startup touched A's rows"
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(snapshot(&pool, turn, approval).await, before, "A's rows changed after B's startup");
+    assert_eq!(
+        snapshot(&pool, turn, approval).await,
+        before,
+        "A's rows changed after B's startup"
+    );
     assert!(a.exited().is_none() && b.exited().is_none());
 }
 
@@ -388,7 +478,13 @@ async fn a_database_with_an_unknown_newer_migration_exits_non_zero_and_never_ser
     };
     assert!(!st.success(), "{st}");
     let log = c.log();
-    assert!(log.contains("99999"), "stderr must name the missing migration: {log}");
-    assert!(ci::list(&pool).await.unwrap().is_empty(), "no coordinator_instance row");
+    assert!(
+        log.contains("99999"),
+        "stderr must name the missing migration: {log}"
+    );
+    assert!(
+        ci::list(&pool).await.unwrap().is_empty(),
+        "no coordinator_instance row"
+    );
     eprintln!("UNKNOWN-MIGRATION exit={:?}\n{log}", st.code());
 }

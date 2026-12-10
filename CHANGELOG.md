@@ -141,7 +141,7 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
-- Coordinator: replica identity (coordinator HA, R1). Single mode behaves as before; nothing here is an operator setting.
+- Coordinator: replica identity (coordinator HA, R1). Single mode behaves as before; no operator setting changes.
   - New table `coordinator_instance` (migration 0110) and a per-replica session lock: every coordinator process takes its own advisory lock and writes one row (id, pod, ports, mode, heartbeat every 5 s, `stopped_at` on a clean stop; rows older than 7 days are pruned). Losing the lock session exits the process with code 70, like the singleton lock. `KUBECLAW_POD_IP` (default `127.0.0.1`) is the address the row records. The pooler check now logs a WARN when the lock connection does not stay on one session.
   - Early health routes: from the moment the coordinator holds its locks, the blob port answers `/healthz` 200 and `/readyz` 503 `starting: <phase>` while it migrates and builds, then serves normally; `/readyz` turns 200 only once the gRPC listener is bound. A long migration is no longer a connection refused on the probes. The startupProbe still applies.
   - The singleton-lock ping is bounded: every 3 s, with the wait for the connection inside the 5 s timeout, so a lost lock session is noticed within about 8 s however busy the connection is (INSTALL and risk 417 said 15 s in one place).

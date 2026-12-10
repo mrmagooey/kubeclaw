@@ -3416,8 +3416,10 @@ Be clear about what this install is: **a single-instance deployment that recover
   **The per-replica lock and row.** Every coordinator process also takes a second session lock, one of its own, and writes a `coordinator_instance` row (its id, pod, ports, mode and
   a heartbeat every 5 s; a clean stop marks it stopped, and rows older than 7 days are pruned). Losing that second session exits the process with code 70 the same way. The row is
   informational today and never changes how one coordinator behaves. The coordinator mode is not a setting to flip on a running install: a change of mode in either direction is a
-  full stop (scale to 0, change the mode, scale up), never a rolling change.   Early in start-up the coordinator answers `/healthz` (200) and `/readyz` (503 `starting: <phase>`) on the blob port (9001) while it migrates, so a long migration is not a failed
-  liveness probe; the startupProbe still applies, and the pod becomes Ready only when the coordinator serves. Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
+  full stop (scale to 0, change the mode, scale up), never a rolling change.
+  Early in start-up the coordinator answers `/healthz` (200) and `/readyz` (503 `starting: <phase>`) on the blob port (9001) while it migrates, so a long migration is not a failed
+  liveness probe; the startupProbe still applies, and the pod becomes Ready only when the coordinator serves.
+  Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
   (risks 111, 169, 420; the lock's own residuals are risks 417 and 443).
 - **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
   the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per

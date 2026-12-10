@@ -7,8 +7,17 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 pub fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+    free_addrs::<1>().remove(0)
+}
+
+/// `N` distinct free addresses: every listener is held until all are chosen, so one call never returns a port twice.
+pub fn free_addrs<const N: usize>() -> Vec<String> {
+    let held: Vec<std::net::TcpListener> = (0..N)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    held.iter()
+        .map(|l| format!("127.0.0.1:{}", l.local_addr().unwrap().port()))
+        .collect()
 }
 
 /// A running (or exited) coordinator process and the addresses it was told to bind.
@@ -47,8 +56,8 @@ impl Coordinator {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
         }
-        let (grpc, blob, admin, gateway, metrics) =
-            (free_addr(), free_addr(), free_addr(), free_addr(), free_addr());
+        let [grpc, blob, admin, gateway, metrics]: [String; 5] =
+            free_addrs::<5>().try_into().unwrap();
         let stderr_path = dir.path().join("coordinator.stderr");
         let stderr_file = std::fs::File::create(&stderr_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_kubeclaw-coordinator"))
