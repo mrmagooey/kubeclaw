@@ -280,6 +280,20 @@ impl SingletonLock {
         self.inner.conn.lock().await
     }
 
+    /// Whether this session's backend still holds its own lock, by a bounded non-acquiring `pg_locks` read on the session itself. A
+    /// closed or unanswering session is an error (the caller treats it as not held).
+    pub async fn held_by_me(&self) -> anyhow::Result<bool> {
+        let mut guard = self.inner.conn.lock().await;
+        let conn = guard.as_mut().context("the lock session is closed")?;
+        bounded(kubeclaw_store::singleton::lock_held_by(
+            conn,
+            self.inner.identity.pid,
+            self.inner.key,
+        ))
+        .await
+        .context("verifying the lock is held")
+    }
+
     /// The recorded identity of the lock session.
     pub fn identity(&self) -> LockIdentity {
         self.inner.identity.clone()
@@ -293,6 +307,11 @@ impl SingletonLock {
     /// `pg_advisory_unlock`, then closes the connection (each bounded). Called LAST by `serve`, after the loops, `shutdown_agents` and
     /// `release_leases`.
     pub async fn release(self) {
+        self.release_shared().await;
+    }
+
+    /// [`release`](Self::release) for a session shared behind an `Arc` (the leader gate keeps one): the same unlock and close, once.
+    pub async fn release_shared(&self) {
         if self.inner.released.swap(true, Ordering::SeqCst) {
             return;
         }
