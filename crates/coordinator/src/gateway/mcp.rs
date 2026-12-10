@@ -301,6 +301,9 @@ async fn dispatch(
     match req.method.as_str() {
         m if m.starts_with("notifications/") => {
             admit_session(state, &claims, "mcp:session", false).await?;
+            if m == "notifications/cancelled" {
+                cancel_inflight(state, &claims, &req.params);
+            }
             Ok(StatusCode::ACCEPTED.into_response())
         }
         "initialize" => {
@@ -681,6 +684,8 @@ pub fn workload_ask_refusal(capability: &str) -> String {
 const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
+/// C10 D7: `isError` text of a call its own caller cancelled with `notifications/cancelled`.
+const TEXT_CLIENT_CANCELLED: &str = "the caller cancelled the call";
 /// `isError` text of a call whose turn or task ended while it was in flight.
 pub(super) const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
 /// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 6).
@@ -728,6 +733,15 @@ pub(super) struct CallPlan {
     filtered: crate::output_rules::Filtered,
 }
 
+/// C10 D7: ends the in-flight call of the notifying caller named by `params.requestId`. The key is built from the notifier's own
+/// claims, so a foreign, unknown, finished or mistyped id finds nothing; the reply is 202 either way.
+fn cancel_inflight(state: &GatewayState, claims: &DelegationClaims, params: &Value) {
+    let key = params.get("requestId").and_then(|id| super::inflight::key_for(claims, id));
+    if let Some(key) = key {
+        state.inflight.cancel(&key);
+    }
+}
+
 async fn tools_call(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -735,7 +749,12 @@ async fn tools_call(
     req: RpcRequest,
 ) -> Result<Response, Reason> {
     let id = req.id.clone();
-    match tools_call_steps(state, &claims, headers, req).await {
+    // C10 D7: registered before step 7; a duplicate live id runs unregistered. The guard removes the entry when the call ends.
+    let registration = super::inflight::key_for(&claims, &id).and_then(|k| state.inflight.register(k));
+    let cancel = registration.as_ref().map(|r| r.token.clone());
+    let out = tools_call_steps(state, &claims, headers, req, cancel).await;
+    drop(registration);
+    match out {
         Ok(value) | Err(Early::Result(value)) | Err(Early::Tagged { value, .. }) => Ok(jsonrpc_result(id, value)),
         Err(Early::Reason(reason)) => Err(reason),
     }
@@ -748,6 +767,7 @@ async fn tools_call_steps(
     claims: &DelegationClaims,
     headers: &HeaderMap,
     req: RpcRequest,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Value, Early> {
     let started = std::time::Instant::now();
     // Step 1: body, auth, pool (done by `run`); step 2: the session, depth and mode (the callee's token will be depth + 1).
@@ -757,7 +777,7 @@ async fn tools_call_steps(
     let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
     let mut metric = CallMetric::new(&plan.y, started);
-    let out = checked_call(state, claims, headers, principal, &channel, plan).await;
+    let out = checked_call(state, claims, headers, principal, &channel, plan, cancel).await;
     metric.finish(&out);
     out
 }
@@ -800,6 +820,7 @@ async fn checked_call(
     principal: PrincipalId,
     channel: &Option<kubeclaw_store::ChannelInstanceId>,
     mut plan: CallPlan,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Value, Early> {
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
@@ -823,11 +844,31 @@ async fn checked_call(
     let tool = &listed.tool;
     let check = crate::turn::tools::ToolArgsCheck::default();
     check_arguments(state, claims, principal, &plan, tool, &check).await?;
+    // C10 D7: a call cancelled while it was listed spends nothing.
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CLIENT_CANCELLED).await);
+    }
     // Step 8: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
     // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
     let activity = NestedActivity::started(state, claims, &plan);
-    let out = after_charge(state, claims, headers, principal, &mut plan, &listed, &check).await;
+    // C10 D7: the guards, the prompt and the dial run until the caller cancels them (the turn or task end watch is inside the dial).
+    // The losing future is dropped first: a guard stretch refunds on drop, the dial sends the callee `notifications/cancelled`.
+    let cancelled = async {
+        match &cancel {
+            Some(c) => c.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let ran = tokio::select! {
+        biased;
+        () = cancelled => None,
+        out = after_charge(state, claims, headers, principal, &mut plan, &listed, &check) => Some(out),
+    };
+    let out = match ran {
+        Some(out) => out,
+        None => Err(tool_exit(state, claims, principal, &plan, CODE_CANCELLED, TEXT_CLIENT_CANCELLED).await),
+    };
     if let Some(a) = activity {
         a.finished(&out, plan.filtered);
     }
@@ -894,6 +935,7 @@ impl CallMetric {
             Ok(v) if v["isError"] == true => CODE_CALLEE_ERROR,
             Ok(_) => "ok",
             Err(Early::Result(_)) => CODE_CALLEE_ERROR,
+            Err(Early::Tagged { value, .. }) if result_text(value) == TEXT_CLIENT_CANCELLED => "client_cancelled",
             Err(Early::Tagged { code, .. }) => code,
             Err(Early::Reason(r)) => r.code(),
         };

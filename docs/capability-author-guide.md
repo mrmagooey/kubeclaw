@@ -346,8 +346,8 @@ from" in section 2. Present the token in
 `x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
 only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session ids.
 
-- Methods: `initialize`, `ping`, `notifications/*` (202), `tools/list`,
-  `tools/call`. Anything else is a JSON-RPC `-32601`.
+- Methods: `initialize`, `ping`, `notifications/*` (202; `notifications/cancelled`
+  also ends a call, see Cancelling a call below), `tools/list`, `tools/call`. Anything else is a JSON-RPC `-32601`.
 - Naming: a tool is `<Y>__<tool>` (double underscore; `/` is not used), where
   `Y` is a capability in your `uses.capabilities`. `tools/list` returns only
   capabilities that are both declared and permitted for the invoking user;
@@ -448,6 +448,25 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
+- Cancelling a call: a caller ends its own in-flight `tools/call` by POSTing
+  `notifications/cancelled` with `params.requestId` set to the JSON-RPC `id` of
+  that call, with a token for the same `sub`, `via`, turn, task or service scope
+  and depth (a separate request, possibly on another connection). The call stops
+  at once, wherever it is after the check phase (the guards, an approval prompt,
+  the dial); the callee receives MCP `notifications/cancelled`, and a stretch the
+  guards held on the deadline is given back. The caller of the cancelled call gets
+  the `isError` result `the caller cancelled the call`, audited as `cancelled` and
+  counted as outcome `client_cancelled`. A call cancelled before the charge spends
+  nothing; after the charge the quota unit and nested budget stay spent. The
+  notification is always answered 202, whether or not it found a call: an id that
+  is unknown, finished, not yet registered, mistyped or another caller's has no
+  effect. The `id` matches by type: a number and the same digits as a string are
+  different ids. A caller that reuses a JSON-RPC id while the first call with it
+  is still in flight loses cancellation for the second call (the first stays
+  cancellable and is never displaced), so use a fresh id per call. Cancellation
+  state is in memory on one coordinator replica. In service mode the key is the
+  capability's service principal, which is one trust domain: any holder of that
+  capability's service token is the same caller and can cancel its service calls.
 - Limits: each request has a 133 s deadline (504 `timeout_error`). Guard time
   does not use it up: while the `on_tool_call` guards run, the deadline is held
   open by the longest guard budget and keeps only the time the guards used. The

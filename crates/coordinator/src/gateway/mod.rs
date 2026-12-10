@@ -14,6 +14,7 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod inflight;
 pub(crate) mod listing;
 pub mod mcp;
 pub(crate) mod nested_rules;
@@ -486,6 +487,8 @@ pub struct GatewayState {
     pub(crate) mcp_deadline: std::time::Duration,
     /// How often a nested call polls its task's liveness (production 5 s).
     pub(crate) task_poll_interval: std::time::Duration,
+    /// C10 D7: the in-flight `/mcp tools/call`s a `notifications/cancelled` can end.
+    pub(crate) inflight: Arc<inflight::Inflight>,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
@@ -625,6 +628,7 @@ impl GatewayState {
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
+            inflight: Arc::default(),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
