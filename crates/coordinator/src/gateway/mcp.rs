@@ -1322,53 +1322,74 @@ async fn dial_call(
     })
 }
 
-/// Runs `dial` until it finishes or the turn or task it belongs to ends; `None` means it ended first and `dial` was dropped (which
-/// sends the callee MCP `notifications/cancelled`). Turn mode (agent runs too) watches the live turn's end signal; a turn that has
-/// already ended is not dialled at all. Task mode polls the live row every 5 s (so the end is seen up to 5 s late); a database error
-/// counts as "still running", because a transient failure must not cancel a live call. Service mode has nothing to watch.
-pub(super) async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+/// Resolves once the turn or task a delegation belongs to has ended. Built by [`end_signal`]; `Unpin`, so it can be polled by
+/// `select!` and `poll!` and owned by a response stream.
+pub(super) type EndSignal = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The end signal of the turn or task `claims` belong to (the one definition behind `/mcp` calls and LLM proxy calls):
+/// - Turn mode (agent runs too): the live turn's end watch. A turn that is not live (`subscribe_end` is `None`) has already ended,
+///   so the signal is ready at once.
+/// - Task mode: one `running_task` query per `task_poll_interval`, the first one period in (admission just checked the row; stream
+///   chunks never trigger a query). A database error is logged and read as "still running", so a transient failure cannot cancel a
+///   live call. Claims without a valid task id are read as ended.
+/// - Service mode: never resolves.
+pub(super) fn end_signal(state: &GatewayState, claims: &DelegationClaims) -> EndSignal {
     match claims.mode {
-        DelegationMode::Turn => {
-            let mut end = state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default())?;
-            tokio::select! {
-                biased; // a callee result that is already complete is delivered, not discarded: the caller learns the truth about its side effect
-                out = dial => Some(out),
-                // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
-                _ = end.changed() => None,
-            }
-        }
+        DelegationMode::Turn => match state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default()) {
+            // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
+            Some(mut end) => Box::pin(async move {
+                let _ = end.changed().await;
+            }),
+            None => Box::pin(std::future::ready(())),
+        },
         DelegationMode::Task => {
             let Some(task_id) = task_id_of(claims) else {
-                tracing::warn!("gateway tools/call: task-mode claims without a valid task id; the call is not dialled");
-                return None;
+                tracing::warn!("gateway: task-mode claims without a valid task id; read as ended");
+                return Box::pin(std::future::ready(()));
             };
-            // A task that ended during the listing or the guards must not dial: the poll below only sees an end up to 5 s late.
-            if matches!(kubeclaw_store::task::running_task(&state.pool, task_id).await, Ok(None)) {
-                return None;
-            }
-            tokio::select! {
-                biased; // a callee result that is already complete is delivered, not discarded (as in turn mode)
-                out = dial => Some(out),
-                () = task_ended(state, task_id) => None,
-            }
+            let (pool, period) = (state.pool.clone(), state.task_poll_interval);
+            Box::pin(async move {
+                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match kubeclaw_store::task::running_task(&pool, task_id).await {
+                        Ok(None) => return,
+                        Ok(Some(_)) => {}
+                        Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
+                    }
+                }
+            })
         }
-        _ => Some(dial.await),
+        _ => Box::pin(std::future::pending()),
     }
 }
 
-/// Resolves once the task is no longer running (`running_task` also reads a task past its deadline as ended; checked every `task_poll_interval`, 5 s; a database error is logged and read as still running).
-async fn task_ended(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) {
-    let mut tick = tokio::time::interval(state.task_poll_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate: admission just checked the row
-    loop {
-        tick.tick().await;
-        match kubeclaw_store::task::running_task(&state.pool, task_id).await {
-            Ok(None) => return,
-            Ok(Some(_)) => {}
-            Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
+/// Runs `work` until it finishes or `end` resolves; `None` means it ended first and `work` was dropped. An end that is already
+/// signalled wins before `work` is first polled (an ended turn is not dialled at all); after that a result that is already complete
+/// is delivered, not discarded, so the caller learns the truth about its side effect.
+pub(super) async fn until_end<F: std::future::Future<Output = T>, T>(end: &mut EndSignal, work: F) -> Option<T> {
+    if futures::poll!(&mut *end).is_ready() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        out = work => Some(out),
+        () = end => None,
+    }
+}
+
+/// Runs `dial` until it finishes or the turn or task it belongs to ends; `None` means it ended first and `dial` was dropped (which
+/// sends the callee MCP `notifications/cancelled`). See [`end_signal`] for what each mode watches: task mode sees the end up to one
+/// poll interval (5 s) late, and checks the row once up front so a task that ended during the listing or the guards is not dialled.
+pub(super) async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+    if let (DelegationMode::Task, Some(task_id)) = (&claims.mode, task_id_of(claims)) {
+        if matches!(kubeclaw_store::task::running_task(&state.pool, task_id).await, Ok(None)) {
+            return None;
         }
     }
+    let mut end = end_signal(state, claims);
+    until_end(&mut end, dial).await
 }
 
 /// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled

@@ -913,6 +913,11 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   with the same bearer identity token and `Mcp-Session-Id` and no delegation header. It may arrive
   while your handler is still mid-call. You MAY stop the work. You are NOT guaranteed to receive it
   (a timeout, a restart, a network failure), and you cannot rely on it to release resources.
+- **Gateway LLM calls end with the turn.** A `/v1/messages`, `/v1/embeddings` or `/v1/chat/completions` call in flight when the
+  turn (or, with a task token, the background task) ends is cut: before any answer it returns 401 `turn_ended` (`task_ended`); a
+  stream you were already reading stops and ends with one terminal error event (Anthropic `event: error`, chat
+  `data: {"error":{...,"code":"turn_ended"}}`), after a 200. Handle both as "the caller gave up". Task mode notices within
+  the 5 s poll; service mode is never cut.
 - **Tool Jobs** are deleted (the pod is killed); nothing is sent to them.
 - **Side effects already in flight can still complete** (an upload, a purchase). The model never
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn

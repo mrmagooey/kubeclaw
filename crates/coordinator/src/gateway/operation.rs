@@ -421,16 +421,90 @@ impl<Op: Operation> EventStripper<Op> {
     }
 }
 
+/// The refusal a call ends with when its turn or task ended under it.
+fn ended_reason(claims: &kubeclaw_broker::DelegationClaims) -> Reason {
+    match claims.mode {
+        DelegationMode::Task => Reason::TaskEnded,
+        _ => Reason::TurnEnded,
+    }
+}
+
+/// Whether `tail` (the last bytes sent to the caller) ends an SSE event: two line terminators in a row (WHATWG framing, as in
+/// [`EventCursor`]). An empty tail (nothing sent yet) is a boundary.
+fn ends_on_event_boundary(tail: &[u8]) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let mut rest = tail;
+    let mut terminators = 0;
+    while let Some((&last, before)) = rest.split_last() {
+        match last {
+            b'\n' => {
+                rest = before.strip_suffix(b"\r").unwrap_or(before);
+            }
+            b'\r' => rest = before,
+            _ => return false,
+        }
+        terminators += 1;
+        if terminators == 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The terminal SSE `error` event of a stream cut because its turn or task ended, in the route's own error shape (D1): Anthropic
+/// `event: error` with `{"type":"error","error":{"type":"api_error","message":...}}`; OpenAI a `data:` line with the error object.
+/// When the bytes already sent stop in the middle of an event, a blank line first closes that event off, so the terminal event is
+/// never glued onto it.
+fn ended_event<Op: Operation>(reason: Reason, sent_tail: &[u8]) -> bytes::Bytes {
+    let message = match reason {
+        Reason::TaskEnded => "task ended",
+        _ => "turn ended",
+    };
+    let mut out = String::new();
+    if !ends_on_event_boundary(sent_tail) {
+        out.push_str("\n\n");
+    }
+    match Op::ERROR_SHAPE {
+        ErrorShape::Anthropic => {
+            let e = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": message}});
+            out.push_str(&format!("event: error\ndata: {e}\n\n"));
+        }
+        ErrorShape::OpenAi => {
+            let e = serde_json::json!({"error": {"message": message, "type": "server_error", "code": reason.code()}});
+            out.push_str(&format!("data: {e}\n\n"));
+        }
+    }
+    bytes::Bytes::from(out)
+}
+
 /// The caller's stream: every upstream read passes through the usage scan and the optional stripper;
-/// the call is recorded once, before the caller sees the end of the body.
+/// the call is recorded once, before the caller sees the end of the body. Each read is raced against `end` (D1): when the turn or
+/// task ends first, the usage scanned so far is recorded, one terminal error event follows the bytes already sent, and the stream
+/// closes (dropping the upstream response).
 fn tee<Op: Operation>(
     upstream: reqwest::Response,
     mut guard: StreamGuard<Op>,
     mut strip: Option<EventStripper<Op>>,
+    mut end: super::mcp::EndSignal,
+    ended: Reason,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
     async_stream::stream! {
         let mut upstream = Box::pin(upstream.bytes_stream());
-        while let Some(chunk) = upstream.next().await {
+        // The last bytes sent, to know whether a cut lands between events.
+        let mut sent_tail: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased; // a read that is already complete is delivered before the cut
+                chunk = upstream.next() => chunk,
+                () = &mut end => {
+                    guard.finish().await;
+                    yield Ok::<bytes::Bytes, std::io::Error>(ended_event::<Op>(ended, &sent_tail));
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break };
             match chunk {
                 Ok(bytes) => {
                     guard.scan(&bytes);
@@ -439,7 +513,9 @@ fn tee<Op: Operation>(
                         None => bytes,
                     };
                     if !out.is_empty() {
-                        yield Ok::<bytes::Bytes, std::io::Error>(out);
+                        sent_tail.extend_from_slice(&out);
+                        sent_tail.drain(..sent_tail.len().saturating_sub(4));
+                        yield Ok(out);
                     }
                 }
                 Err(e) => {
@@ -455,6 +531,28 @@ fn tee<Op: Operation>(
             yield Ok(bytes::Bytes::from(tail));
         }
     }
+}
+
+/// Reads a buffered upstream response to its end, up to `cap` bytes.
+async fn read_buffered(
+    upstream: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, BufferedFailure> {
+    let mut collected: Vec<u8> = Vec::new();
+    let mut stream = Box::pin(upstream.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BufferedFailure::Transport)?;
+        if collected.len() + chunk.len() > cap {
+            return Err(BufferedFailure::Oversize);
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    Ok(collected)
+}
+
+enum BufferedFailure {
+    Transport,
+    Oversize,
 }
 
 async fn perform<Op: Operation>(
@@ -473,9 +571,18 @@ async fn perform<Op: Operation>(
     let extra = Op::forward_headers(&headers);
     let strip = Op::strips_usage_events(&parsed).then(EventStripper::<Op>::default);
     let body = Op::upstream_body(&parsed, body);
-    let upstream = match state.upstream.forward(route, body, &extra).await {
-        Ok(r) => r,
-        Err(e) => {
+    // D1: the upstream call and its buffered read end with the caller's turn or task; a stream carries the signal on.
+    let ended = ended_reason(&admitted.claims);
+    let mut end = super::mcp::end_signal(state, &admitted.claims);
+    let forwarded =
+        super::mcp::until_end(&mut end, state.upstream.forward(route, body, &extra)).await;
+    let upstream = match forwarded {
+        None => {
+            miss(ledger);
+            return Err(ended);
+        }
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
             // An upstream failure produced no usage block.
             miss(ledger);
             return Err(upstream_failure::<Op>(e));
@@ -511,17 +618,20 @@ async fn perform<Op: Operation>(
     if status.is_success() && Op::wants_stream(&parsed) {
         let guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
         return builder
-            .body(Body::from_stream(tee(upstream, guard, strip)))
+            .body(Body::from_stream(tee(upstream, guard, strip, end, ended)))
             .map_err(|_| Reason::Internal);
     }
 
     // Buffered (non-streaming, or any non-2xx): up to the operation's cap, larger -> its oversize refusal.
     let cap = Op::max_response_bytes(state);
-    let mut collected: Vec<u8> = Vec::new();
-    let mut stream = Box::pin(upstream.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Reason::UpstreamTransport)?;
-        if collected.len() + chunk.len() > cap {
+    let collected = match super::mcp::until_end(&mut end, read_buffered(upstream, cap)).await {
+        None => {
+            miss(ledger);
+            return Err(ended);
+        }
+        Some(Ok(c)) => c,
+        Some(Err(BufferedFailure::Transport)) => return Err(Reason::UpstreamTransport),
+        Some(Err(BufferedFailure::Oversize)) => {
             // The caller gets the oversize refusal (502), so that is the line's status; the
             // request id still correlates with the upstream's logs; no usage is read.
             log.status = 502;
@@ -529,8 +639,7 @@ async fn perform<Op: Operation>(
             miss(ledger);
             return Err(Op::OVERSIZE);
         }
-        collected.extend_from_slice(&chunk);
-    }
+    };
     let usage = if status.is_success() {
         Op::usage_from_body(&collected)
     } else {
@@ -556,6 +665,23 @@ async fn perform<Op: Operation>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_event_boundary_check_reads_two_line_terminators_in_a_row() {
+        for done in [
+            &b""[..],
+            b"x\n\n",
+            b"x\r\n\r\n",
+            b"x\n\r\n",
+            b"x\r\n\n",
+            b"x\r\r",
+        ] {
+            assert!(ends_on_event_boundary(done), "{done:?}");
+        }
+        for open in [&b"x"[..], b"x\n", b"x\r\n", b"data: {\"a\":1}\n", b"\nx"] {
+            assert!(!ends_on_event_boundary(open), "{open:?}");
+        }
+    }
 
     #[test]
     fn a_refused_upstream_request_is_internal_and_a_transport_failure_is_502() {

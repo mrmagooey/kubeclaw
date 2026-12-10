@@ -185,6 +185,17 @@ async fn start_full(
     body_timeout: Option<Duration>,
     upstream_url: Option<String>,
 ) -> Gw {
+    start_full_poll(config, max_in_flight, body_timeout, upstream_url, None).await
+}
+
+/// `start_full` with the task-liveness poll interval overridden (production 5 s).
+async fn start_full_poll(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+    upstream_url: Option<String>,
+    task_poll: Option<Duration>,
+) -> Gw {
     install_log_capture();
     let upstream = MockServer::start().await;
     // Default LOWER-priority 200 (wiremock tries lower numbers first, default 5),
@@ -230,6 +241,9 @@ async fn start_full(
     }
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
+    }
+    if let Some(d) = task_poll {
+        state = state.with_task_poll_interval(d);
     }
     let agents = common::wire_launcher(
         &state,
@@ -7762,4 +7776,207 @@ async fn the_listing_metric_counts_hit_miss_and_failed() {
         (1.0, 1.0, 2.0),
         "the good callee now hits; the bad one is served its remembered failure (still failed)"
     );
+}
+
+// ---------- C10 D1: LLM proxy calls end with the turn or task ----------
+
+/// An upstream that, for `path`, answers with `first` (when given, as an open SSE stream) and then stays silent for `delay`; with no
+/// `first` it holds the whole answer back for `delay` and then sends `body`. Returns its base URL.
+async fn slow_upstream(path: &'static str, first: Option<&'static str>, delay: Duration, body: &'static str) -> String {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let app = Router::new().route(
+        path,
+        axum_post(move || async move {
+            match first {
+                Some(first) => {
+                    let s = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                        tokio::time::sleep(delay).await;
+                    };
+                    axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+                }
+                None => {
+                    tokio::time::sleep(delay).await;
+                    axum::response::Response::builder().header("content-type", "application/json").body(Body::from(body)).unwrap()
+                }
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// Channel `chan`, human `u`, capability `rag` using all three LLM operations. Returns the user and a turn token for the live turn
+/// `turn`, with the turn's guard (dropping it ends the turn).
+async fn end_world(gw: &Gw, turn: &str) -> (Uuid, String, kubeclaw_coordinator::turn::live::LiveTurnGuard) {
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "chat": true, "embeddings": true})).await;
+    for res in ["llm:messages", "llm:chat", "llm:embeddings"] {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        grant(&gw.pool, "channel_instance", "chan", res).await;
+    }
+    let guard = gw.live.register(turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    (user, mint(&gw.ring, &turn_claims(user, "capability:rag", turn, "chan")), guard)
+}
+
+fn llm_request(gw: &Gw, path: &str, tok: &str, body: &Value) -> reqwest::RequestBuilder {
+    reqwest::Client::new().post(format!("http://{}{path}", gw.addr)).header("x-api-key", tok).json(body)
+}
+
+fn request_outcomes(route: &str, outcome: &str) -> f64 {
+    metric_value(&format!(r#"kubeclaw_gateway_requests_total{{route="{route}",outcome="{outcome}"}}"#))
+}
+
+const MSG_FIRST: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n";
+const CHAT_FIRST: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+
+/// The three non-streaming calls (messages, embeddings, chat) return `turn_ended` as soon as the turn ends, before the upstream answers.
+#[tokio::test]
+async fn a_non_streaming_llm_call_is_cut_when_its_turn_ends_before_the_upstream_answers() {
+    let cases = [
+        ("messages", "/v1/messages", "/anthropic/v1/messages", body()),
+        ("embeddings", "/v1/embeddings", "/embeddings/v1/embeddings", emb_body()),
+        ("chat", "/v1/chat/completions", "/chat/v1/chat/completions", chat_body()),
+    ];
+    for (route, path, upstream_path, request) in cases {
+        let base = slow_upstream(upstream_path, None, Duration::from_secs(3600), "{}").await;
+        let gw = start_full(cfg_all(), None, None, Some(base)).await;
+        let (_user, tok, guard) = end_world(&gw, "t-end").await;
+        let before = request_outcomes(route, "turn_ended");
+        let call = tokio::spawn({
+            let req = llm_request(&gw, path, &tok, &request);
+            async move { req.send().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "{route}: the upstream has not answered, so the call is still open");
+        drop(guard);
+        let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap_or_else(|_| panic!("{route}: not cut")).unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "{route}");
+        let v: Value = resp.json().await.unwrap();
+        let text = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(text.starts_with("turn_ended"), "{route}: {v}");
+        assert_eq!(request_outcomes(route, "turn_ended") - before, 1.0, "{route}: the request metric counts turn_ended");
+    }
+}
+
+/// A turn that already ended is refused at once and never reaches the upstream.
+#[tokio::test]
+async fn an_llm_call_for_an_already_ended_turn_returns_turn_ended_at_once() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-gone").await;
+    drop(guard);
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(Duration::from_secs(5), llm_request(&gw, "/v1/messages", &tok, &body()).send()).await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("turn_ended"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Reads a cut stream to its end: the events that arrived before the cut, then the terminal error event, then the close.
+async fn read_cut_stream(mut resp: reqwest::Response) -> String {
+    let mut all = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.expect("the stream must end").unwrap() {
+        all.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    all
+}
+
+/// A stream cut after its first event ends with the Anthropic error event, in the route's own shape.
+#[tokio::test]
+async fn a_messages_stream_cut_by_the_turn_ending_ends_with_the_anthropic_error_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let (head, data) = rest.split_once("data: ").expect(&rest);
+    assert_eq!(head, "event: error\n", "{rest}");
+    assert!(data.ends_with("\n\n") && data.matches("\n\n").count() == 1, "one terminal event, then the close: {rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}}));
+}
+
+/// The chat stream ends with the OpenAI error object.
+#[tokio::test]
+async fn a_chat_stream_cut_by_the_turn_ending_ends_with_the_openai_error_event() {
+    let base = slow_upstream("/chat/v1/chat/completions", Some(CHAT_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/chat/completions", &tok, &chat_stream_asking_usage()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), CHAT_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let data = rest.strip_prefix("data: ").expect(&rest);
+    assert_eq!(data.matches("\n\n").count(), 1, "{rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"error": {"message": "turn ended", "type": "server_error", "code": "turn_ended"}}));
+}
+
+/// A chunk that stops mid-event is closed off before the terminal event, so the client never sees two events glued together.
+#[tokio::test]
+async fn a_stream_cut_in_the_middle_of_an_event_still_ends_on_an_event_boundary() {
+    const PARTIAL: &str = "event: message_start\ndata: {\"type\":\"mess";
+    let base = slow_upstream("/anthropic/v1/messages", Some(PARTIAL), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), PARTIAL);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    assert!(rest.starts_with("\n\nevent: error\ndata: "), "{rest:?}");
+}
+
+/// Task mode: the first poll is one period in, then the end is seen within one period; the call answers `task_ended`.
+#[tokio::test]
+async fn a_task_mode_llm_call_is_cut_within_one_poll_interval_of_the_task_ending() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let poll = Duration::from_millis(700);
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(poll)).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let before = request_outcomes("messages", "task_ended");
+    let started = std::time::Instant::now();
+    let call = tokio::spawn({
+        let req = llm_request(&gw, "/v1/messages", &tok, &body());
+        async move { req.send().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), call).await.expect("cut within a poll interval").unwrap();
+    let took = started.elapsed();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("task_ended"));
+    assert!(took >= Duration::from_millis(600), "the first poll is one period in, not at once: {took:?}");
+    assert!(took < Duration::from_millis(700 * 2 + 500), "{took:?}");
+    assert_eq!(request_outcomes("messages", "task_ended") - before, 1.0);
+}
+
+/// Service mode has nothing to watch: a slow call is never cut.
+#[tokio::test]
+async fn a_service_mode_llm_call_is_never_cut() {
+    const ANSWER: &str = r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_millis(500), ANSWER).await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(50))).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), ANSWER);
 }
