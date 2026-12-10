@@ -7941,7 +7941,7 @@ fn secret_result() -> CallResult {
     CallResult {
         content: json!([{"type": "text", "text": "a SECRET b"}]),
         is_error: false,
-        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "SECRET": "key stays"})),
+        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "key": "stays"})),
     }
 }
 
@@ -7969,7 +7969,7 @@ async fn nested_redaction_applies_to_content_and_structured_leaves() {
     assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "a [redacted] b"}]), "{v}");
     assert_eq!(
         v["result"]["structuredContent"],
-        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "SECRET": "key stays"}),
+        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "key": "stays"}),
         "leaves are redacted, the JSON shape and the keys are kept"
     );
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
@@ -8087,11 +8087,107 @@ async fn nested_result_at_the_leaf_cap_is_scanned() {
     let at = CallResult {
         content: json!([{"type": "text", "text": "clean"}]),
         is_error: false,
-        structured_content: Some(json!({"l": vec!["x"; 4096]})),
+        structured_content: Some(json!({"l": vec!["x"; 4095]})),
     };
     let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, Some(Duration::from_secs(10))).await;
     let (_, v) = call(&gw, &tok, "znest__echo").await;
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+fn clean_with(v: Value) -> CallResult {
+    CallResult { content: json!([{"type": "text", "text": "clean"}]), is_error: false, structured_content: Some(v) }
+}
+
+/// One nested call under a redact rule on `znest__echo` returning `sc` as `structuredContent`; the call's `result`.
+async fn nested_structured(sc: Value, rule_value: Option<&str>, budget: Option<Duration>) -> Value {
+    let mut rule = nested_rule("r", "redact", true);
+    if let Some(m) = rule_value {
+        rule.matcher.value = m.into();
+    }
+    let (gw, tok) = nested_world_with(vec![rule], clean_with(sc), budget).await;
+    call(&gw, &tok, "znest__echo").await.1["result"].take()
+}
+
+fn withheld() -> Value {
+    serde_json::from_str(WITHHELD_RESULT).unwrap()
+}
+
+fn keys(n: usize) -> Value {
+    Value::Object((0..n).map(|i| (format!("k{i}"), Value::Null)).collect())
+}
+
+/// D10: a secret in an object key at the top level withholds the whole result, even under a redact rule.
+#[tokio::test]
+async fn a_secret_in_a_top_level_nested_key_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"SECRET": "v"}), None, None).await, withheld());
+}
+
+/// D10: a secret in a deeply nested key withholds too.
+#[tokio::test]
+async fn a_secret_in_a_deep_nested_key_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"a": [{"b": {"x SECRET y": 1}}]}), None, None).await, withheld());
+}
+
+/// D10: a number whose decimal form matches withholds.
+#[tokio::test]
+async fn a_secret_number_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"a": [1, {"n": 31337}]}), Some("31337"), None).await, withheld());
+}
+
+/// D10: other numbers, booleans and null do not withhold and are returned untouched.
+#[tokio::test]
+async fn other_numbers_booleans_and_null_pass_untouched() {
+    let sc = json!({"a": [1, {"n": 31338, "t": true, "z": null}]});
+    let r = nested_structured(sc.clone(), Some("31337"), None).await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+    assert_eq!(r["structuredContent"], sc, "{r}");
+}
+
+/// D10: string redaction is unchanged and a clean key or number does not disturb it.
+#[tokio::test]
+async fn string_redaction_is_unchanged_by_the_key_and_number_pass() {
+    let r = nested_structured(json!({"k": ["a SECRET", 5]}), None, None).await;
+    assert_eq!(r["structuredContent"], json!({"k": ["a [redacted]", 5]}), "{r}");
+}
+
+/// D10: keys count toward the 4096 cap: 4096 keys are scanned.
+#[tokio::test]
+async fn keys_at_the_nested_cap_are_scanned() {
+    let r = nested_structured(keys(4096), None, Some(Duration::from_secs(60))).await;
+    assert_eq!(r["isError"], json!(false), "{}", r["content"]);
+}
+
+/// D10: 4097 keys are withheld.
+#[tokio::test]
+async fn keys_over_the_nested_cap_are_withheld() {
+    assert_eq!(nested_structured(keys(4097), None, None).await, withheld());
+}
+
+/// D10: strings, keys and numbers together count toward the cap: 4004 are scanned.
+#[tokio::test]
+async fn strings_keys_and_numbers_under_the_shared_cap_are_scanned() {
+    let sc = json!({"s": vec!["x"; 2000], "n": vec![1; 2000], "k": 1});
+    let r = nested_structured(sc, None, Some(Duration::from_secs(60))).await;
+    assert_eq!(r["isError"], json!(false), "{}", r["content"]);
+}
+
+/// D10: 4097 strings, keys and numbers together are withheld.
+#[tokio::test]
+async fn strings_keys_and_numbers_over_the_shared_cap_are_withheld() {
+    let sc = json!({"s": vec!["x"; 2000], "n": vec![1; 2093], "k": 1});
+    assert_eq!(nested_structured(sc, None, None).await, withheld());
+}
+
+/// D10: the scan budget is shared with the key and number pass: slow scans over many keys end after about one budget.
+#[tokio::test]
+async fn the_key_and_number_pass_shares_the_scan_budget() {
+    let sc = Value::Object((0..20).map(|i| (format!("k{i}"), json!(i))).collect());
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], clean_with(sc), Some(Duration::from_millis(300))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    assert!(started.elapsed() < Duration::from_millis(1500), "one budget, not 40 scans");
 }
 
 #[tokio::test]
