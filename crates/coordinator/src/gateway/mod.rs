@@ -948,8 +948,6 @@ pub(crate) async fn refuse(
     }
 }
 
-/// Refusals whose every occurrence is audited: they are security-relevant (D9).
-const NEVER_LIMITED: [&str; 5] = ["bad_token", "principal_disabled", "token_revoked", "wrong_kind", "outside_run_scope"];
 /// The resource part of the limiter key is cut here; it goes last, after the bounded parts.
 const AUDIT_KEY_RESOURCE_CHARS: usize = 120;
 
@@ -964,7 +962,7 @@ pub(super) async fn write_refusal_row(
     code: &str,
     agent_run: Option<uuid::Uuid>,
 ) -> anyhow::Result<()> {
-    let key = (!NEVER_LIMITED.contains(&code)).then(|| {
+    let key = (!Reason::code_is_never_audit_limited(code)).then(|| {
         let tail: String = resource.chars().take(AUDIT_KEY_RESOURCE_CHARS).collect();
         crate::registration::limiter_key(code, via, &format!("{}|{tail}", principal.0))
     });

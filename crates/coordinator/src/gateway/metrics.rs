@@ -76,7 +76,7 @@ static LISTINGS: CounterVec = CounterVec::new(
 
 static AUDIT_SUPPRESSED: CounterVec = CounterVec::new(
     "kubeclaw_gateway_audit_suppressed_total",
-    "Gateway refusal audit rows not written because the same (code, via, principal, resource) already wrote one inside the 60 s window, by the refusal's code; bad_token, principal_disabled, token_revoked, wrong_kind and outside_run_scope are never suppressed. Codes are a closed set of Reason codes and /mcp tool exit codes.",
+    "Gateway refusal audit rows not written because the same (code, via, principal, resource) already wrote one inside the 60 s window, by the refusal's code; invalid_token, principal_disabled, token_revoked, wrong_kind, outside_run_scope, outside_key_scope and invalid_workload_token are never suppressed. Codes are a closed set of Reason codes and /mcp tool exit codes.",
     &["reason"],
 );
 

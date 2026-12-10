@@ -8604,6 +8604,53 @@ async fn d9_the_never_limited_codes_always_write() {
         assert!(msg(&v).starts_with("principal_disabled"), "{v}");
     }
     assert_eq!(refusal_rows(&gw.pool, svc, "principal_disabled").await, 3);
+    // token_revoked: a stale epoch, repeated.
+    sqlx::query(r#"UPDATE "user" SET status = 'active', token_epoch = 1 WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 401, "{v}");
+        assert!(msg(&v).starts_with("token_revoked"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "token_revoked").await, 3);
+}
+
+/// `/mcp`: invalid_token (a run of another principal), outside_run_scope and outside_key_scope are never suppressed either.
+#[tokio::test]
+async fn d9_the_never_limited_mcp_codes_always_write() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    // outside_run_scope.
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &tok, "mail__send").await;
+        assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 3);
+    // invalid_token: the token's run belongs to another principal.
+    let other = insert_user(&gw.pool, "other", "human").await;
+    let (orun, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(orun.to_string());
+    let bad = mint(&gw.ring, &claims);
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &bad, "mail__send").await;
+        assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, orun, "deny", "invalid_token").await, 3);
+    // outside_key_scope.
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (krun, ktok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
+    sqlx::query("DELETE FROM admin_api_key WHERE id = $1").bind(key).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &ktok, "mail__list").await;
+        assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, krun, "deny", "outside_key_scope").await, 3);
 }
 
 /// A failed first write releases the slot: the request is a 500, and the next refusal writes its row.

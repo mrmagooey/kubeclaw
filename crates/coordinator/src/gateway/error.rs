@@ -351,6 +351,26 @@ impl Reason {
         self.parts().1
     }
     /// The message prefix before the first ':' -- what an audit row records.
+    /// The refusals whose audit rows are never rate-limited (C11 D9): security-relevant, so every occurrence is recorded.
+    pub const NEVER_AUDIT_LIMITED: [Reason; 7] = [
+        Reason::BadToken,
+        Reason::PrincipalDisabled,
+        Reason::TokenRevoked,
+        Reason::WrongKind,
+        Reason::OutsideRunScope,
+        Reason::OutsideKeyScope,
+        Reason::InvalidWorkloadToken,
+    ];
+
+    pub fn is_never_audit_limited(self) -> bool {
+        Self::NEVER_AUDIT_LIMITED.contains(&self)
+    }
+
+    /// The same set by wire code, for the `/mcp` tool exits that carry a code string. Derived from the variants, so a rename cannot drift.
+    pub fn code_is_never_audit_limited(code: &str) -> bool {
+        Self::NEVER_AUDIT_LIMITED.iter().any(|r| r.code() == code)
+    }
+
     pub fn code(self) -> &'static str {
         self.parts().2.split(':').next().unwrap_or("")
     }
@@ -679,6 +699,22 @@ mod tests {
             .headers()
             .get("retry-after")
             .is_none());
+    }
+
+    #[test]
+    fn the_never_audit_limited_set_is_exactly_the_security_relevant_variants() {
+        let codes: Vec<&str> = Reason::NEVER_AUDIT_LIMITED.iter().map(|r| r.code()).collect();
+        assert_eq!(
+            codes,
+            ["invalid_token", "principal_disabled", "token_revoked", "wrong_kind", "outside_run_scope", "outside_key_scope", "invalid_workload_token"]
+        );
+        for r in Reason::NEVER_AUDIT_LIMITED {
+            assert!(r.is_never_audit_limited() && Reason::code_is_never_audit_limited(r.code()), "{r:?}");
+        }
+        for r in [Reason::NotDeclared, Reason::TurnEnded, Reason::DepthExceeded, Reason::NotPermitted, Reason::ToolNotAllowed] {
+            assert!(!r.is_never_audit_limited() && !Reason::code_is_never_audit_limited(r.code()), "{r:?}");
+        }
+        assert!(!Reason::code_is_never_audit_limited("bad_token"), "the old wrong spelling is not exempt");
     }
 
     #[test]
