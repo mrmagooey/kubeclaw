@@ -205,14 +205,8 @@ impl LoopHandle {
 /// gauge (and one set of pass counters): the gauge is 0 as soon as either of them ends. Names are meant to be unique per process; this
 /// is not enforced, so tests may re-register.
 pub fn register(name: &'static str) -> LoopHandle {
-    FINISHED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|n| *n != name);
-    ENDED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|n| *n != name);
+    FINISHED.lock().unwrap_or_else(|p| p.into_inner()).retain(|n| *n != name);
+    ENDED.lock().unwrap_or_else(|p| p.into_inner()).retain(|n| *n != name);
     RUNNING.set(&[name], 1.0);
     for r in [PassResult::Ok, PassResult::Failed, PassResult::Panicked] {
         PASSES.add(&[name, r.as_str()], 0);
@@ -247,11 +241,7 @@ impl Drop for EndGuard {
 /// (consumed here, so a later loop under the same name starts clean).
 fn end_is_unexpected(name: &'static str, shutting_down: bool) -> bool {
     let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
-    let finished = f
-        .iter()
-        .position(|n| *n == name)
-        .map(|i| f.swap_remove(i))
-        .is_some();
+    let finished = f.iter().position(|n| *n == name).map(|i| f.swap_remove(i)).is_some();
     !shutting_down && !finished
 }
 
@@ -368,38 +358,24 @@ mod tests {
     #[test]
     fn a_failure_episode_reports_only_its_start_and_its_end() {
         let mut e = FailureEpisode::default();
-        let seen: Vec<_> = [false, true, true, true, false, false, true]
-            .map(|f| e.observe(f))
-            .into();
+        let seen: Vec<_> = [false, true, true, true, false, false, true].map(|f| e.observe(f)).into();
         use Transition::*;
-        assert_eq!(
-            seen,
-            [Unchanged, Failed, Unchanged, Unchanged, Recovered, Unchanged, Failed]
-        );
+        assert_eq!(seen, [Unchanged, Failed, Unchanged, Unchanged, Recovered, Unchanged, Failed]);
     }
 
     #[tokio::test]
     async fn a_loop_that_finishes_is_not_an_unexpected_end() {
         // A loop that ends without `finish` is reported (outside shutdown); one that calls it first is not, and only once.
         assert!(end_is_unexpected("t_unfinished", false));
-        assert!(
-            !end_is_unexpected("t_unfinished", true),
-            "shutdown is never unexpected"
-        );
+        assert!(!end_is_unexpected("t_unfinished", true), "shutdown is never unexpected");
         register("t_finished").finish();
         assert!(!end_is_unexpected("t_finished", false));
-        assert!(
-            end_is_unexpected("t_finished", false),
-            "the finish is consumed by the end it announced"
-        );
+        assert!(end_is_unexpected("t_finished", false), "the finish is consumed by the end it announced");
         // Through the real guard: running goes to 0 either way.
         let j = spawn_loop("t_finishes", |h| async move { h.finish() });
         j.await.unwrap();
         assert_eq!(RUNNING.with(&["t_finishes"]).get(), 0.0);
-        assert!(
-            end_is_unexpected("t_finishes", false),
-            "the guard consumed the finish"
-        );
+        assert!(end_is_unexpected("t_finishes", false), "the guard consumed the finish");
     }
 
     fn ended(name: &str) -> bool {
@@ -419,13 +395,7 @@ mod tests {
         assert!(ended("t_ended_panics"));
         let j = spawn_loop("t_ended_panics", |_| async move { panic!("boom") });
         let _ = j.await;
-        assert_eq!(
-            ended_loops()
-                .iter()
-                .filter(|n| **n == "t_ended_panics")
-                .count(),
-            1
-        );
+        assert_eq!(ended_loops().iter().filter(|n| **n == "t_ended_panics").count(), 1);
         // Registering the name again (a restart of the loop) clears it.
         let _h = register("t_ended_returns");
         assert!(!ended("t_ended_returns"));
@@ -445,10 +415,7 @@ mod tests {
     fn loop_health_views_are_sorted_and_injectable() {
         assert!(LoopHealth::fixed(vec![]).ended().is_empty());
         assert_eq!(LoopHealth::fixed(vec!["b", "a"]).ended(), vec!["a", "b"]);
-        assert_eq!(
-            LoopHealth::from_fn(|| vec!["z", "y"]).ended(),
-            vec!["y", "z"]
-        );
+        assert_eq!(LoopHealth::from_fn(|| vec!["z", "y"]).ended(), vec!["y", "z"]);
     }
 
     #[tokio::test]

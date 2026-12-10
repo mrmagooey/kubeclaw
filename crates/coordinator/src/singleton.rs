@@ -245,6 +245,7 @@ impl SingletonLock {
 
     /// One bounded `pg_try_advisory_lock` of this session's own key (HA-D4 step 3 for an instance). `false` means another session holds
     /// it: for an instance key (a fresh uuid) the caller treats that as an error, never a wait. Sets `HELD` only for the singleton kind.
+    /// Call it before [`spawn_loop`](Self::spawn_loop) on this session: it holds the connection mutex across a bounded statement.
     pub async fn try_take(&self) -> anyhow::Result<bool> {
         let mut guard = self.inner.conn.lock().await;
         let conn = guard.as_mut().context("the lock session is closed")?;
@@ -259,6 +260,7 @@ impl SingletonLock {
 
     /// HA-D4 step 2: whether consecutive statements on this session stay on one backend (no transaction pooler), probing the key of
     /// `probe_name` (`kubeclaw-pooler-check:<instance id>`, supplied by the caller) under the same bound as every statement here.
+    /// Call it before [`spawn_loop`](Self::spawn_loop) on this session: it holds the connection mutex across bounded statements.
     pub async fn pooler_self_check(&self, probe_name: &str) -> anyhow::Result<bool> {
         let mut guard = self.inner.conn.lock().await;
         let conn = guard.as_mut().context("the lock session is closed")?;

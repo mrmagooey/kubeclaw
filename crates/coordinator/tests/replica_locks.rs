@@ -100,7 +100,10 @@ async fn a_hung_statement_on_the_leader_connection_does_not_delay_the_instance_p
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert!(ok_passes("instance_lock") > before);
-    assert!(rx.try_recv().is_err(), "the instance loop must not fire");
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "the instance loop must not fire"
+    );
 }
 
 #[tokio::test]
