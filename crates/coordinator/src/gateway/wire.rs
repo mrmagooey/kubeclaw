@@ -136,6 +136,16 @@ pub(crate) enum MessagesKeyViolation {
 
 type Found = Option<MessagesKeyViolation>;
 
+/// Keeps the first violation, except that the soft `WebSearchOptions` one (an operator may allow it)
+/// never masks a later real violation: key order must not matter.
+fn merge_found(found: Found, new: Found) -> Found {
+    match (found, new) {
+        (None, n) => n,
+        (Some(MessagesKeyViolation::WebSearchOptions), Some(n)) => Some(n),
+        (f, _) => f,
+    }
+}
+
 /// One `tools[]` entry: its keys are checked for repeats under `fold_key` and for a `type`
 /// spelled any other way. Anything but an object yields nothing (shape is checked on the `Value`).
 struct ToolEntryKeys(Found);
@@ -251,18 +261,20 @@ impl<'de, const CHAT: bool> Deserialize<'de> for MessagesKeys<CHAT> {
                 while let Some(k) = m.next_key::<String>()? {
                     match fold_key(&k).as_str() {
                         "web_search_options" if C => {
-                            found = found.or(Some(MessagesKeyViolation::WebSearchOptions));
+                            found =
+                                merge_found(found, Some(MessagesKeyViolation::WebSearchOptions));
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }
                         "mcp_servers" if !C => {
-                            found = found.or(Some(MessagesKeyViolation::McpServers));
+                            found = merge_found(found, Some(MessagesKeyViolation::McpServers));
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }
                         "tools" if k != "tools" => {
-                            found = found.or(Some(MessagesKeyViolation::ToolsKeySpelling));
+                            found =
+                                merge_found(found, Some(MessagesKeyViolation::ToolsKeySpelling));
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }
-                        "tools" => found = found.or(m.next_value::<ToolsKeys>()?.0),
+                        "tools" => found = merge_found(found, m.next_value::<ToolsKeys>()?.0),
                         _ => {
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }

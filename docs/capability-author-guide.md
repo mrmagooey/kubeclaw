@@ -168,7 +168,7 @@ a refusal is a 400 `invalid_request_error` that never reaches the provider:
 - `mcp_servers` is always refused, and so is any top-level key that differs from `tools` only by case.
 - `tools` must be an array of objects; `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
   differ only by case, such as `type` and `TYPE`) is refused.
-- `/v1/chat/completions` follows the same rules with the same knob: each `tools` entry's `type` must be exactly `function` (not `custom`) or start with an allow-listed prefix, `tools` must be an array of objects with no repeated or case-folded keys, and `web_search_options` (any case) is refused unless the prefix `web_search` is allow-listed. `mcp_servers` is a `/v1/messages` rule only.
+- `/v1/chat/completions` follows the same rules with the same knob: each `tools` entry's `type` must be exactly `function` (not `custom`) or start with an allow-listed prefix, `tools` must be an array of objects with no repeated or case-folded keys, and `web_search_options` (any case) is refused unless the entry `web_search` (or a shorter prefix of it) is allow-listed; `web_search_` alone enables only messages' typed tools. `mcp_servers` is a `/v1/messages` rule only.
 
 ## 3a. Embeddings (`POST /v1/embeddings`)
 
@@ -265,7 +265,8 @@ content-type: application/json
 - `n` must be absent or exactly `1`. `stream` and `stream_options`, when present, must be a boolean and an object.
   `messages` must be a non-empty array of objects. Duplicate top-level keys are refused, and so are two top-level keys
   that differ only by case (`model` and `MODEL`). The body cap is 4 MiB.
-- Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
+- `tools` and `web_search_options` are checked (section 3, "Tools on `/v1/messages`"): `function` tools only unless the operator allow-lists more.
+- Everything else (`tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`,
   `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
 - **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
   ends or you disconnect). The gateway always asks the upstream for usage on a streamed call (it sets

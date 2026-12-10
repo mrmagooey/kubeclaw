@@ -1929,6 +1929,31 @@ async fn chat_allow_listed_prefixes_pass_byte_identical() {
     assert_eq!(upstream_count(&gw).await, 1);
 }
 
+/// D8 on chat, `web_search` allow-listed: a `web_search_options` key placed BEFORE another violation
+/// never masks it (key order must not matter). Mutation: let `WebSearchOptions` occupy the slot.
+#[tokio::test]
+async fn chat_web_search_options_first_never_masks_a_later_violation() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["web_search".into(), "mcp".into()],
+            ..cfg_chat()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    let head = r#"{"web_search_options":{},"model":"test-chat","max_tokens":10,"messages":[{}]"#;
+    for tail in [
+        r#","TOOLS":[{"type":"bash_20250124"}]}"#,
+        r#","tools":[{"type":"mcp","type":"function"}]}"#,
+        r#","tools":[{"type":"bash_20250124"}]}"#,
+    ] {
+        let raw = format!("{head}{tail}");
+        assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, &raw).await.0, 400, "{raw}");
+    }
+    assert_eq!(upstream_count(&gw).await, 0, "the upstream never sees a refused request");
+}
+
 /// An upstream 3xx is returned as-is and never followed.
 #[tokio::test]
 async fn an_upstream_redirect_is_returned_unchanged_and_not_followed() {

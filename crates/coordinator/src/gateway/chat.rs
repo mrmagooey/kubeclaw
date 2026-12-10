@@ -762,6 +762,34 @@ mod tests {
     }
 
     #[test]
+    fn web_search_options_never_masks_another_violation_whatever_the_key_order() {
+        let p = tools_cfg(&["web_search", "mcp"]);
+        let wso = r#""web_search_options":{}"#;
+        for bad in [
+            r#""TOOLS":[{"type":"function"}]"#,
+            r#""tools":[{"type":"bash_20250124"}]"#,
+            r#""tools":[{"type":"mcp","type":"function"}]"#,
+            r#""tools":[{"TYPE":"mcp"}]"#,
+            r#""tools":{}"#,
+        ] {
+            chat_refused(&p, &format!(",{wso},{bad}"), "tools");
+            chat_refused(&p, &format!(",{bad},{wso}"), "tools");
+            chat_refused(
+                &p,
+                &format!(",{wso},{bad},\"WEB_SEARCH_OPTIONS\":1"),
+                "keys",
+            );
+        }
+        chat_ok(&p, &format!(",{wso},\"tools\":[{{\"type\":\"mcp\"}}]"));
+        // not allow-listed: the options key itself is the refusal, in either order
+        chat_refused(
+            &cfg(),
+            &format!(",{wso},\"tools\":[]"),
+            "web_search_options",
+        );
+    }
+
+    #[test]
     fn a_configless_gateway_never_validates() {
         let mut c = cfg();
         c.chat = None;
