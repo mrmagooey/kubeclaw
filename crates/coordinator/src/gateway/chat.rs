@@ -216,6 +216,7 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
             "invalid_request_error: stream_options must be an object",
         ));
     }
+    wire::check_tool_policy(body, &config.messages_server_tools, true)?;
     let rewritten = if stream {
         with_include_usage(body)
     } else {
@@ -657,7 +658,6 @@ mod tests {
                 serde_json::json!({"type": "json_object"}),
             ),
             ("logprobs", serde_json::json!(true)),
-            ("web_search_options", serde_json::json!({})),
             ("store", serde_json::json!(true)),
             ("user", serde_json::json!(5)),
             ("x_anything", serde_json::json!({"a": [1, 2]})),
@@ -665,6 +665,100 @@ mod tests {
             b[k] = val;
         }
         assert!(v(b).is_ok(), "R12: not inspected");
+    }
+
+    fn tools_cfg(prefixes: &[&str]) -> GatewayConfig {
+        GatewayConfig {
+            messages_server_tools: prefixes.iter().map(|p| p.to_string()).collect(),
+            ..cfg()
+        }
+    }
+    fn chat_raw(extra: &str) -> String {
+        format!(
+            r#"{{"model":"m","max_tokens":5,"messages":[{{"role":"user","content":"x"}}]{extra}}}"#
+        )
+    }
+    fn chat_refused(c: &GatewayConfig, extra: &str, needle: &str) {
+        match validate(c, chat_raw(extra).as_bytes()) {
+            Err(Reason::InvalidRequest(m)) => assert!(m.contains(needle), "{extra}: {m}"),
+            other => panic!("{extra}: expected a refusal, got {:?}", other.err()),
+        }
+    }
+    fn chat_ok(c: &GatewayConfig, extra: &str) {
+        assert!(validate(c, chat_raw(extra).as_bytes()).is_ok(), "{extra}");
+    }
+
+    #[test]
+    fn chat_tools_are_function_only_unless_a_prefix_is_allow_listed() {
+        let c = cfg();
+        chat_ok(
+            &c,
+            r#","tools":[{"type":"function","function":{"name":"f"}}]"#,
+        );
+        chat_ok(&c, r#","tools":[]"#);
+        chat_ok(&c, "");
+        for ty in [
+            "web_search_preview",
+            "custom",
+            "Function",
+            "function ",
+            "mcp",
+            "bash_20250124",
+        ] {
+            chat_refused(
+                &c,
+                &format!(r#","tools":[{{"type":"{ty}"}}]"#),
+                "not allowed",
+            );
+        }
+        chat_refused(
+            &c,
+            r#","tools":[{"function":{"name":"f"}}]"#,
+            "non-empty string",
+        );
+        chat_refused(&c, r#","tools":[{"type":""}]"#, "non-empty string");
+        chat_refused(&c, r#","tools":[{"type":1}]"#, "non-empty string");
+        let p = tools_cfg(&["mcp"]);
+        chat_ok(&p, r#","tools":[{"type":"function"},{"type":"mcp"}]"#);
+        chat_refused(&p, r#","tools":[{"type":"MCP"}]"#, "not allowed");
+    }
+
+    #[test]
+    fn chat_tools_shape_and_key_rules() {
+        let c = tools_cfg(&["mcp"]);
+        for t in ["{}", r#""x""#, "1", "null", "[1]", "[null]", "[[]]"] {
+            chat_refused(&c, &format!(r#","tools":{t}"#), "array of objects");
+        }
+        chat_refused(&c, r#","TOOLS":[]"#, "exactly `tools`");
+        chat_refused(&c, ",\"tool\u{17F}\":[]", "exactly `tools`");
+        chat_refused(
+            &c,
+            r#","tools":[{"type":"function","type":"mcp"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        chat_refused(
+            &c,
+            r#","tools":[{"type":"function","FUNCTION":1,"function":{}}]"#,
+            "duplicate keys in a tools entry",
+        );
+        chat_refused(&c, r#","tools":[{"TYPE":"mcp"}]"#, "exactly `type`");
+        // the mcp_servers refusal is a /v1/messages rule, not a chat one
+        chat_ok(&c, r#","mcp_servers":[]"#);
+    }
+
+    #[test]
+    fn chat_web_search_options_needs_the_web_search_prefix() {
+        let c = cfg();
+        chat_refused(&c, r#","web_search_options":{}"#, "web_search_options");
+        chat_refused(&c, r#","WEB_SEARCH_OPTIONS":{}"#, "web_search_options");
+        chat_refused(
+            &tools_cfg(&["bash_"]),
+            r#","web_search_options":{}"#,
+            "web_search_options",
+        );
+        let p = tools_cfg(&["web_search"]);
+        chat_ok(&p, r#","web_search_options":{}"#);
+        chat_ok(&p, r#","WEB_SEARCH_OPTIONS":{}"#);
     }
 
     #[test]

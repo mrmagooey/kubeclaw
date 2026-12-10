@@ -1863,31 +1863,70 @@ async fn an_allow_listed_tool_type_prefix_passes_byte_identical() {
     assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1, "refusals never forwarded");
 }
 
-/// D8 leaves `/v1/chat/completions` alone: its `function` tools are forwarded byte for byte whatever
-/// the `/v1/messages` allow-list says (that list is for the Anthropic route only).
+/// D8 on chat: only `function` tools (and operator-allowed prefixes) pass, every refusal is a
+/// 400 `invalid_request_error`, and the upstream sees nothing. Mutation: drop `check_tool_policy`
+/// from the chat `validate`.
 #[tokio::test]
-async fn chat_function_tools_stay_forwarded_unchanged_regardless_of_the_messages_allow_list() {
-    for allow in [vec![], vec!["web_search_".to_string()]] {
-        let gw = start(
-            GatewayConfig {
-                messages_server_tools: allow,
-                ..cfg_chat()
-            },
-            None,
-        )
-        .await;
-        let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
-        Mock::given(matchers::method("POST"))
-            .and(matchers::path("/chat/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
-            .mount(&gw.upstream)
-            .await;
-        let raw = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[ {\"type\":\"function\",\"function\":{\"name\":\"f\"}} ]}";
-        assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, raw).await.0, 200);
-        let reqs = gw.upstream.received_requests().await.unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].body, raw.as_bytes());
+async fn chat_non_function_tools_and_web_search_options_are_refused_and_never_reach_the_upstream() {
+    let gw = start(cfg_chat(), None).await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    let head = r#"{"model":"test-chat","max_tokens":10,"messages":[{}]"#;
+    let cases: Vec<(String, &str)> = vec![
+        (format!(r#"{head},"tools":[{{"type":"web_search_preview"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"function"}},{{"type":"mcp"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"function":{{"name":"f"}}}}]}}"#), "non-empty string"),
+        (format!(r#"{head},"tools":[{{"type":"function","type":"mcp"}}]}}"#), "duplicate keys in a tools entry"),
+        (format!(r#"{head},"tools":[{{"TYPE":"function"}}]}}"#), "exactly `type`"),
+        (format!(r#"{head},"tools":"x"}}"#), "array of objects"),
+        (format!(r#"{head},"Tools":[]}}"#), "exactly `tools`"),
+        (format!(r#"{head},"web_search_options":{{}}}}"#), "web_search_options"),
+        (format!(r#"{head},"WEB_SEARCH_OPTIONS":{{}}}}"#), "web_search_options"),
+    ];
+    for (raw, needle) in &cases {
+        let (st, v) = post_raw(&gw, "/v1/chat/completions", &tok, raw).await;
+        assert_eq!((st, v["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{raw}: {v}");
+        assert!(msg(&v).contains(needle), "{raw}: {v}");
     }
+    assert_eq!(upstream_count(&gw).await, 0, "refused before any upstream call");
+    // positive control: function tools pass and go out byte for byte
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/chat/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let ok = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[ {\"type\":\"function\",\"function\":{\"name\":\"f\"}} ]}";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, ok).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, ok.as_bytes());
+}
+
+/// D8 on chat: the same knob allows a prefix (and `web_search` allows `web_search_options`); the
+/// body is forwarded byte for byte.
+#[tokio::test]
+async fn chat_allow_listed_prefixes_pass_byte_identical() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["mcp".into(), "web_search".into()],
+            ..cfg_chat()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/chat/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw = "{ \"web_search_options\" : {\"x\":1},\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[{\"type\":\"mcp\"},{\"type\":\"function\"}] }";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, raw).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, raw.as_bytes(), "never rewritten");
+    let bad = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[{\"type\":\"MCP\"}]}";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, bad).await.0, 400);
+    assert_eq!(upstream_count(&gw).await, 1);
 }
 
 /// An upstream 3xx is returned as-is and never followed.

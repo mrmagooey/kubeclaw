@@ -3197,7 +3197,7 @@ none` channels is denied by default.
    | `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | 8192 |
    | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | 32 |
    | `KUBECLAW_GATEWAY_MAX_DEPTH` | 3 |
-   | `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (comma list) | empty (no server or typed tools) |
+   | `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (comma list) | empty (no server or typed tools; both LLM routes) |
    | `KUBECLAW_GATEWAY_MAX_IN_FLIGHT_PER_CALLER_EGRESS` | `8` | Requests of one `via` in the `egress` pool; at most the pool size. | all |
 | `KUBECLAW_GATEWAY_SERVICE_GUARDS` | `on` (`off` skips guards on service-mode `/mcp` calls; see "What mandatory does not cover") |
    | `KUBECLAW_GATEWAY_RUN_SCOPE` | `enforce` (`audit` allows and notes; see "Run scope on nested calls") |
@@ -3630,7 +3630,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_CAPABILITY_CA_BUNDLE` | unset | PEM file of extra CA roots for `https` capability endpoints (built-in roots stay enabled). Unreadable or empty is an error. | all |
 | `KUBECLAW_GATEWAY_ALLOWED_MODELS` | the turn model | Comma list of models the gateway's `/v1/messages` accepts. | all |
 | `KUBECLAW_GATEWAY_MAX_TOKENS_CAP` | `8192` | Upper bound on `max_tokens` per gateway call; positive integer. | all |
-| `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` | unset (empty) | Comma list of tool `type` prefixes (case-sensitive, e.g. `web_search_,bash_`) that `/v1/messages` lets through. By default only user-defined tools and `custom` pass; provider server tools, typed client tools and `mcp_servers` are refused with 400 `invalid_request_error`. | all |
+| `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` | unset (empty) | Comma list of tool `type` prefixes (case-sensitive, e.g. `web_search_,bash_`) that `/v1/messages` and `/v1/chat/completions` let through. By default `/v1/messages` passes only user-defined and `custom` tools and `/v1/chat/completions` only `function` tools; provider server tools, typed client tools, `mcp_servers` (messages) and `web_search_options` (chat, unless `web_search` is listed) are refused with 400 `invalid_request_error`. | all |
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TURN` | `32` | Nested gateway calls one turn may make. | all |
 | `KUBECLAW_GATEWAY_MAX_NESTED_CALLS_PER_TASK` | `256` | Nested gateway calls one background task may make. | all |
 | `KUBECLAW_GATEWAY_MAX_DEPTH` | `3` | Maximum delegation depth. | all |

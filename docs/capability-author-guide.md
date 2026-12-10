@@ -168,7 +168,7 @@ a refusal is a 400 `invalid_request_error` that never reaches the provider:
 - `mcp_servers` is always refused, and so is any top-level key that differs from `tools` only by case.
 - `tools` must be an array of objects; `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
   differ only by case, such as `type` and `TYPE`) is refused.
-- `/v1/chat/completions` is not affected: its `tools` are the OpenAI `function` tools.
+- `/v1/chat/completions` follows the same rules with the same knob: each `tools` entry's `type` must be exactly `function` (not `custom`) or start with an allow-listed prefix, `tools` must be an array of objects with no repeated or case-folded keys, and `web_search_options` (any case) is refused unless the prefix `web_search` is allow-listed. `mcp_servers` is a `/v1/messages` rule only.
 
 ## 3a. Embeddings (`POST /v1/embeddings`)
 

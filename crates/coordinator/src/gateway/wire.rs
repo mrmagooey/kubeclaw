@@ -128,6 +128,10 @@ pub(crate) enum MessagesKeyViolation {
     ToolKeyDuplicate,
     /// A key inside a `tools[]` object that folds to `type` but is not exactly `type`.
     ToolTypeKeySpelling,
+    /// (chat) A top-level key that folds to `web_search_options`.
+    WebSearchOptions,
+    /// The body did not parse: fail closed.
+    Malformed,
 }
 
 type Found = Option<MessagesKeyViolation>;
@@ -230,22 +234,27 @@ impl<'de> Deserialize<'de> for ToolsKeys {
     }
 }
 
-/// The top-level object of a `/v1/messages` body, scanned for the D8 key rules.
-struct MessagesKeys(Found);
+/// The top-level object of a `/v1/messages` (`CHAT` false) or `/v1/chat/completions` (`CHAT` true) body,
+/// scanned for the D8 key rules.
+struct MessagesKeys<const CHAT: bool>(Found);
 
-impl<'de> Deserialize<'de> for MessagesKeys {
+impl<'de, const CHAT: bool> Deserialize<'de> for MessagesKeys<CHAT> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = MessagesKeys;
+        struct V<const C: bool>;
+        impl<'de, const C: bool> Visitor<'de> for V<C> {
+            type Value = MessagesKeys<C>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a JSON object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<MessagesKeys, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<MessagesKeys<C>, A::Error> {
                 let mut found: Found = None;
                 while let Some(k) = m.next_key::<String>()? {
                     match fold_key(&k).as_str() {
-                        "mcp_servers" => {
+                        "web_search_options" if C => {
+                            found = found.or(Some(MessagesKeyViolation::WebSearchOptions));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "mcp_servers" if !C => {
                             found = found.or(Some(MessagesKeyViolation::McpServers));
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -262,16 +271,92 @@ impl<'de> Deserialize<'de> for MessagesKeys {
                 Ok(MessagesKeys(found))
             }
         }
-        d.deserialize_map(V)
+        d.deserialize_map(V::<CHAT>)
     }
 }
 
-/// D8 key rules for `/v1/messages`: the first violation in the body, or `None`. Run after
+/// D8 key rules, shared by `/v1/messages` and (`chat`) `/v1/chat/completions`: the first violation
+/// in the body, or `None`. A body that does not parse fails closed. Run after
 /// `has_duplicate_top_level_key`, so a top-level key appears once under the fold.
-pub(crate) fn messages_key_violation(body: &[u8]) -> Option<MessagesKeyViolation> {
-    serde_json::from_slice::<MessagesKeys>(body)
-        .ok()
-        .and_then(|k| k.0)
+pub(crate) fn tool_key_violation(body: &[u8], chat: bool) -> Option<MessagesKeyViolation> {
+    let r = if chat {
+        serde_json::from_slice::<MessagesKeys<true>>(body).map(|k| k.0)
+    } else {
+        serde_json::from_slice::<MessagesKeys<false>>(body).map(|k| k.0)
+    };
+    r.unwrap_or(Some(MessagesKeyViolation::Malformed))
+}
+
+/// D8 tool policy (gateway gaps G7), the one implementation behind both routes. `prefixes` is
+/// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS`; `builtin` is the type always allowed (`custom` on
+/// messages, `function` on chat). A tool without `type` is allowed on messages (user-defined) and
+/// is not special on chat. The body is only read, never rewritten.
+pub(crate) fn check_tool_policy(
+    body: &[u8],
+    prefixes: &[String],
+    chat: bool,
+) -> Result<(), Reason> {
+    let builtin = if chat { "function" } else { "custom" };
+    let allowed = |ty: &str| ty == builtin || prefixes.iter().any(|p| ty.starts_with(p.as_str()));
+    match tool_key_violation(body, chat) {
+        None => {}
+        Some(MessagesKeyViolation::McpServers) => {
+            return Err(bad(
+                "invalid_request_error: mcp_servers is not accepted on this route",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolsKeySpelling) => {
+            return Err(bad(
+                "invalid_request_error: the tools key must be spelled exactly `tools`",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolKeyDuplicate) => {
+            return Err(bad(
+                "invalid_request_error: duplicate keys in a tools entry",
+            ))
+        }
+        Some(MessagesKeyViolation::ToolTypeKeySpelling) => {
+            return Err(bad(
+                "invalid_request_error: a tools entry's type key must be spelled exactly `type`",
+            ))
+        }
+        Some(MessagesKeyViolation::WebSearchOptions) => {
+            if !allowed("web_search") {
+                return Err(bad(
+                    "invalid_request_error: web_search_options is not allowed on this gateway",
+                ));
+            }
+        }
+        Some(MessagesKeyViolation::Malformed) => {
+            return Err(bad("invalid_request_error: body is not valid JSON"))
+        }
+    }
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| bad("invalid_request_error: body is not valid JSON"))?;
+    let Some(tools) = v.get("tools") else {
+        return Ok(());
+    };
+    let shape = "invalid_request_error: tools must be an array of objects";
+    for entry in tools.as_array().ok_or_else(|| bad(shape))? {
+        let entry = entry.as_object().ok_or_else(|| bad(shape))?;
+        let ty = match entry.get("type") {
+            None if !chat => continue,
+            None => {
+                return Err(bad(
+                    "invalid_request_error: a tools entry's type must be a non-empty string",
+                ))
+            }
+            Some(t) => t.as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
+                bad("invalid_request_error: a tools entry's type must be a non-empty string")
+            })?,
+        };
+        if !allowed(ty) {
+            return Err(bad(
+                "invalid_request_error: this tool type is not allowed on this gateway",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {

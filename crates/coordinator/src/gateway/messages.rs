@@ -3,7 +3,7 @@
 //! body read and the duplicate-key guards shared with `/v1/embeddings` and `/mcp`.
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
-use super::wire::{has_duplicate_top_level_key, messages_key_violation, MessagesKeyViolation};
+use super::wire::{check_tool_policy, has_duplicate_top_level_key};
 use super::{GatewayConfig, GatewayState, Target};
 use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
 use crate::llm::upstream::UpstreamRoute;
@@ -57,65 +57,11 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
             "invalid_request_error: messages must be an array",
         ));
     }
-    check_tools(config, body, obj)?;
+    check_tool_policy(body, &config.messages_server_tools, false)?;
     Ok(ParsedRequest {
         model: model.to_string(),
         stream: obj.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
     })
-}
-
-/// D8 (gateway gaps G7): provider server tools, typed client tools and `mcp_servers` are
-/// refused unless an operator prefix in `messages_server_tools` allows the `type`. A tool without
-/// `type` is user-defined, and `custom` (exact) is the explicit spelling of the same.
-fn check_tools(
-    config: &GatewayConfig,
-    body: &[u8],
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), Reason> {
-    let bad = |m: &'static str| Err(Reason::InvalidRequest(m));
-    match messages_key_violation(body) {
-        Some(MessagesKeyViolation::McpServers) => {
-            return bad("invalid_request_error: mcp_servers is not accepted on this route")
-        }
-        Some(MessagesKeyViolation::ToolsKeySpelling) => {
-            return bad("invalid_request_error: the tools key must be spelled exactly `tools`")
-        }
-        Some(MessagesKeyViolation::ToolKeyDuplicate) => {
-            return bad("invalid_request_error: duplicate keys in a tools entry")
-        }
-        Some(MessagesKeyViolation::ToolTypeKeySpelling) => {
-            return bad(
-                "invalid_request_error: a tools entry's type key must be spelled exactly `type`",
-            )
-        }
-        None => {}
-    }
-    let Some(tools) = obj.get("tools") else {
-        return Ok(());
-    };
-    let Some(entries) = tools.as_array() else {
-        return bad("invalid_request_error: tools must be an array of objects");
-    };
-    for entry in entries {
-        let Some(entry) = entry.as_object() else {
-            return bad("invalid_request_error: tools must be an array of objects");
-        };
-        let Some(ty) = entry.get("type") else {
-            continue;
-        };
-        let Some(ty) = ty.as_str().filter(|t| !t.is_empty()) else {
-            return bad("invalid_request_error: a tools entry's type must be a non-empty string");
-        };
-        if ty != "custom"
-            && !config
-                .messages_server_tools
-                .iter()
-                .any(|p| ty.starts_with(p.as_str()))
-        {
-            return bad("invalid_request_error: this tool type is not allowed on this gateway");
-        }
-    }
-    Ok(())
 }
 
 pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -426,6 +372,37 @@ mod tests {
             refused(&c, &format!(r#","{k}":[]"#), "mcp_servers");
         }
         refused(&c, r#","mcp_servers":null"#, "mcp_servers");
+    }
+
+    #[test]
+    fn folded_mcp_servers_and_a_padded_custom_are_refused() {
+        let c = cfg();
+        refused(&c, ",\"mcp_\u{17F}ervers\":[]", "mcp_servers");
+        refused(
+            &c,
+            r#","tools":[{"type":" custom","name":"x"}]"#,
+            "not allowed",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"custom ","name":"x"}]"#,
+            "not allowed",
+        );
+    }
+
+    #[test]
+    fn the_tool_key_scan_fails_closed_on_a_parse_error() {
+        use crate::gateway::wire::{tool_key_violation, MessagesKeyViolation};
+        for chat in [false, true] {
+            assert_eq!(
+                tool_key_violation(b"{\"tools\":[", chat),
+                Some(MessagesKeyViolation::Malformed)
+            );
+            assert_eq!(
+                tool_key_violation(b"[]", chat),
+                Some(MessagesKeyViolation::Malformed)
+            );
+        }
     }
 
     #[test]

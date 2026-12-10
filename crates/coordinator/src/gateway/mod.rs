@@ -266,8 +266,9 @@ pub struct GatewayConfig {
     pub max_pre_auth: usize,
     /// The route pools and their per-caller caps (C4).
     pub pools: permits::PoolConfig,
-    /// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (D8): `/v1/messages` tool `type` prefixes the
-    /// gateway lets through (case-sensitive; empty = only user-defined and `custom` tools).
+    /// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (D8): tool `type` prefixes the gateway lets through on
+    /// `/v1/messages` and `/v1/chat/completions` (case-sensitive; empty = only user-defined and `custom`
+    /// tools on messages, only `function` on chat). The prefix `web_search` also allows chat's `web_search_options`.
     pub messages_server_tools: Vec<String>,
 }
 
