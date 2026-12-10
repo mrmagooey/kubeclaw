@@ -78,8 +78,14 @@ async fn mark_ready_and_clear_ready_set_and_clear_ready_since() {
     let id = Uuid::new_v4();
     register(&pool, &new_instance(id)).await.unwrap();
     mark_ready(&pool, id).await.unwrap();
-    assert!(list(&pool).await.unwrap()[0].ready_since.is_some());
+    let first = list(&pool).await.unwrap()[0].ready_since;
+    assert!(first.is_some());
+    mark_ready(&pool, id).await.unwrap();
+    assert_eq!(list(&pool).await.unwrap()[0].ready_since, first);
     clear_ready(&pool, id).await.unwrap();
+    assert!(list(&pool).await.unwrap()[0].ready_since.is_none());
+    mark_stopped(&pool, id).await.unwrap();
+    mark_ready(&pool, id).await.unwrap();
     assert!(list(&pool).await.unwrap()[0].ready_since.is_none());
 }
 
@@ -138,7 +144,16 @@ async fn lock_takeable_is_false_while_a_session_holds_the_key_and_true_after_it_
     assert!(try_lock(&mut a, key).await.unwrap());
     assert!(!lock_takeable(&mut b, key).await.unwrap());
     a.close().await.unwrap();
-    assert!(lock_takeable(&mut b, key).await.unwrap());
+    // The backend releases A's session lock asynchronously: poll up to ~2 s.
+    let mut takeable = false;
+    for _ in 0..20 {
+        if lock_takeable(&mut b, key).await.unwrap() {
+            takeable = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(takeable, "the lock was still held 2 s after the holder closed");
     // B did not keep the lock: a third connection can take it.
     let mut c = PgConnection::connect(&url).await.unwrap();
     assert!(try_lock(&mut c, key).await.unwrap());

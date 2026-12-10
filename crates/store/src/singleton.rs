@@ -102,9 +102,9 @@ pub async fn pooler_session_ok(
     if !try_lock(&mut *conn, probe_key).await? {
         return Ok(false);
     }
-    let held = lock_held_by(&mut *conn, pid, probe_key).await?;
+    let held = lock_held_by(&mut *conn, pid, probe_key).await;
     unlock(&mut *conn, probe_key).await?;
-    Ok(held)
+    held
 }
 
 /// `pg_try_advisory_lock(key)` on `conn`.
