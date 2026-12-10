@@ -772,8 +772,8 @@ mod tests {
             r#""tools":[{"TYPE":"mcp"}]"#,
             r#""tools":{}"#,
         ] {
-            chat_refused(&p, &format!(",{wso},{bad}"), "tools");
-            chat_refused(&p, &format!(",{bad},{wso}"), "tools");
+            chat_refused(&p, &format!(",{wso},{bad}"), "invalid_request_error");
+            chat_refused(&p, &format!(",{bad},{wso}"), "invalid_request_error");
             chat_refused(
                 &p,
                 &format!(",{wso},{bad},\"WEB_SEARCH_OPTIONS\":1"),
