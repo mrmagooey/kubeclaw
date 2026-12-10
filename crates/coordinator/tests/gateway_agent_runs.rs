@@ -122,6 +122,7 @@ async fn world(o: Opts) -> W {
         run_scope: Default::default(),
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
         allowed_models: vec!["m".into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: o.max_nested,

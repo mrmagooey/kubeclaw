@@ -372,6 +372,7 @@ mod tests {
             run_scope: Default::default(),
             max_pre_auth: crate::gateway::permits::DEFAULT_MAX_PRE_AUTH,
             pools: crate::gateway::permits::PoolConfig::default(),
+            messages_server_tools: vec![],
             allowed_models: vec![],
             max_tokens_cap: 1,
             max_nested_calls_per_turn: 1,

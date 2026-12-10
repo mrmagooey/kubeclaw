@@ -159,6 +159,17 @@ No custom client code is required. Set `max_tokens` (the gateway refuses a
 missing value or one above its cap) and use a model from the install's
 allow-list.
 
+**Tools on `/v1/messages`.** The gateway refuses provider server tools and typed tools by default; the request is never rewritten, and
+a refusal is a 400 `invalid_request_error` that never reaches the provider:
+- A tool with no `type`, or with `type` exactly `custom`, is a user-defined tool and is allowed.
+- Any other `type` (`web_search_*`, `web_fetch_*`, `code_execution_*`, `bash_*`, `text_editor_*`, `computer_*`, `memory_*`) is refused
+  unless the operator lists a prefix of it in `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (a comma list, empty by default, matched
+  case-sensitively as a prefix). The list is deployment-wide: ask your operator.
+- `mcp_servers` is always refused, and so is any top-level key that differs from `tools` only by case.
+- `tools` must be an array of objects; `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
+  differ only by case, such as `type` and `TYPE`) is refused.
+- `/v1/chat/completions` is not affected: its `tools` are the OpenAI `function` tools.
+
 ## 3a. Embeddings (`POST /v1/embeddings`)
 
 Declare `"uses": {"embeddings": true}`. **`/v1/embeddings` and `/v1/chat/completions` (section 3b) are the OpenAI-shaped routes**;

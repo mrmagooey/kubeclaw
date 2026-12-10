@@ -3,7 +3,7 @@
 //! body read and the duplicate-key guards shared with `/v1/embeddings` and `/mcp`.
 use super::error::{ErrorShape, Reason};
 use super::operation::{Operation, RequestLog};
-use super::wire::has_duplicate_top_level_key;
+use super::wire::{has_duplicate_top_level_key, messages_key_violation, MessagesKeyViolation};
 use super::{GatewayConfig, GatewayState, Target};
 use crate::llm::anthropic::{ANTHROPIC_API_VERSION, ANTHROPIC_CREDENTIAL};
 use crate::llm::upstream::UpstreamRoute;
@@ -19,8 +19,8 @@ pub(crate) struct ParsedRequest {
 
 /// §4.7 step 3a / §4.8: the body must parse as a JSON object; `model` a
 /// string in the allow-list; `max_tokens` an integer <= the cap (absent or
-/// larger -> 400); `messages` an array. No other inspection -- the body is
-/// forwarded byte-for-byte.
+/// larger -> 400); `messages` an array; `tools` and `mcp_servers` per D8 (`check_tools`).
+/// No other inspection -- the body is forwarded byte-for-byte, a refused request is never rewritten.
 pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequest, Reason> {
     let v: serde_json::Value = serde_json::from_slice(body)
         .map_err(|_| Reason::InvalidRequest("invalid_request_error: body is not valid JSON"))?;
@@ -57,10 +57,65 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedRequ
             "invalid_request_error: messages must be an array",
         ));
     }
+    check_tools(config, body, obj)?;
     Ok(ParsedRequest {
         model: model.to_string(),
         stream: obj.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
     })
+}
+
+/// D8 (gateway gaps G7): provider server tools, typed client tools and `mcp_servers` are
+/// refused unless an operator prefix in `messages_server_tools` allows the `type`. A tool without
+/// `type` is user-defined, and `custom` (exact) is the explicit spelling of the same.
+fn check_tools(
+    config: &GatewayConfig,
+    body: &[u8],
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), Reason> {
+    let bad = |m: &'static str| Err(Reason::InvalidRequest(m));
+    match messages_key_violation(body) {
+        Some(MessagesKeyViolation::McpServers) => {
+            return bad("invalid_request_error: mcp_servers is not accepted on this route")
+        }
+        Some(MessagesKeyViolation::ToolsKeySpelling) => {
+            return bad("invalid_request_error: the tools key must be spelled exactly `tools`")
+        }
+        Some(MessagesKeyViolation::ToolKeyDuplicate) => {
+            return bad("invalid_request_error: duplicate keys in a tools entry")
+        }
+        Some(MessagesKeyViolation::ToolTypeKeySpelling) => {
+            return bad(
+                "invalid_request_error: a tools entry's type key must be spelled exactly `type`",
+            )
+        }
+        None => {}
+    }
+    let Some(tools) = obj.get("tools") else {
+        return Ok(());
+    };
+    let Some(entries) = tools.as_array() else {
+        return bad("invalid_request_error: tools must be an array of objects");
+    };
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            return bad("invalid_request_error: tools must be an array of objects");
+        };
+        let Some(ty) = entry.get("type") else {
+            continue;
+        };
+        let Some(ty) = ty.as_str().filter(|t| !t.is_empty()) else {
+            return bad("invalid_request_error: a tools entry's type must be a non-empty string");
+        };
+        if ty != "custom"
+            && !config
+                .messages_server_tools
+                .iter()
+                .any(|p| ty.starts_with(p.as_str()))
+        {
+            return bad("invalid_request_error: this tool type is not allowed on this gateway");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -284,6 +339,7 @@ mod tests {
             identity_token_max_bytes: 4096,
             embeddings: None,
             chat: None,
+            messages_server_tools: vec![],
         }
     }
     fn check(v: serde_json::Value) -> Result<ParsedRequest, Reason> {
@@ -308,6 +364,191 @@ mod tests {
             is_invalid(check(serde_json::json!({"model":"m","messages":[]}))),
             "absent"
         );
+    }
+
+    fn with_tools(prefixes: &[&str]) -> GatewayConfig {
+        GatewayConfig {
+            messages_server_tools: prefixes.iter().map(|p| p.to_string()).collect(),
+            ..cfg()
+        }
+    }
+    fn tool_req(extra: &str) -> String {
+        format!(r#"{{"model":"m","max_tokens":1,"messages":[]{extra}}}"#)
+    }
+    fn refused(cfg: &GatewayConfig, extra: &str, needle: &str) {
+        match validate(cfg, tool_req(extra).as_bytes()) {
+            Err(Reason::InvalidRequest(m)) => {
+                assert!(m.contains(needle), "{extra}: {m}")
+            }
+            other => panic!("{extra}: expected a refusal, got {:?}", other.err()),
+        }
+    }
+    fn allowed(cfg: &GatewayConfig, extra: &str) {
+        assert!(validate(cfg, tool_req(extra).as_bytes()).is_ok(), "{extra}");
+    }
+
+    #[test]
+    fn server_and_typed_tools_are_refused_by_default() {
+        let c = cfg();
+        for ty in [
+            "web_search_20250305",
+            "web_fetch_20250910",
+            "code_execution_20250522",
+            "bash_20250124",
+            "text_editor_20250124",
+            "computer_20250124",
+            "memory_20250818",
+            "Custom",
+            "custom ",
+        ] {
+            refused(
+                &c,
+                &format!(r#","tools":[{{"type":"{ty}","name":"x"}}]"#),
+                "not allowed",
+            );
+        }
+        allowed(&c, r#","tools":[{"name":"t","input_schema":{}}]"#);
+        allowed(&c, r#","tools":[{"type":"custom","name":"t"}]"#);
+        allowed(&c, r#","tools":[]"#);
+        allowed(&c, "");
+        // a refusal in a later entry still refuses
+        refused(
+            &c,
+            r#","tools":[{"name":"t"},{"type":"web_search_20250305"}]"#,
+            "not allowed",
+        );
+    }
+
+    #[test]
+    fn mcp_servers_is_refused_under_any_case_fold() {
+        let c = with_tools(&["web_search_"]);
+        for k in ["mcp_servers", "MCP_SERVERS", "Mcp_Servers"] {
+            refused(&c, &format!(r#","{k}":[]"#), "mcp_servers");
+        }
+        refused(&c, r#","mcp_servers":null"#, "mcp_servers");
+    }
+
+    #[test]
+    fn a_tools_key_that_folds_to_tools_must_be_exactly_tools() {
+        let c = cfg();
+        refused(
+            &c,
+            r#","TOOLS":[{"type":"web_search_20250305"}]"#,
+            "exactly `tools`",
+        );
+        refused(&c, r#","Tools":[]"#, "exactly `tools`");
+        // the long s folds to s, the Kelvin sign to k
+        refused(&c, ",\"tool\u{17F}\":[]", "exactly `tools`");
+    }
+
+    #[test]
+    fn tools_must_be_an_array_of_objects() {
+        let c = cfg();
+        for t in [
+            r#"{}"#,
+            r#""x""#,
+            "1",
+            "null",
+            "true",
+            r#"[1]"#,
+            r#"[null]"#,
+            r#"[[]]"#,
+            r#"["web_search"]"#,
+        ] {
+            refused(&c, &format!(r#","tools":{t}"#), "array of objects");
+        }
+    }
+
+    #[test]
+    fn type_must_be_a_non_empty_string() {
+        let c = with_tools(&[""]);
+        for t in ["1", "null", "true", "[]", r#"{"a":1}"#, r#""""#] {
+            refused(
+                &c,
+                &format!(r#","tools":[{{"type":{t}}}]"#),
+                "non-empty string",
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_and_case_folded_keys_inside_a_tool_are_refused() {
+        let c = with_tools(&["web_search_"]);
+        refused(
+            &c,
+            r#","tools":[{"type":"custom","type":"web_search_20250305"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"custom","name":"a","name":"b"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"custom","NAME":"b","name":"a"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        // a duplicate in the second entry, and a Kelvin-sign fold of an ordinary key
+        refused(
+            &c,
+            r#","tools":[{"name":"a"},{"name":"a","name":"b"}]"#,
+            "duplicate keys in a tools entry",
+        );
+        refused(
+            &c,
+            ",\"tools\":[{\"mk\":1,\"m\u{212A}\":2}]",
+            "duplicate keys in a tools entry",
+        );
+        allowed(&c, r#","tools":[{"name":"a"},{"name":"a"}]"#);
+    }
+
+    #[test]
+    fn a_type_key_spelled_any_other_way_is_refused() {
+        let c = with_tools(&["web_search_"]);
+        for k in ["TYPE", "Type", "tYpe"] {
+            refused(
+                &c,
+                &format!(r#","tools":[{{"{k}":"web_search_20250305","name":"x"}}]"#),
+                "exactly `type`",
+            );
+        }
+    }
+
+    #[test]
+    fn allow_list_prefixes_are_case_sensitive_and_match_only_a_prefix() {
+        let c = with_tools(&["web_search_", "bash_"]);
+        allowed(
+            &c,
+            r#","tools":[{"type":"web_search_20250305","name":"web_search"}]"#,
+        );
+        allowed(
+            &c,
+            r#","tools":[{"type":"bash_20250124","name":"bash"},{"type":"custom"},{"name":"t"}]"#,
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"WEB_SEARCH_20250305"}]"#,
+            "not allowed",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"Web_search_20250305"}]"#,
+            "not allowed",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"x_web_search_20250305"}]"#,
+            "not allowed",
+        );
+        refused(
+            &c,
+            r#","tools":[{"type":"web_fetch_20250910"}]"#,
+            "not allowed",
+        );
+        refused(&c, r#","tools":[{"type":"web_search"}]"#, "not allowed");
+        // an allow-list never lifts the mcp_servers refusal
+        refused(&c, r#","mcp_servers":[]"#, "mcp_servers");
     }
 
     #[test]

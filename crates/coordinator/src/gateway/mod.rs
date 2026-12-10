@@ -266,6 +266,9 @@ pub struct GatewayConfig {
     pub max_pre_auth: usize,
     /// The route pools and their per-caller caps (C4).
     pub pools: permits::PoolConfig,
+    /// `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (D8): `/v1/messages` tool `type` prefixes the
+    /// gateway lets through (case-sensitive; empty = only user-defined and `custom` tools).
+    pub messages_server_tools: Vec<String>,
 }
 
 /// The switch for guards on service-mode `/mcp` calls (C8).
@@ -279,6 +282,9 @@ fn parse_service_guards(raw: Option<String>) -> anyhow::Result<bool> {
         Some(other) => anyhow::bail!("{SERVICE_GUARDS_ENV} must be `on` or `off`, got {other:?}"),
     }
 }
+
+/// The operator allow-list of `/v1/messages` tool type prefixes (D8), parsed like `parse_models`.
+pub const MESSAGES_SERVER_TOOLS_ENV: &str = "KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS";
 
 /// A comma-separated model list: trimmed, empty entries dropped.
 fn parse_models(raw: Option<String>) -> Vec<String> {
@@ -395,6 +401,7 @@ impl GatewayConfig {
             run_scope: scope::ScopeMode::parse(get("KUBECLAW_GATEWAY_RUN_SCOPE"))?,
             max_pre_auth: permits::bounded(permits::MAX_PRE_AUTH_ENV, &get, permits::DEFAULT_MAX_PRE_AUTH)?,
             pools: permits::PoolConfig::from_lookup(&get)?,
+            messages_server_tools: parse_models(get(MESSAGES_SERVER_TOOLS_ENV)),
         })
     }
 
@@ -1724,6 +1731,27 @@ mod tests {
             c.clone().with_default_model("zzz").allowed_models,
             vec!["a", "b", "c"],
             "explicit list wins"
+        );
+    }
+
+    #[test]
+    fn the_messages_server_tools_allow_list_defaults_empty_overrides_and_trims() {
+        let get = |v: Option<&'static str>| {
+            GatewayConfig::from_lookup(move |k| {
+                (k == "KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS")
+                    .then(|| v.map(String::from))
+                    .flatten()
+            })
+            .unwrap()
+            .messages_server_tools
+        };
+        assert!(get(None).is_empty(), "default: nothing allowed");
+        assert!(get(Some("")).is_empty());
+        assert!(get(Some(" , ,")).is_empty(), "empty entries dropped");
+        assert_eq!(
+            get(Some(" web_search_ , bash_,,Text_")),
+            vec!["web_search_", "bash_", "Text_"],
+            "trimmed, order and case kept"
         );
     }
 

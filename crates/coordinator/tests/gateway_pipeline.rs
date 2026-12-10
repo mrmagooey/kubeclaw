@@ -154,6 +154,7 @@ fn cfg() -> GatewayConfig {
         run_scope: Default::default(),
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -1792,6 +1793,101 @@ async fn duplicate_top_level_keys_are_refused_and_never_reach_the_upstream() {
     let single = r#"{"model":"test-model","max_tokens":1,"messages":[]}"#;
     assert_eq!(send(single).await, 200);
     assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+/// D8: provider server tools, typed tools and `mcp_servers` are refused on `/v1/messages` with a
+/// specific 400 `invalid_request_error`, and the upstream sees nothing. Mutation: drop the
+/// `check_tools` call from `validate`.
+#[tokio::test]
+async fn messages_server_tools_and_mcp_servers_are_refused_and_never_reach_the_upstream() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let head = r#"{"model":"test-model","max_tokens":1,"messages":[]"#;
+    let cases: Vec<(String, &str)> = vec![
+        (format!(r#"{head},"tools":[{{"type":"web_search_20250305","name":"web_search"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"bash_20250124","name":"bash"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"name":"t"}},{{"type":"computer_20250124"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"custom","type":"web_search_20250305"}}]}}"#), "duplicate keys in a tools entry"),
+        (format!(r#"{head},"tools":[{{"TYPE":"web_search_20250305"}}]}}"#), "exactly `type`"),
+        (format!(r#"{head},"tools":[{{"type":5}}]}}"#), "non-empty string"),
+        (format!(r#"{head},"tools":{{}}}}"#), "array of objects"),
+        (format!(r#"{head},"TOOLS":[]}}"#), "exactly `tools`"),
+        (format!(r#"{head},"MCP_SERVERS":[]}}"#), "mcp_servers"),
+        (format!(r#"{head},"mcp_servers":[{{"type":"url","url":"https://x","name":"x"}}]}}"#), "mcp_servers"),
+    ];
+    for (raw, needle) in &cases {
+        let (st, v) = post_raw(&gw, "/v1/messages", &tok, raw).await;
+        assert_eq!((st, v["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{raw}: {v}");
+        assert!(msg(&v).contains(needle), "{raw}: {v}");
+    }
+    assert!(
+        gw.upstream.received_requests().await.unwrap().is_empty(),
+        "refused before any upstream call"
+    );
+    // positive controls: a user-defined tool and `custom` pass
+    let ok = format!(r#"{head},"tools":[{{"name":"t"}},{{"type":"custom","name":"c"}}]}}"#);
+    assert_eq!(post_raw(&gw, "/v1/messages", &tok, &ok).await.0, 200);
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+/// D8: an operator-allowed prefix lets the typed tool through, and the body goes out byte for byte
+/// (odd spacing and key order kept). The prefix is case-sensitive and `mcp_servers` stays refused.
+#[tokio::test]
+async fn an_allow_listed_tool_type_prefix_passes_byte_identical() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["web_search_".into()],
+            ..cfg()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw = "{ \"tools\" : [ {\"max_uses\":2,   \"name\":\"web_search\",\"type\":\"web_search_20250305\"} ],\"model\":\"test-model\",\"max_tokens\":1,\"messages\":[] }";
+    assert_eq!(post_raw(&gw, "/v1/messages", &tok, raw).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, raw.as_bytes(), "never rewritten");
+    for refused in [
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"tools":[{"type":"WEB_SEARCH_20250305"}]}"#,
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"tools":[{"type":"bash_20250124"}]}"#,
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"mcp_servers":[]}"#,
+    ] {
+        assert_eq!(post_raw(&gw, "/v1/messages", &tok, refused).await.0, 400, "{refused}");
+    }
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1, "refusals never forwarded");
+}
+
+/// D8 leaves `/v1/chat/completions` alone: its `function` tools are forwarded byte for byte whatever
+/// the `/v1/messages` allow-list says (that list is for the Anthropic route only).
+#[tokio::test]
+async fn chat_function_tools_stay_forwarded_unchanged_regardless_of_the_messages_allow_list() {
+    for allow in [vec![], vec!["web_search_".to_string()]] {
+        let gw = start(
+            GatewayConfig {
+                messages_server_tools: allow,
+                ..cfg_chat()
+            },
+            None,
+        )
+        .await;
+        let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+        Mock::given(matchers::method("POST"))
+            .and(matchers::path("/chat/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+            .mount(&gw.upstream)
+            .await;
+        let raw = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[ {\"type\":\"function\",\"function\":{\"name\":\"f\"}} ]}";
+        assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, raw).await.0, 200);
+        let reqs = gw.upstream.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].body, raw.as_bytes());
+    }
 }
 
 /// An upstream 3xx is returned as-is and never followed.

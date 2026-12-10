@@ -117,6 +117,163 @@ impl<'de, const CHECK_PARAMS: bool> serde::Deserialize<'de> for UniqueTopLevelKe
     }
 }
 
+/// What the `/v1/messages` key scan found wrong (first violation wins). Each is a fixed 400 text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessagesKeyViolation {
+    /// A top-level key that folds to `mcp_servers` (any spelling).
+    McpServers,
+    /// A top-level key that folds to `tools` but is not exactly `tools`.
+    ToolsKeySpelling,
+    /// A repeated or case-fold-equal key inside one `tools[]` object.
+    ToolKeyDuplicate,
+    /// A key inside a `tools[]` object that folds to `type` but is not exactly `type`.
+    ToolTypeKeySpelling,
+}
+
+type Found = Option<MessagesKeyViolation>;
+
+/// One `tools[]` entry: its keys are checked for repeats under `fold_key` and for a `type`
+/// spelled any other way. Anything but an object yields nothing (shape is checked on the `Value`).
+struct ToolEntryKeys(Found);
+
+impl<'de> Deserialize<'de> for ToolEntryKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolEntryKeys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<ToolEntryKeys, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                let mut found: Found = None;
+                while let Some(k) = m.next_key::<String>()? {
+                    let folded = fold_key(&k);
+                    if !seen.insert(folded.clone()) {
+                        found = found.or(Some(MessagesKeyViolation::ToolKeyDuplicate));
+                    } else if folded == "type" && k != "type" {
+                        found = found.or(Some(MessagesKeyViolation::ToolTypeKeySpelling));
+                    }
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(ToolEntryKeys(found))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<ToolEntryKeys, A::Error> {
+                while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+            fn visit_unit<E>(self) -> Result<ToolEntryKeys, E> {
+                Ok(ToolEntryKeys(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The value of a top-level `tools` key: when it is an array, every entry is scanned.
+struct ToolsKeys(Found);
+
+impl<'de> Deserialize<'de> for ToolsKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolsKeys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<ToolsKeys, A::Error> {
+                let mut found: Found = None;
+                while let Some(ToolEntryKeys(f)) = s.next_element::<ToolEntryKeys>()? {
+                    found = found.or(f);
+                }
+                Ok(ToolsKeys(found))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<ToolsKeys, A::Error> {
+                drain_map(a)?;
+                Ok(ToolsKeys(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+            fn visit_unit<E>(self) -> Result<ToolsKeys, E> {
+                Ok(ToolsKeys(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// The top-level object of a `/v1/messages` body, scanned for the D8 key rules.
+struct MessagesKeys(Found);
+
+impl<'de> Deserialize<'de> for MessagesKeys {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = MessagesKeys;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<MessagesKeys, A::Error> {
+                let mut found: Found = None;
+                while let Some(k) = m.next_key::<String>()? {
+                    match fold_key(&k).as_str() {
+                        "mcp_servers" => {
+                            found = found.or(Some(MessagesKeyViolation::McpServers));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "tools" if k != "tools" => {
+                            found = found.or(Some(MessagesKeyViolation::ToolsKeySpelling));
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        "tools" => found = found.or(m.next_value::<ToolsKeys>()?.0),
+                        _ => {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MessagesKeys(found))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// D8 key rules for `/v1/messages`: the first violation in the body, or `None`. Run after
+/// `has_duplicate_top_level_key`, so a top-level key appears once under the fold.
+pub(crate) fn messages_key_violation(body: &[u8]) -> Option<MessagesKeyViolation> {
+    serde_json::from_slice::<MessagesKeys>(body)
+        .ok()
+        .and_then(|k| k.0)
+}
+
 pub(crate) fn has_duplicate_top_level_key(body: &[u8]) -> bool {
     serde_json::from_slice::<UniqueTopLevelKeys<false>>(body).is_err()
 }
