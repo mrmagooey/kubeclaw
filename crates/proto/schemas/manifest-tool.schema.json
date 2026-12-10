@@ -116,7 +116,7 @@
         "embeddings": { "type": "boolean" },
         "chat": { "type": "boolean" },
         "attachments": { "type": "boolean" },
-        "capabilities": { "type": "array", "uniqueItems": true,
+        "capabilities": { "type": "array", "uniqueItems": true, "maxItems": 32,
                           "items": { "type": "string", "pattern": "^[a-z0-9_]+$" } }
       }
     }

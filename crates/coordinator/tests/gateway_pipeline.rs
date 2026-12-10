@@ -154,6 +154,8 @@ fn cfg() -> GatewayConfig {
         run_scope: Default::default(),
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
+        max_service_calls_per_minute: 3000,
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -184,6 +186,17 @@ async fn start_full(
     max_in_flight: Option<usize>,
     body_timeout: Option<Duration>,
     upstream_url: Option<String>,
+) -> Gw {
+    start_full_poll(config, max_in_flight, body_timeout, upstream_url, None).await
+}
+
+/// `start_full` with the task-liveness poll interval overridden (production 5 s).
+async fn start_full_poll(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+    upstream_url: Option<String>,
+    task_poll: Option<Duration>,
 ) -> Gw {
     install_log_capture();
     let upstream = MockServer::start().await;
@@ -230,6 +243,9 @@ async fn start_full(
     }
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
+    }
+    if let Some(d) = task_poll {
+        state = state.with_task_poll_interval(d);
     }
     let agents = common::wire_launcher(
         &state,
@@ -629,6 +645,10 @@ async fn depth_boundary_max_ok_plus_one_refused_and_audited() {
             assert!(msg(&v).starts_with("depth_exceeded"));
         }
     }
+    // D9: a second refusal on the same key is still a 403 and writes no second row.
+    let mut c = service_claims(user, "capability:rag", 0);
+    c.depth = 4;
+    assert_eq!(post_tok(&gw, &mint(&gw.ring, &c), &body()).await.0, 403);
     let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%' AND via = 'capability:rag'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(
@@ -1225,15 +1245,20 @@ async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
-    let mut deep = service_claims(svc, "capability:rag", 0);
+    let control = insert_user(&gw.pool, "svc:control", "service").await;
+    grant(&gw.pool, "user", &control.to_string(), "llm:messages").await;
+    let mut deep = service_claims(control, "capability:rag", 0);
     deep.depth = 4; // > max_depth 3: a step-4 refusal, which writes via write_gateway_refusal
-    let tok = mint(&gw.ring, &deep);
-    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    let (s, v) = post_tok(&gw, &mint(&gw.ring, &deep), &body()).await;
     assert_eq!(
         (s, msg(&v).starts_with("depth_exceeded")),
         (403, true),
         "positive control: {v}"
     );
+    // D9: the refusal under test is the first on its own key (another principal), so it is not suppressed.
+    let mut deep = service_claims(svc, "capability:rag", 0);
+    deep.depth = 4;
+    let tok = mint(&gw.ring, &deep);
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
         .execute(&gw.pool)
         .await
@@ -1780,6 +1805,165 @@ async fn duplicate_top_level_keys_are_refused_and_never_reach_the_upstream() {
     assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
 }
 
+/// D8: provider server tools, typed tools and `mcp_servers` are refused on `/v1/messages` with a
+/// specific 400 `invalid_request_error`, and the upstream sees nothing. Mutation: drop the
+/// `check_tools` call from `validate`.
+#[tokio::test]
+async fn messages_server_tools_and_mcp_servers_are_refused_and_never_reach_the_upstream() {
+    let gw = start(cfg(), None).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let head = r#"{"model":"test-model","max_tokens":1,"messages":[]"#;
+    let cases: Vec<(String, &str)> = vec![
+        (format!(r#"{head},"tools":[{{"type":"web_search_20250305","name":"web_search"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"bash_20250124","name":"bash"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"name":"t"}},{{"type":"computer_20250124"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"custom","type":"web_search_20250305"}}]}}"#), "duplicate keys in a tools entry"),
+        (format!(r#"{head},"tools":[{{"TYPE":"web_search_20250305"}}]}}"#), "exactly `type`"),
+        (format!(r#"{head},"tools":[{{"type":5}}]}}"#), "non-empty string"),
+        (format!(r#"{head},"tools":{{}}}}"#), "array of objects"),
+        (format!(r#"{head},"TOOLS":[]}}"#), "exactly `tools`"),
+        (format!(r#"{head},"MCP_SERVERS":[]}}"#), "mcp_servers"),
+        (format!(r#"{head},"mcp_servers":[{{"type":"url","url":"https://x","name":"x"}}]}}"#), "mcp_servers"),
+    ];
+    for (raw, needle) in &cases {
+        let (st, v) = post_raw(&gw, "/v1/messages", &tok, raw).await;
+        assert_eq!((st, v["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{raw}: {v}");
+        assert!(msg(&v).contains(needle), "{raw}: {v}");
+    }
+    assert!(
+        gw.upstream.received_requests().await.unwrap().is_empty(),
+        "refused before any upstream call"
+    );
+    // positive controls: a user-defined tool and `custom` pass
+    let ok = format!(r#"{head},"tools":[{{"name":"t"}},{{"type":"custom","name":"c"}}]}}"#);
+    assert_eq!(post_raw(&gw, "/v1/messages", &tok, &ok).await.0, 200);
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1);
+}
+
+/// D8: an operator-allowed prefix lets the typed tool through, and the body goes out byte for byte
+/// (odd spacing and key order kept). The prefix is case-sensitive and `mcp_servers` stays refused.
+#[tokio::test]
+async fn an_allow_listed_tool_type_prefix_passes_byte_identical() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["web_search_".into()],
+            ..cfg()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/anthropic/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw = "{ \"tools\" : [ {\"max_uses\":2,   \"name\":\"web_search\",\"type\":\"web_search_20250305\"} ],\"model\":\"test-model\",\"max_tokens\":1,\"messages\":[] }";
+    assert_eq!(post_raw(&gw, "/v1/messages", &tok, raw).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, raw.as_bytes(), "never rewritten");
+    for refused in [
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"tools":[{"type":"WEB_SEARCH_20250305"}]}"#,
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"tools":[{"type":"bash_20250124"}]}"#,
+        r#"{"model":"test-model","max_tokens":1,"messages":[],"mcp_servers":[]}"#,
+    ] {
+        assert_eq!(post_raw(&gw, "/v1/messages", &tok, refused).await.0, 400, "{refused}");
+    }
+    assert_eq!(gw.upstream.received_requests().await.unwrap().len(), 1, "refusals never forwarded");
+}
+
+/// D8 on chat: only `function` tools (and operator-allowed prefixes) pass, every refusal is a
+/// 400 `invalid_request_error`, and the upstream sees nothing. Mutation: drop `check_tool_policy`
+/// from the chat `validate`.
+#[tokio::test]
+async fn chat_non_function_tools_and_web_search_options_are_refused_and_never_reach_the_upstream() {
+    let gw = start(cfg_chat(), None).await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    let head = r#"{"model":"test-chat","max_tokens":10,"messages":[{}]"#;
+    let cases: Vec<(String, &str)> = vec![
+        (format!(r#"{head},"tools":[{{"type":"web_search_preview"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"type":"function"}},{{"type":"mcp"}}]}}"#), "not allowed"),
+        (format!(r#"{head},"tools":[{{"function":{{"name":"f"}}}}]}}"#), "non-empty string"),
+        (format!(r#"{head},"tools":[{{"type":"function","type":"mcp"}}]}}"#), "duplicate keys in a tools entry"),
+        (format!(r#"{head},"tools":[{{"TYPE":"function"}}]}}"#), "exactly `type`"),
+        (format!(r#"{head},"tools":"x"}}"#), "array of objects"),
+        (format!(r#"{head},"Tools":[]}}"#), "exactly `tools`"),
+        (format!(r#"{head},"web_search_options":{{}}}}"#), "web_search_options"),
+        (format!(r#"{head},"WEB_SEARCH_OPTIONS":{{}}}}"#), "web_search_options"),
+    ];
+    for (raw, needle) in &cases {
+        let (st, v) = post_raw(&gw, "/v1/chat/completions", &tok, raw).await;
+        assert_eq!((st, v["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{raw}: {v}");
+        assert!(msg(&v).contains(needle), "{raw}: {v}");
+    }
+    assert_eq!(upstream_count(&gw).await, 0, "refused before any upstream call");
+    // positive control: function tools pass and go out byte for byte
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/chat/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let ok = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[ {\"type\":\"function\",\"function\":{\"name\":\"f\"}} ]}";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, ok).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, ok.as_bytes());
+}
+
+/// D8 on chat: the same knob allows a prefix (and `web_search` allows `web_search_options`); the
+/// body is forwarded byte for byte.
+#[tokio::test]
+async fn chat_allow_listed_prefixes_pass_byte_identical() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["mcp".into(), "web_search".into()],
+            ..cfg_chat()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/chat/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("{}", "application/json"))
+        .mount(&gw.upstream)
+        .await;
+    let raw = "{ \"web_search_options\" : {\"x\":1},\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[{\"type\":\"mcp\"},{\"type\":\"function\"}] }";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, raw).await.0, 200);
+    let reqs = gw.upstream.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, raw.as_bytes(), "never rewritten");
+    let bad = "{\"model\":\"test-chat\",\"max_tokens\":10,\"messages\":[{}],\"tools\":[{\"type\":\"MCP\"}]}";
+    assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, bad).await.0, 400);
+    assert_eq!(upstream_count(&gw).await, 1);
+}
+
+/// D8 on chat, `web_search` allow-listed: a `web_search_options` key placed BEFORE another violation
+/// never masks it (key order must not matter). Mutation: let `WebSearchOptions` occupy the slot.
+#[tokio::test]
+async fn chat_web_search_options_first_never_masks_a_later_violation() {
+    let gw = start(
+        GatewayConfig {
+            messages_server_tools: vec!["web_search".into(), "mcp".into()],
+            ..cfg_chat()
+        },
+        None,
+    )
+    .await;
+    let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
+    let head = r#"{"web_search_options":{},"model":"test-chat","max_tokens":10,"messages":[{}]"#;
+    for tail in [
+        r#","TOOLS":[{"type":"bash_20250124"}]}"#,
+        r#","tools":[{"type":"mcp","type":"function"}]}"#,
+        r#","tools":[{"type":"bash_20250124"}]}"#,
+    ] {
+        let raw = format!("{head}{tail}");
+        assert_eq!(post_raw(&gw, "/v1/chat/completions", &tok, &raw).await.0, 400, "{raw}");
+    }
+    assert_eq!(upstream_count(&gw).await, 0, "the upstream never sees a refused request");
+}
+
 /// An upstream 3xx is returned as-is and never followed.
 #[tokio::test]
 async fn an_upstream_redirect_is_returned_unchanged_and_not_followed() {
@@ -1838,6 +2022,9 @@ struct Recorder {
     hang: bool,
     /// Delay of every list_tools answer.
     list_delay: Duration,
+    /// The listings in flight now, and the most that ever ran at once.
+    list_active: std::sync::atomic::AtomicUsize,
+    list_max_active: std::sync::atomic::AtomicUsize,
     /// (endpoint, identity token) of every list_tools call.
     list_identities: std::sync::Mutex<Vec<(String, String)>>,
     /// Every endpoint without its own `tools` entry lists `GENERIC_TOOLS` (a call's tool is resolved against the listing, N1 step 9).
@@ -1905,7 +2092,10 @@ impl CapabilityClient for Recorder {
         if self.hang {
             std::future::pending::<()>().await;
         }
+        let now = self.list_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.list_max_active.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(self.list_delay).await;
+        self.list_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match self.tools.get(endpoint) {
             Some(tools) => Ok(tools.clone()),
             None if self.generic => Ok(GENERIC_TOOLS.iter().map(|t| Self::tool(t)).collect()),
@@ -2778,8 +2968,8 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
             "capability:summarise"
         )
         .await,
-        4,
-        "each hook refusal is audited: the slash name and the three dotted ones"
+        1,
+        "D9: the four hook refusals share one key (capability:echo), so one row"
     );
 }
 
@@ -3204,6 +3394,15 @@ async fn a_registered_but_undeclared_target_is_not_declared_and_audited_while_un
         )
         .await,
         1
+    );
+    // D9: a repeat of the same refusal is suppressed (still 403), the other resource above kept its own row.
+    let (s, v) = call(&gw, &tok, "secret__y").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "capability:secret", "deny", "capability:summarise").await,
+        1,
+        "the repeat on the same key writes no second row"
     );
     let (s, _) = call(&gw, &tok, "nobody__x").await;
     assert_eq!(s, 400, "unregistered prefix stays a plain 400");
@@ -6382,7 +6581,7 @@ async fn a_task_token_is_task_ended_the_moment_the_task_ends_whatever_its_exp() 
     // The refusals are audited as deny rows carrying the capability.
     let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason = 'task_ended' AND via = 'capability:rag'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert_eq!(denied, 4);
+    assert_eq!(denied, 1, "D9: the four refusals share one key (code, via, principal, resource), so one row");
 }
 
 /// Spec §14.2: the task token is admitted to EVERY gateway operation while the task runs and refused after.
@@ -6742,7 +6941,7 @@ async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row
     assert_eq!(rec.calls().len(), 0, "nothing dialled");
     assert!(rec.list_identities.lock().unwrap().is_empty(), "nothing listed either");
     assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
-    assert_eq!(deny_rows(&gw.pool, user, "tool_not_allowed").await, 2, "one deny row per refusal");
+    assert_eq!(deny_rows(&gw.pool, user, "tool_not_allowed").await, 1, "D9: both refusals share one key (same code, via, principal, resource), so one row");
     let (s, v) = call(&gw, &tok, "mail__list").await;
     assert_eq!(s, 200, "positive control: the allowed tool is called: {v}");
     assert!(quota_tokens(&gw.pool, user).await < before);
@@ -6783,6 +6982,84 @@ async fn a_pinned_tool_lists_fresh_every_call_and_an_unpinned_tool_reads_the_cac
     let (s, v) = call(&gw, &tok, "mail__send").await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the pinned tool bypasses the cache");
+}
+
+/// C10 D4: a pinned tool re-lists on every call, so a caller whose charge would be refused must not reach the listing dial.
+fn pin_of(tool: &str) -> String {
+    kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool(tool))
+}
+
+#[tokio::test]
+async fn a_spent_turn_budget_with_a_pinned_tool_is_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    // positive control: the one unit is spent by an unpinned call (listed once, from the cache afterwards)
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "{v}");
+    let (listed, dialled) = (rec.list_identities.lock().unwrap().len(), rec.calls().len());
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("nested_budget_exceeded"), "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), listed, "the pinned tool was not re-listed");
+    assert_eq!(rec.calls().len(), dialled, "and not dialled");
+}
+
+#[tokio::test]
+async fn a_spent_task_budget_with_a_pinned_tool_is_task_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 1;
+    let (gw, rec) = start_mcp(c, Recorder::default().with_tools(&ep("echo"), &["send"])).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'echo'")
+        .bind(json!({"pins": {"send": pin_of("send")}}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let spent = new_task(&gw, user, "t-spent").await;
+    kubeclaw_store::task::consume_task_budget(&gw.pool, spent, 1).await.unwrap();
+    let (s, v) = call(&gw, &task_token(&gw, user, spent), "echo__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    // positive control: a fresh task passes the pre-check and lists
+    let fresh = new_task(&gw, user, "t-fresh").await;
+    let (s, v) = call(&gw, &task_token(&gw, user, fresh), "echo__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_quota_at_its_limit_with_a_pinned_tool_is_quota_exceeded_with_no_listing_dial() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert_eq!(msg_code(&v), "quota_exceeded", "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    assert_eq!(quota_tokens(&gw.pool, user).await, 0.0, "the pre-check consumed nothing");
+    // positive control: with a token left the same call lists and dials
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -7052,8 +7329,14 @@ async fn until_dialled(rec: &Recorder, n: usize) {
 }
 
 async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'cancelled' AND verdict = 'deny'")
+    reason_rows(pool, principal, "cancelled").await
+}
+
+/// The `deny` audit rows of `principal` with `reason`.
+async fn reason_rows(pool: &PgPool, principal: Uuid, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = $2 AND verdict = 'deny'")
         .bind(principal)
+        .bind(reason)
         .fetch_one(pool)
         .await
         .unwrap()
@@ -7153,6 +7436,196 @@ async fn service_mode_call_is_not_watched() {
     assert_eq!(v["result"]["content"][0]["text"], "called");
     assert_eq!(rec.calls().len(), 1);
     assert_eq!(cancelled_rows(&gw.pool, svc).await, 0);
+}
+
+// ---------- C10 D7: `notifications/cancelled` ends the caller's own in-flight call ----------
+
+const CLIENT_CANCELLED_TEXT: &str = "the caller cancelled the call";
+
+/// A `tools/call` with a chosen JSON-RPC id.
+async fn call_with_id(gw: &Gw, token: &str, id: Value, name: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": {"q": 1}}}))
+        .send()
+        .await
+        .unwrap();
+    let s = resp.status().as_u16();
+    (s, resp.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+/// A `notifications/cancelled` (no id) with `params`; answers the status.
+async fn cancel_with(gw: &Gw, token: &str, params: Value) -> u16 {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}))
+        .send()
+        .await
+        .unwrap();
+    resp.status().as_u16()
+}
+
+fn cancel_text(v: &Value) -> Value {
+    v["result"]["content"][0]["text"].clone()
+}
+
+#[tokio::test]
+async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_cancelled"}"#;
+    let m0 = metric_value(series);
+    let cancelled0 = metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#);
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        cancel_with(&gw, &tok, json!({"requestId": 41, "reason": "user gave up"})).await
+    };
+    let (status, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(41), "rag__lookup"));
+    assert_eq!(status, 202, "the notification is always answered 202");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["result"]["isError"].clone(), cancel_text(&v)), (json!(true), json!(CLIENT_CANCELLED_TEXT)), "{v}");
+    assert_eq!(v["id"], 41);
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (it receives notifications/cancelled)");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1, "audited `client_cancelled`");
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 0, "not under the turn-end code `cancelled`");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as client_cancelled");
+    assert_eq!(metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#), cancelled0, "the turn-end series did not move");
+}
+
+#[tokio::test]
+async fn a_cancel_from_another_sub_via_depth_turn_or_id_type_has_no_effect() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    // a second live turn, so a token for it is admitted and its cancel is judged by the registry key alone
+    let _live2 = gw.live.register("t2", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let other = insert_user(&gw.pool, "mallory", "human").await;
+    let other_sub = mint(&gw.ring, &turn_claims(other, "capability:summarise", "t1", "chan"));
+    let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'ursula'"#).fetch_one(&gw.pool).await.unwrap();
+    let other_via = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let mut deeper = turn_claims(user, "capability:summarise", "t1", "chan");
+    deeper.depth = 2;
+    let other_depth = mint(&gw.ring, &deeper);
+    // same sub, via and depth, but another turn: the scope differs, so the cancel finds nothing
+    let other_turn = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t2", "chan"));
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        for t in [&other_sub, &other_via, &other_depth, &other_turn] {
+            assert_eq!(cancel_with(&gw, t, json!({"requestId": 41})).await, 202);
+        }
+        // the right caller with the wrong id type, an unknown id, and malformed params
+        for p in [json!({"requestId": "41"}), json!({"requestId": 42}), json!({"requestId": null}), json!({"requestId": [41]}), json!({}), json!(null)] {
+            assert_eq!(cancel_with(&gw, &tok, p).await, 202);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "none of those cancelled the call");
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(41), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CANCELLED_TEXT), "only the turn's end ended it: {v}");
+}
+
+#[tokio::test]
+async fn a_duplicate_live_id_runs_uncancellable_and_never_displaces_the_first() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        // the second call reuses the live id: it is dialled but unregistered
+        let second = call_with_id(&gw, &tok, json!(5), "rag__lookup");
+        let second_driver = async {
+            until_dialled(&rec, 2).await;
+            assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 5})).await, 202);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(live);
+        };
+        tokio::join!(second, second_driver).0
+    };
+    let (second, first) = tokio::join!(driver, call_with_id(&gw, &tok, json!(5), "rag__lookup"));
+    assert_eq!(cancel_text(&first.1), json!(CLIENT_CANCELLED_TEXT), "the first entry is the one the cancel ends: {}", first.1);
+    assert_eq!(cancel_text(&second.1), json!(CANCELLED_TEXT), "the second ran uncancellable, so only the turn end stopped it: {}", second.1);
+}
+
+/// A call that ended in an error leaves nothing behind: a cancel for it is a no-op and a later call reusing the id is cancellable.
+#[tokio::test]
+async fn a_call_reusing_the_id_of_an_errored_call_is_cancellable() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call_with_id(&gw, &tok, json!(8), "rag__no_such_tool").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(true)), "the first call errored: {v}");
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202, "a cancel after the errored call");
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(8), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "the second call under the id was cancellable: {v}");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1);
+}
+
+/// D7, pre-charge check: a call cancelled while its (slow) listing runs spends no quota unit and no nested budget.
+#[tokio::test]
+async fn a_call_cancelled_during_its_listing_spends_no_quota_and_no_nested_budget() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder { generic: true, list_delay: Duration::from_millis(1500), ..Recorder::default() };
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 1, 1, 0)").bind(user).execute(&gw.pool).await.unwrap();
+    let tokens = || async {
+        sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap()
+    };
+    let listing_started = || async {
+        for _ in 0..500 {
+            if !rec.list_identities.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the callee was never listed");
+    };
+    let driver = async {
+        listing_started().await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 61})).await, 202);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(61), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "{v}");
+    assert_eq!(rec.calls().len(), 0, "never dialled");
+    assert_eq!(tokens().await, 1.0, "the quota unit was not spent");
+    // the nested budget is 1: had the cancelled call been charged, this second call would be refused `nested_budget_exceeded`
+    let (s, v) = call_with_id(&gw, &tok, json!(62), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "the budget was not spent: {v}");
+    assert_eq!(tokens().await, 0.0, "the second call is the one that was charged");
+}
+
+#[tokio::test]
+async fn a_cancel_before_registration_or_after_completion_is_a_no_op() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 9})).await, 202, "before the call exists");
+    let (s, v) = call_with_id(&gw, &tok, json!(9), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "a cancel that came first does not poison the id: {v}");
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 9})).await, 202, "after it finished");
+    let (s, v) = call_with_id(&gw, &tok, json!(9), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "{v}");
+    assert_eq!(rec.calls().len(), 2);
 }
 
 // ---- C3: run and API-key scope on nested /mcp calls (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 5) ----
@@ -7469,7 +7942,7 @@ fn secret_result() -> CallResult {
     CallResult {
         content: json!([{"type": "text", "text": "a SECRET b"}]),
         is_error: false,
-        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "SECRET": "key stays"})),
+        structured_content: Some(json!({"top": "SECRET x", "list": ["y SECRET", {"deep": "SECRET", "n": 1, "ok": true}], "key": "stays"})),
     }
 }
 
@@ -7497,7 +7970,7 @@ async fn nested_redaction_applies_to_content_and_structured_leaves() {
     assert_eq!(v["result"]["content"], json!([{"type": "text", "text": "a [redacted] b"}]), "{v}");
     assert_eq!(
         v["result"]["structuredContent"],
-        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "SECRET": "key stays"}),
+        json!({"top": "[redacted] x", "list": ["y [redacted]", {"deep": "[redacted]", "n": 1, "ok": true}], "key": "stays"}),
         "leaves are redacted, the JSON shape and the keys are kept"
     );
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
@@ -7615,11 +8088,107 @@ async fn nested_result_at_the_leaf_cap_is_scanned() {
     let at = CallResult {
         content: json!([{"type": "text", "text": "clean"}]),
         is_error: false,
-        structured_content: Some(json!({"l": vec!["x"; 4096]})),
+        structured_content: Some(json!({"l": vec!["x"; 4095]})),
     };
     let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], at, Some(Duration::from_secs(10))).await;
     let (_, v) = call(&gw, &tok, "znest__echo").await;
     assert_eq!(v["result"]["isError"], json!(false), "{v}");
+}
+
+fn clean_with(v: Value) -> CallResult {
+    CallResult { content: json!([{"type": "text", "text": "clean"}]), is_error: false, structured_content: Some(v) }
+}
+
+/// One nested call under a redact rule on `znest__echo` returning `sc` as `structuredContent`; the call's `result`.
+async fn nested_structured(sc: Value, rule_value: Option<&str>, budget: Option<Duration>) -> Value {
+    let mut rule = nested_rule("r", "redact", true);
+    if let Some(m) = rule_value {
+        rule.matcher.value = m.into();
+    }
+    let (gw, tok) = nested_world_with(vec![rule], clean_with(sc), budget).await;
+    call(&gw, &tok, "znest__echo").await.1["result"].take()
+}
+
+fn withheld() -> Value {
+    serde_json::from_str(WITHHELD_RESULT).unwrap()
+}
+
+fn keys(n: usize) -> Value {
+    Value::Object((0..n).map(|i| (format!("k{i}"), Value::Null)).collect())
+}
+
+/// D10: a secret in an object key at the top level withholds the whole result, even under a redact rule.
+#[tokio::test]
+async fn a_secret_in_a_top_level_nested_key_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"SECRET": "v"}), None, None).await, withheld());
+}
+
+/// D10: a secret in a deeply nested key withholds too.
+#[tokio::test]
+async fn a_secret_in_a_deep_nested_key_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"a": [{"b": {"x SECRET y": 1}}]}), None, None).await, withheld());
+}
+
+/// D10: a number whose decimal form matches withholds.
+#[tokio::test]
+async fn a_secret_number_withholds_the_result() {
+    assert_eq!(nested_structured(json!({"a": [1, {"n": 31337}]}), Some("31337"), None).await, withheld());
+}
+
+/// D10: other numbers, booleans and null do not withhold and are returned untouched.
+#[tokio::test]
+async fn other_numbers_booleans_and_null_pass_untouched() {
+    let sc = json!({"a": [1, {"n": 31338, "t": true, "z": null}]});
+    let r = nested_structured(sc.clone(), Some("31337"), None).await;
+    assert_eq!(r["isError"], json!(false), "{r}");
+    assert_eq!(r["structuredContent"], sc, "{r}");
+}
+
+/// D10: string redaction is unchanged and a clean key or number does not disturb it.
+#[tokio::test]
+async fn string_redaction_is_unchanged_by_the_key_and_number_pass() {
+    let r = nested_structured(json!({"k": ["a SECRET", 5]}), None, None).await;
+    assert_eq!(r["structuredContent"], json!({"k": ["a [redacted]", 5]}), "{r}");
+}
+
+/// D10: keys count toward the 4096 cap: 4096 keys are scanned.
+#[tokio::test]
+async fn keys_at_the_nested_cap_are_scanned() {
+    let r = nested_structured(keys(4096), None, Some(Duration::from_secs(60))).await;
+    assert_eq!(r["isError"], json!(false), "{}", r["content"]);
+}
+
+/// D10: 4097 keys are withheld.
+#[tokio::test]
+async fn keys_over_the_nested_cap_are_withheld() {
+    assert_eq!(nested_structured(keys(4097), None, None).await, withheld());
+}
+
+/// D10: strings, keys and numbers together count toward the cap: 4004 are scanned.
+#[tokio::test]
+async fn strings_keys_and_numbers_under_the_shared_cap_are_scanned() {
+    let sc = json!({"s": vec!["x"; 2000], "n": vec![1; 2000], "k": 1});
+    let r = nested_structured(sc, None, Some(Duration::from_secs(60))).await;
+    assert_eq!(r["isError"], json!(false), "{}", r["content"]);
+}
+
+/// D10: 4097 strings, keys and numbers together are withheld.
+#[tokio::test]
+async fn strings_keys_and_numbers_over_the_shared_cap_are_withheld() {
+    let sc = json!({"s": vec!["x"; 2000], "n": vec![1; 2093], "k": 1});
+    assert_eq!(nested_structured(sc, None, None).await, withheld());
+}
+
+/// D10: the scan budget is shared with the key and number pass: slow scans over many keys end after about one budget.
+#[tokio::test]
+async fn the_key_and_number_pass_shares_the_scan_budget() {
+    let sc = Value::Object((0..20).map(|i| (format!("k{i}"), json!(i))).collect());
+    let (gw, tok) = nested_world_with(vec![nested_rule("r", "redact", true)], clean_with(sc), Some(Duration::from_millis(300))).await;
+    gw.rules.set_test_scan_delay(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let (_, v) = call(&gw, &tok, "znest__echo").await;
+    assert_eq!(v["result"], serde_json::from_str::<Value>(WITHHELD_RESULT).unwrap(), "{v}");
+    assert!(started.elapsed() < Duration::from_millis(1500), "one budget, not 40 scans");
 }
 
 #[tokio::test]
@@ -7651,4 +8220,735 @@ async fn a_flagged_rule_for_another_tool_leaves_a_big_result_untouched() {
     assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
     assert_eq!(rows, 0);
+}
+
+// ---------- C10 D2/D3/D6: tools/list is cached, bounded and claim-free ----------
+
+/// `n` callees `name00..`, each registered, granted and listing the one tool `t`, declared by the caller `summarise`.
+async fn many_callees(gw: &Gw, n: usize) -> (Uuid, String, Vec<String>) {
+    let names: Vec<String> = (1..=n).map(|i| format!("cc{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let registered: Vec<(&str, Value)> = refs.iter().map(|n| (*n, json!({}))).collect();
+    let (svc, tok) = mcp_world(gw, &refs, &registered, &refs).await;
+    (svc, tok, names)
+}
+fn many_recorder(n: usize) -> Recorder {
+    (1..=n).fold(Recorder::default(), |r, i| r.with_tools(&ep(&format!("cc{i:02}")), &["t"]))
+}
+
+#[tokio::test]
+async fn tools_list_within_the_ttl_does_not_dial_a_second_time() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(3)).await;
+    let (_svc, tok, _) = many_callees(&gw, 3).await;
+    let (s, first) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{first}");
+    assert_eq!(first["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the first list dials each callee once");
+    let (_, second) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(second["result"]["tools"], first["result"]["tools"], "the same answer");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the second list is served from the cache: no dial");
+    // the listing tools/call validates against is the same cache entry
+    let (s, v) = call(&gw, &tok, "cc01__t").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "tools/call reads the listing tools/list took");
+}
+
+#[tokio::test]
+async fn tools_list_runs_at_most_eight_dials_at_once() {
+    let rec = Recorder { list_delay: Duration::from_millis(150), ..many_recorder(20) };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok, _) = many_callees(&gw, 20).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        rec.list_max_active.load(std::sync::atomic::Ordering::SeqCst),
+        8,
+        "20 callees list 8 at a time (and 8 do run at once: the bound is reached)"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_manifest_over_the_cap_lists_32_and_refuses_the_33rd_call_not_declared() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(33)).await;
+    let (_svc, tok, _) = many_callees(&gw, 33).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 32, "{names:?}");
+    assert!(names.contains(&"cc32__t") && !names.contains(&"cc33__t"), "the first 32 in sorted order: {names:?}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 32, "the 33rd callee is never dialled");
+    let (s, v) = call(&gw, &tok, "cc33__t").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "not_declared"), "{v}");
+    let (s, v) = call(&gw, &tok, "cc32__t").await;
+    assert_eq!(s, 200, "control: the 32nd is callable: {v}");
+}
+
+#[tokio::test]
+async fn the_listing_identity_carries_no_channel_or_conversation_while_the_call_identity_does() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{v}");
+    let listed = rec.list_identities.lock().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let verifier = gw.ring.verifying_only();
+    let l = verifier.verify_identity(&listed[0].1, "rag").unwrap();
+    assert_eq!((l.channel_instance.as_str(), l.conversation_ref.as_str()), ("", ""), "the listing token has neither");
+    let c = verifier.verify_identity(&rec.calls().pop().unwrap().identity, "rag").unwrap();
+    assert_eq!((c.channel_instance.as_str(), c.conversation_ref.as_str()), ("chan", "conv"), "the call token keeps both");
+    // tools/list mints the same claim-free form
+    let (s, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200);
+}
+
+#[tokio::test]
+async fn the_listing_metric_counts_hit_miss_and_failed() {
+    // `bad` has no listing entry (and the recorder is not generic): its listing fails.
+    let rec = Recorder::default().with_tools(&ep("good"), &["t"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["good", "bad"], &[("good", json!({})), ("bad", json!({}))], &["good", "bad"]).await;
+    let series = |r: &str| format!(r#"kubeclaw_gateway_listing_total{{result="{r}"}}"#);
+    let (h0, m0, f0) = (metric_value(&series("hit")), metric_value(&series("miss")), metric_value(&series("failed")));
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (0.0, 1.0, 1.0),
+        "one dialled listing, one failed"
+    );
+    let (_, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (1.0, 1.0, 2.0),
+        "the good callee now hits; the bad one is served its remembered failure (still failed)"
+    );
+}
+
+// ---------- C10 D1: LLM proxy calls end with the turn or task ----------
+
+/// An upstream that, for `path`, answers with `first` (when given, as an open SSE stream) and then stays silent for `delay`; with no
+/// `first` it holds the whole answer back for `delay` and then sends `body`. Returns its base URL.
+async fn slow_upstream(path: &'static str, first: Option<&'static str>, delay: Duration, body: &'static str) -> String {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let app = Router::new().route(
+        path,
+        axum_post(move || async move {
+            match first {
+                Some(first) => {
+                    let s = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                        tokio::time::sleep(delay).await;
+                    };
+                    axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+                }
+                None => {
+                    tokio::time::sleep(delay).await;
+                    axum::response::Response::builder().header("content-type", "application/json").body(Body::from(body)).unwrap()
+                }
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// Channel `chan`, human `u`, capability `rag` using all three LLM operations. Returns the user and a turn token for the live turn
+/// `turn`, with the turn's guard (dropping it ends the turn).
+async fn end_world(gw: &Gw, turn: &str) -> (Uuid, String, kubeclaw_coordinator::turn::live::LiveTurnGuard) {
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "chat": true, "embeddings": true})).await;
+    for res in ["llm:messages", "llm:chat", "llm:embeddings"] {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        grant(&gw.pool, "channel_instance", "chan", res).await;
+    }
+    let guard = gw.live.register(turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    (user, mint(&gw.ring, &turn_claims(user, "capability:rag", turn, "chan")), guard)
+}
+
+fn llm_request(gw: &Gw, path: &str, tok: &str, body: &Value) -> reqwest::RequestBuilder {
+    reqwest::Client::new().post(format!("http://{}{path}", gw.addr)).header("x-api-key", tok).json(body)
+}
+
+fn request_outcomes(route: &str, outcome: &str) -> f64 {
+    metric_value(&format!(r#"kubeclaw_gateway_requests_total{{route="{route}",outcome="{outcome}"}}"#))
+}
+
+const MSG_FIRST: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n";
+const CHAT_FIRST: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+
+/// The three non-streaming calls (messages, embeddings, chat) return `turn_ended` as soon as the turn ends, before the upstream answers.
+#[tokio::test]
+async fn a_non_streaming_llm_call_is_cut_when_its_turn_ends_before_the_upstream_answers() {
+    let cases = [
+        ("messages", "/v1/messages", "/anthropic/v1/messages", body()),
+        ("embeddings", "/v1/embeddings", "/embeddings/v1/embeddings", emb_body()),
+        ("chat", "/v1/chat/completions", "/chat/v1/chat/completions", chat_body()),
+    ];
+    for (route, path, upstream_path, request) in cases {
+        let base = slow_upstream(upstream_path, None, Duration::from_secs(3600), "{}").await;
+        let gw = start_full(cfg_all(), None, None, Some(base)).await;
+        let (_user, tok, guard) = end_world(&gw, "t-end").await;
+        let before = request_outcomes(route, "turn_ended");
+        let call = tokio::spawn({
+            let req = llm_request(&gw, path, &tok, &request);
+            async move { req.send().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "{route}: the upstream has not answered, so the call is still open");
+        drop(guard);
+        let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap_or_else(|_| panic!("{route}: not cut")).unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "{route}");
+        let v: Value = resp.json().await.unwrap();
+        let text = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(text.starts_with("turn_ended"), "{route}: {v}");
+        assert_eq!(request_outcomes(route, "turn_ended") - before, 1.0, "{route}: the request metric counts turn_ended");
+    }
+}
+
+/// A turn that already ended is refused at once and never reaches the upstream.
+#[tokio::test]
+async fn an_llm_call_for_an_already_ended_turn_returns_turn_ended_at_once() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-gone").await;
+    drop(guard);
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(Duration::from_secs(5), llm_request(&gw, "/v1/messages", &tok, &body()).send()).await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("turn_ended"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Reads a cut stream to its end: the events that arrived before the cut, then the terminal error event, then the close.
+async fn read_cut_stream(mut resp: reqwest::Response) -> String {
+    let mut all = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.expect("the stream must end").unwrap() {
+        all.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    all
+}
+
+/// A stream cut after its first event ends with the Anthropic error event, in the route's own shape.
+#[tokio::test]
+async fn a_messages_stream_cut_by_the_turn_ending_ends_with_the_anthropic_error_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let (head, data) = rest.split_once("data: ").expect(&rest);
+    assert_eq!(head, "event: error\n", "{rest}");
+    assert!(data.ends_with("\n\n") && data.matches("\n\n").count() == 1, "one terminal event, then the close: {rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}}));
+}
+
+/// The chat stream ends with the OpenAI error object. Its `type` is `server_error` by intent (the type the gateway uses for
+/// upstream failures), with the machine-readable `code`.
+#[tokio::test]
+async fn a_chat_stream_cut_by_the_turn_ending_ends_with_the_openai_error_event() {
+    let base = slow_upstream("/chat/v1/chat/completions", Some(CHAT_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/chat/completions", &tok, &chat_stream_asking_usage()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), CHAT_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let data = rest.strip_prefix("data: ").expect(&rest);
+    assert_eq!(data.matches("\n\n").count(), 1, "{rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"error": {"message": "turn ended", "type": "server_error", "code": "turn_ended"}}));
+}
+
+/// A partial event is held back and never reaches the client: after a cut the body is the whole events, then exactly the terminal event.
+#[tokio::test]
+async fn a_stream_cut_in_the_middle_of_an_event_ends_on_an_event_boundary_and_never_sends_the_partial_event() {
+    const PARTIAL: &str = "event: content_block_delta\ndata: {\"type\":\"conten";
+    let both: &'static str = Box::leak(format!("{MSG_FIRST}{PARTIAL}").into_boxed_str());
+    let base = slow_upstream("/anthropic/v1/messages", Some(both), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST, "only the whole event is forwarded");
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    assert!(!rest.contains("conten"), "the partial event never reaches the client: {rest:?}");
+    let terminal = rest.strip_prefix("event: error\ndata: ").unwrap_or_else(|| panic!("{rest:?}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(terminal.trim()).unwrap(),
+        json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}})
+    );
+    assert_eq!(terminal.matches("\n\n").count(), 1, "{rest:?}");
+}
+
+/// A stream that is not cut arrives byte-identical even when the upstream splits it in the middle of an event.
+#[tokio::test]
+async fn a_stream_split_mid_event_by_the_upstream_arrives_byte_identical() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    const A: &str = "event: message_start\ndata: {\"type\":\"mess";
+    const B: &str = "age_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: ping\ndata: {}";
+    let app = Router::new().route(
+        "/anthropic/v1/messages",
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(A.as_bytes()));
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                yield Ok(bytes::Bytes::from_static(B.as_bytes()));
+            };
+            axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, _guard) = end_world(&gw, "t-end").await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), format!("{A}{B}"), "including the unterminated final event, flushed at the clean end");
+}
+
+/// A stream cut counts in `kubeclaw_gateway_stream_cuts_total`, frees the route permit, and the next call gets through.
+#[tokio::test]
+async fn a_cut_stream_is_counted_and_releases_its_permit() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), Some(1), None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="turn_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    // The single permit is held while the stream is open.
+    let during = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(during.status().as_u16(), 429);
+    drop(guard);
+    read_cut_stream(resp).await;
+    assert_eq!(metric_value(series) - before, 1.0);
+    // A fresh turn's call (refused for its model, past the permit) is no longer 429.
+    let (_u2, tok2, _g2) = {
+        let g = gw.live.register("t-next", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'u'"#).fetch_one(&gw.pool).await.unwrap();
+        (user, mint(&gw.ring, &turn_claims(user, "capability:rag", "t-next", "chan")), g)
+    };
+    let mut status = 429;
+    for _ in 0..40 {
+        status = llm_request(&gw, "/v1/messages", &tok2, &json!({"model": "evil", "max_tokens": 1, "messages": []})).send().await.unwrap().status().as_u16();
+        if status != 429 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, 400, "the permit was released by the cut");
+}
+
+/// Task mode cuts a stream too: the terminal event says `task ended`.
+#[tokio::test]
+async fn a_task_mode_stream_is_cut_with_the_task_ended_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(100))).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="task_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let rest = read_cut_stream(resp).await;
+    assert!(rest.starts_with("event: error\n") && rest.contains("\"message\":\"task ended\""), "{rest:?}");
+    assert_eq!(metric_value(series) - before, 1.0);
+}
+
+/// Task mode: the first poll is one period in, then the end is seen within one period; the call answers `task_ended`.
+#[tokio::test]
+async fn a_task_mode_llm_call_is_cut_within_one_poll_interval_of_the_task_ending() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let poll = Duration::from_millis(700);
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(poll)).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let before = request_outcomes("messages", "task_ended");
+    let started = std::time::Instant::now();
+    let call = tokio::spawn({
+        let req = llm_request(&gw, "/v1/messages", &tok, &body());
+        async move { req.send().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), call).await.expect("cut within a poll interval").unwrap();
+    let took = started.elapsed();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("task_ended"));
+    assert!(took >= Duration::from_millis(600), "the first poll is one period in, not at once: {took:?}");
+    assert!(took < Duration::from_millis(700 * 2 + 500), "{took:?}");
+    assert_eq!(request_outcomes("messages", "task_ended") - before, 1.0);
+}
+
+/// Service mode has nothing to watch: a slow call is never cut.
+#[tokio::test]
+async fn a_service_mode_llm_call_is_never_cut() {
+    const ANSWER: &str = r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_millis(500), ANSWER).await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(50))).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), ANSWER);
+}
+
+// ---------- C11 D9: refusal audit rows are rate-limited ----------
+
+async fn refusal_rows(pool: &PgPool, principal: Uuid, reason_prefix: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE $2")
+        .bind(principal).bind(format!("{reason_prefix}%")).fetch_one(pool).await.unwrap()
+}
+
+fn suppressed(reason: &str) -> f64 {
+    metric_value(&format!(r#"kubeclaw_gateway_audit_suppressed_total{{reason="{reason}"}}"#))
+}
+
+/// Same (code, via, principal, resource) inside the window: one row, the rest counted, and every refusal still answers with its own reason.
+/// A different principal or resource is a different key and writes its own row.
+#[tokio::test]
+async fn d9_repeated_refusals_write_one_row_per_key_and_count_the_suppressed_ones() {
+    let gw = start(cfg_all(), None).await;
+    let a = insert_user(&gw.pool, "svc:a", "service").await;
+    let b = insert_user(&gw.pool, "svc:b", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [a, b] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+        grant(&gw.pool, "user", &u.to_string(), "llm:embeddings").await;
+    }
+    let deep = |u: Uuid| {
+        let mut c = service_claims(u, "capability:rag", 0);
+        c.depth = 4;
+        mint(&gw.ring, &c)
+    };
+    let (ta, tb) = (deep(a), deep(b));
+    let before = suppressed("depth_exceeded");
+    for n in 0..4 {
+        let (s, v) = post_tok(&gw, &ta, &body()).await;
+        assert_eq!(s, 403, "{n}: {v}");
+        assert!(msg(&v).starts_with("depth_exceeded"), "a suppressed refusal keeps its own reason: {v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, a, "depth_exceeded").await, 1, "one row for the key");
+    assert!(suppressed("depth_exceeded") - before >= 3.0, "three suppressed rows are counted");
+    // Another principal, same code/via/resource.
+    assert_eq!(post_tok(&gw, &tb, &body()).await.0, 403);
+    assert_eq!(refusal_rows(&gw.pool, b, "depth_exceeded").await, 1, "a different principal is not hidden");
+    // Another resource, same principal.
+    let (s, _) = post_emb_tok(&gw, &ta, &emb_body()).await;
+    assert_eq!(s, 403);
+    assert_eq!(refusal_rows(&gw.pool, a, "depth_exceeded").await, 2, "a different resource is not hidden");
+    let resources: i64 = sqlx::query_scalar("SELECT count(DISTINCT resource) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%'")
+        .bind(a).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(resources, 2);
+}
+
+/// The security-relevant codes write every time.
+#[tokio::test]
+async fn d9_the_never_limited_codes_always_write() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    let human = insert_user(&gw.pool, "h", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [svc, human] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+    }
+    // wrong_kind: a service token whose sub is a human row.
+    let wk = mint(&gw.ring, &service_claims(human, "capability:rag", 0));
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &wk, &body()).await;
+        assert_eq!(s, 403);
+        assert!(msg(&v).starts_with("wrong_kind"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, human, "wrong_kind").await, 3);
+    // principal_disabled.
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 403);
+        assert!(msg(&v).starts_with("principal_disabled"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "principal_disabled").await, 3);
+    // token_revoked: a stale epoch, repeated.
+    sqlx::query(r#"UPDATE "user" SET status = 'active', token_epoch = 1 WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 401, "{v}");
+        assert!(msg(&v).starts_with("token_revoked"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "token_revoked").await, 3);
+}
+
+/// `/mcp`: invalid_token (a run of another principal), outside_run_scope and outside_key_scope are never suppressed either.
+#[tokio::test]
+async fn d9_the_never_limited_mcp_codes_always_write() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (user, _) = tool_world(&gw).await;
+    let _g = register_turn(&gw);
+    // outside_run_scope.
+    let (run, tok) = scoped_run(&gw, user, "general", &["mail__list"], None, None).await;
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &tok, "mail__send").await;
+        assert_eq!((s, msg_code(&v).as_str()), (403, "outside_run_scope"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, run, "deny", "outside_run_scope").await, 3);
+    // invalid_token: the token's run belongs to another principal.
+    let other = insert_user(&gw.pool, "other", "human").await;
+    let (orun, _) = scoped_run(&gw, other, "general", &["mail__send"], None, None).await;
+    let mut claims = turn_claims(user, "capability:summarise", "t1", "chan");
+    claims.agent_run = Some(orun.to_string());
+    let bad = mint(&gw.ring, &claims);
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &bad, "mail__send").await;
+        assert_eq!((s, msg_code(&v).as_str()), (401, "invalid_token"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, orun, "deny", "invalid_token").await, 3);
+    // outside_key_scope.
+    let key = match kubeclaw_store::api_key::create_scoped(&gw.pool, user, "scoped", None, &["mail__list".to_string()]).await.unwrap() {
+        kubeclaw_store::api_key::CreateOutcome::Created { row, .. } => row.id,
+        _ => panic!("key"),
+    };
+    let (krun, ktok) = scoped_run(&gw, user, kubeclaw_store::agent_run::TOOL_CALL_PROFILE, &[], None, Some(key)).await;
+    sqlx::query("DELETE FROM admin_api_key WHERE id = $1").bind(key).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &ktok, "mail__list").await;
+        assert_eq!((s, msg_code(&v).as_str()), (403, "outside_key_scope"), "{v}");
+    }
+    assert_eq!(run_audit_rows(&gw.pool, krun, "deny", "outside_key_scope").await, 3);
+}
+
+/// A failed first write releases the slot: the request is a 500, and the next refusal writes its row.
+#[tokio::test]
+async fn d9_a_failed_write_releases_the_slot_and_the_next_refusal_writes() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let mut deep = service_claims(svc, "capability:rag", 0);
+    deep.depth = 4;
+    let tok = mint(&gw.ring, &deep);
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone").execute(&gw.pool).await.unwrap();
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit").execute(&gw.pool).await.unwrap();
+    assert_eq!(s, 500, "{v}");
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(refusal_rows(&gw.pool, svc, "depth_exceeded").await, 1, "the slot was released, so this refusal wrote");
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 403);
+    assert_eq!(refusal_rows(&gw.pool, svc, "depth_exceeded").await, 1, "and now it limits");
+}
+
+/// `/mcp`: the tool exits go through the same limiter; a different tool resource is a different key.
+#[tokio::test]
+async fn d9_mcp_tool_exits_are_limited_per_resource() {
+    let (gw, _rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (svc, tok) = mcp_world(&gw, &["echo", "other"], &[("echo", json!({})), ("other", json!({}))], &["echo", "other"]).await;
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &tok, "echo__kubeclaw/on_turn_pre").await;
+        assert_eq!(s, 403, "{v}");
+        assert!(msg(&v).starts_with("hook_not_callable"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "hook_not_callable").await, 1);
+    let (s, _) = call(&gw, &tok, "other__kubeclaw/on_turn_pre").await;
+    assert_eq!(s, 403);
+    assert_eq!(refusal_rows(&gw.pool, svc, "hook_not_callable").await, 2);
+}
+
+// ---------- C11 D12: the service-mode call rate window ----------
+
+fn cfg_rate(limit: u32) -> GatewayConfig {
+    GatewayConfig { max_service_calls_per_minute: limit, ..cfg_all() }
+}
+
+/// A service principal `svc:<cap>` whose capability `<cap>` declares every charged call kind plus `echo`, granted all of them. Returns
+/// the principal and its service token (via `capability:<cap>`).
+async fn rate_world(gw: &Gw, cap: &str, sub: Uuid) -> String {
+    insert_capability(
+        &gw.pool,
+        cap,
+        json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]}),
+    )
+    .await;
+    mint(&gw.ring, &service_claims(sub, &format!("capability:{cap}"), 0))
+}
+
+async fn rate_principal(gw: &Gw, name: &str) -> Uuid {
+    let svc = insert_user(&gw.pool, name, "service").await;
+    for r in ["llm:messages", "llm:embeddings", "llm:chat", "capability:echo"] {
+        grant(&gw.pool, "user", &svc.to_string(), r).await;
+    }
+    svc
+}
+
+fn is_service_budget(s: u16, v: &Value) -> bool {
+    s == 429 && code_of(v) == "service_budget_exceeded" || s == 429 && msg(v).starts_with("service_budget_exceeded")
+}
+
+/// The boundary: the Nth call passes, the N+1th is 429 `service_budget_exceeded` with a Retry-After inside the window, in the
+/// Anthropic envelope on `/mcp` and `/v1/messages` and the OpenAI one on embeddings and chat.
+#[tokio::test]
+async fn service_calls_over_the_window_limit_are_429_with_retry_after_in_every_envelope() {
+    let (gw, _rec) = start_mcp(cfg_rate(2), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let svc = rate_principal(&gw, "svc:summarise").await;
+    let tok = rate_world(&gw, "summarise", svc).await;
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200);
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200);
+    // /mcp: the HTTP 429 carries the fixed text
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", &tok)
+        .json(&json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "echo__a", "arguments": {}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 429);
+    let retry: u64 = resp.headers().get("retry-after").unwrap().to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry), "Retry-After is the seconds left in the 60 s window: {retry}");
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "rate_limit_error");
+    assert_eq!(
+        msg(&v),
+        "service_budget_exceeded: the capability's service call rate is exhausted"
+    );
+    // /v1/messages: Anthropic shape
+    let (s, v, h) = post(&gw, &[("x-api-key", &tok)], &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
+    assert_eq!(v["type"], "error");
+    assert!(h.get("retry-after").is_some());
+    // embeddings and chat: OpenAI shape
+    for op in [&EMB_OP, &CHAT_OP] {
+        let (s, v, h) = post_op(&gw, op, &[("x-api-key", &tok)], &(op.body)()).await;
+        assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{}: {v}", op.name);
+        assert_eq!(v["error"]["type"], "rate_limit_error");
+        assert!(v.get("type").is_none(), "no Anthropic envelope");
+        let retry: u64 = h.get("retry-after").unwrap().to_str().unwrap().parse().unwrap();
+        assert!((1..=60).contains(&retry), "{retry}");
+    }
+}
+
+/// LLM, embeddings, chat and `/mcp` `tools/call` share ONE window; `tools/list` is not counted; a refused call is not counted
+/// (so the window stays full, never over).
+#[tokio::test]
+async fn every_charged_service_call_kind_shares_one_window_and_tools_list_is_free() {
+    let (gw, _rec) = start_mcp(cfg_rate(4), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let svc = rate_principal(&gw, "svc:summarise").await;
+    let tok = rate_world(&gw, "summarise", svc).await;
+    for _ in 0..6 {
+        let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+        assert_eq!(s, 200, "tools/list is never counted: {v}");
+    }
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(!is_service_budget(s, &v), "messages is call 1: {s} {v}");
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_ne!(code_of(&v), "service_budget_exceeded", "embeddings is call 2: {s} {v}");
+    let (s, v) = post_op_tok(&gw, &CHAT_OP, &tok).await;
+    assert_ne!(code_of(&v), "service_budget_exceeded", "chat is call 3: {s} {v}");
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 200, "the tools/call is call 4");
+    // the window is full: every kind is refused, tools/list still is not
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
+    let (s, v) = post_emb_tok(&gw, &tok, &emb_body()).await;
+    assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{v}");
+    let (s, v) = post_op_tok(&gw, &CHAT_OP, &tok).await;
+    assert_eq!((s, code_of(&v).as_str()), (429, "service_budget_exceeded"), "{v}");
+    assert_eq!(call(&gw, &tok, "echo__a").await.0, 429);
+    assert_eq!(rpc(&gw, &tok, "tools/list", json!({})).await.0, 200, "tools/list is not charged");
+}
+
+/// One window per (`sub`, `via`): another via of the same sub, and another sub of the same via, are unaffected.
+#[tokio::test]
+async fn the_service_window_is_per_sub_and_via() {
+    let (gw, _rec) = start_mcp(cfg_rate(1), Recorder::generic()).await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    let a = rate_principal(&gw, "svc:summarise").await;
+    let b = rate_principal(&gw, "svc:other").await;
+    let a_summarise = rate_world(&gw, "summarise", a).await;
+    let a_other = mint(&gw.ring, &service_claims(a, "capability:other", 0));
+    insert_capability(&gw.pool, "other", json!({"llm": true, "embeddings": true, "chat": true, "capabilities": ["echo"]})).await;
+    let b_summarise = mint(&gw.ring, &service_claims(b, "capability:summarise", 0));
+    assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 200);
+    assert_eq!(call(&gw, &a_summarise, "echo__a").await.0, 429, "(a, summarise) is spent");
+    assert_eq!(call(&gw, &a_other, "echo__a").await.0, 200, "same sub, another via");
+    assert_eq!(call(&gw, &b_summarise, "echo__a").await.0, 200, "same via, another sub");
+    assert_eq!(call(&gw, &a_other, "echo__a").await.0, 429);
+    assert_eq!(call(&gw, &b_summarise, "echo__a").await.0, 429);
+}
+
+/// Turn-mode calls are never counted by the service window (they have their own nested budget).
+#[tokio::test]
+async fn turn_mode_calls_are_not_counted_by_the_service_window() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 1, ..cfg() }, None).await;
+    let (_user, turn_tok) = turn_world(&gw, "oidc_jwt", json!({"llm": true}), &["llm:messages"]).await;
+    for n in 1..=4 {
+        assert_eq!(post_tok(&gw, &turn_tok, &body()).await.0, PASSED, "turn-mode call {n}");
+    }
+}
+
+/// Task-mode calls are never counted either (the per-task budget governs them).
+#[tokio::test]
+async fn task_mode_calls_are_not_counted_by_the_service_window() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 1, ..cfg() }, None).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "d12").await;
+    let tok = task_token(&gw, user, id);
+    for n in 1..=4 {
+        assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED, "task-mode call {n}");
+    }
+}
+
+/// The window admits first (limit 2), then the quota (1 token) refuses the second call with its own `quota_exceeded`, and the third is the window's.
+#[tokio::test]
+async fn the_service_window_runs_before_the_quota_which_still_applies() {
+    let gw = start(GatewayConfig { max_service_calls_per_minute: 2, ..cfg() }, None).await;
+    let (svc, tok) = rag_with_llm(&gw).await;
+    kubeclaw_coordinator::quota::ensure_principal_bucket(
+        &gw.pool,
+        svc,
+        kubeclaw_coordinator::quota::QuotaKind::LlmCall,
+        1.0,
+        0.0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, PASSED);
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(s == 429 && msg(&v).starts_with("quota_exceeded"), "the window (2) admitted it, the quota (1) refused: {s} {v}");
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert!(is_service_budget(s, &v), "{s} {v}");
 }

@@ -485,11 +485,8 @@ fn build_job_json(
     }
 
     if let Some(b) = bg {
-        job_json["metadata"]["labels"] = serde_json::json!({
-            "kubeclaw.io/source": "background",
-            "kubeclaw.io/task-id": b.task_id,
-            "kubeclaw.io/tool": tool.name,
-        });
+        apply_job_labels(&mut job_json, "background");
+        job_json["metadata"]["labels"]["kubeclaw.io/task-id"] = serde_json::json!(b.task_id);
         job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
     } else {
         apply_foreground_lifecycle(&mut job_json);
@@ -509,10 +506,19 @@ fn with_job_id_annotation(mut job_json: serde_json::Value, bg: Option<&Backgroun
     job_json
 }
 
+/// The Job's own labels: the pod template's (`kubeclaw.io/tool`, tier, workload, egress profile, ...) plus the Job's `kubeclaw.io/source`.
+/// Kubernetes copies the template labels onto a Job only when the Job has none of its own, so setting `source` alone would stop
+/// `kubectl get/delete jobs -l kubeclaw.io/tool=X` (operators, e2e captures, scratch cleanup) from matching.
+fn apply_job_labels(job_json: &mut serde_json::Value, source: &str) {
+    let mut labels = job_json["spec"]["template"]["metadata"]["labels"].clone();
+    labels["kubeclaw.io/source"] = serde_json::json!(source);
+    job_json["metadata"]["labels"] = labels;
+}
+
 /// C1: a foreground Job is labelled so and reaped by the TTL-after-finished controller (the coordinator's own delete is
 /// best-effort).
 fn apply_foreground_lifecycle(job_json: &mut serde_json::Value) {
-    job_json["metadata"]["labels"]["kubeclaw.io/source"] = serde_json::json!("foreground");
+    apply_job_labels(job_json, "foreground");
     job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(FOREGROUND_JOB_TTL_SECONDS);
 }
 
@@ -1550,6 +1556,7 @@ mod spec_tests {
         }));
         let mut expected = spec_with_egress(None, None, None);
         expected["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] = "p1".into();
+        expected["metadata"]["labels"]["kubeclaw.io/egress-profile"] = "p1".into();
         expected["spec"]["template"]["spec"]["dnsPolicy"] = "ClusterFirst".into();
         expected["spec"]["template"]["spec"].as_object_mut().unwrap().remove("dnsConfig");
         expected["spec"]["template"]["spec"]["securityContext"]["sysctls"] =
@@ -2228,6 +2235,8 @@ mod spec_tests {
         let v = as_json(&job);
         assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 300);
         assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "foreground");
+        assert_eq!(v["metadata"]["labels"], with_source(&v["spec"]["template"]["metadata"]["labels"], "foreground", None));
+        assert_eq!(v["metadata"]["labels"]["kubeclaw.io/tool"], "http_get", "`kubectl get jobs -l kubeclaw.io/tool=X` must keep selecting the Job");
         let bg = BackgroundSpec { task_id: "t".into(), deadline_seconds: 100 };
         let job = build_job_spec_with(
             "kubeclaw", "job-1", &tool(), &invocation(), "job-1-token", &BTreeMap::new(),
@@ -2237,6 +2246,18 @@ mod spec_tests {
         let v = as_json(&job);
         assert_eq!(v["spec"]["ttlSecondsAfterFinished"], 3600);
         assert_eq!(v["metadata"]["labels"]["kubeclaw.io/source"], "background");
+        assert_eq!(v["metadata"]["labels"], with_source(&v["spec"]["template"]["metadata"]["labels"], "background", Some("t")));
+    }
+
+    /// The Job's own labels: the pod template's labels (which Kubernetes would otherwise copy only onto a label-less Job) with
+    /// `kubeclaw.io/source` overridden, plus the task id for a background Job.
+    fn with_source(template: &serde_json::Value, source: &str, task: Option<&str>) -> serde_json::Value {
+        let mut l = template.clone();
+        l["kubeclaw.io/source"] = serde_json::json!(source);
+        if let Some(t) = task {
+            l["kubeclaw.io/task-id"] = serde_json::json!(t);
+        }
+        l
     }
 
     /// C1: a foreground call with no attachments still bounds the workspace, and adds no init container; a call whose
@@ -3264,6 +3285,10 @@ pub(super) mod sandbox_tests {
         l.remove("kubeclaw.io/workload");
         l.insert("kubeclaw.io/source".into(), json!("sandbox"));
         l.insert("kubeclaw.io/sandbox".into(), json!("none"));
+        // The Job's own labels follow its template (source stays `foreground`).
+        let mut job_labels = expected["spec"]["template"]["metadata"]["labels"].clone();
+        job_labels["kubeclaw.io/source"] = json!("foreground");
+        expected["metadata"]["labels"] = job_labels;
         let p = &mut expected["spec"]["template"]["spec"];
         p["enableServiceLinks"] = json!(false);
         let vols = p["volumes"].as_array_mut().unwrap();
@@ -3304,6 +3329,20 @@ pub(super) mod sandbox_tests {
         assert_eq!(egress_key(&sandbox_row(SandboxNetwork::Profile, None)), Some("sandbox:box"));
         assert_eq!(egress_key(&sandbox_row(SandboxNetwork::Broker, None)), None);
         assert_eq!(egress_key(&sandbox_row(SandboxNetwork::None, None)), None);
+    }
+
+    /// A sandbox Job's labels are the template's too, with `source` foreground (not the template's `sandbox`), so a Job selector by
+    /// tool or by `source=foreground` still finds it. A `none` sandbox keeps its template without `workload`.
+    #[test]
+    fn sandbox_job_labels_follow_the_template_with_the_job_source() {
+        for n in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let v = job(&sandbox_row(n, None), None, false, None);
+            assert_eq!(labels(&v)["kubeclaw.io/source"], "sandbox", "{n:?}");
+            let mut want = labels(&v).clone();
+            want["kubeclaw.io/source"] = json!("foreground");
+            assert_eq!(v["metadata"]["labels"], want, "{n:?}");
+            assert_eq!(v["metadata"]["labels"]["kubeclaw.io/tool"], "sandbox-box", "{n:?}");
+        }
     }
 
     #[test]

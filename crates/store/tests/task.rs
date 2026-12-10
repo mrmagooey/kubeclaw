@@ -560,6 +560,38 @@ async fn running_task_and_the_budget_follow_the_live_row() {
 }
 
 #[tokio::test]
+async fn task_budget_remaining_reads_without_consuming_and_agrees_with_the_charge() {
+    let w = world().await;
+    let t = created(&w, "echo", "rem").await;
+    for _ in 0..3 {
+        assert_eq!(
+            task::task_budget_remaining(&w.pool, t.id, 2).await.unwrap(),
+            TaskBudget::Allowed { used: 0 },
+            "a read does not consume"
+        );
+    }
+    task::consume_task_budget(&w.pool, t.id, 2).await.unwrap();
+    assert_eq!(
+        task::task_budget_remaining(&w.pool, t.id, 2).await.unwrap(),
+        TaskBudget::Allowed { used: 1 }
+    );
+    task::consume_task_budget(&w.pool, t.id, 2).await.unwrap();
+    assert_eq!(
+        task::task_budget_remaining(&w.pool, t.id, 2).await.unwrap(),
+        TaskBudget::Exceeded
+    );
+    assert_eq!(
+        task::consume_task_budget(&w.pool, t.id, 2).await.unwrap(),
+        TaskBudget::Exceeded
+    );
+    task::admin_cancel_task(&w.pool, t.id, w.principal).await.unwrap();
+    assert_eq!(
+        task::task_budget_remaining(&w.pool, t.id, 2).await.unwrap(),
+        TaskBudget::NotRunning
+    );
+}
+
+#[tokio::test]
 async fn the_sweeper_statements_time_out_only_overdue_tasks_and_cancel_removed_capabilities() {
     let w = world().await;
     let overdue = created(&w, "echo", "overdue").await;

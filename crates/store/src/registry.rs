@@ -65,6 +65,10 @@ pub struct Uses {
 /// The most profiles a manifest may list in `uses.agents`.
 pub const MAX_USES_AGENTS: usize = 20;
 
+/// The most capabilities a manifest may list in `uses.capabilities`. A stored manifest over it lists, and may call, only the first
+/// 32 in sorted order (gateway `tools/list` and `tools/call` agree); re-registering it fails validation until trimmed.
+pub const MAX_USES_CAPABILITIES: usize = 32;
+
 fn is_false(b: &bool) -> bool {
     !*b
 }

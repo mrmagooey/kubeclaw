@@ -6,7 +6,9 @@
       "labels": {
         "kubeclaw.io/source": "background",
         "kubeclaw.io/task-id": "00000000-0000-0000-0000-000000000001",
-        "kubeclaw.io/tool": "http_get"
+        "kubeclaw.io/tier": "t3",
+        "kubeclaw.io/tool": "http_get",
+        "kubeclaw.io/workload": "true"
       },
       "name": "kubeclaw-bg-00000000-0000-0000-0000-000000000001",
       "namespace": "ns"
@@ -134,7 +136,10 @@
     "kind": "Job",
     "metadata": {
       "labels": {
-        "kubeclaw.io/source": "foreground"
+        "kubeclaw.io/source": "foreground",
+        "kubeclaw.io/tier": "t3",
+        "kubeclaw.io/tool": "http_get",
+        "kubeclaw.io/workload": "true"
       },
       "name": "kubeclaw-tool-http-get-turn1-job1",
       "namespace": "ns"
@@ -259,7 +264,10 @@
     "kind": "Job",
     "metadata": {
       "labels": {
-        "kubeclaw.io/source": "foreground"
+        "kubeclaw.io/source": "foreground",
+        "kubeclaw.io/tier": "t3",
+        "kubeclaw.io/tool": "http_get",
+        "kubeclaw.io/workload": "true"
       },
       "name": "kubeclaw-tool-http-get-turn1-job1",
       "namespace": "ns"

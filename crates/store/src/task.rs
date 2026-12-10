@@ -984,6 +984,26 @@ pub async fn consume_task_budget(
     })
 }
 
+/// The read-only twin of `consume_task_budget` (C10 D4): what the charge WOULD answer right now, without incrementing. `Allowed`
+/// carries the units used so far (the charge would take the next one); not atomic with a later charge.
+pub async fn task_budget_remaining(
+    pool: &PgPool,
+    id: TaskId,
+    max: u32,
+) -> anyhow::Result<TaskBudget> {
+    let row: Option<i32> = sqlx::query_scalar(
+        "SELECT nested_calls FROM task WHERE id = $1 AND status = 'running' AND deadline_at > now()",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        None => TaskBudget::NotRunning,
+        Some(used) if i64::from(used) < i64::from(max) => TaskBudget::Allowed { used },
+        Some(_) => TaskBudget::Exceeded,
+    })
+}
+
 /// Sweeper step 1: times out up to `limit` overdue running tasks (delivery `pending`, due now), auditing each and writing its
 /// `on_task_complete` outbox rows (one `event_id` per task, no result) in the same statement.
 pub async fn timeout_overdue(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskId>> {

@@ -21,7 +21,7 @@ pub const USER_DISABLED: &str = "user_disabled";
 pub const USER_STATUS_UNKNOWN: &str = "user_status_unknown";
 
 pub const AUDIT_WINDOW: Duration = Duration::from_secs(60);
-const LIMITER_CAP: usize = 10_000;
+pub(crate) const LIMITER_CAP: usize = 10_000;
 const KEY_MAX_CHARS: usize = 300;
 
 /// At most one audit row per key per window, in memory and per process (the coordinator is single-replica); documented as approximate.
@@ -125,7 +125,7 @@ pub async fn admit_with(
 
 /// The key includes `via` (a channel refusal must not suppress the admin_login row for the same subject within the
 /// window). The unbounded username goes last so the 300-char truncation can never drop `code` or `via`.
-fn limiter_key(code: &str, via: &str, username: &str) -> String {
+pub(crate) fn limiter_key(code: &str, via: &str, username: &str) -> String {
     format!("{code}|{via}|{username}").chars().take(KEY_MAX_CHARS).collect()
 }
 

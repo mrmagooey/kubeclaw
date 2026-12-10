@@ -943,6 +943,7 @@ struct Gw {
     ring: KeyRing,
     live: Arc<LiveTurns>,
     upstream: MockServer,
+    state: Arc<GatewayState>,
     _g: kubeclaw_test_support::Guard,
 }
 
@@ -951,6 +952,8 @@ fn gw_cfg() -> GatewayConfig {
         run_scope: Default::default(),
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
+        max_service_calls_per_minute: 3000,
         allowed_models: vec![MODEL.into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: 32,
@@ -995,7 +998,8 @@ async fn gateway_on(prices: &str, base: Option<String>) -> Gw {
     .with_usage(settings(prices));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = router(Arc::new(state));
+    let state = Arc::new(state);
+    let app = router(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Gw {
         _counters: counters,
@@ -1004,6 +1008,7 @@ async fn gateway_on(prices: &str, base: Option<String>) -> Gw {
         ring,
         live,
         upstream,
+        state,
         _g: g,
     }
 }
@@ -1577,6 +1582,168 @@ async fn a_cancelled_stripped_chat_stream_records_its_scanned_usage_exactly_once
     panic!("the cancelled stream was not recorded");
 }
 
+/// A stream cut by the turn ending (D1) records the usage it already scanned, exactly once, and the permit is released.
+#[tokio::test]
+async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":6}}}\n\n";
+    let slow = Router::new().route(
+        MSG_PATH,
+        axum_post(move || async move {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    // The turn under test: its own guard, so the test can end it.
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let tok = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: user.to_string(),
+                via: "capability:rag".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t-end".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    assert!(
+        ledger(&gw.pool).await.is_empty(),
+        "nothing is recorded while the stream is open"
+    );
+    drop(guard);
+    let mut rest = String::new();
+    while let Some(c) = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+        .await
+        .expect("the cut ends the stream")
+        .unwrap()
+    {
+        rest.push_str(&String::from_utf8_lossy(&c));
+    }
+    assert!(
+        rest.contains("event: error") && rest.contains("turn ended"),
+        "{rest:?}"
+    );
+    // Recorded before the client sees the end of the body, and once (a later drop of the guard adds nothing).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].input, rows[0].cache_read, rows[0].output),
+        (11, 6, 0)
+    );
+}
+
+/// The chat stream cut by the turn ending records the usage it scanned (held back from the caller by the stripper) exactly once.
+#[tokio::test]
+async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let slow = Router::new().route(
+        CHAT_PATH,
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(CHAT_SSE_HEAD.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: user.to_string(),
+        via: "capability:rag".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t-end".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    let tok = gw
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&chat_body(true))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(guard);
+    let mut rest = String::new();
+    while let Some(c) = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+        .await
+        .expect("the cut ends the stream")
+        .unwrap()
+    {
+        rest.push_str(&String::from_utf8_lossy(&c));
+    }
+    assert!(
+        rest.contains("\"code\":\"turn_ended\"") && !rest.contains("completion_tokens"),
+        "{rest:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].input, rows[0].output), (13, 2));
+}
+
 // ------------------------------------------------------------------------------------------------ retention
 
 #[tokio::test]
@@ -1701,4 +1868,593 @@ impl At for kubeclaw_store::usage::Row {
     ) -> (kubeclaw_store::usage::Row, chrono::DateTime<chrono::Utc>) {
         (self, at)
     }
+}
+
+// ------------------------------------------------------------------------------------------------ reservations (D11)
+
+/// An upstream that holds every `/v1/messages` call open until the test adds permits to `gate`, and counts the calls it received.
+struct Held {
+    hits: std::sync::atomic::AtomicUsize,
+    gate: tokio::sync::Semaphore,
+}
+
+async fn held_upstream() -> (String, Arc<Held>) {
+    use axum::{routing::post as axum_post, Router};
+    let held = Arc::new(Held {
+        hits: Default::default(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let h = held.clone();
+    let app = Router::new().route(
+        MSG_PATH,
+        axum_post(move || {
+            let h = h.clone();
+            async move {
+                h.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                h.gate.acquire().await.unwrap().forget();
+                axum::response::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(MSG_JSON))
+                    .unwrap()
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, held)
+}
+
+impl Held {
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn wait_hits(&self, n: usize) {
+        for _ in 0..200 {
+            if self.hits() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the upstream saw {} calls, wanted {n}", self.hits());
+    }
+}
+
+/// What the gateway holds in flight for a scope.
+fn held(gw: &Gw, kind: kubeclaw_store::usage::SubjectKind, label: &str) -> usage::Reserved {
+    gw.state.reservations.held(kind, label)
+}
+
+/// Waits (bounded) until `what` holds for the scope's reservation.
+async fn held_until(
+    gw: &Gw,
+    kind: kubeclaw_store::usage::SubjectKind,
+    label: &str,
+    what: impl Fn(usage::Reserved) -> bool,
+) -> usage::Reserved {
+    for _ in 0..200 {
+        let h = held(gw, kind, label);
+        if what(h) {
+            return h;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "the reservation of {label} never reached the expected state: {:?}",
+        held(gw, kind, label)
+    );
+}
+
+/// The token estimate of `msg_body(stream)`: `max_tokens` 10 plus `ceil(body bytes / 4)`.
+fn msg_estimate(stream: bool) -> i64 {
+    10 + (serde_json::to_vec(&msg_body(stream)).unwrap().len() as i64 + 3) / 4
+}
+
+use kubeclaw_store::usage::SubjectKind;
+
+#[tokio::test]
+async fn concurrent_gateway_calls_never_overshoot_a_budget_that_fits_fewer_worst_cases() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    let est = msg_estimate(false);
+    // spent + the others' reservations < limit admits a call: with a limit of 2.5 worst cases, the third call sees 2 others (2 < 2.5)
+    // and the fourth sees 3 (3 >= 2.5), so exactly 3 of the 8 are admitted.
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        est * 5 / 2,
+    )
+    .await;
+    let tok = Arc::new(tok);
+    let gw = Arc::new(gw);
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let (gw, tok) = (gw.clone(), tok.clone());
+            tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+        })
+        .collect();
+    held_up.wait_hits(3).await;
+    // The refused five answer at once; the admitted three are still open on the upstream.
+    for _ in 0..200 {
+        if calls.iter().filter(|c| c.is_finished()).count() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(calls.iter().filter(|c| c.is_finished()).count(), 5);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        held_up.hits(),
+        3,
+        "only the allowed number reached the upstream"
+    );
+    assert_eq!(
+        held(&gw, SubjectKind::User, "u").tokens,
+        3 * est,
+        "each admitted call holds its worst case"
+    );
+    held_up.gate.add_permits(8);
+    let mut statuses = Vec::new();
+    for c in calls {
+        let (s, text, h) = c.await.unwrap();
+        if s == 429 {
+            assert!(
+                text.contains("usage budget reached (user u, month)"),
+                "{text}"
+            );
+            assert!(h.get("retry-after").is_some());
+        }
+        statuses.push(s);
+    }
+    statuses.sort();
+    assert_eq!(statuses, [200, 200, 200, 429, 429, 429, 429, 429]);
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    assert_eq!(held_up.hits(), 3);
+}
+
+#[tokio::test]
+async fn a_first_call_with_a_budget_smaller_than_one_worst_case_still_runs() {
+    let (base, held_up) = held_upstream().await;
+    let gw = Arc::new(gateway_on(PRICES, Some(base)).await);
+    let (_user, tok) = turn_world(&gw).await;
+    let est = msg_estimate(false);
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        est / 2,
+    )
+    .await;
+    let first = {
+        let (gw, tok) = (gw.clone(), tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(1).await;
+    // While the first holds its reservation, a second is refused: the others' worst case alone uses up the budget.
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(false)).await;
+    assert_eq!(s, 429, "{text}");
+    assert_eq!(held_up.hits(), 1);
+    held_up.gate.add_permits(1);
+    assert_eq!(first.await.unwrap().0, 200);
+}
+
+#[tokio::test]
+async fn the_reservation_is_released_on_success_and_on_an_upstream_error() {
+    let gw = gateway(PRICES).await;
+    let (_user, tok) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        1_000_000,
+    )
+    .await;
+    mock(&gw, MSG_PATH, 200, MSG_JSON, "application/json").await;
+    assert_eq!(
+        post(&gw, "/v1/messages", &tok, &msg_body(false)).await.0,
+        200
+    );
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    gw.upstream.reset().await;
+    mock(
+        &gw,
+        MSG_PATH,
+        500,
+        r#"{"error":"boom"}"#,
+        "application/json",
+    )
+    .await;
+    let (s, _, _) = post(&gw, "/v1/messages", &tok, &msg_body(false)).await;
+    assert_ne!(s, 200, "an upstream error is not served as a success");
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_reservation_is_released_when_the_client_drops_the_call() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        1_000_000,
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let call = client
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(false))
+        .send();
+    let peek = async {
+        held_up.wait_hits(1).await;
+        held_until(&gw, SubjectKind::User, "u", |h| h.tokens > 0).await
+    };
+    let (r, during) = tokio::join!(call, peek);
+    assert!(
+        r.is_err(),
+        "the client gave up while the upstream held the call"
+    );
+    assert_eq!(during.tokens, msg_estimate(false));
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    held_up.gate.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_stream_holds_its_reservation_until_it_ends_and_a_turn_end_cut_releases_it() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":6}}}\n\n";
+    let slow = Router::new().route(
+        MSG_PATH,
+        axum_post(move || async move {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        1_000_000,
+    )
+    .await;
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let tok = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: user.to_string(),
+                via: "capability:rag".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t-end".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held(&gw, SubjectKind::User, "u").tokens,
+        msg_estimate(true),
+        "the open stream still holds its worst case"
+    );
+    drop(guard);
+    while tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+        .await
+        .expect("the cut ends the stream")
+        .unwrap()
+        .is_some()
+    {}
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn group_and_channel_scopes_are_reserved_and_either_one_refuses() {
+    let (base, held_up) = held_upstream().await;
+    let gw = Arc::new(gateway_on(PRICES, Some(base)).await);
+    let (user, tok) = turn_world(&gw).await;
+    let (_svc, svc_tok) = service_token(&gw).await;
+    let est = msg_estimate(false);
+    group_with(&gw.pool, "eng", &[PrincipalId(user)]).await;
+    // No user budget: only the group (room for 1.5 worst cases) and the channel (room for 3) apply.
+    budget(
+        &gw.pool,
+        BudgetSubject::Group("eng".into()),
+        Metric::Tokens,
+        Period::Month,
+        est * 3 / 2,
+    )
+    .await;
+    budget(
+        &gw.pool,
+        BudgetSubject::ChannelInstance("chan".into()),
+        Metric::Tokens,
+        Period::Day,
+        est * 5 / 2,
+    )
+    .await;
+    let first = {
+        let (gw, tok) = (gw.clone(), tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(1).await;
+    for (kind, label) in [
+        (SubjectKind::Group, "eng"),
+        (SubjectKind::ChannelInstance, "chan"),
+    ] {
+        assert_eq!(held(&gw, kind, label).tokens, est, "{label}");
+    }
+    assert_eq!(
+        held(&gw, SubjectKind::User, "u"),
+        usage::Reserved::default(),
+        "a scope without a budget reserves nothing"
+    );
+    // A second call is admitted (1 other < 1.5); it holds the group at 2 worst cases, so a third is refused by the group while the
+    // channel (2 < 2.5) alone would still admit it.
+    let second = {
+        let (gw, tok) = (gw.clone(), tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(2).await;
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(false)).await;
+    assert_eq!(s, 429, "{text}");
+    assert!(
+        text.contains("usage budget reached (group eng, month)"),
+        "{text}"
+    );
+    assert_eq!(
+        held_up.hits(),
+        2,
+        "a refused call reserves nothing and goes nowhere"
+    );
+    assert_eq!(held(&gw, SubjectKind::Group, "eng").tokens, 2 * est);
+    // The service call has no channel and no group: neither budget applies to it.
+    let svc = {
+        let (gw, svc_tok) = (gw.clone(), svc_tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &svc_tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(3).await;
+    held_up.gate.add_permits(3);
+    for c in [first, second, svc] {
+        assert_eq!(c.await.unwrap().0, 200);
+    }
+    held_until(&gw, SubjectKind::Group, "eng", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    held_until(&gw, SubjectKind::ChannelInstance, "chan", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_channel_budget_alone_refuses_a_second_call_on_the_channel() {
+    let (base, held_up) = held_upstream().await;
+    let gw = Arc::new(gateway_on(PRICES, Some(base)).await);
+    let (_user, tok) = turn_world(&gw).await;
+    let est = msg_estimate(false);
+    budget(
+        &gw.pool,
+        BudgetSubject::ChannelInstance("chan".into()),
+        Metric::Tokens,
+        Period::Day,
+        est,
+    )
+    .await;
+    let first = {
+        let (gw, tok) = (gw.clone(), tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(1).await;
+    let (s, text, _) = post(&gw, "/v1/messages", &tok, &msg_body(false)).await;
+    assert_eq!(s, 429, "{text}");
+    assert!(
+        text.contains("usage budget reached (channel chan, day)"),
+        "{text}"
+    );
+    held_up.gate.add_permits(1);
+    assert_eq!(first.await.unwrap().0, 200);
+}
+
+#[tokio::test]
+async fn an_unpriced_model_reserves_no_cost_so_a_cost_budget_does_not_see_in_flight_calls() {
+    // Unpriced: a cost budget never sees the in-flight call, so two concurrent calls both run.
+    let (base, held_up) = held_upstream().await;
+    let gw = Arc::new(gateway_on("", Some(base)).await);
+    let (_user, tok) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::CostUsd,
+        Period::Month,
+        1,
+    )
+    .await;
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            let (gw, tok) = (gw.clone(), tok.clone());
+            tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+        })
+        .collect();
+    held_up.wait_hits(2).await;
+    assert_eq!(held(&gw, SubjectKind::User, "u").cost_microusd, 0);
+    held_up.gate.add_permits(2);
+    for c in calls {
+        assert_eq!(c.await.unwrap().0, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_priced_model_reserves_its_worst_case_cost() {
+    // test-model: input 1, output 2 micro-USD per token, so the worst case is in * 1 + 10 * 2.
+    let (base, held_up) = held_upstream().await;
+    let gw = Arc::new(gateway_on(PRICES, Some(base)).await);
+    let (_user, tok) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::CostUsd,
+        Period::Month,
+        1_000_000_000,
+    )
+    .await;
+    let first = {
+        let (gw, tok) = (gw.clone(), tok.clone());
+        tokio::spawn(async move { post(&gw, "/v1/messages", &tok, &msg_body(false)).await })
+    };
+    held_up.wait_hits(1).await;
+    let input = msg_estimate(false) - 10;
+    // The prices are USD per million tokens, i.e. micro-USD per token: input * 1 + 10 * 2.
+    assert_eq!(held(&gw, SubjectKind::User, "u").cost_microusd, input + 20);
+    held_up.gate.add_permits(1);
+    assert_eq!(first.await.unwrap().0, 200);
+}
+
+#[tokio::test]
+async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        1_000_000,
+    )
+    .await;
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let tok = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: user.to_string(),
+                via: "capability:rag".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t-end".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let call = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(false))
+        .send();
+    let cut = async {
+        held_up.wait_hits(1).await;
+        let during = held_until(&gw, SubjectKind::User, "u", |h| h.tokens > 0).await;
+        drop(guard);
+        during
+    };
+    let (r, during) = tokio::join!(call, cut);
+    assert_eq!(during.tokens, msg_estimate(false));
+    assert_eq!(
+        r.unwrap().status().as_u16(),
+        401,
+        "the turn ended under the call"
+    );
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    held_up.gate.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_failing_budget_read_inserts_no_reservation() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    sqlx::query("DROP TABLE usage_budget")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let body = msg_body(false);
+    let call = post(&gw, "/v1/messages", &tok, &body);
+    let peek = async {
+        held_up.wait_hits(1).await;
+        for (kind, label) in [
+            (SubjectKind::User, "u"),
+            (SubjectKind::ChannelInstance, "chan"),
+        ] {
+            assert_eq!(
+                held(&gw, kind, label),
+                usage::Reserved::default(),
+                "{label}"
+            );
+        }
+        held_up.gate.add_permits(1);
+    };
+    let ((s, text, _), ()) = tokio::join!(call, peek);
+    assert_eq!(s, 200, "{text}");
 }

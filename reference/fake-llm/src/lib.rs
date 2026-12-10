@@ -50,7 +50,8 @@
 //! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
-//!   sleep: if the client disconnects, the handler is dropped and stops.
+//!   sleep: if the client disconnects, the handler is dropped and stops. `/v1/chat/completions` honours it the same way (read from its
+//!   last user message), so a chat call can be held open too.
 //! - `FAIL_STATUS:<code>` -- at the START of the LAST user message (after trimming; a subagent run's first user message is its bare task
 //!   text, so a run's task that begins with it fails the run's calls, while a parent turn whose `CALL_TOOL:...` text merely embeds it
 //!   in a tool argument is not failed), answers that status (`400..=599`; anything else is a loud 400) on
@@ -235,7 +236,11 @@ fn maybe_retry_once_429(state: &AppState, messages: &[WireMessage]) -> Option<Re
 /// The delay a `DELAY_MS:<n>` directive in the last user-role message asks
 /// for, capped at `DELAY_MS_CAP`. `None` when absent or `n` is not a number.
 fn requested_delay(messages: &[WireMessage]) -> Option<std::time::Duration> {
-    let text = extract_text(&messages.iter().rev().find(|m| m.role == "user")?.content);
+    delay_in_text(&extract_text(&messages.iter().rev().find(|m| m.role == "user")?.content))
+}
+
+/// [`requested_delay`] for one message text (the chat route reads its last user message itself).
+fn delay_in_text(text: &str) -> Option<std::time::Duration> {
     let rest = &text[text.find(DELAY_MS_DIRECTIVE)? + DELAY_MS_DIRECTIVE.len()..];
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     // An overflowing run of digits is still "a very long delay": cap it.
@@ -1605,6 +1610,10 @@ async fn chat_completions(
         },
         Some(_) => return reject("stream_options must be an object"),
     };
+    // Cancellable like the messages route: axum drops this future on client disconnect (or when the gateway ends the call).
+    if let Some(delay) = delay_in_text(&last_user_text) {
+        tokio::time::sleep(delay).await;
+    }
     if chat_is_scripted(obj, messages) {
         return chat_scripted(&model, obj, messages, streaming, include_usage).await;
     }

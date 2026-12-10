@@ -122,6 +122,8 @@ async fn world(o: Opts) -> W {
         run_scope: Default::default(),
         max_pre_auth: kubeclaw_coordinator::gateway::permits::DEFAULT_MAX_PRE_AUTH,
         pools: kubeclaw_coordinator::gateway::permits::PoolConfig::default(),
+        messages_server_tools: vec![],
+        max_service_calls_per_minute: 3000,
         allowed_models: vec!["m".into()],
         max_tokens_cap: 100,
         max_nested_calls_per_turn: o.max_nested,
@@ -441,7 +443,7 @@ async fn a_nested_childs_token_cannot_start_runs_either() {
     }
     let rows: Vec<(String, Option<Uuid>)> =
         sqlx::query_as("SELECT verdict, agent_run_id FROM authz_audit WHERE principal = $1 AND resource = 'agent-runs'").bind(w.principal.0).fetch_all(&w.pool).await.unwrap();
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 1, "D9: the two refusals share one key (code, via, principal, resource), so one row: {rows:?}");
     assert!(rows.iter().all(|r| r.0 == "deny" && r.1.is_some()), "{rows:?}");
     w.assert_nothing_spent(w.runs().await);
     let (status, v) = w.post(&w.token(&w.claims(VIA)), &go()).await;
@@ -490,10 +492,10 @@ async fn slot_is_shared_and_atomic() {
         assert_eq!(message(v), SLOT_TEXT, "{v}");
     }
     assert_eq!(w.runs().await, 1, "one run row");
-    // The three refused requests gave their budget unit back; the run keeps its own. Each wrote its own `not_permitted` row.
+    // The three refused requests gave their budget unit back; the run keeps its own. All three answered `not_permitted`, and (D9) they share one key, so one row.
     w.assert_budget(1);
     let rows = w.audit("agent:general").await;
-    assert_eq!(rows.iter().filter(|r| r.0 == "deny" && r.1 == "not_permitted").count(), 3, "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.0 == "deny" && r.1 == "not_permitted").count(), 1, "{rows:?}");
 }
 
 #[tokio::test]
@@ -746,7 +748,8 @@ async fn the_budget_unit_is_refunded_exactly_for_admission_refusals() {
         ("refused", AgentRunOutcome::Refused("quota".into()), 403, 1, Some("not_permitted")),
         ("denied", AgentRunOutcome::Denied("nope".into()), 403, 1, None),
         ("bad request", AgentRunOutcome::BadRequest, 400, 1, Some("invalid_request_error")),
-        ("expired", AgentRunOutcome::Expired, 403, 1, Some("not_permitted")),
+        // D9: the same key as "refused" inside the window, so its row is suppressed.
+        ("expired", AgentRunOutcome::Expired, 403, 1, None),
         ("unavailable", AgentRunOutcome::Unavailable, 503, 1, Some("operation_not_configured")),
     ];
     let mut kept = 0u32;
@@ -834,7 +837,10 @@ async fn body_refusals_are_audited_and_spend_nothing() {
     ] {
         let (s, v) = w.post_raw(&token, body).await;
         assert_eq!(s, status, "{label}: {v}");
-        expected.push(reason);
+        // D9: the three 400s share one key, so only the first writes a row.
+        if !expected.contains(&reason) {
+            expected.push(reason);
+        }
         let got: Vec<String> = w.audit("agent-runs").await.into_iter().map(|r| r.1).collect();
         assert_eq!(got, expected, "{label}");
         assert!(w.audit("agent-runs").await.iter().all(|r| r.0 == "deny" && r.2.as_deref() == Some(VIA)));
@@ -861,9 +867,9 @@ async fn an_audit_write_failure_is_a_500() {
     let w = world(Opts::default()).await;
     let mut nested = w.claims(VIA);
     nested.agent_run = Some(Uuid::new_v4().to_string());
-    // Twin: the audit table works, and the refusal is an ordinary audited 403.
-    let (status, v) = w.post(&w.token(&nested), &go()).await;
-    assert_eq!((status, message(&v).as_str()), (403, NESTED), "{v}");
+    // Twin: the audit table works, and a refusal is an ordinary audited 4xx (a body refusal, so the nested refusal below is the first on its own key, D9).
+    let (status, v) = w.post_raw(&w.token(&w.claims(VIA)), "nope".to_string()).await;
+    assert_eq!((status, code(&v).as_str()), (400, "invalid_request_error"), "{v}");
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit is down'; END $$; \
          CREATE TRIGGER refuse_audit BEFORE INSERT ON authz_audit FOR EACH ROW EXECUTE FUNCTION refuse_audit();",
@@ -874,8 +880,9 @@ async fn an_audit_write_failure_is_a_500() {
     // The same refusal can no longer be recorded: it fails closed as 500, not as the 403 it would have been.
     let (status, v) = w.post(&w.token(&nested), &go()).await;
     assert_eq!((status, code(&v).as_str()), (500, "internal_error"), "{v}");
-    // So does a body refusal.
-    let (status, v) = w.post_raw(&w.token(&w.claims(VIA)), "nope".to_string()).await;
+    // So does a body refusal that is the first on its key (an oversize body: the twin's key is already spent).
+    let big = json!({"profile": "general", "task": "x".repeat(70_000)}).to_string();
+    let (status, v) = w.post_raw(&w.token(&w.claims(VIA)), big).await;
     assert_eq!((status, code(&v).as_str()), (500, "internal_error"), "{v}");
     w.assert_nothing_spent(w.runs().await);
 }
