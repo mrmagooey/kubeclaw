@@ -644,6 +644,10 @@ async fn depth_boundary_max_ok_plus_one_refused_and_audited() {
             assert!(msg(&v).starts_with("depth_exceeded"));
         }
     }
+    // D9: a second refusal on the same key is still a 403 and writes no second row.
+    let mut c = service_claims(user, "capability:rag", 0);
+    c.depth = 4;
+    assert_eq!(post_tok(&gw, &mint(&gw.ring, &c), &body()).await.0, 403);
     let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%' AND via = 'capability:rag'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
     assert_eq!(
@@ -1240,15 +1244,20 @@ async fn a_failing_refusal_audit_write_still_fails_closed_with_500() {
     let svc = insert_user(&gw.pool, "svc:rag", "service").await;
     insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
     grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
-    let mut deep = service_claims(svc, "capability:rag", 0);
+    let control = insert_user(&gw.pool, "svc:control", "service").await;
+    grant(&gw.pool, "user", &control.to_string(), "llm:messages").await;
+    let mut deep = service_claims(control, "capability:rag", 0);
     deep.depth = 4; // > max_depth 3: a step-4 refusal, which writes via write_gateway_refusal
-    let tok = mint(&gw.ring, &deep);
-    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    let (s, v) = post_tok(&gw, &mint(&gw.ring, &deep), &body()).await;
     assert_eq!(
         (s, msg(&v).starts_with("depth_exceeded")),
         (403, true),
         "positive control: {v}"
     );
+    // D9: the refusal under test is the first on its own key (another principal), so it is not suppressed.
+    let mut deep = service_claims(svc, "capability:rag", 0);
+    deep.depth = 4;
+    let tok = mint(&gw.ring, &deep);
     sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone")
         .execute(&gw.pool)
         .await
@@ -2958,8 +2967,8 @@ async fn hook_names_and_unknown_tools_are_refused_and_the_callee_is_never_dialle
             "capability:summarise"
         )
         .await,
-        4,
-        "each hook refusal is audited: the slash name and the three dotted ones"
+        1,
+        "D9: the four hook refusals share one key (capability:echo), so one row"
     );
 }
 
@@ -3384,6 +3393,15 @@ async fn a_registered_but_undeclared_target_is_not_declared_and_audited_while_un
         )
         .await,
         1
+    );
+    // D9: a repeat of the same refusal is suppressed (still 403), the other resource above kept its own row.
+    let (s, v) = call(&gw, &tok, "secret__y").await;
+    assert_eq!(s, 403, "{v}");
+    assert!(msg(&v).starts_with("not_declared"), "{v}");
+    assert_eq!(
+        audit_count(&gw.pool, svc, "capability:secret", "deny", "capability:summarise").await,
+        1,
+        "the repeat on the same key writes no second row"
     );
     let (s, _) = call(&gw, &tok, "nobody__x").await;
     assert_eq!(s, 400, "unregistered prefix stays a plain 400");
@@ -6562,7 +6580,7 @@ async fn a_task_token_is_task_ended_the_moment_the_task_ends_whatever_its_exp() 
     // The refusals are audited as deny rows carrying the capability.
     let denied: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason = 'task_ended' AND via = 'capability:rag'")
         .bind(user).fetch_one(&gw.pool).await.unwrap();
-    assert_eq!(denied, 4);
+    assert_eq!(denied, 1, "D9: the four refusals share one key (code, via, principal, resource), so one row");
 }
 
 /// Spec §14.2: the task token is admitted to EVERY gateway operation while the task runs and refused after.
@@ -6922,7 +6940,7 @@ async fn a_tool_outside_allow_is_refused_before_quota_and_dial_with_one_deny_row
     assert_eq!(rec.calls().len(), 0, "nothing dialled");
     assert!(rec.list_identities.lock().unwrap().is_empty(), "nothing listed either");
     assert_eq!(quota_tokens(&gw.pool, user).await, before, "no quota consumed");
-    assert_eq!(deny_rows(&gw.pool, user, "tool_not_allowed").await, 2, "one deny row per refusal");
+    assert_eq!(deny_rows(&gw.pool, user, "tool_not_allowed").await, 1, "D9: both refusals share one key (same code, via, principal, resource), so one row");
     let (s, v) = call(&gw, &tok, "mail__list").await;
     assert_eq!(s, 200, "positive control: the allowed tool is called: {v}");
     assert!(quota_tokens(&gw.pool, user).await < before);
@@ -8508,4 +8526,119 @@ async fn a_service_mode_llm_call_is_never_cut() {
     let resp = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.text().await.unwrap(), ANSWER);
+}
+
+// ---------- C11 D9: refusal audit rows are rate-limited ----------
+
+async fn refusal_rows(pool: &PgPool, principal: Uuid, reason_prefix: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE $2")
+        .bind(principal).bind(format!("{reason_prefix}%")).fetch_one(pool).await.unwrap()
+}
+
+fn suppressed(reason: &str) -> f64 {
+    metric_value(&format!(r#"kubeclaw_gateway_audit_suppressed_total{{reason="{reason}"}}"#))
+}
+
+/// Same (code, via, principal, resource) inside the window: one row, the rest counted, and every refusal still answers with its own reason.
+/// A different principal or resource is a different key and writes its own row.
+#[tokio::test]
+async fn d9_repeated_refusals_write_one_row_per_key_and_count_the_suppressed_ones() {
+    let gw = start(cfg_all(), None).await;
+    let a = insert_user(&gw.pool, "svc:a", "service").await;
+    let b = insert_user(&gw.pool, "svc:b", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [a, b] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+        grant(&gw.pool, "user", &u.to_string(), "llm:embeddings").await;
+    }
+    let deep = |u: Uuid| {
+        let mut c = service_claims(u, "capability:rag", 0);
+        c.depth = 4;
+        mint(&gw.ring, &c)
+    };
+    let (ta, tb) = (deep(a), deep(b));
+    let before = suppressed("depth_exceeded");
+    for n in 0..4 {
+        let (s, v) = post_tok(&gw, &ta, &body()).await;
+        assert_eq!(s, 403, "{n}: {v}");
+        assert!(msg(&v).starts_with("depth_exceeded"), "a suppressed refusal keeps its own reason: {v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, a, "depth_exceeded").await, 1, "one row for the key");
+    assert!(suppressed("depth_exceeded") - before >= 3.0, "three suppressed rows are counted");
+    // Another principal, same code/via/resource.
+    assert_eq!(post_tok(&gw, &tb, &body()).await.0, 403);
+    assert_eq!(refusal_rows(&gw.pool, b, "depth_exceeded").await, 1, "a different principal is not hidden");
+    // Another resource, same principal.
+    let (s, _) = post_emb_tok(&gw, &ta, &emb_body()).await;
+    assert_eq!(s, 403);
+    assert_eq!(refusal_rows(&gw.pool, a, "depth_exceeded").await, 2, "a different resource is not hidden");
+    let resources: i64 = sqlx::query_scalar("SELECT count(DISTINCT resource) FROM authz_audit WHERE principal = $1 AND reason LIKE 'depth_exceeded%'")
+        .bind(a).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(resources, 2);
+}
+
+/// The security-relevant codes write every time.
+#[tokio::test]
+async fn d9_the_never_limited_codes_always_write() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    let human = insert_user(&gw.pool, "h", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    for u in [svc, human] {
+        grant(&gw.pool, "user", &u.to_string(), "llm:messages").await;
+    }
+    // wrong_kind: a service token whose sub is a human row.
+    let wk = mint(&gw.ring, &service_claims(human, "capability:rag", 0));
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &wk, &body()).await;
+        assert_eq!(s, 403);
+        assert!(msg(&v).starts_with("wrong_kind"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, human, "wrong_kind").await, 3);
+    // principal_disabled.
+    let tok = mint(&gw.ring, &service_claims(svc, "capability:rag", 0));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(svc).execute(&gw.pool).await.unwrap();
+    for _ in 0..3 {
+        let (s, v) = post_tok(&gw, &tok, &body()).await;
+        assert_eq!(s, 403);
+        assert!(msg(&v).starts_with("principal_disabled"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "principal_disabled").await, 3);
+}
+
+/// A failed first write releases the slot: the request is a 500, and the next refusal writes its row.
+#[tokio::test]
+async fn d9_a_failed_write_releases_the_slot_and_the_next_refusal_writes() {
+    let gw = start(cfg(), None).await;
+    let svc = insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true})).await;
+    grant(&gw.pool, "user", &svc.to_string(), "llm:messages").await;
+    let mut deep = service_claims(svc, "capability:rag", 0);
+    deep.depth = 4;
+    let tok = mint(&gw.ring, &deep);
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_gone").execute(&gw.pool).await.unwrap();
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    sqlx::query("ALTER TABLE authz_audit_gone RENAME TO authz_audit").execute(&gw.pool).await.unwrap();
+    assert_eq!(s, 500, "{v}");
+    let (s, v) = post_tok(&gw, &tok, &body()).await;
+    assert_eq!(s, 403, "{v}");
+    assert_eq!(refusal_rows(&gw.pool, svc, "depth_exceeded").await, 1, "the slot was released, so this refusal wrote");
+    assert_eq!(post_tok(&gw, &tok, &body()).await.0, 403);
+    assert_eq!(refusal_rows(&gw.pool, svc, "depth_exceeded").await, 1, "and now it limits");
+}
+
+/// `/mcp`: the tool exits go through the same limiter; a different tool resource is a different key.
+#[tokio::test]
+async fn d9_mcp_tool_exits_are_limited_per_resource() {
+    let (gw, _rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (svc, tok) = mcp_world(&gw, &["echo", "other"], &[("echo", json!({})), ("other", json!({}))], &["echo", "other"]).await;
+    for _ in 0..3 {
+        let (s, v) = call(&gw, &tok, "echo__kubeclaw/on_turn_pre").await;
+        assert_eq!(s, 403, "{v}");
+        assert!(msg(&v).starts_with("hook_not_callable"), "{v}");
+    }
+    assert_eq!(refusal_rows(&gw.pool, svc, "hook_not_callable").await, 1);
+    let (s, _) = call(&gw, &tok, "other__kubeclaw/on_turn_pre").await;
+    assert_eq!(s, 403);
+    assert_eq!(refusal_rows(&gw.pool, svc, "hook_not_callable").await, 2);
 }

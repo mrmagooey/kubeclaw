@@ -491,6 +491,8 @@ pub struct GatewayState {
     /// The operator cap on one task's staged output (`KUBECLAW_TASK_OUTPUT_MAX_BYTES`).
     pub(crate) task_output_max_bytes: u64,
     pub(crate) probe_limiter: tasks::ProbeLimiter,
+    /// C11 D9: one refusal audit row per (code, via, principal, resource) per window. Gateway-owned, not shared with registration's.
+    pub(crate) audit_limiter: crate::registration::Limiter,
     pub(crate) body_read_timeout: std::time::Duration,
     pub(crate) mcp_deadline: std::time::Duration,
     /// How often a nested call polls its task's liveness (production 5 s).
@@ -633,6 +635,7 @@ impl GatewayState {
             output_permits: Arc::new(Semaphore::new(task_self::OUTPUT_PERMITS)),
             task_output_max_bytes: crate::config::DEFAULT_TASK_OUTPUT_MAX_BYTES,
             probe_limiter: tasks::ProbeLimiter::default(),
+            audit_limiter: crate::registration::Limiter::new(crate::registration::AUDIT_WINDOW, crate::registration::LIMITER_CAP),
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
@@ -936,22 +939,48 @@ pub(crate) async fn refuse(
     reason: Reason,
     agent_run: Option<uuid::Uuid>,
 ) -> Reason {
-    match kubeclaw_store::audit::write_gateway_refusal(
-        &state.pool,
-        principal.0,
-        via,
-        resource,
-        reason.code(),
-        agent_run,
-    )
-    .await
-    {
+    match write_refusal_row(state, principal, via, resource, reason.code(), agent_run).await {
         Ok(()) => reason,
         Err(e) => {
             tracing::error!(error = ?e, "writing a gateway refusal audit row failed; failing closed");
             Reason::Internal
         }
     }
+}
+
+/// Refusals whose every occurrence is audited: they are security-relevant (D9).
+const NEVER_LIMITED: [&str; 5] = ["bad_token", "principal_disabled", "token_revoked", "wrong_kind", "outside_run_scope"];
+/// The resource part of the limiter key is cut here; it goes last, after the bounded parts.
+const AUDIT_KEY_RESOURCE_CHARS: usize = 120;
+
+/// Writes one refusal row, at most once per (code, via, principal, resource) per window (C11 D9). A suppressed row counts in
+/// `kubeclaw_gateway_audit_suppressed_total{reason}` and returns `Ok`. A failed write releases the slot, so the next refusal writes.
+/// `policy.authorize` rows, approval rows and audit-mode notes are not rate-limited here.
+pub(super) async fn write_refusal_row(
+    state: &GatewayState,
+    principal: PrincipalId,
+    via: &str,
+    resource: &str,
+    code: &str,
+    agent_run: Option<uuid::Uuid>,
+) -> anyhow::Result<()> {
+    let key = (!NEVER_LIMITED.contains(&code)).then(|| {
+        let tail: String = resource.chars().take(AUDIT_KEY_RESOURCE_CHARS).collect();
+        crate::registration::limiter_key(code, via, &format!("{}|{tail}", principal.0))
+    });
+    if let Some(key) = &key {
+        if !state.audit_limiter.allow(key, std::time::Instant::now()) {
+            metrics::record_audit_suppressed(code);
+            return Ok(());
+        }
+    }
+    let written = kubeclaw_store::audit::write_gateway_refusal(&state.pool, principal.0, via, resource, code, agent_run).await;
+    if written.is_err() {
+        if let Some(key) = &key {
+            state.audit_limiter.forget(key);
+        }
+    }
+    written
 }
 
 /// The subagent run a verified Turn-mode delegation was minted inside (lineage only). Any other mode yields `None`: the claim
