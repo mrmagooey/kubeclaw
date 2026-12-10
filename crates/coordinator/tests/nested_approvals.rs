@@ -943,7 +943,8 @@ async fn task_and_service_mode_still_refused() {
 /// The request's overall deadline (133 s in production) does not cut a prompt short: it is stretched by the wait the prompt allows.
 #[tokio::test]
 async fn a_nested_prompt_may_outlast_the_request_deadline() {
-    let n = nested_with(Duration::from_secs(60), false, Some(Duration::from_secs(1))).await;
+    // 3 s: the dial needs at least 2 s left (C10 D5), and the prompt's wait is not counted against it.
+    let n = nested_with(Duration::from_secs(60), false, Some(Duration::from_secs(3))).await;
     let (r, turn) = begin(&n, TurnKind::Inbound).await;
     let call = spawn_mcp(
         &n,
@@ -952,10 +953,10 @@ async fn a_nested_prompt_may_outlast_the_request_deadline() {
         json!({"to": "a"}),
     );
     let (id, sha, _) = frame(&n, 0).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     assert!(
         !call.is_finished(),
-        "still waiting for the user past the 1 s request deadline"
+        "still waiting for the user past the 3 s request deadline"
     );
     decide(&n, id, &sha, "approve").await;
     assert_eq!(result_text(&call.await.unwrap().1), "mail-sent");
@@ -1158,9 +1159,9 @@ async fn the_deadline_stretch_is_refunded_when_the_prompt_ends() {
     let n = nested_opts(
         Duration::from_secs(60),
         false,
-        Some(Duration::from_secs(1)),
+        Some(Duration::from_secs(3)),
         Opts {
-            mail_delay: Some(Duration::from_secs(6)),
+            mail_delay: Some(Duration::from_secs(8)),
             ..Opts::default()
         },
     )
@@ -1174,10 +1175,16 @@ async fn the_deadline_stretch_is_refunded_when_the_prompt_ends() {
     decide(&n, id, &sha, "approve").await;
     let (status, v) = call.await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "cut off near 1 s + the wait, not after the 6 s callee: {:?}",
+        started.elapsed() < Duration::from_secs(5),
+        "cut off near the un-stretched deadline plus the wait, not after the 8 s callee: {:?}",
         started.elapsed()
     );
-    assert_ne!(status, 200, "{v}");
+    // the dial ran out of time after the approval: a clean isError (C10 D5), never a 504
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        result_text(&v),
+        "the capability did not answer in time",
+        "{v}"
+    );
     end(&n, r).await;
 }

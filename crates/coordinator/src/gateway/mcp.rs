@@ -15,7 +15,7 @@ use super::{
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ListedTool, ResolveFailure};
 use crate::capability::structured;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTarget, McpTool};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool, CAPABILITY_CALL_TIMEOUT};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -204,6 +204,7 @@ async fn run(
     let work = DEADLINE_HIT.scope(deadline_hit.clone(), DEADLINE_STRETCH.scope(stretch.clone(), dispatch(state, claims, &headers, req)));
     let mut work = Box::pin(work);
     let started = tokio::time::Instant::now();
+    stretch.set_base(started + state.mcp_deadline);
     loop {
         // A nested approval prompt stretches the deadline by the wait it allows (`stretch_deadline`); the sleep is re-armed on every wake.
         let due = started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst));
@@ -242,11 +243,32 @@ pub(super) fn stretch_deadline(by: Duration) -> DeadlineStretch {
     DeadlineStretch { cell, ms, begun: std::time::Instant::now() }
 }
 
-/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes.
+/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes. With the base
+/// (`started + mcp_deadline`, set by `run`) it is also the request's `Deadline`: `base + ms`, recomputed whenever the stretch changes
+/// because it is never stored (C10 D5).
 #[derive(Default)]
 struct Stretch {
     ms: std::sync::atomic::AtomicU64,
     changed: tokio::sync::Notify,
+    base: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Stretch {
+    fn set_base(&self, at: tokio::time::Instant) {
+        *self.base.lock().unwrap_or_else(|p| p.into_inner()) = Some(at);
+    }
+
+    /// The request's overall deadline right now: its base plus the stretch.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        let base = (*self.base.lock().unwrap_or_else(|p| p.into_inner()))?;
+        Some(base + Duration::from_millis(self.ms.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
+/// How long this request has before its overall deadline (stretches included); `None` outside a `/mcp` request. Zero once it has passed.
+pub(super) fn deadline_remaining() -> Option<Duration> {
+    let at = DEADLINE_STRETCH.try_with(|s| s.deadline()).ok()??;
+    Some(at.saturating_duration_since(tokio::time::Instant::now()))
 }
 
 pub(super) struct DeadlineStretch {
@@ -642,6 +664,10 @@ async fn run_mcp_guards(
         granted_delegation: &granted,
         turn: None,
     };
+    // The guards run inside the request deadline (C10 D5): hold it open by the longest guard budget while they run. The stretch refunds
+    // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
+    let longest = hooks::max_gateway_guard_budget(&env, &subject).await?;
+    let _stretch = (!longest.is_zero()).then(|| stretch_deadline(longest));
     hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
 }
 
@@ -667,6 +693,14 @@ const CODE_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep";
 /// `isError` text of a call past the guard hop limit (C8).
 const TEXT_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep: the guard call chain is too deep";
 const CODE_APPROVAL_REQUIRED: &str = "approval_required";
+/// C10 D5: the request deadline left less than `DIAL_FLOOR` once the guards finished.
+const CODE_DEADLINE: &str = "deadline";
+const TEXT_DEADLINE: &str = "the call had no time left after its guards";
+/// C10 D5: the dial did not answer within the time the request deadline left it.
+const CODE_CALL_TIMED_OUT: &str = "timed_out";
+const TEXT_CALL_TIMED_OUT: &str = "the capability did not answer in time";
+/// The least time a dial is given (spec D5): below it the call ends without dialling.
+const DIAL_FLOOR: Duration = Duration::from_secs(2);
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
 pub(super) enum Early {
@@ -780,7 +814,11 @@ async fn checked_call(
     if state.health.is_unreachable(&plan.y) {
         return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE).await);
     }
-    // Step 7: the tool as the callee lists it, and its arguments against that schema.
+    // Step 7: the tool as the callee lists it, and its arguments against that schema. A pinned tool re-lists on every call, so first a
+    // non-consuming look at the charge: a caller the charge would refuse never forces that dial (C10 D4).
+    if plan.cap.tools.as_ref().is_some_and(|p| p.pins.contains_key(&plan.raw)) {
+        super::precheck_target_charge(state, claims, principal, channel, QuotaKind::ToolInvocation).await?;
+    }
     let listed = listed_tool(state, claims, principal, &plan).await?;
     let tool = &listed.tool;
     let check = crate::turn::tools::ToolArgsCheck::default();
@@ -1249,6 +1287,20 @@ async fn callee_credentials(
     }
 }
 
+/// How long the dial may take: `min(CAPABILITY_CALL_TIMEOUT, remaining - 1 s)` of the request deadline. The guards (step 9) run after the
+/// charge (step 8), so the 2 s floor is checked here, after the charge too: less left than that ends the call without a dial as a clean
+/// `isError` (`CODE_DEADLINE`) with the quota unit and nested budget it was charged staying spent. Outside a request deadline (`None`)
+/// the dial keeps the capability call timeout.
+async fn dial_timeout(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId, plan: &CallPlan) -> Result<Duration, Early> {
+    let Some(remaining) = deadline_remaining() else {
+        return Ok(CAPABILITY_CALL_TIMEOUT);
+    };
+    if remaining < DIAL_FLOOR {
+        return Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await);
+    }
+    Ok(CAPABILITY_CALL_TIMEOUT.min(remaining - Duration::from_secs(1)))
+}
+
 /// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
 async fn dial_call(
     state: &GatewayState,
@@ -1272,19 +1324,24 @@ async fn dial_call(
     let (identity, delegation) = callee_credentials(state, claims, headers, principal, plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    // C10 D5: the guards are done and the time they took is counted; what is left of the request deadline bounds the dial.
+    let timeout = dial_timeout(state, claims, principal, plan).await?;
     let epoch = state.health.epoch(y);
     let raw = plan.raw.as_str();
-    // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
+    // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`) under the per-call timeout; only a broker target uses the new surface.
     let dial = async {
         match &target {
             McpTarget::Direct { endpoint } => {
-                state.capabilities.call_tool(endpoint, &identity, raw, arguments, delegation.as_deref(), &call).await
+                state.capabilities.call_tool_with_timeout(endpoint, &identity, raw, arguments, delegation.as_deref(), &call, timeout).await
             }
-            McpTarget::Broker { .. } => state
-                .capabilities
-                .call_tool_at(&target, &identity, raw, arguments, None, None, &call)
+            McpTarget::Broker { .. } => {
+                crate::capability::within(
+                    timeout,
+                    state.capabilities.call_tool_at(&target, &identity, raw, arguments, None, None, &call),
+                )
                 .await
-                .map(|o| o.result),
+                .map(|o| o.result)
+            }
         }
     };
     // Step 11: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
@@ -1292,6 +1349,10 @@ async fn dial_call(
         return Err(tool_exit(state, claims, principal, plan, CODE_CANCELLED, TEXT_CALL_CANCELLED).await);
     };
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
+    // A dial that ran out of time after the charge is a clean isError (not a 504); the health observation above counts it as a failure.
+    if called.as_ref().err().and_then(crate::capability::classify).is_some_and(|(class, _)| class == ErrorClass::Timeout) {
+        return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
+    }
     Ok(match called {
         Ok(r) => {
             // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,

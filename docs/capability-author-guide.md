@@ -427,7 +427,11 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   its input schema: ...` (`invalid_arguments`: at most five violations, argument
   values are never echoed). A schema that does not compile cannot validate and
   lets the call through. A pinned tool whose fresh listing no longer matches its
-  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A call
+  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A pinned
+  tool lists fresh on every call, so a caller the charge would refuse (a spent turn
+  or task budget, a quota at its limit) is refused with the charge's own reason
+  BEFORE that listing: the pre-check reads without taking anything, so a few
+  racing calls can still list. A call
   refused at the charge (quota or nested budget) publishes no activity row: the
   `tool.started` / `tool.finished` pair starts after the charge.
 - `initialize` echoes the protocol version you ask for when it is one of
@@ -444,7 +448,15 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
-- Limits: each request has a 133 s deadline (504 `timeout_error`); callee
+- Limits: each request has a 133 s deadline (504 `timeout_error`). Guard time
+  does not use it up: while the `on_tool_call` guards run, the deadline is held
+  open by the longest guard budget and keeps only the time the guards used. The
+  dial gets `min(120 s, time left - 1 s)`. Guards run after the charge, so when
+  less than 2 s is left once they finish the call is not dialled and ends as an
+  `isError` result `the call had no time left after its guards` (`deadline`),
+  and a dial that does not answer in time ends as `the capability did not answer
+  in time` (`timed_out`, a failed health observation); both are audited and
+  counted, and the quota unit and nested budget stay spent. Callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object

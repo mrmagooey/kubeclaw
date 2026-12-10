@@ -6805,6 +6805,84 @@ async fn a_pinned_tool_lists_fresh_every_call_and_an_unpinned_tool_reads_the_cac
     assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the pinned tool bypasses the cache");
 }
 
+/// C10 D4: a pinned tool re-lists on every call, so a caller whose charge would be refused must not reach the listing dial.
+fn pin_of(tool: &str) -> String {
+    kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool(tool))
+}
+
+#[tokio::test]
+async fn a_spent_turn_budget_with_a_pinned_tool_is_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    // positive control: the one unit is spent by an unpinned call (listed once, from the cache afterwards)
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "{v}");
+    let (listed, dialled) = (rec.list_identities.lock().unwrap().len(), rec.calls().len());
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("nested_budget_exceeded"), "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), listed, "the pinned tool was not re-listed");
+    assert_eq!(rec.calls().len(), dialled, "and not dialled");
+}
+
+#[tokio::test]
+async fn a_spent_task_budget_with_a_pinned_tool_is_task_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 1;
+    let (gw, rec) = start_mcp(c, Recorder::default().with_tools(&ep("echo"), &["send"])).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'echo'")
+        .bind(json!({"pins": {"send": pin_of("send")}}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let spent = new_task(&gw, user, "t-spent").await;
+    kubeclaw_store::task::consume_task_budget(&gw.pool, spent, 1).await.unwrap();
+    let (s, v) = call(&gw, &task_token(&gw, user, spent), "echo__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    // positive control: a fresh task passes the pre-check and lists
+    let fresh = new_task(&gw, user, "t-fresh").await;
+    let (s, v) = call(&gw, &task_token(&gw, user, fresh), "echo__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_quota_at_its_limit_with_a_pinned_tool_is_quota_exceeded_with_no_listing_dial() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert_eq!(msg_code(&v), "quota_exceeded", "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    assert_eq!(quota_tokens(&gw.pool, user).await, 0.0, "the pre-check consumed nothing");
+    // positive control: with a token left the same call lists and dials
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unverified_and_costs_no_quota() {
     for case in ["drifted", "listing_error", "tool_missing"] {

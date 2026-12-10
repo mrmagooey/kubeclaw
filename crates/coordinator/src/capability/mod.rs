@@ -378,6 +378,18 @@ pub fn truncation_text(omitted: u64) -> String {
     format!("[output truncated by the capability: {omitted} bytes omitted]")
 }
 
+/// Runs `call` for at most `timeout`: its error, or a typed `Timeout` `CapabilityError` when the time is up (the call is dropped).
+pub async fn within<T>(timeout: std::time::Duration, call: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    match tokio::time::timeout(timeout, call).await {
+        Ok(r) => r,
+        Err(_) => Err(CapabilityError::err(
+            ErrorClass::Timeout,
+            None,
+            format!("capability call timed out after {} ms", timeout.as_millis()),
+        )),
+    }
+}
+
 #[async_trait]
 pub trait CapabilityClient: Send + Sync {
     /// `initialize` then `tools/list`. Called once per turn per capability.
@@ -393,6 +405,23 @@ pub trait CapabilityClient: Send + Sync {
         delegation: Option<&str>,
         call: &CallContext,
     ) -> anyhow::Result<CallResult>;
+
+    /// `call_tool` under a per-call `timeout` that replaces the client's own request timeout for this call (C10 D5: the gateway passes
+    /// what is left of its `/mcp` deadline). A call that does not finish in time is dropped (the callee gets MCP `notifications/cancelled`)
+    /// and fails with a typed `Timeout` error, the class a request timeout has.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool_with_timeout(
+        &self,
+        endpoint: &str,
+        token: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+        delegation: Option<&str>,
+        call: &CallContext,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<CallResult> {
+        within(timeout, self.call_tool(endpoint, token, tool, arguments, delegation, call)).await
+    }
 
     /// `call_tool` that also returns the result's `_meta`. Only the TURN LOOP's capability arm calls it
     /// (spec R2): hooks and the gateway's nested `/mcp` calls keep `call_tool`, which drops `_meta`, so
@@ -518,6 +547,26 @@ pub type TaskNotice = (String, String, String, String);
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn call_tool_with_timeout_ends_a_slow_call_as_a_typed_timeout_and_lets_a_fast_one_through() {
+        use crate::capability::fake::FakeCapability;
+        let result = CallResult { content: serde_json::json!([]), is_error: false, structured_content: None };
+        let fake = FakeCapability::new(Vec::new(), std::collections::HashMap::from([("t".to_string(), result)]))
+            .with_delay("http://slow/mcp", Duration::from_secs(30));
+        let ctx = CallContext::default();
+        let started = std::time::Instant::now();
+        let e = fake
+            .call_tool_with_timeout("http://slow/mcp", "tok", "t", serde_json::json!({}), None, &ctx, Duration::from_millis(100))
+            .await
+            .expect_err("a call slower than its timeout fails");
+        assert!(started.elapsed() < Duration::from_secs(5), "ended at the per-call timeout, not the callee's pace");
+        assert_eq!(classify(&e).map(|c| c.0), Some(ErrorClass::Timeout), "{e}");
+        let ok = fake
+            .call_tool_with_timeout("http://fast/mcp", "tok", "t", serde_json::json!({}), None, &ctx, Duration::from_secs(5))
+            .await;
+        assert!(ok.is_ok(), "a call inside its timeout is unchanged: {ok:?}");
+    }
 
     #[test]
     fn broker_url_joins_the_base_the_entry_and_the_endpoint_path_and_query() {

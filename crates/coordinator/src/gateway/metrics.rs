@@ -10,7 +10,7 @@
 //! - `kubeclaw_gateway_listing_total{result}`: one count per cached callee listing, `hit`, `miss` or `failed` (D2).
 //!
 //! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
-//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
+//! `tool_unknown`, `tool_unverified`, `deadline` (no time left after the guards), `timed_out` (the dial did not answer in time), `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
 //! and `client_closed` (request dropped before its response head).
 //! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
 

@@ -1553,6 +1553,21 @@ pub(crate) async fn run_gateway_tool_call_hooks(
     Ok(outcome)
 }
 
+/// The longest time budget among the `on_tool_call` guards a `/mcp` call may run (0 when none): the rows `run_phase_in` starts from (every
+/// manifest declaring the hook, less the caller's own). Scope and authorization may drop some later, so this is an upper bound; the
+/// caller stretches the request deadline by it and the stretch refunds what the guards did not use (C10 D5).
+pub(crate) async fn max_gateway_guard_budget(env: &GuardEnv<'_>, subject: &GuardSubject<'_>) -> anyhow::Result<std::time::Duration> {
+    let kind = HookKind::OnToolCall;
+    let rows = load_all_capability_manifests(env.pool).await?;
+    Ok(rows
+        .iter()
+        .filter(|r| subject.skip_capability != Some(r.name.as_str()))
+        .filter(|r| kubeclaw_store::hook_names::declared_spelling(&r.hooks, kind.hook()).is_some())
+        .map(|r| r.hook_budget(kind.hook()))
+        .max()
+        .unwrap_or_default())
+}
+
 /// Prepends the `arguments were modified by guard <cap>` text block to a dispatched result's `content` (spec 4.6). A result that
 /// is not an object is left alone.
 pub fn prepend_modified_note(result: &mut serde_json::Value, capability: &str) {

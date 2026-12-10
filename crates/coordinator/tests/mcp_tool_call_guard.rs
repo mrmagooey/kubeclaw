@@ -1319,14 +1319,15 @@ async fn nested_refusals_finish_with_their_refused_by() {
     }
 }
 
-/// A handler future dropped mid-call (the request deadline) still closes the started row: one finish, with `via`, code `cancelled`.
+/// A handler future dropped mid-call (a client disconnect) still closes the started row: one finish, with `via`, code `cancelled`.
 #[tokio::test]
 async fn a_dropped_nested_call_finishes_once_with_via_and_cancelled() {
-    let w = world_with_deadline(Some(Duration::from_millis(300)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
+    // The request is dropped by the caller going away (the deadline now ends a slow dial cleanly, see D5).
+    let w = world(&[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
     give_quota(&w).await;
     let (_, ev) = tool_events(&w, async {
-        let _ = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), call(&w, &w.turn_token, "echo__echo", json!({"text": "x"}))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     })
     .await;
     assert_eq!(ev.iter().map(|e| e.0).collect::<Vec<_>>(), ["tool.started", "tool.finished"], "{ev:?}");
@@ -1382,4 +1383,58 @@ async fn activity_filtered_reflects_the_nested_pass() {
         seen.push((ev[1].1["filtered"].as_str().unwrap_or("?").to_string(), want));
     }
     assert!(seen.iter().all(|(got, want)| got == want), "{seen:?}");
+}
+
+// ---- C10 D5: guard time counts inside the /mcp deadline, and a call that runs out of time ends cleanly ----
+
+const NO_TIME_TEXT: &str = "the call had no time left after its guards";
+const TIMED_OUT_TEXT: &str = "the capability did not answer in time";
+
+fn slow_guard_cfg() -> GuardDef {
+    gd("ga", json!({"scope": "all", "budget_secs": 30}), false)
+}
+
+/// A guard with a 30 s budget that takes longer than the whole base deadline still lets the call be dialled: the guard's budget stretches
+/// the deadline and the refund keeps only the time it used.
+#[tokio::test]
+async fn a_slow_guard_inside_its_budget_does_not_end_the_call_in_a_504_and_the_call_is_dialled() {
+    let cap = answer(base(), "ga", None).with_delay(&ep("ga"), Duration::from_millis(3500));
+    let w = world_with_deadline(Some(Duration::from_secs(3)), &[slow_guard_cfg()], cap, true).await;
+    give_quota(&w).await;
+    let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(!is_error(&v), "{v}");
+    assert_eq!((guard_dials(&w, "ga"), callee_dials(&w)), (1, 1), "the guard ran and the callee was dialled");
+}
+
+/// A guard that outlasts the whole deadline is not a 504 (its budget holds the deadline open and the refund keeps the time it used), but
+/// the time left once it is done is under the 2 s floor: no dial, a clean isError, the quota stays spent, one audit row.
+#[tokio::test]
+async fn a_guard_that_leaves_less_than_two_seconds_ends_the_call_deadline_after_the_charge_with_no_dial() {
+    let cap = answer(base(), "ga", None).with_delay(&ep("ga"), Duration::from_millis(2000));
+    let w = world_with_deadline(Some(Duration::from_millis(1500)), &[slow_guard_cfg()], cap, true).await;
+    give_quota(&w).await;
+    let before = tool_invocation_tokens(&w).await;
+    let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(s, 200, "a clean tool result, not a 504: {v}");
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], NO_TIME_TEXT, "{v}");
+    assert_eq!(guard_dials(&w, "ga"), 1, "the guard ran");
+    assert_eq!(callee_dials(&w), 0, "never dialled");
+    assert_eq!(tool_invocation_tokens(&w).await, before - 1.0, "the quota unit stays spent");
+    assert_eq!(audit_reason_rows(&w, "deadline").await, 1);
+}
+
+/// A dial that outlasts the remaining time ends as `timed_out` before the request deadline fires.
+#[tokio::test]
+async fn a_dial_that_outlasts_the_remaining_time_is_call_timed_out_after_the_charge() {
+    let w = world_with_deadline(Some(Duration::from_secs(3)), &[], base().with_delay(&ep("echo"), Duration::from_secs(30)), true).await;
+    give_quota(&w).await;
+    let before = tool_invocation_tokens(&w).await;
+    let (s, v) = call(&w, &w.turn_token, "echo__echo", json!({"text": "x"})).await;
+    assert_eq!(s, 200, "a clean tool result, not a 504: {v}");
+    assert!(is_error(&v), "{v}");
+    assert_eq!(v["result"]["content"][0]["text"], TIMED_OUT_TEXT, "{v}");
+    assert_eq!(tool_invocation_tokens(&w).await, before - 1.0, "the quota unit stays spent");
+    assert_eq!(audit_reason_rows(&w, "timed_out").await, 1);
 }
