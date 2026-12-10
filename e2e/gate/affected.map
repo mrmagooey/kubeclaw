@@ -57,7 +57,7 @@ crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_e
 crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules llm_routing voice
 crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items llm_routing voice
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools attachment_hook_contract
-crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules
+crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules gateway_gaps
 crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes managed_volumes tool_output_rules tool_direct_egress
 crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context subagents agent_run_approvals parked_approval_notices nested_agent_runs activity tool_output_rules
 crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin_api_keys admin_errors agent_run_approvals parked_approval_notices nested_agent_runs
@@ -74,7 +74,7 @@ crates/coordinator/src/parked_notice.rs parked_approval_notices agent_run_approv
 crates/coordinator/src/channel/mod.rs parked_approval_notices tool_approval structured_approvals agent_run_approvals
 crates/coordinator/src/channel/sink.rs hook_notices parked_approval_notices
 crates/policy/* structured_approvals
-reference/capability-echo/* structured_approvals
+reference/capability-echo/* structured_approvals gateway_gaps
 crates/coordinator/src/admin/* admin_api_keys admin_errors admin_item_routes admin_login admin_pagination admin_read_only registry registry_addon identity conversation_ownership principal_lifecycle quota_admin audit_admin user_disable secret_backends signed_webhook unverified_ceiling triage_batch_a registration_policy task_complete_hook small_interface_items guard_hooks task_join mandatory_hook_scope parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions group_policy subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates
 crates/coordinator/src/auth/* admin_api_keys admin_login identity conversation_ownership signed_webhook oidc_cancel registration_policy
 crates/coordinator/src/identity* admin_login identity conversation_ownership principal_lifecycle user_disable registration_policy typed_tool_failures
@@ -94,7 +94,7 @@ reference/channel-matrix/* matrix
 reference/channel-device/* device_identity conversation_context group_policy
 reference/channel-webhook/* signed_webhook
 reference/channel-web/* identity websocket registration_policy
-reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval attachment_handles task_complete_hook small_interface_items hook_notices mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_tools subagents capability_composition
+reference/capability-echo/* capability capability_conformance hook_extensions guard_hooks attachment_hook_contract background_tasks tool_approval attachment_handles task_complete_hook small_interface_items hook_notices mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_tools subagents capability_composition gateway_gaps
 reference/capability-external/* capability_credentials capability_user_credentials capability_health workload_identity
 reference/capability-auth-proxy/* capability_auth_proxy capability_upstream
 reference/capability-summarise/* capability capability_conformance mandatory_hook_scope
@@ -107,7 +107,7 @@ reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
-reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice
+reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice gateway_gaps
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
 deploy/components/metrics/* metrics_endpoint runtime_visibility install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
@@ -158,7 +158,7 @@ crates/coordinator/src/turn/mod.rs channel_output
 crates/coordinator/src/turn/body.rs channel_output
 crates/store/src/output.rs channel_output
 reference/channel-http/* channel_output
-reference/fake-llm/* channel_output
+reference/fake-llm/* channel_output gateway_gaps
 conformance/* channel_output
 crates/coordinator/src/channel/* channel_output
 crates/store/src/conversation.rs channel_output
@@ -180,7 +180,7 @@ crates/store/src/tool_output_rule.rs tool_output_rules
 crates/coordinator/src/admin/tool_output_rule_routes.rs tool_output_rules
 crates/proto/proto/kubeclaw/channel/v1/channel.proto thinking
 reference/channel-http/* thinking
-reference/fake-llm/* thinking
+reference/fake-llm/* thinking gateway_gaps
 conformance/* thinking
 crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
@@ -257,11 +257,11 @@ crates/coordinator/src/admin/* journeys
 crates/coordinator/src/channel/* journeys
 crates/coordinator/src/usage* journeys
 crates/store/src/* journeys
-reference/fake-llm/* journeys
+reference/fake-llm/* journeys gateway_gaps
 reference/tool-http-get/* journeys
 reference/tool-slow/* journeys
 crates/coordinator/src/turn/stt.rs journeys
-reference/capability-echo/* journeys
+reference/capability-echo/* journeys gateway_gaps
 # journeys_interfaces.rs: OIDC web, the agent-run API, a signed webhook channel onboarded with the CLI, Matrix plus channel-http.
 crates/coordinator/src/turn/* journeys_interfaces
 crates/coordinator/src/admin/* journeys_interfaces

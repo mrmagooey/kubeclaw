@@ -168,3 +168,4 @@
 0.00 docs_voice 8
 0.00 docs_scenario_review 4
 40.00 voice 4
+8.00 gateway_gaps 1

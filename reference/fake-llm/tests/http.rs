@@ -266,6 +266,27 @@ async fn delay_ms_holds_the_response_then_replies_normally() {
 }
 
 #[tokio::test]
+async fn delay_ms_holds_a_chat_completion_too_and_a_drop_ends_the_wait() {
+    let chat = |text: &str| {
+        let body = serde_json::json!({"model": "fake-chat-1", "messages": [{"role": "user", "content": text}]});
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let started = std::time::Instant::now();
+    let resp = app().oneshot(chat("DELAY_MS:400 hi")).await.unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(400), "responded after only {:?}", started.elapsed());
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("fake chat reply to: DELAY_MS:400 hi"));
+    let r = tokio::time::timeout(std::time::Duration::from_millis(200), app().oneshot(chat("DELAY_MS:600000"))).await;
+    assert!(r.is_err(), "a dropped chat request stops waiting");
+}
+
+#[tokio::test]
 async fn a_dropped_request_stops_the_delay() {
     // Dropping the in-flight future (what axum does on client disconnect)
     // must end the wait at once, not after the 10 minute cap.
