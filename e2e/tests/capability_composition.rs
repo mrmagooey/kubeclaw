@@ -3323,6 +3323,9 @@ fn a_guard_own_token_call_is_refused_guard_hops_required() -> Result<()> {
         json!({CALL_HOOK: {"scope": "all", "budget_secs": 10}}),
     )?;
     let _disable_echo = DisableSvcEcho(&admin);
+    // A previous run's DisableSvcEcho left svc:echo disabled, and mint refuses a disabled principal (409). `enable` is
+    // idempotent and fails only when the principal does not exist yet (the mint then creates it), so its result is ignored.
+    let _ = admin.cli_raw(&["user", "enable", "svc:echo"]);
     let own = admin.service_token_for("echo", "mint", "mcp-hops-req")?;
     let body = json!({"name": "echo__echo", "arguments": {"text": "x"}});
 

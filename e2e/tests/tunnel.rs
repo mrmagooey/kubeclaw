@@ -941,9 +941,9 @@ fn minting_an_entry_outside_the_channel_types_allowed_entries_is_refused_control
         "minting a real catalog entry outside this channel type's own allowed_entries must be refused: {stderr}"
     );
     assert!(
-        stderr.contains("allowed_entries") && stderr.contains(POSTGRES_IP_ENTRY),
+        stderr.contains("allowed_entries") && stderr.contains("invalid_entries"),
         "refusal must be attributable to the allowed_entries boundary specifically, not some \
-         other 400 -- got stderr: {stderr}"
+         other 400 (the fixed message no longer echoes the entry id) -- got stderr: {stderr}"
     );
 
     // Control: the same channel type, naming the entry IT DOES allow, succeeds.

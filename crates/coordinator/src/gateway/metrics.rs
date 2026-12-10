@@ -7,8 +7,10 @@
 //! - `kubeclaw_gateway_tool_calls_total{capability,outcome}` and `kubeclaw_gateway_tool_call_seconds{capability}`:
 //!   one observation per `/mcp tools/call` exit from the check phase on (`record_tool_call`, called once per call from `gateway::mcp`).
 //!
-//! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled`, `capability_unavailable`,
-//! `tool_unknown`, `tool_unverified`, `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
+//! - `kubeclaw_gateway_listing_total{result}`: one count per cached callee listing, `hit`, `miss` or `failed` (D2).
+//!
+//! `outcome` is a `Reason::code()` (including `outside_run_scope` and `outside_key_scope`) or one of `ok`, `callee_error`, `cancelled` (the turn or task ended), `client_cancelled` (the caller sent `notifications/cancelled`), `capability_unavailable`,
+//! `tool_unknown`, `tool_unverified`, `deadline` (no time left after the guards), `timed_out` (the dial did not answer in time), `invalid_arguments`, `already_finished` (a second finish on the task self route), plus `method_not_found` / `invalid_request` (a JSON-RPC error answer on `/mcp`)
 //! and `client_closed` (request dropped before its response head).
 //! Outcome and latency are taken at the response head; the in-flight gauge covers a stream's lifetime.
 
@@ -56,7 +58,7 @@ static IN_FLIGHT: GaugeVec = GaugeVec::new(
 );
 static TOOL_CALLS: CounterVec = CounterVec::new(
     "kubeclaw_gateway_tool_calls_total",
-    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, gateway_timeout when the request deadline ended the call, or a refusal's wire code such as outside_run_scope or outside_key_scope); every exit from the check phase on is counted once.",
+    "Tool calls made through the gateway /mcp endpoint by callee capability and outcome (ok, callee_error, cancelled when the turn or task ended, client_cancelled when the caller sent notifications/cancelled, capability_unavailable, tool_unknown, tool_unverified, invalid_arguments, deadline when no time was left after the guards, timed_out when the dial did not answer in time, gateway_timeout when the request deadline ended the call, or a refusal's wire code such as outside_run_scope or outside_key_scope); every exit from the check phase on is counted once.",
     &["capability", "outcome"],
 );
 static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(
@@ -64,6 +66,18 @@ static TOOL_CALL_SECONDS: HistogramVec = HistogramVec::new(
     "Duration of a gateway /mcp tool call in seconds by callee capability, from admission to the result.",
     &["capability"],
     BUCKETS,
+);
+
+static LISTINGS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_listing_total",
+    "Callee tool listings the gateway resolved through its listing cache (tools/list and the tools/call validation listing; a pinned tool's fresh listing is not counted) by result: hit (served from the cache, no dial), miss (this caller dialled the callee) or failed (the listing failed, timed out or is a remembered failure).",
+    &["result"],
+);
+
+static STREAM_CUTS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_stream_cuts_total",
+    "LLM proxy streams (messages, chat) the gateway cut after the response started because the caller's turn or task ended, by route and outcome (turn_ended or task_ended). The request counter counts such a stream by its 200 head.",
+    &["route", "outcome"],
 );
 
 static EGRESS_RATE_LIMITED: CounterVec = CounterVec::new(
@@ -132,6 +146,16 @@ fn record_request_into(
 pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
     TOOL_CALLS.inc(&[capability, outcome]);
     TOOL_CALL_SECONDS.observe(&[capability], elapsed.as_secs_f64());
+}
+
+/// Records one LLM stream cut after its response started; `outcome` is `turn_ended` or `task_ended`.
+pub fn record_stream_cut(route: &str, outcome: &str) {
+    STREAM_CUTS.inc(&[route, outcome]);
+}
+
+/// Records one cached-listing resolution; `result` is `hit`, `miss` or `failed`.
+pub fn record_listing(result: &str) {
+    LISTINGS.inc(&[result]);
 }
 
 /// Entry point of the in-flight gauge.
@@ -237,6 +261,14 @@ pub fn render(out: &mut String) {
     for pool in ["pre_auth", "llm", "mcp", "mcp_nested", "other", "egress"] {
         IN_FLIGHT.with(&[pool]);
     }
+    for result in ["hit", "miss", "failed"] {
+        LISTINGS.with(&[result]);
+    }
+    for route in ["messages", "chat"] {
+        for outcome in ["turn_ended", "task_ended"] {
+            STREAM_CUTS.with(&[route, outcome]);
+        }
+    }
     EGRESS_RATE_LIMITED.with(&["broker"]);
     EGRESS_DROPPED.with(&["erased"]);
     for result in ["stored", "folded", "invalid"] {
@@ -247,6 +279,8 @@ pub fn render(out: &mut String) {
     IN_FLIGHT.render(out);
     TOOL_CALLS.render(out);
     TOOL_CALL_SECONDS.render(out);
+    LISTINGS.render(out);
+    STREAM_CUTS.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);
@@ -278,6 +312,7 @@ mod tests {
             ("kubeclaw_gateway_in_flight", "gauge"),
             ("kubeclaw_gateway_tool_calls_total", "counter"),
             ("kubeclaw_gateway_tool_call_seconds", "histogram"),
+            ("kubeclaw_gateway_stream_cuts_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(

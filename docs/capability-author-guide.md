@@ -35,7 +35,7 @@ means nothing is declared):
 - `tasks`: boolean, capabilities only (a tool manifest cannot): lets you report and complete
   **background tasks** (section 5g). Removing it later cancels your running tasks on the next sweep.
 - `agents`: capabilities only: up to 20 agent profile names (validated like profile names, no duplicates). Lets you start subagent runs from a live turn through `POST /v1/agent-runs` for exactly those profiles (section 5q). Listing a profile hands this capability that profile's whole tool set (section 5q, "Reach"). An older coordinator replica refuses a manifest that carries it (INSTALL "Operating subagents", rollout).
-- `capabilities`: unique names matching `^[a-z0-9_]+$`; each must be registered
+- `capabilities`: at most 32 unique names matching `^[a-z0-9_]+$`; each must be registered
   at `put` time, must not be your own name and must not be a reserved name
   (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`). Section 5a describes the call path.
 - A tool with `uses.llm` must not declare a credential whose catalog entry
@@ -346,12 +346,19 @@ from" in section 2. Present the token in
 `x-kubeclaw-delegation` (or `x-api-key`). The endpoint is stateless: `POST`
 only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session ids.
 
-- Methods: `initialize`, `ping`, `notifications/*` (202), `tools/list`,
-  `tools/call`. Anything else is a JSON-RPC `-32601`.
+- Methods: `initialize`, `ping`, `notifications/*` (202; `notifications/cancelled`
+  also ends a call, see Cancelling a call below), `tools/list`, `tools/call`. Anything else is a JSON-RPC `-32601`.
 - Naming: a tool is `<Y>__<tool>` (double underscore; `/` is not used), where
   `Y` is a capability in your `uses.capabilities`. `tools/list` returns only
   capabilities that are both declared and permitted for the invoking user;
-  it is not charged against quota or the nested budget. `kubeclaw/` hook names
+  it is not charged against quota or the nested budget. A stored manifest over
+  the 32-name cap lists, and may call, only its first 32 names in sorted order
+  (a call to the 33rd is `not_declared`); it cannot be registered again, for any edit,
+  until the list is trimmed. Each callee's listing is taken at most once per
+  10 seconds per (callee, user, epoch) and shared with `tools/call`, with at most
+  8 callees dialled at once, so `tools/list` costs no dial on a hit. It still reads
+  the registry and writes one authorize audit row per declared callee.
+  `kubeclaw/` hook names
   are never listed. A name that matches more than one declared prefix is
   refused 400 `ambiguous tool name`.
 - Each `tools/call` is checked, in this order: the session (token, depth, and
@@ -401,7 +408,12 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   `KUBECLAW_GATEWAY_RUN_SCOPE=audit` to allow such calls while migrating; each one is then audited as `outside_run_scope_audit`.
 - The tool definition is fetched with one listing of the callee per call
   (with the identity `tools/list` would use), kept for 10 seconds per
-  (callee, user, health state) and shared by concurrent calls, so a burst of
+  (callee, user, epoch) and shared by concurrent calls (and by `tools/list`). The epoch
+  changes when the capability is registered (a new or changed manifest, the endpoint
+  included), not when its health changes, so a listing is reused across health
+  transitions within the 10 seconds. The identity token of a listing carries no
+  channel and no conversation (only the call's own token does), so a callee's
+  `tools/list` must not depend on either: it never sees them. A burst of
   calls to one callee costs one listing. A tool you pin in `tools.pins` is
   always listed fresh. A listing that fails, times out (4 s) or is cut short
   never reads as "unknown tool", and a failed listing is remembered for 2 s so a
@@ -413,9 +425,14 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
   `could not verify the tool definition` (`tool_unverified`: the listing failed,
   timed out or was incomplete), and `arguments for tool <Y>__<tool> do not match
   its input schema: ...` (`invalid_arguments`: at most five violations, argument
-  values are never echoed). A schema that does not compile cannot validate and
+  values are never echoed), and `the caller cancelled the call`
+  (`client_cancelled`, below; a call whose turn or task ended is `cancelled`). A schema that does not compile cannot validate and
   lets the call through. A pinned tool whose fresh listing no longer matches its
-  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A call
+  pin stays the 403 `tool_pin_unverified`, now before any quota is spent. A pinned
+  tool lists fresh on every call, so a caller the charge would refuse (a spent turn
+  or task budget, a quota at its limit) is refused with the charge's own reason
+  BEFORE that listing: the pre-check reads without taking anything, so a few
+  racing calls can still list. A call
   refused at the charge (quota or nested budget) publishes no activity row: the
   `tool.started` / `tool.finished` pair starts after the charge.
 - `initialize` echoes the protocol version you ask for when it is one of
@@ -432,7 +449,43 @@ only (`GET` and `DELETE` are 405), one JSON-RPC object per request, no session i
 - Depth: Coordinator to X is 1; X to Y is 2; Y to Z is 3; Z to W is refused
   (`depth_exceeded`, default `KUBECLAW_GATEWAY_MAX_DEPTH` 3, checked before
   the callee is dialled).
-- Limits: each request has a 133 s deadline (504 `timeout_error`); callee
+- Cancelling a call: a caller ends its own in-flight `tools/call` by POSTing
+  `notifications/cancelled` with `params.requestId` set to the JSON-RPC `id` of
+  that call, with a token for the same `sub`, `via`, turn, task or service scope
+  and depth (a separate request, possibly on another connection). The call stops
+  at once, wherever it is after the check phase (the guards, an approval prompt,
+  the dial); the callee receives MCP `notifications/cancelled`, and a stretch the
+  guards held on the deadline is given back. The caller of the cancelled call gets
+  the `isError` result `the caller cancelled the call`, audited as
+  `client_cancelled` (its own code: `cancelled` stays the code of a call whose turn
+  or task ended) and counted as outcome `client_cancelled`. A cancel is seen only
+  after the listing (step 7), at the check just before the charge, or after the
+  charge; while the listing runs the call carries on to that check. A call
+  cancelled at that check spends nothing; after the charge the quota unit and
+  nested budget stay spent. A notification that the gateway admits (a valid token
+  of a live turn, a running task or a service) is always answered 202, whether
+  or not it found a call: an id that is unknown, finished, not yet registered,
+  mistyped or another caller's has no effect. An ended turn or a bad token gets
+  its normal refusal, not 202. The `id` matches by type: a number and the same digits as a string are
+  different ids. A caller that reuses a JSON-RPC id while the first call with it
+  is still in flight loses cancellation for the second call (the first stays
+  cancellable and is never displaced), so use a fresh id per call. Cancellation
+  state is in memory on one coordinator replica. In service mode the key is the
+  capability's service principal, which is one trust domain: any holder of that
+  capability's service token is the same caller and can cancel its service calls.
+- Limits: each request has a 133 s deadline (504 `timeout_error`). Guard time
+  does not use it up: while the `on_tool_call` guards run, the deadline is held
+  open by the longest guard budget and keeps only the time the guards used. The
+  dial gets `min(120 s, time left - 1 s)`. Guards run after the charge, so when
+  less than 2 s is left once they finish the call is not dialled and ends as an
+  `isError` result `the call had no time left after its guards` (`deadline`),
+  and a dial that does not answer in time ends as `the capability did not answer
+  in time` (`timed_out`, a failed health observation; any dial timeout, the client's
+  own 120 s one included, ends this way, where it used to end as `capability call
+  failed`); both are audited and counted, and the quota unit and nested budget
+  stay spent. The stretch is bounded by the single longest guard budget, so
+  several sequential slow guards can still exceed it: "no 504 after the charge"
+  holds only up to that point. Callee
   responses are capped at 1 MiB. A callee transport or JSON-RPC failure comes
   back as a normal result with `isError: true` and a fixed message; the
   callee's own error text is not relayed. Duplicate keys in the request object
@@ -901,6 +954,11 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   with the same bearer identity token and `Mcp-Session-Id` and no delegation header. It may arrive
   while your handler is still mid-call. You MAY stop the work. You are NOT guaranteed to receive it
   (a timeout, a restart, a network failure), and you cannot rely on it to release resources.
+- **Gateway LLM calls end with the turn.** A `/v1/messages`, `/v1/embeddings` or `/v1/chat/completions` call in flight when the
+  turn (or, with a task token, the background task) ends is cut: before any answer it returns 401 `turn_ended` (`task_ended`); a
+  stream you were already reading stops and ends with one terminal error event (Anthropic `event: error`, chat
+  `data: {"error":{...,"code":"turn_ended"}}`), after a 200. Handle both as "the caller gave up". Task mode notices within
+  the 5 s poll; service mode is never cut.
 - **Tool Jobs** are deleted (the pod is killed); nothing is sent to them.
 - **Side effects already in flight can still complete** (an upload, a purchase). The model never
   sees the result: it sees a synthetic error, `tool call interrupted before completing (the turn

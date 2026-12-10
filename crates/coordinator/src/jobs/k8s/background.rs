@@ -339,7 +339,10 @@ pub(super) mod background_tests {
         let fg = spec(None);
         assert_eq!(fg["spec"]["activeDeadlineSeconds"], 30);
         assert_eq!(fg["spec"]["ttlSecondsAfterFinished"], 300);
-        assert_eq!(fg["metadata"]["labels"], json!({"kubeclaw.io/source": "foreground"}));
+        let mut want = fg["spec"]["template"]["metadata"]["labels"].clone();
+        want["kubeclaw.io/source"] = json!("foreground");
+        assert_eq!(fg["metadata"]["labels"], want, "the Job's labels are the pod template's plus its source");
+        assert_eq!(fg["metadata"]["labels"]["kubeclaw.io/tool"], "scan_site");
     }
 
     #[tokio::test]
@@ -658,10 +661,11 @@ pub(super) mod background_tests {
         assert_eq!(bg_job_name(tid()).len(), 48);
         assert_eq!(bg_secret_name(tid()), format!("kubeclaw-bg-token-{TASK}"));
         assert_eq!(bg_secret_name(tid()).len(), 54);
-        assert_eq!(
-            j["metadata"]["labels"],
-            json!({"kubeclaw.io/source": "background", "kubeclaw.io/task-id": TASK, "kubeclaw.io/tool": "scan_site"})
-        );
+        let mut want = j["spec"]["template"]["metadata"]["labels"].clone();
+        want["kubeclaw.io/source"] = json!("background");
+        want["kubeclaw.io/task-id"] = json!(TASK);
+        assert_eq!(j["metadata"]["labels"], want, "the Job's labels are the pod template's plus source and task id");
+        assert_eq!(j["metadata"]["labels"]["kubeclaw.io/tool"], "scan_site");
         assert!(
             j["metadata"].get("annotations").is_none(),
             "kubeclaw.io/fed is absent until fed"

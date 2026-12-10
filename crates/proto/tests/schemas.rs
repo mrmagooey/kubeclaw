@@ -1097,6 +1097,23 @@ fn uses_agents_is_a_bounded_list_of_profile_names_on_capabilities_only() {
     );
 }
 
+#[test]
+fn uses_capabilities_is_capped_at_32_on_both_manifest_kinds() {
+    let with = |m: serde_json::Value, n: usize| {
+        let mut m = m;
+        let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        m["uses"] = json!({"capabilities": names});
+        m
+    };
+    for (kind, base) in [
+        (SchemaKind::ManifestCapability, capability_with(json!({}))),
+        (SchemaKind::ManifestTool, tool_with(json!({}))),
+    ] {
+        assert!(validate(kind, &with(base.clone(), 32)).is_ok(), "32 is the limit: {kind:?}");
+        assert!(validate(kind, &with(base, 33)).is_err(), "33 is refused: {kind:?}");
+    }
+}
+
 fn bg_tool_with(extra: serde_json::Value) -> serde_json::Value {
     let mut v = json!({"name":"scan_site","image":"ghcr.io/x@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                        "description":"d","args_json_schema":{},"credentials":[],

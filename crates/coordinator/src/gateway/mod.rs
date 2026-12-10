@@ -14,6 +14,7 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+pub(crate) mod inflight;
 pub(crate) mod listing;
 pub mod mcp;
 pub(crate) mod nested_rules;
@@ -486,6 +487,8 @@ pub struct GatewayState {
     pub(crate) mcp_deadline: std::time::Duration,
     /// How often a nested call polls its task's liveness (production 5 s).
     pub(crate) task_poll_interval: std::time::Duration,
+    /// C10 D7: the in-flight `/mcp tools/call`s a `notifications/cancelled` can end.
+    pub(crate) inflight: Arc<inflight::Inflight>,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
@@ -625,6 +628,7 @@ impl GatewayState {
             body_read_timeout: BODY_READ_TIMEOUT,
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
+            inflight: Arc::default(),
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
@@ -1335,6 +1339,44 @@ pub(crate) async fn admit_target_charge(
         }
     }
     Ok(())
+}
+
+/// C10 D4: what `admit_target_charge` would answer for `charge` right now, without taking anything (a pinned tool's re-list runs
+/// before the charge, so a call the charge would refuse must not reach it). The same reasons, in the same order: the turn budget (a
+/// turn that is not live is `TurnEnded`), the task budget, then the quota. Racy by design: the real charge stays atomic, and this only
+/// lowers the rate of listing dials a refused caller can force.
+pub(crate) async fn precheck_target_charge(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    channel: &Option<ChannelInstanceId>,
+    charge: QuotaKind,
+) -> Result<(), Reason> {
+    if claims.mode == DelegationMode::Turn {
+        let used = state.live_turns.nested_calls(claims.turn_id.as_deref().unwrap_or_default());
+        match used {
+            None => return Err(Reason::TurnEnded),
+            Some(n) if n >= state.config.max_nested_calls_per_turn => return Err(Reason::BudgetExceeded),
+            Some(_) => {}
+        }
+    }
+    if claims.mode == DelegationMode::Task {
+        let task_id = task_id_of(claims).ok_or(Reason::BadToken)?;
+        match kubeclaw_store::task::task_budget_remaining(&state.pool, task_id, state.config.max_nested_calls_per_task)
+            .await
+            .map_err(internal("gateway task budget read failed"))?
+        {
+            kubeclaw_store::task::TaskBudget::Allowed { .. } => {}
+            kubeclaw_store::task::TaskBudget::Exceeded => return Err(Reason::TaskBudgetExceeded),
+            kubeclaw_store::task::TaskBudget::NotRunning => return Err(Reason::TaskEnded),
+        }
+    }
+    let ch = if charge.charges_channel() { channel.as_ref().map(|c| c.0.as_str()) } else { None };
+    match quota::would_allow(&state.pool, &principal, ch, charge).await.map_err(internal("gateway quota read failed"))? {
+        QuotaDecision::Allow => Ok(()),
+        QuotaDecision::Exceeded { retry_after_secs } => Err(Reason::QuotaExceeded { retry_after_secs }),
+        QuotaDecision::AnonymousDenied => Err(Reason::AnonymousDenied),
+    }
 }
 
 /// Steps 4-9 in one call (what `/v1/messages` uses).

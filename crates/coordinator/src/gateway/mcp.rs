@@ -15,7 +15,7 @@ use super::{
 use crate::capability::health::Source;
 use super::listing::{resolve_listed_tool, ListedTool, ResolveFailure};
 use crate::capability::structured;
-use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, McpTarget, McpTool};
+use crate::capability::{delegation_ttl, mcp::MCP_PROTOCOL_VERSION, CallContext, ErrorClass, McpTarget, McpTool, CAPABILITY_CALL_TIMEOUT};
 use crate::principal_claims::{
     mint_workload_identity, ClaimsContext, ClaimsMintError, WorkloadIdentityRequest,
 };
@@ -32,6 +32,7 @@ use kubeclaw_store::capability::CapabilityRow;
 use kubeclaw_store::registry::IdentityClaimsDecl;
 use kubeclaw_store::{registry, PrincipalId};
 use serde_json::{json, Value};
+use futures::StreamExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -203,6 +204,7 @@ async fn run(
     let work = DEADLINE_HIT.scope(deadline_hit.clone(), DEADLINE_STRETCH.scope(stretch.clone(), dispatch(state, claims, &headers, req)));
     let mut work = Box::pin(work);
     let started = tokio::time::Instant::now();
+    stretch.set_base(started + state.mcp_deadline);
     loop {
         // A nested approval prompt stretches the deadline by the wait it allows (`stretch_deadline`); the sleep is re-armed on every wake.
         let due = started + state.mcp_deadline + Duration::from_millis(stretch.ms.load(std::sync::atomic::Ordering::SeqCst));
@@ -241,11 +243,32 @@ pub(super) fn stretch_deadline(by: Duration) -> DeadlineStretch {
     DeadlineStretch { cell, ms, begun: std::time::Instant::now() }
 }
 
-/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes.
+/// The stretch of one request's deadline (milliseconds) and the wake-up that makes `run` recompute it when it changes. With the base
+/// (`started + mcp_deadline`, set by `run`) it is also the request's `Deadline`: `base + ms`, recomputed whenever the stretch changes
+/// because it is never stored (C10 D5).
 #[derive(Default)]
 struct Stretch {
     ms: std::sync::atomic::AtomicU64,
     changed: tokio::sync::Notify,
+    base: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Stretch {
+    fn set_base(&self, at: tokio::time::Instant) {
+        *self.base.lock().unwrap_or_else(|p| p.into_inner()) = Some(at);
+    }
+
+    /// The request's overall deadline right now: its base plus the stretch.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        let base = (*self.base.lock().unwrap_or_else(|p| p.into_inner()))?;
+        Some(base + Duration::from_millis(self.ms.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+}
+
+/// How long this request has before its overall deadline (stretches included); `None` outside a `/mcp` request. Zero once it has passed.
+pub(super) fn deadline_remaining() -> Option<Duration> {
+    let at = DEADLINE_STRETCH.try_with(|s| s.deadline()).ok()??;
+    Some(at.saturating_duration_since(tokio::time::Instant::now()))
 }
 
 pub(super) struct DeadlineStretch {
@@ -278,6 +301,9 @@ async fn dispatch(
     match req.method.as_str() {
         m if m.starts_with("notifications/") => {
             admit_session(state, &claims, "mcp:session", false).await?;
+            if m == "notifications/cancelled" {
+                cancel_inflight(state, &claims, &req.params);
+            }
             Ok(StatusCode::ACCEPTED.into_response())
         }
         "initialize" => {
@@ -334,23 +360,51 @@ async fn live_uses(
         Reason::Internal
     })?;
     match found {
-        Some(u) => Ok(u),
+        Some(mut u) => {
+            bound_capabilities(state, via, &mut u);
+            Ok(u)
+        }
         None => Err(refuse(state, principal, via, audit_resource, Reason::ViaUnknown, agent_run).await),
     }
 }
 
-pub(crate) fn identity_for(
-    state: &GatewayState,
-    claims: &DelegationClaims,
-    audience: &str,
-) -> Result<String, Reason> {
+/// D2: a stored manifest over `MAX_USES_CAPABILITIES` keeps only its first 32 `uses.capabilities` in sorted order, for `tools/list` and
+/// `tools/call` alike (the 33rd is `not_declared`). Warns once per (manifest, capability epoch).
+fn bound_capabilities(state: &GatewayState, via: &str, uses: &mut registry::Uses) {
+    let max = registry::MAX_USES_CAPABILITIES;
+    if uses.capabilities.len() <= max {
+        return;
+    }
+    let declared = uses.capabilities.len();
+    uses.capabilities.sort();
+    uses.capabilities.truncate(max);
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
+    let epoch = via.strip_prefix("capability:").map_or(0, |name| state.health.epoch(name));
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        let set = seen.get_or_insert_with(Default::default);
+        if set.len() >= 1024 {
+            set.clear();
+        }
+        set.insert((via.to_string(), epoch))
+    };
+    if first {
+        tracing::warn!(via = %via, declared, max, "uses.capabilities is over the cap; only the first {max} (sorted) are listed and callable");
+    }
+}
+
+/// A claim-free identity token for `audience`, for a callee's LISTING only (every caller is a listing call, D6): a listing is cached per
+/// (capability, principal, epoch), so it is taken with NO channel and NO conversation (both ""), the form service mode uses. A call's own
+/// identity is `callee_identity`.
+pub(crate) fn identity_for(state: &GatewayState, claims: &DelegationClaims, audience: &str) -> Result<String, Reason> {
     // Service mode: both context strings are "" (the identity token has no optional fields, §4.9).
+    let (channel, conversation) = ("", "");
     state
         .keyring
         .mint_identity(
             &claims.sub,
-            claims.channel_instance.as_deref().unwrap_or(""),
-            claims.conversation_ref.as_deref().unwrap_or(""),
+            channel,
+            conversation,
             audience,
             delegation_ttl(),
         )
@@ -405,6 +459,9 @@ async fn callee_identity(
     .map(|minted| minted.token)
 }
 
+/// The most listing dials one `tools/list` runs at once (D2).
+const LIST_CONCURRENCY: usize = 8;
+
 async fn tools_list(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -451,45 +508,37 @@ async fn tools_list(
             tracing::debug!(capability = ?y, "gateway tools/list: capability health is unreachable; not dialled");
             continue;
         }
-        let target = match state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::warn!(error = ?e, capability = ?y, "gateway tools/list: the transport could not be resolved; capability skipped");
-                continue;
-            }
-        };
-        // An upstream callee is sent no identity token.
-        let identity = if target.is_broker() { String::new() } else { identity_for(state, &claims, y)? };
-        dials.push((y.clone(), target, identity, state.health.epoch(y), cap.approval_tools, cap.tools));
+        dials.push((y.clone(), cap));
     }
-    // Direct callees keep today's `list_tools` call EXACTLY; only a broker target uses the new surface.
-    let listed = futures::future::join_all(dials.iter().map(|(_, target, identity, _, _, _)| async move {
-        match target {
-            McpTarget::Direct { endpoint } => state.capabilities.list_tools(endpoint, identity).await,
-            McpTarget::Broker { .. } => state.capabilities.list_tools_at(target, identity).await,
-        }
-    }))
-    .await;
-    for ((y, _, _, epoch, approval_tools, policy), result) in dials.iter().zip(listed) {
-        state
-            .health
-            .record_outcome(y, *epoch, Source::Listing, &result);
+    // D2: each listing comes from the shared cache (10 s TTL, single-flight, 2 s failure memo), at most 8 dials at once. The identity of
+    // a listing carries no channel or conversation (D6), which is what makes the cache key complete.
+    let (st, cl) = (&**state, &claims);
+    let listed: Vec<_> = futures::stream::iter(dials)
+        .map(|(y, cap)| async move {
+            let result = super::listing::cached_listing(st, cl, principal, &y, &cap).await;
+            (y, cap, result)
+        })
+        .buffer_unordered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    for (y, cap, result) in listed {
         match result {
-            Ok(tools) => {
-                for item in crate::turn::tools::unmatched_items(approval_tools, &tools) {
+            Ok(listing) => {
+                let tools = listing.report.tools.clone();
+                for item in crate::turn::tools::unmatched_items(&cap.approval_tools, &tools) {
                     tracing::warn!(capability = %y, item = %item, "approval_tools item matches no tool in this listing");
                 }
                 for (qualified, t) in
-                    crate::capability::tool_policy::admit_capability_tools(y, policy.as_ref(), tools).kept
+                    crate::capability::tool_policy::admit_capability_tools(&y, cap.tools.as_ref(), tools).kept
                 {
                     producers.entry(qualified).or_default().push(t);
                 }
             }
-            // Fail open on enumeration (fail closed per call), as for hooks.
-            Err(e) => tracing::warn!(
-                error = ?e, capability = ?y,
-                "gateway tools/list: a capability was unreachable; skipped"
-            ),
+            // Fail open on enumeration (fail closed per call), as for hooks. The failure was logged and observed by the listing.
+            Err(super::listing::ResolveFailure::Internal) => {
+                tracing::warn!(capability = ?y, "gateway tools/list: a capability's listing failed internally (identity mint); skipped");
+            }
+            Err(_) => tracing::debug!(capability = ?y, "gateway tools/list: a capability was unreachable; skipped"),
         }
     }
     // Two tools qualifying to the same name are BOTH omitted (mirrors the turn loop's collision rule); collisions are judged over the
@@ -610,6 +659,10 @@ async fn run_mcp_guards(
         granted_delegation: &granted,
         turn: None,
     };
+    // The guards run inside the request deadline (C10 D5): hold it open by the longest guard budget while they run. The stretch refunds
+    // what they did not use, also when this future is dropped (a D7 cancel, a turn end).
+    let longest = hooks::max_gateway_guard_budget(&env, &subject).await?;
+    let _stretch = (!longest.is_zero()).then(|| stretch_deadline(longest));
     hooks::run_gateway_tool_call_hooks(&env, &subject, name, capability, raw_tool, arguments).await
 }
 
@@ -623,18 +676,31 @@ pub fn workload_ask_refusal(capability: &str) -> String {
 const TEXT_UNKNOWN_TOOL: &str = "unknown tool";
 /// `isError` text of a call whose tool definition could not be fetched (the listing failed, timed out or was cut short).
 const TEXT_TOOL_UNVERIFIED: &str = "could not verify the tool definition";
+/// C10 D7: `isError` text of a call its own caller cancelled with `notifications/cancelled`.
+const TEXT_CLIENT_CANCELLED: &str = "the caller cancelled the call";
 /// `isError` text of a call whose turn or task ended while it was in flight.
 pub(super) const TEXT_CALL_CANCELLED: &str = "capability call cancelled: the turn ended";
 /// `isError` text of a call to a capability the circuit breaker holds `unreachable` (N1 step 6).
 const TEXT_CAPABILITY_UNAVAILABLE: &str = "capability unavailable";
 /// The `code` of a nested call's `tool.finished` (open-ended: model-call codes are FailureCodes, these are gateway outcomes).
 const CODE_CALLEE_ERROR: &str = "callee_error";
+/// The `code` (and metric outcome, and audit reason) of a call whose turn or task ended while it was in flight.
 pub(super) const CODE_CANCELLED: &str = "cancelled";
+/// C10 D7: the `code` of a call its own caller cancelled with `notifications/cancelled`; distinct from `CODE_CANCELLED`.
+const CODE_CLIENT_CANCELLED: &str = "client_cancelled";
 const CODE_GUARD_REFUSED: &str = "guard_refused";
 const CODE_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep";
 /// `isError` text of a call past the guard hop limit (C8).
 const TEXT_GUARD_CHAIN_TOO_DEEP: &str = "guard_chain_too_deep: the guard call chain is too deep";
 const CODE_APPROVAL_REQUIRED: &str = "approval_required";
+/// C10 D5: the request deadline left less than `DIAL_FLOOR` once the guards finished.
+const CODE_DEADLINE: &str = "deadline";
+const TEXT_DEADLINE: &str = "the call had no time left after its guards";
+/// C10 D5: the dial did not answer within the time the request deadline left it.
+const CODE_CALL_TIMED_OUT: &str = "timed_out";
+const TEXT_CALL_TIMED_OUT: &str = "the capability did not answer in time";
+/// The least time a dial is given (spec D5): below it the call ends without dialling.
+const DIAL_FLOOR: Duration = Duration::from_secs(2);
 
 /// A `tools/call` that ended before the dial: a refusal rendered as an HTTP error, or an `isError` result (JSON-RPC 200).
 pub(super) enum Early {
@@ -662,6 +728,15 @@ pub(super) struct CallPlan {
     filtered: crate::output_rules::Filtered,
 }
 
+/// C10 D7: ends the in-flight call of the notifying caller named by `params.requestId`. The key is built from the notifier's own
+/// claims, so a foreign, unknown, finished or mistyped id finds nothing; the reply is 202 either way.
+fn cancel_inflight(state: &GatewayState, claims: &DelegationClaims, params: &Value) {
+    let key = params.get("requestId").and_then(|id| super::inflight::key_for(claims, id));
+    if let Some(key) = key {
+        state.inflight.cancel(&key);
+    }
+}
+
 async fn tools_call(
     state: &Arc<GatewayState>,
     claims: DelegationClaims,
@@ -669,7 +744,12 @@ async fn tools_call(
     req: RpcRequest,
 ) -> Result<Response, Reason> {
     let id = req.id.clone();
-    match tools_call_steps(state, &claims, headers, req).await {
+    // C10 D7: registered before step 7; a duplicate live id runs unregistered. The guard removes the entry when the call ends.
+    let registration = super::inflight::key_for(&claims, &id).and_then(|k| state.inflight.register(k));
+    let cancel = registration.as_ref().map(|r| r.token.clone());
+    let out = tools_call_steps(state, &claims, headers, req, cancel).await;
+    drop(registration);
+    match out {
         Ok(value) | Err(Early::Result(value)) | Err(Early::Tagged { value, .. }) => Ok(jsonrpc_result(id, value)),
         Err(Early::Reason(reason)) => Err(reason),
     }
@@ -682,6 +762,7 @@ async fn tools_call_steps(
     claims: &DelegationClaims,
     headers: &HeaderMap,
     req: RpcRequest,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Value, Early> {
     let started = std::time::Instant::now();
     // Step 1: body, auth, pool (done by `run`); step 2: the session, depth and mode (the callee's token will be depth + 1).
@@ -691,7 +772,7 @@ async fn tools_call_steps(
     let plan = plan_call(state, claims, principal, &req.params).await?;
     // Step 14 (metrics): from here the call has a callee, and every exit is counted exactly once.
     let mut metric = CallMetric::new(&plan.y, started);
-    let out = checked_call(state, claims, headers, principal, &channel, plan).await;
+    let out = checked_call(state, claims, headers, principal, &channel, plan, cancel).await;
     metric.finish(&out);
     out
 }
@@ -734,6 +815,7 @@ async fn checked_call(
     principal: PrincipalId,
     channel: &Option<kubeclaw_store::ChannelInstanceId>,
     mut plan: CallPlan,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<Value, Early> {
     // Step 4: the check phase (declared, target known, `authorize`).
     let target = Target::Capability(plan.y.clone());
@@ -748,16 +830,40 @@ async fn checked_call(
     if state.health.is_unreachable(&plan.y) {
         return Err(tool_exit(state, claims, principal, &plan, "capability_unavailable", TEXT_CAPABILITY_UNAVAILABLE).await);
     }
-    // Step 7: the tool as the callee lists it, and its arguments against that schema.
+    // Step 7: the tool as the callee lists it, and its arguments against that schema. A pinned tool re-lists on every call, so first a
+    // non-consuming look at the charge: a caller the charge would refuse never forces that dial (C10 D4).
+    if plan.cap.tools.as_ref().is_some_and(|p| p.pins.contains_key(&plan.raw)) {
+        super::precheck_target_charge(state, claims, principal, channel, QuotaKind::ToolInvocation).await?;
+    }
     let listed = listed_tool(state, claims, principal, &plan).await?;
     let tool = &listed.tool;
     let check = crate::turn::tools::ToolArgsCheck::default();
     check_arguments(state, claims, principal, &plan, tool, &check).await?;
+    // C10 D7: a call cancelled while it was listed spends nothing.
+    if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(tool_exit(state, claims, principal, &plan, CODE_CLIENT_CANCELLED, TEXT_CLIENT_CANCELLED).await);
+    }
     // Step 8: the charge (nested budget, then the `tool_invocation` quota against `sub`).
     super::admit_target_charge(state, claims, principal, channel, Some(QuotaKind::ToolInvocation)).await?;
     // Step 14: activity. A nested turn-mode call is visible from the charge on, with the arguments as the caller sent them.
     let activity = NestedActivity::started(state, claims, &plan);
-    let out = after_charge(state, claims, headers, principal, &mut plan, &listed, &check).await;
+    // C10 D7: the guards, the prompt and the dial run until the caller cancels them (the turn or task end watch is inside the dial).
+    // The losing future is dropped first: a guard stretch refunds on drop, the dial sends the callee `notifications/cancelled`.
+    let cancelled = async {
+        match &cancel {
+            Some(c) => c.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let ran = tokio::select! {
+        biased;
+        () = cancelled => None,
+        out = after_charge(state, claims, headers, principal, &mut plan, &listed, &check) => Some(out),
+    };
+    let out = match ran {
+        Some(out) => out,
+        None => Err(tool_exit(state, claims, principal, &plan, CODE_CLIENT_CANCELLED, TEXT_CLIENT_CANCELLED).await),
+    };
     if let Some(a) = activity {
         a.finished(&out, plan.filtered);
     }
@@ -1217,6 +1323,20 @@ async fn callee_credentials(
     }
 }
 
+/// How long the dial may take: `min(CAPABILITY_CALL_TIMEOUT, remaining - 1 s)` of the request deadline. The guards (step 9) run after the
+/// charge (step 8), so the 2 s floor is checked here, after the charge too: less left than that ends the call without a dial as a clean
+/// `isError` (`CODE_DEADLINE`) with the quota unit and nested budget it was charged staying spent. Outside a request deadline (`None`)
+/// the dial keeps the capability call timeout.
+async fn dial_timeout(state: &GatewayState, claims: &DelegationClaims, principal: PrincipalId, plan: &CallPlan) -> Result<Duration, Early> {
+    let Some(remaining) = deadline_remaining() else {
+        return Ok(CAPABILITY_CALL_TIMEOUT);
+    };
+    if remaining < DIAL_FLOOR {
+        return Err(tool_exit(state, claims, principal, plan, CODE_DEADLINE, TEXT_DEADLINE).await);
+    }
+    Ok(CAPABILITY_CALL_TIMEOUT.min(remaining - Duration::from_secs(1)))
+}
+
 /// Step 11: dials the callee with a FRESH identity token and, iff it declares `uses`, a child delegation.
 async fn dial_call(
     state: &GatewayState,
@@ -1240,19 +1360,24 @@ async fn dial_call(
     let (identity, delegation) = callee_credentials(state, claims, headers, principal, plan, upstream).await?;
     // Only the delegation's own turn id is forwarded; the caller's `_meta` never is; an upstream callee gets no context at all.
     let call = if upstream { CallContext::default() } else { CallContext { turn_id: claims.turn_id.clone(), ..Default::default() } };
+    // C10 D5: the guards are done and the time they took is counted; what is left of the request deadline bounds the dial.
+    let timeout = dial_timeout(state, claims, principal, plan).await?;
     let epoch = state.health.epoch(y);
     let raw = plan.raw.as_str();
-    // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`); only a broker target uses the new surface.
+    // Direct keeps today's `call_tool` call EXACTLY (it drops `_meta`) under the per-call timeout; only a broker target uses the new surface.
     let dial = async {
         match &target {
             McpTarget::Direct { endpoint } => {
-                state.capabilities.call_tool(endpoint, &identity, raw, arguments, delegation.as_deref(), &call).await
+                state.capabilities.call_tool_with_timeout(endpoint, &identity, raw, arguments, delegation.as_deref(), &call, timeout).await
             }
-            McpTarget::Broker { .. } => state
-                .capabilities
-                .call_tool_at(&target, &identity, raw, arguments, None, None, &call)
+            McpTarget::Broker { .. } => {
+                crate::capability::within(
+                    timeout,
+                    state.capabilities.call_tool_at(&target, &identity, raw, arguments, None, None, &call),
+                )
                 .await
-                .map(|o| o.result),
+                .map(|o| o.result)
+            }
         }
     };
     // Step 11: the dial runs under the cancel watch; its end drops the call (MCP `notifications/cancelled`), no health outcome.
@@ -1260,6 +1385,10 @@ async fn dial_call(
         return Err(tool_exit(state, claims, principal, plan, CODE_CANCELLED, TEXT_CALL_CANCELLED).await);
     };
     state.health.record_outcome(y, epoch, Source::Call, &called); // spec 9.1 site 5
+    // A dial that ran out of time after the charge is a clean isError (not a 504); the health observation above counts it as a failure.
+    if called.as_ref().err().and_then(crate::capability::classify).is_some_and(|(class, _)| class == ErrorClass::Timeout) {
+        return Err(tool_exit(state, claims, principal, plan, CODE_CALL_TIMED_OUT, TEXT_CALL_TIMED_OUT).await);
+    }
     Ok(match called {
         Ok(r) => {
             // C5 policy: the callee's `structuredContent` is forwarded verbatim in every case MCP allows it (no `outputSchema` listed,
@@ -1290,53 +1419,74 @@ async fn dial_call(
     })
 }
 
-/// Runs `dial` until it finishes or the turn or task it belongs to ends; `None` means it ended first and `dial` was dropped (which
-/// sends the callee MCP `notifications/cancelled`). Turn mode (agent runs too) watches the live turn's end signal; a turn that has
-/// already ended is not dialled at all. Task mode polls the live row every 5 s (so the end is seen up to 5 s late); a database error
-/// counts as "still running", because a transient failure must not cancel a live call. Service mode has nothing to watch.
-pub(super) async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+/// Resolves once the turn or task a delegation belongs to has ended. Built by [`end_signal`]; `Unpin`, so it can be polled by
+/// `select!` and `poll!` and owned by a response stream.
+pub(super) type EndSignal = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The end signal of the turn or task `claims` belong to (the one definition behind `/mcp` calls and LLM proxy calls):
+/// - Turn mode (agent runs too): the live turn's end watch. A turn that is not live (`subscribe_end` is `None`) has already ended,
+///   so the signal is ready at once.
+/// - Task mode: one `running_task` query per `task_poll_interval`, the first one period in (admission just checked the row; stream
+///   chunks never trigger a query). A database error is logged and read as "still running", so a transient failure cannot cancel a
+///   live call. Claims without a valid task id are read as ended.
+/// - Service mode: never resolves.
+pub(super) fn end_signal(state: &GatewayState, claims: &DelegationClaims) -> EndSignal {
     match claims.mode {
-        DelegationMode::Turn => {
-            let mut end = state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default())?;
-            tokio::select! {
-                biased; // a callee result that is already complete is delivered, not discarded: the caller learns the truth about its side effect
-                out = dial => Some(out),
-                // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
-                _ = end.changed() => None,
-            }
-        }
+        DelegationMode::Turn => match state.live_turns.subscribe_end(claims.turn_id.as_deref().unwrap_or_default()) {
+            // the sender is only ever dropped, so `changed()` resolves (with an error) exactly when the turn ends
+            Some(mut end) => Box::pin(async move {
+                let _ = end.changed().await;
+            }),
+            None => Box::pin(std::future::ready(())),
+        },
         DelegationMode::Task => {
             let Some(task_id) = task_id_of(claims) else {
-                tracing::warn!("gateway tools/call: task-mode claims without a valid task id; the call is not dialled");
-                return None;
+                tracing::warn!("gateway: task-mode claims without a valid task id; read as ended");
+                return Box::pin(std::future::ready(()));
             };
-            // A task that ended during the listing or the guards must not dial: the poll below only sees an end up to 5 s late.
-            if matches!(kubeclaw_store::task::running_task(&state.pool, task_id).await, Ok(None)) {
-                return None;
-            }
-            tokio::select! {
-                biased; // a callee result that is already complete is delivered, not discarded (as in turn mode)
-                out = dial => Some(out),
-                () = task_ended(state, task_id) => None,
-            }
+            let (pool, period) = (state.pool.clone(), state.task_poll_interval);
+            Box::pin(async move {
+                let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match kubeclaw_store::task::running_task(&pool, task_id).await {
+                        Ok(None) => return,
+                        Ok(Some(_)) => {}
+                        Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
+                    }
+                }
+            })
         }
-        _ => Some(dial.await),
+        _ => Box::pin(std::future::pending()),
     }
 }
 
-/// Resolves once the task is no longer running (`running_task` also reads a task past its deadline as ended; checked every `task_poll_interval`, 5 s; a database error is logged and read as still running).
-async fn task_ended(state: &GatewayState, task_id: kubeclaw_store::task::TaskId) {
-    let mut tick = tokio::time::interval(state.task_poll_interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await; // the first tick is immediate: admission just checked the row
-    loop {
-        tick.tick().await;
-        match kubeclaw_store::task::running_task(&state.pool, task_id).await {
-            Ok(None) => return,
-            Ok(Some(_)) => {}
-            Err(e) => tracing::warn!(error = ?e, "gateway task liveness poll failed; treating the task as still running"),
+/// Runs `work` until it finishes or `end` resolves; `None` means it ended first and `work` was dropped. An end that is already
+/// signalled wins before `work` is first polled (an ended turn is not dialled at all); after that a result that is already complete
+/// is delivered, not discarded, so the caller learns the truth about its side effect.
+pub(super) async fn until_end<F: std::future::Future<Output = T>, T>(end: &mut EndSignal, work: F) -> Option<T> {
+    if futures::poll!(&mut *end).is_ready() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        out = work => Some(out),
+        () = end => None,
+    }
+}
+
+/// Runs `dial` until it finishes or the turn or task it belongs to ends; `None` means it ended first and `dial` was dropped (which
+/// sends the callee MCP `notifications/cancelled`). See [`end_signal`] for what each mode watches: task mode sees the end up to one
+/// poll interval (5 s) late, and checks the row once up front so a task that ended during the listing or the guards is not dialled.
+pub(super) async fn dial_until_end<F: std::future::Future<Output = T>, T>(state: &GatewayState, claims: &DelegationClaims, dial: F) -> Option<T> {
+    if let (DelegationMode::Task, Some(task_id)) = (&claims.mode, task_id_of(claims)) {
+        if matches!(kubeclaw_store::task::running_task(&state.pool, task_id).await, Ok(None)) {
+            return None;
         }
     }
+    let mut end = end_signal(state, claims);
+    until_end(&mut end, dial).await
 }
 
 /// The refusal for a callee-identity mint that did not produce a token (`TooLarge` is handled
@@ -1433,6 +1583,11 @@ mod tests {
             epoch: Some(0),
             task_id: None,
         }
+    }
+
+    #[test]
+    fn deadline_remaining_is_none_outside_a_run() {
+        assert_eq!(deadline_remaining(), None);
     }
 
     #[tokio::test]

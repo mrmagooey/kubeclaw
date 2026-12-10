@@ -333,5 +333,13 @@ Docs:
 - At the end, the full gate: the 192 non-fixture files on kubeclaw-e2e-2, plus the 10 host-fixture files on kubeclaw-e2e.
 
 ## 5. As built
-- [ ] C10
+- [x] C10 (branch `gaps/c10-lifecycle`). Built as specified, with these deviations:
+  - **D5:** the guard stretch keeps the time the guards use, so guard time extends the deadline instead of consuming it. As a result, the 2 s floor only triggers when the deadline was nearly spent before the guards ran. Several slow guards run one after another can still exceed the single max-budget stretch. Any dial timeout, including the client's own 120 s timeout, now ends as `timed_out`. The deadline lives inside the existing `Stretch` task-local, not in a separate `Deadline` type.
+  - **D7:** a cancel the caller requests uses its own exit code, `client_cancelled` (`CODE_CLIENT_CANCELLED`), so it is told apart from a cancel caused by the turn or task ending (`cancelled`). A cancel is noticed at the pre-charge check or after the charge, but not during the listing (step 7). A token with no turn or task id is never registered.
+  - **D1:** a stream cut lands on an SSE event boundary. The tee holds a partial event back and drops it when the stream is cut. Cuts are counted in `kubeclaw_gateway_stream_cuts_total{route,outcome}`. In the e2e cluster, a nested chat call cut by a turn cancel is recorded as `client_closed`, because the capability's own request is dropped first. The `turn_ended` outcome itself is covered by the `gateway_pipeline` integration tests.
+  - **Also fixed:**
+    - A regression from C1: foreground Jobs had their own labels, so Kubernetes stopped copying the pod template's labels (`kubeclaw.io/tool`) onto them, which broke `kubectl -l kubeclaw.io/tool=…`. Job labels are now the template's labels plus `kubeclaw.io/source`. `e2e/gate/affected.map` now maps `jobs/*` to the fixture files that select Jobs by tool.
+    - Two e2e assertions left stale by the API programme's fixed error texts.
+    - A C8 e2e test (`a_guard_own_token_call_is_refused_guard_hops_required`) that failed on re-run, because it left `svc:echo` disabled.
+  - **Fixture e2e on C10:** all 10 files pass (68 tests).
 - [ ] C11

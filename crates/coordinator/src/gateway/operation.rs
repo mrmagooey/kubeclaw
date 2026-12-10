@@ -362,14 +362,16 @@ impl EventCursor {
     }
 }
 
-/// Drops the usage-only events the gateway requested but the caller did not (see
-/// `Operation::strips_usage_events`). Only COMPLETE events are released, so a client sees whole
-/// events (framing as in [`EventCursor`]). An event that never terminates within the SSE bound
-/// turns stripping off and the rest is passed through.
+/// Releases only COMPLETE events (framing as in [`EventCursor`]), holding a partial event back until its end arrives, so a
+/// client sees whole events and a cut (D1) lands on an event boundary. It also drops the usage-only events the gateway requested
+/// but the caller did not (see `Operation::strips_usage_events`) when `drop_usage` is set. An event that never terminates within
+/// the SSE bound turns the holding off: what is held is flushed and the rest is passed through as read (the same bound as the
+/// usage scan, which stops there too).
 struct EventStripper<Op: Operation> {
     buf: Vec<u8>,
     cursor: EventCursor,
     off: bool,
+    drop_usage: bool,
     _op: std::marker::PhantomData<Op>,
 }
 
@@ -379,12 +381,21 @@ impl<Op: Operation> Default for EventStripper<Op> {
             buf: Vec::new(),
             cursor: EventCursor::default(),
             off: false,
+            drop_usage: true,
             _op: std::marker::PhantomData,
         }
     }
 }
 
 impl<Op: Operation> EventStripper<Op> {
+    /// Event-boundary forwarding only: every event, usage-only ones included, reaches the caller.
+    fn passthrough() -> Self {
+        EventStripper {
+            drop_usage: false,
+            ..Self::default()
+        }
+    }
+
     /// The bytes to send on for one upstream read.
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.off {
@@ -395,7 +406,7 @@ impl<Op: Operation> EventStripper<Op> {
         let mut start = 0;
         while let Some(end) = self.cursor.next_end(&self.buf) {
             let event = &self.buf[start..end];
-            if !Op::is_usage_only_event(&String::from_utf8_lossy(event)) {
+            if !(self.drop_usage && Op::is_usage_only_event(&String::from_utf8_lossy(event))) {
                 out.extend_from_slice(event);
             }
             start = end;
@@ -413,7 +424,7 @@ impl<Op: Operation> EventStripper<Op> {
     /// stream errors instead, the held partial event is dropped with the stripper: the caller's stream ends in an error anyway.)
     fn finish(&mut self) -> Vec<u8> {
         let tail = std::mem::take(&mut self.buf);
-        if Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
+        if self.drop_usage && Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
             Vec::new()
         } else {
             tail
@@ -421,25 +432,69 @@ impl<Op: Operation> EventStripper<Op> {
     }
 }
 
+/// The refusal a call ends with when its turn or task ended under it.
+fn ended_reason(claims: &kubeclaw_broker::DelegationClaims) -> Reason {
+    match claims.mode {
+        DelegationMode::Task => Reason::TaskEnded,
+        _ => Reason::TurnEnded,
+    }
+}
+
+/// The terminal SSE `error` event of a stream cut because its turn or task ended, in the route's own error shape (D1): Anthropic
+/// `event: error` with `{"type":"error","error":{"type":"api_error","message":...}}`; OpenAI a `data:` line with the error object.
+/// The tee only ever forwards whole events, so the terminal event always follows an event boundary.
+fn ended_event<Op: Operation>(reason: Reason) -> bytes::Bytes {
+    let message = match reason {
+        Reason::TaskEnded => "task ended",
+        _ => "turn ended",
+    };
+    let mut out = String::new();
+    match Op::ERROR_SHAPE {
+        ErrorShape::Anthropic => {
+            let e = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": message}});
+            out.push_str(&format!("event: error\ndata: {e}\n\n"));
+        }
+        ErrorShape::OpenAi => {
+            let e = serde_json::json!({"error": {"message": message, "type": "server_error", "code": reason.code()}});
+            out.push_str(&format!("data: {e}\n\n"));
+        }
+    }
+    bytes::Bytes::from(out)
+}
+
 /// The caller's stream: every upstream read passes through the usage scan and the optional stripper;
-/// the call is recorded once, before the caller sees the end of the body.
+/// the call is recorded once, before the caller sees the end of the body. Only whole events are forwarded (a partial event is held
+/// by `strip` until its end arrives and flushed when the upstream ends cleanly). Each read is raced against `end` (D1): when the
+/// turn or task ends first, the usage scanned so far is recorded, the held partial event is dropped, one terminal error event
+/// follows the last whole event and the stream closes (dropping the upstream response). The select is biased toward the upstream
+/// read, so a source that always has bytes ready (a burst) delays the cut until the burst drains; each wake is one read.
 fn tee<Op: Operation>(
     upstream: reqwest::Response,
     mut guard: StreamGuard<Op>,
-    mut strip: Option<EventStripper<Op>>,
+    mut strip: EventStripper<Op>,
+    mut end: super::mcp::EndSignal,
+    ended: Reason,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
     async_stream::stream! {
         let mut upstream = Box::pin(upstream.bytes_stream());
-        while let Some(chunk) = upstream.next().await {
+        loop {
+            let chunk = tokio::select! {
+                biased; // a read that is already complete is delivered before the cut
+                chunk = upstream.next() => chunk,
+                () = &mut end => {
+                    guard.finish().await;
+                    super::metrics::record_stream_cut(Op::NAME, ended.code());
+                    yield Ok::<bytes::Bytes, std::io::Error>(ended_event::<Op>(ended));
+                    return;
+                }
+            };
+            let Some(chunk) = chunk else { break };
             match chunk {
                 Ok(bytes) => {
                     guard.scan(&bytes);
-                    let out = match strip.as_mut() {
-                        Some(s) => bytes::Bytes::from(s.push(&bytes)),
-                        None => bytes,
-                    };
+                    let out = strip.push(&bytes);
                     if !out.is_empty() {
-                        yield Ok::<bytes::Bytes, std::io::Error>(out);
+                        yield Ok(bytes::Bytes::from(out));
                     }
                 }
                 Err(e) => {
@@ -451,10 +506,33 @@ fn tee<Op: Operation>(
         }
         // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
         guard.finish().await;
-        if let Some(tail) = strip.as_mut().map(EventStripper::finish).filter(|t| !t.is_empty()) {
+        let tail = strip.finish();
+        if !tail.is_empty() {
             yield Ok(bytes::Bytes::from(tail));
         }
     }
+}
+
+/// Reads a buffered upstream response to its end, up to `cap` bytes.
+async fn read_buffered(
+    upstream: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, BufferedFailure> {
+    let mut collected: Vec<u8> = Vec::new();
+    let mut stream = Box::pin(upstream.bytes_stream());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| BufferedFailure::Transport)?;
+        if collected.len() + chunk.len() > cap {
+            return Err(BufferedFailure::Oversize);
+        }
+        collected.extend_from_slice(&chunk);
+    }
+    Ok(collected)
+}
+
+enum BufferedFailure {
+    Transport,
+    Oversize,
 }
 
 async fn perform<Op: Operation>(
@@ -471,11 +549,24 @@ async fn perform<Op: Operation>(
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
-    let strip = Op::strips_usage_events(&parsed).then(EventStripper::<Op>::default);
+    let strip = if Op::strips_usage_events(&parsed) {
+        EventStripper::<Op>::default()
+    } else {
+        EventStripper::<Op>::passthrough()
+    };
     let body = Op::upstream_body(&parsed, body);
-    let upstream = match state.upstream.forward(route, body, &extra).await {
-        Ok(r) => r,
-        Err(e) => {
+    // D1: the upstream call and its buffered read end with the caller's turn or task; a stream carries the signal on.
+    let ended = ended_reason(&admitted.claims);
+    let mut end = super::mcp::end_signal(state, &admitted.claims);
+    let forwarded =
+        super::mcp::until_end(&mut end, state.upstream.forward(route, body, &extra)).await;
+    let upstream = match forwarded {
+        None => {
+            miss(ledger);
+            return Err(ended);
+        }
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
             // An upstream failure produced no usage block.
             miss(ledger);
             return Err(upstream_failure::<Op>(e));
@@ -511,17 +602,20 @@ async fn perform<Op: Operation>(
     if status.is_success() && Op::wants_stream(&parsed) {
         let guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
         return builder
-            .body(Body::from_stream(tee(upstream, guard, strip)))
+            .body(Body::from_stream(tee(upstream, guard, strip, end, ended)))
             .map_err(|_| Reason::Internal);
     }
 
     // Buffered (non-streaming, or any non-2xx): up to the operation's cap, larger -> its oversize refusal.
     let cap = Op::max_response_bytes(state);
-    let mut collected: Vec<u8> = Vec::new();
-    let mut stream = Box::pin(upstream.bytes_stream());
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Reason::UpstreamTransport)?;
-        if collected.len() + chunk.len() > cap {
+    let collected = match super::mcp::until_end(&mut end, read_buffered(upstream, cap)).await {
+        None => {
+            miss(ledger);
+            return Err(ended);
+        }
+        Some(Ok(c)) => c,
+        Some(Err(BufferedFailure::Transport)) => return Err(Reason::UpstreamTransport),
+        Some(Err(BufferedFailure::Oversize)) => {
             // The caller gets the oversize refusal (502), so that is the line's status; the
             // request id still correlates with the upstream's logs; no usage is read.
             log.status = 502;
@@ -529,8 +623,7 @@ async fn perform<Op: Operation>(
             miss(ledger);
             return Err(Op::OVERSIZE);
         }
-        collected.extend_from_slice(&chunk);
-    }
+    };
     let usage = if status.is_success() {
         Op::usage_from_body(&collected)
     } else {

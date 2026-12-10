@@ -185,6 +185,17 @@ async fn start_full(
     body_timeout: Option<Duration>,
     upstream_url: Option<String>,
 ) -> Gw {
+    start_full_poll(config, max_in_flight, body_timeout, upstream_url, None).await
+}
+
+/// `start_full` with the task-liveness poll interval overridden (production 5 s).
+async fn start_full_poll(
+    config: GatewayConfig,
+    max_in_flight: Option<usize>,
+    body_timeout: Option<Duration>,
+    upstream_url: Option<String>,
+    task_poll: Option<Duration>,
+) -> Gw {
     install_log_capture();
     let upstream = MockServer::start().await;
     // Default LOWER-priority 200 (wiremock tries lower numbers first, default 5),
@@ -230,6 +241,9 @@ async fn start_full(
     }
     if let Some(d) = body_timeout {
         state = state.with_body_read_timeout(d);
+    }
+    if let Some(d) = task_poll {
+        state = state.with_task_poll_interval(d);
     }
     let agents = common::wire_launcher(
         &state,
@@ -1838,6 +1852,9 @@ struct Recorder {
     hang: bool,
     /// Delay of every list_tools answer.
     list_delay: Duration,
+    /// The listings in flight now, and the most that ever ran at once.
+    list_active: std::sync::atomic::AtomicUsize,
+    list_max_active: std::sync::atomic::AtomicUsize,
     /// (endpoint, identity token) of every list_tools call.
     list_identities: std::sync::Mutex<Vec<(String, String)>>,
     /// Every endpoint without its own `tools` entry lists `GENERIC_TOOLS` (a call's tool is resolved against the listing, N1 step 9).
@@ -1905,7 +1922,10 @@ impl CapabilityClient for Recorder {
         if self.hang {
             std::future::pending::<()>().await;
         }
+        let now = self.list_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.list_max_active.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(self.list_delay).await;
+        self.list_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         match self.tools.get(endpoint) {
             Some(tools) => Ok(tools.clone()),
             None if self.generic => Ok(GENERIC_TOOLS.iter().map(|t| Self::tool(t)).collect()),
@@ -6785,6 +6805,84 @@ async fn a_pinned_tool_lists_fresh_every_call_and_an_unpinned_tool_reads_the_cac
     assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the pinned tool bypasses the cache");
 }
 
+/// C10 D4: a pinned tool re-lists on every call, so a caller whose charge would be refused must not reach the listing dial.
+fn pin_of(tool: &str) -> String {
+    kubeclaw_coordinator::capability::tool_policy::tool_digest(&Recorder::tool(tool))
+}
+
+#[tokio::test]
+async fn a_spent_turn_budget_with_a_pinned_tool_is_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send", "list"]);
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (_user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    // positive control: the one unit is spent by an unpinned call (listed once, from the cache afterwards)
+    let (s, v) = call(&gw, &tok, "mail__list").await;
+    assert_eq!(s, 200, "{v}");
+    let (listed, dialled) = (rec.list_identities.lock().unwrap().len(), rec.calls().len());
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("nested_budget_exceeded"), "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), listed, "the pinned tool was not re-listed");
+    assert_eq!(rec.calls().len(), dialled, "and not dialled");
+}
+
+#[tokio::test]
+async fn a_spent_task_budget_with_a_pinned_tool_is_task_budget_exceeded_with_no_listing_dial() {
+    let mut c = cfg();
+    c.max_nested_calls_per_task = 1;
+    let (gw, rec) = start_mcp(c, Recorder::default().with_tools(&ep("echo"), &["send"])).await;
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"capabilities": ["echo"]})).await;
+    insert_user(&gw.pool, "svc:rag", "service").await;
+    insert_capability(&gw.pool, "echo", json!({})).await;
+    grant(&gw.pool, "user", &user.to_string(), "capability:echo").await;
+    grant(&gw.pool, "channel_instance", "chan", "capability:echo").await;
+    sqlx::query("UPDATE capability_manifest SET tools = $1 WHERE name = 'echo'")
+        .bind(json!({"pins": {"send": pin_of("send")}}))
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    kubeclaw_store::conversation::load_or_create_conversation(&gw.pool, "chan", "conv").await.unwrap();
+    let spent = new_task(&gw, user, "t-spent").await;
+    kubeclaw_store::task::consume_task_budget(&gw.pool, spent, 1).await.unwrap();
+    let (s, v) = call(&gw, &task_token(&gw, user, spent), "echo__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert!(msg(&v).starts_with("task_budget_exceeded"), "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    // positive control: a fresh task passes the pre-check and lists
+    let fresh = new_task(&gw, user, "t-fresh").await;
+    let (s, v) = call(&gw, &task_token(&gw, user, fresh), "echo__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_quota_at_its_limit_with_a_pinned_tool_is_quota_exceeded_with_no_listing_dial() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    set_tools(&gw.pool, json!({"pins": {"send": pin_of("send")}})).await;
+    sqlx::query("UPDATE quota_bucket SET tokens = 0 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 429, "{v}");
+    assert_eq!(msg_code(&v), "quota_exceeded", "{v}");
+    assert!(rec.list_identities.lock().unwrap().is_empty(), "no listing dial");
+    assert!(rec.calls().is_empty(), "no dial");
+    assert_eq!(quota_tokens(&gw.pool, user).await, 0.0, "the pre-check consumed nothing");
+    // positive control: with a token left the same call lists and dials
+    sqlx::query("UPDATE quota_bucket SET tokens = 1 WHERE principal = $1").bind(user).execute(&gw.pool).await.unwrap();
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_pinned_tool_whose_listing_drifted_errored_or_omits_it_is_tool_pin_unverified_and_costs_no_quota() {
     for case in ["drifted", "listing_error", "tool_missing"] {
@@ -7052,8 +7150,14 @@ async fn until_dialled(rec: &Recorder, n: usize) {
 }
 
 async fn cancelled_rows(pool: &PgPool, principal: Uuid) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = 'cancelled' AND verdict = 'deny'")
+    reason_rows(pool, principal, "cancelled").await
+}
+
+/// The `deny` audit rows of `principal` with `reason`.
+async fn reason_rows(pool: &PgPool, principal: Uuid, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND reason = $2 AND verdict = 'deny'")
         .bind(principal)
+        .bind(reason)
         .fetch_one(pool)
         .await
         .unwrap()
@@ -7153,6 +7257,196 @@ async fn service_mode_call_is_not_watched() {
     assert_eq!(v["result"]["content"][0]["text"], "called");
     assert_eq!(rec.calls().len(), 1);
     assert_eq!(cancelled_rows(&gw.pool, svc).await, 0);
+}
+
+// ---------- C10 D7: `notifications/cancelled` ends the caller's own in-flight call ----------
+
+const CLIENT_CANCELLED_TEXT: &str = "the caller cancelled the call";
+
+/// A `tools/call` with a chosen JSON-RPC id.
+async fn call_with_id(gw: &Gw, token: &str, id: Value, name: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": {"q": 1}}}))
+        .send()
+        .await
+        .unwrap();
+    let s = resp.status().as_u16();
+    (s, resp.json::<Value>().await.unwrap_or(Value::Null))
+}
+
+/// A `notifications/cancelled` (no id) with `params`; answers the status.
+async fn cancel_with(gw: &Gw, token: &str, params: Value) -> u16 {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/mcp", gw.addr))
+        .header("x-kubeclaw-delegation", token)
+        .json(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params}))
+        .send()
+        .await
+        .unwrap();
+    resp.status().as_u16()
+}
+
+fn cancel_text(v: &Value) -> Value {
+    v["result"]["content"][0]["text"].clone()
+}
+
+#[tokio::test]
+async fn a_notifications_cancelled_from_the_same_caller_ends_the_call() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let series = r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="client_cancelled"}"#;
+    let m0 = metric_value(series);
+    let cancelled0 = metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#);
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "still in flight");
+        cancel_with(&gw, &tok, json!({"requestId": 41, "reason": "user gave up"})).await
+    };
+    let (status, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(41), "rag__lookup"));
+    assert_eq!(status, 202, "the notification is always answered 202");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["result"]["isError"].clone(), cancel_text(&v)), (json!(true), json!(CLIENT_CANCELLED_TEXT)), "{v}");
+    assert_eq!(v["id"], 41);
+    assert!(rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "the callee call future was dropped (it receives notifications/cancelled)");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1, "audited `client_cancelled`");
+    assert_eq!(cancelled_rows(&gw.pool, user).await, 0, "not under the turn-end code `cancelled`");
+    assert_eq!(metric_value(series) - m0, 1.0, "counted as client_cancelled");
+    assert_eq!(metric_value(r#"kubeclaw_gateway_tool_calls_total{capability="rag",outcome="cancelled"}"#), cancelled0, "the turn-end series did not move");
+}
+
+#[tokio::test]
+async fn a_cancel_from_another_sub_via_depth_turn_or_id_type_has_no_effect() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    // a second live turn, so a token for it is admitted and its cancel is judged by the registry key alone
+    let _live2 = gw.live.register("t2", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let other = insert_user(&gw.pool, "mallory", "human").await;
+    let other_sub = mint(&gw.ring, &turn_claims(other, "capability:summarise", "t1", "chan"));
+    let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'ursula'"#).fetch_one(&gw.pool).await.unwrap();
+    let other_via = mint(&gw.ring, &turn_claims(user, "capability:rag", "t1", "chan"));
+    let mut deeper = turn_claims(user, "capability:summarise", "t1", "chan");
+    deeper.depth = 2;
+    let other_depth = mint(&gw.ring, &deeper);
+    // same sub, via and depth, but another turn: the scope differs, so the cancel finds nothing
+    let other_turn = mint(&gw.ring, &turn_claims(user, "capability:summarise", "t2", "chan"));
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        for t in [&other_sub, &other_via, &other_depth, &other_turn] {
+            assert_eq!(cancel_with(&gw, t, json!({"requestId": 41})).await, 202);
+        }
+        // the right caller with the wrong id type, an unknown id, and malformed params
+        for p in [json!({"requestId": "41"}), json!({"requestId": 42}), json!({"requestId": null}), json!({"requestId": [41]}), json!({}), json!(null)] {
+            assert_eq!(cancel_with(&gw, &tok, p).await, 202);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!rec.dropped.load(std::sync::atomic::Ordering::SeqCst), "none of those cancelled the call");
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(41), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CANCELLED_TEXT), "only the turn's end ended it: {v}");
+}
+
+#[tokio::test]
+async fn a_duplicate_live_id_runs_uncancellable_and_never_displaces_the_first() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        // the second call reuses the live id: it is dialled but unregistered
+        let second = call_with_id(&gw, &tok, json!(5), "rag__lookup");
+        let second_driver = async {
+            until_dialled(&rec, 2).await;
+            assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 5})).await, 202);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(live);
+        };
+        tokio::join!(second, second_driver).0
+    };
+    let (second, first) = tokio::join!(driver, call_with_id(&gw, &tok, json!(5), "rag__lookup"));
+    assert_eq!(cancel_text(&first.1), json!(CLIENT_CANCELLED_TEXT), "the first entry is the one the cancel ends: {}", first.1);
+    assert_eq!(cancel_text(&second.1), json!(CANCELLED_TEXT), "the second ran uncancellable, so only the turn end stopped it: {}", second.1);
+}
+
+/// A call that ended in an error leaves nothing behind: a cancel for it is a no-op and a later call reusing the id is cancellable.
+#[tokio::test]
+async fn a_call_reusing_the_id_of_an_errored_call_is_cancellable() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::blocking()).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call_with_id(&gw, &tok, json!(8), "rag__no_such_tool").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(true)), "the first call errored: {v}");
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202, "a cancel after the errored call");
+    let driver = async {
+        until_dialled(&rec, 1).await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 8})).await, 202);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(live);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(8), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "the second call under the id was cancellable: {v}");
+    assert_eq!(reason_rows(&gw.pool, user, "client_cancelled").await, 1);
+}
+
+/// D7, pre-charge check: a call cancelled while its (slow) listing runs spends no quota unit and no nested budget.
+#[tokio::test]
+async fn a_call_cancelled_during_its_listing_spends_no_quota_and_no_nested_budget() {
+    let mut c = cfg();
+    c.max_nested_calls_per_turn = 1;
+    let rec = Recorder { generic: true, list_delay: Duration::from_millis(1500), ..Recorder::default() };
+    let (gw, rec) = start_mcp(c, rec).await;
+    let (user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    sqlx::query("INSERT INTO quota_bucket (principal, kind, tokens, capacity, refill_per_second) VALUES ($1, 'tool_invocation', 1, 1, 0)").bind(user).execute(&gw.pool).await.unwrap();
+    let tokens = || async {
+        sqlx::query_scalar::<_, f64>("SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'tool_invocation'")
+            .bind(user)
+            .fetch_one(&gw.pool)
+            .await
+            .unwrap()
+    };
+    let listing_started = || async {
+        for _ in 0..500 {
+            if !rec.list_identities.lock().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the callee was never listed");
+    };
+    let driver = async {
+        listing_started().await;
+        assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 61})).await, 202);
+    };
+    let (_, (s, v)) = tokio::join!(driver, call_with_id(&gw, &tok, json!(61), "rag__lookup"));
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(cancel_text(&v), json!(CLIENT_CANCELLED_TEXT), "{v}");
+    assert_eq!(rec.calls().len(), 0, "never dialled");
+    assert_eq!(tokens().await, 1.0, "the quota unit was not spent");
+    // the nested budget is 1: had the cancelled call been charged, this second call would be refused `nested_budget_exceeded`
+    let (s, v) = call_with_id(&gw, &tok, json!(62), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "the budget was not spent: {v}");
+    assert_eq!(tokens().await, 0.0, "the second call is the one that was charged");
+}
+
+#[tokio::test]
+async fn a_cancel_before_registration_or_after_completion_is_a_no_op() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 9})).await, 202, "before the call exists");
+    let (s, v) = call_with_id(&gw, &tok, json!(9), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "a cancel that came first does not poison the id: {v}");
+    assert_eq!(cancel_with(&gw, &tok, json!({"requestId": 9})).await, 202, "after it finished");
+    let (s, v) = call_with_id(&gw, &tok, json!(9), "rag__lookup").await;
+    assert_eq!((s, v["result"]["isError"].clone()), (200, json!(false)), "{v}");
+    assert_eq!(rec.calls().len(), 2);
 }
 
 // ---- C3: run and API-key scope on nested /mcp calls (docs/specs/2026-12-07-v2-tool-execution-hardening.md N1 step 5) ----
@@ -7651,4 +7945,407 @@ async fn a_flagged_rule_for_another_tool_leaves_a_big_result_untouched() {
     assert_eq!(v["result"]["structuredContent"]["l"].as_array().unwrap().len(), 5000);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource LIKE 'tool_output_rule:%'").fetch_one(&gw.pool).await.unwrap();
     assert_eq!(rows, 0);
+}
+
+// ---------- C10 D2/D3/D6: tools/list is cached, bounded and claim-free ----------
+
+/// `n` callees `name00..`, each registered, granted and listing the one tool `t`, declared by the caller `summarise`.
+async fn many_callees(gw: &Gw, n: usize) -> (Uuid, String, Vec<String>) {
+    let names: Vec<String> = (1..=n).map(|i| format!("cc{i:02}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let registered: Vec<(&str, Value)> = refs.iter().map(|n| (*n, json!({}))).collect();
+    let (svc, tok) = mcp_world(gw, &refs, &registered, &refs).await;
+    (svc, tok, names)
+}
+fn many_recorder(n: usize) -> Recorder {
+    (1..=n).fold(Recorder::default(), |r, i| r.with_tools(&ep(&format!("cc{i:02}")), &["t"]))
+}
+
+#[tokio::test]
+async fn tools_list_within_the_ttl_does_not_dial_a_second_time() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(3)).await;
+    let (_svc, tok, _) = many_callees(&gw, 3).await;
+    let (s, first) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{first}");
+    assert_eq!(first["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the first list dials each callee once");
+    let (_, second) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(second["result"]["tools"], first["result"]["tools"], "the same answer");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "the second list is served from the cache: no dial");
+    // the listing tools/call validates against is the same cache entry
+    let (s, v) = call(&gw, &tok, "cc01__t").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 3, "tools/call reads the listing tools/list took");
+}
+
+#[tokio::test]
+async fn tools_list_runs_at_most_eight_dials_at_once() {
+    let rec = Recorder { list_delay: Duration::from_millis(150), ..many_recorder(20) };
+    let (gw, rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok, _) = many_callees(&gw, 20).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        rec.list_max_active.load(std::sync::atomic::Ordering::SeqCst),
+        8,
+        "20 callees list 8 at a time (and 8 do run at once: the bound is reached)"
+    );
+}
+
+#[tokio::test]
+async fn a_stored_manifest_over_the_cap_lists_32_and_refuses_the_33rd_call_not_declared() {
+    let (gw, rec) = start_mcp(cfg(), many_recorder(33)).await;
+    let (_svc, tok, _) = many_callees(&gw, 33).await;
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    let names: Vec<&str> = v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 32, "{names:?}");
+    assert!(names.contains(&"cc32__t") && !names.contains(&"cc33__t"), "the first 32 in sorted order: {names:?}");
+    assert_eq!(rec.list_identities.lock().unwrap().len(), 32, "the 33rd callee is never dialled");
+    let (s, v) = call(&gw, &tok, "cc33__t").await;
+    assert_eq!((s, msg_code(&v).as_str()), (403, "not_declared"), "{v}");
+    let (s, v) = call(&gw, &tok, "cc32__t").await;
+    assert_eq!(s, 200, "control: the 32nd is callable: {v}");
+}
+
+#[tokio::test]
+async fn the_listing_identity_carries_no_channel_or_conversation_while_the_call_identity_does() {
+    let (gw, rec) = start_mcp(cfg(), Recorder::generic()).await;
+    let (_user, tok) = turn_callee_world(&gw, "oidc_jwt").await;
+    let _live = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    let (s, v) = call(&gw, &tok, "rag__lookup").await;
+    assert_eq!(s, 200, "{v}");
+    let listed = rec.list_identities.lock().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let verifier = gw.ring.verifying_only();
+    let l = verifier.verify_identity(&listed[0].1, "rag").unwrap();
+    assert_eq!((l.channel_instance.as_str(), l.conversation_ref.as_str()), ("", ""), "the listing token has neither");
+    let c = verifier.verify_identity(&rec.calls().pop().unwrap().identity, "rag").unwrap();
+    assert_eq!((c.channel_instance.as_str(), c.conversation_ref.as_str()), ("chan", "conv"), "the call token keeps both");
+    // tools/list mints the same claim-free form
+    let (s, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200);
+}
+
+#[tokio::test]
+async fn the_listing_metric_counts_hit_miss_and_failed() {
+    // `bad` has no listing entry (and the recorder is not generic): its listing fails.
+    let rec = Recorder::default().with_tools(&ep("good"), &["t"]);
+    let (gw, _rec) = start_mcp(cfg(), rec).await;
+    let (_svc, tok) = mcp_world(&gw, &["good", "bad"], &[("good", json!({})), ("bad", json!({}))], &["good", "bad"]).await;
+    let series = |r: &str| format!(r#"kubeclaw_gateway_listing_total{{result="{r}"}}"#);
+    let (h0, m0, f0) = (metric_value(&series("hit")), metric_value(&series("miss")), metric_value(&series("failed")));
+    let (s, v) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (0.0, 1.0, 1.0),
+        "one dialled listing, one failed"
+    );
+    let (_, _) = rpc(&gw, &tok, "tools/list", json!({})).await;
+    assert_eq!(
+        (metric_value(&series("hit")) - h0, metric_value(&series("miss")) - m0, metric_value(&series("failed")) - f0),
+        (1.0, 1.0, 2.0),
+        "the good callee now hits; the bad one is served its remembered failure (still failed)"
+    );
+}
+
+// ---------- C10 D1: LLM proxy calls end with the turn or task ----------
+
+/// An upstream that, for `path`, answers with `first` (when given, as an open SSE stream) and then stays silent for `delay`; with no
+/// `first` it holds the whole answer back for `delay` and then sends `body`. Returns its base URL.
+async fn slow_upstream(path: &'static str, first: Option<&'static str>, delay: Duration, body: &'static str) -> String {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let app = Router::new().route(
+        path,
+        axum_post(move || async move {
+            match first {
+                Some(first) => {
+                    let s = async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(first.as_bytes()));
+                        tokio::time::sleep(delay).await;
+                    };
+                    axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+                }
+                None => {
+                    tokio::time::sleep(delay).await;
+                    axum::response::Response::builder().header("content-type", "application/json").body(Body::from(body)).unwrap()
+                }
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// Channel `chan`, human `u`, capability `rag` using all three LLM operations. Returns the user and a turn token for the live turn
+/// `turn`, with the turn's guard (dropping it ends the turn).
+async fn end_world(gw: &Gw, turn: &str) -> (Uuid, String, kubeclaw_coordinator::turn::live::LiveTurnGuard) {
+    insert_channel(&gw.pool, "chan", "oidc_jwt").await;
+    let user = insert_user(&gw.pool, "u", "human").await;
+    insert_capability(&gw.pool, "rag", json!({"llm": true, "chat": true, "embeddings": true})).await;
+    for res in ["llm:messages", "llm:chat", "llm:embeddings"] {
+        grant(&gw.pool, "user", &user.to_string(), res).await;
+        grant(&gw.pool, "channel_instance", "chan", res).await;
+    }
+    let guard = gw.live.register(turn, kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    (user, mint(&gw.ring, &turn_claims(user, "capability:rag", turn, "chan")), guard)
+}
+
+fn llm_request(gw: &Gw, path: &str, tok: &str, body: &Value) -> reqwest::RequestBuilder {
+    reqwest::Client::new().post(format!("http://{}{path}", gw.addr)).header("x-api-key", tok).json(body)
+}
+
+fn request_outcomes(route: &str, outcome: &str) -> f64 {
+    metric_value(&format!(r#"kubeclaw_gateway_requests_total{{route="{route}",outcome="{outcome}"}}"#))
+}
+
+const MSG_FIRST: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n";
+const CHAT_FIRST: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+
+/// The three non-streaming calls (messages, embeddings, chat) return `turn_ended` as soon as the turn ends, before the upstream answers.
+#[tokio::test]
+async fn a_non_streaming_llm_call_is_cut_when_its_turn_ends_before_the_upstream_answers() {
+    let cases = [
+        ("messages", "/v1/messages", "/anthropic/v1/messages", body()),
+        ("embeddings", "/v1/embeddings", "/embeddings/v1/embeddings", emb_body()),
+        ("chat", "/v1/chat/completions", "/chat/v1/chat/completions", chat_body()),
+    ];
+    for (route, path, upstream_path, request) in cases {
+        let base = slow_upstream(upstream_path, None, Duration::from_secs(3600), "{}").await;
+        let gw = start_full(cfg_all(), None, None, Some(base)).await;
+        let (_user, tok, guard) = end_world(&gw, "t-end").await;
+        let before = request_outcomes(route, "turn_ended");
+        let call = tokio::spawn({
+            let req = llm_request(&gw, path, &tok, &request);
+            async move { req.send().await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "{route}: the upstream has not answered, so the call is still open");
+        drop(guard);
+        let resp = tokio::time::timeout(Duration::from_secs(5), call).await.unwrap_or_else(|_| panic!("{route}: not cut")).unwrap();
+        assert_eq!(resp.status().as_u16(), 401, "{route}");
+        let v: Value = resp.json().await.unwrap();
+        let text = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(text.starts_with("turn_ended"), "{route}: {v}");
+        assert_eq!(request_outcomes(route, "turn_ended") - before, 1.0, "{route}: the request metric counts turn_ended");
+    }
+}
+
+/// A turn that already ended is refused at once and never reaches the upstream.
+#[tokio::test]
+async fn an_llm_call_for_an_already_ended_turn_returns_turn_ended_at_once() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-gone").await;
+    drop(guard);
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(Duration::from_secs(5), llm_request(&gw, "/v1/messages", &tok, &body()).send()).await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("turn_ended"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Reads a cut stream to its end: the events that arrived before the cut, then the terminal error event, then the close.
+async fn read_cut_stream(mut resp: reqwest::Response) -> String {
+    let mut all = String::new();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.expect("the stream must end").unwrap() {
+        all.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    all
+}
+
+/// A stream cut after its first event ends with the Anthropic error event, in the route's own shape.
+#[tokio::test]
+async fn a_messages_stream_cut_by_the_turn_ending_ends_with_the_anthropic_error_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let (head, data) = rest.split_once("data: ").expect(&rest);
+    assert_eq!(head, "event: error\n", "{rest}");
+    assert!(data.ends_with("\n\n") && data.matches("\n\n").count() == 1, "one terminal event, then the close: {rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}}));
+}
+
+/// The chat stream ends with the OpenAI error object. Its `type` is `server_error` by intent (the type the gateway uses for
+/// upstream failures), with the machine-readable `code`.
+#[tokio::test]
+async fn a_chat_stream_cut_by_the_turn_ending_ends_with_the_openai_error_event() {
+    let base = slow_upstream("/chat/v1/chat/completions", Some(CHAT_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/chat/completions", &tok, &chat_stream_asking_usage()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), CHAT_FIRST);
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    let data = rest.strip_prefix("data: ").expect(&rest);
+    assert_eq!(data.matches("\n\n").count(), 1, "{rest:?}");
+    let v: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(v, json!({"error": {"message": "turn ended", "type": "server_error", "code": "turn_ended"}}));
+}
+
+/// A partial event is held back and never reaches the client: after a cut the body is the whole events, then exactly the terminal event.
+#[tokio::test]
+async fn a_stream_cut_in_the_middle_of_an_event_ends_on_an_event_boundary_and_never_sends_the_partial_event() {
+    const PARTIAL: &str = "event: content_block_delta\ndata: {\"type\":\"conten";
+    let both: &'static str = Box::leak(format!("{MSG_FIRST}{PARTIAL}").into_boxed_str());
+    let base = slow_upstream("/anthropic/v1/messages", Some(both), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST, "only the whole event is forwarded");
+    drop(guard);
+    let rest = read_cut_stream(resp).await;
+    assert!(!rest.contains("conten"), "the partial event never reaches the client: {rest:?}");
+    let terminal = rest.strip_prefix("event: error\ndata: ").unwrap_or_else(|| panic!("{rest:?}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(terminal.trim()).unwrap(),
+        json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}})
+    );
+    assert_eq!(terminal.matches("\n\n").count(), 1, "{rest:?}");
+}
+
+/// A stream that is not cut arrives byte-identical even when the upstream splits it in the middle of an event.
+#[tokio::test]
+async fn a_stream_split_mid_event_by_the_upstream_arrives_byte_identical() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    const A: &str = "event: message_start\ndata: {\"type\":\"mess";
+    const B: &str = "age_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: ping\ndata: {}";
+    let app = Router::new().route(
+        "/anthropic/v1/messages",
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(A.as_bytes()));
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                yield Ok(bytes::Bytes::from_static(B.as_bytes()));
+            };
+            axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, _guard) = end_world(&gw, "t-end").await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), format!("{A}{B}"), "including the unterminated final event, flushed at the clean end");
+}
+
+/// A stream cut counts in `kubeclaw_gateway_stream_cuts_total`, frees the route permit, and the next call gets through.
+#[tokio::test]
+async fn a_cut_stream_is_counted_and_releases_its_permit() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), Some(1), None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="turn_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    // The single permit is held while the stream is open.
+    let during = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(during.status().as_u16(), 429);
+    drop(guard);
+    read_cut_stream(resp).await;
+    assert_eq!(metric_value(series) - before, 1.0);
+    // A fresh turn's call (refused for its model, past the permit) is no longer 429.
+    let (_u2, tok2, _g2) = {
+        let g = gw.live.register("t-next", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'u'"#).fetch_one(&gw.pool).await.unwrap();
+        (user, mint(&gw.ring, &turn_claims(user, "capability:rag", "t-next", "chan")), g)
+    };
+    let mut status = 429;
+    for _ in 0..40 {
+        status = llm_request(&gw, "/v1/messages", &tok2, &json!({"model": "evil", "max_tokens": 1, "messages": []})).send().await.unwrap().status().as_u16();
+        if status != 429 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, 400, "the permit was released by the cut");
+}
+
+/// Task mode cuts a stream too: the terminal event says `task ended`.
+#[tokio::test]
+async fn a_task_mode_stream_is_cut_with_the_task_ended_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(100))).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="task_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let rest = read_cut_stream(resp).await;
+    assert!(rest.starts_with("event: error\n") && rest.contains("\"message\":\"task ended\""), "{rest:?}");
+    assert_eq!(metric_value(series) - before, 1.0);
+}
+
+/// Task mode: the first poll is one period in, then the end is seen within one period; the call answers `task_ended`.
+#[tokio::test]
+async fn a_task_mode_llm_call_is_cut_within_one_poll_interval_of_the_task_ending() {
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_secs(3600), "{}").await;
+    let poll = Duration::from_millis(700);
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(poll)).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let before = request_outcomes("messages", "task_ended");
+    let started = std::time::Instant::now();
+    let call = tokio::spawn({
+        let req = llm_request(&gw, "/v1/messages", &tok, &body());
+        async move { req.send().await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), call).await.expect("cut within a poll interval").unwrap();
+    let took = started.elapsed();
+    assert_eq!(resp.status().as_u16(), 401);
+    assert!(resp.text().await.unwrap().contains("task_ended"));
+    assert!(took >= Duration::from_millis(600), "the first poll is one period in, not at once: {took:?}");
+    assert!(took < Duration::from_millis(700 * 2 + 500), "{took:?}");
+    assert_eq!(request_outcomes("messages", "task_ended") - before, 1.0);
+}
+
+/// Service mode has nothing to watch: a slow call is never cut.
+#[tokio::test]
+async fn a_service_mode_llm_call_is_never_cut() {
+    const ANSWER: &str = r#"{"id":"msg_1","type":"message","usage":{"input_tokens":7,"output_tokens":3}}"#;
+    let base = slow_upstream("/anthropic/v1/messages", None, Duration::from_millis(500), ANSWER).await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(50))).await;
+    let (_svc, tok) = rag_with_llm(&gw).await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), ANSWER);
 }

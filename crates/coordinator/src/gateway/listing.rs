@@ -26,9 +26,10 @@ pub(crate) const LISTING_TTL: Duration = Duration::from_secs(10);
 /// The most listings held at once; the oldest is evicted past it.
 pub(crate) const LISTING_MAX_ENTRIES: usize = 1024;
 
-/// (capability, principal, health epoch). The key deliberately omits the endpoint and the channel context: an endpoint edit may be served a
-/// listing up to `LISTING_TTL` old, exactly as `tools/list` is stale for the duration of its own dial. The principal is part of the key because the listing is taken with that principal's
-/// identity; the epoch, so a health transition never serves a listing taken before it.
+/// (capability, principal, epoch). The epoch changes on registration (a new or changed manifest, the endpoint included), NOT on a health
+/// transition, so a listing is reused across health transitions within `LISTING_TTL`. The principal is part of the key because the listing
+/// is taken with that principal's identity. A listing identity carries no channel or conversation (D6), so the key is complete: a
+/// callee's `tools/list` must not depend on either.
 pub(crate) type ListingKey = (String, PrincipalId, u64);
 
 /// What a cell remembers: a listing, or (briefly) that listing failed.
@@ -115,12 +116,21 @@ impl ListingCache {
         }
     }
 
-    /// The cell of `key`, created (evicting the oldest cell past the bound) when absent.
+    /// The cell of `key`. When absent it is created, after every expired cell is swept (a cell locked because it is in use is kept) and
+    /// the oldest evicted past the size bound. An idle cache keeps its expired entries until the next miss (at most `max`).
     fn cell(&self, key: &ListingKey) -> Arc<Cell> {
         let mut cells = self.cells.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, cell)) = cells.map.get(key) {
             return cell.clone();
         }
+        cells.map.retain(|_, (_, cell)| match cell.try_lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(Slot::Listed(at, _)) => at.elapsed() < self.ttl,
+                Some(Slot::Failed(at)) => at.elapsed() < self.failure_ttl,
+                None => true,
+            },
+            Err(_) => true,
+        });
         while cells.map.len() >= self.max.max(1) {
             let Some(oldest) = cells
                 .map
@@ -199,14 +209,14 @@ pub(crate) enum ResolveFailure {
 }
 
 /// One listing of `capability` for `claims`' principal, bounded by `LIST_TOOLS_DEADLINE`; the result feeds the capability's health.
-async fn list_once(
+pub(crate) async fn list_once(
     state: &GatewayState,
     claims: &DelegationClaims,
     capability: &str,
     cap: &registry::CapabilityManifest,
 ) -> Result<ListReport, ResolveFailure> {
     let target = state.capabilities.target_for(&cap.endpoint, cap.upstream.as_ref()).map_err(|e| {
-        tracing::warn!(error = ?e, capability = ?capability, "gateway tools/call: the transport could not be resolved for the listing");
+        tracing::warn!(error = ?e, capability = ?capability, "gateway listing: the transport could not be resolved");
         ResolveFailure::Unverified
     })?;
     // An upstream callee is sent no identity token (as in `tools/list`).
@@ -228,12 +238,12 @@ async fn list_once(
                 .health
                 .record_outcome(capability, epoch, Source::Listing, &result);
             result.map_err(|e| {
-                tracing::warn!(error = ?e, capability = ?capability, "gateway tools/call: the listing failed");
+                tracing::warn!(error = ?e, capability = ?capability, "gateway listing: the listing failed");
                 ResolveFailure::Unverified
             })
         }
         Err(_) => {
-            tracing::warn!(capability = ?capability, "gateway tools/call: the listing timed out");
+            tracing::warn!(capability = ?capability, "gateway listing: the listing timed out");
             state.health.record(
                 capability,
                 epoch,
@@ -242,6 +252,38 @@ async fn list_once(
             Err(ResolveFailure::Unverified)
         }
     }
+}
+
+/// The listing of `capability` for `principal` through the shared cache (key: capability, principal, epoch; single-flight; 2 s failure
+/// memo), counted as `kubeclaw_gateway_listing_total{result}`. A cache hit records no health observation; the dial that fills the cache does.
+pub(crate) async fn cached_listing(
+    state: &GatewayState,
+    claims: &DelegationClaims,
+    principal: PrincipalId,
+    capability: &str,
+    cap: &registry::CapabilityManifest,
+) -> Result<Arc<Listing>, ResolveFailure> {
+    let key = (
+        capability.to_string(),
+        principal,
+        state.health.epoch(capability),
+    );
+    let dialled = std::sync::atomic::AtomicBool::new(false);
+    let result = state
+        .listing_cache
+        .get_or_list(key, ResolveFailure::Unverified, || {
+            dialled.store(true, std::sync::atomic::Ordering::SeqCst);
+            list_once(state, claims, capability, cap)
+        })
+        .await;
+    super::metrics::record_listing(
+        match (&result, dialled.load(std::sync::atomic::Ordering::SeqCst)) {
+            (Err(_), _) => "failed",
+            (Ok(_), true) => "miss",
+            (Ok(_), false) => "hit",
+        },
+    );
+    result
 }
 
 /// N1 step 7: the tool `raw` of `capability`, as the callee's listing shows it under the capability's own policy. A pinned tool bypasses
@@ -265,17 +307,7 @@ pub(crate) async fn resolve_listed_tool(
                 })?,
         ))
     } else {
-        let key = (
-            capability.to_string(),
-            principal,
-            state.health.epoch(capability),
-        );
-        state
-            .listing_cache
-            .get_or_list(key, ResolveFailure::Unverified, || {
-                list_once(state, claims, capability, cap)
-            })
-            .await?
+        cached_listing(state, claims, principal, capability, cap).await?
     };
     let complete = report.report.complete;
     // The whole listing goes through the admission rule: it drops duplicate and invalid names across the list, so the one tool cannot be
@@ -513,6 +545,65 @@ mod tests {
         assert_eq!(n.load(Ordering::SeqCst), 10, "the newest entry survived");
         count_list(&cache, key("mail", 0, 0), &n).await;
         assert_eq!(n.load(Ordering::SeqCst), 11, "the oldest was evicted");
+    }
+
+    #[tokio::test]
+    async fn creating_a_cell_sweeps_expired_entries_and_keeps_live_ones() {
+        let cache = ListingCache::with_limits(Duration::from_millis(100), 64);
+        let n = AtomicUsize::new(0);
+        for i in 0..5 {
+            count_list(&cache, key("mail", i, 0), &n).await;
+        }
+        assert_eq!(cache.len(), 5);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        count_list(&cache, key("mail", 100, 0), &n).await;
+        assert_eq!(
+            cache.len(),
+            1,
+            "the five expired entries were swept; only the new one is held"
+        );
+        // control: an unexpired entry survives the next creation
+        count_list(&cache, key("mail", 101, 0), &n).await;
+        assert_eq!(cache.len(), 2, "a live entry is not swept");
+    }
+
+    #[tokio::test]
+    async fn the_sweep_sweeps_an_expired_failure_and_keeps_a_locked_cell() {
+        let cache = ListingCache::with_limits(Duration::from_millis(50), 64)
+            .with_waits(Duration::from_millis(50), Duration::from_secs(4));
+        let n = AtomicUsize::new(0);
+        count_list(&cache, key("mail", 1, 0), &n).await;
+        let _ = cache
+            .get_or_list(key("mail", 2, 0), (), || async {
+                Err::<ListReport, ()>(())
+            })
+            .await;
+        // a cell in use: its leader is mid-listing (the cell lock is held)
+        let busy = cache.get_or_list(key("mail", 3, 0), (), || async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            Ok::<_, ()>(report())
+        });
+        let sweeper = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            count_list(&cache, key("mail", 4, 0), &n).await;
+            cache.len()
+        };
+        let (_, held) = tokio::join!(busy, sweeper);
+        assert_eq!(
+            held, 2,
+            "the expired listed and failed cells went; the locked cell and the new one stayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_size_bound_still_holds_with_the_sweep() {
+        let cache = ListingCache::with_limits(Duration::from_secs(60), 3);
+        let n = AtomicUsize::new(0);
+        for i in 0..10 {
+            count_list(&cache, key("mail", i, 0), &n).await;
+            assert!(cache.len() <= 3);
+        }
+        assert_eq!(cache.len(), 3);
     }
 
     fn state_with(fake: Arc<FakeCapability>) -> GatewayState {
