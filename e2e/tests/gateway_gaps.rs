@@ -267,6 +267,8 @@ fn a_chat_call_in_flight_when_its_turn_is_cancelled_ends_promptly() -> Result<()
 const SUMMARISE_ENDPOINT: &str =
     "http://capability-summarise.kubeclaw-e2e.svc.cluster.local:8080/mcp";
 const D8_MODEL: &str = "claude-3-5-sonnet-fake";
+/// The `system` text of every D8 call of this file: what its fake-llm call count is filtered on.
+const D8_MARKER: &str = "gateway-gaps-d8-marker";
 
 /// Registers `summarise` declaring `uses.llm`, grants `svc:summarise` `llm:messages`, refills its buckets and mints its service token.
 fn summarise_service_token() -> Result<String> {
@@ -321,18 +323,52 @@ fn summarise_service_token() -> Result<String> {
         json!({"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}).to_string(),
     )?;
     let result = (|| -> Result<String> {
-        must(&["registry", "put", "capability", "--file", manifest.to_str().unwrap()])?;
-        must(&["role", "put", "gw-gaps-svc-llm", "--file", role.to_str().unwrap()])?;
+        must(&[
+            "registry",
+            "put",
+            "capability",
+            "--file",
+            manifest.to_str().unwrap(),
+        ])?;
+        must(&[
+            "role",
+            "put",
+            "gw-gaps-svc-llm",
+            "--file",
+            role.to_str().unwrap(),
+        ])?;
         // A previous failed run may have left svc:summarise disabled; enable fails only before the principal exists.
         let _ = cli(&["user", "enable", "svc:summarise"]);
-        must(&["capability", "service-token", "mint", "summarise", "--credential-out", out.to_str().unwrap()])?;
-        psql_scalar(
+        must(&[
+            "capability",
+            "service-token",
+            "mint",
+            "summarise",
+            "--credential-out",
+            out.to_str().unwrap(),
+        ])?;
+        let tag = psql_scalar(
             "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
              WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
         )?;
+        let refilled: u64 = tag
+            .strip_prefix("UPDATE ")
+            .and_then(|n| n.parse().ok())
+            .with_context(|| format!("unexpected psql tag for the bucket refill: {tag:?}"))?;
+        ensure!(
+            refilled >= 1,
+            "the mint ensures svc:summarise's buckets, so the refill must hit at least one row (psql tag {tag:?})"
+        );
         // `binding create` is create-only; an "already bound" failure on a re-run is fine.
         let _ = cli(&[
-            "binding", "create", "--role", "gw-gaps-svc-llm", "--subject-kind", "user", "--subject", "svc:summarise",
+            "binding",
+            "create",
+            "--role",
+            "gw-gaps-svc-llm",
+            "--subject-kind",
+            "user",
+            "--subject",
+            "svc:summarise",
         ]);
         Ok(std::fs::read_to_string(&out)
             .context("reading the service token")?
@@ -361,29 +397,38 @@ fn messages_post(token: &str, body: &Value) -> Result<(u16, Value)> {
     Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
 }
 
-fn messages_calls(llm: &FakeLlm) -> Result<usize> {
+/// How many `/v1/messages` calls fake-llm has recorded that carry `marker` as their `system` text (fake-llm records `system` verbatim
+/// and not the messages), so a call of another test or of the cluster itself never moves the count.
+fn messages_calls(llm: &FakeLlm, marker: &str) -> Result<usize> {
     Ok(llm
         .call_list()?
         .iter()
-        .filter(|c| c["path"].as_str() == Some("/v1/messages"))
+        .filter(|c| {
+            c["path"].as_str() == Some("/v1/messages") && c["system"].as_str() == Some(marker)
+        })
         .count())
 }
 
 #[test]
 fn a_web_search_tool_on_a_capability_messages_call_is_refused_and_never_reaches_the_upstream(
 ) -> Result<()> {
-    if wait_for_deployment("capability-summarise", Duration::from_secs(120)) != RolloutOutcome::Ready {
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120))
+        != RolloutOutcome::Ready
+    {
         bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready");
     }
     let token = summarise_service_token()?;
     let llm = FakeLlm::start()?;
-    let plain = json!({"model": D8_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "d8 hello"}]});
+    let plain = json!({"model": D8_MODEL, "max_tokens": 16, "system": D8_MARKER, "messages": [{"role": "user", "content": "d8 hello"}]});
 
     // Positive control: the same call without the tool succeeds and reaches fake-llm.
-    let before = messages_calls(&llm)?;
+    let before = messages_calls(&llm, D8_MARKER)?;
     let (status, v) = messages_post(&token, &plain)?;
-    ensure!(status == 200, "control call without the tool: HTTP {status} {v}");
-    let after_control = messages_calls(&llm)?;
+    ensure!(
+        status == 200,
+        "control call without the tool: HTTP {status} {v}"
+    );
+    let after_control = messages_calls(&llm, D8_MARKER)?;
     ensure!(
         after_control == before + 1,
         "control: fake-llm records exactly one /v1/messages call ({before} -> {after_control})"
@@ -391,14 +436,18 @@ fn a_web_search_tool_on_a_capability_messages_call_is_refused_and_never_reaches_
 
     // With a provider-executed tool: refused 400, nothing recorded upstream.
     let mut with_tool = plain.clone();
-    with_tool["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]);
+    with_tool["tools"] =
+        json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]);
     let (status, v) = messages_post(&token, &with_tool)?;
-    ensure!(status == 400, "a web_search_20250305 tool is refused 400, got {status}: {v}");
+    ensure!(
+        status == 400,
+        "a web_search_20250305 tool is refused 400, got {status}: {v}"
+    );
     ensure!(
         v["error"]["type"].as_str() == Some("invalid_request_error"),
         "the refusal is an invalid_request_error: {v}"
     );
-    let after_refused = messages_calls(&llm)?;
+    let after_refused = messages_calls(&llm, D8_MARKER)?;
     ensure!(
         after_refused == after_control,
         "fake-llm recorded a call for the refused request ({after_control} -> {after_refused})"
@@ -406,8 +455,12 @@ fn a_web_search_tool_on_a_capability_messages_call_is_refused_and_never_reaches_
 
     // A user-defined tool (no type) is still allowed.
     let mut custom = plain.clone();
-    custom["tools"] = json!([{"name": "lookup", "description": "d", "input_schema": {"type": "object"}}]);
+    custom["tools"] =
+        json!([{"name": "lookup", "description": "d", "input_schema": {"type": "object"}}]);
     let (status, v) = messages_post(&token, &custom)?;
-    ensure!(status == 200, "a user-defined tool is allowed: HTTP {status} {v}");
+    ensure!(
+        status == 200,
+        "a user-defined tool is allowed: HTTP {status} {v}"
+    );
     Ok(())
 }

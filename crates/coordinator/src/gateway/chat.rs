@@ -26,7 +26,7 @@ pub(crate) struct ParsedChat {
     pub upstream_body: Option<bytes::Bytes>,
     /// The caller itself asked for the usage chunk; when not, the gateway drops it from the stream it relays.
     pub caller_wants_usage: bool,
-    /// `max_completion_tokens`, else `max_tokens`: the most output the call can produce (D11's reservation).
+    /// The larger of `max_completion_tokens` and `max_tokens` (whichever are present): the most output the call can produce (D11's reservation).
     pub max_output: u64,
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
     } else {
         None
     };
-    let max_output = bounds[1].or(bounds[0]).unwrap_or(0);
+    let max_output = bounds[0].max(bounds[1]).unwrap_or(0);
     Ok(ParsedChat {
         max_output,
         model,
@@ -1093,5 +1093,38 @@ mod tests {
         let u =
             usage_from_chat_json(br#"{"usage":{"prompt_tokens":5,"prompt_tokens_details":"x"}}"#);
         assert_eq!(Chat::measured(&u, "m").unwrap().split.uncached_input, 5);
+    }
+
+    #[test]
+    fn the_reserve_estimate_uses_the_larger_of_the_two_output_bounds() {
+        let est = |extra: serde_json::Value| {
+            let mut b =
+                serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+            for (k, val) in extra.as_object().unwrap() {
+                b[k] = val.clone();
+            }
+            let bytes = b.to_string().into_bytes();
+            let p = validate(&cfg(), &bytes).unwrap();
+            <Chat as Operation>::reserve_estimate(&p, bytes.len())
+        };
+        let input = |e: crate::usage::Estimate| e.input_tokens;
+        let a = est(serde_json::json!({"max_completion_tokens": 7}));
+        assert_eq!(a.output_tokens, 7);
+        assert!(input(a) > 0);
+        assert_eq!(est(serde_json::json!({"max_tokens": 9})).output_tokens, 9);
+        assert_eq!(
+            est(serde_json::json!({"max_tokens": 9, "max_completion_tokens": 7})).output_tokens,
+            9
+        );
+        assert_eq!(
+            est(serde_json::json!({"max_tokens": 7, "max_completion_tokens": 9})).output_tokens,
+            9
+        );
+        let body = br#"{"model":"m","max_tokens":1,"messages":[{}]}"#;
+        assert_eq!(
+            <Chat as Operation>::reserve_estimate(&validate(&cfg(), body).unwrap(), 400)
+                .input_tokens,
+            100
+        );
     }
 }

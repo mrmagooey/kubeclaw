@@ -609,4 +609,12 @@ mod tests {
         );
         assert_eq!(Messages::max_response_bytes(&state), 8 * 1024 * 1024);
     }
+
+    #[test]
+    fn the_reserve_estimate_is_the_body_over_four_plus_max_tokens() {
+        let body = br#"{"model":"m","max_tokens":10,"messages":[]}"#;
+        let p = validate(&cfg(), body).unwrap();
+        let e = <Messages as Operation>::reserve_estimate(&p, 401);
+        assert_eq!((e.input_tokens, e.output_tokens), (101, 10));
+    }
 }

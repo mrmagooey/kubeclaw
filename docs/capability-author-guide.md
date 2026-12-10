@@ -166,7 +166,7 @@ a refusal is a 400 `invalid_request_error` that never reaches the provider:
   unless the operator lists a prefix of it in `KUBECLAW_GATEWAY_MESSAGES_SERVER_TOOLS` (a comma list, empty by default, matched
   case-sensitively as a prefix). The list is deployment-wide: ask your operator.
 - `mcp_servers` is always refused, and so is any top-level key that differs from `tools` only by case.
-- `tools` must be an array of objects; `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
+- `tools` must be an array of objects (`"tools": null` is a 400 on both routes); `type`, when present, must be a non-empty string; a key repeated inside a tool (or two keys that
   differ only by case, such as `type` and `TYPE`) is refused.
 - `/v1/chat/completions` follows the same rules with the same knob: each `tools` entry's `type` must be exactly `function` (not `custom`) or start with an allow-listed prefix, `tools` must be an array of objects with no repeated or case-folded keys, and `web_search_options` (any case) is refused unless the entry `web_search` (or a shorter prefix of it) is allow-listed; `web_search_` alone enables only messages' typed tools. `mcp_servers` is a `/v1/messages` rule only.
 

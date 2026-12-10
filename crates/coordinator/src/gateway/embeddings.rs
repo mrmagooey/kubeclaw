@@ -686,4 +686,11 @@ mod tests {
         }
         assert!(Embeddings::forward_headers(&h).is_empty());
     }
+
+    #[test]
+    fn the_reserve_estimate_is_the_body_over_four_and_no_output() {
+        let e =
+            <Embeddings as Operation>::reserve_estimate(&ParsedEmbeddings { model: "m".into() }, 9);
+        assert_eq!((e.input_tokens, e.output_tokens), (3, 0));
+    }
 }

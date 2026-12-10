@@ -270,11 +270,7 @@ impl Reason {
                 "rate_limit_error",
                 "quota_exceeded: quota exhausted; see retry-after",
             ),
-            Reason::ServiceBudgetExceeded { .. } => (
-                S::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                "service_budget_exceeded: the capability's service call rate is exhausted",
-            ),
+            Reason::ServiceBudgetExceeded { .. } => (S::TOO_MANY_REQUESTS, "rate_limit_error", "service_budget_exceeded: the capability's service call rate is exhausted"),
             Reason::InvalidWorkloadToken => (
                 S::UNAUTHORIZED,
                 "authentication_error",
@@ -327,11 +323,7 @@ impl Reason {
                 "rate_limit_error",
                 "usage_budget_exceeded: a usage budget is exhausted; see retry-after",
             ),
-            Reason::ConcurrencyCap => (
-                S::TOO_MANY_REQUESTS,
-                "rate_limit_error",
-                "concurrency_cap: too many requests in flight",
-            ),
+            Reason::ConcurrencyCap => (S::TOO_MANY_REQUESTS, "rate_limit_error", "concurrency_cap: too many requests in flight"),
             Reason::UpstreamTransport => (
                 S::BAD_GATEWAY,
                 "api_error",
@@ -360,7 +352,6 @@ impl Reason {
     pub fn error_type(self) -> &'static str {
         self.parts().1
     }
-    /// The message prefix before the first ':' -- what an audit row records.
     /// The refusals whose audit rows are never rate-limited (C11 D9): security-relevant, so every occurrence is recorded.
     pub const NEVER_AUDIT_LIMITED: [Reason; 7] = [
         Reason::BadToken,
@@ -381,6 +372,7 @@ impl Reason {
         Self::NEVER_AUDIT_LIMITED.iter().any(|r| r.code() == code)
     }
 
+    /// The message prefix before the first ':' -- what an audit row records.
     pub fn code(self) -> &'static str {
         self.parts().2.split(':').next().unwrap_or("")
     }

@@ -231,7 +231,7 @@ Reservations:
 
 Estimates, at the model's price:
 - `/v1/messages`: `max_tokens` output tokens, plus `ceil(body bytes / 4)` input tokens.
-- `/v1/chat/completions`: `max_completion_tokens`, or else `max_tokens`, output tokens, plus `ceil(body bytes / 4)` input tokens.
+- `/v1/chat/completions`: the larger of `max_completion_tokens` and `max_tokens` (whichever are present; both are cap-checked) output tokens, plus `ceil(body bytes / 4)` input tokens.
 - `/v1/embeddings`: `ceil(body bytes / 4)` input tokens, with no output.
 - An unpriced model reserves 0 cost (tokens are still reserved), the same as how unpriced usage is recorded.
 
@@ -263,7 +263,7 @@ Refusal:
   - the Anthropic, OpenAI and `/mcp` envelopes;
   - the numeric code index;
   - the `code()` string;
-  - the `/mcp` isError text "the capability's service call rate is exhausted";
+  - the message text; on `/mcp` the refusal is an HTTP 429, like `budget_exceeded`;
   - the error-rendering tests.
 
 Config: five bookkeeping items, as for D8. The `svc:<capability>` quota buckets still apply. Single replica only.
@@ -348,7 +348,7 @@ Docs:
   - **Fixture e2e on C10:** all 10 files pass (68 tests).
 - [x] C11 (branch `gaps/c11-policy`). Built as specified, with these deviations and rulings:
   - **D8:** extended to `/v1/chat/completions` (the premise that chat checks its tools was wrong); see D8's amendment. Both routes share one scanner (`wire.rs` `check_tool_policy`). A scan parse error is a 400 invalid JSON (fail closed), and the first violation is kept but a real violation always replaces the soft `web_search_options` one, so key order cannot mask it.
-  - **D9:** the never-limited set is derived from the `Reason` variants (`Reason::NEVER_AUDIT_LIMITED`), so it is the real codes (`invalid_token`, not `bad_token`) plus `outside_key_scope` and `invalid_workload_token`. `write_refusal_row` is the single write path for `refuse()` and `tool_exit`. Charge-phase refusals (`budget_exceeded`, `quota_exceeded`, `service_budget_exceeded`) write no audit row, so the limiter never sees them.
+  - **D9:** the never-limited set is derived from the `Reason` variants (`Reason::NEVER_AUDIT_LIMITED`), so it is the real codes (`invalid_token`, not `bad_token`) plus `outside_key_scope` and `invalid_workload_token`. `write_refusal_row` is the single write path for `refuse()` and `tool_exit`. Charge-phase refusals (`budget_exceeded`, `quota_exceeded`, `service_budget_exceeded`) write no audit row, so the limiter never sees them. Ruling (final fix wave): `tool_exit`'s post-charge exits (`deadline`, `timed_out`, `cancelled`, `client_cancelled`, `guard_refused`, ...) go through the limiter, one row per (code, via, principal, resource) per 60 s; the outcome metrics still count every exit; the key includes the tool name, so G8 is bounded, not closed. D8 400s write no audit row: they show only in `requests_total{outcome="invalid_request"}` and the logs. D11's chat estimate uses the larger of `max_tokens` and `max_completion_tokens` when both are present.
   - **D10:** a key or number hit counts in the hit metrics under the rule's own action (for example `redact`), although the result is withheld.
   - **D11:** an unpriced model reserves 0 cost but still reserves tokens. The stale read of spent can over- or under-count by one call. The reservation key is (subject kind, label). If the budget read fails, the call fails open with no reservation.
   - **D12:** the `/mcp` refusal is an HTTP 429 Anthropic envelope, consistent with `budget_exceeded`, not a 200 `isError`. The pinned-tool pre-check (D4) also checks the service window without consuming it. A call admitted by the window and then refused by quota stays counted.

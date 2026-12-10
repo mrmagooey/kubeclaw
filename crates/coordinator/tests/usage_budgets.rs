@@ -2368,3 +2368,93 @@ async fn a_priced_model_reserves_its_worst_case_cost() {
     held_up.gate.add_permits(1);
     assert_eq!(first.await.unwrap().0, 200);
 }
+
+#[tokio::test]
+async fn a_non_streaming_call_cut_by_the_turn_ending_releases_its_reservation() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        1_000_000,
+    )
+    .await;
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let tok = gw
+        .ring
+        .mint_delegation(
+            &DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: user.to_string(),
+                via: "capability:rag".into(),
+                mode: DelegationMode::Turn,
+                turn_id: Some("t-end".into()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(120),
+        )
+        .unwrap();
+    let call = reqwest::Client::new()
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(false))
+        .send();
+    let cut = async {
+        held_up.wait_hits(1).await;
+        let during = held_until(&gw, SubjectKind::User, "u", |h| h.tokens > 0).await;
+        drop(guard);
+        during
+    };
+    let (r, during) = tokio::join!(call, cut);
+    assert_eq!(during.tokens, msg_estimate(false));
+    assert_eq!(
+        r.unwrap().status().as_u16(),
+        401,
+        "the turn ended under the call"
+    );
+    held_until(&gw, SubjectKind::User, "u", |h| {
+        h == usage::Reserved::default()
+    })
+    .await;
+    held_up.gate.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_failing_budget_read_inserts_no_reservation() {
+    let (base, held_up) = held_upstream().await;
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    sqlx::query("DROP TABLE usage_budget")
+        .execute(&gw.pool)
+        .await
+        .unwrap();
+    let body = msg_body(false);
+    let call = post(&gw, "/v1/messages", &tok, &body);
+    let peek = async {
+        held_up.wait_hits(1).await;
+        for (kind, label) in [
+            (SubjectKind::User, "u"),
+            (SubjectKind::ChannelInstance, "chan"),
+        ] {
+            assert_eq!(
+                held(&gw, kind, label),
+                usage::Reserved::default(),
+                "{label}"
+            );
+        }
+        held_up.gate.add_permits(1);
+    };
+    let ((s, text, _), ()) = tokio::join!(call, peek);
+    assert_eq!(s, 200, "{text}");
+}
