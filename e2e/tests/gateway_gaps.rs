@@ -10,13 +10,16 @@
 // counter and the in-flight gauge). That `turn_ended` itself is the outcome of a cancelled in-flight call is pinned by the
 // integration test `gateway_pipeline`, which also covers the mid-stream cut (fake-llm cannot stall mid-stream).
 //
+// D8 (C11): a capability's `/v1/messages` call that carries a `web_search_20250305` tool is refused 400 `invalid_request_error`
+// before it reaches the upstream, and fake-llm records no new `/v1/messages` call; the same call without the tool succeeds.
+//
 // Requires a cluster from `cd e2e && ./cluster-up.sh` and `--test-threads=1`.
 mod support;
 
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use support::*;
 
@@ -256,5 +259,155 @@ fn a_chat_call_in_flight_when_its_turn_is_cancelled_ends_promptly() -> Result<()
     eprintln!(
         "D1 observed: the turn ended {turn_took:?} after the nested call started; turn_ended {ended_before} -> {observed_ended}, client_closed {closed_before} -> {observed_closed} after {total:?}; in flight during the hold {during}, baseline {in_flight_before}"
     );
+    Ok(())
+}
+
+// ---------- D8: provider server tools are refused on /v1/messages ----------
+
+const SUMMARISE_ENDPOINT: &str =
+    "http://capability-summarise.kubeclaw-e2e.svc.cluster.local:8080/mcp";
+const D8_MODEL: &str = "claude-3-5-sonnet-fake";
+
+/// Registers `summarise` declaring `uses.llm`, grants `svc:summarise` `llm:messages`, refills its buckets and mints its service token.
+fn summarise_service_token() -> Result<String> {
+    let _ring = shared_ring();
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+    let (username, password) = ("gw-gaps-admin", "correct-horse-battery-gaps-e2e");
+    seed_local_admin_if_missing(&database_url, username, password)
+        .context("seeding the gateway-gaps admin")?;
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let binary = admin_cli_binary()?;
+    let (ok, token, stderr) = run_admin_cli(
+        &binary,
+        &addr,
+        &["login", "--username", username, "--password-stdin"],
+        Some(&format!("{password}\n")),
+    )?;
+    ensure!(ok, "kubeclaw-admin login failed: {stderr}");
+    let cli = |args: &[&str]| -> Result<(bool, String, String)> {
+        let mut full: Vec<&str> = args.to_vec();
+        full.extend(["--token", &token]);
+        run_admin_cli(&binary, &addr, &full, None)
+    };
+    let must = |args: &[&str]| -> Result<String> {
+        let (ok, out, stderr) = cli(args)?;
+        ensure!(ok, "kubeclaw-admin {args:?} failed: {stderr}");
+        Ok(out)
+    };
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let manifest = dir.join(format!("kubeclaw-e2e-gaps-manifest-{pid}"));
+    let role = dir.join(format!("kubeclaw-e2e-gaps-role-{pid}"));
+    let out = dir.join(format!("kubeclaw-e2e-gaps-token-{pid}"));
+    for f in [&manifest, &role, &out] {
+        let _ = std::fs::remove_file(f);
+    }
+    let dig = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    std::fs::write(
+        &manifest,
+        json!({
+            "name": "summarise", "image": format!("ghcr.io/kubeclaw/summarise@sha256:{dig}"),
+            "endpoint": SUMMARISE_ENDPOINT, "credentials": [], "hooks": [], "uses": {"llm": true}
+        })
+        .to_string(),
+    )?;
+    std::fs::write(
+        &role,
+        json!({"permissions": [{"verb": "invoke", "resource": "llm:messages"}]}).to_string(),
+    )?;
+    let result = (|| -> Result<String> {
+        must(&["registry", "put", "capability", "--file", manifest.to_str().unwrap()])?;
+        must(&["role", "put", "gw-gaps-svc-llm", "--file", role.to_str().unwrap()])?;
+        // A previous failed run may have left svc:summarise disabled; enable fails only before the principal exists.
+        let _ = cli(&["user", "enable", "svc:summarise"]);
+        must(&["capability", "service-token", "mint", "summarise", "--credential-out", out.to_str().unwrap()])?;
+        psql_scalar(
+            "UPDATE quota_bucket SET tokens = capacity, updated_at = now() \
+             WHERE principal = (SELECT id FROM \"user\" WHERE username = 'svc:summarise')",
+        )?;
+        // `binding create` is create-only; an "already bound" failure on a re-run is fine.
+        let _ = cli(&[
+            "binding", "create", "--role", "gw-gaps-svc-llm", "--subject-kind", "user", "--subject", "svc:summarise",
+        ]);
+        Ok(std::fs::read_to_string(&out)
+            .context("reading the service token")?
+            .trim()
+            .to_string())
+    })();
+    for f in [&manifest, &role, &out] {
+        let _ = std::fs::remove_file(f);
+    }
+    result
+}
+
+fn messages_post(token: &str, body: &Value) -> Result<(u16, Value)> {
+    let pf = PortForward::start("broker", 8443)?;
+    let resp = reqwest::blocking::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/kubeclaw-gateway/v1/messages",
+            pf.local_port
+        ))
+        .header("x-api-key", token)
+        .json(body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("POST /v1/messages through the broker's kubeclaw-gateway route")?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json::<Value>().unwrap_or(Value::Null)))
+}
+
+fn messages_calls(llm: &FakeLlm) -> Result<usize> {
+    Ok(llm
+        .call_list()?
+        .iter()
+        .filter(|c| c["path"].as_str() == Some("/v1/messages"))
+        .count())
+}
+
+#[test]
+fn a_web_search_tool_on_a_capability_messages_call_is_refused_and_never_reaches_the_upstream(
+) -> Result<()> {
+    if wait_for_deployment("capability-summarise", Duration::from_secs(120)) != RolloutOutcome::Ready {
+        bail!("HARNESS_BROKEN: deployment/capability-summarise never became Ready");
+    }
+    let token = summarise_service_token()?;
+    let llm = FakeLlm::start()?;
+    let plain = json!({"model": D8_MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "d8 hello"}]});
+
+    // Positive control: the same call without the tool succeeds and reaches fake-llm.
+    let before = messages_calls(&llm)?;
+    let (status, v) = messages_post(&token, &plain)?;
+    ensure!(status == 200, "control call without the tool: HTTP {status} {v}");
+    let after_control = messages_calls(&llm)?;
+    ensure!(
+        after_control == before + 1,
+        "control: fake-llm records exactly one /v1/messages call ({before} -> {after_control})"
+    );
+
+    // With a provider-executed tool: refused 400, nothing recorded upstream.
+    let mut with_tool = plain.clone();
+    with_tool["tools"] = json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}]);
+    let (status, v) = messages_post(&token, &with_tool)?;
+    ensure!(status == 400, "a web_search_20250305 tool is refused 400, got {status}: {v}");
+    ensure!(
+        v["error"]["type"].as_str() == Some("invalid_request_error"),
+        "the refusal is an invalid_request_error: {v}"
+    );
+    let after_refused = messages_calls(&llm)?;
+    ensure!(
+        after_refused == after_control,
+        "fake-llm recorded a call for the refused request ({after_control} -> {after_refused})"
+    );
+
+    // A user-defined tool (no type) is still allowed.
+    let mut custom = plain.clone();
+    custom["tools"] = json!([{"name": "lookup", "description": "d", "input_schema": {"type": "object"}}]);
+    let (status, v) = messages_post(&token, &custom)?;
+    ensure!(status == 200, "a user-defined tool is allowed: HTTP {status} {v}");
     Ok(())
 }

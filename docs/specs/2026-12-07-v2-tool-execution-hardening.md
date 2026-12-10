@@ -143,7 +143,7 @@ A gap review of the gateway after C8 (requested by the user: "identify any gaps 
   - G8: refusal audit rows are not rate-limited.
   - G9 to G15: minor items.
 
-  See risk 500.
+  See risk 500 and `docs/specs/2026-12-10-v2-gateway-gaps.md`, which closes them.
 - **Guards on `on_tool_result` for nested results, and on `/v1/messages`, in service mode (C8-2).**
 - **Annotation-driven approval or parallelism (C5-4).** A server can drop a hint, so a hint is no gate.
 - **A startup or age-gated sweep of foreground Jobs (C1-3).**

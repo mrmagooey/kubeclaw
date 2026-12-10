@@ -226,14 +226,14 @@ Reservations:
 - Check and reserve are one atomic step:
   - First, `spent` is read from the database by the existing check.
   - Then, under a single in-memory lock, the reservations of other calls are summed for every scope and compared against each limit. If every scope passes, the call's own reservation is inserted in that same critical section. If any scope refuses, nothing is inserted.
-  - A stale read of `spent` (a recorder that finished between the DB read and the lock) can over-refuse by at most one call's cost. This is accepted.
+  - A stale read of `spent` (a recorder that finished between the DB read and the lock, or one that finished after it) can over-refuse or under-count by at most one call's cost. This is accepted.
 - The concurrency test fires N simultaneous calls at a budget that fits fewer than N worst cases, and asserts that only the allowed number are admitted.
 
 Estimates, at the model's price:
 - `/v1/messages`: `max_tokens` output tokens, plus `ceil(body bytes / 4)` input tokens.
 - `/v1/chat/completions`: `max_completion_tokens`, or else `max_tokens`, output tokens, plus `ceil(body bytes / 4)` input tokens.
 - `/v1/embeddings`: `ceil(body bytes / 4)` input tokens, with no output.
-- An unpriced model reserves 0, the same as how unpriced usage is recorded.
+- An unpriced model reserves 0 cost (tokens are still reserved), the same as how unpriced usage is recorded.
 
 Release:
 - The reservation is released by the same guard that records usage: on success, error, drop or a D1 stream cut.
@@ -346,4 +346,11 @@ Docs:
     - Two e2e assertions left stale by the API programme's fixed error texts.
     - A C8 e2e test (`a_guard_own_token_call_is_refused_guard_hops_required`) that failed on re-run, because it left `svc:echo` disabled.
   - **Fixture e2e on C10:** all 10 files pass (68 tests).
-- [ ] C11
+- [x] C11 (branch `gaps/c11-policy`). Built as specified, with these deviations and rulings:
+  - **D8:** extended to `/v1/chat/completions` (the premise that chat checks its tools was wrong); see D8's amendment. Both routes share one scanner (`wire.rs` `check_tool_policy`). A scan parse error is a 400 invalid JSON (fail closed), and the first violation is kept but a real violation always replaces the soft `web_search_options` one, so key order cannot mask it.
+  - **D9:** the never-limited set is derived from the `Reason` variants (`Reason::NEVER_AUDIT_LIMITED`), so it is the real codes (`invalid_token`, not `bad_token`) plus `outside_key_scope` and `invalid_workload_token`. `write_refusal_row` is the single write path for `refuse()` and `tool_exit`. Charge-phase refusals (`budget_exceeded`, `quota_exceeded`, `service_budget_exceeded`) write no audit row, so the limiter never sees them.
+  - **D10:** a key or number hit counts in the hit metrics under the rule's own action (for example `redact`), although the result is withheld.
+  - **D11:** an unpriced model reserves 0 cost but still reserves tokens. The stale read of spent can over- or under-count by one call. The reservation key is (subject kind, label). If the budget read fails, the call fails open with no reservation.
+  - **D12:** the `/mcp` refusal is an HTTP 429 Anthropic envelope, consistent with `budget_exceeded`, not a 200 `isError`. The pinned-tool pre-check (D4) also checks the service window without consuming it. A call admitted by the window and then refused by quota stays counted.
+  - **e2e (D8):** `gateway_gaps` posts a `web_search_20250305` tool as `svc:summarise` and sees 400 `invalid_request_error` with no new fake-llm `/v1/messages` call; a call without the tool succeeds (control), and so does a user-defined tool.
+  - Not covered by integration tests: the service-window reset (unit tests only, no clock hook).
