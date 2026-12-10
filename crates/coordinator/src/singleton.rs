@@ -261,7 +261,10 @@ impl SingletonLock {
         };
         let got = match tokio::time::timeout(STATEMENT_TIMEOUT, attempt).await {
             Ok(r) => r?,
-            Err(_) => return Err(anyhow::Error::from(TimedOut(STATEMENT_TIMEOUT)).context("taking the session lock")),
+            Err(_) => {
+                return Err(anyhow::Error::from(TimedOut(STATEMENT_TIMEOUT))
+                    .context("taking the session lock"))
+            }
         };
         if got && self.inner.kind == LockKind::Singleton {
             HELD.set(1.0);
