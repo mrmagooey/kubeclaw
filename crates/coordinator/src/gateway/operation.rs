@@ -362,14 +362,16 @@ impl EventCursor {
     }
 }
 
-/// Drops the usage-only events the gateway requested but the caller did not (see
-/// `Operation::strips_usage_events`). Only COMPLETE events are released, so a client sees whole
-/// events (framing as in [`EventCursor`]). An event that never terminates within the SSE bound
-/// turns stripping off and the rest is passed through.
+/// Releases only COMPLETE events (framing as in [`EventCursor`]), holding a partial event back until its end arrives, so a
+/// client sees whole events and a cut (D1) lands on an event boundary. It also drops the usage-only events the gateway requested
+/// but the caller did not (see `Operation::strips_usage_events`) when `drop_usage` is set. An event that never terminates within
+/// the SSE bound turns the holding off: what is held is flushed and the rest is passed through as read (the same bound as the
+/// usage scan, which stops there too).
 struct EventStripper<Op: Operation> {
     buf: Vec<u8>,
     cursor: EventCursor,
     off: bool,
+    drop_usage: bool,
     _op: std::marker::PhantomData<Op>,
 }
 
@@ -379,12 +381,21 @@ impl<Op: Operation> Default for EventStripper<Op> {
             buf: Vec::new(),
             cursor: EventCursor::default(),
             off: false,
+            drop_usage: true,
             _op: std::marker::PhantomData,
         }
     }
 }
 
 impl<Op: Operation> EventStripper<Op> {
+    /// Event-boundary forwarding only: every event, usage-only ones included, reaches the caller.
+    fn passthrough() -> Self {
+        EventStripper {
+            drop_usage: false,
+            ..Self::default()
+        }
+    }
+
     /// The bytes to send on for one upstream read.
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.off {
@@ -395,7 +406,7 @@ impl<Op: Operation> EventStripper<Op> {
         let mut start = 0;
         while let Some(end) = self.cursor.next_end(&self.buf) {
             let event = &self.buf[start..end];
-            if !Op::is_usage_only_event(&String::from_utf8_lossy(event)) {
+            if !(self.drop_usage && Op::is_usage_only_event(&String::from_utf8_lossy(event))) {
                 out.extend_from_slice(event);
             }
             start = end;
@@ -413,7 +424,7 @@ impl<Op: Operation> EventStripper<Op> {
     /// stream errors instead, the held partial event is dropped with the stripper: the caller's stream ends in an error anyway.)
     fn finish(&mut self) -> Vec<u8> {
         let tail = std::mem::take(&mut self.buf);
-        if Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
+        if self.drop_usage && Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
             Vec::new()
         } else {
             tail
@@ -429,43 +440,15 @@ fn ended_reason(claims: &kubeclaw_broker::DelegationClaims) -> Reason {
     }
 }
 
-/// Whether `tail` (the last bytes sent to the caller) ends an SSE event: two line terminators in a row (WHATWG framing, as in
-/// [`EventCursor`]). An empty tail (nothing sent yet) is a boundary.
-fn ends_on_event_boundary(tail: &[u8]) -> bool {
-    if tail.is_empty() {
-        return true;
-    }
-    let mut rest = tail;
-    let mut terminators = 0;
-    while let Some((&last, before)) = rest.split_last() {
-        match last {
-            b'\n' => {
-                rest = before.strip_suffix(b"\r").unwrap_or(before);
-            }
-            b'\r' => rest = before,
-            _ => return false,
-        }
-        terminators += 1;
-        if terminators == 2 {
-            return true;
-        }
-    }
-    false
-}
-
 /// The terminal SSE `error` event of a stream cut because its turn or task ended, in the route's own error shape (D1): Anthropic
 /// `event: error` with `{"type":"error","error":{"type":"api_error","message":...}}`; OpenAI a `data:` line with the error object.
-/// When the bytes already sent stop in the middle of an event, a blank line first closes that event off, so the terminal event is
-/// never glued onto it.
-fn ended_event<Op: Operation>(reason: Reason, sent_tail: &[u8]) -> bytes::Bytes {
+/// The tee only ever forwards whole events, so the terminal event always follows an event boundary.
+fn ended_event<Op: Operation>(reason: Reason) -> bytes::Bytes {
     let message = match reason {
         Reason::TaskEnded => "task ended",
         _ => "turn ended",
     };
     let mut out = String::new();
-    if !ends_on_event_boundary(sent_tail) {
-        out.push_str("\n\n");
-    }
     match Op::ERROR_SHAPE {
         ErrorShape::Anthropic => {
             let e = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": message}});
@@ -480,27 +463,28 @@ fn ended_event<Op: Operation>(reason: Reason, sent_tail: &[u8]) -> bytes::Bytes 
 }
 
 /// The caller's stream: every upstream read passes through the usage scan and the optional stripper;
-/// the call is recorded once, before the caller sees the end of the body. Each read is raced against `end` (D1): when the turn or
-/// task ends first, the usage scanned so far is recorded, one terminal error event follows the bytes already sent, and the stream
-/// closes (dropping the upstream response).
+/// the call is recorded once, before the caller sees the end of the body. Only whole events are forwarded (a partial event is held
+/// by `strip` until its end arrives and flushed when the upstream ends cleanly). Each read is raced against `end` (D1): when the
+/// turn or task ends first, the usage scanned so far is recorded, the held partial event is dropped, one terminal error event
+/// follows the last whole event and the stream closes (dropping the upstream response). The select is biased toward the upstream
+/// read, so a source that always has bytes ready (a burst) delays the cut until the burst drains; each wake is one read.
 fn tee<Op: Operation>(
     upstream: reqwest::Response,
     mut guard: StreamGuard<Op>,
-    mut strip: Option<EventStripper<Op>>,
+    mut strip: EventStripper<Op>,
     mut end: super::mcp::EndSignal,
     ended: Reason,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
     async_stream::stream! {
         let mut upstream = Box::pin(upstream.bytes_stream());
-        // The last bytes sent, to know whether a cut lands between events.
-        let mut sent_tail: Vec<u8> = Vec::new();
         loop {
             let chunk = tokio::select! {
                 biased; // a read that is already complete is delivered before the cut
                 chunk = upstream.next() => chunk,
                 () = &mut end => {
                     guard.finish().await;
-                    yield Ok::<bytes::Bytes, std::io::Error>(ended_event::<Op>(ended, &sent_tail));
+                    super::metrics::record_stream_cut(Op::NAME, ended.code());
+                    yield Ok::<bytes::Bytes, std::io::Error>(ended_event::<Op>(ended));
                     return;
                 }
             };
@@ -508,14 +492,9 @@ fn tee<Op: Operation>(
             match chunk {
                 Ok(bytes) => {
                     guard.scan(&bytes);
-                    let out = match strip.as_mut() {
-                        Some(s) => bytes::Bytes::from(s.push(&bytes)),
-                        None => bytes,
-                    };
+                    let out = strip.push(&bytes);
                     if !out.is_empty() {
-                        sent_tail.extend_from_slice(&out);
-                        sent_tail.drain(..sent_tail.len().saturating_sub(4));
-                        yield Ok(out);
+                        yield Ok(bytes::Bytes::from(out));
                     }
                 }
                 Err(e) => {
@@ -527,7 +506,8 @@ fn tee<Op: Operation>(
         }
         // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
         guard.finish().await;
-        if let Some(tail) = strip.as_mut().map(EventStripper::finish).filter(|t| !t.is_empty()) {
+        let tail = strip.finish();
+        if !tail.is_empty() {
             yield Ok(bytes::Bytes::from(tail));
         }
     }
@@ -569,7 +549,11 @@ async fn perform<Op: Operation>(
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
-    let strip = Op::strips_usage_events(&parsed).then(EventStripper::<Op>::default);
+    let strip = if Op::strips_usage_events(&parsed) {
+        EventStripper::<Op>::default()
+    } else {
+        EventStripper::<Op>::passthrough()
+    };
     let body = Op::upstream_body(&parsed, body);
     // D1: the upstream call and its buffered read end with the caller's turn or task; a stream carries the signal on.
     let ended = ended_reason(&admitted.claims);
@@ -665,23 +649,6 @@ async fn perform<Op: Operation>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_event_boundary_check_reads_two_line_terminators_in_a_row() {
-        for done in [
-            &b""[..],
-            b"x\n\n",
-            b"x\r\n\r\n",
-            b"x\n\r\n",
-            b"x\r\n\n",
-            b"x\r\r",
-        ] {
-            assert!(ends_on_event_boundary(done), "{done:?}");
-        }
-        for open in [&b"x"[..], b"x\n", b"x\r\n", b"data: {\"a\":1}\n", b"\nx"] {
-            assert!(!ends_on_event_boundary(open), "{open:?}");
-        }
-    }
 
     #[test]
     fn a_refused_upstream_request_is_internal_and_a_transport_failure_is_502() {

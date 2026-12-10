@@ -7907,7 +7907,8 @@ async fn a_messages_stream_cut_by_the_turn_ending_ends_with_the_anthropic_error_
     assert_eq!(v, json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}}));
 }
 
-/// The chat stream ends with the OpenAI error object.
+/// The chat stream ends with the OpenAI error object. Its `type` is `server_error` by intent (the type the gateway uses for
+/// upstream failures), with the machine-readable `code`.
 #[tokio::test]
 async fn a_chat_stream_cut_by_the_turn_ending_ends_with_the_openai_error_event() {
     let base = slow_upstream("/chat/v1/chat/completions", Some(CHAT_FIRST), Duration::from_secs(3600), "").await;
@@ -7925,11 +7926,12 @@ async fn a_chat_stream_cut_by_the_turn_ending_ends_with_the_openai_error_event()
     assert_eq!(v, json!({"error": {"message": "turn ended", "type": "server_error", "code": "turn_ended"}}));
 }
 
-/// A chunk that stops mid-event is closed off before the terminal event, so the client never sees two events glued together.
+/// A partial event is held back and never reaches the client: after a cut the body is the whole events, then exactly the terminal event.
 #[tokio::test]
-async fn a_stream_cut_in_the_middle_of_an_event_still_ends_on_an_event_boundary() {
-    const PARTIAL: &str = "event: message_start\ndata: {\"type\":\"mess";
-    let base = slow_upstream("/anthropic/v1/messages", Some(PARTIAL), Duration::from_secs(3600), "").await;
+async fn a_stream_cut_in_the_middle_of_an_event_ends_on_an_event_boundary_and_never_sends_the_partial_event() {
+    const PARTIAL: &str = "event: content_block_delta\ndata: {\"type\":\"conten";
+    let both: &'static str = Box::leak(format!("{MSG_FIRST}{PARTIAL}").into_boxed_str());
+    let base = slow_upstream("/anthropic/v1/messages", Some(both), Duration::from_secs(3600), "").await;
     let gw = start_full(cfg_all(), None, None, Some(base)).await;
     let (_user, tok, guard) = end_world(&gw, "t-end").await;
     let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
@@ -7937,10 +7939,103 @@ async fn a_stream_cut_in_the_middle_of_an_event_still_ends_on_an_event_boundary(
         .await
         .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
-    assert_eq!(String::from_utf8_lossy(&first), PARTIAL);
+    assert_eq!(String::from_utf8_lossy(&first), MSG_FIRST, "only the whole event is forwarded");
     drop(guard);
     let rest = read_cut_stream(resp).await;
-    assert!(rest.starts_with("\n\nevent: error\ndata: "), "{rest:?}");
+    assert!(!rest.contains("conten"), "the partial event never reaches the client: {rest:?}");
+    let terminal = rest.strip_prefix("event: error\ndata: ").unwrap_or_else(|| panic!("{rest:?}"));
+    assert_eq!(
+        serde_json::from_str::<Value>(terminal.trim()).unwrap(),
+        json!({"type": "error", "error": {"type": "api_error", "message": "turn ended"}})
+    );
+    assert_eq!(terminal.matches("\n\n").count(), 1, "{rest:?}");
+}
+
+/// A stream that is not cut arrives byte-identical even when the upstream splits it in the middle of an event.
+#[tokio::test]
+async fn a_stream_split_mid_event_by_the_upstream_arrives_byte_identical() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    const A: &str = "event: message_start\ndata: {\"type\":\"mess";
+    const B: &str = "age_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: ping\ndata: {}";
+    let app = Router::new().route(
+        "/anthropic/v1/messages",
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(A.as_bytes()));
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                yield Ok(bytes::Bytes::from_static(B.as_bytes()));
+            };
+            axum::response::Response::builder().header("content-type", "text/event-stream").body(Body::from_stream(s)).unwrap()
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let gw = start_full(cfg_all(), None, None, Some(base)).await;
+    let (_user, tok, _guard) = end_world(&gw, "t-end").await;
+    let resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), format!("{A}{B}"), "including the unterminated final event, flushed at the clean end");
+}
+
+/// A stream cut counts in `kubeclaw_gateway_stream_cuts_total`, frees the route permit, and the next call gets through.
+#[tokio::test]
+async fn a_cut_stream_is_counted_and_releases_its_permit() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full(cfg_all(), Some(1), None, Some(base)).await;
+    let (_user, tok, guard) = end_world(&gw, "t-end").await;
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="turn_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    // The single permit is held while the stream is open.
+    let during = llm_request(&gw, "/v1/messages", &tok, &body()).send().await.unwrap();
+    assert_eq!(during.status().as_u16(), 429);
+    drop(guard);
+    read_cut_stream(resp).await;
+    assert_eq!(metric_value(series) - before, 1.0);
+    // A fresh turn's call (refused for its model, past the permit) is no longer 429.
+    let (_u2, tok2, _g2) = {
+        let g = gw.live.register("t-next", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+        let user: Uuid = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = 'u'"#).fetch_one(&gw.pool).await.unwrap();
+        (user, mint(&gw.ring, &turn_claims(user, "capability:rag", "t-next", "chan")), g)
+    };
+    let mut status = 429;
+    for _ in 0..40 {
+        status = llm_request(&gw, "/v1/messages", &tok2, &json!({"model": "evil", "max_tokens": 1, "messages": []})).send().await.unwrap().status().as_u16();
+        if status != 429 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, 400, "the permit was released by the cut");
+}
+
+/// Task mode cuts a stream too: the terminal event says `task ended`.
+#[tokio::test]
+async fn a_task_mode_stream_is_cut_with_the_task_ended_event() {
+    let base = slow_upstream("/anthropic/v1/messages", Some(MSG_FIRST), Duration::from_secs(3600), "").await;
+    let gw = start_full_poll(cfg_all(), None, None, Some(base), Some(Duration::from_millis(100))).await;
+    let user = task_user(&gw, json!({"llm": true}), &["llm:messages"]).await;
+    let id = new_task(&gw, user, "t-1").await;
+    let tok = task_token(&gw, user, id);
+    let series = r#"kubeclaw_gateway_stream_cuts_total{route="messages",outcome="task_ended"}"#;
+    let before = metric_value(series);
+    let mut resp = llm_request(&gw, "/v1/messages", &tok, &json!({"model": MODEL, "max_tokens": 10, "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await.unwrap().unwrap().unwrap();
+    kubeclaw_store::task::admin_cancel_task(&gw.pool, id, kubeclaw_store::PrincipalId(user)).await.unwrap();
+    let rest = read_cut_stream(resp).await;
+    assert!(rest.starts_with("event: error\n") && rest.contains("\"message\":\"task ended\""), "{rest:?}");
+    assert_eq!(metric_value(series) - before, 1.0);
 }
 
 /// Task mode: the first poll is one period in, then the end is seen within one period; the call answers `task_ended`.

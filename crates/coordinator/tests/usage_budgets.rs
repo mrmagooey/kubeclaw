@@ -1665,6 +1665,80 @@ async fn a_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once(
     );
 }
 
+/// The chat stream cut by the turn ending records the usage it scanned (held back from the caller by the stripper) exactly once.
+#[tokio::test]
+async fn a_chat_stream_cut_by_the_turn_ending_records_its_scanned_usage_exactly_once() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let slow = Router::new().route(
+        CHAT_PATH,
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(CHAT_SSE_HEAD.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (user, _t1) = turn_world(&gw).await;
+    let guard = gw
+        .live
+        .register("t-end", PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: user.to_string(),
+        via: "capability:rag".into(),
+        mode: DelegationMode::Turn,
+        turn_id: Some("t-end".into()),
+        channel_instance: Some("chan".into()),
+        conversation_ref: Some("conv".into()),
+        depth: 1,
+        epoch: None,
+        task_id: None,
+    };
+    let tok = gw
+        .ring
+        .mint_delegation(&claims, Duration::from_secs(120))
+        .unwrap();
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&chat_body(true))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(guard);
+    let mut rest = String::new();
+    while let Some(c) = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+        .await
+        .expect("the cut ends the stream")
+        .unwrap()
+    {
+        rest.push_str(&String::from_utf8_lossy(&c));
+    }
+    assert!(
+        rest.contains("\"code\":\"turn_ended\"") && !rest.contains("completion_tokens"),
+        "{rest:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].input, rows[0].output), (13, 2));
+}
+
 // ------------------------------------------------------------------------------------------------ retention
 
 #[tokio::test]

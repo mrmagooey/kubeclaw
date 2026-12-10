@@ -74,6 +74,12 @@ static LISTINGS: CounterVec = CounterVec::new(
     &["result"],
 );
 
+static STREAM_CUTS: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_stream_cuts_total",
+    "LLM proxy streams (messages, chat) the gateway cut after the response started because the caller's turn or task ended, by route and outcome (turn_ended or task_ended). The request counter counts such a stream by its 200 head.",
+    &["route", "outcome"],
+);
+
 static EGRESS_RATE_LIMITED: CounterVec = CounterVec::new(
     "kubeclaw_egress_events_rate_limited_total",
     "Egress events (counting each event's repeat count) the coordinator dropped at ingest because a per-principal (100 per second, burst 500) or per-source (200 per second, burst 1000, events without a principal) rate limit was spent, by source (broker).",
@@ -140,6 +146,11 @@ fn record_request_into(
 pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
     TOOL_CALLS.inc(&[capability, outcome]);
     TOOL_CALL_SECONDS.observe(&[capability], elapsed.as_secs_f64());
+}
+
+/// Records one LLM stream cut after its response started; `outcome` is `turn_ended` or `task_ended`.
+pub fn record_stream_cut(route: &str, outcome: &str) {
+    STREAM_CUTS.inc(&[route, outcome]);
 }
 
 /// Records one cached-listing resolution; `result` is `hit`, `miss` or `failed`.
@@ -253,6 +264,11 @@ pub fn render(out: &mut String) {
     for result in ["hit", "miss", "failed"] {
         LISTINGS.with(&[result]);
     }
+    for route in ["messages", "chat"] {
+        for outcome in ["turn_ended", "task_ended"] {
+            STREAM_CUTS.with(&[route, outcome]);
+        }
+    }
     EGRESS_RATE_LIMITED.with(&["broker"]);
     EGRESS_DROPPED.with(&["erased"]);
     for result in ["stored", "folded", "invalid"] {
@@ -264,6 +280,7 @@ pub fn render(out: &mut String) {
     TOOL_CALLS.render(out);
     TOOL_CALL_SECONDS.render(out);
     LISTINGS.render(out);
+    STREAM_CUTS.render(out);
     EGRESS_RATE_LIMITED.render(out);
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);
@@ -295,6 +312,7 @@ mod tests {
             ("kubeclaw_gateway_in_flight", "gauge"),
             ("kubeclaw_gateway_tool_calls_total", "counter"),
             ("kubeclaw_gateway_tool_call_seconds", "histogram"),
+            ("kubeclaw_gateway_stream_cuts_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(
