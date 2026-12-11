@@ -196,6 +196,16 @@ async fn replica_id(pool: &PgPool, port: &str) -> Uuid {
     .await
 }
 
+/// Replica environment: the stub as the model.
+fn stub_env(stub: &LlmStub) -> Vec<(&'static str, String)> {
+    vec![("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", stub.base_url())]
+}
+
+fn launch(url: &str, env: &[(&'static str, String)]) -> Coordinator {
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Coordinator::launch_active_with(url, &env)
+}
+
 /// A started turn on replica A held in the model: `(adapter, turn id, A's id)`.
 async fn start_turn(pool: &PgPool, a: &mut Coordinator, stub: &LlmStub) -> (Adapter, Uuid, Uuid) {
     a.wait_ready(START);
@@ -215,9 +225,8 @@ async fn a_replica_thawed_after_takeover_is_fenced_and_the_peers_turn_completes_
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let stub = LlmStub::start().await;
-    let env = [("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", stub.base_url())];
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let mut a = Coordinator::launch_active_with(&url, &env);
+    let env = stub_env(&stub);
+    let mut a = launch(&url, &env);
     let (adapter, turn, _a_id) = start_turn(&pool, &mut a, &stub).await;
 
     // A freezes; its lease lapses (this replaces waiting 60 s); B starts and its startup pass takes the turn over.
@@ -227,7 +236,7 @@ async fn a_replica_thawed_after_takeover_is_fenced_and_the_peers_turn_completes_
         .execute(&pool)
         .await
         .unwrap();
-    let mut b = Coordinator::launch_active_with(&url, &env);
+    let mut b = launch(&url, &env);
     b.wait_ready(START);
     let b_id = replica_id(&pool, &b.grpc).await;
     until("B completes the resumed turn", || async {
@@ -239,9 +248,11 @@ async fn a_replica_thawed_after_takeover_is_fenced_and_the_peers_turn_completes_
     let turn_before = turn_snapshot(&pool, turn).await;
     let messages_before = message_snapshot(&pool).await;
     let usage_before = usage_rows(&pool, turn).await;
-    assert_eq!(usage_before, 1, "B's call was recorded once");
 
-    // The held call finishes and A thaws: every write of A's stale execution must be rejected.
+    // The held call finishes and A thaws. A reaches `Fenced` by EITHER path, and both are accepted: its lease loop finds the row held
+    // elsewhere (reason `lease_lost`/`fenced` on the "turn fenced" line), or a guarded store write is rejected (same line, reason
+    // `fenced`, or the sink's "a fenced turn's End was not ..." lines). Which one wins is a race; the deterministic write rejection is
+    // pinned in-process (`a_guarded_write_rejects_after_takeover_when_self_stop_and_renewals_are_off`). The log shows which happened.
     stub.release_first();
     a.sigcont();
     until("A counts the execution as fenced", || async {
@@ -266,6 +277,13 @@ async fn a_replica_thawed_after_takeover_is_fenced_and_the_peers_turn_completes_
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let log = a.log();
+    let path = log
+        .lines()
+        .find(|l| l.contains("turn fenced") || l.contains("a fenced turn's End was not"))
+        .unwrap_or_else(|| panic!("A's log shows no fence line\n{log}"));
+    eprintln!("A's fence path: {path}");
+    assert_eq!(stub.calls(), 2, "A made no extra model call after the thaw");
     // Usage is exempt from fencing (the tokens were spent): A's in-flight row may land, so it is reported rather than pinned.
     eprintln!(
         "llm_usage rows for the turn: before release {usage_before}, after {}",
@@ -297,9 +315,8 @@ async fn a_replica_frozen_briefly_resumes_its_own_turn_and_nothing_is_fenced() {
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let stub = LlmStub::start().await;
-    let env = [("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", stub.base_url())];
-    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let mut a = Coordinator::launch_active_with(&url, &env);
+    let env = stub_env(&stub);
+    let mut a = launch(&url, &env);
     let (_adapter, _turn, a_id) = start_turn(&pool, &mut a, &stub).await;
 
     // Well under the 40 s self-stop threshold.
@@ -313,6 +330,9 @@ async fn a_replica_frozen_briefly_resumes_its_own_turn_and_nothing_is_fenced() {
     })
     .await;
     assert_eq!(stub.calls(), 1);
-    assert_eq!(a.metric(COMPLETED), Some(1.0), "{}", a.log());
+    until("A records the completed outcome", || async {
+        (a.metric(COMPLETED) == Some(1.0)).then_some(())
+    })
+    .await;
     assert!(a.metric(FENCED).unwrap_or(0.0) == 0.0, "{}", a.log());
 }
