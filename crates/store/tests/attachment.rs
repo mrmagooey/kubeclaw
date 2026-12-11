@@ -483,7 +483,7 @@ async fn outbound_attachments_are_stored_and_linked_in_order_and_survive_a_sweep
                 mime: "text/plain",
                 bytes: b"hello",
             },
-        ],
+        ], None,
     )
     .await
     .unwrap();
@@ -542,7 +542,7 @@ async fn an_existing_blob_keeps_its_stored_mime_and_size() {
             sha256: &sha(b"abc"),
             mime: "image/gif",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await
     .unwrap();
@@ -570,7 +570,7 @@ async fn a_deduped_row_with_a_disallowed_stored_mime_is_returned_as_octet_stream
             sha256: &sha(b"abc"),
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await
     .unwrap();
@@ -591,7 +591,7 @@ async fn a_deduped_row_with_a_disallowed_stored_mime_is_returned_as_octet_stream
             sha256: &sha(b"xyz"),
             mime: "image/png",
             bytes: b"xyz",
-        }],
+        }], None,
     )
     .await
     .unwrap();
@@ -620,7 +620,7 @@ async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
                 mime: "image/png",
                 bytes: &oversized,
             },
-        ],
+        ], None,
     )
     .await;
     assert!(err.is_err());
@@ -646,7 +646,7 @@ async fn a_failing_blob_rolls_the_whole_store_back_and_the_control_links() {
             sha256: &sha(b"abc"),
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await
     .unwrap();
@@ -663,7 +663,7 @@ async fn an_empty_batch_is_a_noop_and_deleting_the_conversation_frees_the_bytes(
     let (pool, _c) = test_pool().await;
     insert_channel(&pool, "chan-del").await;
     let (conv, msg) = assistant_message(&pool, "chan-del").await;
-    assert!(store_outbound_attachments(&pool, "chan-del", msg, &[])
+    assert!(store_outbound_attachments(&pool, "chan-del", msg, &[], None)
         .await
         .unwrap()
         .is_empty());
@@ -675,7 +675,7 @@ async fn an_empty_batch_is_a_noop_and_deleting_the_conversation_frees_the_bytes(
             sha256: &sha(b"abc"),
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await
     .unwrap();
@@ -730,7 +730,7 @@ async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_no
             sha256: &good,
             mime: "text/html",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await;
     let bad_hash = store_outbound_attachments(
@@ -741,7 +741,7 @@ async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_no
             sha256: &"f".repeat(64),
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await;
     // chan-g's blob bound to chan-h's message.
@@ -753,7 +753,7 @@ async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_no
             sha256: &good,
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await;
     assert!(bad_mime.is_err() && bad_hash.is_err() && foreign_msg.is_err());
@@ -770,7 +770,7 @@ async fn a_disallowed_mime_a_wrong_hash_and_a_foreign_message_are_refused_and_no
             sha256: &good,
             mime: "image/png",
             bytes: b"abc",
-        }],
+        }], None,
     )
     .await
     .unwrap();

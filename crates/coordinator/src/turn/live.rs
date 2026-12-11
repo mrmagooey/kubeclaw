@@ -8,16 +8,57 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::{watch, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use super::lease::LeaseClock;
 
 use kubeclaw_store::attachment_handle::ResolveError;
 use kubeclaw_store::conversation::ConversationId;
 use kubeclaw_store::PrincipalId;
 
-#[derive(Default)]
 pub struct LiveTurns {
     inner: Mutex<HashMap<String, TurnCounters>>,
+    /// The lease clock the `turn_lease` loop confirms: owner admission and every turn's self-stop read it.
+    clock: Arc<LeaseClock>,
     /// Execution epochs recovery announced for a run it is about to start (`expect_epoch`); `register` takes the turn's entry.
     expected: Mutex<HashMap<String, i32>>,
+    /// Turns this process stopped itself (`LeaseLost`) whose row check never got an answer from the database: the orphan sweep sends
+    /// their End (`note_locally_fenced`, `take_locally_fenced`). Small by construction (bounded, see `LOCALLY_FENCED_MAX`).
+    locally_fenced: Mutex<std::collections::HashSet<String>>,
+}
+
+/// The most turn ids `LiveTurns::note_locally_fenced` keeps (a database that stays away for long cannot grow it without bound).
+const LOCALLY_FENCED_MAX: usize = 1024;
+
+impl Default for LiveTurns {
+    fn default() -> Self {
+        Self::with_lease_clock(Arc::new(LeaseClock::default()))
+    }
+}
+
+/// Why a live turn must stop (`LiveTurnGuard::stopped`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The lease loop found the row held elsewhere (`LiveTurns::fence_turn`).
+    Fenced,
+    /// No renewal was confirmed for the clock's allowed time: the turn stops before its lease can lapse.
+    LeaseLost,
+}
+
+/// What `LiveTurns::admit` decided (HA-D11 rule 0b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Admitted,
+    /// Absent, or registered under another epoch.
+    NotLive,
+    /// Fenced, or the lease clock is stale.
+    Fenced,
+}
+
+/// The stop handle of one registration.
+struct StopHandle {
+    token: CancellationToken,
+    finishing: std::sync::atomic::AtomicBool,
 }
 
 /// C7: the most nested approval prompts one turn may show its user; the next one is refused `too_many_approvals` without prompting.
@@ -67,6 +108,7 @@ struct TurnCounters {
     approval: Arc<tokio::sync::Mutex<()>>,
     /// The turn's end signal: never sent on, only dropped with the entry (`LiveTurnGuard::drop`), which makes every receiver's `changed()` return `Err` (`watch::Receiver` has no `closed()`; only `Sender` does).
     end: watch::Sender<()>,
+    stop: Arc<StopHandle>,
 }
 
 /// What a nested call's approval prompt needs of its turn (docs/specs/2026-12-07-v2-tool-execution-hardening.md C7): the owner and the
@@ -111,6 +153,83 @@ impl std::fmt::Display for DuplicateTurn {
 impl std::error::Error for DuplicateTurn {}
 
 impl LiveTurns {
+    /// A set whose admission and self-stop read `clock` (tests pass a short one).
+    pub fn with_lease_clock(clock: Arc<LeaseClock>) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            clock,
+            expected: Mutex::new(HashMap::new()),
+            locally_fenced: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Records a turn that stopped itself because its renewals stalled and whose row could not be checked (the database did not answer):
+    /// the orphan sweep ends its row and sends its End. A no-op past `LOCALLY_FENCED_MAX` ids.
+    pub fn note_locally_fenced(&self, turn_id: &str) {
+        let mut set = self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner());
+        if set.len() < LOCALLY_FENCED_MAX {
+            set.insert(turn_id.to_string());
+        }
+    }
+
+    /// Whether [`Self::note_locally_fenced`] recorded the turn; forgets it.
+    pub fn take_locally_fenced(&self, turn_id: &str) -> bool {
+        self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner()).remove(turn_id)
+    }
+
+    pub fn is_locally_fenced(&self, turn_id: &str) -> bool {
+        self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner()).contains(turn_id)
+    }
+
+    pub fn lease_clock(&self) -> &Arc<LeaseClock> {
+        &self.clock
+    }
+
+    /// Owner admission (HA-D11 rule 0b): live at this epoch, not fenced, and the lease clock fresh. A thawed process whose renewals
+    /// stopped is refused here before its lease tick has run.
+    pub fn admit(&self, turn_id: &str, epoch: Option<i32>) -> Admission {
+        let turns = self.lock();
+        match turns.get(turn_id) {
+            Some(c) if c.epoch == epoch.unwrap_or(0) => {
+                if c.stop.token.is_cancelled() || !self.clock.is_fresh() {
+                    Admission::Fenced
+                } else {
+                    Admission::Admitted
+                }
+            }
+            _ => Admission::NotLive,
+        }
+    }
+
+    /// The live turns that are not finishing, with their epochs: what a renewal tick judges.
+    pub fn snapshot(&self) -> Vec<(String, i32)> {
+        self.lock()
+            .iter()
+            .filter(|(_, c)| !c.stop.finishing.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|(id, c)| (id.clone(), c.epoch))
+            .collect()
+    }
+
+    /// Marks the turn fenced and wakes its `stopped`. True when it was live and not finishing (a turn that already ended its row is
+    /// not stopped: its row is `ended`, not lost).
+    pub fn fence_turn(&self, turn_id: &str) -> bool {
+        match self.lock().get(turn_id) {
+            Some(c) if !c.stop.finishing.load(std::sync::atomic::Ordering::SeqCst) => {
+                c.stop.token.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The epoch of the live entry, else the one recovery announced with `expect_epoch`, else 0.
+    pub fn announced_epoch(&self, turn_id: &str) -> i32 {
+        if let Some(e) = self.epoch(turn_id) {
+            return e;
+        }
+        self.expected.lock().unwrap_or_else(|e| e.into_inner()).get(turn_id).copied().unwrap_or(0)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<String, TurnCounters>> {
         // A panic while holding the lock must not take the whole gateway down.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -146,6 +265,8 @@ impl LiveTurns {
             }
             std::collections::hash_map::Entry::Vacant(v) => {
                 let epoch = self.expected.lock().unwrap_or_else(|e| e.into_inner()).remove(turn_id).unwrap_or(0);
+                let stop = Arc::new(StopHandle { token: CancellationToken::new(), finishing: std::sync::atomic::AtomicBool::new(false) });
+                let registered_at = tokio::time::Instant::now();
                 v.insert(TurnCounters {
                     principal,
                     epoch,
@@ -157,10 +278,15 @@ impl LiveTurns {
                     inner: Arc::new(Semaphore::new(inner_permits.max(1))),
                     approval: Arc::new(tokio::sync::Mutex::new(())),
                     end: watch::channel(()).0,
+                    stop: stop.clone(),
                 });
                 Ok(LiveTurnGuard {
                     turns: self.clone(),
                     turn_id: turn_id.to_string(),
+                    stop,
+                    registered_at,
+                    confirmed: self.clock.subscribe(),
+                    clock: self.clock.clone(),
                 })
             }
         }
@@ -309,6 +435,43 @@ impl LiveTurns {
 pub struct LiveTurnGuard {
     turns: Arc<LiveTurns>,
     turn_id: String,
+    stop: Arc<StopHandle>,
+    registered_at: tokio::time::Instant,
+    confirmed: watch::Receiver<tokio::time::Instant>,
+    clock: Arc<LeaseClock>,
+}
+
+impl LiveTurnGuard {
+    /// The turn's row is ended: a renewal that no longer finds it is not a loss. The registration stays until the guard drops.
+    pub fn finishing(&self) {
+        self.stop.finishing.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Completes when the turn must stop: it was fenced, or the lease clock's allowed time passed since the later of its registration and
+    /// the last confirmation (re-evaluated on every confirmation; not while the clock's self-stop is disabled). Cancel-safe.
+    pub async fn stopped(&mut self) -> StopReason {
+        let allowed = self.clock.allowed();
+        loop {
+            let at = (*self.confirmed.borrow()).max(self.registered_at) + allowed;
+            tokio::select! {
+                () = self.stop.token.cancelled() => return StopReason::Fenced,
+                () = tokio::time::sleep_until(at) => {
+                    let due = (*self.confirmed.borrow()).max(self.registered_at) + allowed;
+                    if tokio::time::Instant::now() >= due {
+                        if !self.clock.self_stop_disabled() {
+                            return StopReason::LeaseLost;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await; // a frozen process: look again shortly
+                    }
+                }
+                changed = self.confirmed.changed() => {
+                    if changed.is_err() {
+                        return StopReason::LeaseLost;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for LiveTurnGuard {
@@ -781,5 +944,106 @@ mod tests {
         let reg = Arc::new(PendingAttachments::default());
         let _g = reg.register("t1", conv(1), vec![item(A), item(A)]).unwrap();
         assert_eq!(reg.lookup("t1", conv(1), "att_0123456789ab").unwrap().sha256, A);
+    }
+
+    // ---- the lease clock: admission and the self-stop (HA R2 Task 4) ----
+
+    use std::time::Duration;
+
+    fn clocked(allowed_s: u64) -> (Arc<LiveTurns>, Arc<LeaseClock>) {
+        let clock = Arc::new(LeaseClock::new(Duration::from_secs(allowed_s)));
+        (Arc::new(LiveTurns::with_lease_clock(clock.clone())), clock)
+    }
+
+    fn nil() -> PrincipalId {
+        PrincipalId(uuid::Uuid::nil())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admit_refuses_a_fenced_turn_a_stale_clock_and_an_unknown_turn() {
+        let (turns, clock) = clocked(40);
+        let _g = turns.register("t", nil(), 0, 1).unwrap();
+        assert_eq!(turns.admit("t", None), Admission::Admitted);
+        assert_eq!(turns.admit("t", Some(1)), Admission::NotLive, "another epoch");
+        assert!(turns.fence_turn("t"));
+        assert_eq!(turns.admit("t", None), Admission::Fenced, "the stop flag");
+        let (turns, clock2) = clocked(40);
+        let _g = turns.register("t", nil(), 0, 1).unwrap();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        assert_eq!(turns.admit("t", None), Admission::Fenced, "a stale clock");
+        assert_eq!(turns.admit("nope", None), Admission::NotLive);
+        clock2.confirm(tokio::time::Instant::now());
+        assert_eq!(turns.admit("t", None), Admission::Admitted, "a confirmation refreshes it");
+        drop(clock);
+    }
+
+    #[tokio::test]
+    async fn snapshot_omits_finishing_turns() {
+        let turns = Arc::new(LiveTurns::default());
+        let a = turns.register("a", nil(), 0, 1).unwrap();
+        let _b = turns.register("b", nil(), 0, 1).unwrap();
+        a.finishing();
+        assert_eq!(turns.snapshot(), vec![("b".to_string(), 0)]);
+        assert!(!turns.fence_turn("a"), "a finishing turn is not fenced");
+    }
+
+    #[tokio::test]
+    async fn announced_epoch_prefers_the_live_entry_then_the_announced_one() {
+        let turns = Arc::new(LiveTurns::default());
+        assert_eq!(turns.announced_epoch("t"), 0);
+        turns.expect_epoch("t", 3);
+        assert_eq!(turns.announced_epoch("t"), 3);
+        let _g = turns.register("t", nil(), 0, 1).unwrap();
+        turns.expect_epoch("t", 9);
+        assert_eq!(turns.announced_epoch("t"), 3, "the live entry wins");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_fires_at_the_last_confirmation_plus_allowed() {
+        let (turns, _clock) = clocked(40);
+        let mut g = turns.register("t", nil(), 0, 1).unwrap();
+        let start = tokio::time::Instant::now();
+        let mut stopped = Box::pin(g.stopped());
+        tokio::time::advance(Duration::from_secs(39)).await;
+        assert!(futures::poll!(&mut stopped).is_pending(), "not before 40 s");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(stopped.await, StopReason::LeaseLost);
+        assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmation_postpones_the_self_stop() {
+        let (turns, clock) = clocked(40);
+        let mut g = turns.register("t", nil(), 0, 1).unwrap();
+        let mut stopped = Box::pin(g.stopped());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        clock.confirm(tokio::time::Instant::now());
+        tokio::time::advance(Duration::from_secs(39)).await;
+        assert!(futures::poll!(&mut stopped).is_pending(), "30 + 39 s: the confirmation moved the deadline to 70 s");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(stopped.await, StopReason::LeaseLost);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fence_turn_wakes_stopped_with_fenced() {
+        let (turns, _clock) = clocked(40);
+        let mut g = turns.register("t", nil(), 0, 1).unwrap();
+        let mut stopped = Box::pin(g.stopped());
+        assert!(futures::poll!(&mut stopped).is_pending());
+        assert!(turns.fence_turn("t"));
+        assert_eq!(stopped.await, StopReason::Fenced);
+        assert!(!turns.fence_turn("unknown"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disable_self_stop_keeps_the_timer_from_firing_but_not_the_flag() {
+        let (turns, clock) = clocked(40);
+        clock.disable_self_stop(true);
+        let mut g = turns.register("t", nil(), 0, 1).unwrap();
+        let mut stopped = Box::pin(g.stopped());
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures::poll!(&mut stopped).is_pending(), "the timer is off");
+        turns.fence_turn("t");
+        assert_eq!(stopped.await, StopReason::Fenced);
     }
 }

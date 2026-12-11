@@ -390,7 +390,15 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
         schedule,
         _slot,
     } = run;
-    let route_outcome = crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await?;
+    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await {
+        Ok(outcome) => outcome,
+        // HA-D2: another process holds the turn's row and settles it; nothing here is a failure, and `pending_delivery` stays as it is.
+        Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+            tracing::info!(schedule_id = %schedule.0, "a scheduled turn was fenced: another process holds its row");
+            return Ok(FireOutcome::Ran);
+        }
+        Err(e) => return Err(e),
+    };
     // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`, `Deduped` and
     // `UnknownInstance` all mean the terminal message has NOT reached the channel yet.
     if route_outcome == RouteOutcome::Delivered {
@@ -429,7 +437,7 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
     // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }
 

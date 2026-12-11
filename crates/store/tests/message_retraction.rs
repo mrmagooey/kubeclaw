@@ -117,20 +117,20 @@ async fn insert_summary_if_newer_discards_when_the_epoch_moved() {
     let a = append_message(&pool, conv, "user", &serde_json::json!("a"), None).await.unwrap();
     let b = append_message(&pool, conv, "user", &serde_json::json!("b"), None).await.unwrap();
     // control: the epoch the caller read is current, so the summary lands
-    assert!(insert_summary_if_newer(&pool, conv, "S1", a, 1, &[], 0).await.unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S1", a, 1, &[], 0, None).await.unwrap());
     // a tombstone elsewhere bumped the epoch after the caller read it
     sqlx::query("UPDATE conversation SET retraction_epoch = retraction_epoch + 1 WHERE id = $1").bind(conv.0).execute(&pool).await.unwrap();
     assert!(
-        !insert_summary_if_newer(&pool, conv, "S2-stale", b, 1, &[], 0).await.unwrap(),
+        !insert_summary_if_newer(&pool, conv, "S2-stale", b, 1, &[], 0, None).await.unwrap(),
         "computed at epoch 0 but the conversation is at epoch 1: discarded, not an error"
     );
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation_summary WHERE conversation_id = $1").bind(conv.0).fetch_one(&pool).await.unwrap();
     assert_eq!(n, 1, "the stale summary was not written");
-    assert!(insert_summary_if_newer(&pool, conv, "S2", b, 1, &[], 1).await.unwrap(), "recomputed at epoch 1 it lands");
+    assert!(insert_summary_if_newer(&pool, conv, "S2", b, 1, &[], 1, None).await.unwrap(), "recomputed at epoch 1 it lands");
     // a caller bug (a covers_through from another conversation) is still an Err, never masked by the epoch discard
     let other = load_or_create_conversation(&pool, "chan", "ref-2").await.unwrap();
     let foreign = append_message(&pool, other, "user", &serde_json::json!("x"), None).await.unwrap();
-    assert!(insert_summary_if_newer(&pool, conv, "bad", foreign, 1, &[], 99).await.is_err());
+    assert!(insert_summary_if_newer(&pool, conv, "bad", foreign, 1, &[], 99, None).await.is_err());
 }
 
 // ---------- fixtures ----------
@@ -247,8 +247,8 @@ async fn retract_message_deletes_every_covering_summary_and_bumps_the_epoch() {
         }
         v
     };
-    assert!(insert_summary_if_newer(&pool, conv, "S-a covers r2", r[1], 1, &[], 0).await.unwrap());
-    assert!(insert_summary_if_newer(&pool, conv, "S-b covers r4", r[3], 1, &[], 0).await.unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S-a covers r2", r[1], 1, &[], 0, None).await.unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S-b covers r4", r[3], 1, &[], 0, None).await.unwrap());
     // r3 (index 2) is covered by S-b only
     let out = retract_message(&pool, "chan", "ref-1", "n3").await.unwrap();
     assert!(matches!(out, RetractOutcome::Tombstoned { summaries_deleted: 1, .. }), "{out:?}");
@@ -270,7 +270,7 @@ async fn retract_of_an_uncovered_row_bumps_the_epoch_and_deletes_no_summary() {
     let a = user_row(&pool, conv, "a", Some("n1")).await;
     user_row(&pool, conv, "b", Some("n2")).await;
     user_row(&pool, conv, "c", Some("n3")).await;
-    assert!(insert_summary_if_newer(&pool, conv, "S covers a", a, 1, &[], 0).await.unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S covers a", a, 1, &[], 0, None).await.unwrap());
     let out = retract_message(&pool, "chan", "ref-1", "n3").await.unwrap();
     assert!(matches!(out, RetractOutcome::Tombstoned { summaries_deleted: 0, .. }), "{out:?}");
     assert_eq!(count(&pool, "SELECT count(*) FROM conversation_summary").await, 1);
@@ -760,7 +760,7 @@ async fn history_page_filters_per_reply_mode() {
     // summary: a final row with no delivered_summary is omitted (never its full text)
     let none = texts(&pool, ReplyLevel::Summary).await;
     assert_eq!(none, vec![("user".to_string(), serde_json::json!("question"))], "{none:?}");
-    assert!(set_delivered_summary(&pool, conv, final_id, "short version").await.unwrap());
+    assert!(set_delivered_summary(&pool, conv, final_id, "short version", None).await.unwrap());
     let sum = texts(&pool, ReplyLevel::Summary).await;
     assert_eq!(
         sum,
@@ -773,9 +773,9 @@ async fn history_page_filters_per_reply_mode() {
     assert_eq!(texts(&pool, ReplyLevel::Final).await.len(), 3);
     assert_eq!(texts(&pool, ReplyLevel::Narrated).await[2].1, serde_json::json!([{"type":"text","text":"the answer"}]));
     // a user row, a wrong conversation or a non-assistant row is never given a summary
-    assert!(!set_delivered_summary(&pool, conv, legacy + 100, "x").await.unwrap());
+    assert!(!set_delivered_summary(&pool, conv, legacy + 100, "x", None).await.unwrap());
     let u = user_row(&pool, conv, "later", None).await;
-    assert!(!set_delivered_summary(&pool, conv, u, "x").await.unwrap());
+    assert!(!set_delivered_summary(&pool, conv, u, "x", None).await.unwrap());
 }
 
 #[tokio::test]
@@ -794,8 +794,8 @@ async fn delivered_summary_is_cleared_by_tombstone_restore_and_gone_after_erase(
     };
     // a covered turn's restore rewrites the held row's content: any summary it carried goes
     let held = assistant_row(&pool, conv, serde_json::json!([{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
-    assert!(set_delivered_summary(&pool, conv, held, "stale").await.unwrap());
-    finish_assistant_rows(&pool, conv, &[(held, serde_json::json!([{"type":"text","text":"x"},{"type":"tool_use","id":"a","name":"t","input":{}}]))], &serde_json::json!([{"type":"text","text":"done"}]), None, None)
+    assert!(set_delivered_summary(&pool, conv, held, "stale", None).await.unwrap());
+    finish_assistant_rows(&pool, conv, &[(held, serde_json::json!([{"type":"text","text":"x"},{"type":"tool_use","id":"a","name":"t","input":{}}]))], &serde_json::json!([{"type":"text","text":"done"}]), None, None, None)
         .await
         .unwrap();
     assert_eq!(summary(held).await, None, "the restore clears delivered_summary");
@@ -806,7 +806,7 @@ async fn delivered_summary_is_cleared_by_tombstone_restore_and_gone_after_erase(
     assert_eq!(summary(u).await, None, "a tombstoned row keeps no summary");
     // erase deletes the rows, summaries with them
     let fin = assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"answer"}])).await;
-    assert!(set_delivered_summary(&pool, conv, fin, "gist").await.unwrap());
+    assert!(set_delivered_summary(&pool, conv, fin, "gist", None).await.unwrap());
     erase(&pool, "chan", "ref-1").await.unwrap().unwrap();
     assert_eq!(count(&pool, "SELECT count(*) FROM message WHERE delivered_summary IS NOT NULL").await, 0);
 }
@@ -818,7 +818,7 @@ async fn summary_history_shows_a_tool_only_final_row_that_has_a_summary() {
     user_row(&pool, conv, "q", None).await;
     let id = assistant_row(&pool, conv, serde_json::json!([])).await;
     assert_eq!(texts(&pool, ReplyLevel::Summary).await.len(), 1, "no summary: omitted");
-    set_delivered_summary(&pool, conv, id, "did things").await.unwrap();
+    set_delivered_summary(&pool, conv, id, "did things", None).await.unwrap();
     let got = texts(&pool, ReplyLevel::Summary).await;
     assert_eq!(got[1], ("assistant".to_string(), serde_json::json!("did things")));
     assert_eq!(texts(&pool, ReplyLevel::Final).await.len(), 1, "a text-less row is still not shown in final");
@@ -833,7 +833,7 @@ async fn summary_history_pages_advance_across_filtered_rows() {
         user_row(&pool, conv, &format!("q{i}"), None).await;
         assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"n"},{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
         let f = assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"full"}])).await;
-        set_delivered_summary(&pool, conv, f, &format!("s{i}")).await.unwrap();
+        set_delivered_summary(&pool, conv, f, &format!("s{i}"), None).await.unwrap();
         summarised.push(f);
     }
     let mut seen = vec![];

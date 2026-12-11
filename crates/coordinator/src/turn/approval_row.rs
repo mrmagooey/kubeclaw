@@ -147,12 +147,27 @@ fn current_insert_delay() -> Option<Duration> {
     }
 }
 
+/// [`spawn_row_task_for_turn`] for a request that no turn owns (tests, fixtures).
+#[doc(hidden)]
 pub fn spawn_row_task(
     pool: PgPool,
     row: NewApproval,
     view: ApprovalView,
     qualified_tool: String,
     turn_control: Arc<TurnControl>,
+) -> RowTask {
+    spawn_row_task_for_turn(pool, row, view, qualified_tool, turn_control, None)
+}
+
+/// Spawns the row task of one approval. `fence` is the requesting turn's (W21, W22): the insert and the owner's decision write run under
+/// it, so a turn another process took over writes neither (the cancel-on-drop CAS is exempt, W39).
+pub fn spawn_row_task_for_turn(
+    pool: PgPool,
+    row: NewApproval,
+    view: ApprovalView,
+    qualified_tool: String,
+    turn_control: Arc<TurnControl>,
+    fence: Option<kubeclaw_store::fence::Fence>,
 ) -> RowTask {
     let (inserted_tx, inserted) = oneshot::channel();
     let (resolve, resolve_rx) = oneshot::channel::<RowResolution>();
@@ -164,7 +179,7 @@ pub fn spawn_row_task(
         let run = view.agent_run.as_ref().map(|a| a.id);
         let insert = async {
             let mut conn = pool.acquire().await?;
-            approval_request::insert_in(&mut conn, &row, run, false).await
+            approval_request::insert_in(&mut conn, &row, run, false, fence.as_ref()).await
         };
         let inserted_ok = match insert.await {
             Ok(()) => {
@@ -185,7 +200,7 @@ pub fn spawn_row_task(
         let approving = Arc::new(AtomicBool::new(false));
         let body = AssertUnwindSafe(async {
             match resolve_rx.await {
-                Ok(r) => write_resolution(&pool, &view, &qualified_tool, r, &approving, &turn_control).await,
+                Ok(r) => write_resolution(&pool, &view, &qualified_tool, r, &approving, &turn_control, fence.as_ref()).await,
                 Err(_) => cancel_row(&pool, view.clone(), "turn_cancelled", Resolution::TurnCancelled, &turn_control).await,
             }
         })
@@ -216,6 +231,7 @@ async fn write_resolution(
     r: RowResolution,
     approving: &AtomicBool,
     turn_control: &TurnControl,
+    fence: Option<&kubeclaw_store::fence::Fence>,
 ) {
     let RowResolution { state, resolution, audit_reason, via, by, view: intended, ack, done } = r;
     approving.store(state == ApprovalState::Approved, Ordering::SeqCst);
@@ -231,7 +247,7 @@ async fn write_resolution(
         }
     }
     let w = Write { state, resolution, audit_reason, via: &via, by };
-    let committed = write(pool, view, qualified_tool, &w).await;
+    let committed = write(pool, view, qualified_tool, &w, fence).await;
     // The task announces what it wrote, so a gate dropped after the commit still produces the event and the ack.
     let mut announced = intended;
     if state == ApprovalState::Approved && !committed {
@@ -256,7 +272,7 @@ struct Write<'a> {
 }
 
 /// The transactional write with its fallbacks; `true` when the transaction committed with `state`.
-async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Write<'_>) -> bool {
+async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Write<'_>, fence: Option<&kubeclaw_store::fence::Fence>) -> bool {
     let Write { state, resolution, audit_reason, via, by } = *w;
     let (state_s, resolution_s) = (state.as_str(), resolution.as_str());
     let audit = ApprovalAudit {
@@ -268,13 +284,17 @@ async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Wri
         rationale: view.rationale.as_deref(),
         agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
-    match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by).await {
+    match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by, fence).await {
         Ok(true) => return true,
         Ok(false) => {
             // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is
             // nothing to repair, and nothing was recorded: report not committed.
             tracing::warn!(approval_id = %view.id, state = state_s, "approval row was no longer pending");
             return false;
+        }
+        Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+            // HA-D2: another process holds the requesting turn; the decision is not recorded and the row falls to the fallbacks below.
+            tracing::info!(approval_id = %view.id, state = state_s, "the approval was not recorded: its turn is fenced")
         }
         Err(e) => tracing::error!(approval_id = %view.id, state = state_s, error = %e, "recording the approval failed"),
     }

@@ -744,7 +744,7 @@ async fn a_retraction_deletes_the_summary_that_covered_the_message_and_the_next_
     let deps = turn_deps(&w.pool, llm.clone(), sink.clone());
     run(&deps, turn_ctx(&w, "t-1", Some("m-1")), "SECRET-SUM-77").await;
     let last: i64 = sqlx::query_scalar("SELECT max(id) FROM message WHERE conversation_id = $1").bind(w.conv.0).fetch_one(&w.pool).await.unwrap();
-    assert!(insert_summary_if_newer(&w.pool, w.conv, "SUMMARY mentions SECRET-SUM-77", last, 1, &[], 0).await.unwrap());
+    assert!(insert_summary_if_newer(&w.pool, w.conv, "SUMMARY mentions SECRET-SUM-77", last, 1, &[], 0, None).await.unwrap());
     let out = retract_message(&w.pool, "chan", "ref-1", "m-1").await.unwrap();
     assert!(matches!(out, RetractOutcome::Tombstoned { summaries_deleted: 1, .. }), "{out:?}");
     run(&deps, turn_ctx(&w, "t-2", Some("m-2")), "next").await;

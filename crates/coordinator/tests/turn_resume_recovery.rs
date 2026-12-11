@@ -244,13 +244,19 @@ async fn seed_inbound(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    turn_store::null_payload(pool, id).await.unwrap();
-    turn_store::set_conversation_id(pool, id, conv.0)
+    turn_store::null_payload(pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
         .await
         .unwrap();
-    assert!(turn_store::merge_resume(pool, id, &patch_for(input))
+    turn_store::set_conversation_id(pool, &kubeclaw_store::fence::Fence::fresh(id, dead), conv.0)
         .await
-        .unwrap());
+        .unwrap();
+    assert!(turn_store::merge_resume(
+        pool,
+        &kubeclaw_store::fence::Fence::fresh(id, dead),
+        &patch_for(input)
+    )
+    .await
+    .unwrap());
     abandon(pool, id, dead, -10).await;
     (id, conv, input)
 }
@@ -298,10 +304,10 @@ async fn assert_interrupted_not_resumed(p: &Proc, id: Uuid) {
     // `resume_count` is unchanged by a row that is not taken over (a row seeded as exhausted keeps its 3).
     assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
     assert!(r.resume_count == 0 || r.resume_count == 3, "{r:?}");
-    assert_ne!(
+    assert_eq!(
         r.owner_instance,
         p.id(),
-        "a row that is not resumed keeps its dead owner: {r:?}"
+        "recovery takes a row over (a new execution) before it ends it, resumed or not: {r:?}"
     );
 }
 
@@ -676,7 +682,7 @@ async fn scheduled_rows_are_gated_by_the_schedule_and_its_last_turn() {
     let mid = user_message(&pool, conv2, "check the fare").await;
     assert!(turn_store::merge_resume(
         &pool,
-        input,
+        &row_fence(&pool, input).await,
         &ResumePatch {
             phase: Some(ResumePhase::Input),
             input_last_id: Some(mid),
@@ -850,7 +856,7 @@ async fn a_follow_up_resumes_only_while_its_task_is_delivered() {
         .await;
         assert!(turn_store::merge_resume(
             &pool,
-            id,
+            &row_fence(&pool, id).await,
             &ResumePatch {
                 phase: Some(ResumePhase::Input),
                 input_last_id: Some(mid),
@@ -1173,14 +1179,22 @@ async fn the_row_guard_drop_write_is_skipped_during_the_drain() {
         ids.push(id);
     }
     // Not draining: the abnormal drop ends the row `failed`.
-    drop(TurnRowGuard::new(&pool, &ids[0].to_string(), &control));
+    drop(TurnRowGuard::new(
+        &pool,
+        &control,
+        Some(kubeclaw_store::fence::Fence::of(&row(&pool, ids[0]).await)),
+    ));
     until_row(&pool, ids[0], "failed", |r| {
         r.end_reason == Some(EndReason::Failed)
     })
     .await;
     // Draining: the row stays `running`.
     control.shutdown();
-    drop(TurnRowGuard::new(&pool, &ids[1].to_string(), &control));
+    drop(TurnRowGuard::new(
+        &pool,
+        &control,
+        Some(kubeclaw_store::fence::Fence::of(&row(&pool, ids[1]).await)),
+    ));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(row(&pool, ids[1]).await.state, TurnState::Running);
 }
@@ -1450,7 +1464,7 @@ async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, Stri
     // What an inbound turn's resume record carries besides the phase (`run_turn` itself writes the phase and the input ids).
     assert!(turn_store::merge_resume(
         pool,
-        id,
+        &row_fence(pool, id).await,
         &ResumePatch {
             direct: Some(false),
             conversation_kind: Some(0),
@@ -1507,7 +1521,8 @@ async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_secon
     assert!(ends[0].error.is_none());
     let done = until_ended(&pool, id).await;
     assert_eq!(done.end_reason, Some(EndReason::Completed), "{done:?}");
-    assert!(done.end_routed_at.is_some());
+    // The row ends before the End is enqueued (HA R2 W32 ordering), so `end_routed_at` follows the End a moment later.
+    until_row(&pool, id, "end_routed", |r| r.end_routed_at.is_some()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rx.try_recv().is_err(), "the End is sent exactly once");
 }
@@ -1584,7 +1599,7 @@ async fn settle_scheduled_pending_clears_on_delivery_or_for_a_non_acks_instance_
             .await
             .unwrap();
         let label = format!("{outcome:?}");
-        settle_scheduled_pending(&p.deps, &p.sink, &turn, &channel, outcome).await;
+        settle_scheduled_pending(&p.deps, &p.sink, &turn, &channel, outcome, None).await;
         let pending: bool =
             sqlx::query_scalar("SELECT pending_delivery FROM schedule WHERE id = $1")
                 .bind(schedule.0)
@@ -2373,7 +2388,11 @@ async fn a_non_resumable_row_whose_end_was_already_routed_ends_completed_and_sen
     let routed = seed_plain_inbound(&pool, "chan-routed", "c-routed", user).await;
     let stored = seed_plain_inbound(&pool, "chan-routed", "c-stored", user).await;
     let plain = seed_plain_inbound(&pool, "chan-routed", "c-plain", user).await;
-    assert!(turn_store::set_end_routed(&pool, routed).await.unwrap());
+    assert!(
+        turn_store::set_end_routed(&pool, &row_fence(&pool, routed).await)
+            .await
+            .unwrap()
+    );
     kubeclaw_store::channel_outbound::enqueue(
         &pool,
         "chan-routed",
@@ -2451,5 +2470,132 @@ async fn a_refusal_during_the_drain_ends_the_row_failed() {
         r.end_reason,
         Some(EndReason::Failed),
         "a refusal is final even while draining: {r:?}"
+    );
+}
+
+/// The fence of a row as it stands.
+async fn row_fence(pool: &sqlx::PgPool, id: uuid::Uuid) -> kubeclaw_store::fence::Fence {
+    kubeclaw_store::fence::Fence::of(&turn_store::get(pool, id).await.unwrap().unwrap())
+}
+
+/// HA-D2: a takeover that waits behind a row lock gives up after the claim transaction's `lock_timeout`. The savepoint of that row rolls
+/// back and the row is left for the next pass; the rows behind it are still settled, and the pass returns within a few seconds. The
+/// lock is made real by a trigger that makes the takeover of one row wait for a lock another connection holds `FOR SHARE` (a frozen
+/// writer's fence). A row that connection holds itself is skipped by the claim (`SKIP LOCKED`) and stays untouched.
+#[tokio::test]
+async fn a_takeover_that_waits_on_a_row_lock_times_out_and_leaves_the_row_while_the_others_settle()
+{
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-lt", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-lt", "c1", user).await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            seed_running_row(
+                &pool,
+                TurnKind::TaskResult,
+                "chan-lt",
+                "c1",
+                user,
+                conv,
+                format!("task-{i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    let (stuck, frozen, fine) = (ids[0], ids[1], ids[2]);
+    // Taking `stuck` over needs a lock on `frozen`, which another connection holds `FOR SHARE`.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION wait_on_frozen() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF OLD.id = '{stuck}' THEN PERFORM 1 FROM turn WHERE id = '{frozen}' FOR UPDATE; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER wait_on_frozen BEFORE UPDATE ON turn FOR EACH ROW EXECUTE FUNCTION wait_on_frozen();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR SHARE")
+        .bind(frozen)
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    let p = process(&pool);
+    let rec = p.recovery(3, 3600, true);
+    let t0 = std::time::Instant::now();
+    let counts = recover_pass(&rec).await.unwrap();
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "the pass is bounded: {took:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(1500),
+        "the takeover did wait for the lock: {took:?}"
+    );
+    assert_eq!(
+        counts.interrupted, 1,
+        "only the free row settled: {counts:?}"
+    );
+    assert_eq!(
+        until_ended(&pool, fine).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    for id in [stuck, frozen] {
+        let r = row(&pool, id).await;
+        assert_eq!(r.state, TurnState::Running, "{r:?}");
+        assert_ne!(r.owner_instance, p.id(), "left unclaimed: {r:?}");
+        assert_eq!(r.execution, 0, "{r:?}");
+    }
+    // The writer lets go and the trigger is gone: the next pass settles both.
+    writer.rollback().await.unwrap();
+    sqlx::raw_sql("DROP TRIGGER wait_on_frozen ON turn")
+        .execute(&pool)
+        .await
+        .unwrap();
+    recover_pass(&rec).await.unwrap();
+    until_ended(&pool, stuck).await;
+    until_ended(&pool, frozen).await;
+}
+
+/// HA-D2: an orphan of this process that stopped itself (`LeaseLost`, database unreachable at the time) is ended by the sweep WITH a
+/// coded End; an ordinary orphan still gets none.
+#[tokio::test]
+async fn the_orphan_sweep_sends_an_end_for_a_locally_fenced_orphan_only() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-lf", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+    let mut ids = Vec::new();
+    for conv_ref in ["c-fenced", "c-plain"] {
+        let id = seed_plain_inbound(&pool, "chan-lf", conv_ref, user).await;
+        abandon(&pool, id, p.id(), 50).await;
+        ids.push(id);
+    }
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(ids.clone())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (fenced, plain) = (ids[0], ids[1]);
+    p.deps.live_turns.note_locally_fenced(&fenced.to_string());
+    let rec = p.recovery(3, 3600, true);
+    recover_pass(&rec).await.unwrap();
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 2, "{counts:?}");
+    let r = until_ended(&pool, fenced).await;
+    assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    until_row(&pool, fenced, "End routed", |r| r.end_routed_at.is_some()).await;
+    let r = until_ended(&pool, plain).await;
+    assert!(
+        r.end_routed_at.is_none(),
+        "an ordinary orphan gets no End: {r:?}"
+    );
+    assert!(
+        !p.deps.live_turns.is_locally_fenced(&fenced.to_string()),
+        "the note is consumed"
     );
 }

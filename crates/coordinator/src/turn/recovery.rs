@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use kubeclaw_proto::channel::Error as WireError;
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, ResumeRecord, TurnKind, TurnRow, TurnState};
 use kubeclaw_store::PrincipalId;
 use sqlx::Acquire;
@@ -187,9 +188,18 @@ struct Settled {
     /// Whether the coded End is sent. False only for an orphan of the sweep that no recovery took over: its End (if it ever had one)
     /// went out live, and a second one would be spurious (and a duplicate `channel_outbound` row on an `acks` instance).
     send: bool,
+    /// The End carries `lease_lost` instead of `coordinator_restarted`: an orphan of this very process whose turn stopped itself
+    /// because its renewals stalled and whose own row check could not reach the database (`LiveTurns::note_locally_fenced`).
+    lease_lost: bool,
 }
 
-fn end_error(reason: EndReason) -> WireError {
+fn end_error(reason: EndReason, lease_lost: bool) -> WireError {
+    if lease_lost {
+        return WireError {
+            code: super::LEASE_LOST_CODE.to_string(),
+            message: super::LEASE_LOST_MESSAGE.to_string(),
+        };
+    }
     WireError {
         code: RESTARTED_CODE.to_string(),
         message: match reason {
@@ -207,6 +217,17 @@ enum RowOutcome {
     /// A `running` row taken over to be resumed from its transcript (startup pass only); `row.resume_count` is the new value.
     Resumed(Box<(TurnRow, ResumeRecord)>),
     Settled(Box<Settled>),
+    /// The row ended before recovery could take it over: nothing to end, run or send.
+    Skipped,
+}
+
+/// The fence of a row recovery took over in `claim_batch` (`settle_row` bumped `row.execution` to the table's value, the owner is `me`).
+pub(super) fn taken_fence(me: Uuid, row: &TurnRow) -> Fence {
+    Fence {
+        turn: row.id,
+        owner: me,
+        execution: row.execution,
+    }
 }
 
 /// Settles one claimed row inside `conn` (a savepoint): the writes only, no I/O outside the database.
@@ -273,21 +294,34 @@ async fn settle_row(
         (_, TurnState::Queued) => EndReason::Expired,
         (_, _) => EndReason::Interrupted,
     };
+    // HA-D2: recovery ends a row only after taking it over (a new execution), then with the fence that takeover returns, so the dead
+    // owner's stale writes are fenced from this transaction on. `false`: the row ended meanwhile; nothing to end or send.
+    if !store::take_over(&mut *conn, row.id, me, LEASE).await? {
+        return Ok(RowOutcome::Skipped);
+    }
+    let mut row = row;
+    row.execution += 1;
+    let fence = taken_fence(me, &row);
     if reason == EndReason::Interrupted
         && row.state == TurnState::Running
         && end_already_routed(&mut *conn, &row).await?
     {
         // The turn's own End already went out (or is stored for an `acks` instance) and the process died before the row write: the turn
         // completed, and a coded `coordinator_restarted` End would contradict the reply the user has (S3-4).
-        store::end(&mut *conn, row.id, EndReason::Completed).await?;
+        store::end(&mut *conn, &fence, EndReason::Completed)
+            .await
+            .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
         return Ok(RowOutcome::Settled(Box::new(Settled {
             row,
             reason: EndReason::Completed,
             label,
             send: false,
+            lease_lost: false,
         })));
     }
-    store::end(&mut *conn, row.id, reason).await?;
+    store::end(&mut *conn, &fence, reason)
+        .await
+        .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
     if reason == EndReason::Interrupted {
         // The turn's pending, non-parked approvals can never be decided now (no live registry holds them): at startup
         // `sweep_on_start` already cancelled every one; this is the per-turn form for the 30 s loop.
@@ -299,6 +333,7 @@ async fn settle_row(
         reason,
         label,
         send: true,
+        lease_lost: false,
     })))
 }
 
@@ -366,6 +401,9 @@ async fn claim_batch(
         anyhow::bail!("injected claim failure");
     }
     let mut tx = pool.begin().await?;
+    // HA-D2: a takeover waits behind a frozen writer's open `FOR SHARE` for at most this long; the savepoint of that row then rolls
+    // back and the row is left for the next pass.
+    store::set_take_over_lock_timeout(&mut tx).await?;
     let rows = if startup && rec.claim_all {
         store::claim_all_foreign_unfinished_excluding(&mut tx, me, limit, exclude).await?
     } else {
@@ -387,6 +425,7 @@ async fn claim_batch(
                     RowOutcome::Resume(r) => claimed.runs.push(Run::Queued(r.0, r.1)),
                     RowOutcome::Resumed(r) => claimed.runs.push(Run::Resumed(r.0, r.1)),
                     RowOutcome::Settled(s) => claimed.settled.push(*s),
+                    RowOutcome::Skipped => {}
                 }
             }
             Err(e) => {
@@ -577,7 +616,11 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         if control.is_live(&row.id.to_string()) {
             continue;
         }
-        match store::end(pool, row.id, EndReason::Interrupted).await {
+        // The row is this process's own (`list_running_owned_older_than`): its row is the fence.
+        let ended = store::end(pool, &Fence::of(&row), EndReason::Interrupted)
+            .await
+            .map_err(kubeclaw_store::fence::FenceError::into_sqlx);
+        match ended {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -595,12 +638,17 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         // A row recovery took over (`resume_count > 0`: a takeover whose run never started) was cut with no End of its own, so it gets
         // the coded one. Any other orphan is a normal turn whose end write was lost (its reply and End already went out live): it is
         // ended and healed only.
-        let send = row.resume_count > 0;
+        // An orphan this process stopped itself (its turn took `LeaseLost`, and the database never answered the row check) also gets
+        // an End: the turn sent none, and the user would be left in silence. It carries `lease_lost`.
+        let locally_fenced = rec.deps.live_turns.take_locally_fenced(&row.id.to_string());
+        let send = row.resume_count > 0 || locally_fenced;
+        let lease_lost = locally_fenced && row.resume_count == 0;
         out.push(Settled {
             row,
             reason: EndReason::Interrupted,
             label: None,
             send,
+            lease_lost,
         });
     }
     out
@@ -676,7 +724,11 @@ async fn admit_runs(
                 // The key's queue is full (or the same key is somehow already held): the row cannot run.
                 Entered::Busy(_) | Entered::Duplicate => {
                     tracing::warn!(turn_id = %row.id, "recovery: no queue room for a recovered turn; ending it expired");
-                    if let Err(e) = store::end(pool, row.id, EndReason::Expired).await {
+                    let me = rec.deps.background.instance_id();
+                    let ended = store::end(pool, &taken_fence(me, &row), EndReason::Expired)
+                        .await
+                        .map_err(kubeclaw_store::fence::FenceError::into_sqlx);
+                    if let Err(e) = ended {
                         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending an over-cap turn row failed");
                         release_for_reclaim(pool, rec.deps.background.instance_id(), row.id).await;
                         continue;
@@ -686,6 +738,7 @@ async fn admit_runs(
                         reason: EndReason::Expired,
                         label: None,
                         send: true,
+                        lease_lost: false,
                     });
                 }
                 // Shutting down: the row stays owned by this process and its lease is released at the end of `serve`.
@@ -712,7 +765,9 @@ async fn admit_runs(
                     // Another row already holds the key (only an inconsistent database gets here): dropping the waiter leaves the queue.
                     Entered::Queued(_) | Entered::Busy(_) | Entered::Duplicate => {
                         tracing::warn!(turn_id = %row.id, "recovery: no free slot for a turn to resume; ending it interrupted");
-                        if let Err(e) = settle_refused_row(pool, &row).await {
+                        if let Err(e) =
+                            settle_refused_row(pool, rec.deps.background.instance_id(), &row).await
+                        {
                             tracing::error!(error = %e, turn_id = %row.id, "recovery: ending a refused resume row failed");
                             release_for_reclaim(pool, rec.deps.background.instance_id(), row.id)
                                 .await;
@@ -723,6 +778,7 @@ async fn admit_runs(
                             reason: EndReason::Interrupted,
                             label: Some(Outcome::Refused),
                             send: true,
+                            lease_lost: false,
                         });
                     }
                     Entered::Shutdown => {
@@ -736,8 +792,14 @@ async fn admit_runs(
 }
 
 /// Ends a taken-over row `interrupted` and cancels its pending approvals (the database half of [`end_resume_refused`]).
-async fn settle_refused_row(pool: &sqlx::PgPool, row: &TurnRow) -> Result<(), sqlx::Error> {
-    store::end(pool, row.id, EndReason::Interrupted).await?;
+async fn settle_refused_row(
+    pool: &sqlx::PgPool,
+    me: Uuid,
+    row: &TurnRow,
+) -> Result<(), sqlx::Error> {
+    store::end(pool, &taken_fence(me, row), EndReason::Interrupted)
+        .await
+        .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
     kubeclaw_store::approval_request::cancel_pending_for_turn(pool, &row.id.to_string()).await?;
     Ok(())
 }
@@ -750,14 +812,14 @@ pub async fn end_resume_refused(
     row: &TurnRow,
     outcome: Outcome,
 ) {
-    if let Err(e) = settle_refused_row(&deps.pool, row).await {
+    if let Err(e) = settle_refused_row(&deps.pool, deps.background.instance_id(), row).await {
         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending a refused resumed turn failed");
         release_for_reclaim(&deps.pool, deps.background.instance_id(), row.id).await;
         return;
     }
     note_recovered("interrupted", 1);
     note_resume(row.kind.as_str(), outcome.as_str());
-    send_end(deps, sink, row, EndReason::Interrupted).await;
+    send_end(deps, sink, row, EndReason::Interrupted, false).await;
 }
 
 /// Eager heal of the interrupted turns' histories, AFTER the claim transaction (so the row locks are not held across it), HOLDING
@@ -817,7 +879,7 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
             note_resume(s.row.kind.as_str(), outcome.as_str());
         }
         if s.send {
-            send_end(&rec.deps, &rec.sink, &s.row, s.reason).await;
+            send_end(&rec.deps, &rec.sink, &s.row, s.reason, s.lease_lost).await;
         }
     }
 }
@@ -872,7 +934,7 @@ fn spawn_run(rec: &Recovery, row: TurnRow, waiting: Waiting) {
                     panic = %crate::panic_message(&*panic),
                     "PANIC while running a recovered turn -- recovered; investigate the root cause."
                 );
-                super::durable::end_row(&deps.pool, &id.to_string(), EndReason::Failed).await;
+                super::durable::end_row(&deps, &id.to_string(), EndReason::Failed).await;
                 sink.forget_turn(&id.to_string());
             }
         }
@@ -916,7 +978,7 @@ async fn end_after_resume_panic(deps: &TurnDeps, sink: &RegistryOutboundSink, ro
     use super::OutboundSink as _;
     let turn_id = row.id.to_string();
     if !deps.turn_control.is_shut_down() {
-        super::durable::end_row(&deps.pool, &turn_id, EndReason::Failed).await;
+        super::durable::end_row(deps, &turn_id, EndReason::Failed).await;
         // A turn that already sent its End is unbound, so a second End is unroutable (a no-op).
         let outcome = sink
             .send_end(
@@ -927,7 +989,15 @@ async fn end_after_resume_panic(deps: &TurnDeps, sink: &RegistryOutboundSink, ro
             )
             .await;
         if let (Ok(outcome), TurnKind::Scheduled) = (outcome, row.kind) {
-            settle_scheduled_pending(deps, sink, &turn_id, &row.channel_instance_id, outcome).await;
+            settle_scheduled_pending(
+                deps,
+                sink,
+                &turn_id,
+                &row.channel_instance_id,
+                outcome,
+                Some(&taken_fence(deps.background.instance_id(), row)),
+            )
+            .await;
         }
     }
     sink.forget_turn(&turn_id);
@@ -936,14 +1006,26 @@ async fn end_after_resume_panic(deps: &TurnDeps, sink: &RegistryOutboundSink, ro
 /// Clears a scheduled turn's `pending_delivery` after its End went out (spec 12): when the End was delivered, or the instance is not an
 /// `acks` one (a non-acks instance buffers in memory only, so the End can never be redelivered). On an acks instance the `last_turn_id`
 /// redelivery hook clears it when the buffered End is delivered. Shared by [`send_end`] and the resumed scheduled runner.
+///
+/// HA-D2 (W48): a turn whose row another process holds (`fence` is `Lost`) clears nothing: the flag belongs to the new owner's End.
 pub async fn settle_scheduled_pending(
     deps: &TurnDeps,
     sink: &RegistryOutboundSink,
     turn_id: &str,
     instance_id: &str,
     outcome: crate::channel::registry::RouteOutcome,
+    fence: Option<&Fence>,
 ) {
     use crate::channel::registry::RouteOutcome;
+    if let Some(f) = fence {
+        if matches!(
+            kubeclaw_store::fence::state(&deps.pool, f).await,
+            Ok(kubeclaw_store::fence::FenceState::Lost)
+        ) {
+            tracing::info!(turn_id = %turn_id, "recovery: a fenced scheduled turn does not clear its pending_delivery");
+            return;
+        }
+    }
     if outcome == RouteOutcome::Delivered || !sink.instance_acks(instance_id) {
         if let Err(e) =
             kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(&deps.pool, turn_id)
@@ -956,14 +1038,20 @@ pub async fn settle_scheduled_pending(
 
 /// Sends the coded End of an ended row and records that the End path took it. A scheduled turn's pending delivery is cleared when its End
 /// was delivered or cannot be redelivered (a non-acks instance buffers in memory only), so a lost End never wedges the schedule.
-async fn send_end(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow, reason: EndReason) {
+async fn send_end(
+    deps: &TurnDeps,
+    sink: &RegistryOutboundSink,
+    row: &TurnRow,
+    reason: EndReason,
+    lease_lost: bool,
+) {
     let turn_id = row.id.to_string();
     let outcome = sink
         .end_recovered(
             &row.channel_instance_id,
             &turn_id,
             &row.conversation_ref,
-            end_error(reason),
+            end_error(reason, lease_lost),
         )
         .await;
     use crate::channel::registry::RouteOutcome;
@@ -974,9 +1062,21 @@ async fn send_end(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow, r
         return;
     }
     if row.kind == TurnKind::Scheduled && reason == EndReason::Interrupted {
-        settle_scheduled_pending(deps, sink, &turn_id, &row.channel_instance_id, outcome).await;
+        settle_scheduled_pending(
+            deps,
+            sink,
+            &turn_id,
+            &row.channel_instance_id,
+            outcome,
+            Some(&taken_fence(deps.background.instance_id(), row)),
+        )
+        .await;
     }
-    if let Err(e) = store::set_end_routed(&deps.pool, row.id).await {
+    let recorded =
+        store::set_end_routed(&deps.pool, &taken_fence(deps.background.instance_id(), row))
+            .await
+            .map_err(kubeclaw_store::fence::FenceError::into_sqlx);
+    if let Err(e) = recorded {
         tracing::warn!(error = %e, turn_id = %turn_id, "recovery: recording end_routed_at failed");
     }
 }
@@ -1025,4 +1125,29 @@ pub fn spawn_recovery_loop(
             });
         }
     })
+}
+
+#[cfg(test)]
+mod end_code_tests {
+    use super::*;
+
+    #[test]
+    fn a_locally_fenced_orphan_gets_the_lease_lost_code_and_every_other_end_the_restart_code() {
+        let e = end_error(EndReason::Interrupted, true);
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                super::super::LEASE_LOST_CODE,
+                super::super::LEASE_LOST_MESSAGE
+            )
+        );
+        assert_eq!(
+            end_error(EndReason::Interrupted, false).code,
+            RESTARTED_CODE
+        );
+        assert_eq!(
+            end_error(EndReason::Expired, false).message,
+            EXPIRED_MESSAGE
+        );
+    }
 }

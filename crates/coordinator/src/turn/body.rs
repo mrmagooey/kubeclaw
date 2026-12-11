@@ -339,7 +339,7 @@ pub(super) async fn run_turn_body(
             trail,
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
-            transcript: Transcript::Conversation(ctx.conversation),
+            transcript: Transcript::Conversation(ctx.conversation, durable::fence_of(deps, &ctx.turn_id.0)),
             window: deps.context_window_tokens, model: &deps.model,
             run_gate: None,
             parked: None,
@@ -505,8 +505,13 @@ fn request_tool_defs(deps: &TurnDeps, ctx: &TurnContext, visible: &[tools::Visib
 
 /// O8: stores the delivered summary on the final row; a miss is counted and logged, never an error (History fails closed, O9).
 async fn store_delivered_summary(deps: &TurnDeps, ctx: &TurnContext, assistant_id: i64, summary: &str) {
-    match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
+    let fence = durable::fence_of(deps, &ctx.turn_id.0);
+    match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary, fence.as_ref()).await {
         Ok(true) => {}
+        // HA-D2: another process holds the turn's row; the turn ends `Fenced` and its successor writes its own summary.
+        Err(error) if kubeclaw_store::fence::is_fenced(&error) => {
+            tracing::info!(turn_id = %ctx.turn_id.0, "the delivered summary was not stored: the turn is fenced");
+        }
         Ok(false) => {
             channel_output::count_summary_store_failure();
             tracing::warn!(turn_id = %ctx.turn_id.0, summary_store = "no_row", "the delivered summary matched no row; History omits that reply in summary mode");
@@ -571,6 +576,7 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
 
     // Step 5: quota.
     if charge == Charge::Full {
+        durable::admit(deps, ctx)?;
         match quota::check_and_consume(
             &deps.pool,
             &ctx.principal,
@@ -726,6 +732,7 @@ async fn inject_task_followups(
             };
             if let Some(preview) = inj.output.as_mut().and_then(|o| o.text.take()) {
                 let applied = rules.apply(serde_json::Value::String(preview), crate::output_rules::Shape::Plain, inj.rule_tool.as_deref()).await;
+                durable::admit(deps, ctx)?; // W29: the rule counters and audit rows are written only under owner admission
                 crate::task::store_result::record_pass(&deps.pool, inj.rule_tool.as_deref(), &applied.hits, applied.overrun, &subject).await;
                 let text = match applied.value {
                     serde_json::Value::String(t) => t,
@@ -750,7 +757,7 @@ async fn inject_task_followups(
                 };
                 let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
                 trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
-                filter_replacement(rules, &deps.pool, inj.rule_tool.as_deref(), &subject, guarded.verdict).await.0
+                filter_replacement(rules, deps, ctx, inj.rule_tool.as_deref(), &subject, guarded.verdict).await.0
             };
             let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
             let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
@@ -1042,12 +1049,14 @@ async fn persist_assistant_row(
     } else {
         full_content.clone()
     };
-    let assistant_id = append_message(
+    let assistant_id = kubeclaw_store::conversation::append_message_fenced(
         &deps.pool,
         ctx.conversation,
         "assistant",
         &stored_content,
         measured,
+        None,
+        durable::fence_of(deps, &ctx.turn_id.0).as_ref(),
     )
     .await?;
     if held_text {

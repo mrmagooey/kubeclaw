@@ -456,7 +456,7 @@ impl TurnAgentLauncher {
         let origin_turn = format!("api:{run_id}");
         let external_id = task::agent_external_id(run_id);
         let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
-        let created = task::create_task(
+        let created = task::create_task_for_turn(
             &deps.pool,
             &NewTask {
                 chain_depth: 0,
@@ -475,6 +475,7 @@ impl TurnAgentLauncher {
                 refuse: None,
                 origin_tool: Some(START_AGENT_TOOL),
             },
+            None, // class X (W47): started by an API key, no owning turn, so no fence
         )
         .await;
         let row = match created {
@@ -547,6 +548,7 @@ impl TurnAgentLauncher {
             &new_run,
             deps.background.instance_id(),
             deps.background.agent_lease(),
+            None, // class X (W47): started by an API key, no owning turn
         )
         .await;
         if let Err(error) = inserted {

@@ -199,18 +199,27 @@ pub(super) async fn close_dangling(
     else {
         return Ok(());
     };
-    let fail = |e: &dyn std::fmt::Debug| {
+    // A fenced write is the turn's own `Fenced` ending (another process holds the row), not a refusal of the resume.
+    let fail = |e: anyhow::Error| {
+        if kubeclaw_store::fence::is_fenced(&e) {
+            return e;
+        }
         tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn resume: closing a dangling tool call failed");
         refused(Outcome::Failed)
     };
     // `sweep_on_start` has cancelled every pending request at startup; this per-turn form is the same rule for a row it did not see.
-    kubeclaw_store::approval_request::cancel_pending_for_turn(&deps.pool, &ctx.turn_id.0)
-        .await
-        .map_err(|e| fail(&e))?;
+    let fence = super::durable::fence_of(deps, &ctx.turn_id.0);
+    kubeclaw_store::approval_request::cancel_pending_for_turn_fenced(
+        &deps.pool,
+        &ctx.turn_id.0,
+        fence.as_ref(),
+    )
+    .await
+    .map_err(|e| fail(e.into()))?;
     let cancelled =
         kubeclaw_store::approval_request::restart_cancelled_for_turn(&deps.pool, &ctx.turn_id.0)
             .await
-            .map_err(|e| fail(&e))?;
+            .map_err(fail)?;
     let assistant = rows.iter().find(|r| r.id == *assistant_row_id);
     // Only approval rows raised after the dangling assistant row can belong to its calls: a row cancelled by an EARLIER restart of the
     // same turn (a turn resumed more than once) must not make a later identical call "did not run".
@@ -233,9 +242,10 @@ pub(super) async fn close_dangling(
             &content,
             &id,
             *assistant_row_id,
+            fence.as_ref(),
         )
         .await
-        .map_err(|e| fail(&e))?;
+        .map_err(fail)?;
     }
     Ok(())
 }
@@ -414,6 +424,10 @@ pub async fn run_resumed(deps: &Arc<TurnDeps>, sink: &RegistryOutboundSink, run:
                     &turn_id,
                     &row.channel_instance_id,
                     route,
+                    Some(&super::recovery::taken_fence(
+                        deps.background.instance_id(),
+                        &row,
+                    )),
                 )
                 .await;
             }
@@ -422,6 +436,9 @@ pub async fn run_resumed(deps: &Arc<TurnDeps>, sink: &RegistryOutboundSink, run:
             super::recovery::end_resume_refused(deps, sink, &row, outcome).await;
         }
         // The turn ran and ended its row; only its terminal send failed (as `run_turn`'s `Err` for any turn).
+        Err(Stop::Sent(e)) if kubeclaw_store::fence::is_fenced(&e) => {
+            tracing::info!(turn_id = %turn_id, "a resumed turn was fenced: another process holds its row");
+        }
         Err(Stop::Sent(e)) => {
             tracing::error!(error = %e, turn_id = %turn_id, "a resumed turn's own terminal delivery failed");
         }

@@ -431,6 +431,16 @@ fn stored_origin_tool<'a>(new: &NewTask<'a>) -> Option<&'a str> {
 /// concurrent turns): cap check, then `INSERT … ON CONFLICT DO NOTHING`, then — on a conflict — the
 /// existing row decides `Existing` or `InUse`.
 pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<CreateOutcome> {
+    create_task_for_turn(pool, new, None).await
+}
+
+/// [`create_task`] for a task created by a turn: with `Some(fence)` the transaction starts with [`fence`](crate::fence::fence), so a
+/// turn another process took over creates no task row and fails `Fenced` (`is_fenced`). `None` is the old behaviour.
+pub async fn create_task_for_turn(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    fence: Option<&crate::fence::Fence>,
+) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
         matches!(new.source, "capability" | "job" | "agent"),
         "invalid task source"
@@ -458,7 +468,7 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     if !valid_description(description.as_ref()) {
         return Err(TaskInputError::InvalidDescription.into());
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     // Lock order is FIXED: the per-principal lock first, then (jobs and agent runs only) the one global lock. No path takes
     // them in the other order, and capability creates never take the global lock (spec §5.4).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1464,9 +1474,10 @@ pub async fn inject_result(
     }
     // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
     if let Some(turn) = turn {
+        let fence = turn.fence();
         crate::turn::merge_resume(
             &mut *tx,
-            turn.id,
+            &fence,
             &crate::turn::ResumePatch {
                 phase: Some(crate::turn::ResumePhase::Input),
                 input_last_id: Some(ids[1]),

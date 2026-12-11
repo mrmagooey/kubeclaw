@@ -443,13 +443,13 @@ async fn identity_conversation_and_task_reads() {
     let content =
         json!([{"type": "tool_result", "tool_use_id": "tu-1", "content": "x", "is_error": true}]);
     assert_eq!(
-        conversation::insert_tool_result_unless_answered(&pool, conv, &content, "tu-1", 0)
+        conversation::insert_tool_result_unless_answered(&pool, conv, &content, "tu-1", 0, None)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        conversation::insert_tool_result_unless_answered(&pool, conv, &content, "tu-1", 0)
+        conversation::insert_tool_result_unless_answered(&pool, conv, &content, "tu-1", 0, None)
             .await
             .unwrap(),
         0
@@ -459,9 +459,11 @@ async fn identity_conversation_and_task_reads() {
         .await
         .unwrap();
     assert_eq!(
-        conversation::insert_tool_result_unless_answered(&pool, conv, &content, "tu-1", newest)
-            .await
-            .unwrap(),
+        conversation::insert_tool_result_unless_answered(
+            &pool, conv, &content, "tu-1", newest, None
+        )
+        .await
+        .unwrap(),
         1,
         "only rows after `after_id` count"
     );

@@ -148,7 +148,7 @@ async fn run(w: &World, status: &str, created_days: i32) -> Uuid {
         model: None,
         task_text: "t".into(),
     };
-    let id = agent_run::insert(&w.pool, &r, Uuid::new_v4(), Duration::from_secs(60)).await.unwrap();
+    let id = agent_run::insert(&w.pool, &r, Uuid::new_v4(), Duration::from_secs(60), None).await.unwrap();
     sqlx::query(
         "UPDATE agent_run SET status = $2, created_at = now() - make_interval(days => $3), \
              ended_at = CASE WHEN $2 = 'running' THEN NULL ELSE now() - make_interval(days => $3) END WHERE id = $1",

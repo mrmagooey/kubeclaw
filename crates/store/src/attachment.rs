@@ -343,6 +343,7 @@ pub async fn store_outbound_attachments(
     channel_instance_id: &str,
     message_id: i64,
     blobs: &[NewOutboundBlob<'_>],
+    fence: Option<&crate::fence::Fence>,
 ) -> anyhow::Result<Vec<BlobRow>> {
     if blobs.is_empty() {
         return Ok(Vec::new());
@@ -360,7 +361,7 @@ pub async fn store_outbound_attachments(
             "outbound blob sha256 does not match its bytes"
         );
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let owned: Option<(i32,)> = sqlx::query_as(
         "SELECT 1 FROM message m JOIN conversation c ON c.id = m.conversation_id \
          WHERE m.id = $1 AND c.channel_instance_id = $2",

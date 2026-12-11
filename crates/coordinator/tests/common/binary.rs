@@ -104,6 +104,16 @@ impl Coordinator {
         )
     }
 
+    /// Starts an active-mode replica with extra environment (applied last).
+    pub fn launch_active_with(db_url: &str, extra_env: &[(&str, &str)]) -> Coordinator {
+        let mut env = vec![
+            ("KUBECLAW_COORDINATOR_MODE", "active"),
+            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+        ];
+        env.extend_from_slice(extra_env);
+        Self::launch(db_url, &env)
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
@@ -137,6 +147,24 @@ impl Coordinator {
     pub fn sigterm(&self) {
         let st = Command::new("kill")
             .args(["-TERM", &self.pid().to_string()])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    /// Freezes the process (SIGSTOP, through `kill`).
+    pub fn sigstop(&self) {
+        self.signal("-STOP");
+    }
+
+    /// Thaws a frozen process (SIGCONT).
+    pub fn sigcont(&self) {
+        self.signal("-CONT");
+    }
+
+    fn signal(&self, sig: &str) {
+        let st = Command::new("kill")
+            .args([sig, &self.pid().to_string()])
             .status()
             .unwrap();
         assert!(st.success());

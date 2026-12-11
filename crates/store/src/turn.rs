@@ -7,8 +7,10 @@
 //!
 //! Transaction ownership. Functions that must be atomic with another write take `&mut PgConnection` and run inside the CALLER's
 //! transaction ([`admit_inbound_turn`], [`insert_running`], [`release_inbound_turn`], [`claim_lapsed`]); the caller commits. Single
-//! statements take `impl PgExecutor` (a pool or a connection). All functions return the raw `sqlx::Error`.
+//! statements take `impl PgExecutor` (a pool or a connection). Functions return the raw `sqlx::Error`; the fenced writes return
+//! [`FenceError`](crate::fence::FenceError) (see [`crate::fence`]).
 
+use crate::fence::{guarded, Fence, FenceError};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -278,28 +280,42 @@ pub struct TurnLink {
     pub kind: TurnKind,
     /// `TurnContext.started_via`, if the turn has one.
     pub started_via: Option<String>,
+    /// The owner and execution the turn runs under: its writes carry them as a [`Fence`].
+    pub owner: Uuid,
+    pub execution: i32,
 }
 
-/// Merges `patch` into `turn.resume` (`COALESCE(resume, '{}') || patch`) of a `running` row, in the caller's transaction when `exec` is
-/// a connection in one. `false` when there is no such running row (a turn id with no row, a queued or ended row): nothing changes.
-/// A merge into a NULL record starts it as `{"v": 1}` (the patch must then carry a `phase`, or the record does not parse).
+impl TurnLink {
+    /// The fence of this turn's writes.
+    pub fn fence(&self) -> Fence {
+        Fence {
+            turn: self.id,
+            owner: self.owner,
+            execution: self.execution,
+        }
+    }
+}
+
+/// Merges `patch` into `turn.resume` (`COALESCE(resume, '{}') || patch`) of a `running` row the fence still holds, in the caller's
+/// transaction when `exec` is a connection in one. `false` when there is no such running row (a turn id with no row, a queued or ended
+/// row): nothing changes. `Err(Fenced)` when another owner or execution holds the row. A merge into a NULL record starts it as
+/// `{"v": 1}` (the patch must then carry a `phase`, or the record does not parse).
 pub async fn merge_resume(
     exec: impl PgExecutor<'_>,
-    id: Uuid,
+    f: &Fence,
     patch: &ResumePatch,
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, FenceError> {
     let mut v = serde_json::to_value(patch).unwrap_or(Value::Null);
     strip_nul(&mut v);
-    Ok(sqlx::query(
-        "UPDATE turn SET resume = COALESCE(resume, jsonb_build_object('v', $3::int)) || $2 WHERE id = $1 AND state = 'running'",
+    let version = i32::try_from(RESUME_VERSION).unwrap_or(i32::MAX);
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET resume = COALESCE(resume, jsonb_build_object('v', $5::int)) || $4 \
+         WHERE id = $1 AND state = 'running' AND owner_instance = $2 AND execution = $3",
+        move |q| q.bind(v).bind(version),
     )
-    .bind(id)
-    .bind(v)
-    .bind(i32::try_from(RESUME_VERSION).unwrap_or(i32::MAX))
-    .execute(exec)
-    .await?
-    .rows_affected()
-        == 1)
+    .await
 }
 
 /// What [`admit_inbound_turn`] did.
@@ -384,93 +400,124 @@ pub async fn insert_running(conn: &mut PgConnection, row: &NewTurn) -> Result<()
     insert_row(conn, row, TurnState::Running).await
 }
 
-/// `queued -> running`: the slot was granted. Sets `started_at`, the owner and a fresh lease. `false` when the row is not `queued`
-/// (already running, ended or absent). There is no owner predicate, on purpose: a stale owner can only reach this for a row it still
-/// holds in memory, and recovery takes a row over (owner and lease) before anything else touches it, so the worst case is the same
-/// `queued -> running` transition the new owner would make.
+/// `queued -> running`: the slot was granted. Sets `started_at` and a fresh lease. `false` when the row is not `queued` (already
+/// running, ended or absent). The fence's owner and execution are a predicate (the row names its owner already, from admission or a
+/// takeover): a stale owner finds the row taken and gets `Err(Fenced)`.
 pub async fn mark_running(
+    exec: impl PgExecutor<'_>,
+    f: &Fence,
+    lease: Duration,
+) -> Result<bool, FenceError> {
+    let lease = secs(lease);
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET state = 'running', started_at = now(), lease_until = now() + make_interval(secs => $4) \
+         WHERE id = $1 AND state = 'queued' AND owner_instance = $2 AND execution = $3",
+        move |q| q.bind(lease),
+    )
+    .await
+}
+
+/// Ends an unfinished row the fence holds with `reason` (and nulls its payload: T12). `false` when the row was already ended (by this
+/// owner and execution) or is absent, so the first end wins and a repeat is a no-op. `Err(Fenced)` when another owner or execution
+/// holds the row: a stale turn must not settle a row recovery took over.
+pub async fn end(
+    exec: impl PgExecutor<'_>,
+    f: &Fence,
+    reason: EndReason,
+) -> Result<bool, FenceError> {
+    let reason = reason.as_str();
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET state = 'ended', end_reason = $4, ended_at = now(), payload = NULL \
+         WHERE id = $1 AND state <> 'ended' AND owner_instance = $2 AND execution = $3",
+        move |q| q.bind(reason),
+    )
+    .await
+}
+
+/// [`end`] for a row after its turn left the live set, where the execution is no longer known: an owner-only predicate. `false` when
+/// the row is ended or absent; `Err(Fenced)` when another owner holds it. Two executions of one id cannot coexist in one process, so
+/// the owner alone protects a peer's row.
+pub async fn end_if_owned(
     exec: impl PgExecutor<'_>,
     id: Uuid,
     owner: Uuid,
-    lease: Duration,
-) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE turn SET state = 'running', started_at = now(), owner_instance = $2, lease_until = now() + make_interval(secs => $3) \
-         WHERE id = $1 AND state = 'queued'",
+    reason: EndReason,
+) -> Result<bool, FenceError> {
+    let reason = reason.as_str();
+    let row = sqlx::query(
+        "WITH cur AS (SELECT owner_instance FROM turn WHERE id = $1 FOR NO KEY UPDATE), \
+         upd AS (UPDATE turn SET state = 'ended', end_reason = $3, ended_at = now(), payload = NULL \
+                 WHERE id = $1 AND state <> 'ended' AND owner_instance = $2 RETURNING 1) \
+         SELECT (SELECT count(*) FROM upd) AS n, (SELECT owner_instance FROM cur) AS o",
     )
     .bind(id)
     .bind(owner)
-    .bind(secs(lease))
-    .execute(exec)
-    .await?
-    .rows_affected()
-        == 1)
-}
-
-/// Ends an unfinished row with `reason` (and nulls its payload: T12). `false` when the row was already ended or is absent, so the
-/// first end wins and a repeat is a no-op. There is no owner predicate, on purpose: whoever ends a row first settles it, and that is
-/// harmless because recovery ends the rows it took over itself (so a former owner's later end finds the row ended and does nothing).
-pub async fn end(
-    exec: impl PgExecutor<'_>,
-    id: Uuid,
-    reason: EndReason,
-) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE turn SET state = 'ended', end_reason = $2, ended_at = now(), payload = NULL WHERE id = $1 AND state <> 'ended'",
-    )
-    .bind(id)
-    .bind(reason.as_str())
-    .execute(exec)
-    .await?
-    .rows_affected()
-        == 1)
+    .bind(reason)
+    .fetch_one(exec)
+    .await?;
+    if row.try_get::<i64, _>("n")? == 1 {
+        return Ok(true);
+    }
+    match row.try_get::<Option<Uuid>, _>("o")? {
+        Some(holder) if holder != owner => Err(FenceError::Fenced),
+        _ => Ok(false),
+    }
 }
 
 /// [`end`] with `released`: for a row whose key is not (or no longer) recorded.
-pub async fn release(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    end(exec, id, EndReason::Released).await
+pub async fn release(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, FenceError> {
+    end(exec, f, EndReason::Released).await
 }
 
 /// T3: ends the row `released` AND deletes its inbound dedupe key (`release_inbound_seen`'s statement), so a released key can never be
-/// recovered and run twice. Both in the caller's transaction. The key is released even when the row is already ended or absent (a row
-/// from before the table existed); the return value is whether this call ended the row.
+/// recovered and run twice. Both in the caller's transaction. The row is ended FIRST: [`end`] takes the row lock `FOR NO KEY UPDATE`
+/// and is `Err(Fenced)` (releasing nothing) when another owner or execution holds the row, including one that ended it; a row this
+/// fence's own owner and execution already ended is not fenced, and its key is released as before. There is deliberately no
+/// `FOR SHARE` [`fence`](crate::fence::fence) before it: two concurrent releases of one row would each hold SHARE and then wait to
+/// upgrade, a 40P01 deadlock (no such path exists today; keep it that way if a fence is ever added here).
+/// The key is released even when the row is already ended or absent (a row from before the table existed); the return value is whether
+/// this call ended the row.
 pub async fn release_inbound_turn(
     conn: &mut PgConnection,
     instance_id: &str,
     dedupe_key: &str,
-    id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let ended = end(&mut *conn, id, EndReason::Released).await?;
+    f: &Fence,
+) -> Result<bool, FenceError> {
+    let ended = end(&mut *conn, f, EndReason::Released).await?;
     crate::inbound::try_release_inbound_seen(&mut *conn, instance_id, dedupe_key).await?;
     Ok(ended)
 }
 
-/// T12: clears the payload of an unfinished row (called with the user `message` insert). Idempotent; `false` when nothing changed.
-pub async fn null_payload(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    Ok(
-        sqlx::query("UPDATE turn SET payload = NULL WHERE id = $1 AND payload IS NOT NULL")
-            .bind(id)
-            .execute(exec)
-            .await?
-            .rows_affected()
-            == 1,
+/// T12: clears the payload of an unfinished row the fence holds (called with the user `message` insert). Idempotent; `false` when
+/// nothing changed.
+pub async fn null_payload(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, FenceError> {
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET payload = NULL WHERE id = $1 AND payload IS NOT NULL AND owner_instance = $2 AND execution = $3",
+        |q| q,
     )
+    .await
 }
 
-/// T5: extends the lease of this owner's unfinished rows. Returns how many were renewed.
+/// T5: extends the lease of this owner's unfinished rows. Returns the `(id, execution)` of every renewed row, so the caller can tell
+/// which of its live turns the table still holds for it (a taken-over row is not renewed and not returned).
 pub async fn renew_leases(
     exec: impl PgExecutor<'_>,
     owner: Uuid,
     lease: Duration,
-) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "UPDATE turn SET lease_until = now() + make_interval(secs => $2) WHERE owner_instance = $1 AND state <> 'ended'",
+) -> Result<Vec<(Uuid, i32)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE turn SET lease_until = now() + make_interval(secs => $2) WHERE owner_instance = $1 AND state <> 'ended' RETURNING id, execution",
     )
     .bind(owner)
     .bind(secs(lease))
-    .execute(exec)
-    .await?
-    .rows_affected())
+    .fetch_all(exec)
+    .await
 }
 
 /// T9: graceful shutdown hands the owner's unfinished rows over at once (`lease_until = now()`), so the next process's recovery claims
@@ -592,6 +639,23 @@ pub async fn take_over_for_resume(
         == 1)
 }
 
+/// The longest a takeover waits for a row lock inside a recovery transaction (HA-D2: a frozen writer may hold `FOR SHARE` from
+/// [`crate::fence::fence`] for as long as it is frozen).
+pub const TAKE_OVER_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// First statement of a recovery transaction that calls [`take_over`] or [`take_over_for_resume`]: `SET LOCAL lock_timeout` to
+/// [`TAKE_OVER_LOCK_TIMEOUT`], so a takeover behind a writer's open row lock fails (SQLSTATE `55P03`) instead of waiting for it. It
+/// lasts to the end of the transaction; the per-row savepoint rollback leaves the row for the next pass.
+pub async fn set_take_over_lock_timeout(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "SET LOCAL lock_timeout = '{}ms'",
+        TAKE_OVER_LOCK_TIMEOUT.as_millis()
+    ))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The owner a row is parked under by [`release_for_reclaim`]: no process has the nil instance id, so only a claimer takes the row.
 pub const NIL_OWNER: Uuid = Uuid::nil();
 
@@ -639,35 +703,31 @@ pub async fn list_running_owned_older_than(
     rows.iter().map(TurnRow::from_row).collect()
 }
 
-/// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent.
-pub async fn set_end_routed(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
-    Ok(
-        sqlx::query(
-            "UPDATE turn SET end_routed_at = now() WHERE id = $1 AND end_routed_at IS NULL",
-        )
-        .bind(id)
-        .execute(exec)
-        .await?
-        .rows_affected()
-            == 1,
+/// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent; `Err(Fenced)` when
+/// another owner or execution holds the row.
+pub async fn set_end_routed(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, FenceError> {
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET end_routed_at = now() WHERE id = $1 AND end_routed_at IS NULL AND owner_instance = $2 AND execution = $3",
+        |q| q,
     )
+    .await
 }
 
-/// Sets the conversation once known. `false` when the row is absent.
+/// Sets the conversation once known. `false` when the row is absent; `Err(Fenced)` when another owner or execution holds it.
 pub async fn set_conversation_id(
     exec: impl PgExecutor<'_>,
-    id: Uuid,
+    f: &Fence,
     conversation_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    Ok(
-        sqlx::query("UPDATE turn SET conversation_id = $2 WHERE id = $1")
-            .bind(id)
-            .bind(conversation_id)
-            .execute(exec)
-            .await?
-            .rows_affected()
-            == 1,
+) -> Result<bool, FenceError> {
+    guarded(
+        exec,
+        f,
+        "UPDATE turn SET conversation_id = $4 WHERE id = $1 AND owner_instance = $2 AND execution = $3",
+        move |q| q.bind(conversation_id),
     )
+    .await
 }
 
 /// One row by id (recovery and tests).

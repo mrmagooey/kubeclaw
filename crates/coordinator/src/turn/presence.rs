@@ -50,6 +50,14 @@ impl PresenceGuard {
         })
     }
 
+    /// Stops the refresher and sends nothing: a fenced turn (another process owns it) must not speak for it, not even `typing = false`.
+    pub fn abandon(mut self) {
+        if let Some(h) = self.refresher.take() {
+            h.abort();
+        }
+        self.finished = true;
+    }
+
     /// Stops the refresher and sends the one `typing = false`, awaited.
     pub async fn finish(mut self) {
         if let Some(h) = self.refresher.take() {

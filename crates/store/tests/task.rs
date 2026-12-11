@@ -816,7 +816,7 @@ async fn inject_result_records_the_resume_state_in_its_transaction_and_nothing_o
     };
     let asst = json!([{"type":"tool_use","id":"toolu_task_r","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);
     let tool = json!([{"type":"tool_result","tool_use_id":"toolu_task_r","content":"framed","is_error":false}]);
-    let link = |id| TurnLink { id, kind: TurnKind::TaskResult, started_via: None };
+    let link = |id| TurnLink { id, kind: TurnKind::TaskResult, started_via: None, owner: uuid::Uuid::from_u128(1), execution: 0 };
     let InjectOutcome::Injected { tool_id, .. } =
         task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, Some(link(turns[0])))
             .await
@@ -2731,7 +2731,7 @@ async fn task_and_run_chain_depth_default_0() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -2771,7 +2771,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();

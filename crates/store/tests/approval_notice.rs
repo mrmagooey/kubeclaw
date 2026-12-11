@@ -133,7 +133,7 @@ fn notice(code: &str, approve: bool) -> ParkNotice {
 async fn claimed(w: &World) -> (Uuid, Uuid, Uuid) {
     let owner = Uuid::new_v4();
     let t = task(w).await;
-    let id = agent_run::insert(&w.pool, &new_run(w, t), owner, LEASE)
+    let id = agent_run::insert(&w.pool, &new_run(w, t), owner, LEASE, None)
         .await
         .unwrap();
     agent_run::claim_pending(&w.pool, 10, owner, LEASE)

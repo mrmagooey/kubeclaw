@@ -949,23 +949,8 @@ async fn admit_core(
             SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
         }
     };
-    let quota_refusal = |r: PreDispatchRefusal| if api.is_some() { CoreRefusal::ApiQuota(r) } else { CoreRefusal::Refused(r) };
-    match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(quota_refusal(refusal(
-                metrics::RefusalKind::Platform,
-                &quota::exceeded_message("agent_run", retry_after_secs),
-                failure::FailureCode::QuotaExceeded,
-            ))));
-        }
-        QuotaDecision::AnonymousDenied => {
-            return Ok(Err(quota_refusal(refusal(
-                metrics::RefusalKind::Platform,
-                quota::ANONYMOUS_DENIED_MESSAGE,
-                failure::FailureCode::QuotaExceeded,
-            ))));
-        }
+    if let Err(refusal) = consume_agent_run_quota(deps, ctx, api.is_some()).await? {
+        return Ok(Err(refusal));
     }
     // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
     // capability starts. The user rule is `user_present`, the same one the inner context uses (`inner_context`). The API origin decides it
@@ -1022,12 +1007,32 @@ async fn admit_core(
                 // D4: the task is stored once dispatch starts (`dispatch_foreground`), after the argument guards passed.
                 task_text: String::new(),
                 attachments: attachments.clone(),
-            }, owner, deps.background.agent_lease()
+            }, owner, deps.background.agent_lease(), crate::turn::durable::fence_of(deps, &ctx.turn_id.0).as_ref()
         )
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", 0));
     }
     Ok(Ok((AgentAdmission { owner, run_id, profile, effective, task: args.task, tool_use_id: tool_use_id.to_string(), deadline, guard, attachments, run_depth }, end, listed)))
+}
+
+/// Owner admission (HA-D2, W26), then the `agent_run` quota consume of an admitted subagent start. `Err(refusal)` for an exceeded or
+/// anonymous-denied quota (an API start's refusal is [`CoreRefusal::ApiQuota`]).
+async fn consume_agent_run_quota(deps: &TurnDeps, ctx: &TurnContext, api: bool) -> anyhow::Result<Result<(), CoreRefusal>> {
+    crate::turn::durable::admit(deps, ctx)?;
+    let quota_refusal = |r: PreDispatchRefusal| if api { CoreRefusal::ApiQuota(r) } else { CoreRefusal::Refused(r) };
+    Ok(match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
+        QuotaDecision::Allow => Ok(()),
+        QuotaDecision::Exceeded { retry_after_secs } => Err(quota_refusal(refusal(
+            metrics::RefusalKind::Platform,
+            &quota::exceeded_message("agent_run", retry_after_secs),
+            failure::FailureCode::QuotaExceeded,
+        ))),
+        QuotaDecision::AnonymousDenied => Err(quota_refusal(refusal(
+            metrics::RefusalKind::Platform,
+            quota::ANONYMOUS_DENIED_MESSAGE,
+            failure::FailureCode::QuotaExceeded,
+        ))),
+    })
 }
 
 /// The profile as stored on the run row (Q21).
@@ -1277,6 +1282,7 @@ pub(super) async fn dispatch_background(
     let internal = || super::DispatchResult::failed(failure::FailureCode::InternalError, super::error_result(bg::AGENT_REGISTRATION_FAILED_TEXT));
     let quota_refused = |text: &str| super::DispatchResult::failed(failure::FailureCode::QuotaExceeded, super::error_result(text));
     // task_create is charged like any task start (and, as for a Job, spent even when the caps refuse below).
+    crate::turn::durable::admit(deps, ctx)?; // W26: owner admission before the consume
     let refuse = match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::TaskCreate).await {
         Ok(QuotaDecision::Allow) => None,
         Ok(QuotaDecision::Exceeded { .. }) => Some("quota"),
@@ -1291,7 +1297,8 @@ pub(super) async fn dispatch_background(
     };
     let external_id = task::agent_external_id(adm.run_id);
     let description = bg::agent_description(&adm.profile.name, &adm.task);
-    let created = task::create_task(
+    let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
+    let created = task::create_task_for_turn(
         &deps.pool,
         &NewTask {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
@@ -1310,9 +1317,12 @@ pub(super) async fn dispatch_background(
             refuse,
             origin_tool: Some(START_AGENT_TOOL),
         },
+        fence.as_ref(),
     )
     .await;
     let row = match created {
+        // HA-D2: another process holds the turn; no task row was written and the turn ends `Fenced`.
+        Err(error) if kubeclaw_store::fence::is_fenced(&error) => return Err(error),
         Ok(CreateOutcome::Created(row)) => row,
         Ok(CreateOutcome::Refused { row, reason }) => {
             crate::task::audit_task(&deps.pool, &row, "deny", &format!("task creation refused: {reason}")).await;
@@ -1360,10 +1370,13 @@ pub(super) async fn dispatch_background(
             model: adm.profile.model.clone(),
             task_text: adm.task.clone(),
             attachments: adm.attachments.clone(),
-        }, deps.background.instance_id(), deps.background.agent_lease()
+        }, deps.background.instance_id(), deps.background.agent_lease(), fence.as_ref()
     )
     .await;
     if let Err(error) = inserted {
+        if kubeclaw_store::fence::is_fenced(&error) {
+            return Err(error); // `cleanup` cancels the task row
+        }
         tracing::error!(?error, run = %adm.run_id, "inserting a pending agent_run row failed; the task is cancelled");
         return Ok(internal()); // `cleanup` cancels the task row
     }

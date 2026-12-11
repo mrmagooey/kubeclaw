@@ -127,7 +127,7 @@ async fn seed_call(pool: &PgPool, owner: &str, foreground: bool, ended: bool) ->
         parent_run_id: None,
         api_key: None,
     };
-    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
+    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60), None)
         .await
         .unwrap();
     let preview = json!({"is_error": false, "text": OUT_MARKER}).to_string();

@@ -759,7 +759,16 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await?;
+        let outcome = match crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await {
+            Ok(outcome) => outcome,
+            // HA-D2: another process holds the turn's row. A completed attempt here: the task row stays as the fenced turn left it
+            // and the retry rules below read it; no error, no row end.
+            Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+                tracing::info!(task = %id.0, "a task follow-up turn was fenced: another process holds its row");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // `attempt` checked for a live session, and the registry never forgets an instance, so `UnknownInstance` here
         // is a wiring bug. The injection is already committed (the row is `delivered` and a retry would be a second
         // LLM call), so it cannot be turned into a deferral: make it loud instead of silent.
@@ -783,7 +792,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     // A failure BEFORE the turn started (building the injection) leaves its row unfinished: end it (a no-op once the turn ended it).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed_early && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     // The turn failed BEFORE the injection (principal disabled in the gap, a quota race, a build error): the
     // row is still pending. Back off, never a tight loop; an injected row is `delivered` and is left alone.
@@ -1009,7 +1018,15 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
         let injections = members.iter().map(build_group_injection).collect::<anyhow::Result<Vec<_>>>()?;
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound.bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_group_followup_turn(&deps, ctx, crate::turn::GroupInjection { group_id: gid, header }, injections).await?;
+        let outcome = match crate::turn::run_group_followup_turn(&deps, ctx, crate::turn::GroupInjection { group_id: gid, header }, injections).await {
+            Ok(outcome) => outcome,
+            // HA-D2: see `run_followup`: a completed attempt, the group and its members stay as the fenced turn left them.
+            Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+                tracing::info!(group = %gid, "a task group follow-up turn was fenced: another process holds its row");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         if outcome == crate::RouteOutcome::UnknownInstance {
             tracing::error!(group = %gid, "a task group follow-up reached no channel instance (UnknownInstance) although a session was live at the check");
         }
@@ -1030,7 +1047,7 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
     // A failure BEFORE the turn started (building the injections) leaves its row unfinished: end it (a no-op once the turn ended it).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed_early && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     match task_group::get_group(&deps.pool, gid).await {
         Ok(Some(g)) if g.status == "open" => {

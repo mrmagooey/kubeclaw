@@ -966,8 +966,12 @@ async fn the_turn_lease_loop_renews_this_owners_unfinished_rows_and_stops_on_shu
     };
     let before = db_now().await;
     let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-    let handle =
-        kubeclaw_coordinator::turn::durable::spawn_lease_loop(pool.clone(), owner, shutdown);
+    let handle = kubeclaw_coordinator::turn::durable::spawn_lease_loop(
+        pool.clone(),
+        owner,
+        shutdown,
+        std::sync::Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default()),
+    );
     let renewed = until_row(&pool, &mine.to_string(), |r| {
         r.lease_until > before + chrono::Duration::seconds(30)
     })
@@ -1029,12 +1033,20 @@ async fn the_turn_retention_class_deletes_old_ended_rows_only() {
         insert_running(&pool, owner).await,
         insert_running(&pool, owner).await,
     );
-    turn_store::end(&pool, old_ended, EndReason::Completed)
-        .await
-        .unwrap();
-    turn_store::end(&pool, new_ended, EndReason::Completed)
-        .await
-        .unwrap();
+    turn_store::end(
+        &pool,
+        &kubeclaw_store::fence::Fence::fresh(old_ended, owner),
+        EndReason::Completed,
+    )
+    .await
+    .unwrap();
+    turn_store::end(
+        &pool,
+        &kubeclaw_store::fence::Fence::fresh(new_ended, owner),
+        EndReason::Completed,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE turn SET ended_at = now() - interval '10 days' WHERE id = $1")
         .bind(old_ended)
         .execute(&pool)

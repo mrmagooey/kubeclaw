@@ -539,7 +539,7 @@ async fn ended_run_with_open_task(pool: &PgPool, principal: PrincipalId, name: &
             task_text: "old".into(),
         },
         owner,
-        Duration::from_secs(60),
+        Duration::from_secs(60), None,
     )
     .await
     .unwrap();

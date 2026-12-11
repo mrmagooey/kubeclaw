@@ -44,7 +44,7 @@ pub fn spawn_background_loops(
         let _leader_loops = replica.spawn_leader_loops(shutdown.clone(), crate::singleton::process_loss_action());
     }
     // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
-    let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
+    let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone(), deps.live_turns.clone());
     // Hourly retention: the store classes, then the conversation step (needs the turn dependencies, so it starts here, not with the
     // database; the first pass is 5 minutes after start).
     crate::retention::spawn(deps.clone(), crate::retention::RetentionSettings::from_config(config), config.retention_tick_secs);

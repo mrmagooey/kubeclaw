@@ -343,13 +343,19 @@ async fn seed_inbound_row_with_id(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    turn_store::null_payload(pool, id).await.unwrap();
-    turn_store::set_conversation_id(pool, id, conv.0)
+    turn_store::null_payload(pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
         .await
         .unwrap();
-    assert!(turn_store::merge_resume(pool, id, &inbound_patch(input))
+    turn_store::set_conversation_id(pool, &kubeclaw_store::fence::Fence::fresh(id, dead), conv.0)
         .await
-        .unwrap());
+        .unwrap();
+    assert!(turn_store::merge_resume(
+        pool,
+        &kubeclaw_store::fence::Fence::fresh(id, dead),
+        &inbound_patch(input)
+    )
+    .await
+    .unwrap());
     abandon(pool, id, dead).await;
     Seed { id, conv }
 }
@@ -639,7 +645,7 @@ async fn a_stored_final_reply_in_summary_mode_sends_the_stored_summary_else_the_
         .await;
         if let Some(sum) = summary {
             assert!(kubeclaw_store::conversation::set_delivered_summary(
-                &w.pool, s.conv, ids[0], sum
+                &w.pool, s.conv, ids[0], sum, None
             )
             .await
             .unwrap());

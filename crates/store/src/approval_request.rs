@@ -106,11 +106,32 @@ pub type NewParkedApproval = NewApproval;
 
 pub async fn insert(pool: &PgPool, a: &NewApproval) -> anyhow::Result<()> {
     let mut conn = pool.acquire().await?;
-    insert_in(&mut conn, a, None, false).await
+    insert_in(&mut conn, a, None, false, None).await
 }
 
 /// The one insert of a request row, on a caller-chosen connection (the park transaction inserts it with `agent_run_id` and `parked`).
-pub async fn insert_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Option<Uuid>, parked: bool) -> anyhow::Result<()> {
+///
+/// With `Some(fence)` the insert runs in a transaction (a savepoint when `conn` is already in one, as the park transaction's is) whose
+/// first statement is [`fence`](crate::fence::fence): a turn another process took over inserts no row and fails `Fenced` (`is_fenced`).
+pub async fn insert_in(
+    conn: &mut sqlx::PgConnection,
+    a: &NewApproval,
+    agent_run_id: Option<Uuid>,
+    parked: bool,
+    fence: Option<&crate::fence::Fence>,
+) -> anyhow::Result<()> {
+    use sqlx::Connection as _;
+    let Some(f) = fence else {
+        return insert_row(conn, a, agent_run_id, parked).await;
+    };
+    let mut tx = conn.begin().await?;
+    crate::fence::fence(&mut tx, f).await?;
+    insert_row(&mut tx, a, agent_run_id, parked).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Option<Uuid>, parked: bool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
          reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources) \
@@ -148,7 +169,7 @@ pub async fn resolve_with_audit(
     resolution: &str,
     audit: &ApprovalAudit<'_>,
 ) -> anyhow::Result<bool> {
-    resolve_with_audit_by(pool, id, state, resolution, audit, None).await
+    resolve_with_audit_by(pool, id, state, resolution, audit, None, None).await
 }
 
 /// [`resolve_with_audit`] for a decision a delegate took (D10): the delegate and the grant are stored on the row with the resolution.
@@ -159,8 +180,9 @@ pub async fn resolve_with_audit_by(
     resolution: &str,
     audit: &ApprovalAudit<'_>,
     by: Option<DelegateDecision>,
+    fence: Option<&crate::fence::Fence>,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     crate::audit::insert_approval_audit_in(
         &mut *tx,
         audit.principal,
@@ -310,6 +332,19 @@ pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &
     .execute(exec)
     .await?
     .rows_affected())
+}
+
+/// [`cancel_pending_for_turn`] for the resumed turn's own heal (W46): with `Some(fence)` the update runs in a transaction that starts with
+/// [`fence`](crate::fence::fence), so a turn another process took over cancels nothing and fails `Fenced` (`is_fenced`).
+pub async fn cancel_pending_for_turn_fenced(
+    pool: &PgPool,
+    turn_id: &str,
+    fence: Option<&crate::fence::Fence>,
+) -> Result<u64, crate::fence::FenceError> {
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
+    let n = cancel_pending_for_turn(&mut *tx, turn_id).await?;
+    tx.commit().await?;
+    Ok(n)
 }
 
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like

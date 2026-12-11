@@ -1096,7 +1096,8 @@ pub(crate) async fn admit_session(
             let turn_id = claims.turn_id.as_deref().unwrap_or_default();
             // The claim's epoch is the execution the token was minted under (S3-1): a token of a cut earlier attempt of a resumed turn
             // is refused like an ended turn's.
-            if !state.live_turns.is_live_at(turn_id, claims.epoch) {
+            // HA-D11 rule 0b: owner admission. A fenced turn, or a stale lease clock, refuses like an ended turn (R10 maps it to 421).
+            if state.live_turns.admit(turn_id, claims.epoch) != crate::turn::live::Admission::Admitted {
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );

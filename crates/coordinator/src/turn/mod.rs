@@ -12,6 +12,8 @@ pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
 pub mod durable;
+#[cfg(test)]
+pub mod fence_census;
 pub(crate) mod delegation;
 pub(crate) mod egress;
 pub mod egress_tag;
@@ -20,6 +22,7 @@ mod body;
 pub mod stt;
 mod held;
 pub mod hooks;
+pub mod lease;
 pub mod live;
 pub mod metrics;
 pub mod notice;
@@ -57,7 +60,7 @@ use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::PolicyEngine;
 use kubeclaw_proto::channel::AttachmentRef;
 use kubeclaw_store::conversation::{
-    append_message, insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
+    insert_summary_if_newer, load_context, LoadedContext, Role as StoreRole,
     StoredMessage,
 };
 use kubeclaw_store::PrincipalId;
@@ -195,6 +198,18 @@ pub trait OutboundSink: Send + Sync {
     /// delivers it only to a session that itself declared thinking STREAM. Must not block the model stream. The default does nothing.
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let _ = (turn_id, frame);
+    }
+    /// HA R2 (W32): asks the sink to write the turn's fenced row `end` and the stored End in ONE transaction when it finishes the turn.
+    /// `true` only for an `acks` instance that stores its Ends (the sink then also ends the row); the default `false` leaves the row end to
+    /// the caller.
+    fn stage_end(&self, turn_id: &str, fence: kubeclaw_store::fence::Fence, reason: kubeclaw_store::turn::EndReason) -> bool {
+        let _ = (turn_id, fence, reason);
+        false
+    }
+    /// Whether the sink refused the turn's End as fenced (a stale staged fence, or owner admission); read once.
+    fn take_end_fenced(&self, turn_id: &str) -> bool {
+        let _ = turn_id;
+        false
     }
     /// Whether `instance_id`'s adapter declared `acks` (its Ends are stored, not only buffered). Default `false`: a sink that does not
     /// model sessions stores nothing.
@@ -400,6 +415,7 @@ async fn finish_covered_turn(
         &content,
         fin.measured,
         delivered_summary.as_deref(),
+        durable::fence_of(deps, &ctx.turn_id.0).as_ref(),
     )
     .await?;
     trail.record(assistant_id);
@@ -457,6 +473,7 @@ async fn finish_turn(
         &ctx.channel_instance,
         assistant_id,
         &new,
+        durable::fence_of(deps, &ctx.turn_id.0).as_ref(),
     )
     .await;
     if let Err(e) = &stored {
@@ -1306,7 +1323,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     // resolves the row `cancelled` / `turn_cancelled`.
     let row = foreground_row(subject, &view, expires_at, required);
     let approval_row::RowTask { inserted, resolve } =
-        approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
+        approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));
     // A closed channel (the task died during the insert) is an insert failure too.
     if !matches!(inserted.await, Ok(Ok(()))) {
         registry.take(id);
@@ -1516,7 +1533,8 @@ impl<'a> CallRef<'a> {
 /// never touches the database and hands out synthetic ids decreasing from -1.
 #[derive(Clone, Copy)]
 pub(crate) enum Transcript<'a> {
-    Conversation(ConversationId),
+    /// The conversation and the turn's fence (`None`: a turn id with no durable row).
+    Conversation(ConversationId, Option<kubeclaw_store::fence::Fence>),
     Memory(&'a std::sync::Mutex<i64>),
 }
 
@@ -1529,7 +1547,9 @@ impl Transcript<'_> {
         prompt_tokens: Option<i32>,
     ) -> anyhow::Result<i64> {
         match self {
-            Transcript::Conversation(conversation) => append_message(&deps.pool, *conversation, role, content, prompt_tokens).await,
+            Transcript::Conversation(conversation, fence) => {
+                kubeclaw_store::conversation::append_message_fenced(&deps.pool, *conversation, role, content, prompt_tokens, None, fence.as_ref()).await
+            }
             Transcript::Memory(next) => Ok(next_memory_id(next)),
         }
     }
@@ -3074,6 +3094,12 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
     }
     let started = std::time::Instant::now();
     let (_, tool_source) = metrics::tool_identity(env.visible, call.name);
+    // HA-D2 owner admission (W25, W27): one check at the top covers the call's quota consume and every audit row of its admission; a
+    // turn that was fenced or whose lease clock is stale consumes and records nothing.
+    if let Err(fenced) = durable::admit(env.deps, env.ctx) {
+        failed.store(true, Ordering::SeqCst);
+        return Prepared::Failed { call, error: fenced.into(), duration_ms: elapsed_ms(started) };
+    }
     // P15: FIRST, before quota and guards: once the batch parked, nothing more is admitted, and nothing is consumed for it.
     if env.parked.is_some_and(|cell| cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()) {
         return Prepared::Refused {
@@ -3328,7 +3354,10 @@ async fn finish_call(
         agent_run: env.ctx.agent_run(),
     };
     let applied = rules.apply(result, crate::output_rules::Shape::McpResult, Some(call.name)).await;
-    crate::task::store_result::record_pass(&env.deps.pool, Some(call.name), &applied.hits, applied.overrun, &subject).await;
+    // W29: the rule counters and audit rows are written only under owner admission (a fenced turn ends `Fenced` at the next check).
+    if durable::admit(env.deps, env.ctx).is_ok() {
+        crate::task::store_result::record_pass(&env.deps.pool, Some(call.name), &applied.hits, applied.overrun, &subject).await;
+    }
     let mut filtered = applied.filtered;
     let dropped_rich = applied.dropped_rich;
     let mut result = applied.value;
@@ -3362,7 +3391,7 @@ async fn finish_call(
     env.trail.add_notices(agent_notices, pos);
     // A guard's replacement text is a second filter pass (the guard could echo what the first pass left); a withhold from either wins.
     let (verdict, replacement_filtered) =
-        filter_replacement(rules, &env.deps.pool, Some(call.name), &subject, guarded.verdict).await;
+        filter_replacement(rules, env.deps, env.ctx, Some(call.name), &subject, guarded.verdict).await;
     filtered = filtered.max(replacement_filtered);
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_)) || filtered == crate::output_rules::Filtered::Withheld;
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
@@ -3405,7 +3434,8 @@ async fn finish_call(
 /// carry no scannable guard text and come back as they are. Returns the verdict and what this pass found.
 async fn filter_replacement(
     rules: &crate::output_rules::OutputRules,
-    pool: &sqlx::PgPool,
+    deps: &TurnDeps,
+    ctx: &TurnContext,
     tool: Option<&str>,
     subject: &crate::task::store_result::AuditSubject,
     verdict: hooks::ToolResultVerdict,
@@ -3415,7 +3445,9 @@ async fn filter_replacement(
         return (verdict, Filtered::None);
     };
     let applied = rules.apply(serde_json::Value::String(text), Shape::Plain, tool).await;
-    crate::task::store_result::record_pass(pool, tool, &applied.hits, applied.overrun, subject).await;
+    if durable::admit(deps, ctx).is_ok() {
+        crate::task::store_result::record_pass(&deps.pool, tool, &applied.hits, applied.overrun, subject).await;
+    }
     let verdict = match (applied.filtered, applied.value) {
         (Filtered::Withheld, _) => hooks::ToolResultVerdict::Withheld(WITHHELD.to_string()),
         (_, serde_json::Value::String(t)) => hooks::ToolResultVerdict::Replaced(t),
@@ -4236,6 +4268,7 @@ async fn compact(
         i32::try_from(estimate).unwrap_or(i32::MAX),
         &retained,
         ctxw.retraction_epoch,
+        durable::fence_of(deps, &ctx.turn_id.0).as_ref(),
     )
     .await?;
     if won {
@@ -4266,6 +4299,8 @@ async fn persist_user_row(
     let (content, shas) = user_row_content(text, owned_blobs, names);
     // T12: the turn row's inbound payload is nulled in the same transaction as this insert (`append_user_row` already runs one, so
     // no behaviour changes); a turn id with no row (a scheduled turn, a test) changes nothing.
+    // `turn_link` is `None` only for kinds that persist no user row (a task result, a group result): Inbound and Scheduled always carry
+    // their fence here.
     let appended = kubeclaw_store::conversation::append_user_row_for_turn(
         &deps.pool,
         kubeclaw_store::conversation::NewUserRow {
@@ -4278,7 +4313,7 @@ async fn persist_user_row(
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
-        durable::turn_link(ctx, match ctx.kind {
+        durable::turn_link(deps, ctx, match ctx.kind {
             TurnKind::Inbound => Some(kubeclaw_store::turn::TurnKind::Inbound),
             TurnKind::Scheduled => Some(kubeclaw_store::turn::TurnKind::Scheduled),
             _ => None,
@@ -4627,7 +4662,7 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
         Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
         Ending::Finished(Err(_)) => ("failed", None),
         Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
-        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+        Ending::Interrupted(Interrupt::TimedOut | Interrupt::LeaseLost) => ("failed", None),
     }
 }
 
@@ -4639,6 +4674,7 @@ fn ending_activity_outcome(ending: &Ending) -> activity::Outcome {
         Ending::Finished(Err(_)) => activity::Outcome::Failed,
         Ending::Interrupted(Interrupt::Cancelled(_)) => activity::Outcome::Cancelled,
         Ending::Interrupted(Interrupt::TimedOut) => activity::Outcome::TimedOut,
+        Ending::Interrupted(Interrupt::LeaseLost) => activity::Outcome::Failed,
     }
 }
 
@@ -4700,8 +4736,9 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
                 // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
                 if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
-                    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
-                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
+                    if let Some(f) = durable::fence_of(deps, &ctx.turn_id.0) {
+                        // Inline predicate: still `Held` after the row's own end (the row ended before the End was enqueued).
+                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, &f).await {
                             tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
                         }
                     }
@@ -4783,7 +4820,7 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register_with_approval_context(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency(), approval_context_of(&ctx)) {
+    let mut _live = match deps.live_turns.register_with_approval_context(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency(), approval_context_of(&ctx)) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
@@ -4803,7 +4840,7 @@ async fn run_turn_inner(
 
     // T4: the turn's durable row. `end` below records the reason; a guard dropped without it (a panic) spawns a best-effort `failed`.
     // Created only after the id was accepted as unique (above), so a refused duplicate id never ends the live turn's row.
-    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0, &deps.turn_control);
+    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &deps.turn_control, durable::fence_of(deps, &ctx.turn_id.0));
 
     // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
     // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
@@ -4829,55 +4866,14 @@ async fn run_turn_inner(
         _ => user_message.clone(),
     };
     let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
-    let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(
-            deps,
-            &ctx,
-            user_message,
-            attachments,
-            &trail,
-            injections,
-            group,
-            deadline_at,
-            &tap,
-            resume.as_ref(),
-        );
-        tokio::pin!(body);
-        let cancelled = async {
-            match &cancel {
-                Some(token) => token.cancelled().await,
-                // No slot (a direct `run_turn` call): nothing can cancel this turn.
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep_until(deadline_at);
-        tokio::pin!(deadline);
-        tokio::select! {
-            biased;
-            r = &mut body => Step::Finished(r),
-            _ = &mut cancelled => Step::Cancelled,
-            _ = &mut deadline => Step::TimedOut,
-        }
-    })
-    .catch_unwind()
-    .await;
-    // A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the
-    // follow-up #18 wedge): close this turn's own rows from the database, then let the panic
-    // continue to the channel's recovery handler (spec §14 C3). The body future is already dropped.
+    // Boxed: the body's future would otherwise sit in the frames of `race_body` and its `select!` (debug frames overflow a 2 MB test stack).
+    let body = Box::pin(run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at, &tap, resume.as_ref()));
+    let raced = race_body(body, cancel, deadline_at, &mut _live).await;
     let step = match raced {
         Ok(step) => step,
         Err(panic) => {
             log_finished("failed", None);
-            if let Err(e) =
-                reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
-            {
-                tracing::error!(
-                    error = ?e, turn_id = %ctx.turn_id.0,
-                    "turn panicked: reconciling unanswered tool_use rows failed"
-                );
-            }
-            std::panic::resume_unwind(panic)
+            unwind_after_panic(deps, &ctx, &trail, panic).await
         }
     };
     // Turn resume (spec 13): a refusal at the resumed body's entry sends nothing and leaves the row to the caller
@@ -4898,6 +4894,47 @@ async fn run_turn_inner(
         }
         step => step,
     };
+    conclude_turn(deps, &ctx, step, post_text, TurnWrapUp { timer: &mut timer, activity, trail: &trail, row_guard: &mut row_guard, live: &_live, started }).await
+}
+
+/// What `run_turn_inner` hands the ending: the pieces it opened for the turn and the instant it started.
+struct TurnWrapUp<'a, 't> {
+    timer: &'a mut metrics::TurnTimer<'t>,
+    activity: Option<activity::ActivityTurn>,
+    trail: &'a TurnTrail,
+    row_guard: &'a mut durable::TurnRowGuard,
+    live: &'a live::LiveTurnGuard,
+    started: std::time::Instant,
+}
+
+/// The one info line at a turn's end (Issue #71, Decision 19): ids only, never a token, name or text.
+fn log_turn_finished(ctx: &TurnContext, started: std::time::Instant, outcome: &'static str, reason: Option<&'static str>) {
+    tracing::info!(
+        turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
+        outcome, reason, duration_ms = started.elapsed().as_millis() as u64,
+        "turn finished"
+    );
+}
+
+/// Everything after the raced body (its own function, so `run_turn_inner`'s frame, which is live for the whole body, stays small): the
+/// fenced ending, the row's end, the End, `on_turn_post`.
+async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text: Option<String>, wrap: TurnWrapUp<'_, '_>) -> anyhow::Result<RouteOutcome> {
+    let TurnWrapUp { timer, activity, trail, row_guard, live, started } = wrap;
+    // HA-D2: a self-stop (`LeaseLost`) or a timed-out guarded write says nothing yet about the row: ask the database first.
+    let step = settle_step(deps, ctx, step).await;
+    // Only a stale lease clock refuses owner admission at the end: the body's work stands. The row is checked first; a row still ours
+    // (the check also renews, which freshens the clock) takes the turn's own ending below; `Lost`/`Absent` stay refused (silent), and
+    // an unreachable database is noted for the orphan sweep (which sends the `lease_lost` End).
+    if fenced_reason(&step).is_none() && fenced_at_admission(deps, ctx).is_some() && matches!(recheck_own_row(deps, ctx).await, OwnRow::Unreachable) {
+        deps.live_turns.note_locally_fenced(&ctx.turn_id.0);
+    }
+    // HA-D2: stopped (fenced, or the lease clock went stale), a write was fenced, or owner admission is refused: nothing is written or
+    // sent. The admission check comes before the ending's own bookkeeping (log, activity end, presence frame, `begin_end`), so a turn
+    // fenced here gets the same ending as one the lease loop stopped.
+    if let Some(reason) = fenced_reason(&step).or_else(|| fenced_at_admission(deps, ctx)) {
+        end_fenced(ctx, timer, activity, trail, row_guard, reason);
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
@@ -4907,9 +4944,15 @@ async fn run_turn_inner(
     let row_reason = match &ending {
         Ending::Finished(Ok(_)) => kubeclaw_store::turn::EndReason::Completed,
         Ending::Finished(Err(_)) => kubeclaw_store::turn::EndReason::Failed,
+        Ending::Interrupted(Interrupt::LeaseLost) => kubeclaw_store::turn::EndReason::Interrupted,
         Ending::Interrupted(_) => kubeclaw_store::turn::EndReason::Cancelled,
     };
-    log_finished(end_outcome, reason);
+    // W32: the row ends before the End is enqueued; a fenced end write is the `Fenced` ending (nothing more is written or sent).
+    if Box::pin(end_row_before_end(deps, ctx, &ending, trail, row_guard, row_reason)).await.is_err() {
+        end_fenced(ctx, timer, activity, trail, row_guard, "fenced");
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
+    log_turn_finished(ctx, started, end_outcome, reason);
     timer.set_outcome(match &ending {
         Ending::Interrupted(Interrupt::TimedOut) => metrics::TurnOutcome::TimedOut,
         _ => metrics::TurnOutcome::from_ending(end_outcome),
@@ -4932,20 +4975,226 @@ async fn run_turn_inner(
         p.finish().await;
     }
     let ending_error_kind = EndingError::of(&ending);
-    let (outcome, drain_left) = send_ending(deps, &ctx, ending, &trail).await;
-    // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
-    // never changes what was sent: a database error is only logged.
+    let (outcome, drain_left) = send_ending(deps, ctx, ending, trail).await;
+    // A staged end the sink refused as fenced: the End was not stored or sent, and the row belongs to its new owner.
+    if deps.outbound.take_end_fenced(&ctx.turn_id.0) {
+        timer.set_outcome(metrics::TurnOutcome::Fenced);
+        row_guard.leave_running();
+        live.finishing();
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
+    // The row already ended before the End went out (`end_row_before_end`), except while the process drains: then the End goes first and
+    // the row ends after it, never changing what was sent (a database error is only logged; a fenced write is moot, the End is out).
     // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process,
     // unless the failure is a refusal (S3-6).
     if failed_row_left_running(row_reason, &ending_error_kind, deps.turn_control.is_shut_down()) || drain_left {
         row_guard.leave_running();
     } else {
-        row_guard.end(row_reason).await;
+        let _ = row_guard.end(row_reason).await;
     }
+    live.finishing();
 
-    run_turn_post(deps, &ctx, end_outcome, post_text, post_reply, &trail).await;
+    run_turn_post(deps, ctx, end_outcome, post_text, post_reply, trail).await;
 
     outcome
+}
+
+/// What the turn row says after a self-stop.
+enum OwnRow {
+    /// Still this process's (same owner and execution): the turn ends `interrupted` with an End.
+    Ours,
+    /// Taken over, ended elsewhere or without a row: the silent `Fenced` ending.
+    Gone,
+    /// The database did not answer within the bound: the row is left to the orphan sweep.
+    Unreachable,
+}
+
+/// After a `LeaseLost` stop: once the database answers, whether the row is still this process's (`fence::state` is `Held`). A `Held` answer is
+/// followed by one renewal, which also confirms the lease clock (the sink refuses an End while the clock is stale). Retried every
+/// `RECHECK_PAUSE` for at most the clock's recheck bound (30 s), each attempt under `RECHECK_TIMEOUT`.
+async fn recheck_own_row(deps: &TurnDeps, ctx: &TurnContext) -> OwnRow {
+    use kubeclaw_store::fence::FenceState;
+    let Some(fence) = durable::fence_of(deps, &ctx.turn_id.0) else { return OwnRow::Gone };
+    let clock = deps.live_turns.lease_clock();
+    let deadline = tokio::time::Instant::now() + clock.recheck_bound();
+    loop {
+        let attempt = async {
+            match kubeclaw_store::fence::state(&deps.pool, &fence).await? {
+                FenceState::Held => {
+                    // The instant before the renewal statement, like the lease loop's confirmation.
+                    let renewing = tokio::time::Instant::now();
+                    let renewed = kubeclaw_store::turn::renew_leases(&deps.pool, fence.owner, durable::LEASE).await?;
+                    Ok(if renewed.contains(&(fence.turn, fence.execution)) { Some(renewing) } else { None })
+                }
+                FenceState::Lost | FenceState::Absent => Ok(None),
+            }
+        };
+        match tokio::time::timeout(lease::RECHECK_TIMEOUT, attempt).await {
+            Ok(Ok(renewed_at)) => {
+                return match renewed_at {
+                    Some(at) => {
+                        clock.confirm(at);
+                        OwnRow::Ours
+                    }
+                    None => OwnRow::Gone,
+                };
+            }
+            Ok(Err::<Option<tokio::time::Instant>, sqlx::Error>(e)) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "checking the row of a self-stopped turn failed; retrying"),
+            Err(_) => tracing::warn!(turn_id = %ctx.turn_id.0, "checking the row of a self-stopped turn timed out; retrying"),
+        }
+        if tokio::time::Instant::now() + lease::RECHECK_PAUSE >= deadline {
+            return OwnRow::Unreachable;
+        }
+        tokio::time::sleep(lease::RECHECK_PAUSE).await;
+    }
+}
+
+/// Settles the two steps that only LOOK fenced. `Fenced(LeaseLost)`: the row is checked ([`recheck_own_row`]); a row still ours becomes
+/// `LeaseStalled`, a row that is not stays fenced, and an unreachable database stays fenced but is noted for the orphan sweep (which
+/// ends the row and sends the End). A guarded write that only timed out (`fence::is_timed_out`): the row is read once under a short
+/// bound; only a `Lost` row stays fenced, otherwise the turn fails with a plain database error.
+async fn settle_step(deps: &TurnDeps, ctx: &TurnContext, step: Step) -> Step {
+    match step {
+        Step::Fenced(live::StopReason::LeaseLost) => match recheck_own_row(deps, ctx).await {
+            OwnRow::Ours => Step::LeaseStalled,
+            OwnRow::Gone => step,
+            OwnRow::Unreachable => {
+                deps.live_turns.note_locally_fenced(&ctx.turn_id.0);
+                step
+            }
+        },
+        Step::Finished(Err(e)) if kubeclaw_store::fence::is_timed_out(&e) => {
+            let Some(f) = durable::fence_of(deps, &ctx.turn_id.0) else { return Step::Finished(Err(e)) };
+            if kubeclaw_store::fence::timeout_means_lost(&deps.pool, &f).await {
+                Step::Finished(Err(e))
+            } else {
+                Step::Finished(Err(anyhow::anyhow!("a guarded write timed out; the turn row is still this process's")))
+            }
+        }
+        other => other,
+    }
+}
+
+/// The raced body of a turn (spec 4.4): the body against the cancel token, the deadline and the lease stop. `biased`, body first, so a
+/// finished body wins over a stop that fires in the same poll. A body PANIC comes back as `Err` (the body future is already dropped).
+async fn race_body(
+    body: impl std::future::Future<Output = anyhow::Result<TurnOutput>>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    deadline_at: tokio::time::Instant,
+    live: &mut live::LiveTurnGuard,
+) -> Result<Step, Box<dyn std::any::Any + Send>> {
+    std::panic::AssertUnwindSafe(async {
+        tokio::pin!(body);
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                // No slot (a direct `run_turn` call): nothing can cancel this turn.
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep_until(deadline_at);
+        tokio::pin!(deadline);
+        tokio::select! {
+            biased;
+            r = &mut body => Step::Finished(r),
+            _ = &mut cancelled => Step::Cancelled,
+            _ = &mut deadline => Step::TimedOut,
+            reason = live.stopped() => Step::Fenced(reason),
+        }
+    })
+    .catch_unwind()
+    .await
+}
+
+/// Step (1) of an interrupted turn's cleanup: a persisted assistant `tool_use` with no `tool_result` would wedge the conversation
+/// (follow-up #18: the Anthropic API rejects it forever), so the turn's own rows are closed from the database. It writes under the turn's
+/// fence and so runs BEFORE the row ends (a `fence` treats the turn's own ended row as lost). `Err(Fenced)`: another process holds the
+/// turn and closes the history itself.
+async fn close_interrupted_history(deps: &TurnDeps, ctx: &TurnContext, trail: &TurnTrail) -> Result<(), kubeclaw_store::fence::Fenced> {
+    let fence = durable::fence_of(deps, &ctx.turn_id.0);
+    match reconcile_unanswered_tool_uses_fenced(&deps.pool, ctx.conversation, &trail.rows(), fence.as_ref()).await {
+        Ok(n) => tracing::info!(turn_id = %ctx.turn_id.0, synthetic_results = n, "turn interrupted: history reconciled"),
+        Err(e) if kubeclaw_store::fence::is_fenced(&e) => return Err(kubeclaw_store::fence::Fenced),
+        Err(e) => tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn interrupted: reconciling unanswered tool_use rows failed"),
+    }
+    Ok(())
+}
+
+/// The turn's row ends BEFORE its End is enqueued (W32 ordering rule, spec section 8 item 13): the fenced `end` write must succeed first,
+/// so a zombie's stale End can never shadow the new owner's. An interrupted turn closes its history first (it writes under the fence,
+/// which an ended row is not). `Err(Fenced)`: nothing more is written or sent. While the process drains the End goes first (the row stays
+/// `running` for the next process when the End was only buffered; `send_ending` and the caller's tail decide then).
+async fn end_row_before_end(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    ending: &Ending,
+    trail: &TurnTrail,
+    row_guard: &mut durable::TurnRowGuard,
+    reason: kubeclaw_store::turn::EndReason,
+) -> Result<(), kubeclaw_store::fence::Fenced> {
+    if matches!(ending, Ending::Interrupted(_)) {
+        Box::pin(close_interrupted_history(deps, ctx, trail)).await?;
+    }
+    // Sampled once, here: a shutdown that starts after this point only means the End goes out under the non-drain order (row already
+    // ended), which is the safe order; the drain tail below re-reads the flag for its own decision. The race is benign.
+    if deps.turn_control.is_shut_down() {
+        return Ok(());
+    }
+    // An `acks` instance stores its End: the sink then writes this fenced `end` and the stored End in ONE transaction (all or nothing,
+    // so a crash between the two cannot lose the End), and the guard's own `end` after the send is a no-op on the ended row.
+    if let Some(fence) = row_guard.fence() {
+        if deps.outbound.stage_end(&ctx.turn_id.0, fence, reason) {
+            return Ok(());
+        }
+    }
+    row_guard.end(reason).await
+}
+
+/// Owner admission before the End path (HA-D11 rule 0b): `Some(reason)` when this process no longer owns the turn.
+fn fenced_at_admission(deps: &TurnDeps, ctx: &TurnContext) -> Option<&'static str> {
+    durable::admit(deps, ctx).err().map(|_| "fenced")
+}
+
+/// A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the follow-up #18 wedge): close this turn's own
+/// rows from the database, then let the panic continue to the channel's recovery handler (spec section 14 C3).
+async fn unwind_after_panic(deps: &TurnDeps, ctx: &TurnContext, trail: &TurnTrail, panic: Box<dyn std::any::Any + Send>) -> ! {
+    let fence = durable::fence_of(deps, &ctx.turn_id.0);
+    if let Err(e) = reconcile_unanswered_tool_uses_fenced(&deps.pool, ctx.conversation, &trail.rows(), fence.as_ref()).await {
+        tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn panicked: reconciling unanswered tool_use rows failed");
+    }
+    std::panic::resume_unwind(panic)
+}
+
+/// Why a step is a fenced ending: the lease stop, or a body that failed on a fenced write. `None` for every other step.
+fn fenced_reason(step: &Step) -> Option<&'static str> {
+    match step {
+        Step::Fenced(live::StopReason::Fenced) => Some("fenced"),
+        Step::Fenced(live::StopReason::LeaseLost) => Some("lease_lost"),
+        Step::Finished(Err(e)) if kubeclaw_store::fence::is_fenced(e) => Some("fenced"),
+        _ => None,
+    }
+}
+
+/// The `Fenced` ending (HA-D2): writes nothing and sends nothing. The row is left to its new owner, the activity entry ends `Failed`, the
+/// presence indicator is dropped without a frame, the outcome is `fenced` and one line says why.
+fn end_fenced(
+    ctx: &TurnContext,
+    timer: &mut metrics::TurnTimer,
+    activity: Option<activity::ActivityTurn>,
+    trail: &TurnTrail,
+    row_guard: &mut durable::TurnRowGuard,
+    reason: &'static str,
+) {
+    tracing::info!(turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0, reason, "turn fenced");
+    timer.set_outcome(metrics::TurnOutcome::Fenced);
+    if let Some(a) = activity {
+        a.end(activity::Outcome::Failed);
+    }
+    if let Some(p) = trail.take_presence() {
+        p.abandon();
+    }
+    row_guard.leave_running();
 }
 
 /// What kind of error a turn ended with, read before `send_ending` consumes the ending (S3-6).
@@ -5009,7 +5258,7 @@ async fn drain_end_left(deps: &TurnDeps, ctx: &TurnContext) -> bool {
 }
 
 /// The single cleanup for a turn whose body was dropped (spec §4.4), in this order: close the
-/// history, send exactly ONE coded End (never rich content, but the failures recorded before the stop), audit. `on_turn_post` runs in
+/// history ([`close_interrupted_history`], run before the row ends), send exactly ONE coded End (never rich content, but the failures recorded before the stop), audit. `on_turn_post` runs in
 /// `run_turn` afterwards, as after any End.
 async fn end_interrupted(
     deps: &TurnDeps,
@@ -5017,33 +5266,26 @@ async fn end_interrupted(
     why: Interrupt,
     trail: &TurnTrail,
 ) -> anyhow::Result<RouteOutcome> {
-    // (1) A persisted assistant `tool_use` with no `tool_result` would wedge the
-    // conversation (follow-up #18): the Anthropic API rejects it forever.
-    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await {
-        Ok(n) => tracing::info!(
-            turn_id = %ctx.turn_id.0, synthetic_results = n,
-            "turn interrupted: history reconciled"
-        ),
-        Err(e) => tracing::error!(
-            error = ?e, turn_id = %ctx.turn_id.0,
-            "turn interrupted: reconciling unanswered tool_use rows failed"
-        ),
-    }
-    // (2) Exactly one End. No rich storage ran for this turn (it lives in the dropped body).
+    // Exactly one End. No rich storage ran for this turn (it lives in the dropped body).
     let (code, message) = match &why {
         Interrupt::Cancelled(_) => (TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE),
         Interrupt::TimedOut => (TURN_TIMED_OUT_CODE, TURN_TIMED_OUT_MESSAGE),
+        Interrupt::LeaseLost => (LEASE_LOST_CODE, LEASE_LOST_MESSAGE),
     };
     let outcome = deps
         .outbound
         .send_end_coded_with_failures(&ctx.turn_id.0, code, message, trail.failures())
         .await;
-    // (3) Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
+    // Audit (spec R8): a cancel names its canceller; a deadline stop is a warn line.
     match &why {
         Interrupt::Cancelled(Some(by)) => audit_turn_cancel(&deps.pool, &ctx.turn_id.0, by).await,
         Interrupt::Cancelled(None) => tracing::warn!(
             turn_id = %ctx.turn_id.0,
             "turn cancelled with no recorded canceller"
+        ),
+        Interrupt::LeaseLost => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            "turn stopped itself: its lease renewals stalled while its row was still this process's; ended interrupted"
         ),
         Interrupt::TimedOut => tracing::warn!(
             turn_id = %ctx.turn_id.0,
@@ -5105,7 +5347,8 @@ async fn close_orphan_tool_uses(deps: &TurnDeps, ctx: &TurnContext) {
     if rows.is_empty() {
         return;
     }
-    match reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &rows).await {
+    let fence = durable::fence_of(deps, &ctx.turn_id.0);
+    match reconcile_unanswered_tool_uses_fenced(&deps.pool, ctx.conversation, &rows, fence.as_ref()).await {
         Ok(n) => tracing::warn!(
             turn_id = %ctx.turn_id.0, assistant_rows = rows.len(), synthetic_results = n,
             "closed orphan tool_use rows left by an earlier turn"
@@ -5132,6 +5375,17 @@ pub async fn reconcile_unanswered_tool_uses(
     conversation: ConversationId,
     assistant_rows: &[i64],
 ) -> anyhow::Result<usize> {
+    reconcile_unanswered_tool_uses_fenced(pool, conversation, assistant_rows, None).await
+}
+
+/// [`reconcile_unanswered_tool_uses`] for a turn's own rows: with `Some(fence)` every synthetic row is written under the turn's fence,
+/// and a fenced write stops the pass with `Err(Fenced)` (another process holds the turn; it closes the history itself).
+pub async fn reconcile_unanswered_tool_uses_fenced(
+    pool: &sqlx::PgPool,
+    conversation: ConversationId,
+    assistant_rows: &[i64],
+    fence: Option<&kubeclaw_store::fence::Fence>,
+) -> anyhow::Result<usize> {
     let loaded = load_context(pool, conversation).await?;
     let mut written = 0;
     for row in assistant_rows {
@@ -5156,10 +5410,12 @@ pub async fn reconcile_unanswered_tool_uses(
                 &content,
                 id,
                 *row,
+                fence,
             )
             .await;
             match res {
                 Ok(n) => written += n as usize,
+                Err(e) if kubeclaw_store::fence::is_fenced(&e) => return Err(e),
                 Err(e) => tracing::error!(
                     error = ?e, tool_use_id = %id,
                     "persisting a synthetic interrupted tool_result failed"
@@ -5486,7 +5742,7 @@ async fn persist_followup(
                 &f.member.assistant_content,
                 &f.member.tool_content,
                 flip,
-                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)),
+                durable::turn_link(deps, ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)),
             )
             .await?
         }
@@ -5520,7 +5776,7 @@ async fn persist_followup(
                 &bind_shas,
                 &serde_json::Value::Array(assistant),
                 &tool_rows,
-                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)),
+                durable::turn_link(deps, ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)),
             )
             .await?
         }
@@ -5603,6 +5859,10 @@ enum Step {
     Finished(anyhow::Result<TurnOutput>),
     Cancelled,
     TimedOut,
+    /// The lease stop fired (`LiveTurnGuard::stopped`); `run_turn_inner` ends it `Fenced` before `resolve_end`.
+    Fenced(live::StopReason),
+    /// The lease stop fired, and the database says the row is still this process's: the turn ends `interrupted` with an End.
+    LeaseStalled,
 }
 
 /// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
@@ -5623,11 +5883,16 @@ fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
             Ending::Interrupted(Interrupt::Cancelled(None))
         }
         (control::EndDecision::Natural, Step::TimedOut) => Ending::Interrupted(Interrupt::TimedOut),
+        (control::EndDecision::Natural, Step::LeaseStalled) => Ending::Interrupted(Interrupt::LeaseLost),
         (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
+        // `run_turn_inner` ends a fenced step before it gets here; a caller that does not is told it failed.
+        (control::EndDecision::Natural, Step::Fenced(_)) => Ending::Finished(Err(anyhow::Error::new(kubeclaw_store::fence::Fenced))),
     }
 }
 
 enum Interrupt {
+    /// The turn stopped itself (renewals stalled) but its row is still this process's (see `recheck_own_row`).
+    LeaseLost,
     /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
     /// real `TurnControl`; logged, never invented).
     Cancelled(Option<control::Canceller>),
@@ -5639,6 +5904,11 @@ pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
 pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
 pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
 pub const TURN_TIMED_OUT_MESSAGE: &str = "this turn exceeded its time limit and was stopped";
+/// HA-D2: the End of a turn this process stopped itself because its lease renewals stalled, while the turn row was still its own
+/// (`conclude_turn`'s recheck, or the orphan sweep for a row the database never answered about). The code is an open string on the wire.
+pub const LEASE_LOST_CODE: &str = "lease_lost";
+pub const LEASE_LOST_MESSAGE: &str =
+    "this turn was stopped because the coordinator lost contact with its database; it may have partly completed. Send it again if needed.";
 /// The model-visible text of the synthetic `tool_result` a cancelled/timed-out turn
 /// persists for an unanswered `tool_use` (spec §4.4).
 pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =
