@@ -154,9 +154,9 @@ pub struct Replica {
     instance: SingletonLock,
     gate: LeaderGate,
     leader_poll: Duration,
-    /// Ends the heartbeat and the instance-lock ping. Fired by [`stop`](Self::stop), NOT by the process shutdown signal: a draining
-    /// replica is alive, so its row and its lock session keep beating until the row is marked stopped.
-    loops_stop: Trigger,
+    /// Ends the heartbeat and the instance-lock ping. Fired by [`stop`](Self::stop) (or by dropping the replica), NOT by the process
+    /// shutdown signal: a draining replica is alive, so its row and its lock session keep beating until the row is marked stopped.
+    loops_stop: StopOnDrop,
     loops_stopped: Shutdown,
 }
 
@@ -214,7 +214,7 @@ impl Replica {
         };
         let (loops_stop, loops_stopped) = Shutdown::channel();
         Ok(Replica {
-            loops_stop,
+            loops_stop: StopOnDrop(loops_stop),
             loops_stopped,
             id,
             mode,
@@ -359,6 +359,22 @@ impl Replica {
     }
 }
 
+/// Fires its trigger on drop (and by [`fire`](Self::fire)); firing twice is harmless. A [`Replica`] holds one so that dropping it
+/// without `stop` still ends its loops.
+struct StopOnDrop(Trigger);
+
+impl StopOnDrop {
+    fn fire(&self) {
+        self.0.fire();
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
+}
+
 /// The gate of `mode`: always-leader for single, contending on the pre-opened leader session for active.
 fn build_gate(mode: CoordinatorMode, leader: Option<SingletonLock>) -> anyhow::Result<LeaderGate> {
     match (mode, leader) {
@@ -431,8 +447,12 @@ async fn heartbeat_loop(
             let p = pool.clone();
             tokio::spawn(async move { prune(&p).await });
         }
+        // `wait` resolving is a stop (the signal fired, or its trigger is gone): end rather than spin.
         tokio::select! {
-            _ = shutdown.clone().wait() => {}
+            _ = shutdown.clone().wait() => {
+                h.finish();
+                return;
+            }
             _ = tokio::time::sleep(every) => {}
         }
     }

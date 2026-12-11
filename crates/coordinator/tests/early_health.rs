@@ -291,6 +291,11 @@ async fn an_erroring_pooler_check_warns_in_single_mode_and_refuses_in_active_mod
         Err(e) => e,
     };
     assert!(format!("{err:#}").contains("forced pooler"), "{err:#}");
+    assert_eq!(
+        err.downcast_ref::<StartupRefused>().map(|r| r.code),
+        Some(70),
+        "{err:#}"
+    );
     let (_t, s) = Shutdown::channel();
     let db = opened(&config(&url, CoordinatorMode::Single), s)
         .await

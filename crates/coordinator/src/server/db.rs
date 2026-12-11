@@ -82,7 +82,8 @@ async fn lock_stage(
             tracing::warn!(error = %format!("{e:#}"), "the pooler self-check could not run; continuing in single mode");
             true
         }
-        Err(e) => return Err(e),
+        // Active mode refuses like a failed check: exit 70.
+        Err(e) => return Err(e.context(StartupRefused { code: 70 })),
     };
     if !pooler {
         let refusal = singleton::pooler_refusal(&url_host(&config.database_url));

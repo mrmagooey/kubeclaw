@@ -488,3 +488,44 @@ async fn the_heartbeat_and_instance_ping_outlive_the_shutdown_signal_and_end_at_
         "{out}"
     );
 }
+
+#[tokio::test]
+async fn a_dropped_replica_ends_its_loops_without_spinning() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    let r = replica(&pool, &url, CoordinatorMode::Single).await;
+    let id = r.id();
+    let (_trigger, shutdown) = Shutdown::channel();
+    let (loss, _rx) = recorder();
+    let handles = r.spawn_identity_loops_with(pool.clone(), loss, fast());
+    drop(shutdown);
+    let before: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen_at FROM coordinator_instance WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    drop(r);
+    for h in handles {
+        tokio::time::timeout(Duration::from_secs(2), h)
+            .await
+            .expect("loop ends when the replica is dropped")
+            .unwrap();
+    }
+    // A spinning loop would have beaten hundreds of times; at most a beat or two (100 ms tick) landed.
+    let after: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen_at FROM coordinator_instance WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(after - before < chrono::Duration::seconds(2));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT last_seen_at FROM coordinator_instance WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, later, "the heartbeat kept beating after the drop");
+}
