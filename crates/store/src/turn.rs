@@ -546,20 +546,81 @@ pub async fn claim_lapsed(
 }
 
 /// [`claim_lapsed`] that leaves out the rows in `exclude` (a batching caller's rows that failed in an earlier batch and must not be
-/// returned again within the same pass).
+/// returned again within the same pass). A thin wrapper of [`claim_recoverable_excluding`] with no dead owners and no version hold.
 pub async fn claim_lapsed_excluding(
     conn: &mut PgConnection,
     self_owner: Uuid,
     limit: i64,
     exclude: &[Uuid],
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let scope = ClaimScope {
+        me: self_owner,
+        dead_owners: &[],
+        hold_resumable: false,
+    };
+    claim_recoverable_excluding(conn, &scope, limit, exclude).await
+}
+
+/// How long a `running` row's lease must have been lapsed before a version-held replica claims it anyway (HA-D6 escape).
+pub const HOLD_ESCAPE_LAPSED: Duration = Duration::from_secs(60);
+
+/// One unfinished-row owner other than the caller, with whether its `coordinator_instance` row passes the liveness predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignOwner {
+    pub owner: Uuid,
+    pub row_alive: bool,
+}
+
+/// The distinct owners of unfinished rows other than `me`, each with its instance-row liveness (no row counts as not alive; the caller
+/// decides whether a lock probe says otherwise).
+pub async fn foreign_owners(
+    exec: impl PgExecutor<'_>,
+    me: Uuid,
+) -> Result<Vec<ForeignOwner>, sqlx::Error> {
+    let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT t.owner_instance, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = t.owner_instance AND {}) \
+         FROM turn t WHERE t.state <> 'ended' AND t.owner_instance <> $1 ORDER BY 1",
+        crate::coordinator_instance::ALIVE_SQL
+    ))
+    .bind(me)
+    .fetch_all(exec)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, row_alive)| ForeignOwner { owner, row_alive })
+        .collect())
+}
+
+/// What [`claim_recoverable_excluding`] may take: rows of `dead_owners` whatever their lease, and lapsed rows whatever their owner
+/// (`NIL_OWNER` rows are lapsed by construction). With `hold_resumable`, a `running` row is left unless its lease lapsed more than
+/// [`HOLD_ESCAPE_LAPSED`] ago; queued rows are never held.
+#[derive(Debug, Clone, Copy)]
+pub struct ClaimScope<'a> {
+    pub me: Uuid,
+    pub dead_owners: &'a [Uuid],
+    pub hold_resumable: bool,
+}
+
+/// Selects up to `limit` unfinished rows not owned by `scope.me` that are recoverable under `scope`, oldest `created_at` first,
+/// `FOR UPDATE SKIP LOCKED`, leaving out `exclude`. Same locking and caller contract as [`claim_lapsed`].
+pub async fn claim_recoverable_excluding(
+    conn: &mut PgConnection,
+    scope: &ClaimScope<'_>,
+    limit: i64,
+    exclude: &[Uuid],
+) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND lease_until < now() AND owner_instance <> $1 AND id <> ALL($3) \
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 AND id <> ALL($3) \
+         AND (lease_until < now() OR owner_instance = ANY($4)) \
+         AND NOT ($5 AND state = 'running' AND lease_until >= now() - make_interval(secs => $6)) \
          ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
     ))
-    .bind(self_owner)
+    .bind(scope.me)
     .bind(limit)
     .bind(exclude)
+    .bind(scope.dead_owners)
+    .bind(scope.hold_resumable)
+    .bind(secs(HOLD_ESCAPE_LAPSED))
     .fetch_all(conn)
     .await?;
     rows.iter().map(TurnRow::from_row).collect()

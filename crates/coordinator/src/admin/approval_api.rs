@@ -34,7 +34,7 @@ pub const ACK_WAIT: Duration = Duration::from_secs(5);
 /// A stored `pending` row with no registry entry is stale only once its `expires_at` is this far past. The gate resolves an
 /// approval within seconds of its deadline (and a decision's row write follows its entry's removal within moments), and the
 /// coordinator is a single replica, so nothing else can still be about to resolve a row that old.
-const STALE_AFTER_EXPIRY: Duration = Duration::from_secs(30);
+const STALE_AFTER_EXPIRY: Duration = approval_request::STALE_PENDING_AFTER;
 
 /// Session or approvals key; own approvals only (the handlers enforce both).
 const APPROVALS: Access = Access::Authenticated {

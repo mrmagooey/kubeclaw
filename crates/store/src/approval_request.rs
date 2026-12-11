@@ -321,6 +321,31 @@ pub async fn sweep_pending(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(r.rows_affected())
 }
 
+/// A `pending` row this long past `expires_at` with no live owner is cancelled by [`cancel_pending_for_dead_owners`] even when it
+/// cannot be attributed to an owner.
+pub const STALE_PENDING_AFTER: Duration = Duration::from_secs(30);
+
+/// Cancels (`coordinator_restart`) every `pending`, non-parked row whose turn or agent run belongs to one of `dead`, plus rows more
+/// than `stale_after` past `expires_at` (unattributable leftovers). Returns how many.
+pub async fn cancel_pending_for_dead_owners(
+    exec: impl sqlx::PgExecutor<'_>,
+    dead: &[Uuid],
+    stale_after: Duration,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
+         WHERE a.state = 'pending' AND NOT a.parked AND ( \
+           EXISTS (SELECT 1 FROM turn t WHERE t.id::text = a.turn_id AND t.owner_instance = ANY($1)) \
+           OR EXISTS (SELECT 1 FROM agent_run r WHERE r.id = a.agent_run_id AND r.owner_instance = ANY($1)) \
+           OR a.expires_at < now() - make_interval(secs => $2))",
+    )
+    .bind(dead)
+    .bind(stale_after.as_secs_f64())
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
 /// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`sweep_pending`] for
 /// restart recovery of a turn another process owned (docs/specs/2026-11-30-v2-durable-turns.md T7). Returns how many were cancelled.
 pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &str) -> Result<u64, sqlx::Error> {
