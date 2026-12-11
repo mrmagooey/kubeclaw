@@ -68,6 +68,8 @@ pub struct RegistryOutboundSink {
     turn_sessions: Mutex<HashMap<String, SessionId>>,
     /// #155: where ends of `acks` instances are stored. Unset (tests, or before wiring) = every end takes the in-memory path.
     pool: std::sync::OnceLock<PgPool>,
+    /// HA-D11 rule 0b (W32): the live-turn set whose owner admission gates the stored End. Unset (tests, or before wiring) = no gate.
+    live: std::sync::OnceLock<Arc<crate::turn::live::LiveTurns>>,
 }
 
 /// What `take_end_parts` releases about a turn at its terminal message.
@@ -82,6 +84,7 @@ impl RegistryOutboundSink {
     pub fn new(registry: Arc<ConnectionRegistry>) -> Self {
         RegistryOutboundSink {
             pool: std::sync::OnceLock::new(),
+            live: std::sync::OnceLock::new(),
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
@@ -94,6 +97,18 @@ impl RegistryOutboundSink {
     /// Gives the sink the pool it stores `acks` instances' ends in. The first call wins; later ones are ignored.
     pub fn set_pool(&self, pool: PgPool) {
         let _ = self.pool.set(pool);
+    }
+
+    /// Gives the sink the live-turn set whose owner admission gates a live turn's stored End (W32). The first call wins.
+    pub fn set_live_turns(&self, live: Arc<crate::turn::live::LiveTurns>) {
+        let _ = self.live.set(live);
+    }
+
+    /// Owner admission immediately before the End is enqueued: `false` when the live turn was fenced or its lease clock is stale. A turn
+    /// with no live registration (recovery's End of a row it took over, W32b) passes.
+    fn admits_end(&self, turn_id: &str) -> bool {
+        let Some(live) = self.live.get() else { return true };
+        live.admit(turn_id, Some(live.announced_epoch(turn_id))) != crate::turn::live::Admission::Fenced
     }
 
     /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
@@ -571,6 +586,12 @@ impl RegistryOutboundSink {
             return RouteOutcome::UnknownInstance;
         };
         let instance_id = parts.instance_id.as_str();
+        // W32: owner admission before the End leaves this process, a stored one (first-frame-wins `enqueue`: a fenced zombie's End must
+        // never land ahead of the new owner's) and a live one alike.
+        if !self.admits_end(turn_id) {
+            tracing::warn!(instance_id, turn_id, "a fenced turn's End was not sent: this process no longer owns the turn");
+            return RouteOutcome::Dropped;
+        }
         let pinned_features = || {
             self.registry
                 .features_for(instance_id, parts.target)

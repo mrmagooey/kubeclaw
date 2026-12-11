@@ -15,6 +15,9 @@ use super::durable::RENEW_EVERY;
 
 /// The client timeout of one renewal statement (`LEASE / 6`, the agent-run heartbeat shape); a timeout counts as unconfirmed.
 pub const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The next renewal after a failed or timed-out one runs this soon, not after the full [`RENEW_EVERY`] (the self-stop allows 40 s, so a
+/// single lost renewal must leave room for a retry).
+pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// A turn whose last confirmed renewal is older than this stops itself (`LEASE - RENEW_EVERY`).
 pub const SELF_STOP_AFTER: Duration = Duration::from_secs(40);
 
@@ -85,6 +88,13 @@ impl LeaseClock {
 pub struct LeaseTiming {
     pub every: Duration,
     pub timeout: Duration,
+}
+
+impl LeaseTiming {
+    /// How soon after a failed or timed-out renewal the next one runs: [`RETRY_AFTER`], never later than the regular interval.
+    pub fn retry(&self) -> Duration {
+        RETRY_AFTER.min(self.every)
+    }
 }
 
 impl Default for LeaseTiming {

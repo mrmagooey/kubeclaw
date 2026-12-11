@@ -1170,6 +1170,11 @@ async fn start_inner(
         return tool_error(JOB_REGISTRATION_FAILED_TEXT);
     };
     // 3. task_create quota, charged to the ORIGINAL principal (as `task::create::run`). A token is spent even when the cap refuses below.
+    if crate::turn::durable::admit(deps, ctx).is_err() {
+        // W26: owner admission before the consume; a fenced turn consumes and creates nothing.
+        *internal = true;
+        return tool_error(JOB_REGISTRATION_FAILED_TEXT);
+    }
     let refuse = match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,
@@ -1192,7 +1197,8 @@ async fn start_inner(
     // 4. The row (the cap check is INSIDE create_task, after the quota, under the fixed lock order).
     let description = job_description(name);
     let external_id = task::job_external_id(task_id.0);
-    let outcome = task::create_task(
+    let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
+    let outcome = task::create_task_for_turn(
         &deps.pool,
         &NewTask {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
@@ -1211,6 +1217,7 @@ async fn start_inner(
             refuse,
             origin_tool: None,
         },
+        fence.as_ref(),
     )
     .await;
     match outcome {
@@ -1267,7 +1274,12 @@ async fn start_inner(
             tool_error(JOB_REGISTRATION_FAILED_TEXT)
         }
         Err(e) => {
-            tracing::error!(error = ?e, tool = ?name, "registering a background task failed");
+            if kubeclaw_store::fence::is_fenced(&e) {
+                // HA-D2: another process holds the turn; no task row was written and the turn ends `Fenced`.
+                tracing::info!(tool = ?name, "a background task was not created: the turn is fenced");
+            } else {
+                tracing::error!(error = ?e, tool = ?name, "registering a background task failed");
+            }
             tool_error(JOB_REGISTRATION_FAILED_TEXT)
         }
     }

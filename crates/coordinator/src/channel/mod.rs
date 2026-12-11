@@ -319,6 +319,7 @@ impl ChannelServiceImpl {
     ) -> Self {
         // #155: ends of `acks` instances are stored through this pool and redelivered when an `acks` session attaches.
         sink.set_pool(deps.pool.clone());
+        sink.set_live_turns(deps.live_turns.clone());
         outbox::wire(&registry, deps.pool.clone());
         ChannelServiceImpl {
             registry,
@@ -1821,7 +1822,7 @@ async fn handle_inbound(
     );
     sink.pin_turn(&turn_id, origin.session_id);
 
-    let pool_for_panic = deps.pool.clone();
+    let deps_for_panic = deps.clone();
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
         sink.clone(),
@@ -1843,7 +1844,7 @@ async fn handle_inbound(
             "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
         );
         // A panic between admission and the turn leaves its row unfinished (this process keeps renewing its lease): end it.
-        crate::turn::durable::end_row(&pool_for_panic, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps_for_panic, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
         if bound.load(Ordering::SeqCst) {
             // Generic on the wire, detail in the log above (a panic payload is arbitrary
             // internal text). A second End for a turn that already ended is unroutable.
@@ -2403,14 +2404,14 @@ async fn run_dequeued(
         Ok(guard) => {
             // A queued message ran behind a live turn of its conversation: the conversation row exists already. The turn row
             // goes `queued -> running` now that the slot is held and the dequeue gates passed (T4).
-            crate::turn::durable::mark_running(&deps.pool, deps.background.instance_id(), turn_id).await;
+            crate::turn::durable::mark_running(deps, turn_id).await;
             run_accepted(deps, sink, instance_id, turn_id, conversation_ref, m, guard, None).await;
             Dequeued::Ran
         }
         Err(Denied::Cancelled(by)) => {
             // An explicitly cancelled message must not be resurrected by an adapter
             // replay (spec R5): its key stays recorded (it was recorded at admission).
-            crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Cancelled).await;
+            crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Cancelled).await;
             audit_turn_cancel(&deps.pool, turn_id, &by).await;
             end_coded(sink, turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;
             Dequeued::Cancelled
@@ -2445,7 +2446,7 @@ pub(crate) async fn run_recovered_inbound(
         tracing::error!(turn_id = %turn_id, "a recovered queued turn has no readable payload; ending it");
         // Defence in depth only (recovery checks the payload before it resumes a row): the row ends `failed`, not `cancelled`.
         drop(grant);
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
         return Dequeued::Failed;
     };
     let (m, verified_hash) = Accepted::from_payload(payload);
@@ -2488,7 +2489,7 @@ async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str
     match (idem, crate::turn::durable::turn_uuid(turn_id)) {
         (Some(key), Some(id)) => {
             let released = async {
-                let f = crate::turn::durable::placeholder_fence(&deps.pool, id).await?; // R2 Task 5
+                let f = crate::turn::durable::fence_of(deps, turn_id).unwrap_or_else(|| kubeclaw_store::fence::Fence::fresh(id, deps.background.instance_id()));
                 let mut tx = deps.pool.begin().await?;
                 kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, &f)
                     .await
@@ -2506,7 +2507,7 @@ async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str
                 tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
             }
         }
-        (None, _) => crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Released).await,
+        (None, _) => crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Released).await,
     }
 }
 
@@ -2519,7 +2520,7 @@ async fn fail_before_turn(deps: &TurnDeps, instance_id: &str, turn_id: &str, ide
         // No key to free, so there is nothing a replay could duplicate: the turn simply failed before it started (`failed`), where
         // `release_turn_and_seen` (a gate refusal or a shutdown of a QUEUED message, keyless too) says `released`: the message was
         // never run and is to be resent.
-        crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }
 
@@ -2593,7 +2594,7 @@ async fn run_accepted(
         }
     };
     drop(ensure.take());
-    crate::turn::durable::set_conversation(&deps.pool, turn_id, conversation.0).await;
+    crate::turn::durable::set_conversation(deps, turn_id, conversation.0).await;
     let ctx = TurnContext {
         started_via: None,
         kind: crate::turn::TurnKind::Inbound,
@@ -2607,6 +2608,11 @@ async fn run_accepted(
         native_message_id: storable_native_message_id(m.native_message_id),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
+        if kubeclaw_store::fence::is_fenced(&e) {
+            // HA-D2: another process holds the turn's row; it wrote and sent nothing more and the new owner settles it.
+            tracing::info!(turn_id = %turn_id, "the turn was fenced: another process holds its row");
+            return;
+        }
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.
         tracing::error!(error = %e, "run_turn's own terminal delivery failed");
     }

@@ -201,7 +201,7 @@ pub(crate) fn lex_keeping_raw(src: &str) -> Vec<(Tok, usize)> {
         .collect()
 }
 
-fn lex_full(src: &str, keep_raw: bool) -> Vec<Lexed> {
+pub(crate) fn lex_full(src: &str, keep_raw: bool) -> Vec<Lexed> {
     let c: Vec<char> = src.chars().collect();
     let mut byte_at: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
     byte_at.push(src.len());

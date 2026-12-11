@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use kubeclaw_proto::channel::AttachmentRef;
-use kubeclaw_store::fence::Fence;
+use kubeclaw_store::fence::{Fence, FenceError, Fenced};
 use kubeclaw_store::turn::{self as store, EndReason, NewTurn, TurnKind};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -95,17 +95,15 @@ pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
 }
 
 /// The store link of a turn whose input a store write commits (`resume` record): `None` when `kind` is `None` or the turn id is not a
-/// uuid (a test's `"t1"`), which has no row. The link carries the row's current owner and execution (R2 Task 5 replaces this with the
-/// fence the turn captured at registration).
-pub async fn turn_link(
-    pool: &PgPool,
+/// uuid (a test's `"t1"`), which has no row. The link carries the turn's own owner and execution ([`fence_of`]).
+pub fn turn_link(
+    deps: &super::TurnDeps,
     ctx: &super::TurnContext,
     kind: Option<TurnKind>,
 ) -> Option<kubeclaw_store::turn::TurnLink> {
-    let id = turn_uuid(&ctx.turn_id.0)?;
-    let f = fence_or_skip(pool, id, "the durable turn link").await?;
+    let f = fence_of(deps, &ctx.turn_id.0)?;
     Some(kubeclaw_store::turn::TurnLink {
-        id,
+        id: f.turn,
         kind: kind?,
         started_via: ctx.started_via.as_deref().map(str::to_string),
         owner: f.owner,
@@ -184,35 +182,47 @@ pub fn running_row(
     }
 }
 
-/// The fence of `id`'s row as it stands, or an owner-less fence for a missing row (which then passes: [`kubeclaw_store::fence`]).
-/// A read error is returned, never turned into a nil-owner fence: that would be `Fenced` against any real row. The caller skips or
-/// propagates. R2 Task 5 replaces this placeholder with the fence the turn captured at registration.
-pub async fn placeholder_fence(pool: &PgPool, id: Uuid) -> Result<Fence, sqlx::Error> {
-    Ok(match store::get(pool, id).await? {
-        Some(row) => Fence::of(&row),
-        None => Fence::fresh(id, Uuid::nil()),
+/// The fence of the turn `turn_id` as this process runs it (HA-D2): its row id, this instance as owner and the execution the turn was
+/// registered (or announced by recovery) under. `None` for a turn id that is not a uuid, which has no row.
+pub fn fence_of(deps: &super::TurnDeps, turn_id: &str) -> Option<Fence> {
+    Some(Fence {
+        turn: turn_uuid(turn_id)?,
+        owner: deps.background.instance_id(),
+        execution: deps.live_turns.announced_epoch(turn_id),
     })
 }
 
-/// [`placeholder_fence`] for a best-effort write: a read error is logged (naming `what`) and the write is skipped (`None`).
-async fn fence_or_skip(pool: &PgPool, id: Uuid, what: &str) -> Option<Fence> {
-    match placeholder_fence(pool, id).await {
-        Ok(f) => Some(f),
-        Err(e) => {
-            tracing::warn!(error = %e, turn_id = %id, "reading the turn row's fence failed; skipping {what}");
-            None
-        }
+/// Owner admission of a turn-attributed write that is not a turn-row or transcript write (quota, audit, notice, enqueue, egress
+/// registration; class A of spec section 8 item 13): refused with [`Fenced`] when the turn was fenced or the lease clock is stale. A turn
+/// that has no registration (a test, a direct call) passes: nothing is known against it.
+pub fn admit(deps: &super::TurnDeps, ctx: &super::TurnContext) -> Result<(), Fenced> {
+    admit_id(deps, &ctx.turn_id.0)
+}
+
+/// [`admit`] by turn id.
+pub fn admit_id(deps: &super::TurnDeps, turn_id: &str) -> Result<(), Fenced> {
+    match deps
+        .live_turns
+        .admit(turn_id, Some(deps.live_turns.announced_epoch(turn_id)))
+    {
+        super::live::Admission::Fenced => Err(Fenced),
+        _ => Ok(()),
     }
 }
 
-/// Best-effort: ends the row of `turn_id` with `reason`. A turn id that is not a uuid has no row; a database error is logged only.
-pub async fn end_row(pool: &PgPool, turn_id: &str, reason: EndReason) {
+/// Best-effort: ends the row of `turn_id` with `reason` for an owner-only fallback (the turn left the live set, so its execution is no
+/// longer known in memory). A turn id that is not a uuid has no row; a database error is logged only. A row another instance holds is
+/// left to it.
+pub async fn end_row(deps: &super::TurnDeps, turn_id: &str, reason: EndReason) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    let Some(f) = fence_or_skip(pool, id, "ending the turn row").await else {
-        return;
-    };
-    if let Err(e) = store::end(pool, &f, reason).await {
-        tracing::warn!(error = %e, turn_id = %turn_id, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
+    match store::end_if_owned(&deps.pool, id, deps.background.instance_id(), reason).await {
+        Ok(_) => {}
+        Err(FenceError::Fenced) => {
+            tracing::info!(turn_id = %turn_id, reason = reason.as_str(), "the turn row is held elsewhere; not ending it")
+        }
+        Err(FenceError::Db(e)) => {
+            tracing::warn!(error = %e, turn_id = %turn_id, reason = reason.as_str(), "ending the turn row failed; recovery will settle it")
+        }
     }
 }
 
@@ -231,24 +241,34 @@ pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
 }
 
 /// Best-effort: `queued -> running` for the queued inbound path (T4).
-pub async fn mark_running(pool: &PgPool, _owner: Uuid, turn_id: &str) {
-    let Some(id) = turn_uuid(turn_id) else { return };
-    let Some(f) = fence_or_skip(pool, id, "marking the turn row running").await else {
+pub async fn mark_running(deps: &super::TurnDeps, turn_id: &str) {
+    let Some(f) = fence_of(deps, turn_id) else {
         return;
     };
-    if let Err(e) = store::mark_running(pool, &f, LEASE).await {
-        tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
+    match store::mark_running(&deps.pool, &f, LEASE).await {
+        Ok(_) => {}
+        Err(FenceError::Fenced) => {
+            tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running")
+        }
+        Err(FenceError::Db(e)) => {
+            tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed")
+        }
     }
 }
 
 /// Best-effort: records the conversation of a turn once known.
-pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) {
-    let Some(id) = turn_uuid(turn_id) else { return };
-    let Some(f) = fence_or_skip(pool, id, "recording the turn row's conversation").await else {
+pub async fn set_conversation(deps: &super::TurnDeps, turn_id: &str, conversation: Uuid) {
+    let Some(f) = fence_of(deps, turn_id) else {
         return;
     };
-    if let Err(e) = store::set_conversation_id(pool, &f, conversation).await {
-        tracing::warn!(error = %e, turn_id = %turn_id, "recording the turn row's conversation failed");
+    match store::set_conversation_id(&deps.pool, &f, conversation).await {
+        Ok(_) => {}
+        Err(FenceError::Fenced) => {
+            tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not recording its conversation")
+        }
+        Err(FenceError::Db(e)) => {
+            tracing::warn!(error = %e, turn_id = %turn_id, "recording the turn row's conversation failed")
+        }
     }
 }
 
@@ -261,41 +281,52 @@ pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) 
 /// cut by the drain keeps its row `running` and the next process resumes it.
 pub struct TurnRowGuard {
     pool: PgPool,
-    id: Option<Uuid>,
-    turn_id: String,
+    /// The turn's fence, captured at registration (`None`: no durable row, or the guard is disarmed).
+    fence: Option<Fence>,
     control: std::sync::Arc<super::control::TurnControl>,
 }
 
 impl TurnRowGuard {
+    /// `fence` is [`fence_of`] the turn, read after it registered (so it carries the registered execution); `None` for a turn id with
+    /// no row.
     pub fn new(
         pool: &PgPool,
-        turn_id: &str,
         control: &std::sync::Arc<super::control::TurnControl>,
+        fence: Option<Fence>,
     ) -> Self {
         Self {
             pool: pool.clone(),
-            id: turn_uuid(turn_id),
-            turn_id: turn_id.to_string(),
+            fence,
             control: control.clone(),
         }
     }
 
     /// Disarms the guard without writing: the row stays `running` (the shutdown flag's gate for a failing turn, spec 11 item 2).
     pub fn leave_running(&mut self) {
-        self.id = None;
+        self.fence = None;
     }
 
-    /// Ends the row with `reason` and disarms the drop guard.
-    pub async fn end(&mut self, reason: EndReason) {
-        if self.id.take().is_some() {
-            end_row(&self.pool, &self.turn_id, reason).await;
+    /// Ends the row with `reason` under the turn's strict fence and disarms the drop guard. `Err(Fenced)`: another owner or execution
+    /// holds the row, so nothing was written and the turn must write and send nothing more. A database error is logged only (recovery
+    /// settles the row).
+    pub async fn end(&mut self, reason: EndReason) -> Result<(), Fenced> {
+        let Some(f) = self.fence.take() else {
+            return Ok(());
+        };
+        match store::end(&self.pool, &f, reason).await {
+            Ok(_) => Ok(()),
+            Err(FenceError::Fenced) => Err(Fenced),
+            Err(FenceError::Db(e)) => {
+                tracing::warn!(error = %e, turn_id = %f.turn, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
+                Ok(())
+            }
         }
     }
 }
 
 impl Drop for TurnRowGuard {
     fn drop(&mut self) {
-        let Some(id) = self.id.take() else { return };
+        let Some(f) = self.fence.take() else { return };
         // Spec 11 item 1: during the drain a cut turn keeps its row `running` for the next process to resume.
         if self.control.is_shut_down() {
             return;
@@ -305,9 +336,10 @@ impl Drop for TurnRowGuard {
         };
         let pool = self.pool.clone();
         rt.spawn(async move {
-            let Some(f) = fence_or_skip(&pool, id, "ending the turn row after an abnormal exit").await else { return };
-            if let Err(e) = store::end(&pool, &f, EndReason::Failed).await {
-                tracing::warn!(error = %e, turn_id = %id, "ending the turn row after an abnormal exit failed; recovery will settle it");
+            match store::end(&pool, &f, EndReason::Failed).await {
+                Ok(_) => {}
+                Err(FenceError::Fenced) => tracing::info!(turn_id = %f.turn, "the turn row is held elsewhere; not ending it after an abnormal exit"),
+                Err(FenceError::Db(e)) => tracing::warn!(error = %e, turn_id = %f.turn, "ending the turn row after an abnormal exit failed; recovery will settle it"),
             }
         });
     }
@@ -408,63 +440,98 @@ pub fn spawn_lease_loop_with(
 ) -> tokio::task::JoinHandle<()> {
     use crate::supervise::{self, FailureEpisode, PassResult, Transition};
     supervise::spawn_loop("turn_lease", move |handle| async move {
-        let mut interval = tokio::time::interval(timing.every);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let stop = shutdown.wait();
-        tokio::pin!(stop);
         let mut episode = FailureEpisode::default();
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut stop => {
-                    handle.finish(); // the shutdown signal: a normal end
-                    return;
+        let renew_pool = pool.clone();
+        let judge_live = live.clone();
+        run_lease_loop(
+            timing,
+            &live,
+            shutdown.wait(),
+            move || {
+                let pool = renew_pool.clone();
+                async move { store::renew_leases(&pool, owner, LEASE).await }
+            },
+            move |before, renewed| {
+                let (pool, live) = (pool.clone(), judge_live.clone());
+                async move { fence_lost_turns(&pool, owner, &live, before, &renewed, timing.timeout).await }
+            },
+            |error| {
+                match episode.observe(error.is_some()) {
+                    Transition::Failed => {
+                        tracing::warn!(error = ?error, "renewing the turn row leases failed; retrying shortly")
+                    }
+                    Transition::Recovered => tracing::info!("renewing the turn row leases recovered"),
+                    Transition::Unchanged => {}
                 }
-                _ = interval.tick() => {}
-            }
-            // The turns registered before the statement are judged by it; a later registration is not.
-            let before = live.snapshot();
-            let started = tokio::time::Instant::now();
-            let result = match tokio::time::timeout(
-                timing.timeout,
-                store::renew_leases(&pool, owner, LEASE),
-            )
-            .await
-            {
-                Ok(r) => r.map_err(anyhow::Error::from),
-                Err(_) => Err(anyhow::anyhow!(
-                    "the renewal timed out after {:?}",
-                    timing.timeout
-                )),
-            };
-            if let Ok(renewed) = &result {
-                live.lease_clock().confirm(started);
-                fence_lost_turns(&pool, owner, &live, before, renewed).await;
-            }
-            match episode.observe(result.is_err()) {
-                Transition::Failed => {
-                    tracing::warn!(error = ?result.as_ref().err(), "renewing the turn row leases failed; retrying at the next tick")
-                }
-                Transition::Recovered => tracing::info!("renewing the turn row leases recovered"),
-                Transition::Unchanged => {}
-            }
-            handle.pass(if result.is_ok() {
-                PassResult::Ok
-            } else {
-                PassResult::Failed
-            });
-        }
+                handle.pass(if error.is_some() { PassResult::Failed } else { PassResult::Ok });
+            },
+        )
+        .await;
+        handle.finish(); // the shutdown signal: a normal end
     })
 }
 
+/// The renewal cadence without the database: `renew` is one renewal statement, `judge` runs after a healthy one on the turns that were
+/// live before it (see [`fence_lost_turns`]), `on_pass` sees each pass's error. The first pass runs at once; a healthy one is followed by
+/// the next [`lease::LeaseTiming::every`] after its START, a failed or timed-out one by [`lease::LeaseTiming::retry`] (HA-D2: one lost
+/// renewal must not leave the turns a whole interval closer to their self-stop). Ends when `stop` resolves, between passes.
+pub(crate) async fn run_lease_loop<R, RF, J, JF, P>(
+    timing: lease::LeaseTiming,
+    live: &super::live::LiveTurns,
+    stop: impl std::future::Future<Output = ()>,
+    mut renew: R,
+    mut judge: J,
+    mut on_pass: P,
+) where
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Result<Vec<(Uuid, i32)>, sqlx::Error>>,
+    J: FnMut(Vec<(String, i32)>, Vec<(Uuid, i32)>) -> JF,
+    JF: std::future::Future<Output = ()>,
+    P: FnMut(Option<&anyhow::Error>),
+{
+    tokio::pin!(stop);
+    let mut next = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stop => return,
+            () = tokio::time::sleep_until(next) => {}
+        }
+        // The turns registered before the statement are judged by it; a later registration is not.
+        let before = live.snapshot();
+        let started = tokio::time::Instant::now();
+        let result = match tokio::time::timeout(timing.timeout, renew()).await {
+            Ok(r) => r.map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow::anyhow!(
+                "the renewal timed out after {:?}",
+                timing.timeout
+            )),
+        };
+        match result {
+            Ok(renewed) => {
+                live.lease_clock().confirm(started);
+                judge(before, renewed).await;
+                on_pass(None);
+                next = started + timing.every;
+            }
+            Err(e) => {
+                on_pass(Some(&e));
+                next = tokio::time::Instant::now() + timing.retry();
+            }
+        }
+    }
+}
+
 /// Stops every live turn of `before` that `renewed` does not list and whose row is held elsewhere (`FenceState::Lost`). An absent row
-/// (a turn without a durable record) or a row still ours changes nothing.
+/// (a turn without a durable record) or a row still ours changes nothing. The state read is bounded by `timeout` like the renewal: a
+/// hung read judges nothing this tick.
 async fn fence_lost_turns(
     pool: &PgPool,
     owner: Uuid,
     live: &super::live::LiveTurns,
     before: Vec<(String, i32)>,
     renewed: &[(Uuid, i32)],
+    timeout: Duration,
 ) {
     use kubeclaw_store::fence::{self, FenceState};
     for (turn_id, execution) in before {
@@ -474,24 +541,23 @@ async fn fence_lost_turns(
         if renewed.contains(&(id, execution)) {
             continue;
         }
-        match fence::state(
-            pool,
-            &Fence {
-                turn: id,
-                owner,
-                execution,
-            },
-        )
-        .await
-        {
-            Ok(FenceState::Lost) => {
+        let f = Fence {
+            turn: id,
+            owner,
+            execution,
+        };
+        match tokio::time::timeout(timeout, fence::state(pool, &f)).await {
+            Ok(Ok(FenceState::Lost)) => {
                 if live.fence_turn(&turn_id) {
                     tracing::warn!(turn_id = %turn_id, "a turn is no longer owned by this process (recovered elsewhere): stopping it");
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, turn_id = %turn_id, "reading a turn row's fence state failed; the turn is not judged this tick")
+            }
+            Err(_) => {
+                tracing::warn!(turn_id = %turn_id, "reading a turn row's fence state timed out; the turn is not judged this tick")
             }
         }
     }
@@ -544,6 +610,56 @@ mod tests {
         let fired = Phase1Gate::new();
         fired.fire();
         assert!(wait_gate_or_fire(&fired, Duration::from_millis(20)).await);
+    }
+
+    /// HA-D2 ruling: a failed or timed-out renewal is retried after 5 s, not after the full interval, so one lost renewal does not
+    /// leave a turn's confirmation older than the 40 s self-stop allows.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_renewal_is_retried_after_five_seconds_and_does_not_stop_a_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = std::sync::Arc::new(super::super::live::LiveTurns::default());
+        let t0 = tokio::time::Instant::now();
+        let mut guard = live
+            .register("turn-1", kubeclaw_store::PrincipalId(Uuid::new_v4()), 0, 1)
+            .unwrap();
+        let stopped = tokio::spawn(async move { guard.stopped().await });
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let loop_live = live.clone();
+        let lp = tokio::spawn(async move {
+            run_lease_loop(
+                lease::LeaseTiming::default(),
+                &loop_live,
+                std::future::pending::<()>(),
+                move || {
+                    let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        if n == 2 {
+                            std::future::pending::<()>().await; // the second renewal hangs: it times out after 10 s
+                        }
+                        Ok(Vec::new())
+                    }
+                },
+                |_, _| async {},
+                |_| {},
+            )
+            .await
+        });
+        // Renewals start at 0 s, 20 s (hangs until 30 s) and, after the 5 s retry, 35 s.
+        tokio::time::sleep(Duration::from_secs(36)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            live.lease_clock().last_confirmed() - t0,
+            Duration::from_secs(35)
+        );
+        // The healthy cadence goes on, and the turn was never stopped.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(
+            !stopped.is_finished(),
+            "one lost renewal must not stop the turn"
+        );
+        lp.abort();
+        stopped.abort();
     }
 
     #[test]

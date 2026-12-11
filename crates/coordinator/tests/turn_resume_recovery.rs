@@ -304,10 +304,10 @@ async fn assert_interrupted_not_resumed(p: &Proc, id: Uuid) {
     // `resume_count` is unchanged by a row that is not taken over (a row seeded as exhausted keeps its 3).
     assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
     assert!(r.resume_count == 0 || r.resume_count == 3, "{r:?}");
-    assert_ne!(
+    assert_eq!(
         r.owner_instance,
         p.id(),
-        "a row that is not resumed keeps its dead owner: {r:?}"
+        "recovery takes a row over (a new execution) before it ends it, resumed or not: {r:?}"
     );
 }
 
@@ -1179,14 +1179,22 @@ async fn the_row_guard_drop_write_is_skipped_during_the_drain() {
         ids.push(id);
     }
     // Not draining: the abnormal drop ends the row `failed`.
-    drop(TurnRowGuard::new(&pool, &ids[0].to_string(), &control));
+    drop(TurnRowGuard::new(
+        &pool,
+        &control,
+        Some(kubeclaw_store::fence::Fence::of(&row(&pool, ids[0]).await)),
+    ));
     until_row(&pool, ids[0], "failed", |r| {
         r.end_reason == Some(EndReason::Failed)
     })
     .await;
     // Draining: the row stays `running`.
     control.shutdown();
-    drop(TurnRowGuard::new(&pool, &ids[1].to_string(), &control));
+    drop(TurnRowGuard::new(
+        &pool,
+        &control,
+        Some(kubeclaw_store::fence::Fence::of(&row(&pool, ids[1]).await)),
+    ));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(row(&pool, ids[1]).await.state, TurnState::Running);
 }
@@ -1513,7 +1521,8 @@ async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_secon
     assert!(ends[0].error.is_none());
     let done = until_ended(&pool, id).await;
     assert_eq!(done.end_reason, Some(EndReason::Completed), "{done:?}");
-    assert!(done.end_routed_at.is_some());
+    // The row ends before the End is enqueued (HA R2 W32 ordering), so `end_routed_at` follows the End a moment later.
+    until_row(&pool, id, "end_routed", |r| r.end_routed_at.is_some()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rx.try_recv().is_err(), "the End is sent exactly once");
 }
@@ -1590,7 +1599,7 @@ async fn settle_scheduled_pending_clears_on_delivery_or_for_a_non_acks_instance_
             .await
             .unwrap();
         let label = format!("{outcome:?}");
-        settle_scheduled_pending(&p.deps, &p.sink, &turn, &channel, outcome).await;
+        settle_scheduled_pending(&p.deps, &p.sink, &turn, &channel, outcome, None).await;
         let pending: bool =
             sqlx::query_scalar("SELECT pending_delivery FROM schedule WHERE id = $1")
                 .bind(schedule.0)

@@ -41,6 +41,11 @@ async fn register(
         task_id,
         agent_run_id: ctx.agent_run(),
     };
+    // W30: owner admission before the registration (and so before the Job it names): a fenced turn registers nothing.
+    if super::durable::admit(deps, ctx).is_err() {
+        tracing::info!(turn_id = %ctx.turn_id.0, tool, job = %job_id, "egress workload not registered: the turn is fenced");
+        return;
+    }
     if let Err(e) = register_workload(&deps.pool, &w).await {
         crate::gateway::metrics::registration_failed();
         tracing::warn!(error = ?e, tool, job = %job_id, "registering the egress workload failed; denied egress of this call will not be attributed");

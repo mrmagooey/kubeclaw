@@ -134,6 +134,7 @@ async fn run(
     // `refuse` for the insert, so it must precede `create_task`: a token is therefore spent even when a
     // simultaneous identical retry wins the insert race or the insert errors (a retry that is already
     // visible was answered at step 2 for free). Accepted: there is no refund API, and the loss is one token.
+    crate::turn::durable::admit(deps, ctx)?; // W26: owner admission before the consume
     let refuse = match quota::check_and_consume(
         &deps.pool,
         &ctx.principal,
@@ -150,7 +151,8 @@ async fn run(
         }
     };
     // (4) The pinned context, never the capability's `_meta`.
-    let outcome = task::create_task(
+    let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
+    let outcome = task::create_task_for_turn(
         &deps.pool,
         &NewTask {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
@@ -169,6 +171,7 @@ async fn run(
             refuse,
             origin_tool: Some(origin_tool),
         },
+        fence.as_ref(),
     )
     .await?;
     Ok(match outcome {
