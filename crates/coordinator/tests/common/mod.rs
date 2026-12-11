@@ -25,6 +25,7 @@ pub mod admin_http;
 pub mod approvals_world;
 pub mod binary;
 pub mod delegated_http;
+pub mod llm_stub;
 pub mod runs_world;
 pub mod upstream_stub;
 
