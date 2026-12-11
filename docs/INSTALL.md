@@ -3473,10 +3473,17 @@ process resumes every row the dead one owned, with no lease to wait out.
 - **Every restart that stops a running turn consumes one resume.** A deploy or rollout that lands while a turn is running is a restart like any other:
   with the default of 3, the fourth stop ends the turn. Restarting the coordinator repeatedly during a long-running turn can exhaust its resumes.
 - **What gates the rest of startup.** Recovery of running rows happens before the coordinator serves, in two phases. The first (database only) decides
-  every foreign `turn` row and reserves the conversation slots of the resumed ones; the scheduler and the task loops (which deliver task results, run
+  the `turn` rows of dead owners and reserves the conversation slots of the resumed ones; the scheduler and the task loops (which deliver task results, run
   background-run passes and reap Jobs) do not start until it ends, capped at 30 s, so a new firing or delivery cannot take a slot from a row being resumed.
   The resumed turns then run in the background. Watch `kubeclaw_turn_resumes_total{kind,outcome}` ("Metrics") and the log line `turn resumed after a
   coordinator restart` (turn id, kind, resume count).
+- **Which rows recovery claims.** A row is claimed when its owner is dead: the owner's instance lock is free, its heartbeat is older than 15 s or it
+  stopped cleanly, it has no instance row, or the row's lease has lapsed. A row whose owner is another process that is alive and holds its lock is left
+  alone until its lease lapses, and so are the owner's queued rows and pending approvals. Three things differ from earlier releases. (1) Every pass
+  resumes a dead owner's `running` turn, the 30 s `turn_recovery` loop as well as startup, under the original turn id and within the same bounds; before,
+  only startup resumed and the loop ended such a row `interrupted`. (2) A pending approval is cancelled with its recovered turn (resumed or ended)
+  and with a dead owner's other turns, no longer all at once at startup. (3) A pending approval that belongs to no durable turn or agent run is
+  cancelled once it is 30 s past its expiry, not at startup. A row is claimed by one process only; another process's turn is not touched while it lives.
 - **Still a single replica, now enforced.** Turn resume does not make a second coordinator replica safe: the slots, the live-turn registry, approvals and the
   scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
   the missed occurrences collapsed. The singleton lock above keeps a second process from starting beside the first; a frozen owner now waits behind the lock
@@ -4394,13 +4401,12 @@ kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admi
   queued one ends `turn_error` (its dedupe key is released, so the adapter's replay runs it); a RUNNING turn, including a
   detached scheduled one, is cut when the process exits, but its row is left `running` (its lease released) so the next process can
   resume it. During the short gRPC grace period (5 s) an incoming message is already refused with `turn_error`. The next process
-  settles EVERY unfinished `turn` row owned by another instance BEFORE its gRPC listener serves, whether or not its lease has lapsed
-  (a single coordinator replica means any other owner is dead; after a crash there is no 60 s lease to wait out), and the 30 s
-  `turn_recovery` loop settles rows whose lease lapsed later. The scheduler and the task loops start only after that first phase
+  settles every unfinished `turn` row of a dead owner BEFORE its gRPC listener serves, whether or not its lease has lapsed
+  (an owner whose lock is free is dead; after a crash there is no 60 s lease to wait out), and the 30 s
+  `turn_recovery` loop settles the rows of owners that died later and rows whose lease lapsed. The scheduler and the task loops start only after that first phase
   (capped at 30 s). The first pass claims the rows in transactions: a claim that fails (a database still warming up after a restart) is retried
   up to 3 times, after 1 s, 2 s and 4 s, before the pass gives up, and a failed read of a row's facts leaves that row as it is for the retry. A row
-  that still cannot be settled (a database error on that row alone) is logged by id and the 30 s loop settles it, which ENDS it `interrupted` (that loop
-  never resumes), without holding up the others:
+  that still cannot be settled (a database error on that row alone) is logged by id and the 30 s loop settles it, which resumes or ends it as any pass does, without holding up the others:
   - **A queued message survives a crash, and normally a restart.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
     900 s) is run again under its ORIGINAL turn id, through the same credential, re-link and group checks as a message
     leaving the queue (a rotated credential still ends it `session_revoked`). An older row ends `expired` with a
@@ -4410,7 +4416,7 @@ kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admi
     old, an unreadable row) it ends `turn_error` as before and the adapter's replay runs it. A successor that starts more than about 120 s after
     SIGTERM (a slow image pull, a long lock wait) finds the row past the maximum and ends it `expired` with the coded End, and the user resends:
     "normally survives a rollout", never "always". Non-inbound queued waiters (scheduled turns, follow-ups) are unchanged: their owners recover them.
-  - **A turn that was running is continued.** Only at startup. A `running` row of any kind (inbound, scheduled, task follow-up,
+  - **A turn that was running is continued.** At startup and on every later recovery pass. A `running` row of any kind (inbound, scheduled, task follow-up,
     task-group follow-up) whose input was committed is taken over (`resume_count` plus one) and its model loop continues from the
     stored transcript under the SAME turn id: the Start is sent again, the dangling tool calls are closed with the "may or may not have
     completed" text (or the approval text) of "High availability and restarts", and the loop makes its next model call; if the reply
@@ -4427,7 +4433,7 @@ kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admi
     completed; send it again if needed"). An `acks` instance has the End stored and resent when an adapter attaches. Any
     other instance has it buffered in memory and sent when an adapter next attaches; a SECOND restart before that loses the
     End (best-effort delivery, as for every non-acks End). A turn with no conversation row yet drops the End when no session
-    is live. The periodic 30 s pass never resumes: a `running` row it finds lapsed ends `interrupted`.
+    is live. The periodic 30 s pass resumes a dead owner's `running` row too, within the same bounds.
   - **The drain-window End.** A turn that completes while a non-`acks` coordinator is draining has its End only buffered in memory, which
     the exit would lose. In that case (the instance is not `acks`, the End was only buffered, `KUBECLAW_TURN_MAX_RESUMES` allows a resume and its count is
     not used up, and the row is within `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` minus 120 s) the row is left `running` with its reply stored, and the
@@ -4453,7 +4459,7 @@ kubeclaw-admin turn cancel <turn-id>      # the `id` field of `list` (POST /admi
     `turn_lease` and `turn_recovery`. Ended rows are deleted after `KUBECLAW_RETENTION_TURN_DAYS`.
   - **Still ONE coordinator replica, now enforced.** Durable turns make the queue survive a restart; they do not make a second replica
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
-    are per process, and recovery assumes that a foreign row belongs to a dead process (risk 169). The singleton lock ("High availability and restarts")
+    are per process, and recovery claims only the rows of dead owners, never those of another process that is alive (risk 169). The singleton lock ("High availability and restarts")
     makes that assumption true by keeping a second process from starting; it is taken before migrations and before any startup recovery. Turn resume does not change this.
 - Existing installs need no change: adapters that never send `control` behave as before.
 
