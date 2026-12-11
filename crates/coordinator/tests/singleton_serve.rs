@@ -121,11 +121,15 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     .expect("listeners bound")
     .unwrap();
 
-    // `serve` marked the replica ready before the gRPC listener was bound.
-    assert!(
-        instance_row(&pool, replica_id).await.0.is_some(),
-        "ready_since is set while serving"
-    );
+    // `serve` binds gRPC first and then marks the replica ready: wait for that, never assert it at the instant the binds land.
+    let ready_deadline = tokio::time::Instant::now() + WAIT;
+    while instance_row(&pool, replica_id).await.0.is_none() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "ready_since is set while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(instance_lock_held(&url, replica_id).await);
     // While serving: held, watched by its loop, visible in the metrics, and another coordinator on this database waits.
     assert!(held());

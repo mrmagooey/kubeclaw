@@ -168,10 +168,10 @@ async fn the_heartbeat_loop_refreshes_last_seen_on_its_own_tick() {
     }
     assert!(ok, "last_seen_at did not advance");
     trigger.fire();
+    r.stop(&pool).await;
     for h in handles {
         h.await.unwrap();
     }
-    r.stop(&pool).await;
 }
 
 #[tokio::test]
@@ -313,11 +313,11 @@ async fn two_replicas_elect_exactly_one_leader() {
     let winner = if ga.is_leader() { &ga } else { &gb };
     assert!(winner.verify().await);
     trigger.fire();
+    a.stop(&pool).await;
+    b.stop(&pool).await;
     for h in handles {
         h.await.unwrap();
     }
-    a.stop(&pool).await;
-    b.stop(&pool).await;
 }
 
 #[tokio::test]
@@ -358,11 +358,11 @@ async fn leadership_moves_when_the_leader_connection_is_killed() {
     );
     assert!(!winner.is_leader());
     trigger.fire();
+    a.stop(&pool).await;
+    b.stop(&pool).await;
     for h in handles {
         h.await.unwrap();
     }
-    a.stop(&pool).await;
-    b.stop(&pool).await;
 }
 
 #[tokio::test]
@@ -386,10 +386,10 @@ async fn verify_is_false_after_the_leader_session_is_lost() {
     assert!(!g.verify().await);
     assert!(!g.is_leader());
     trigger.fire();
+    a.stop(&pool).await;
     for h in handles {
         h.await.unwrap();
     }
-    a.stop(&pool).await;
 }
 
 #[tokio::test]
@@ -432,8 +432,59 @@ async fn the_leader_try_loop_is_supervised_and_reports_passes() {
     );
     assert!(out.contains("kubeclaw_loop_passes_total{loop=\"leader_try\",result=\"ok\"}"));
     trigger.fire();
+    a.stop(&pool).await;
     for h in handles {
         h.await.unwrap();
     }
-    a.stop(&pool).await;
+}
+
+#[tokio::test]
+async fn the_heartbeat_and_instance_ping_outlive_the_shutdown_signal_and_end_at_stop() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    let r = replica(&pool, &url, CoordinatorMode::Single).await;
+    let (trigger, shutdown) = Shutdown::channel();
+    let (loss, _rx) = recorder();
+    let handles = r.spawn_loops_with(pool.clone(), shutdown, loss, fast());
+    trigger.fire();
+    // The process is draining: the row must keep beating.
+    sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() - interval '10 seconds' WHERE id = $1")
+        .bind(r.id())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut ok = false;
+    for _ in 0..80 {
+        let age: f64 = sqlx::query_scalar("SELECT extract(epoch FROM now() - last_seen_at)::float8 FROM coordinator_instance WHERE id = $1")
+            .bind(r.id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if age < 2.0 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ok,
+        "last_seen_at stopped advancing after the shutdown signal"
+    );
+    assert!(
+        handles.iter().all(|h| !h.is_finished()),
+        "the replica loops ended on the process shutdown signal"
+    );
+    r.stop(&pool).await;
+    for h in handles {
+        tokio::time::timeout(Duration::from_secs(5), h)
+            .await
+            .expect("loop ends at stop")
+            .unwrap();
+    }
+    let mut out = String::new();
+    kubeclaw_coordinator::supervise::render(&mut out);
+    assert!(
+        !out.contains("kubeclaw_loop_running{loop=\"instance_heartbeat\"} 1"),
+        "{out}"
+    );
 }

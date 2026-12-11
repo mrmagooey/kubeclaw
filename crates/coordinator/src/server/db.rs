@@ -75,7 +75,16 @@ async fn lock_stage(
     if config.mode == CoordinatorMode::Active {
         session = session.open_leader(&config.database_url).await?;
     }
-    if !session.pooler_ok().await? {
+    let pooler = match session.pooler_ok().await {
+        Ok(ok) => ok,
+        // Single mode only warns on a failed check, so an erroring check (statement timeout, connection error) warns too.
+        Err(e) if config.mode == CoordinatorMode::Single => {
+            tracing::warn!(error = %format!("{e:#}"), "the pooler self-check could not run; continuing in single mode");
+            true
+        }
+        Err(e) => return Err(e),
+    };
+    if !pooler {
         let refusal = singleton::pooler_refusal(&url_host(&config.database_url));
         match config.mode {
             CoordinatorMode::Active => {
@@ -127,7 +136,13 @@ async fn database_stage(
         instance,
     } = locks;
     let replica = match instance {
-        Some(held) => Some(Replica::register(&pool, held, config, config.mode).await?),
+        Some(held) => {
+            let r = Replica::register(&pool, held, config, config.mode).await?;
+            // Right after the row: a slow start (catalog and keyring loads, wiring, binds) must not leave the row older than 15 s or
+            // the instance session unpinged. HA-D4 step 6 concerns claiming and work, not these loops. They end in `Replica::stop`.
+            r.spawn_identity_loops(pool.clone(), crate::singleton::process_loss_action());
+            Some(r)
+        }
         None => None,
     };
     readiness.set_phase("starting");

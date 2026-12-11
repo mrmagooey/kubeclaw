@@ -1,7 +1,7 @@
 //! Process-level replica tests (HA R1): the REAL `kubeclaw-coordinator` binary against a real Postgres, one fresh database per test.
 //! Single mode, and active mode behind the hidden gate (`KUBECLAW_COORDINATOR_MODE=active` plus `KUBECLAW_UNSTABLE_ALLOW_ACTIVE=1`).
-//! Nothing sleeps on timing: every wait polls the metrics, the routes or the table. Run with `--test-threads=1` (each test spawns up to
-//! two processes). The existing `startup_modes.rs` refusal tests are the pin for the other exit codes.
+//! Nothing sleeps on timing: every wait polls the metrics, the routes or the table. The file is self-serialised (`SERIAL`: each test spawns up to
+//! two processes), so default test threads are fine. The existing `startup_modes.rs` refusal tests are the pin for the other exit codes.
 
 mod common;
 
@@ -16,6 +16,8 @@ use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 const START: Duration = Duration::from_secs(60);
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn until<T, F, Fut>(timeout: Duration, what: &str, mut f: F) -> T
 where
@@ -85,6 +87,7 @@ async fn holders(conn: &mut PgConnection, key: i64) -> i64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn single_mode_registers_a_row_holds_both_locks_and_reports_ready() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut c = Coordinator::launch(&url, &[]);
     c.wait_ready(START);
@@ -114,6 +117,7 @@ async fn single_mode_registers_a_row_holds_both_locks_and_reports_ready() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_active_processes_register_distinct_rows_and_elect_one_leader() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut a = Coordinator::launch_active(&url);
     let mut b = Coordinator::launch_active(&url);
@@ -157,6 +161,7 @@ async fn two_active_processes_register_distinct_rows_and_elect_one_leader() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn terminating_an_active_replicas_instance_session_exits_it_70_and_frees_its_lock() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut a = Coordinator::launch_active(&url);
     a.wait_ready(START);
@@ -201,6 +206,7 @@ async fn terminating_an_active_replicas_instance_session_exits_it_70_and_frees_i
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sigterm_stops_cleanly_sets_stopped_at_and_frees_the_instance_lock() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut c = Coordinator::launch(&url, &[]);
     c.wait_ready(START);
@@ -226,6 +232,7 @@ async fn sigterm_stops_cleanly_sets_stopped_at_and_frees_the_instance_lock() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_after_the_row_exists_leaves_a_row_peers_see_as_dead() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut c = Coordinator::launch_active(&url);
     let pool = pool_of(&url).await;
@@ -257,6 +264,7 @@ async fn a_crash_after_the_row_exists_leaves_a_row_peers_see_as_dead() {
 #[tokio::test(flavor = "multi_thread")]
 async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and_names_both_variables(
 ) {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
     let mut c = Coordinator::launch(&url, &[("KUBECLAW_COORDINATOR_MODE", "active")]);
     let st = c.wait_exit(Duration::from_secs(30));
@@ -278,6 +286,7 @@ async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_mode_value_is_refused() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
     for bad in ["Active", "ha", "true"] {
         let mut c = Coordinator::launch(
@@ -398,6 +407,7 @@ async fn snapshot(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_active_starter_leaves_a_live_peers_running_turn_and_pending_approval_alone() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = pool_of(&url).await;
     let mut a = Coordinator::launch_active(&url);
@@ -427,6 +437,7 @@ async fn an_active_starter_leaves_a_live_peers_running_turn_and_pending_approval
 
 #[tokio::test(flavor = "multi_thread")]
 async fn healthz_is_200_and_readyz_is_503_while_migrations_are_blocked() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let mut holder = PgConnection::connect(&url).await.unwrap();
     sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
@@ -452,6 +463,7 @@ async fn healthz_is_200_and_readyz_is_503_while_migrations_are_blocked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_with_an_unknown_newer_migration_exits_non_zero_and_never_serves() {
+    let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = pool_of(&url).await;
     sqlx::query(

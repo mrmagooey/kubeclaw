@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_broker::shutdown::{Shutdown, Trigger};
 use kubeclaw_store::coordinator_instance as store;
 use kubeclaw_store::singleton::{instance_lock_name, LOCK_NAME};
 use sqlx::PgPool;
@@ -52,6 +52,12 @@ impl std::error::Error for StartupRefused {}
 pub static FORCE_POOLER_CHECK_FAILURE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Test hook: makes [`InstanceSession::pooler_ok`] return an error (a statement timeout, a connection error). Same discipline as
+/// [`FORCE_POOLER_CHECK_FAILURE`]: tests that set it take a lock and clear it.
+#[doc(hidden)]
+pub static FORCE_POOLER_CHECK_ERROR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The instance session before its lock is taken.
 pub struct InstanceSession {
     id: Uuid,
@@ -86,6 +92,9 @@ impl InstanceSession {
 
     /// HA-D4 step 2: whether the session is session-mode (no transaction pooler in front of it).
     pub async fn pooler_ok(&self) -> anyhow::Result<bool> {
+        if FORCE_POOLER_CHECK_ERROR.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("forced pooler self-check error (test hook)");
+        }
         if FORCE_POOLER_CHECK_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(false);
         }
@@ -145,6 +154,10 @@ pub struct Replica {
     instance: SingletonLock,
     gate: LeaderGate,
     leader_poll: Duration,
+    /// Ends the heartbeat and the instance-lock ping. Fired by [`stop`](Self::stop), NOT by the process shutdown signal: a draining
+    /// replica is alive, so its row and its lock session keep beating until the row is marked stopped.
+    loops_stop: Trigger,
+    loops_stopped: Shutdown,
 }
 
 impl Replica {
@@ -199,7 +212,10 @@ impl Replica {
                 return Err(e);
             }
         };
+        let (loops_stop, loops_stopped) = Shutdown::channel();
         Ok(Replica {
+            loops_stop,
+            loops_stopped,
             id,
             mode,
             instance,
@@ -231,8 +247,8 @@ impl Replica {
         self.spawn_loops_with(pool, shutdown, on_loss, ReplicaTiming::default())
     }
 
-    /// Spawns `instance_lock` and `instance_heartbeat`, and in active mode `leader_lock` (the leader session's ping) and the leader
-    /// try task. A lost leader session demotes the gate before `on_loss` runs.
+    /// Both groups: [`spawn_identity_loops_with`](Self::spawn_identity_loops_with) and
+    /// [`spawn_leader_loops_with`](Self::spawn_leader_loops_with).
     pub fn spawn_loops_with(
         &self,
         pool: PgPool,
@@ -240,15 +256,58 @@ impl Replica {
         on_loss: LockLossAction,
         timing: ReplicaTiming,
     ) -> Vec<JoinHandle<()>> {
+        let mut handles = self.spawn_identity_loops_with(pool, on_loss.clone(), timing);
+        handles.extend(self.spawn_leader_loops_with(shutdown, on_loss, timing));
+        handles
+    }
+
+    /// [`spawn_identity_loops_with`](Self::spawn_identity_loops_with) at the production timings.
+    pub fn spawn_identity_loops(
+        &self,
+        pool: PgPool,
+        on_loss: LockLossAction,
+    ) -> Vec<JoinHandle<()>> {
+        self.spawn_identity_loops_with(pool, on_loss, ReplicaTiming::default())
+    }
+
+    /// Spawns `instance_lock` (the instance session's ping) and `instance_heartbeat`. They end only when [`stop`](Self::stop) fires
+    /// (or the replica is dropped), never on the process shutdown signal: a draining replica is alive.
+    pub fn spawn_identity_loops_with(
+        &self,
+        pool: PgPool,
+        on_loss: LockLossAction,
+        timing: ReplicaTiming,
+    ) -> Vec<JoinHandle<()>> {
         let mut handles =
             vec![self
                 .instance
-                .spawn_loop(shutdown.clone(), on_loss.clone(), timing.lock_ping)];
-        let (id, every, sd) = (self.id, timing.heartbeat_every, shutdown.clone());
+                .spawn_loop(self.loops_stopped.clone(), on_loss, timing.lock_ping)];
+        let (id, every, sd) = (self.id, timing.heartbeat_every, self.loops_stopped.clone());
         handles.push(crate::supervise::spawn_loop(
             "instance_heartbeat",
             move |h| heartbeat_loop(h, pool, id, every, sd),
         ));
+        handles
+    }
+
+    /// [`spawn_leader_loops_with`](Self::spawn_leader_loops_with) at the production timings.
+    pub fn spawn_leader_loops(
+        &self,
+        shutdown: Shutdown,
+        on_loss: LockLossAction,
+    ) -> Vec<JoinHandle<()>> {
+        self.spawn_leader_loops_with(shutdown, on_loss, ReplicaTiming::default())
+    }
+
+    /// In active mode, `leader_lock` (the leader session's ping) and the leader try task; none in single mode. A lost leader session
+    /// demotes the gate before `on_loss` runs. They end on `shutdown`.
+    pub fn spawn_leader_loops_with(
+        &self,
+        shutdown: Shutdown,
+        on_loss: LockLossAction,
+        timing: ReplicaTiming,
+    ) -> Vec<JoinHandle<()>> {
+        let mut handles = Vec::new();
         if let Some(session) = self.gate.session() {
             let gate = self.gate.clone();
             let loss: LockLossAction = std::sync::Arc::new(move || {
@@ -274,6 +333,8 @@ impl Replica {
 
     /// Clear ready, mark stopped (each bounded, failures logged), release the leader session, and the instance lock LAST.
     pub async fn stop(self, pool: &PgPool) {
+        // The heartbeat and the instance ping end here, just before the row is marked stopped (a `finish`, not a failure).
+        self.loops_stop.fire();
         self.gate.demote();
         for (what, r) in [
             (
@@ -337,7 +398,7 @@ async fn prune(pool: &PgPool) {
 }
 
 /// Heartbeats every `every`; a failure (or a false return) logs once per episode and never ends the loop. Every
-/// [`PRUNE_EVERY_TICKS`]th tick also prunes. Ends on shutdown.
+/// [`PRUNE_EVERY_TICKS`]th tick also prunes. Ends when `shutdown` (the replica's own stop signal, not the process one) fires.
 async fn heartbeat_loop(
     h: crate::supervise::LoopHandle,
     pool: PgPool,

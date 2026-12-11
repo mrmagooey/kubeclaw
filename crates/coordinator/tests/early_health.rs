@@ -12,7 +12,8 @@ use chrono::Utc;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_coordinator::config::CoordinatorMode;
 use kubeclaw_coordinator::replica::{
-    open_instance_session, Replica, StartupRefused, FORCE_POOLER_CHECK_FAILURE,
+    open_instance_session, Replica, StartupRefused, FORCE_POOLER_CHECK_ERROR,
+    FORCE_POOLER_CHECK_FAILURE,
 };
 use kubeclaw_coordinator::server::{open_database, Database, Opened};
 use kubeclaw_coordinator::singleton::{held, lock_key};
@@ -258,6 +259,44 @@ impl Drop for ForcedPoolerFailure {
     fn drop(&mut self) {
         FORCE_POOLER_CHECK_FAILURE.store(false, Ordering::SeqCst);
     }
+}
+
+struct ForcedPoolerError;
+
+impl ForcedPoolerError {
+    fn set() -> Self {
+        FORCE_POOLER_CHECK_ERROR.store(true, Ordering::SeqCst);
+        ForcedPoolerError
+    }
+}
+
+impl Drop for ForcedPoolerError {
+    fn drop(&mut self) {
+        FORCE_POOLER_CHECK_ERROR.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn an_erroring_pooler_check_warns_in_single_mode_and_refuses_in_active_mode() {
+    let _s = serial().await;
+    let _forced = ForcedPoolerError::set();
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let err = match open_database(
+        &config(&url, CoordinatorMode::Active),
+        Shutdown::channel().1,
+    )
+    .await
+    {
+        Ok(_) => panic!("active mode must refuse"),
+        Err(e) => e,
+    };
+    assert!(format!("{err:#}").contains("forced pooler"), "{err:#}");
+    let (_t, s) = Shutdown::channel();
+    let db = opened(&config(&url, CoordinatorMode::Single), s)
+        .await
+        .expect("single mode only warns when the check errors");
+    db.replica.unwrap().stop(&db.pool).await;
+    db.singleton.unwrap().release().await;
 }
 
 #[tokio::test]
