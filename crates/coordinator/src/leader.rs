@@ -71,6 +71,11 @@ impl LeaderGate {
     }
 
     /// The promotion generation: incremented on every promote, never on a demote.
+    ///
+    /// `subscribe()` marks the current value as already seen, so a promotion that happened before this call is not reported by
+    /// `changed()`; the receiver starts at that generation with `has_changed()` false. A consumer must therefore check
+    /// [`is_leader`](Self::is_leader) first and start its leader work when it is already leader, and only then wait on `changed()` for
+    /// the next promotion. `LeaderGate::always()` is leader from the start and never promotes, so its receiver never changes.
     pub fn promotions(&self) -> tokio::sync::watch::Receiver<u64> {
         self.state.promotions.subscribe()
     }
@@ -210,6 +215,25 @@ mod tests {
         assert!(out.contains(
             "kubeclaw_loop_passes_total{loop=\"leader_gate_unit_test\",result=\"ok\"} 1"
         ));
+    }
+
+    #[test]
+    fn a_late_promotions_subscriber_sees_the_current_generation_as_already_seen() {
+        let gate = LeaderGate::follower();
+        gate.promote();
+        let rx = gate.promotions();
+        assert_eq!(*rx.borrow(), 1);
+        assert!(
+            !rx.has_changed().unwrap(),
+            "subscribe() marks gen 1 as seen"
+        );
+        assert!(
+            gate.is_leader(),
+            "so a consumer learns of it from is_leader()"
+        );
+        gate.promote();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow(), 2);
     }
 
     #[tokio::test]

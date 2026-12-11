@@ -394,6 +394,22 @@ pub async fn admit_inbound_turn(
     }
 }
 
+/// True when a `running` row of any kind and any owner exists for the conversation: the cross-replica half of the one-turn-per-conversation
+/// rule that the in-memory slot enforces within a process (HA-D7).
+pub async fn running_in_conversation(
+    exec: impl PgExecutor<'_>,
+    channel_instance: &str,
+    conversation_ref: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 AND state = 'running')",
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_one(exec)
+    .await
+}
+
 /// Inserts a row already `running` (`started_at = now()`): scheduled and follow-up turns, which hold their slot before they start
 /// (T10, T11). Runs in the caller's transaction when `conn` is in one (T10 merges it with the schedule advance).
 pub async fn insert_running(conn: &mut PgConnection, row: &NewTurn) -> Result<(), sqlx::Error> {

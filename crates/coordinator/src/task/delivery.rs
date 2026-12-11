@@ -658,6 +658,17 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         }
     }
     // 5. Try-acquire the conversation (G5a): a running turn or a queue defers; this NEVER waits.
+    //    Active mode first reads the durable row (HA-D7): a running row on another replica defers. A read error defers too (the peek rule).
+    if deps.background.singletons().is_active() {
+        match kubeclaw_store::turn::running_in_conversation(&deps.pool, &row.channel_instance, &row.conversation_ref).await {
+            Ok(false) => {}
+            Ok(true) => return defer(deps, &row).await,
+            Err(e) => {
+                tracing::warn!(task = %row.id.0, error = ?e, "the running-turn check failed; deferring");
+                return defer(deps, &row).await;
+            }
+        }
+    }
     let turn_id = TurnId(uuid::Uuid::new_v4().to_string());
     let Some(slot) = deps.turn_control.try_start(
         SlotKey::new(&row.channel_instance, &row.conversation_ref),
@@ -923,6 +934,17 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         }
     }
     // 6. Try-acquire the conversation (G5a): a running turn or a queue defers; this NEVER waits.
+    //    Active mode first reads the durable row (HA-D7), as for a single task.
+    if deps.background.singletons().is_active() {
+        match kubeclaw_store::turn::running_in_conversation(&deps.pool, &group.channel_instance_id, &group.conversation_ref).await {
+            Ok(false) => {}
+            Ok(true) => return defer_group_attempt(deps, &group).await,
+            Err(e) => {
+                tracing::warn!(group = %group.id, error = ?e, "the running-turn check failed; deferring the group");
+                return defer_group_attempt(deps, &group).await;
+            }
+        }
+    }
     let turn_id = TurnId(uuid::Uuid::new_v4().to_string());
     let Some(slot) = deps.turn_control.try_start(
         SlotKey::new(&group.channel_instance_id, &group.conversation_ref),

@@ -16,6 +16,7 @@ pub enum Trigger {
     OneShot(DateTime<Utc>),
 }
 
+#[derive(Debug)]
 pub struct ScheduleRow {
     pub id: ScheduleId,
     pub principal: PrincipalId,
@@ -298,18 +299,80 @@ pub async fn mark_schedule_failed(
     id: ScheduleId,
     reason: &str,
 ) -> anyhow::Result<ScheduleWrite> {
+    let mut conn = pool.acquire().await?;
+    mark_schedule_failed_tx(&mut conn, id, reason).await
+}
+
+/// [`mark_schedule_failed`] on the caller's connection: while a claim's `FOR UPDATE` lock on the row is held, a write on any other
+/// connection would wait for it forever (HA-D7), so the deny paths of a claimed fire write here.
+pub async fn mark_schedule_failed_tx(
+    conn: &mut sqlx::PgConnection,
+    id: ScheduleId,
+    reason: &str,
+) -> anyhow::Result<ScheduleWrite> {
     let done = sqlx::query(
         "UPDATE schedule SET failed_reason = $2, pending_delivery = false \
          WHERE id = $1 AND cancelled_at IS NULL",
     )
     .bind(id.0)
     .bind(reason)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     if done.rows_affected() == 1 {
         return Ok(ScheduleWrite::Applied);
     }
-    classify_unwritten(pool, id).await
+    classify_unwritten(&mut *conn, id).await
+}
+
+/// What [`claim_due`] found.
+#[derive(Debug)]
+pub enum DueClaim {
+    /// The row is locked by the caller's transaction, still at the snapshot's `next_fire_at` and not failed. Its columns are current.
+    Claimed(ScheduleRow),
+    /// The row is locked and cancelled: nothing may be written for it.
+    Cancelled,
+    /// Another transaction holds the row, it advanced past the snapshot, it failed, or it is gone: leave it to whoever did.
+    Elsewhere,
+}
+
+/// Locks one due schedule for firing (HA-D7): `FOR UPDATE SKIP LOCKED` on the row at the snapshot's `next_fire_at`, so exactly one
+/// replica fires an occurrence. The lock lasts until the caller's transaction ends; every write for this fire must use that
+/// transaction's connection.
+pub async fn claim_due(
+    conn: &mut sqlx::PgConnection,
+    id: ScheduleId,
+    seen_next_fire_at: DateTime<Utc>,
+) -> anyhow::Result<DueClaim> {
+    use sqlx::Row;
+    let Some(r) = sqlx::query(
+        "SELECT id, principal, channel_instance_id, conversation_ref, payload, trigger_kind, cron_expr, run_at, next_fire_at, \
+                pending_delivery, failed_reason, cancelled_at IS NOT NULL AS cancelled \
+         FROM schedule WHERE id = $1 AND next_fire_at = $2 AND failed_reason IS NULL FOR UPDATE SKIP LOCKED",
+    )
+    .bind(id.0)
+    .bind(seen_next_fire_at)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(DueClaim::Elsewhere);
+    };
+    if r.try_get::<bool, _>("cancelled")? {
+        return Ok(DueClaim::Cancelled);
+    }
+    let raw = ScheduleRowRaw {
+        id: r.try_get("id")?,
+        principal: r.try_get("principal")?,
+        channel_instance_id: r.try_get("channel_instance_id")?,
+        conversation_ref: r.try_get("conversation_ref")?,
+        payload: r.try_get("payload")?,
+        trigger_kind: r.try_get("trigger_kind")?,
+        cron_expr: r.try_get("cron_expr")?,
+        run_at: r.try_get("run_at")?,
+        next_fire_at: r.try_get("next_fire_at")?,
+        pending_delivery: r.try_get("pending_delivery")?,
+        failed_reason: r.try_get("failed_reason")?,
+    };
+    Ok(DueClaim::Claimed(ScheduleRow::try_from(raw)?))
 }
 
 /// Sets `pending_delivery`. M2a spec §6.3: "at most one undelivered result

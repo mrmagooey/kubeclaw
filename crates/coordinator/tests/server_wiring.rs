@@ -139,9 +139,9 @@ async fn recovery_and_singletons_share_one_probe() {
         .unwrap();
     let singletons = w.deps.background.singletons();
     assert!(singletons.gate().is_leader() && !singletons.is_active());
-    let policy =
-        kubeclaw_coordinator::turn::recovery::ClaimPolicy::probing(singletons.probe().clone());
-    assert!(Arc::ptr_eq(&policy.probe, singletons.probe()));
+    // The Recovery `serve` runs (built by the same function `start_recovery` calls), not a policy the test builds itself.
+    let recovery = kubeclaw_coordinator::server::build_recovery(&w);
+    assert!(Arc::ptr_eq(&recovery.claims.probe, singletons.probe()));
 }
 
 // ------------------------------------------------------------------------------------------------ row 2, row 12
