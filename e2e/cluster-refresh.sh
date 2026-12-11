@@ -95,7 +95,7 @@ fi
 if dry_run; then
   echo "DRY-RUN would: build the e2e images and load them into ${PROFILE}"
   echo "DRY-RUN would: push tool-http-get:e2e and tool-http-request:e2e to the registry addon"
-  echo "DRY-RUN would: kubectl apply -k e2e/manifests and e2e/secret-namespaces"
+  echo "DRY-RUN would: kubectl apply -k e2e/$(harness_overlay_dir) and e2e/secret-namespaces"
   echo "DRY-RUN would: roll the :e2e Deployments in ${NAMESPACE} ($([ "${RESTART_ALL}" = 1 ] && echo all || echo 'those with a changed image'))"
   [ "${RESET_DB}" = 0 ] || echo "DRY-RUN would: delete the postgres pod and secret/broker-signing-key in ${NAMESPACE}"
   echo "== dry run: checks passed, exiting before any change =="

@@ -4051,3 +4051,45 @@ fn admin_bootstrap_refuses_a_render_with_the_flow_reader_namespace() {
     );
     assert!(!err.contains("UNEXPECTED"), "nothing was applied: {err}");
 }
+
+/// The `Deployment/coordinator` document of a render.
+fn coordinator_deployment(rendered: &str) -> String {
+    rendered
+        .split("\n---\n")
+        .find(|d| d.contains("kind: Deployment") && d.contains("name: coordinator\n"))
+        .expect("a Deployment/coordinator document")
+        .to_string()
+}
+
+#[test]
+fn the_replicas_overlay_renders_two_active_replicas_and_the_default_overlay_is_unchanged() {
+    let two = kustomize("e2e/manifests-replicas");
+    let dep = coordinator_deployment(&two);
+    assert!(dep.contains("replicas: 2"), "two replicas:\n{dep}");
+    assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
+    assert!(
+        dep.contains("name: KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
+        "{dep}"
+    );
+    assert!(
+        dep.contains("type: Recreate"),
+        "strategy stays Recreate:\n{dep}"
+    );
+    assert_eq!(
+        two.matches(
+            "kind: Service\nmetadata:\n  labels:\n    app: coordinator\n  name: coordinator\n"
+        )
+        .count()
+            + two
+                .matches("kind: Service\nmetadata:\n  name: coordinator\n")
+                .count(),
+        1,
+        "exactly one Service/coordinator"
+    );
+    let one = coordinator_deployment(&kustomize("e2e/manifests"));
+    assert!(one.contains("replicas: 1"), "{one}");
+    assert!(!one.contains("KUBECLAW_COORDINATOR_MODE"), "{one}");
+    let prod = coordinator_deployment(&kustomize("deploy/overlays/production"));
+    assert!(!prod.contains("KUBECLAW_COORDINATOR_MODE"), "{prod}");
+    assert!(prod.contains("replicas: 1"), "{prod}");
+}

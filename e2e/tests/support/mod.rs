@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 
 pub mod device;
+/// Active coordinator replicas for the 2-replica HA smoke tests.
+pub mod replicas;
 /// The overlay's test-only coordinator tick knobs and the e2e waits derived from them.
 pub mod ticks;
 
