@@ -8,157 +8,20 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::binary::{http_get, Coordinator};
 use common::llm_stub::LlmStub;
-use kubeclaw_coordinator::channel::auth::CRED_HEADER;
-use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
-use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, Register,
+use common::process::{
+    connect, facts, insert_instance_and_user, replica_id, send_inbound, until, Adapter, START,
 };
 use sqlx::PgPool;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use tonic::metadata::MetadataValue;
-use tonic::Request;
 use uuid::Uuid;
 
-const START: Duration = Duration::from_secs(60);
-const CRED: &str = "cred";
 const COMPLETED: &str = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"completed\"}";
 const FENCED: &str = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"fenced\"}";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn until<T, F, Fut>(what: &str, mut f: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<T>>,
-{
-    let deadline = Instant::now() + START;
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// The adapter side of one gRPC session: the sender, and every `OutboundEnd` turn id the coordinator sent on it.
-struct Adapter {
-    tx: mpsc::Sender<ChannelMsg>,
-    ends: Arc<Mutex<Vec<String>>>,
-}
-
-async fn connect(grpc: &str, instance: &str) -> Adapter {
-    let mut client = ChannelServiceClient::connect(format!("http://{grpc}"))
-        .await
-        .unwrap();
-    let (tx, rx) = mpsc::channel(8);
-    tx.send(ChannelMsg {
-        payload: Some(channel_msg::Payload::Register(Register {
-            instance_id: instance.to_string(),
-            channel_type: format!("{instance}-type"),
-            version: "0.0.0".to_string(),
-            features: Some(Features {
-                max_message_bytes: 65_536,
-                ..Default::default()
-            }),
-        })),
-    })
-    .await
-    .unwrap();
-    let mut req = Request::new(ReceiverStream::new(rx));
-    req.metadata_mut()
-        .insert(CRED_HEADER, MetadataValue::try_from(CRED).unwrap());
-    let mut stream: tonic::Streaming<CoordinatorMsg> =
-        client.session(req).await.unwrap().into_inner();
-    let first = tokio::time::timeout(START, stream.message())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(first.payload, Some(coordinator_msg::Payload::Registered(_))),
-        "{first:?}"
-    );
-    let ends = Arc::new(Mutex::new(Vec::new()));
-    let sink = ends.clone();
-    tokio::spawn(async move {
-        while let Ok(Some(m)) = stream.message().await {
-            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
-                sink.lock().unwrap().push(e.turn_id);
-            }
-        }
-    });
-    Adapter { tx, ends }
-}
-
-async fn insert_instance_and_user(pool: &PgPool, id: &str) -> Uuid {
-    let ty = format!("{id}-type");
-    sqlx::query(
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
-         VALUES ($1, $2, 'brokered', 'none', '{}'::jsonb)",
-    )
-    .bind(&ty)
-    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3)")
-        .bind(id)
-        .bind(&ty)
-        .bind(kubeclaw_store::registry::hash_credential(CRED))
-        .execute(pool)
-        .await
-        .unwrap();
-    let user = Uuid::new_v4();
-    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
-        .bind(user)
-        .bind(format!("user-{user}"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO identity (provider, subject, user_id) VALUES ($1, 'alice-native', $2)",
-    )
-    .bind(format!("channel:{id}"))
-    .bind(user)
-    .execute(pool)
-    .await
-    .unwrap();
-    user
-}
-
-async fn send_inbound(a: &Adapter) {
-    a.tx.send(ChannelMsg {
-        payload: Some(channel_msg::Payload::Inbound(Inbound {
-            conversation_ref: "conv-1".into(),
-            native_identity: "alice-native".into(),
-            text: "hello".into(),
-            idempotency_key: "k-1".into(),
-            ..Default::default()
-        })),
-    })
-    .await
-    .unwrap();
-}
-
-/// `(state, end_reason, owner_instance, execution, resume_count)` of the one turn row, once it exists.
-type Facts = (String, Option<String>, Uuid, i32, i32);
-
-async fn facts(pool: &PgPool) -> Option<(Uuid, Facts)> {
-    sqlx::query_as::<_, (Uuid, String, Option<String>, Uuid, i32, i32)>(
-        "SELECT id, state, end_reason, owner_instance, execution, resume_count FROM turn ORDER BY created_at LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await
-    .unwrap()
-    .map(|(id, s, e, o, x, r)| (id, (s, e, o, x, r)))
-}
 
 /// Everything about the turn except the lease, which the owner's renewals legitimately move.
 async fn turn_snapshot(pool: &PgPool, id: Uuid) -> String {
@@ -184,18 +47,6 @@ async fn usage_rows(pool: &PgPool, id: Uuid) -> i64 {
         .unwrap()
 }
 
-async fn replica_id(pool: &PgPool, port: &str) -> Uuid {
-    let port: i32 = port.rsplit(':').next().unwrap().parse().unwrap();
-    until("the replica's coordinator_instance row", || async {
-        sqlx::query_scalar("SELECT id FROM coordinator_instance WHERE grpc_port = $1")
-            .bind(port)
-            .fetch_optional(pool)
-            .await
-            .unwrap()
-    })
-    .await
-}
-
 /// Replica environment: the stub as the model.
 fn stub_env(stub: &LlmStub) -> Vec<(&'static str, String)> {
     vec![("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", stub.base_url())]
@@ -211,7 +62,7 @@ async fn start_turn(pool: &PgPool, a: &mut Coordinator, stub: &LlmStub) -> (Adap
     a.wait_ready(START);
     insert_instance_and_user(pool, "chan-f").await;
     let adapter = connect(&a.grpc, "chan-f").await;
-    send_inbound(&adapter).await;
+    send_inbound(&adapter, "conv-1", "k-1").await;
     stub.wait_calls(1).await;
     let a_id = replica_id(pool, &a.grpc).await;
     let (turn, f) = until("the running turn row", || async { facts(pool).await }).await;

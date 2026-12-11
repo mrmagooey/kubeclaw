@@ -102,8 +102,9 @@ impl LockProbe for PgLockProbe {
     }
 }
 
-/// The owners already warned about as frozen: the warning is logged once per owner, and the set is pruned to the owners that are
-/// foreign now, so it stays bounded and an owner that comes back frozen later is warned about again.
+/// The owners already warned about as frozen: the warning is logged once per frozen spell. An owner leaves the set when it has no
+/// foreign rows any more or when its row reads alive again (a recovered owner), so it stays bounded and an owner that freezes again
+/// later is warned about again.
 pub type Warned = Mutex<std::collections::HashSet<Uuid>>;
 
 /// The owners of unfinished rows other than `me` that are dead: every owner whose row is not alive, and the live-looking ones whose lock
@@ -123,7 +124,7 @@ pub async fn dead_owners(
     warned
         .lock()
         .unwrap()
-        .retain(|w| owners.iter().any(|o| o.owner == *w));
+        .retain(|w| owners.iter().any(|o| o.owner == *w && !o.row_alive));
     let mut dead = Vec::new();
     let mut probed = 0usize;
     for o in &owners {
@@ -449,6 +450,39 @@ mod tests {
         assert!(
             warned.lock().unwrap().is_empty(),
             "an owner with no rows is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_recovers_and_freezes_again_is_warned_about_again() {
+        let (pool, _g) = pool().await;
+        let me = Uuid::new_v4();
+        let aged = aged_owner(&pool).await;
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _g2 = tracing::subscriber::set_default(sub);
+        let (held, warned) = (probe(Ok(false)), Warned::default());
+        dead_owners(&pool, &held, &warned, me).await.unwrap();
+        assert_eq!(buf.text().matches("frozen or stalled").count(), 1);
+        for age in ["0 seconds", "30 seconds"] {
+            sqlx::query(&format!(
+                "UPDATE coordinator_instance SET last_seen_at = now() - interval '{age}' WHERE id = $1"
+            ))
+            .bind(aged)
+            .execute(&pool)
+            .await
+            .unwrap();
+            dead_owners(&pool, &held, &warned, me).await.unwrap();
+        }
+        assert_eq!(
+            buf.text().matches("frozen or stalled").count(),
+            2,
+            "{}",
+            buf.text()
         );
     }
 
