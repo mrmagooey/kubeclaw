@@ -4922,6 +4922,12 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
     let TurnWrapUp { timer, activity, trail, row_guard, live, started } = wrap;
     // HA-D2: a self-stop (`LeaseLost`) or a timed-out guarded write says nothing yet about the row: ask the database first.
     let step = settle_step(deps, ctx, step).await;
+    // The same rule when only a stale lease clock refuses owner admission at the end: the row is checked before the turn goes silent.
+    let step = if fenced_reason(&step).is_none() && fenced_at_admission(deps, ctx).is_some() {
+        settle_step(deps, ctx, Step::Fenced(live::StopReason::LeaseLost)).await
+    } else {
+        step
+    };
     // HA-D2: stopped (fenced, or the lease clock went stale), a write was fenced, or owner admission is refused: nothing is written or
     // sent. The admission check comes before the ending's own bookkeeping (log, activity end, presence frame, `begin_end`), so a turn
     // fenced here gets the same ending as one the lease loop stopped.

@@ -618,6 +618,12 @@ async fn a_turn_fenced_at_the_end_admission_sends_no_typing_false_frame_and_no_e
     insert_row(&w, 0).await;
     let turn = spawn_turn(&w, ctx_again(&w).await);
     w.started.recv().await.expect("the turn reached the model");
+    // Taken over: the stale clock now says the truth, and the turn stays silent.
+    assert!(
+        turn_store::take_over(&w.pool, turn_id(&w), Uuid::new_v4(), LEASE)
+            .await
+            .unwrap()
+    );
     tokio::time::sleep(Duration::from_millis(400)).await;
     w.release.add_permits(1);
     let e = tokio::time::timeout(Duration::from_secs(10), turn)
@@ -636,10 +642,38 @@ async fn a_turn_fenced_at_the_end_admission_sends_no_typing_false_frame_and_no_e
         "the indicator was abandoned: no typing=false frame, {:?}",
         sink.presence.lock().unwrap()
     );
+    let row = row_of(&w.pool, turn_id(&w)).await;
+    assert_eq!(row.state, TurnState::Running, "the row was left alone");
+    assert_ne!(row.owner_instance, w.owner);
+}
+
+#[tokio::test]
+async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours_ends_interrupted_with_an_end(
+) {
+    let _s = SERIAL.lock().await;
+    let clock = Arc::new(LeaseClock::new(Duration::from_millis(150)));
+    clock.disable_self_stop(true);
+    let mut w = world_with(clock, None).await;
+    insert_row(&w, 0).await;
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.expect("the turn reached the model");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    w.release.add_permits(1);
+    let out = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap();
+    assert!(out.is_ok(), "{out:?}");
+    let ends = w.sink.ends();
+    assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(
-        row_of(&w.pool, turn_id(&w)).await.state,
-        TurnState::Running,
-        "the row was left alone"
+        ends[0].code.as_deref(),
+        Some(kubeclaw_coordinator::turn::LEASE_LOST_CODE)
+    );
+    let row = row_of(&w.pool, turn_id(&w)).await;
+    assert_eq!(
+        (row.state, row.end_reason),
+        (TurnState::Ended, Some(EndReason::Interrupted))
     );
 }
 
