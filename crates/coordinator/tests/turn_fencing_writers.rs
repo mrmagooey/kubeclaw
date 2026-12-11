@@ -648,7 +648,7 @@ async fn a_turn_fenced_at_the_end_admission_sends_no_typing_false_frame_and_no_e
 }
 
 #[tokio::test]
-async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours_ends_interrupted_with_an_end(
+async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours_completes_normally_with_its_reply(
 ) {
     let _s = SERIAL.lock().await;
     let clock = Arc::new(LeaseClock::new(Duration::from_millis(150)));
@@ -667,13 +667,17 @@ async fn a_turn_stopped_only_by_a_stale_clock_at_the_end_with_its_row_still_ours
     let ends = w.sink.ends();
     assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(
-        ends[0].code.as_deref(),
-        Some(kubeclaw_coordinator::turn::LEASE_LOST_CODE)
+        ends[0].code, None,
+        "the turn's own End, not lease_lost: {ends:?}"
+    );
+    assert!(
+        ends[0].error.is_none() && !ends[0].text.is_empty(),
+        "{ends:?}"
     );
     let row = row_of(&w.pool, turn_id(&w)).await;
     assert_eq!(
         (row.state, row.end_reason),
-        (TurnState::Ended, Some(EndReason::Interrupted))
+        (TurnState::Ended, Some(EndReason::Completed))
     );
 }
 
