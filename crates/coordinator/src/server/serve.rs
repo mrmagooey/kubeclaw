@@ -226,6 +226,8 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // (3) Phase 1 (claim the rows of dead owners, decide, take over, reserve the slots; in single mode the previous process is dead because
     // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
     // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
+    // One lock probe per process: the singleton duties and recovery share it (HA-D7).
+    let probe = deps.background.singletons().probe().clone();
     let recovery = crate::turn::recovery::Recovery::new(
         deps.clone(),
         wiring.sink.clone(),
@@ -239,10 +241,10 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // instance lock proves it gone. Only active mode staggers the claim.
     .with_claims(match config.mode {
         crate::config::CoordinatorMode::Active => match wiring.replica.as_ref() {
-            Some(r) => crate::turn::recovery::ClaimPolicy::active(&config.database_url, r.version()),
-            None => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+            Some(r) => crate::turn::recovery::ClaimPolicy::active(probe, r.version()),
+            None => crate::turn::recovery::ClaimPolicy::probing(probe),
         },
-        crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+        crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(probe),
     })
     // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
     .await_startup();

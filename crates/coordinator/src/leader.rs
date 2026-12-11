@@ -4,8 +4,8 @@
 //! bound), whose loss action ends the process. Leadership is therefore never inferred from a stale flag alone: [`LeaderGate::verify`]
 //! re-checks `pg_locks` on the leader session, bounded, and every leader duty passes through [`LeaderGate::pass`].
 //!
-//! In R1 the gate has no duties: no existing loop is wrapped (a later cycle wraps the singleton-only loops). In `single` mode the gate
-//! is [`LeaderGate::always`]: that process holds the singleton lock by construction.
+//! In `single` mode the gate is [`LeaderGate::always`]: that process holds the singleton lock by construction. A duty that must run
+//! again at each later leadership watches [`LeaderGate::promotions`].
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,8 @@ struct GateState {
     leader: AtomicBool,
     /// The leader session (active mode only).
     session: Option<Arc<SingletonLock>>,
+    /// Counts promotions (never demotions), so a watcher sees each leadership gained.
+    promotions: tokio::sync::watch::Sender<u64>,
 }
 
 /// Whether this process may do leader-only work. Cheap to clone.
@@ -50,8 +52,27 @@ impl LeaderGate {
                 always: true,
                 leader: AtomicBool::new(true),
                 session: None,
+                promotions: tokio::sync::watch::channel(0).0,
             }),
         }
+    }
+
+    /// Never the leader, never verifies, no session: for tests of follower behaviour.
+    #[doc(hidden)]
+    pub fn follower() -> LeaderGate {
+        LeaderGate {
+            state: Arc::new(GateState {
+                always: false,
+                leader: AtomicBool::new(false),
+                session: None,
+                promotions: tokio::sync::watch::channel(0).0,
+            }),
+        }
+    }
+
+    /// The promotion generation: incremented on every promote, never on a demote.
+    pub fn promotions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.state.promotions.subscribe()
     }
 
     /// Active mode: not the leader until the try loop takes the lock on `session`.
@@ -61,6 +82,7 @@ impl LeaderGate {
                 always: false,
                 leader: AtomicBool::new(false),
                 session: Some(session),
+                promotions: tokio::sync::watch::channel(0).0,
             }),
         }
     }
@@ -104,6 +126,7 @@ impl LeaderGate {
     pub(crate) fn promote(&self) {
         self.state.leader.store(true, Ordering::SeqCst);
         LEADER.set(1.0);
+        self.state.promotions.send_modify(|g| *g += 1);
     }
 
     pub(crate) fn demote(&self) {
@@ -173,13 +196,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_leader_pass_reports_ok_and_does_not_run_the_work() {
         // A contending gate without a session can never verify.
-        let gate = LeaderGate {
-            state: Arc::new(GateState {
-                always: false,
-                leader: AtomicBool::new(false),
-                session: None,
-            }),
-        };
+        let gate = LeaderGate::follower();
         let ran = AtomicUsize::new(0);
         let h = crate::supervise::register("leader_gate_unit_test");
         gate.pass(&h, || async {
@@ -200,6 +217,19 @@ mod tests {
         let gate = LeaderGate::always();
         assert!(gate.is_leader());
         assert!(gate.verify().await);
+    }
+
+    #[test]
+    fn promote_increments_the_generation_each_time_and_demote_does_not() {
+        let gate = LeaderGate::follower();
+        let rx = gate.promotions();
+        assert_eq!(*rx.borrow(), 0);
+        gate.promote();
+        assert_eq!(*rx.borrow(), 1);
+        gate.demote();
+        assert_eq!(*rx.borrow(), 1);
+        gate.promote();
+        assert_eq!(*rx.borrow(), 2);
     }
 
     #[test]

@@ -99,6 +99,8 @@ pub struct BackgroundJobs {
     /// L2: this process's identity, `Uuid::new_v4()` at construction (one per `BackgroundJobs`, never a global, so a test can run two
     /// instances against one database). It owns the `agent_run` rows this process acquires.
     instance_id: Uuid,
+    /// The leader gate, the mode and the shared lock probe of the singleton duties (HA-D7).
+    singletons: crate::singletons::Singletons,
     /// The background runs in flight in THIS process by run id, each with its stop handle (L5): the heartbeat aborts the ones the
     /// database no longer lists as ours, and shutdown aborts all of them.
     run_stops: Arc<Mutex<HashMap<Uuid, Arc<RunStop>>>>,
@@ -290,6 +292,7 @@ impl BackgroundJobs {
             }),
             agent_wake: Notify::new(),
             instance_id: Uuid::new_v4(),
+            singletons: crate::singletons::Singletons::local(),
             run_stops: Arc::new(Mutex::new(HashMap::new())),
             confirmed: tokio::sync::watch::channel(MonoInstant::now()).0,
             heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
@@ -403,6 +406,17 @@ impl BackgroundJobs {
     pub fn with_instance_id(mut self, id: Uuid) -> Self {
         self.instance_id = id;
         self
+    }
+
+    /// Uses `singletons` as this process's gate, mode and lock probe (default: [`Singletons::local`](crate::singletons::Singletons::local)).
+    pub fn with_singletons(mut self, singletons: crate::singletons::Singletons) -> Self {
+        self.singletons = singletons;
+        self
+    }
+
+    /// The singleton handle (gate, mode, probe).
+    pub fn singletons(&self) -> &crate::singletons::Singletons {
+        &self.singletons
     }
 
     /// This process's instance id (L2): the owner of every `agent_run` row it acquires.

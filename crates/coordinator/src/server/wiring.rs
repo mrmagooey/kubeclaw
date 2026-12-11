@@ -535,7 +535,12 @@ fn background_jobs(
     output_rules: &Arc<crate::output_rules::OutputRules>,
     replica: Option<&crate::replica::Replica>,
 ) -> Arc<BackgroundJobs> {
-    let jobs = BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone());
+    // One probe per process (lazily connected), shared with turn recovery through `Singletons`.
+    let probe: Arc<dyn crate::turn::dead_owner::LockProbe> = Arc::new(crate::turn::dead_owner::PgLockProbe::new(&config.database_url));
+    let gate = replica.map(|r| r.gate()).unwrap_or_else(crate::leader::LeaderGate::always);
+    let jobs = BackgroundJobs::new(config.background.clone())
+        .with_output_rules(output_rules.clone())
+        .with_singletons(crate::singletons::Singletons::new(gate, config.mode, probe));
     Arc::new(match replica {
         Some(r) => jobs.with_instance_id(r.id()),
         None => jobs,
