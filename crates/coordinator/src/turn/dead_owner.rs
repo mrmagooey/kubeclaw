@@ -102,30 +102,33 @@ impl LockProbe for PgLockProbe {
     }
 }
 
+/// The owners already warned about as frozen: the warning is logged once per owner, and the set is pruned to the owners that are
+/// foreign now, so it stays bounded and an owner that comes back frozen later is warned about again.
+pub type Warned = Mutex<std::collections::HashSet<Uuid>>;
+
 /// The owners of unfinished rows other than `me` that are dead: every owner whose row is not alive, and the live-looking ones whose lock
-/// the probe finds free. An owner whose row is not stopped but whose heartbeat has aged is dead too, and is probed only to warn when its
-/// lock is still held (a frozen or stalled process; its rows are taken by their lapsed leases anyway). At most [`MAX_PROBES_PER_PASS`]
-/// owners are probed; one beyond waits for the next pass. A probe error skips that owner for this pass (logged) and never hides the
-/// owners that are clearly dead.
+/// the probe finds free. An owner whose row is not stopped but whose heartbeat has aged is dead too, and is probed only to warn (once,
+/// see [`Warned`]) when its lock is still held (a frozen or stalled process; its rows are claimed now and fenced by `take_over`). At
+/// most [`MAX_PROBES_PER_PASS`] owners are probed, the live-looking first so aged owners never use up their budget; one beyond waits for
+/// the next pass. A probe error skips that owner for this pass (logged) and never hides the owners that are clearly dead.
 pub async fn dead_owners(
     pool: &PgPool,
     probe: &dyn LockProbe,
+    warned: &Warned,
     me: Uuid,
 ) -> anyhow::Result<Vec<Uuid>> {
     let owners = foreign_owners(pool, me)
         .await
         .context("listing the owners of unfinished turns")?;
+    warned
+        .lock()
+        .unwrap()
+        .retain(|w| owners.iter().any(|o| o.owner == *w));
     let mut dead = Vec::new();
     let mut probed = 0usize;
-    for o in owners {
+    for o in &owners {
         if !o.row_alive {
             dead.push(o.owner);
-            if o.heartbeat_aged && probed < MAX_PROBES_PER_PASS {
-                probed += 1;
-                if let Ok(false) = probe.takeable(o.owner).await {
-                    tracing::warn!(owner = %o.owner, "recovery: owner heartbeat aged, lock held: frozen or stalled; its rows are claimed by lapsed lease");
-                }
-            }
         } else if probed < MAX_PROBES_PER_PASS {
             probed += 1;
             match probe.takeable(o.owner).await {
@@ -135,6 +138,19 @@ pub async fn dead_owners(
                     tracing::warn!(owner = %o.owner, error = %format!("{e:#}"), "recovery: probing an owner's lock failed; skipping it for this pass")
                 }
             }
+        }
+    }
+    for o in owners.iter().filter(|o| !o.row_alive && o.heartbeat_aged) {
+        if probed >= MAX_PROBES_PER_PASS {
+            break;
+        }
+        if warned.lock().unwrap().contains(&o.owner) {
+            continue;
+        }
+        probed += 1;
+        if let Ok(false) = probe.takeable(o.owner).await {
+            warned.lock().unwrap().insert(o.owner);
+            tracing::warn!(owner = %o.owner, "recovery: owner heartbeat aged, lock held: frozen or stalled; its rows are claimed now and fenced by take_over");
         }
     }
     Ok(dead)
@@ -252,7 +268,9 @@ mod tests {
         seed_turn(&pool, live).await;
         register_alive(&pool, live).await;
         let p = probe(Ok(false));
-        let got = dead_owners(&pool, &p, me).await.unwrap();
+        let got = dead_owners(&pool, &p, &Warned::default(), me)
+            .await
+            .unwrap();
         assert_eq!(got, vec![dead]);
         assert_eq!(
             p.calls.load(Ordering::SeqCst),
@@ -268,7 +286,9 @@ mod tests {
         seed_turn(&pool, live).await;
         register_alive(&pool, live).await;
         assert_eq!(
-            dead_owners(&pool, &probe(Ok(true)), me).await.unwrap(),
+            dead_owners(&pool, &probe(Ok(true)), &Warned::default(), me)
+                .await
+                .unwrap(),
             vec![live]
         );
     }
@@ -292,7 +312,9 @@ mod tests {
             .await
             .unwrap();
         let p = probe(Err("boom"));
-        let mut got = dead_owners(&pool, &p, me).await.unwrap();
+        let mut got = dead_owners(&pool, &p, &Warned::default(), me)
+            .await
+            .unwrap();
         got.sort();
         let mut want = vec![rowless, stopped, NIL_OWNER];
         want.sort();
@@ -319,18 +341,18 @@ mod tests {
             .finish();
         let _g2 = tracing::subscriber::set_default(sub);
         let held = probe(Ok(false));
-        assert_eq!(dead_owners(&pool, &held, me).await.unwrap(), vec![aged]);
+        assert_eq!(
+            dead_owners(&pool, &held, &Warned::default(), me)
+                .await
+                .unwrap(),
+            vec![aged]
+        );
         assert_eq!(
             held.calls.load(Ordering::SeqCst),
             1,
             "an aged owner is probed"
         );
-        assert!(
-            buf.text()
-                .contains("heartbeat aged, lock held: frozen or stalled"),
-            "{}",
-            buf.text()
-        );
+        assert!(buf.text().contains("fenced by take_over"), "{}", buf.text());
         let free = LogBuf::default();
         let sub = tracing_subscriber::fmt()
             .with_writer(free.clone())
@@ -339,7 +361,9 @@ mod tests {
             .finish();
         let _g3 = tracing::subscriber::set_default(sub);
         assert_eq!(
-            dead_owners(&pool, &probe(Ok(true)), me).await.unwrap(),
+            dead_owners(&pool, &probe(Ok(true)), &Warned::default(), me)
+                .await
+                .unwrap(),
             vec![aged]
         );
         assert!(
@@ -375,6 +399,84 @@ mod tests {
         }
     }
 
+    async fn aged_owner(pool: &PgPool) -> Uuid {
+        let o = Uuid::new_v4();
+        seed_turn(pool, o).await;
+        register_alive(pool, o).await;
+        sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() - interval '30 seconds' WHERE id = $1")
+            .bind(o)
+            .execute(pool)
+            .await
+            .unwrap();
+        o
+    }
+
+    #[tokio::test]
+    async fn a_frozen_owner_is_warned_about_once_and_the_memory_is_pruned_to_the_owners_still_foreign(
+    ) {
+        let (pool, _g) = pool().await;
+        let me = Uuid::new_v4();
+        let aged = aged_owner(&pool).await;
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _g2 = tracing::subscriber::set_default(sub);
+        let (held, warned) = (probe(Ok(false)), Warned::default());
+        for _ in 0..3 {
+            dead_owners(&pool, &held, &warned, me).await.unwrap();
+        }
+        assert_eq!(
+            buf.text().matches("frozen or stalled").count(),
+            1,
+            "{}",
+            buf.text()
+        );
+        assert_eq!(
+            held.calls.load(Ordering::SeqCst),
+            1,
+            "a warned owner is not probed again"
+        );
+        assert!(warned.lock().unwrap().contains(&aged));
+        sqlx::query("DELETE FROM turn WHERE owner_instance = $1")
+            .bind(aged)
+            .execute(&pool)
+            .await
+            .unwrap();
+        dead_owners(&pool, &held, &warned, me).await.unwrap();
+        assert!(
+            warned.lock().unwrap().is_empty(),
+            "an owner with no rows is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn aged_owners_never_use_up_the_probe_budget_of_the_live_looking_ones() {
+        let (pool, _g) = pool().await;
+        let me = Uuid::new_v4();
+        for _ in 0..MAX_PROBES_PER_PASS {
+            aged_owner(&pool).await;
+        }
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            let o = Uuid::new_v4();
+            seed_turn(&pool, o).await;
+            register_alive(&pool, o).await;
+            live.push(o);
+        }
+        let got = dead_owners(&pool, &probe(Ok(true)), &Warned::default(), me)
+            .await
+            .unwrap();
+        for o in live {
+            assert!(
+                got.contains(&o),
+                "a live-looking owner whose lock is free is found dead"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn at_most_sixteen_owners_are_probed_per_pass() {
         let (pool, _g) = pool().await;
@@ -385,7 +487,9 @@ mod tests {
             register_alive(&pool, o).await;
         }
         let p = probe(Ok(true));
-        let got = dead_owners(&pool, &p, me).await.unwrap();
+        let got = dead_owners(&pool, &p, &Warned::default(), me)
+            .await
+            .unwrap();
         assert_eq!(p.calls.load(Ordering::SeqCst), MAX_PROBES_PER_PASS);
         assert_eq!(
             got.len(),

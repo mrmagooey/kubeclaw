@@ -195,6 +195,8 @@ pub struct ClaimPolicy {
     /// The version gate (HA-D6): when it holds, resumable `running` rows are left to a newer ready replica. None: never gated (single
     /// mode, tests).
     pub gate: Option<Arc<VersionGate>>,
+    /// The owners already warned about as frozen (aged heartbeat, lock held), so the warning is logged once per owner.
+    pub warned: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
 }
 
 impl ClaimPolicy {
@@ -204,6 +206,7 @@ impl ClaimPolicy {
             probe: Arc::new(NoProbe),
             preference: Arc::new(ClaimPreference::new(Duration::ZERO)),
             gate: None,
+            warned: Default::default(),
         }
     }
 
@@ -213,6 +216,7 @@ impl ClaimPolicy {
             probe: Arc::new(PgLockProbe::new(database_url)),
             preference: Arc::new(ClaimPreference::new(Duration::ZERO)),
             gate: None,
+            warned: Default::default(),
         }
     }
 
@@ -222,13 +226,14 @@ impl ClaimPolicy {
             probe: Arc::new(PgLockProbe::new(database_url)),
             preference: Arc::new(ClaimPreference::new(CLAIM_STAGGER)),
             gate: Some(Arc::new(VersionGate::new(me))),
+            warned: Default::default(),
         }
     }
 
     /// Who is dead, and whether resumable `running` rows are to be left to a newer replica. An error (the owner list, the peer list)
     /// is the attempt's error.
     async fn verdict(&self, pool: &PgPool, me: Uuid) -> anyhow::Result<(Vec<Uuid>, bool)> {
-        let dead = dead_owners(pool, self.probe.as_ref(), me).await?;
+        let dead = dead_owners(pool, self.probe.as_ref(), &self.warned, me).await?;
         let hold = match &self.gate {
             Some(g) => g.hold_now(pool).await?,
             None => false,

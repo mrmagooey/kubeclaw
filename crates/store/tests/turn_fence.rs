@@ -455,6 +455,35 @@ async fn a_timeout_is_fenced_only_when_the_row_is_lost() {
     ));
 }
 
+/// The recheck after a timed-out guarded write has three answers: the row is the fence's (or absent), it was taken over, or the
+/// database cannot be asked.
+#[tokio::test]
+async fn timeout_verdict_distinguishes_a_held_row_a_taken_row_and_an_unreachable_database() {
+    use kubeclaw_store::fence::{timeout_verdict, TimeoutVerdict};
+    let w = world().await;
+    let id = row(&w, "kv", true).await;
+    let f = Fence::fresh(id, A);
+    assert_eq!(timeout_verdict(&w.pool, &f).await, TimeoutVerdict::Ours);
+    let absent = Fence::fresh(Uuid::new_v4(), A);
+    assert_eq!(
+        timeout_verdict(&w.pool, &absent).await,
+        TimeoutVerdict::Ours
+    );
+    let closed = w.pool.clone();
+    closed.close().await;
+    assert_eq!(
+        timeout_verdict(&closed, &f).await,
+        TimeoutVerdict::Unreachable
+    );
+    let w2 = world().await;
+    let id2 = row(&w2, "kv2", true).await;
+    assert!(take_over(&w2.pool, id2, B, LEASE).await.unwrap());
+    assert_eq!(
+        timeout_verdict(&w2.pool, &Fence::fresh(id2, A)).await,
+        TimeoutVerdict::Lost
+    );
+}
+
 /// A takeover behind a writer's open row lock gives up after the recovery transaction's `lock_timeout`.
 #[tokio::test]
 async fn a_takeover_behind_a_row_lock_times_out_under_the_take_over_lock_timeout() {
