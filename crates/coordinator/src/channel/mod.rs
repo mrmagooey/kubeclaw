@@ -2488,8 +2488,11 @@ async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str
     match (idem, crate::turn::durable::turn_uuid(turn_id)) {
         (Some(key), Some(id)) => {
             let released = async {
+                let f = crate::turn::durable::placeholder_fence(&deps.pool, id).await; // R2 Task 5
                 let mut tx = deps.pool.begin().await?;
-                kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, id).await?;
+                kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, &f)
+                    .await
+                    .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
                 tx.commit().await
             }
             .await;

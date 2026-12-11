@@ -244,13 +244,19 @@ async fn seed_inbound(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    turn_store::null_payload(pool, id).await.unwrap();
-    turn_store::set_conversation_id(pool, id, conv.0)
+    turn_store::null_payload(pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
         .await
         .unwrap();
-    assert!(turn_store::merge_resume(pool, id, &patch_for(input))
+    turn_store::set_conversation_id(pool, &kubeclaw_store::fence::Fence::fresh(id, dead), conv.0)
         .await
-        .unwrap());
+        .unwrap();
+    assert!(turn_store::merge_resume(
+        pool,
+        &kubeclaw_store::fence::Fence::fresh(id, dead),
+        &patch_for(input)
+    )
+    .await
+    .unwrap());
     abandon(pool, id, dead, -10).await;
     (id, conv, input)
 }
@@ -676,7 +682,7 @@ async fn scheduled_rows_are_gated_by_the_schedule_and_its_last_turn() {
     let mid = user_message(&pool, conv2, "check the fare").await;
     assert!(turn_store::merge_resume(
         &pool,
-        input,
+        &row_fence(&pool, input).await,
         &ResumePatch {
             phase: Some(ResumePhase::Input),
             input_last_id: Some(mid),
@@ -850,7 +856,7 @@ async fn a_follow_up_resumes_only_while_its_task_is_delivered() {
         .await;
         assert!(turn_store::merge_resume(
             &pool,
-            id,
+            &row_fence(&pool, id).await,
             &ResumePatch {
                 phase: Some(ResumePhase::Input),
                 input_last_id: Some(mid),
@@ -1450,7 +1456,7 @@ async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, Stri
     // What an inbound turn's resume record carries besides the phase (`run_turn` itself writes the phase and the input ids).
     assert!(turn_store::merge_resume(
         pool,
-        id,
+        &row_fence(pool, id).await,
         &ResumePatch {
             direct: Some(false),
             conversation_kind: Some(0),
@@ -2373,7 +2379,11 @@ async fn a_non_resumable_row_whose_end_was_already_routed_ends_completed_and_sen
     let routed = seed_plain_inbound(&pool, "chan-routed", "c-routed", user).await;
     let stored = seed_plain_inbound(&pool, "chan-routed", "c-stored", user).await;
     let plain = seed_plain_inbound(&pool, "chan-routed", "c-plain", user).await;
-    assert!(turn_store::set_end_routed(&pool, routed).await.unwrap());
+    assert!(
+        turn_store::set_end_routed(&pool, &row_fence(&pool, routed).await)
+            .await
+            .unwrap()
+    );
     kubeclaw_store::channel_outbound::enqueue(
         &pool,
         "chan-routed",
@@ -2452,4 +2462,9 @@ async fn a_refusal_during_the_drain_ends_the_row_failed() {
         Some(EndReason::Failed),
         "a refusal is final even while draining: {r:?}"
     );
+}
+
+/// The fence of a row as it stands.
+async fn row_fence(pool: &sqlx::PgPool, id: uuid::Uuid) -> kubeclaw_store::fence::Fence {
+    kubeclaw_store::fence::Fence::of(&turn_store::get(pool, id).await.unwrap().unwrap())
 }

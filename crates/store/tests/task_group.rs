@@ -602,7 +602,7 @@ async fn inject_group_results_records_the_resume_state_and_nothing_on_already_ha
     task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
-    let link = |id| TurnLink { id, kind: TurnKind::TaskGroupResult, started_via: None };
+    let link = |id| TurnLink { id, kind: TurnKind::TaskGroupResult, started_via: None, owner: uuid::Uuid::from_u128(1), execution: 0 };
     let InjectOutcome::Injected { .. } =
         task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, Some(link(turns[0])))
             .await

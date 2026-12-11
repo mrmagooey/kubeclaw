@@ -6,6 +6,7 @@ use kubeclaw_store::conversation::{
     load_or_create_conversation, message_state, messages_after, ConversationId, MessageState,
     NewUserRow, Role,
 };
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::schedule::{create_schedule, resume_view, ScheduleId, Trigger};
 use kubeclaw_store::turn::*;
 use kubeclaw_store::PrincipalId;
@@ -57,6 +58,11 @@ fn new_turn(w: &World, owner: Uuid, kind: TurnKind) -> NewTurn {
     }
 }
 
+/// The fence of a row as inserted: its owner at execution 0.
+fn fx(t: &NewTurn) -> Fence {
+    Fence::fresh(t.id, t.owner)
+}
+
 async fn insert_running_row(w: &World, row: &NewTurn) {
     let mut conn = w.pool.acquire().await.unwrap();
     insert_running(&mut conn, row).await.unwrap();
@@ -71,6 +77,8 @@ fn link(id: Uuid, kind: TurnKind) -> TurnLink {
         id,
         kind,
         started_via: None,
+        owner: ME,
+        execution: 0,
     }
 }
 
@@ -181,7 +189,7 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
         input_last_id: Some(7),
         ..Default::default()
     };
-    assert!(merge_resume(&w.pool, t.id, &patch).await.unwrap());
+    assert!(merge_resume(&w.pool, &fx(&t), &patch).await.unwrap());
     let rec = get(&w.pool, t.id)
         .await
         .unwrap()
@@ -196,7 +204,7 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
     // A NULL record starts as {"v": 1}.
     let bare = new_turn(&w, ME, TurnKind::Inbound);
     insert_running_row(&w, &bare).await;
-    assert!(merge_resume(&w.pool, bare.id, &patch).await.unwrap());
+    assert!(merge_resume(&w.pool, &fx(&bare), &patch).await.unwrap());
     assert_eq!(
         get(&w.pool, bare.id)
             .await
@@ -208,20 +216,24 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
         Some(7)
     );
     // No row, queued row and ended row change nothing.
-    assert!(!merge_resume(&w.pool, Uuid::new_v4(), &patch).await.unwrap());
+    assert!(
+        !merge_resume(&w.pool, &Fence::fresh(Uuid::new_v4(), ME), &patch)
+            .await
+            .unwrap()
+    );
     let queued = new_turn(&w, ME, TurnKind::Inbound);
     let mut tx = w.pool.begin().await.unwrap();
     admit_inbound_turn(&mut tx, "c1", None, &queued, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(!merge_resume(&w.pool, queued.id, &patch).await.unwrap());
-    assert!(end(&w.pool, t.id, EndReason::Completed).await.unwrap());
+    assert!(!merge_resume(&w.pool, &fx(&queued), &patch).await.unwrap());
+    assert!(end(&w.pool, &fx(&t), EndReason::Completed).await.unwrap());
     let other = ResumePatch {
         input_last_id: Some(99),
         ..Default::default()
     };
-    assert!(!merge_resume(&w.pool, t.id, &other).await.unwrap());
+    assert!(!merge_resume(&w.pool, &fx(&t), &other).await.unwrap());
     assert_eq!(
         get(&w.pool, t.id)
             .await
@@ -392,7 +404,9 @@ async fn claim_all_foreign_unfinished_ignores_the_lease_excludes_own_rows_and_or
     for t in [&a, &b, &own, &ended] {
         insert_running_row(&w, t).await;
     }
-    end(&w.pool, ended.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&ended), EndReason::Completed)
+        .await
+        .unwrap();
     let queued = new_turn(&w, OTHER, TurnKind::Inbound);
     let mut tx = w.pool.begin().await.unwrap();
     admit_inbound_turn(&mut tx, "c1", None, &queued, false)
@@ -492,7 +506,8 @@ async fn take_over_for_resume_increments_and_stops_at_the_bound() {
     assert!(!take_over_for_resume(&w.pool, Uuid::new_v4(), ME, LEASE, 5)
         .await
         .unwrap());
-    end(&w.pool, t.id, EndReason::Interrupted).await.unwrap();
+    let held = Fence::of(&get(&w.pool, t.id).await.unwrap().unwrap());
+    end(&w.pool, &held, EndReason::Interrupted).await.unwrap();
     assert!(!take_over_for_resume(&w.pool, t.id, ME, LEASE, 9)
         .await
         .unwrap());
@@ -742,7 +757,7 @@ async fn the_claims_can_leave_out_rows_and_release_for_reclaim_parks_a_row_for_c
     assert!(got.iter().any(|r| r.id == mine.id), "{got:?}");
     tx.rollback().await.unwrap();
     // An ended row is not parked.
-    end(&w.pool, a.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&a), EndReason::Completed).await.unwrap();
     assert!(!release_for_reclaim(&w.pool, a.id, OTHER).await.unwrap());
 }
 

@@ -35,8 +35,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::durable::placeholder_fence;
 use futures::FutureExt;
 use kubeclaw_proto::channel::Error as WireError;
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, ResumeRecord, TurnKind, TurnRow, TurnState};
 use kubeclaw_store::PrincipalId;
 use sqlx::Acquire;
@@ -209,6 +211,14 @@ enum RowOutcome {
     Settled(Box<Settled>),
 }
 
+/// The fence of `row` as the table holds it now (the claimed row may predate its takeover). R2 Task 5 replaces this: recovery takes the
+/// row over itself and ends it with the fence that takeover returns.
+async fn current_fence(conn: &mut sqlx::PgConnection, row: &TurnRow) -> Result<Fence, sqlx::Error> {
+    Ok(store::get(&mut *conn, row.id)
+        .await?
+        .map_or_else(|| Fence::of(row), |r| Fence::of(&r)))
+}
+
 /// Settles one claimed row inside `conn` (a savepoint): the writes only, no I/O outside the database.
 async fn settle_row(
     conn: &mut sqlx::PgConnection,
@@ -273,13 +283,16 @@ async fn settle_row(
         (_, TurnState::Queued) => EndReason::Expired,
         (_, _) => EndReason::Interrupted,
     };
+    let fence = current_fence(&mut *conn, &row).await?;
     if reason == EndReason::Interrupted
         && row.state == TurnState::Running
         && end_already_routed(&mut *conn, &row).await?
     {
         // The turn's own End already went out (or is stored for an `acks` instance) and the process died before the row write: the turn
         // completed, and a coded `coordinator_restarted` End would contradict the reply the user has (S3-4).
-        store::end(&mut *conn, row.id, EndReason::Completed).await?;
+        store::end(&mut *conn, &fence, EndReason::Completed)
+            .await
+            .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?; // R2 Task 5
         return Ok(RowOutcome::Settled(Box::new(Settled {
             row,
             reason: EndReason::Completed,
@@ -287,7 +300,9 @@ async fn settle_row(
             send: false,
         })));
     }
-    store::end(&mut *conn, row.id, reason).await?;
+    store::end(&mut *conn, &fence, reason)
+        .await
+        .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?; // R2 Task 5
     if reason == EndReason::Interrupted {
         // The turn's pending, non-parked approvals can never be decided now (no live registry holds them): at startup
         // `sweep_on_start` already cancelled every one; this is the per-turn form for the 30 s loop.
@@ -577,7 +592,13 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         if control.is_live(&row.id.to_string()) {
             continue;
         }
-        match store::end(pool, row.id, EndReason::Interrupted).await {
+        match store::end(
+            pool,
+            &placeholder_fence(pool, row.id).await,
+            EndReason::Interrupted,
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -676,7 +697,13 @@ async fn admit_runs(
                 // The key's queue is full (or the same key is somehow already held): the row cannot run.
                 Entered::Busy(_) | Entered::Duplicate => {
                     tracing::warn!(turn_id = %row.id, "recovery: no queue room for a recovered turn; ending it expired");
-                    if let Err(e) = store::end(pool, row.id, EndReason::Expired).await {
+                    if let Err(e) = store::end(
+                        pool,
+                        &placeholder_fence(pool, row.id).await,
+                        EndReason::Expired,
+                    )
+                    .await
+                    {
                         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending an over-cap turn row failed");
                         release_for_reclaim(pool, rec.deps.background.instance_id(), row.id).await;
                         continue;
@@ -737,7 +764,13 @@ async fn admit_runs(
 
 /// Ends a taken-over row `interrupted` and cancels its pending approvals (the database half of [`end_resume_refused`]).
 async fn settle_refused_row(pool: &sqlx::PgPool, row: &TurnRow) -> Result<(), sqlx::Error> {
-    store::end(pool, row.id, EndReason::Interrupted).await?;
+    store::end(
+        pool,
+        &placeholder_fence(pool, row.id).await,
+        EndReason::Interrupted,
+    )
+    .await
+    .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?; // R2 Task 5
     kubeclaw_store::approval_request::cancel_pending_for_turn(pool, &row.id.to_string()).await?;
     Ok(())
 }
@@ -976,7 +1009,9 @@ async fn send_end(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow, r
     if row.kind == TurnKind::Scheduled && reason == EndReason::Interrupted {
         settle_scheduled_pending(deps, sink, &turn_id, &row.channel_instance_id, outcome).await;
     }
-    if let Err(e) = store::set_end_routed(&deps.pool, row.id).await {
+    if let Err(e) =
+        store::set_end_routed(&deps.pool, &placeholder_fence(&deps.pool, row.id).await).await
+    {
         tracing::warn!(error = %e, turn_id = %turn_id, "recovery: recording end_routed_at failed");
     }
 }

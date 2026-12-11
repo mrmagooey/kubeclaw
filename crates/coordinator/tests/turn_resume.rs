@@ -343,13 +343,19 @@ async fn seed_inbound_row_with_id(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    turn_store::null_payload(pool, id).await.unwrap();
-    turn_store::set_conversation_id(pool, id, conv.0)
+    turn_store::null_payload(pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
         .await
         .unwrap();
-    assert!(turn_store::merge_resume(pool, id, &inbound_patch(input))
+    turn_store::set_conversation_id(pool, &kubeclaw_store::fence::Fence::fresh(id, dead), conv.0)
         .await
-        .unwrap());
+        .unwrap();
+    assert!(turn_store::merge_resume(
+        pool,
+        &kubeclaw_store::fence::Fence::fresh(id, dead),
+        &inbound_patch(input)
+    )
+    .await
+    .unwrap());
     abandon(pool, id, dead).await;
     Seed { id, conv }
 }

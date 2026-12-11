@@ -4278,11 +4278,12 @@ async fn persist_user_row(
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
-        durable::turn_link(ctx, match ctx.kind {
+        durable::turn_link(&deps.pool, ctx, match ctx.kind {
             TurnKind::Inbound => Some(kubeclaw_store::turn::TurnKind::Inbound),
             TurnKind::Scheduled => Some(kubeclaw_store::turn::TurnKind::Scheduled),
             _ => None,
-        }),
+        })
+        .await,
     )
     .await;
     if owned_blobs.is_empty() {
@@ -4701,7 +4702,8 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
                 if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
                     if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
-                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
+                        let f = durable::placeholder_fence(&deps.pool, id).await; // R2 Task 5
+                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, &f).await {
                             tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
                         }
                     }
@@ -5486,7 +5488,7 @@ async fn persist_followup(
                 &f.member.assistant_content,
                 &f.member.tool_content,
                 flip,
-                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)),
+                durable::turn_link(&deps.pool, ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)).await,
             )
             .await?
         }
@@ -5520,7 +5522,7 @@ async fn persist_followup(
                 &bind_shas,
                 &serde_json::Value::Array(assistant),
                 &tool_rows,
-                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)),
+                durable::turn_link(&deps.pool, ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)).await,
             )
             .await?
         }

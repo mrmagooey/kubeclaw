@@ -956,12 +956,12 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
                 patch.weak_sender = text("weak_sender");
             }
         }
-        let recorded = crate::turn::merge_resume(&mut *tx, turn.id, &patch).await.context("append_user_row: record the turn resume state")?;
+        let recorded = crate::turn::merge_resume(&mut *tx, &turn.fence(), &patch).await.context("append_user_row: record the turn resume state")?;
         if !recorded {
             // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
             tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
         }
-        crate::turn::null_payload(&mut *tx, turn.id).await.context("append_user_row: null the turn payload")?;
+        crate::turn::null_payload(&mut *tx, &turn.fence()).await.context("append_user_row: null the turn payload")?;
     }
     tx.commit().await.context("append_user_row: commit")?;
     Ok(id)

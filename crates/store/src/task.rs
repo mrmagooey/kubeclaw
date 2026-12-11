@@ -1464,9 +1464,10 @@ pub async fn inject_result(
     }
     // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
     if let Some(turn) = turn {
+        let fence = turn.fence();
         crate::turn::merge_resume(
             &mut *tx,
-            turn.id,
+            &fence,
             &crate::turn::ResumePatch {
                 phase: Some(crate::turn::ResumePhase::Input),
                 input_last_id: Some(ids[1]),

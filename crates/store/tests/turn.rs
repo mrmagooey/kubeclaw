@@ -1,5 +1,6 @@
 //! The durable turn table and its store module (docs/specs/2026-11-30-v2-durable-turns.md T2-T5, T12; migration 0091).
 
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::inbound::mark_inbound_seen;
 use kubeclaw_store::retention::prune_turns_batch;
 use kubeclaw_store::turn::*;
@@ -40,6 +41,11 @@ fn new_turn(w: &World, owner: Uuid) -> NewTurn {
         lease: LEASE,
         resume: None,
     }
+}
+
+/// The fence of a row as admitted: its owner at execution 0.
+fn fx(t: &NewTurn) -> Fence {
+    Fence::fresh(t.id, t.owner)
 }
 
 async fn admit(w: &World, key: Option<&str>, row: &NewTurn, running: bool) -> AdmitOutcome {
@@ -181,7 +187,7 @@ async fn release_ends_the_row_and_frees_the_key() {
     let t = new_turn(&w, ME);
     admit(&w, Some("k1"), &t, false).await;
     let mut tx = w.pool.begin().await.unwrap();
-    assert!(release_inbound_turn(&mut tx, "c1", "k1", t.id)
+    assert!(release_inbound_turn(&mut tx, "c1", "k1", &fx(&t))
         .await
         .unwrap());
     tx.commit().await.unwrap();
@@ -203,8 +209,8 @@ async fn release_without_a_key_only_ends_the_row() {
     let w = world().await;
     let t = new_turn(&w, ME);
     admit(&w, None, &t, true).await;
-    assert!(release(&w.pool, t.id).await.unwrap());
-    assert!(!release(&w.pool, t.id).await.unwrap());
+    assert!(release(&w.pool, &fx(&t)).await.unwrap());
+    assert!(!release(&w.pool, &fx(&t)).await.unwrap());
 }
 
 #[tokio::test]
@@ -212,18 +218,18 @@ async fn transitions_and_idempotent_end() {
     let w = world().await;
     let t = new_turn(&w, ME);
     admit(&w, None, &t, false).await;
-    assert!(mark_running(&w.pool, t.id, OTHER, LEASE).await.unwrap());
+    assert!(mark_running(&w.pool, &fx(&t), LEASE).await.unwrap());
     let r = get(&w.pool, t.id).await.unwrap().unwrap();
-    assert_eq!((r.state, r.owner_instance), (TurnState::Running, OTHER));
+    assert_eq!((r.state, r.owner_instance), (TurnState::Running, ME));
     assert!(r.started_at.is_some());
     assert!(
-        !mark_running(&w.pool, t.id, ME, LEASE).await.unwrap(),
+        !mark_running(&w.pool, &fx(&t), LEASE).await.unwrap(),
         "only queued rows start"
     );
 
-    assert!(end(&w.pool, t.id, EndReason::Completed).await.unwrap());
+    assert!(end(&w.pool, &fx(&t), EndReason::Completed).await.unwrap());
     assert!(
-        !end(&w.pool, t.id, EndReason::Failed).await.unwrap(),
+        !end(&w.pool, &fx(&t), EndReason::Failed).await.unwrap(),
         "the first end wins"
     );
     let r = get(&w.pool, t.id).await.unwrap().unwrap();
@@ -231,10 +237,14 @@ async fn transitions_and_idempotent_end() {
         (r.state, r.end_reason),
         (TurnState::Ended, Some(EndReason::Completed))
     );
-    assert!(!mark_running(&w.pool, t.id, ME, LEASE).await.unwrap());
-    assert!(!end(&w.pool, Uuid::new_v4(), EndReason::Failed)
-        .await
-        .unwrap());
+    assert!(!mark_running(&w.pool, &fx(&t), LEASE).await.unwrap());
+    assert!(!end(
+        &w.pool,
+        &Fence::fresh(Uuid::new_v4(), ME),
+        EndReason::Failed
+    )
+    .await
+    .unwrap());
 }
 
 #[tokio::test]
@@ -264,12 +274,12 @@ async fn payload_is_nulled_once_and_on_end() {
     let w = world().await;
     let t = new_turn(&w, ME);
     admit(&w, None, &t, false).await;
-    assert!(null_payload(&w.pool, t.id).await.unwrap());
-    assert!(!null_payload(&w.pool, t.id).await.unwrap());
+    assert!(null_payload(&w.pool, &fx(&t)).await.unwrap());
+    assert!(!null_payload(&w.pool, &fx(&t)).await.unwrap());
     assert!(get(&w.pool, t.id).await.unwrap().unwrap().payload.is_none());
     let t2 = new_turn(&w, ME);
     admit(&w, None, &t2, false).await;
-    end(&w.pool, t2.id, EndReason::Failed).await.unwrap();
+    end(&w.pool, &fx(&t2), EndReason::Failed).await.unwrap();
     assert!(get(&w.pool, t2.id)
         .await
         .unwrap()
@@ -285,11 +295,13 @@ async fn renew_and_release_leases_touch_only_this_owners_unfinished_rows() {
     for t in [&mine, &theirs, &done] {
         admit(&w, None, t, true).await;
     }
-    end(&w.pool, done.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&done), EndReason::Completed)
+        .await
+        .unwrap();
     for t in [&mine, &theirs, &done] {
         lapse(&w, t.id).await;
     }
-    assert_eq!(renew_leases(&w.pool, ME, LEASE).await.unwrap(), 1);
+    assert_eq!(renew_leases(&w.pool, ME, LEASE).await.unwrap().len(), 1);
     let lease = |id| get(&w.pool, id);
     // Compared against the database clock (the leases are set from it), not the test host's.
     let db_now = || async {
@@ -326,7 +338,9 @@ async fn claim_lapsed_returns_only_lapsed_rows_of_other_owners_oldest_first() {
         .execute(&w.pool)
         .await
         .unwrap();
-    end(&w.pool, done.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&done), EndReason::Completed)
+        .await
+        .unwrap();
     for t in [&a, &b, &own, &done] {
         lapse(&w, t.id).await;
     }
@@ -393,9 +407,9 @@ async fn end_routed_and_conversation_id() {
     .fetch_one(&w.pool)
     .await
     .unwrap();
-    assert!(set_conversation_id(&w.pool, t.id, conv).await.unwrap());
-    assert!(set_end_routed(&w.pool, t.id).await.unwrap());
-    assert!(!set_end_routed(&w.pool, t.id).await.unwrap());
+    assert!(set_conversation_id(&w.pool, &fx(&t), conv).await.unwrap());
+    assert!(set_end_routed(&w.pool, &fx(&t)).await.unwrap());
+    assert!(!set_end_routed(&w.pool, &fx(&t)).await.unwrap());
     let r = get(&w.pool, t.id).await.unwrap().unwrap();
     assert_eq!(r.conversation_id, Some(conv));
     assert!(r.end_routed_at.is_some());
@@ -430,7 +444,7 @@ async fn conversation_erase_removes_the_conversations_turn_rows() {
     for t in [&with_id, &by_ref, &other_room] {
         admit(&w, None, t, false).await;
     }
-    set_conversation_id(&w.pool, with_id.id, conv)
+    set_conversation_id(&w.pool, &fx(&with_id), conv)
         .await
         .unwrap();
     kubeclaw_store::conversation::erase(&w.pool, "c1", "room")
@@ -455,10 +469,10 @@ async fn retention_deletes_only_old_ended_rows() {
     admit(&w, None, &new_ended, true).await;
     admit(&w, None, &old_running, true).await;
     admit(&w, None, &old_queued, false).await;
-    end(&w.pool, old_ended.id, EndReason::Completed)
+    end(&w.pool, &fx(&old_ended), EndReason::Completed)
         .await
         .unwrap();
-    end(&w.pool, new_ended.id, EndReason::Completed)
+    end(&w.pool, &fx(&new_ended), EndReason::Completed)
         .await
         .unwrap();
     sqlx::query("UPDATE turn SET created_at = now() - interval '60 days', started_at = now() - interval '60 days' WHERE id <> $1")
@@ -486,7 +500,7 @@ async fn retention_respects_the_batch_limit() {
     for _ in 0..3 {
         let t = new_turn(&w, ME);
         admit(&w, None, &t, true).await;
-        end(&w.pool, t.id, EndReason::Failed).await.unwrap();
+        end(&w.pool, &fx(&t), EndReason::Failed).await.unwrap();
     }
     sqlx::query("UPDATE turn SET ended_at = now() - interval '40 days'")
         .execute(&w.pool)
@@ -583,6 +597,8 @@ fn link(id: Uuid) -> TurnLink {
         id,
         kind: TurnKind::Inbound,
         started_via: None,
+        owner: ME,
+        execution: 0,
     }
 }
 

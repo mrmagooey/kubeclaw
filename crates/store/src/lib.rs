@@ -30,6 +30,7 @@ pub mod conversation;
 pub mod coordinator_instance;
 pub mod db;
 pub mod egress;
+pub mod fence;
 #[doc(hidden)]
 pub mod fixture;
 pub mod hook_config;

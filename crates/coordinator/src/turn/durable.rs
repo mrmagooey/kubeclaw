@@ -10,6 +10,7 @@
 use std::time::Duration;
 
 use kubeclaw_proto::channel::AttachmentRef;
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, NewTurn, TurnKind};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -93,15 +94,21 @@ pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
 }
 
 /// The store link of a turn whose input a store write commits (`resume` record): `None` when `kind` is `None` or the turn id is not a
-/// uuid (a test's `"t1"`), which has no row.
-pub fn turn_link(
+/// uuid (a test's `"t1"`), which has no row. The link carries the row's current owner and execution (R2 Task 5 replaces this with the
+/// fence the turn captured at registration).
+pub async fn turn_link(
+    pool: &PgPool,
     ctx: &super::TurnContext,
     kind: Option<TurnKind>,
 ) -> Option<kubeclaw_store::turn::TurnLink> {
+    let id = turn_uuid(&ctx.turn_id.0)?;
+    let f = placeholder_fence(pool, id).await;
     Some(kubeclaw_store::turn::TurnLink {
-        id: turn_uuid(&ctx.turn_id.0)?,
+        id,
         kind: kind?,
         started_via: ctx.started_via.as_deref().map(str::to_string),
+        owner: f.owner,
+        execution: f.execution,
     })
 }
 
@@ -176,10 +183,20 @@ pub fn running_row(
     }
 }
 
+/// The fence of `id`'s row as it stands, or an owner-less fence for a missing row (which then passes: [`kubeclaw_store::fence`]).
+/// R2 Task 5 replaces this placeholder with the fence the turn captured at registration.
+pub async fn placeholder_fence(pool: &PgPool, id: Uuid) -> Fence {
+    match store::get(pool, id).await {
+        Ok(Some(row)) => Fence::of(&row),
+        _ => Fence::fresh(id, Uuid::nil()),
+    }
+}
+
 /// Best-effort: ends the row of `turn_id` with `reason`. A turn id that is not a uuid has no row; a database error is logged only.
 pub async fn end_row(pool: &PgPool, turn_id: &str, reason: EndReason) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    if let Err(e) = store::end(pool, id, reason).await {
+    let f = placeholder_fence(pool, id).await; // R2 Task 5
+    if let Err(e) = store::end(pool, &f, reason).await {
         tracing::warn!(error = %e, turn_id = %turn_id, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
     }
 }
@@ -199,9 +216,10 @@ pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
 }
 
 /// Best-effort: `queued -> running` for the queued inbound path (T4).
-pub async fn mark_running(pool: &PgPool, owner: Uuid, turn_id: &str) {
+pub async fn mark_running(pool: &PgPool, _owner: Uuid, turn_id: &str) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    if let Err(e) = store::mark_running(pool, id, owner, LEASE).await {
+    let f = placeholder_fence(pool, id).await; // R2 Task 5: the row's owner and execution (a recovered row is already taken over)
+    if let Err(e) = store::mark_running(pool, &f, LEASE).await {
         tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
     }
 }
@@ -209,7 +227,8 @@ pub async fn mark_running(pool: &PgPool, owner: Uuid, turn_id: &str) {
 /// Best-effort: records the conversation of a turn once known.
 pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    if let Err(e) = store::set_conversation_id(pool, id, conversation).await {
+    let f = placeholder_fence(pool, id).await; // R2 Task 5
+    if let Err(e) = store::set_conversation_id(pool, &f, conversation).await {
         tracing::warn!(error = %e, turn_id = %turn_id, "recording the turn row's conversation failed");
     }
 }
@@ -267,7 +286,8 @@ impl Drop for TurnRowGuard {
         };
         let pool = self.pool.clone();
         rt.spawn(async move {
-            if let Err(e) = store::end(&pool, id, EndReason::Failed).await {
+            let f = placeholder_fence(&pool, id).await; // R2 Task 5
+            if let Err(e) = store::end(&pool, &f, EndReason::Failed).await {
                 tracing::warn!(error = %e, turn_id = %id, "ending the turn row after an abnormal exit failed; recovery will settle it");
             }
         });

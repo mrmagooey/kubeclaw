@@ -246,8 +246,10 @@ async fn seed_running_inbound(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    turn_store::null_payload(pool, id).await.unwrap();
-    turn_store::set_conversation_id(pool, id, conv.0)
+    turn_store::null_payload(pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
+        .await
+        .unwrap();
+    turn_store::set_conversation_id(pool, &kubeclaw_store::fence::Fence::fresh(id, dead), conv.0)
         .await
         .unwrap();
     abandon(pool, id, dead, 5).await;
