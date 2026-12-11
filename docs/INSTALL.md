@@ -3439,6 +3439,8 @@ scheduled firing that crashed before its prompt was stored is run again from scr
 coordinator leaves its running rows `running` (and releases their leases) so the next process resumes them, and after a SIGKILL or a node loss the new
 process resumes every row the dead one owned, with no lease to wait out.
 
+**Fencing: overlapping processes cannot double-write a turn.** A running turn holds a 60 s lease that its process renews every 20 s; a renewal that fails or times out (10 s) is retried after 5 s. A turn whose renewal has not been confirmed for 40 s stops itself: it ends with `outcome="fenced"` in `kubeclaw_turns_total`, sends no End and writes nothing more. Every database write of a turn (its row, transcript, messages, tasks, approvals, audit rows, tool-call rows, quota consumption) is also rejected once another process owns the turn, so two overlapping processes cannot both write one turn. The limits are two. Side effects outside Postgres are not undone: an LLM call in flight, a tool Job, an egress request and a frame already sent still happen. A call already in flight when its turn is fenced still records its usage, because the tokens were spent.
+
 - **What is lost.** Tools are never re-run by resume. A tool call that was in flight is closed with an error result that the model reads:
   "The coordinator restarted while this tool call was in progress; it may or may not have completed. Check before repeating it." (or, for a call that was
   waiting for approval, "This tool call was waiting for approval when the coordinator restarted; it did not run."), and the model decides what to do next.
