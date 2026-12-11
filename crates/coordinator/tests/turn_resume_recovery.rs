@@ -2477,3 +2477,125 @@ async fn a_refusal_during_the_drain_ends_the_row_failed() {
 async fn row_fence(pool: &sqlx::PgPool, id: uuid::Uuid) -> kubeclaw_store::fence::Fence {
     kubeclaw_store::fence::Fence::of(&turn_store::get(pool, id).await.unwrap().unwrap())
 }
+
+/// HA-D2: a takeover that waits behind a row lock gives up after the claim transaction's `lock_timeout`. The savepoint of that row rolls
+/// back and the row is left for the next pass; the rows behind it are still settled, and the pass returns within a few seconds. The
+/// lock is made real by a trigger that makes the takeover of one row wait for a lock another connection holds `FOR SHARE` (a frozen
+/// writer's fence). A row that connection holds itself is skipped by the claim (`SKIP LOCKED`) and stays untouched.
+#[tokio::test]
+async fn a_takeover_that_waits_on_a_row_lock_times_out_and_leaves_the_row_while_the_others_settle()
+{
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-lt", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-lt", "c1", user).await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            seed_running_row(
+                &pool,
+                TurnKind::TaskResult,
+                "chan-lt",
+                "c1",
+                user,
+                conv,
+                format!("task-{i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    let (stuck, frozen, fine) = (ids[0], ids[1], ids[2]);
+    // Taking `stuck` over needs a lock on `frozen`, which another connection holds `FOR SHARE`.
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION wait_on_frozen() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF OLD.id = '{stuck}' THEN PERFORM 1 FROM turn WHERE id = '{frozen}' FOR UPDATE; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER wait_on_frozen BEFORE UPDATE ON turn FOR EACH ROW EXECUTE FUNCTION wait_on_frozen();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR SHARE")
+        .bind(frozen)
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    let p = process(&pool);
+    let rec = p.recovery(3, 3600, true);
+    let t0 = std::time::Instant::now();
+    let counts = recover_pass(&rec).await.unwrap();
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_secs(4),
+        "the pass is bounded: {took:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(1500),
+        "the takeover did wait for the lock: {took:?}"
+    );
+    assert_eq!(
+        counts.interrupted, 1,
+        "only the free row settled: {counts:?}"
+    );
+    assert_eq!(
+        until_ended(&pool, fine).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    for id in [stuck, frozen] {
+        let r = row(&pool, id).await;
+        assert_eq!(r.state, TurnState::Running, "{r:?}");
+        assert_ne!(r.owner_instance, p.id(), "left unclaimed: {r:?}");
+        assert_eq!(r.execution, 0, "{r:?}");
+    }
+    // The writer lets go and the trigger is gone: the next pass settles both.
+    writer.rollback().await.unwrap();
+    sqlx::raw_sql("DROP TRIGGER wait_on_frozen ON turn")
+        .execute(&pool)
+        .await
+        .unwrap();
+    recover_pass(&rec).await.unwrap();
+    until_ended(&pool, stuck).await;
+    until_ended(&pool, frozen).await;
+}
+
+/// HA-D2: an orphan of this process that stopped itself (`LeaseLost`, database unreachable at the time) is ended by the sweep WITH a
+/// coded End; an ordinary orphan still gets none.
+#[tokio::test]
+async fn the_orphan_sweep_sends_an_end_for_a_locally_fenced_orphan_only() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-lf", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+    let mut ids = Vec::new();
+    for conv_ref in ["c-fenced", "c-plain"] {
+        let id = seed_plain_inbound(&pool, "chan-lf", conv_ref, user).await;
+        abandon(&pool, id, p.id(), 50).await;
+        ids.push(id);
+    }
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(ids.clone())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (fenced, plain) = (ids[0], ids[1]);
+    p.deps.live_turns.note_locally_fenced(&fenced.to_string());
+    let rec = p.recovery(3, 3600, true);
+    recover_pass(&rec).await.unwrap();
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 2, "{counts:?}");
+    let r = until_ended(&pool, fenced).await;
+    assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    until_row(&pool, fenced, "End routed", |r| r.end_routed_at.is_some()).await;
+    let r = until_ended(&pool, plain).await;
+    assert!(
+        r.end_routed_at.is_none(),
+        "an ordinary orphan gets no End: {r:?}"
+    );
+    assert!(
+        !p.deps.live_turns.is_locally_fenced(&fenced.to_string()),
+        "the note is consumed"
+    );
+}

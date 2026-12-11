@@ -639,6 +639,23 @@ pub async fn take_over_for_resume(
         == 1)
 }
 
+/// The longest a takeover waits for a row lock inside a recovery transaction (HA-D2: a frozen writer may hold `FOR SHARE` from
+/// [`crate::fence::fence`] for as long as it is frozen).
+pub const TAKE_OVER_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// First statement of a recovery transaction that calls [`take_over`] or [`take_over_for_resume`]: `SET LOCAL lock_timeout` to
+/// [`TAKE_OVER_LOCK_TIMEOUT`], so a takeover behind a writer's open row lock fails (SQLSTATE `55P03`) instead of waiting for it. It
+/// lasts to the end of the transaction; the per-row savepoint rollback leaves the row for the next pass.
+pub async fn set_take_over_lock_timeout(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "SET LOCAL lock_timeout = '{}ms'",
+        TAKE_OVER_LOCK_TIMEOUT.as_millis()
+    ))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The owner a row is parked under by [`release_for_reclaim`]: no process has the nil instance id, so only a claimer takes the row.
 pub const NIL_OWNER: Uuid = Uuid::nil();
 

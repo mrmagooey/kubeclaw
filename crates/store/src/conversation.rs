@@ -934,6 +934,8 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
         .context("append_user_row: consume the pending retraction")?
         .is_some();
         if matched {
+            // Lock order: conversation here, the turn row later (`record_input`); `insert_summary_if_newer` goes turn row, then
+            // conversation. They cannot overlap for one turn (see its doc): the user row is appended before the body that summarises.
             sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE")
                 .bind(conv)
                 .fetch_one(&mut *tx)
@@ -1208,6 +1210,12 @@ pub async fn find_tool_use_name(
 /// The conversation row lock serialises concurrent inserts so NOT EXISTS
 /// cannot pass for both. It is held only for this statement, never across
 /// the summarize LLM call.
+///
+/// Lock order (pinned): with a fence, the TURN row first (`begin_guarded`'s `FOR SHARE`), then the CONVERSATION row. The retraction
+/// branch of [`append_user_row_for_turn`] takes them the other way round (conversation, then the turn row through `record_input`). The
+/// two cannot run concurrently for one turn today: the user row is appended before the turn's body starts and a summary is written only
+/// from the body, in the same task; and another turn of the conversation holds a different turn row. A new caller that could overlap
+/// them for one turn would deadlock (40P01) and must take the turn row first.
 #[allow(clippy::too_many_arguments)] // the turn's fence is the eighth
 pub async fn insert_summary_if_newer(
     pool: &PgPool,

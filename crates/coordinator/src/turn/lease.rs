@@ -13,8 +13,15 @@ use tokio::time::Instant;
 
 use super::durable::RENEW_EVERY;
 
-/// The client timeout of one renewal statement (`LEASE / 6`, the agent-run heartbeat shape); a timeout counts as unconfirmed.
-pub const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// The client timeout of one renewal statement; a timeout counts as unconfirmed. Short enough that a retry which starts at the 35 s
+/// mark can still finish before the 40 s self-stop (`SELF_STOP_AFTER`): 35 s + 5 s.
+pub const RENEW_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a turn that stopped itself (`LeaseLost`) keeps asking the database whether its row is still its own, before it leaves the
+/// row to the orphan sweep (`LiveTurns::note_locally_fenced`).
+pub const RECHECK_BOUND: Duration = Duration::from_secs(30);
+/// The client timeout of one such row check, and the pause between two.
+pub const RECHECK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const RECHECK_PAUSE: Duration = Duration::from_secs(1);
 /// The next renewal after a failed or timed-out one runs this soon, not after the full [`RENEW_EVERY`] (the self-stop allows 40 s, so a
 /// single lost renewal must leave room for a retry).
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -24,6 +31,8 @@ pub const SELF_STOP_AFTER: Duration = Duration::from_secs(40);
 /// The instant of the last confirmed renewal and how long it stays good.
 pub struct LeaseClock {
     allowed: Duration,
+    /// [`RECHECK_BOUND`]; tests shorten it.
+    recheck_bound: Duration,
     confirmed: watch::Sender<Instant>,
     self_stop_disabled: AtomicBool,
 }
@@ -39,6 +48,7 @@ impl LeaseClock {
     pub fn new(allowed: Duration) -> Self {
         Self {
             allowed,
+            recheck_bound: RECHECK_BOUND,
             confirmed: watch::channel(Instant::now()).0,
             self_stop_disabled: AtomicBool::new(false),
         }
@@ -66,6 +76,16 @@ impl LeaseClock {
 
     pub fn allowed(&self) -> Duration {
         self.allowed
+    }
+
+    /// How long a self-stopped turn keeps checking its row (tests shorten it).
+    pub fn with_recheck_bound(mut self, bound: Duration) -> Self {
+        self.recheck_bound = bound;
+        self
+    }
+
+    pub fn recheck_bound(&self) -> Duration {
+        self.recheck_bound
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Instant> {

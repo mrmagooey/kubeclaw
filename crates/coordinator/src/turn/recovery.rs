@@ -188,9 +188,18 @@ struct Settled {
     /// Whether the coded End is sent. False only for an orphan of the sweep that no recovery took over: its End (if it ever had one)
     /// went out live, and a second one would be spurious (and a duplicate `channel_outbound` row on an `acks` instance).
     send: bool,
+    /// The End carries `lease_lost` instead of `coordinator_restarted`: an orphan of this very process whose turn stopped itself
+    /// because its renewals stalled and whose own row check could not reach the database (`LiveTurns::note_locally_fenced`).
+    lease_lost: bool,
 }
 
-fn end_error(reason: EndReason) -> WireError {
+fn end_error(reason: EndReason, lease_lost: bool) -> WireError {
+    if lease_lost {
+        return WireError {
+            code: super::LEASE_LOST_CODE.to_string(),
+            message: super::LEASE_LOST_MESSAGE.to_string(),
+        };
+    }
     WireError {
         code: RESTARTED_CODE.to_string(),
         message: match reason {
@@ -307,6 +316,7 @@ async fn settle_row(
             reason: EndReason::Completed,
             label,
             send: false,
+            lease_lost: false,
         })));
     }
     store::end(&mut *conn, &fence, reason)
@@ -323,6 +333,7 @@ async fn settle_row(
         reason,
         label,
         send: true,
+        lease_lost: false,
     })))
 }
 
@@ -390,6 +401,9 @@ async fn claim_batch(
         anyhow::bail!("injected claim failure");
     }
     let mut tx = pool.begin().await?;
+    // HA-D2: a takeover waits behind a frozen writer's open `FOR SHARE` for at most this long; the savepoint of that row then rolls
+    // back and the row is left for the next pass.
+    store::set_take_over_lock_timeout(&mut tx).await?;
     let rows = if startup && rec.claim_all {
         store::claim_all_foreign_unfinished_excluding(&mut tx, me, limit, exclude).await?
     } else {
@@ -624,12 +638,17 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         // A row recovery took over (`resume_count > 0`: a takeover whose run never started) was cut with no End of its own, so it gets
         // the coded one. Any other orphan is a normal turn whose end write was lost (its reply and End already went out live): it is
         // ended and healed only.
-        let send = row.resume_count > 0;
+        // An orphan this process stopped itself (its turn took `LeaseLost`, and the database never answered the row check) also gets
+        // an End: the turn sent none, and the user would be left in silence. It carries `lease_lost`.
+        let locally_fenced = rec.deps.live_turns.take_locally_fenced(&row.id.to_string());
+        let send = row.resume_count > 0 || locally_fenced;
+        let lease_lost = locally_fenced && row.resume_count == 0;
         out.push(Settled {
             row,
             reason: EndReason::Interrupted,
             label: None,
             send,
+            lease_lost,
         });
     }
     out
@@ -719,6 +738,7 @@ async fn admit_runs(
                         reason: EndReason::Expired,
                         label: None,
                         send: true,
+                        lease_lost: false,
                     });
                 }
                 // Shutting down: the row stays owned by this process and its lease is released at the end of `serve`.
@@ -758,6 +778,7 @@ async fn admit_runs(
                             reason: EndReason::Interrupted,
                             label: Some(Outcome::Refused),
                             send: true,
+                            lease_lost: false,
                         });
                     }
                     Entered::Shutdown => {
@@ -798,7 +819,7 @@ pub async fn end_resume_refused(
     }
     note_recovered("interrupted", 1);
     note_resume(row.kind.as_str(), outcome.as_str());
-    send_end(deps, sink, row, EndReason::Interrupted).await;
+    send_end(deps, sink, row, EndReason::Interrupted, false).await;
 }
 
 /// Eager heal of the interrupted turns' histories, AFTER the claim transaction (so the row locks are not held across it), HOLDING
@@ -858,7 +879,7 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
             note_resume(s.row.kind.as_str(), outcome.as_str());
         }
         if s.send {
-            send_end(&rec.deps, &rec.sink, &s.row, s.reason).await;
+            send_end(&rec.deps, &rec.sink, &s.row, s.reason, s.lease_lost).await;
         }
     }
 }
@@ -1017,14 +1038,20 @@ pub async fn settle_scheduled_pending(
 
 /// Sends the coded End of an ended row and records that the End path took it. A scheduled turn's pending delivery is cleared when its End
 /// was delivered or cannot be redelivered (a non-acks instance buffers in memory only), so a lost End never wedges the schedule.
-async fn send_end(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow, reason: EndReason) {
+async fn send_end(
+    deps: &TurnDeps,
+    sink: &RegistryOutboundSink,
+    row: &TurnRow,
+    reason: EndReason,
+    lease_lost: bool,
+) {
     let turn_id = row.id.to_string();
     let outcome = sink
         .end_recovered(
             &row.channel_instance_id,
             &turn_id,
             &row.conversation_ref,
-            end_error(reason),
+            end_error(reason, lease_lost),
         )
         .await;
     use crate::channel::registry::RouteOutcome;
@@ -1098,4 +1125,29 @@ pub fn spawn_recovery_loop(
             });
         }
     })
+}
+
+#[cfg(test)]
+mod end_code_tests {
+    use super::*;
+
+    #[test]
+    fn a_locally_fenced_orphan_gets_the_lease_lost_code_and_every_other_end_the_restart_code() {
+        let e = end_error(EndReason::Interrupted, true);
+        assert_eq!(
+            (e.code.as_str(), e.message.as_str()),
+            (
+                super::super::LEASE_LOST_CODE,
+                super::super::LEASE_LOST_MESSAGE
+            )
+        );
+        assert_eq!(
+            end_error(EndReason::Interrupted, false).code,
+            RESTARTED_CODE
+        );
+        assert_eq!(
+            end_error(EndReason::Expired, false).message,
+            EXPIRED_MESSAGE
+        );
+    }
 }

@@ -22,7 +22,13 @@ pub struct LiveTurns {
     clock: Arc<LeaseClock>,
     /// Execution epochs recovery announced for a run it is about to start (`expect_epoch`); `register` takes the turn's entry.
     expected: Mutex<HashMap<String, i32>>,
+    /// Turns this process stopped itself (`LeaseLost`) whose row check never got an answer from the database: the orphan sweep sends
+    /// their End (`note_locally_fenced`, `take_locally_fenced`). Small by construction (bounded, see `LOCALLY_FENCED_MAX`).
+    locally_fenced: Mutex<std::collections::HashSet<String>>,
 }
+
+/// The most turn ids `LiveTurns::note_locally_fenced` keeps (a database that stays away for long cannot grow it without bound).
+const LOCALLY_FENCED_MAX: usize = 1024;
 
 impl Default for LiveTurns {
     fn default() -> Self {
@@ -149,7 +155,30 @@ impl std::error::Error for DuplicateTurn {}
 impl LiveTurns {
     /// A set whose admission and self-stop read `clock` (tests pass a short one).
     pub fn with_lease_clock(clock: Arc<LeaseClock>) -> Self {
-        Self { inner: Mutex::new(HashMap::new()), clock, expected: Mutex::new(HashMap::new()) }
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            clock,
+            expected: Mutex::new(HashMap::new()),
+            locally_fenced: Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Records a turn that stopped itself because its renewals stalled and whose row could not be checked (the database did not answer):
+    /// the orphan sweep ends its row and sends its End. A no-op past `LOCALLY_FENCED_MAX` ids.
+    pub fn note_locally_fenced(&self, turn_id: &str) {
+        let mut set = self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner());
+        if set.len() < LOCALLY_FENCED_MAX {
+            set.insert(turn_id.to_string());
+        }
+    }
+
+    /// Whether [`Self::note_locally_fenced`] recorded the turn; forgets it.
+    pub fn take_locally_fenced(&self, turn_id: &str) -> bool {
+        self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner()).remove(turn_id)
+    }
+
+    pub fn is_locally_fenced(&self, turn_id: &str) -> bool {
+        self.locally_fenced.lock().unwrap_or_else(|e| e.into_inner()).contains(turn_id)
     }
 
     pub fn lease_clock(&self) -> &Arc<LeaseClock> {

@@ -144,6 +144,14 @@ impl RegistryOutboundSink {
         match kubeclaw_store::turn::end(&mut *tx, &fence, reason).await {
             Ok(_) => {}
             Err(kubeclaw_store::fence::FenceError::Fenced) => return Err(StoreEndError::Fenced),
+            // A timeout is only fenced when the row says so; the transaction is dropped (rolled back) either way.
+            Err(e @ kubeclaw_store::fence::FenceError::TimedOut(_)) => {
+                drop(tx);
+                return Err(match kubeclaw_store::fence::settle_timeout(pool, &fence, e).await {
+                    kubeclaw_store::fence::FenceError::Db(e) => StoreEndError::Other(e.into()),
+                    _ => StoreEndError::Fenced,
+                });
+            }
             Err(kubeclaw_store::fence::FenceError::Db(e)) => return Err(StoreEndError::Other(e.into())),
         }
         let outcome = kubeclaw_store::channel_outbound::enqueue(&mut *tx, instance_id, turn_id, conversation_ref, frame)

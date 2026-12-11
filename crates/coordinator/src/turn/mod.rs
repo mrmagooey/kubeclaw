@@ -4662,7 +4662,7 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
         Ending::Finished(Err(e)) if is_refusal(e) => ("refused", refusal_reason(e)),
         Ending::Finished(Err(_)) => ("failed", None),
         Ending::Interrupted(Interrupt::Cancelled(_)) => ("cancelled", None),
-        Ending::Interrupted(Interrupt::TimedOut) => ("failed", None),
+        Ending::Interrupted(Interrupt::TimedOut | Interrupt::LeaseLost) => ("failed", None),
     }
 }
 
@@ -4674,6 +4674,7 @@ fn ending_activity_outcome(ending: &Ending) -> activity::Outcome {
         Ending::Finished(Err(_)) => activity::Outcome::Failed,
         Ending::Interrupted(Interrupt::Cancelled(_)) => activity::Outcome::Cancelled,
         Ending::Interrupted(Interrupt::TimedOut) => activity::Outcome::TimedOut,
+        Ending::Interrupted(Interrupt::LeaseLost) => activity::Outcome::Failed,
     }
 }
 
@@ -4919,6 +4920,8 @@ fn log_turn_finished(ctx: &TurnContext, started: std::time::Instant, outcome: &'
 /// fenced ending, the row's end, the End, `on_turn_post`.
 async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text: Option<String>, wrap: TurnWrapUp<'_, '_>) -> anyhow::Result<RouteOutcome> {
     let TurnWrapUp { timer, activity, trail, row_guard, live, started } = wrap;
+    // HA-D2: a self-stop (`LeaseLost`) or a timed-out guarded write says nothing yet about the row: ask the database first.
+    let step = settle_step(deps, ctx, step).await;
     // HA-D2: stopped (fenced, or the lease clock went stale), a write was fenced, or owner admission is refused: nothing is written or
     // sent. The admission check comes before the ending's own bookkeeping (log, activity end, presence frame, `begin_end`), so a turn
     // fenced here gets the same ending as one the lease loop stopped.
@@ -4935,6 +4938,7 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
     let row_reason = match &ending {
         Ending::Finished(Ok(_)) => kubeclaw_store::turn::EndReason::Completed,
         Ending::Finished(Err(_)) => kubeclaw_store::turn::EndReason::Failed,
+        Ending::Interrupted(Interrupt::LeaseLost) => kubeclaw_store::turn::EndReason::Interrupted,
         Ending::Interrupted(_) => kubeclaw_store::turn::EndReason::Cancelled,
     };
     // W32: the row ends before the End is enqueued; a fenced end write is the `Fenced` ending (nothing more is written or sent).
@@ -4987,6 +4991,82 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
     run_turn_post(deps, ctx, end_outcome, post_text, post_reply, trail).await;
 
     outcome
+}
+
+/// What the turn row says after a self-stop.
+enum OwnRow {
+    /// Still this process's (same owner and execution): the turn ends `interrupted` with an End.
+    Ours,
+    /// Taken over, ended elsewhere or without a row: the silent `Fenced` ending.
+    Gone,
+    /// The database did not answer within the bound: the row is left to the orphan sweep.
+    Unreachable,
+}
+
+/// After a `LeaseLost` stop: once the database answers, whether the row is still this process's (`fence::state` is `Held`). A `Held` answer is
+/// followed by one renewal, which also confirms the lease clock (the sink refuses an End while the clock is stale). Retried every
+/// `RECHECK_PAUSE` for at most the clock's recheck bound (30 s), each attempt under `RECHECK_TIMEOUT`.
+async fn recheck_own_row(deps: &TurnDeps, ctx: &TurnContext) -> OwnRow {
+    use kubeclaw_store::fence::FenceState;
+    let Some(fence) = durable::fence_of(deps, &ctx.turn_id.0) else { return OwnRow::Gone };
+    let clock = deps.live_turns.lease_clock();
+    let deadline = tokio::time::Instant::now() + clock.recheck_bound();
+    loop {
+        let attempt = async {
+            match kubeclaw_store::fence::state(&deps.pool, &fence).await? {
+                FenceState::Held => {
+                    // The instant before the renewal statement, like the lease loop's confirmation.
+                    let renewing = tokio::time::Instant::now();
+                    let renewed = kubeclaw_store::turn::renew_leases(&deps.pool, fence.owner, durable::LEASE).await?;
+                    Ok(if renewed.contains(&(fence.turn, fence.execution)) { Some(renewing) } else { None })
+                }
+                FenceState::Lost | FenceState::Absent => Ok(None),
+            }
+        };
+        match tokio::time::timeout(lease::RECHECK_TIMEOUT, attempt).await {
+            Ok(Ok(renewed_at)) => {
+                return match renewed_at {
+                    Some(at) => {
+                        clock.confirm(at);
+                        OwnRow::Ours
+                    }
+                    None => OwnRow::Gone,
+                };
+            }
+            Ok(Err::<Option<tokio::time::Instant>, sqlx::Error>(e)) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "checking the row of a self-stopped turn failed; retrying"),
+            Err(_) => tracing::warn!(turn_id = %ctx.turn_id.0, "checking the row of a self-stopped turn timed out; retrying"),
+        }
+        if tokio::time::Instant::now() + lease::RECHECK_PAUSE >= deadline {
+            return OwnRow::Unreachable;
+        }
+        tokio::time::sleep(lease::RECHECK_PAUSE).await;
+    }
+}
+
+/// Settles the two steps that only LOOK fenced. `Fenced(LeaseLost)`: the row is checked ([`recheck_own_row`]); a row still ours becomes
+/// `LeaseStalled`, a row that is not stays fenced, and an unreachable database stays fenced but is noted for the orphan sweep (which
+/// ends the row and sends the End). A guarded write that only timed out (`fence::is_timed_out`): the row is read once under a short
+/// bound; only a `Lost` row stays fenced, otherwise the turn fails with a plain database error.
+async fn settle_step(deps: &TurnDeps, ctx: &TurnContext, step: Step) -> Step {
+    match step {
+        Step::Fenced(live::StopReason::LeaseLost) => match recheck_own_row(deps, ctx).await {
+            OwnRow::Ours => Step::LeaseStalled,
+            OwnRow::Gone => step,
+            OwnRow::Unreachable => {
+                deps.live_turns.note_locally_fenced(&ctx.turn_id.0);
+                step
+            }
+        },
+        Step::Finished(Err(e)) if kubeclaw_store::fence::is_timed_out(&e) => {
+            let Some(f) = durable::fence_of(deps, &ctx.turn_id.0) else { return Step::Finished(Err(e)) };
+            if kubeclaw_store::fence::timeout_means_lost(&deps.pool, &f).await {
+                Step::Finished(Err(e))
+            } else {
+                Step::Finished(Err(anyhow::anyhow!("a guarded write timed out; the turn row is still this process's")))
+            }
+        }
+        other => other,
+    }
 }
 
 /// The raced body of a turn (spec 4.4): the body against the cancel token, the deadline and the lease stop. `biased`, body first, so a
@@ -5184,6 +5264,7 @@ async fn end_interrupted(
     let (code, message) = match &why {
         Interrupt::Cancelled(_) => (TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE),
         Interrupt::TimedOut => (TURN_TIMED_OUT_CODE, TURN_TIMED_OUT_MESSAGE),
+        Interrupt::LeaseLost => (LEASE_LOST_CODE, LEASE_LOST_MESSAGE),
     };
     let outcome = deps
         .outbound
@@ -5195,6 +5276,10 @@ async fn end_interrupted(
         Interrupt::Cancelled(None) => tracing::warn!(
             turn_id = %ctx.turn_id.0,
             "turn cancelled with no recorded canceller"
+        ),
+        Interrupt::LeaseLost => tracing::warn!(
+            turn_id = %ctx.turn_id.0,
+            "turn stopped itself: its lease renewals stalled while its row was still this process's; ended interrupted"
         ),
         Interrupt::TimedOut => tracing::warn!(
             turn_id = %ctx.turn_id.0,
@@ -5770,6 +5855,8 @@ enum Step {
     TimedOut,
     /// The lease stop fired (`LiveTurnGuard::stopped`); `run_turn_inner` ends it `Fenced` before `resolve_end`.
     Fenced(live::StopReason),
+    /// The lease stop fired, and the database says the row is still this process's: the turn ends `interrupted` with an End.
+    LeaseStalled,
 }
 
 /// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
@@ -5790,6 +5877,7 @@ fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
             Ending::Interrupted(Interrupt::Cancelled(None))
         }
         (control::EndDecision::Natural, Step::TimedOut) => Ending::Interrupted(Interrupt::TimedOut),
+        (control::EndDecision::Natural, Step::LeaseStalled) => Ending::Interrupted(Interrupt::LeaseLost),
         (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
         // `run_turn_inner` ends a fenced step before it gets here; a caller that does not is told it failed.
         (control::EndDecision::Natural, Step::Fenced(_)) => Ending::Finished(Err(anyhow::Error::new(kubeclaw_store::fence::Fenced))),
@@ -5797,6 +5885,8 @@ fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
 }
 
 enum Interrupt {
+    /// The turn stopped itself (renewals stalled) but its row is still this process's (see `recheck_own_row`).
+    LeaseLost,
     /// `None`: the cancel arm fired but no canceller was recorded (cannot happen with a
     /// real `TurnControl`; logged, never invented).
     Cancelled(Option<control::Canceller>),
@@ -5808,6 +5898,11 @@ pub const TURN_CANCELLED_CODE: &str = "turn_cancelled";
 pub const TURN_CANCELLED_MESSAGE: &str = "this turn was cancelled";
 pub const TURN_TIMED_OUT_CODE: &str = "turn_timed_out";
 pub const TURN_TIMED_OUT_MESSAGE: &str = "this turn exceeded its time limit and was stopped";
+/// HA-D2: the End of a turn this process stopped itself because its lease renewals stalled, while the turn row was still its own
+/// (`conclude_turn`'s recheck, or the orphan sweep for a row the database never answered about). The code is an open string on the wire.
+pub const LEASE_LOST_CODE: &str = "lease_lost";
+pub const LEASE_LOST_MESSAGE: &str =
+    "this turn was stopped because the coordinator lost contact with its database; it may have partly completed. Send it again if needed.";
 /// The model-visible text of the synthetic `tool_result` a cancelled/timed-out turn
 /// persists for an unanswered `tool_use` (spec §4.4).
 pub const TOOL_CALL_INTERRUPTED_MESSAGE: &str =

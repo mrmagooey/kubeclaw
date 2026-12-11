@@ -54,11 +54,15 @@ impl fmt::Display for Fenced {
 
 impl std::error::Error for Fenced {}
 
-/// A guarded write's error: [`Fenced`], or a database error. A statement or lock timeout while waiting behind a taker (SQLSTATE
-/// `57014`, `55P03`) is `Fenced` (HA-D2: the waiter cannot tell a slow taker from a lost row, and writing is the unsafe answer).
+/// A guarded write's error: [`Fenced`], a timeout, or a database error. A statement or lock timeout while waiting behind a taker
+/// (SQLSTATE `57014`, `55P03`) is `TimedOut`: until it is classified it counts as fenced everywhere (HA-D2: the waiter cannot tell a
+/// slow taker from a lost row, and writing is the unsafe answer; [`is_fenced`] is true for it). A caller that holds a pool for the live
+/// turn re-checks the row once ([`settle_timeout`]): only a row that is really `Lost` stays fenced.
 #[derive(Debug)]
 pub enum FenceError {
     Fenced,
+    /// A timeout while waiting on the row lock or the statement; the row may still be ours.
+    TimedOut(sqlx::Error),
     Db(sqlx::Error),
 }
 
@@ -69,7 +73,7 @@ impl From<sqlx::Error> for FenceError {
             .and_then(|d| d.code())
             .is_some_and(|c| c == "57014" || c == "55P03");
         if timed_out {
-            FenceError::Fenced
+            FenceError::TimedOut(e)
         } else {
             FenceError::Db(e)
         }
@@ -81,7 +85,9 @@ impl FenceError {
     /// becomes a protocol error carrying the [`Fenced`] text.
     pub fn into_sqlx(self) -> sqlx::Error {
         match self {
-            FenceError::Fenced => sqlx::Error::Protocol(Fenced.to_string()),
+            FenceError::Fenced | FenceError::TimedOut(_) => {
+                sqlx::Error::Protocol(Fenced.to_string())
+            }
             FenceError::Db(e) => e,
         }
     }
@@ -90,7 +96,7 @@ impl FenceError {
 impl fmt::Display for FenceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FenceError::Fenced => Fenced.fmt(f),
+            FenceError::Fenced | FenceError::TimedOut(_) => Fenced.fmt(f),
             FenceError::Db(e) => e.fmt(f),
         }
     }
@@ -100,7 +106,7 @@ impl std::error::Error for FenceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             FenceError::Fenced => Some(&Fenced),
-            FenceError::Db(e) => Some(e),
+            FenceError::TimedOut(e) | FenceError::Db(e) => Some(e),
         }
     }
 }
@@ -108,8 +114,49 @@ impl std::error::Error for FenceError {
 /// Whether `e` is, or wraps, a fenced write.
 pub fn is_fenced(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
-        c.is::<Fenced>() || matches!(c.downcast_ref::<FenceError>(), Some(FenceError::Fenced))
+        c.is::<Fenced>()
+            || matches!(
+                c.downcast_ref::<FenceError>(),
+                Some(FenceError::Fenced | FenceError::TimedOut(_))
+            )
     })
+}
+
+/// Whether `e` is, or wraps, a guarded write that only TIMED OUT (see [`FenceError::TimedOut`]): the row may still be this turn's.
+pub fn is_timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<FenceError>(),
+            Some(FenceError::TimedOut(_))
+        )
+    })
+}
+
+/// How long [`settle_timeout`] waits for the row's state.
+pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Classifies a [`FenceError::TimedOut`] of a live turn's guarded write: the row's state is read once (bounded by [`SETTLE_TIMEOUT`]).
+/// `Lost` stays [`FenceError::Fenced`]; `Held` (or `Absent`) is a plain database error, so the caller does not mistake its own slow
+/// database for a lost turn. A state read that fails or times out too leaves it fenced (the unsafe answer is writing). Any other error
+/// passes through.
+pub async fn settle_timeout(pool: &sqlx::PgPool, f: &Fence, err: FenceError) -> FenceError {
+    let FenceError::TimedOut(inner) = err else {
+        return err;
+    };
+    if timeout_means_lost(pool, f).await {
+        FenceError::Fenced
+    } else {
+        FenceError::Db(inner)
+    }
+}
+
+/// The question of [`settle_timeout`] for a caller that holds only an `anyhow` chain: `true` when the row is `Lost` or its state
+/// cannot be read within [`SETTLE_TIMEOUT`] (stay fenced), `false` when the row is still the fence's (`Held`, or no row).
+pub async fn timeout_means_lost(pool: &sqlx::PgPool, f: &Fence) -> bool {
+    !matches!(
+        tokio::time::timeout(SETTLE_TIMEOUT, state(pool, f)).await,
+        Ok(Ok(FenceState::Held | FenceState::Absent))
+    )
 }
 
 /// What a turn row says about a [`Fence`].

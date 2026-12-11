@@ -217,7 +217,7 @@ pub async fn end_row(deps: &super::TurnDeps, turn_id: &str, reason: EndReason) {
     let Some(id) = turn_uuid(turn_id) else { return };
     match store::end_if_owned(&deps.pool, id, deps.background.instance_id(), reason).await {
         Ok(_) => {}
-        Err(FenceError::Fenced) => {
+        Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
             tracing::info!(turn_id = %turn_id, reason = reason.as_str(), "the turn row is held elsewhere; not ending it")
         }
         Err(FenceError::Db(e)) => {
@@ -247,7 +247,7 @@ pub async fn mark_running(deps: &super::TurnDeps, turn_id: &str) {
     };
     match store::mark_running(&deps.pool, &f, LEASE).await {
         Ok(_) => {}
-        Err(FenceError::Fenced) => {
+        Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
             tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running")
         }
         Err(FenceError::Db(e)) => {
@@ -263,7 +263,7 @@ pub async fn set_conversation(deps: &super::TurnDeps, turn_id: &str, conversatio
     };
     match store::set_conversation_id(&deps.pool, &f, conversation).await {
         Ok(_) => {}
-        Err(FenceError::Fenced) => {
+        Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
             tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not recording its conversation")
         }
         Err(FenceError::Db(e)) => {
@@ -318,9 +318,16 @@ impl TurnRowGuard {
         let Some(f) = self.fence.take() else {
             return Ok(());
         };
-        match store::end(&self.pool, &f, reason).await {
+        let ended = match store::end(&self.pool, &f, reason).await {
+            // A timeout is only fenced when the row says so (the row may still be ours, behind a slow database).
+            Err(e @ FenceError::TimedOut(_)) => {
+                Err(kubeclaw_store::fence::settle_timeout(&self.pool, &f, e).await)
+            }
+            other => other,
+        };
+        match ended {
             Ok(_) => Ok(()),
-            Err(FenceError::Fenced) => Err(Fenced),
+            Err(FenceError::Fenced | FenceError::TimedOut(_)) => Err(Fenced),
             Err(FenceError::Db(e)) => {
                 tracing::warn!(error = %e, turn_id = %f.turn, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
                 Ok(())
@@ -343,7 +350,7 @@ impl Drop for TurnRowGuard {
         rt.spawn(async move {
             match store::end(&pool, &f, EndReason::Failed).await {
                 Ok(_) => {}
-                Err(FenceError::Fenced) => tracing::info!(turn_id = %f.turn, "the turn row is held elsewhere; not ending it after an abnormal exit"),
+                Err(FenceError::Fenced | FenceError::TimedOut(_)) => tracing::info!(turn_id = %f.turn, "the turn row is held elsewhere; not ending it after an abnormal exit"),
                 Err(FenceError::Db(e)) => tracing::warn!(error = %e, turn_id = %f.turn, "ending the turn row after an abnormal exit failed; recovery will settle it"),
             }
         });
@@ -640,7 +647,7 @@ mod tests {
                     let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
                     async move {
                         if n == 2 {
-                            std::future::pending::<()>().await; // the second renewal hangs: it times out after 10 s
+                            std::future::pending::<()>().await; // the second renewal hangs: it times out after 5 s
                         }
                         Ok(Vec::new())
                     }
@@ -650,12 +657,12 @@ mod tests {
             )
             .await
         });
-        // Renewals start at 0 s, 20 s (hangs until 30 s) and, after the 5 s retry, 35 s.
-        tokio::time::sleep(Duration::from_secs(36)).await;
+        // Renewals start at 0 s, 20 s (hangs until 25 s) and, after the 5 s retry, 30 s.
+        tokio::time::sleep(Duration::from_secs(31)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(
             live.lease_clock().last_confirmed() - t0,
-            Duration::from_secs(35)
+            Duration::from_secs(30)
         );
         // The healthy cadence goes on, and the turn was never stopped.
         tokio::time::sleep(Duration::from_secs(120)).await;

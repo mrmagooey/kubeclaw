@@ -1013,3 +1013,156 @@ async fn guard_audit_rows_are_written_only_under_owner_admission() {
     assert_eq!(count().await, base + 1, "a fenced turn writes none");
     let _ = &mut guard;
 }
+
+// ---------- a self-stopped turn whose row is still its own ----------
+
+/// A short lease clock (the self-stop fires after `allowed`) whose row check gives up after `recheck`.
+fn stalling_clock(allowed: Duration, recheck: Duration) -> Arc<LeaseClock> {
+    Arc::new(LeaseClock::new(allowed).with_recheck_bound(recheck))
+}
+
+#[tokio::test]
+async fn a_turn_whose_renewals_stalled_while_its_row_is_still_ours_ends_interrupted_with_an_end() {
+    let _s = SERIAL.lock().await;
+    // No lease loop: nothing confirms the clock, so the turn self-stops after 300 ms (`LeaseLost`).
+    let mut w = world_with(
+        stalling_clock(Duration::from_millis(300), Duration::from_secs(5)),
+        None,
+    )
+    .await;
+    insert_row(&w, 0).await;
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.expect("the turn reached the model");
+    let out = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap();
+    assert!(
+        out.is_ok(),
+        "an ordinary ending, not a fenced error: {out:?}"
+    );
+    let ends = w.sink.ends();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].code.as_deref(),
+        Some(kubeclaw_coordinator::turn::LEASE_LOST_CODE)
+    );
+    let row = row_of(&w.pool, turn_id(&w)).await;
+    assert_eq!(
+        (row.state, row.end_reason, row.owner_instance),
+        (TurnState::Ended, Some(EndReason::Interrupted), w.owner),
+        "{row:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_self_stopped_turn_whose_row_was_taken_over_still_ends_silently() {
+    let _s = SERIAL.lock().await;
+    let mut w = world_with(
+        stalling_clock(Duration::from_millis(400), Duration::from_secs(5)),
+        None,
+    )
+    .await;
+    insert_row(&w, 0).await;
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.expect("the turn reached the model");
+    let taker = Uuid::new_v4();
+    assert!(turn_store::take_over(&w.pool, turn_id(&w), taker, LEASE)
+        .await
+        .unwrap());
+    let e = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap()
+        .expect_err("fenced");
+    assert!(is_fenced(&e), "{e:?}");
+    assert!(w.sink.ends().is_empty(), "no End: {:?}", w.sink.ends());
+    let row = row_of(&w.pool, turn_id(&w)).await;
+    assert_eq!(
+        (row.owner_instance, row.state),
+        (taker, TurnState::Running),
+        "{row:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_self_stopped_turn_whose_database_never_answers_is_left_to_the_orphan_sweep() {
+    let _s = SERIAL.lock().await;
+    let mut w = world_with(
+        stalling_clock(Duration::from_millis(300), Duration::from_millis(400)),
+        None,
+    )
+    .await;
+    insert_row(&w, 0).await;
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.expect("the turn reached the model");
+    // The database goes away: every row check fails until the bound.
+    w.pool.close().await;
+    let e = tokio::time::timeout(Duration::from_secs(15), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap()
+        .expect_err("fenced");
+    assert!(is_fenced(&e), "{e:?}");
+    assert!(w.sink.ends().is_empty(), "no End from the turn itself");
+    assert!(
+        w.deps.live_turns.is_locally_fenced(&w.ctx.turn_id.0),
+        "the orphan sweep is told to send the End"
+    );
+}
+
+// ---------- a timed-out guarded write ----------
+
+#[tokio::test]
+async fn a_guarded_write_that_times_out_while_the_row_is_still_ours_is_a_plain_failure_with_an_end()
+{
+    let _s = SERIAL.lock().await;
+    let mut w = world().await;
+    // The turn's own pool times out lock waits after 300 ms, as a loaded database would.
+    let slow_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(
+            w.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("lock_timeout", "300ms")]),
+        )
+        .await
+        .unwrap();
+    let mut deps = rich_deps(
+        slow_pool,
+        gated_llm(&mut w),
+        Arc::new(FakeCapability::new(vec![], Default::default())),
+        w.sink.clone(),
+    );
+    deps.live_turns = w.deps.live_turns.clone();
+    w.owner = deps.background.instance_id();
+    w.deps = Arc::new(deps);
+    insert_row(&w, 0).await;
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.expect("the turn reached the model");
+    // Another connection holds the turn row (a writer that is slow, not a taker): every guarded write of the turn times out.
+    let mut blocker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR UPDATE")
+        .bind(turn_id(&w))
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    w.release.add_permits(1);
+    let out = tokio::time::timeout(Duration::from_secs(20), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap();
+    assert!(
+        !out.as_ref().is_err_and(is_fenced),
+        "a slow database is not a lost turn: {out:?}"
+    );
+    assert_eq!(
+        w.sink.ends().len(),
+        1,
+        "the user gets an End: {:?}",
+        w.sink.ends()
+    );
+    blocker.rollback().await.unwrap();
+}

@@ -199,7 +199,7 @@ async fn a_turn_whose_row_was_taken_over_is_stopped_fenced_by_the_next_renewal()
 }
 
 #[tokio::test]
-async fn a_turn_whose_renewals_time_out_stops_itself_before_the_lease_lapses_and_writes_nothing_after(
+async fn a_turn_whose_renewals_time_out_stops_itself_before_the_lease_lapses_and_ends_interrupted_once_the_database_answers(
 ) {
     let _s = SERIAL.lock().await;
     let mut w = world(
@@ -215,40 +215,62 @@ async fn a_turn_whose_renewals_time_out_stops_itself_before_the_lease_lapses_and
             timeout: Duration::from_millis(100),
         },
     );
-    let before = sample(FENCED);
     let turn = spawn_turn(&w, ctx_of(&w, None).await);
     w.started.recv().await.expect("the turn reached the model");
-    // Every renewal now blocks behind this lock and times out.
+    // Every renewal now blocks behind this lock and times out; so does the turn's own row check (the database does not answer).
     let mut locker = w.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE turn IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *locker)
         .await
         .unwrap();
-    let r = tokio::time::timeout(Duration::from_secs(2), turn)
-        .await
-        .expect("the self-stop fires")
-        .unwrap();
-    assert!(kubeclaw_store::fence::is_fenced(&r.expect_err("fenced")));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !turn.is_finished(),
+        "the stopped turn waits for the database before it decides how to end"
+    );
+    assert!(
+        w.sink.ends().is_empty(),
+        "nothing is sent while the row is unknown"
+    );
+    // The database answers: the row is still this process's, so the turn ends `interrupted` with an End, not silently.
     locker.rollback().await.unwrap();
-    // The self-stop beat the lease (60 s), and a late model answer writes nothing.
-    let leased: bool = sqlx::query_scalar("SELECT lease_until > now() FROM turn WHERE id = $1")
-        .bind(turn_uuid(&w.ctx))
-        .fetch_one(&w.pool)
+    let r = tokio::time::timeout(Duration::from_secs(10), turn)
         .await
+        .expect("the turn ends once the database answers")
         .unwrap();
-    assert!(leased);
-    w.release.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(r.is_ok(), "{r:?}");
     let row = turn_store::get(&w.pool, turn_uuid(&w.ctx))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        (row.owner_instance, row.state),
-        (w.owner, TurnState::Running)
+        (row.owner_instance, row.state, row.end_reason),
+        (
+            w.owner,
+            TurnState::Ended,
+            Some(kubeclaw_store::turn::EndReason::Interrupted)
+        )
     );
-    nothing_written(&w).await;
-    assert_eq!(sample(FENCED) - before, 1.0);
+    let ends = w.sink.ends();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].code.as_deref(),
+        Some(kubeclaw_coordinator::turn::LEASE_LOST_CODE)
+    );
+    // The model's late answer writes nothing.
+    w.release.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let conv = w.ctx.conversation.0.to_string();
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM message WHERE conversation_id::text = $1 AND role = 'assistant'",
+            &conv
+        )
+        .await,
+        0,
+        "no assistant row"
+    );
     trigger.fire();
     loop_h.await.unwrap();
 }

@@ -262,7 +262,7 @@ async fn a_fence_that_waits_past_the_statement_timeout_is_fenced() {
         .await
         .unwrap();
     let err = fence(&mut tx2, &Fence::fresh(id, A)).await.unwrap_err();
-    assert!(matches!(err, FenceError::Fenced), "{err:?}");
+    assert!(matches!(err, FenceError::TimedOut(_)), "{err:?}");
     let any: anyhow::Error = err.into();
     assert!(is_fenced(&any.context("while writing")));
     tx1.rollback().await.unwrap();
@@ -412,4 +412,70 @@ async fn release_inbound_turn_on_a_row_ended_under_another_owner_is_fenced_and_k
             .unwrap(),
         "a fenced release dropped the key"
     );
+}
+
+/// A timeout on a guarded write of a live turn is classified by the row (HA-D2 round 2): `Lost` stays fenced, a row that is still the
+/// fence's becomes a plain database error.
+#[tokio::test]
+async fn a_timeout_is_fenced_only_when_the_row_is_lost() {
+    use kubeclaw_store::fence::settle_timeout;
+    let w = world().await;
+    let id = row(&w, "k1", true).await;
+    // A guarded write that times out behind a lock held by someone else.
+    let mut blocker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let err = fence(&mut tx, &Fence::fresh(id, A)).await.unwrap_err();
+    assert!(matches!(err, FenceError::TimedOut(_)), "{err:?}");
+    drop(tx);
+    blocker.rollback().await.unwrap();
+
+    // Still ours: a plain database error, not fenced.
+    let held = FenceError::TimedOut(sqlx::Error::Protocol("t".into()));
+    let got = settle_timeout(&w.pool, &Fence::fresh(id, A), held).await;
+    assert!(matches!(got, FenceError::Db(_)), "{got:?}");
+    // Taken over: stays fenced.
+    assert!(take_over(&w.pool, id, B, LEASE).await.unwrap());
+    let lost = FenceError::TimedOut(sqlx::Error::Protocol("t".into()));
+    let got = settle_timeout(&w.pool, &Fence::fresh(id, A), lost).await;
+    assert!(matches!(got, FenceError::Fenced), "{got:?}");
+    // A non-timeout error passes through.
+    let db = FenceError::Db(sqlx::Error::Protocol("x".into()));
+    assert!(matches!(
+        settle_timeout(&w.pool, &Fence::fresh(id, A), db).await,
+        FenceError::Db(_)
+    ));
+}
+
+/// A takeover behind a writer's open row lock gives up after the recovery transaction's `lock_timeout`.
+#[tokio::test]
+async fn a_takeover_behind_a_row_lock_times_out_under_the_take_over_lock_timeout() {
+    let w = world().await;
+    let id = row(&w, "k1", true).await;
+    let mut writer = w.pool.begin().await.unwrap();
+    fence(&mut writer, &Fence::fresh(id, A)).await.unwrap(); // FOR SHARE, held open
+    let mut recovery = w.pool.begin().await.unwrap();
+    set_take_over_lock_timeout(&mut recovery).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let err = take_over(&mut *recovery, id, B, LEASE).await.unwrap_err();
+    let waited = t0.elapsed();
+    assert_eq!(
+        err.as_database_error().and_then(|d| d.code()).as_deref(),
+        Some("55P03"),
+        "{err:?}"
+    );
+    assert!(
+        waited >= Duration::from_millis(1800) && waited < Duration::from_secs(3),
+        "{waited:?}"
+    );
+    drop(recovery);
+    writer.rollback().await.unwrap();
 }
