@@ -24,6 +24,9 @@
 # .10-.13 baked into the manifests, tests and tunnel hosts, and the four container names above. Only one fixture profile
 # can therefore exist per host docker daemon; any number of fixture-less ones can run beside it on other subnets.
 #
+# KUBECLAW_E2E_COORDINATOR_REPLICAS=2 applies e2e/manifests-replicas (two ACTIVE coordinator replicas) instead of e2e/manifests. Such a
+# profile is for e2e/tests/replica_recovery.rs only, until R11's HA profile; the other suites assume one coordinator.
+#
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;
 # an EXIT trap kills any still running). Dependency order:

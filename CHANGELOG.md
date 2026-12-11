@@ -141,6 +141,8 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
+- Coordinator: dead-owner recovery (coordinator HA, R3). No operator setting changes.
+  - Recovery claims the turns of dead owners (instance lock free, heartbeat older than 15 s, no instance row, or a lapsed lease) instead of every row of another instance, and the 30 s pass now resumes a dead owner's running turn like startup does. Approvals are cancelled per recovered turn, and a pending approval that belongs to no turn or agent run is cancelled 30 s after its expiry instead of at startup. A turn of another process that is alive is not touched.
 - Coordinator: turn fencing (coordinator HA, R2). No operator setting changes.
   - A turn whose lease renewal is not confirmed for 40 s stops itself: if its row is still this process's it ends `interrupted` with an End coded `lease_lost`, otherwise it is fenced (`kubeclaw_turns_total{outcome="fenced"}`, no End, no write). A failed renewal (5 s timeout) is retried after 5 s, and every database write of a turn is rejected once another process owns it, so overlapping processes cannot double-write a turn. Side effects outside Postgres are not undone; the usage of a call in flight is still recorded.
 - Coordinator: replica identity (coordinator HA, R1). Single mode behaves as before; no operator setting changes.

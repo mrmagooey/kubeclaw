@@ -11,6 +11,8 @@ pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
+pub mod claim_gate;
+pub mod dead_owner;
 pub mod durable;
 #[cfg(test)]
 pub mod fence_census;
@@ -5065,13 +5067,26 @@ async fn settle_step(deps: &TurnDeps, ctx: &TurnContext, step: Step) -> Step {
         },
         Step::Finished(Err(e)) if kubeclaw_store::fence::is_timed_out(&e) => {
             let Some(f) = durable::fence_of(deps, &ctx.turn_id.0) else { return Step::Finished(Err(e)) };
-            if kubeclaw_store::fence::timeout_means_lost(&deps.pool, &f).await {
-                Step::Finished(Err(e))
-            } else {
-                Step::Finished(Err(anyhow::anyhow!("a guarded write timed out; the turn row is still this process's")))
+            let verdict = kubeclaw_store::fence::timeout_verdict(&deps.pool, &f).await;
+            let (step, note) = settle_timed_out(verdict, e);
+            if note {
+                deps.live_turns.note_locally_fenced(&ctx.turn_id.0);
             }
+            step
         }
         other => other,
+    }
+}
+
+/// The step for a guarded write that timed out, given the verdict of the recheck, and whether to note the turn as locally fenced.
+/// `Ours` is a plain database failure; `Lost` stays the original error; `Unreachable` stays the original error too, and is noted so the
+/// orphan sweep ends the row and sends the `lease_lost` End.
+fn settle_timed_out(verdict: kubeclaw_store::fence::TimeoutVerdict, e: anyhow::Error) -> (Step, bool) {
+    use kubeclaw_store::fence::TimeoutVerdict as V;
+    match verdict {
+        V::Ours => (Step::Finished(Err(anyhow::anyhow!("a guarded write timed out; the turn row is still this process's"))), false),
+        V::Lost => (Step::Finished(Err(e)), false),
+        V::Unreachable => (Step::Finished(Err(e)), true),
     }
 }
 
@@ -7374,6 +7389,19 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unreachable_recheck_of_a_timed_out_write_is_noted_for_the_orphan_sweep_and_the_other_verdicts_are_not() {
+        use super::{settle_timed_out, Step};
+        use kubeclaw_store::fence::TimeoutVerdict as V;
+        let err = || anyhow::anyhow!("timed out");
+        let (step, note) = settle_timed_out(V::Unreachable, err());
+        assert!(note && matches!(step, Step::Finished(Err(_))));
+        let (step, note) = settle_timed_out(V::Lost, err());
+        assert!(!note && matches!(&step, Step::Finished(Err(e)) if e.to_string() == "timed out"));
+        let (step, note) = settle_timed_out(V::Ours, err());
+        assert!(!note && matches!(&step, Step::Finished(Err(e)) if e.to_string().contains("still this process's")));
+    }
+
     #[test]
     fn only_a_non_refusal_failure_leaves_the_row_running_during_the_drain() {
         use super::{failed_row_left_running as left, Ending, EndingError};

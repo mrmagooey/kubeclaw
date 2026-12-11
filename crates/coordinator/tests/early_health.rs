@@ -55,7 +55,7 @@ async fn opened(cfg: &CoordinatorConfig, shutdown: Shutdown) -> anyhow::Result<D
         .await
         .expect("open_database finished")?
     {
-        Opened::Ready(db) => Ok(db),
+        Opened::Ready(db) => Ok(*db),
         Opened::Shutdown => panic!("unexpected shutdown"),
     }
 }
@@ -178,9 +178,9 @@ async fn open_database_in_single_mode_registers_a_row_and_serves_health_before_m
 }
 
 #[tokio::test]
-async fn open_database_in_active_mode_takes_the_instance_lock_first_and_skips_the_sweep() {
+async fn open_database_in_active_mode_takes_the_instance_lock_first_and_sweeps_nothing() {
     let _s = serial().await;
-    // Control: single mode sweeps the pending approval at start.
+    // Control: single mode sweeps nothing either (HA R3: recovery cancels the approvals of dead owners' turns, not `open_database`).
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let swept = pending_approval(&pool).await;
@@ -190,8 +190,8 @@ async fn open_database_in_active_mode_takes_the_instance_lock_first_and_skips_th
         .unwrap();
     assert_eq!(
         approval_state(&pool, swept).await,
-        "cancelled",
-        "single mode sweeps"
+        "pending",
+        "single mode sweeps nothing at open"
     );
     db.replica.unwrap().stop(&db.pool).await;
     db.singleton.unwrap().release().await;

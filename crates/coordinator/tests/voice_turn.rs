@@ -619,11 +619,8 @@ mod resume {
         let llm = Arc::new(FakeLlm::scripted(vec![done()]));
         let mut d = deps(&w, llm.clone(), true, None);
         d.outbound = sink.clone();
-        let rec = Recovery::new(Arc::new(d), sink, Duration::from_secs(900)).with_resume(
-            3,
-            Duration::from_secs(3600),
-            true,
-        );
+        let rec = Recovery::new(Arc::new(d), sink, Duration::from_secs(900))
+            .with_resume(3, Duration::from_secs(3600));
         recover_startup(&rec, Phase1Gate::new().signal())
             .await
             .unwrap();

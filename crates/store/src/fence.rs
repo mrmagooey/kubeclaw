@@ -150,13 +150,30 @@ pub async fn settle_timeout(pool: &sqlx::PgPool, f: &Fence, err: FenceError) -> 
     }
 }
 
+/// The answer to the recheck of a timed-out guarded write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutVerdict {
+    /// The row is still the fence's, or there is no row.
+    Ours,
+    /// Another owner or execution holds the row.
+    Lost,
+    /// The state read failed or took longer than [`SETTLE_TIMEOUT`].
+    Unreachable,
+}
+
+/// Reads the row's state once, bounded by [`SETTLE_TIMEOUT`], and says which of the three answers it gave.
+pub async fn timeout_verdict(pool: &sqlx::PgPool, f: &Fence) -> TimeoutVerdict {
+    match tokio::time::timeout(SETTLE_TIMEOUT, state(pool, f)).await {
+        Ok(Ok(FenceState::Held | FenceState::Absent)) => TimeoutVerdict::Ours,
+        Ok(Ok(FenceState::Lost)) => TimeoutVerdict::Lost,
+        Ok(Err(_)) | Err(_) => TimeoutVerdict::Unreachable,
+    }
+}
+
 /// The question of [`settle_timeout`] for a caller that holds only an `anyhow` chain: `true` when the row is `Lost` or its state
 /// cannot be read within [`SETTLE_TIMEOUT`] (stay fenced), `false` when the row is still the fence's (`Held`, or no row).
 pub async fn timeout_means_lost(pool: &sqlx::PgPool, f: &Fence) -> bool {
-    !matches!(
-        tokio::time::timeout(SETTLE_TIMEOUT, state(pool, f)).await,
-        Ok(Ok(FenceState::Held | FenceState::Absent))
-    )
+    !matches!(timeout_verdict(pool, f).await, TimeoutVerdict::Ours)
 }
 
 /// What a turn row says about a [`Fence`].

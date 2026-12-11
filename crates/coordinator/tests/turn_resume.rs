@@ -162,11 +162,8 @@ async fn world(llm_script: Vec<Vec<StreamEvent>>) -> W {
 
 /// The startup pass of the process owning `deps` and `sink` (phase 1 and the start of phase 2).
 async fn startup_of(deps: &Arc<TurnDeps>, sink: &Arc<RegistryOutboundSink>, max_resumes: u32) {
-    let rec = Recovery::new(deps.clone(), sink.clone(), Duration::from_secs(900)).with_resume(
-        max_resumes,
-        Duration::from_secs(3600),
-        true,
-    );
+    let rec = Recovery::new(deps.clone(), sink.clone(), Duration::from_secs(900))
+        .with_resume(max_resumes, Duration::from_secs(3600));
     recover_startup(&rec, Phase1Gate::new().signal())
         .await
         .unwrap();
@@ -564,7 +561,7 @@ async fn a_call_that_waited_for_approval_gets_the_did_not_run_text() {
         )],
     )
     .await;
-    // The approval request of `tu-wait` was cancelled by the restart (sweep_on_start): the digest binds tool and canonical arguments.
+    // The approval request of `tu-wait` was cancelled by the restart (recovery of the dead owner): the digest binds tool and canonical arguments.
     let request = Uuid::new_v4();
     kubeclaw_store::approval_request::insert(
         &w.pool,

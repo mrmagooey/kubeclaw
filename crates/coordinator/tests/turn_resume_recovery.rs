@@ -19,17 +19,21 @@ use std::time::Duration;
 use kubeclaw_coordinator::llm::{
     CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
 };
+use kubeclaw_coordinator::replica::{open_instance_session, InstanceLockHeld};
+use kubeclaw_coordinator::turn::claim_gate::{ReplicaVersion, VersionGate};
 use kubeclaw_coordinator::turn::control::SlotKey;
+use kubeclaw_coordinator::turn::dead_owner::{ClaimPreference, LockProbe, PgLockProbe};
 use kubeclaw_coordinator::turn::durable::{
     inbound_row, running_row, InboundTurnPayload, Phase1Gate, TurnRowGuard,
 };
 use kubeclaw_coordinator::turn::metrics::resumes_total;
 use kubeclaw_coordinator::turn::recovery::{
-    recover_pass, recover_startup, Recovery, RecoveryCounts,
+    recover_claims, recover_pass, recover_startup, ClaimPolicy, Recovery, RecoveryCounts,
 };
 use kubeclaw_coordinator::turn::TurnDeps;
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, RegistryOutboundSink};
 use kubeclaw_store::conversation::{claim_or_load, Claimed, ConversationId};
+use kubeclaw_store::coordinator_instance::{self as ci, NewInstance};
 use kubeclaw_store::turn::{
     self as turn_store, EndReason, ResumePatch, ResumePhase, ResumeRecord, TurnKind, TurnRow,
     TurnState,
@@ -125,17 +129,13 @@ fn process(pool: &PgPool) -> Proc {
 }
 
 impl Proc {
-    fn recovery(&self, max_resumes: u32, resume_max_age_secs: u64, claim_all: bool) -> Recovery {
+    fn recovery(&self, max_resumes: u32, resume_max_age_secs: u64) -> Recovery {
         Recovery::new(
             self.deps.clone(),
             self.sink.clone(),
             Duration::from_secs(900),
         )
-        .with_resume(
-            max_resumes,
-            Duration::from_secs(resume_max_age_secs),
-            claim_all,
-        )
+        .with_resume(max_resumes, Duration::from_secs(resume_max_age_secs))
     }
 
     fn id(&self) -> Uuid {
@@ -145,7 +145,7 @@ impl Proc {
     /// Runs the startup pass to the end of its phase 1 + 2 (the call returns when both have been started).
     async fn startup(&self, max_resumes: u32) -> RecoveryCounts {
         let gate = Phase1Gate::new();
-        recover_startup(&self.recovery(max_resumes, 3600, true), gate.signal())
+        recover_startup(&self.recovery(max_resumes, 3600), gate.signal())
             .await
             .unwrap()
     }
@@ -337,96 +337,625 @@ async fn set_last_turn(pool: &PgPool, schedule: kubeclaw_store::schedule::Schedu
         .unwrap();
 }
 
-// ---------- startup claim ----------
+// ---------- dead-owner recovery (HA R3) ----------
 
-#[tokio::test]
-async fn startup_claims_foreign_rows_whatever_their_lease_unless_the_test_field_says_lapsed_only() {
-    let _m = METRICS.lock().await;
-    let (pool, _g) = test_pool().await;
-    insert_instance(&pool, "chan-claim", "none").await;
-    let user = insert_active_user(&pool).await;
-    // No resume record: today's `interrupted`. One lapsed, one with a fresh lease (a "live-looking" owner of a previous process).
-    let lapsed = seed_plain_inbound(&pool, "chan-claim", "c-lapsed", user).await;
-    let fresh = seed_plain_inbound(&pool, "chan-claim", "c-fresh", user).await;
-    sqlx::query("UPDATE turn SET resume = NULL WHERE id = ANY($1)")
-        .bind(vec![lapsed, fresh])
-        .execute(&pool)
+async fn register_row(pool: &PgPool, id: Uuid) {
+    ci::register(
+        pool,
+        &NewInstance {
+            id,
+            pod_name: "p".into(),
+            pod_ip: "10.0.0.1".into(),
+            gateway_port: 1,
+            admin_port: 2,
+            grpc_port: 3,
+            tls: false,
+            binary_version: "0.1.0".into(),
+            schema_version: 110,
+            mode: "single".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A peer that is alive in both senses: a fresh instance row and its instance lock held on a session of its own.
+struct Peer {
+    id: Uuid,
+    _held: InstanceLockHeld,
+}
+
+async fn live_peer(pool: &PgPool, url: &str) -> Peer {
+    let id = Uuid::new_v4();
+    let held = open_instance_session(url, id)
+        .await
+        .unwrap()
+        .take()
         .await
         .unwrap();
-    abandon(&pool, fresh, Uuid::new_v4(), 50).await;
-    let p = process(&pool);
-    // An unfinished row this process owns is never claimed, whatever its lease.
-    let own = seed_plain_inbound(&pool, "chan-claim", "c-own", user).await;
-    abandon(&pool, own, p.id(), -30).await;
+    register_row(pool, id).await;
+    Peer { id, _held: held }
+}
 
-    // The test field: lapsed-only.
-    let gate = Phase1Gate::new();
-    let counts = recover_startup(&p.recovery(3, 3600, false), gate.signal())
+fn with_probe(rec: Recovery, url: &str) -> Recovery {
+    rec.with_claims(ClaimPolicy {
+        probe: Arc::new(PgLockProbe::new(url)),
+        ..ClaimPolicy::local()
+    })
+}
+
+/// A queued inbound row of a dead owner, admitted `age_secs` ago.
+async fn seed_queued(
+    pool: &PgPool,
+    instance: &str,
+    conv_ref: &str,
+    user: Uuid,
+    age_secs: i64,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    let payload = InboundTurnPayload {
+        owner_principal: user,
+        owner_anon_subject: None,
+        principal: user,
+        idem: None,
+        text: "queued".into(),
+        attachments: vec![],
+        weak_sender: None,
+        direct: false,
+        native_identity: "alice-native".into(),
+        conversation_kind: 0,
+        native_message_id: format!("native-{id}"),
+        claim: true,
+        verified_hash: kubeclaw_store::registry::hash_credential(CRED),
+    };
+    let new = inbound_row(dead, id, instance, conv_ref, user, &payload);
+    let mut tx = pool.begin().await.unwrap();
+    turn_store::admit_inbound_turn(&mut tx, instance, None, &new, false)
         .await
         .unwrap();
-    assert_eq!(counts.interrupted, 1, "{counts:?}");
-    assert_eq!(
-        until_ended(&pool, lapsed).await.end_reason,
-        Some(EndReason::Interrupted)
-    );
-    assert_eq!(
-        row(&pool, fresh).await.state,
-        TurnState::Running,
-        "a live-looking owner's row is left alone"
-    );
-    assert_eq!(row(&pool, own).await.state, TurnState::Running);
+    tx.commit().await.unwrap();
+    abandon(pool, id, dead, -10).await;
+    sqlx::query(
+        "UPDATE turn SET created_at = now() - make_interval(secs => $2::float8) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(age_secs as f64)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
 
-    // The production setting: claim all.
-    let gate = Phase1Gate::new();
-    let counts = recover_startup(&p.recovery(3, 3600, true), gate.signal())
+/// A pending approval of `turn` (or of the agent run `run`) on `instance`, expiring `expires_in_secs` from now.
+async fn pending_approval(
+    pool: &PgPool,
+    instance: &str,
+    user: Uuid,
+    turn: &str,
+    run: Option<Uuid>,
+    expires_in_secs: i64,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    kubeclaw_store::approval_request::insert(
+        pool,
+        &kubeclaw_store::approval_request::NewApproval {
+            id,
+            principal: user,
+            turn_id: turn.into(),
+            channel_instance: instance.into(),
+            conversation_ref: "room".into(),
+            tool: "mail__send".into(),
+            source: json!({"kind": "capability", "capability": "mail"}),
+            reasons: json!([{"kind": "approval_tools"}]),
+            rewritten_by: None,
+            arguments_sha256: "ab".repeat(32),
+            rationale: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+            required_resources: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE approval_request SET agent_run_id = $2, expires_at = now() + make_interval(secs => $3::float8) WHERE id = $1")
+        .bind(id)
+        .bind(run)
+        .bind(expires_in_secs as f64)
+        .execute(pool)
         .await
         .unwrap();
-    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    id
+}
+
+async fn approval_state(pool: &PgPool, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state, resolution FROM approval_request WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn cancelled_by_restart() -> (String, Option<String>) {
+    ("cancelled".into(), Some("coordinator_restart".into()))
+}
+
+async fn untouched(pool: &PgPool, id: Uuid, owner: Uuid, execution: i32) {
+    let r = row(pool, id).await;
     assert_eq!(
-        until_ended(&pool, fresh).await.end_reason,
-        Some(EndReason::Interrupted)
-    );
-    assert_eq!(
-        row(&pool, own).await.state,
-        TurnState::Running,
-        "own rows are never claimed"
+        (
+            r.owner_instance,
+            r.state != TurnState::Ended,
+            r.resume_count,
+            r.execution
+        ),
+        (owner, true, 0, execution),
+        "{r:?}"
     );
 }
 
 #[tokio::test]
-async fn the_periodic_pass_is_lapsed_only_and_never_resumes() {
+async fn a_live_peers_running_queued_rows_and_pending_approvals_are_never_claimed() {
+    let _m = METRICS.lock().await;
+    let (pool, g) = test_pool().await;
+    insert_instance(&pool, "chan-live", "none").await;
+    let user = insert_active_user(&pool).await;
+    let peer = live_peer(&pool, g.url()).await;
+    let running = seed_plain_inbound(&pool, "chan-live", "c1", user).await;
+    let queued = seed_queued(&pool, "chan-live", "c2", user, 0).await;
+    for id in [running, queued] {
+        abandon(&pool, id, peer.id, 50).await;
+    }
+    let approval =
+        pending_approval(&pool, "chan-live", user, &running.to_string(), None, 300).await;
+    let (e_run, e_q) = (
+        row(&pool, running).await.execution,
+        row(&pool, queued).await.execution,
+    );
+    let p = process(&pool);
+    let rec = with_probe(p.recovery(3, 3600), g.url());
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    recover_pass(&rec).await.unwrap();
+    untouched(&pool, running, peer.id, e_run).await;
+    untouched(&pool, queued, peer.id, e_q).await;
+    assert_eq!(approval_state(&pool, approval).await.0, "pending");
+}
+
+#[tokio::test]
+async fn an_owner_whose_row_is_stopped_is_recovered_whatever_its_lease() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stop", "none").await;
+    let user = insert_active_user(&pool).await;
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await;
+    ci::mark_stopped(&pool, owner).await.unwrap();
+    let running = seed_plain_inbound(&pool, "chan-stop", "c1", user).await;
+    let queued = seed_queued(&pool, "chan-stop", "c2", user, 0).await;
+    for id in [running, queued] {
+        abandon(&pool, id, owner, 50).await;
+    }
+    let approval =
+        pending_approval(&pool, "chan-stop", user, &running.to_string(), None, 300).await;
+    let (e_run, e_q) = (
+        row(&pool, running).await.execution,
+        row(&pool, queued).await.execution,
+    );
+    let p = process(&pool);
+    p.startup(3).await;
+    let r = row(&pool, running).await;
+    assert_eq!(
+        (r.owner_instance, r.resume_count, r.execution),
+        (p.id(), 1, e_run + 1),
+        "{r:?}"
+    );
+    let q = row(&pool, queued).await;
+    assert_eq!((q.owner_instance, q.execution), (p.id(), e_q + 1), "{q:?}");
+    assert_eq!(
+        approval_state(&pool, approval).await,
+        cancelled_by_restart()
+    );
+}
+
+#[tokio::test]
+async fn an_owner_whose_heartbeat_aged_out_is_recovered_before_its_lease_lapses() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-aged", "none").await;
+    let user = insert_active_user(&pool).await;
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await;
+    sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() - interval '16 seconds' WHERE id = $1")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = seed_plain_inbound(&pool, "chan-aged", "c1", user).await;
+    abandon(&pool, id, owner, 40).await;
+    let p = process(&pool);
+    p.startup(3).await;
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn an_owner_with_a_live_row_but_a_takeable_lock_is_recovered_at_once() {
+    let _m = METRICS.lock().await;
+    let (pool, g) = test_pool().await;
+    insert_instance(&pool, "chan-lock", "none").await;
+    let user = insert_active_user(&pool).await;
+    // The process died a moment ago: its row still reads alive, but nobody holds its instance lock.
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await;
+    let id = seed_plain_inbound(&pool, "chan-lock", "c1", user).await;
+    abandon(&pool, id, owner, 50).await;
+    let p = process(&pool);
+    // Without the probe the live-looking row protects it (the default `NoProbe`).
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
+    untouched(&pool, id, owner, row(&pool, id).await.execution).await;
+    let rec = with_probe(p.recovery(3, 3600), g.url());
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn an_owner_that_holds_its_lock_is_left_alone_until_its_lease_lapses() {
+    let _m = METRICS.lock().await;
+    let (pool, g) = test_pool().await;
+    insert_instance(&pool, "chan-held", "none").await;
+    let user = insert_active_user(&pool).await;
+    let peer = live_peer(&pool, g.url()).await;
+    let id = seed_plain_inbound(&pool, "chan-held", "c1", user).await;
+    abandon(&pool, id, peer.id, 50).await;
+    let exec = row(&pool, id).await.execution;
+    let p = process(&pool);
+    let rec = with_probe(p.recovery(3, 3600), g.url());
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    untouched(&pool, id, peer.id, exec).await;
+    // The frozen-owner net: alive by heartbeat and lock, but its lease lapsed.
+    abandon(&pool, id, peer.id, -1).await;
+    recover_pass(&rec).await.unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn nil_owner_rows_are_claimed_by_the_next_pass() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-nil", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-nil", "c1", user).await;
+    abandon(&pool, id, turn_store::NIL_OWNER, -1).await;
+    let p = process(&pool);
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn the_periodic_pass_resumes_a_dead_owners_running_turn() {
     let _m = METRICS.lock().await;
     let (pool, _g) = test_pool().await;
     insert_instance(&pool, "chan-per", "none").await;
     let user = insert_active_user(&pool).await;
     let resumable = seed_plain_inbound(&pool, "chan-per", "c1", user).await;
-    let fresh = seed_plain_inbound(&pool, "chan-per", "c2", user).await;
-    abandon(&pool, fresh, Uuid::new_v4(), 50).await;
     let p = process(&pool);
-    let before: Vec<u64> = ["resumed", "refused", "not_resumable", "exhausted", "failed"]
-        .map(|o| resumes_total("inbound", o))
-        .to_vec();
-    let counts = recover_pass(
-        &Recovery::new(p.deps.clone(), p.sink.clone(), Duration::from_secs(900)).with_resume(
-            3,
-            Duration::from_secs(3600),
-            true,
-        ),
-    )
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
+    // Single-mode change 1: the periodic pass resumes under the original id (it ended `interrupted` before HA R3).
+    assert_taken_over(&p, resumable).await;
+    until_ended(&pool, resumable).await;
+
+    // Without `with_resume` (max_resumes 0) it still ends `interrupted`.
+    let plain = seed_plain_inbound(&pool, "chan-per", "c2", user).await;
+    let counts = recover_pass(&Recovery::new(
+        p.deps.clone(),
+        p.sink.clone(),
+        Duration::from_secs(900),
+    ))
     .await
     .unwrap();
     assert_eq!(counts.interrupted, 1, "{counts:?}");
-    // A valid record, and still not resumed: today's `interrupted`, no resume label.
-    assert_interrupted_not_resumed(&p, resumable).await;
+    assert_interrupted_not_resumed(&p, plain).await;
+}
+
+#[tokio::test]
+async fn a_resumed_rows_pending_approvals_are_cancelled_in_the_claim_transaction() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-appr", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-appr", "c1", user).await;
+    let approval = pending_approval(&pool, "chan-appr", user, &id.to_string(), None, 300).await;
+    let p = process(&pool);
+    // The seeded transcript ends at the input (no dangling tool call), so the resumed body's own per-call cancel (`resume.rs`) never
+    // runs: only the claim transaction can have cancelled the approval.
+    p.startup(3).await;
+    assert_taken_over(&p, id).await;
     assert_eq!(
-        row(&pool, fresh).await.state,
-        TurnState::Running,
-        "the periodic pass keeps its lapsed-only claim"
+        approval_state(&pool, approval).await,
+        cancelled_by_restart()
     );
-    let after: Vec<u64> = ["resumed", "refused", "not_resumable", "exhausted", "failed"]
-        .map(|o| resumes_total("inbound", o))
-        .to_vec();
-    assert_eq!(before, after, "the periodic pass writes no resume label");
+}
+
+#[tokio::test]
+async fn two_recoverers_race_for_one_row_and_exactly_one_resumes() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-race", "none").await;
+    let user = insert_active_user(&pool).await;
+    let mut ids = Vec::new();
+    for k in 0..5 {
+        ids.push(seed_plain_inbound(&pool, "chan-race", &format!("c{k}"), user).await);
+    }
+    let before: Vec<i32> = {
+        let mut v = Vec::new();
+        for id in &ids {
+            v.push(row(&pool, *id).await.execution);
+        }
+        v
+    };
+    let (a, b) = (process(&pool), process(&pool));
+    // Both are registered replicas: the row a winner holds is a live owner's, whatever its (fresh) lease.
+    register_row(&pool, a.id()).await;
+    register_row(&pool, b.id()).await;
+    let (ra, rb) = (a.recovery(3, 3600), b.recovery(3, 3600));
+    let (x, y) = tokio::join!(
+        recover_startup(&ra, Phase1Gate::new().signal()),
+        recover_startup(&rb, Phase1Gate::new().signal())
+    );
+    x.unwrap();
+    y.unwrap();
+    for (id, exec) in ids.iter().zip(before) {
+        let r = row(&pool, *id).await;
+        assert_eq!((r.resume_count, r.execution), (1, exec + 1), "{r:?}");
+        assert!(
+            r.owner_instance == a.id() || r.owner_instance == b.id(),
+            "{r:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_user_cancel_stops_a_dead_owners_turn_from_resuming() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-cancel", "none").await;
+    let user = insert_active_user(&pool).await;
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await;
+    ci::mark_stopped(&pool, owner).await.unwrap();
+    let id = seed_plain_inbound(&pool, "chan-cancel", "c1", user).await;
+    abandon(&pool, id, owner, 50).await;
+    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) VALUES ($1, 'invoke', $2, 'allow', 'turn cancelled by principal')")
+        .bind(user)
+        .bind(format!("turn:{id}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = process(&pool);
+    let refused = resumes_total("inbound", "refused");
+    recover_claims(&p.recovery(3, 3600)).await.unwrap();
+    assert_interrupted_not_resumed(&p, id).await;
+    assert_eq!(resumes_total("inbound", "refused") - refused, 1);
+}
+
+/// A probe that fails `fails` times, then answers `then`.
+struct Flaky {
+    fails: std::sync::atomic::AtomicU32,
+    then: bool,
+    calls: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl LockProbe for Flaky {
+    async fn takeable(&self, _owner: Uuid) -> anyhow::Result<bool> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        if self.fails.load(SeqCst) > 0 {
+            self.fails.fetch_sub(1, SeqCst);
+            anyhow::bail!("the probe connection is down");
+        }
+        Ok(self.then)
+    }
+}
+
+fn flaky(fails: u32, then: bool) -> Arc<Flaky> {
+    Arc::new(Flaky {
+        fails: std::sync::atomic::AtomicU32::new(fails),
+        then,
+        calls: Default::default(),
+    })
+}
+
+#[tokio::test]
+async fn a_probe_error_skips_that_owner_for_the_pass_and_touches_nothing_of_its_rows() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-perr", "none").await;
+    let user = insert_active_user(&pool).await;
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await; // alive by its row: only the probe could say otherwise
+    let id = seed_plain_inbound(&pool, "chan-perr", "c1", user).await;
+    abandon(&pool, id, owner, 50).await;
+    let approval = pending_approval(&pool, "chan-perr", user, &id.to_string(), None, 300).await;
+    let exec = row(&pool, id).await.execution;
+    let p = process(&pool);
+    let rec = p.recovery(3, 3600).with_claims(ClaimPolicy {
+        probe: flaky(100, true),
+        ..ClaimPolicy::local()
+    });
+    recover_pass(&rec)
+        .await
+        .expect("a probe error is skipped, not the pass's error");
+    untouched(&pool, id, owner, exec).await;
+    assert_eq!(approval_state(&pool, approval).await.0, "pending");
+}
+
+#[tokio::test]
+async fn the_startup_pass_skips_an_owner_whose_probe_fails_and_the_next_pass_claims_it() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-retry-probe", "none").await;
+    let user = insert_active_user(&pool).await;
+    let owner = Uuid::new_v4();
+    register_row(&pool, owner).await;
+    let id = seed_plain_inbound(&pool, "chan-retry-probe", "c1", user).await;
+    abandon(&pool, id, owner, 50).await;
+    let exec = row(&pool, id).await.execution;
+    let p = process(&pool);
+    let probe = flaky(1, true);
+    let rec = p.recovery(3, 3600).with_claims(ClaimPolicy {
+        probe: probe.clone(),
+        ..ClaimPolicy::local()
+    });
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .expect("a failed probe is skipped, not returned");
+    assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    untouched(&pool, id, owner, exec).await;
+    recover_pass(&rec).await.unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn restart_end_states_are_unchanged_in_single_mode() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-end", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+    let mut rx = attach_frames(&p, "chan-end");
+    // A dead owner's rows: a resumable running row, a non-resumable one, a young queued row, an old queued row.
+    let resumable = seed_plain_inbound(&pool, "chan-end", "c-res", user).await;
+    let not_resumable = seed_plain_inbound(&pool, "chan-end", "c-nores", user).await;
+    sqlx::query("UPDATE turn SET resume = NULL WHERE id = $1")
+        .bind(not_resumable)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let young = seed_queued(&pool, "chan-end", "c-young", user, 5).await;
+    let old = seed_queued(&pool, "chan-end", "c-old", user, 2000).await;
+    // Their pending approvals, one of a dead agent run, and one that names no turn and no run.
+    let a_res = pending_approval(&pool, "chan-end", user, &resumable.to_string(), None, 300).await;
+    let a_nores = pending_approval(
+        &pool,
+        "chan-end",
+        user,
+        &not_resumable.to_string(),
+        None,
+        300,
+    )
+    .await;
+    let conv = conversation_of(&pool, "chan-end", "c-run", user).await;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text, owner_instance) \
+         VALUES ($1, 'general', 'foreground', $2, $3, 'chan-end', 'c-run', $4, 'u', 'running', '{}', '[]', '', $5)",
+    )
+    .bind(run)
+    .bind(user)
+    .bind(conv.0)
+    .bind(Uuid::new_v4().to_string())
+    .bind(Uuid::new_v4())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let a_run = pending_approval(&pool, "chan-end", user, "nonesuch", Some(run), 300).await;
+    let counts = p.startup(3).await;
+    assert_eq!(
+        counts,
+        RecoveryCounts {
+            resumed: 1,
+            interrupted: 1,
+            expired: 1
+        },
+    );
+    assert_taken_over(&p, resumable).await;
+    assert_interrupted_not_resumed(&p, not_resumable).await;
+    assert_eq!(
+        until_ended(&pool, old).await.end_reason,
+        Some(EndReason::Expired)
+    );
+    let y = row(&pool, young).await;
+    assert_eq!(
+        (y.owner_instance, y.execution),
+        (p.id(), 1),
+        "the young queued row is taken over to run: {y:?}"
+    );
+    for a in [a_res, a_nores, a_run] {
+        assert_eq!(
+            approval_state(&pool, a).await,
+            cancelled_by_restart(),
+            "{a}"
+        );
+    }
+    let ends = ends_on(&mut rx);
+    let coded: Vec<_> = ends
+        .iter()
+        .filter(|(t, _, _)| *t == not_resumable.to_string())
+        .collect();
+    assert_eq!(coded.len(), 1, "{ends:?}");
+    assert_eq!(coded[0].1, "coordinator_restarted");
+}
+
+#[tokio::test]
+async fn an_unattributable_pending_approval_survives_restart_until_it_is_stale() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stale", "none").await;
+    let user = insert_active_user(&pool).await;
+    let fresh = pending_approval(&pool, "chan-stale", user, "keyonly-1", None, 300).await;
+    let recent = pending_approval(&pool, "chan-stale", user, "keyonly-2", None, -29).await;
+    let stale = pending_approval(&pool, "chan-stale", user, "keyonly-3", None, -31).await;
+    let p = process(&pool);
+    p.startup(3).await;
+    assert_eq!(approval_state(&pool, fresh).await.0, "pending");
+    assert_eq!(approval_state(&pool, recent).await.0, "pending");
+    assert_eq!(approval_state(&pool, stale).await, cancelled_by_restart());
+}
+
+#[tokio::test]
+async fn a_replica_without_a_session_waits_one_stagger_before_claiming() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stag", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-stag", "c1", user).await;
+    let exec = row(&pool, id).await.execution;
+    let owner = row(&pool, id).await.owner_instance;
+    let policy = || ClaimPolicy {
+        preference: Arc::new(ClaimPreference::new(Duration::from_millis(300))),
+        ..ClaimPolicy::local()
+    };
+    let p = process(&pool);
+    let rec = p.recovery(3, 3600).with_claims(policy());
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts, RecoveryCounts::default());
+    untouched(&pool, id, owner, exec).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    recover_pass(&rec).await.unwrap();
+    assert_taken_over(&p, id).await;
+
+    // A replica holding a session of the row's channel instance claims at once.
+    let other = seed_plain_inbound(&pool, "chan-stag", "c2", user).await;
+    let q = process(&pool);
+    let _frames = attach_frames(&q, "chan-stag");
+    let rec = q.recovery(3, 3600).with_claims(policy());
+    recover_pass(&rec).await.unwrap();
+    assert_taken_over(&q, other).await;
+
+    // The startup pass never staggers.
+    let third = seed_plain_inbound(&pool, "chan-stag", "c3", user).await;
+    let r = process(&pool);
+    let rec = r.recovery(3, 3600).with_claims(policy());
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    assert_taken_over(&r, third).await;
 }
 
 // ---------- decisions ----------
@@ -905,7 +1434,7 @@ async fn an_inbound_row_is_taken_over_with_its_slot_reserved_before_the_gate_fir
             control.key_busy(&key)
         })
     };
-    recover_startup(&p.recovery(3, 3600, true), gate.signal())
+    recover_startup(&p.recovery(3, 3600), gate.signal())
         .await
         .unwrap();
     assert!(
@@ -1114,7 +1643,7 @@ async fn a_failing_phase_1_still_fires_the_gate() {
     broken.close().await;
     let _ = healthy;
     let gate = Phase1Gate::new();
-    let r = recover_startup(&p.recovery(3, 3600, true), gate.signal()).await;
+    let r = recover_startup(&p.recovery(3, 3600), gate.signal()).await;
     assert!(r.is_err(), "{r:?}");
     assert!(gate.is_fired(), "an error return fires the gate");
 }
@@ -1675,7 +2204,7 @@ async fn phase_2_starts_the_resumed_run_before_the_heal_and_the_end_sends() {
         .execute(&mut *lock)
         .await
         .unwrap();
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     let startup = tokio::spawn(async move {
         recover_startup(&rec, Phase1Gate::new().signal())
             .await
@@ -1726,7 +2255,7 @@ async fn a_forced_settle_failure_parks_the_row_and_the_next_periodic_pass_ends_i
     .execute(&pool)
     .await
     .unwrap();
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     recover_startup(&rec, Phase1Gate::new().signal())
         .await
         .unwrap();
@@ -1740,7 +2269,14 @@ async fn a_forced_settle_failure_parks_the_row_and_the_next_periodic_pass_ends_i
         .await
         .unwrap();
     drop(held);
-    recover_pass(&rec).await.unwrap();
+    // A pass with resume off, as before HA R3: with resume on, the periodic pass now resumes the parked row (single-mode change 1).
+    recover_pass(&Recovery::new(
+        p.deps.clone(),
+        p.sink.clone(),
+        Duration::from_secs(900),
+    ))
+    .await
+    .unwrap();
     let r = until_ended(&pool, id).await;
     assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
     let r = until_row(&pool, id, "End routed", |r| r.end_routed_at.is_some()).await;
@@ -1775,7 +2311,7 @@ async fn the_orphan_sweep_ends_an_own_row_nothing_runs_and_leaves_a_live_turns_r
         &live.to_string(),
         user,
     );
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
 
     // First sighting: nothing is ended (a turn that is just starting or ending must not be caught).
     recover_pass(&rec).await.unwrap();
@@ -1874,7 +2410,7 @@ async fn the_orphan_sweep_sends_the_coded_end_only_for_a_taken_over_row_and_stil
     )
     .await
     .unwrap();
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     recover_pass(&rec).await.unwrap();
     let counts = recover_pass(&rec).await.unwrap();
     assert_eq!(counts.interrupted, 2, "{counts:?}");
@@ -1914,7 +2450,7 @@ async fn the_periodic_pass_waits_for_the_startup_pass() {
     let user = insert_active_user(&pool).await;
     let resumable = seed_plain_inbound(&pool, "chan-hold", "c1", user).await;
     let p = process(&pool);
-    let rec = p.recovery(3, 3600, true).await_startup();
+    let rec = p.recovery(3, 3600).await_startup();
     // The startup's claim blocks on this table lock.
     let mut lock = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE turn IN SHARE ROW EXCLUSIVE MODE")
@@ -2014,7 +2550,7 @@ async fn the_orphan_sweep_finds_an_orphan_behind_more_live_rows_than_its_limit()
     .execute(&pool)
     .await
     .unwrap();
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     recover_pass(&rec).await.unwrap();
     let counts = recover_pass(&rec).await.unwrap();
     assert_eq!(counts.interrupted, 1, "{counts:?}");
@@ -2049,7 +2585,7 @@ async fn the_orphan_sweep_does_not_end_a_row_that_became_live_after_the_listing(
         .await
         .unwrap();
     let held = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     {
         let (control, held) = (p.deps.turn_control.clone(), held.clone());
         rec.sweep_hook = Some(Arc::new(move || {
@@ -2117,7 +2653,7 @@ async fn a_row_whose_settle_fails_is_skipped_by_the_later_batches_of_the_pass_an
     .await
     .unwrap();
     let p = process(&pool);
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     rec.retry_base = Duration::from_millis(5);
     let counts = recover_startup(&rec, Phase1Gate::new().signal())
         .await
@@ -2151,7 +2687,7 @@ async fn a_row_whose_settle_fails_is_skipped_by_the_later_batches_of_the_pass_an
         .execute(&pool)
         .await
         .unwrap();
-    recover_pass(&p.recovery(3, 3600, true)).await.unwrap();
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
     assert_eq!(
         until_ended(&pool, bad).await.end_reason,
         Some(EndReason::Interrupted)
@@ -2218,7 +2754,7 @@ async fn queued_rows_over_several_batches_are_all_admitted_in_per_key_order() {
         })
         .collect();
     let p = process_with_llm(&pool, Arc::new(FakeLlm::scripted(script)));
-    let counts = recover_pass(&p.recovery(3, 3600, true)).await.unwrap();
+    let counts = recover_pass(&p.recovery(3, 3600)).await.unwrap();
     assert_eq!(counts.resumed, (keys * per_key) as u64, "{counts:?}");
     for (k, ids) in by_key.iter().enumerate() {
         let mut started = Vec::new();
@@ -2274,7 +2810,7 @@ async fn the_startup_claim_is_retried_after_a_transient_failure_and_the_row_is_s
     let id = seed_plain_inbound(&pool, "chan-retry", "c1", user).await;
     let p = process(&pool);
     let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     rec.retry_base = Duration::from_millis(5);
     let seen = calls.clone();
     // The first two claim transactions fail (a database that is still warming up), the third works.
@@ -2288,9 +2824,9 @@ async fn the_startup_claim_is_retried_after_a_transient_failure_and_the_row_is_s
     assert_taken_over(&p, id).await;
     until_ended(&pool, id).await;
 
-    // Every attempt failing: the pass returns the error and the row is left untouched (the periodic loop ends it; it never resumes it).
+    // Every attempt failing: the pass returns the error and the row is left untouched (the next periodic pass claims and resumes it).
     let other = seed_plain_inbound(&pool, "chan-retry", "c2", user).await;
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     rec.retry_base = Duration::from_millis(5);
     rec.claim_fault = Some(Arc::new(|| true));
     assert!(recover_startup(&rec, Phase1Gate::new().signal())
@@ -2314,7 +2850,7 @@ async fn a_fact_read_error_leaves_the_row_for_a_later_pass_instead_of_ending_it(
         .execute(&pool)
         .await
         .unwrap();
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     rec.retry_base = Duration::from_millis(5);
     recover_startup(&rec, Phase1Gate::new().signal())
         .await
@@ -2330,7 +2866,7 @@ async fn a_fact_read_error_leaves_the_row_for_a_later_pass_instead_of_ending_it(
         .execute(&pool)
         .await
         .unwrap();
-    recover_startup(&p.recovery(3, 3600, true), Phase1Gate::new().signal())
+    recover_startup(&p.recovery(3, 3600), Phase1Gate::new().signal())
         .await
         .unwrap();
     assert_taken_over(&p, id).await;
@@ -2346,7 +2882,7 @@ async fn a_panic_in_a_resumed_turn_ends_the_row_failed_and_sends_the_generic_err
     let id = seed_plain_inbound(&pool, "chan-panic", "c1", user).await;
     let p = process(&pool);
     let mut rx = attach_frames(&p, "chan-panic");
-    let mut rec = p.recovery(3, 3600, true);
+    let mut rec = p.recovery(3, 3600);
     let sink = p.sink.clone();
     // The turn was bound by the body before it panicked; the hook binds it the same way.
     rec.resume_fault = Some(Arc::new(move || {
@@ -2405,7 +2941,7 @@ async fn a_non_resumable_row_whose_end_was_already_routed_ends_completed_and_sen
     let p = process(&pool);
     let mut rx = attach_frames(&p, "chan-routed");
     // Resume off (KUBECLAW_TURN_MAX_RESUMES=0): no row is resumable.
-    let counts = recover_startup(&p.recovery(0, 3600, true), Phase1Gate::new().signal())
+    let counts = recover_startup(&p.recovery(0, 3600), Phase1Gate::new().signal())
         .await
         .unwrap();
     for id in [routed, stored] {
@@ -2523,7 +3059,7 @@ async fn a_takeover_that_waits_on_a_row_lock_times_out_and_leaves_the_row_while_
         .await
         .unwrap();
     let p = process(&pool);
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     let t0 = std::time::Instant::now();
     let counts = recover_pass(&rec).await.unwrap();
     let took = t0.elapsed();
@@ -2582,7 +3118,7 @@ async fn the_orphan_sweep_sends_an_end_for_a_locally_fenced_orphan_only() {
         .unwrap();
     let (fenced, plain) = (ids[0], ids[1]);
     p.deps.live_turns.note_locally_fenced(&fenced.to_string());
-    let rec = p.recovery(3, 3600, true);
+    let rec = p.recovery(3, 3600);
     recover_pass(&rec).await.unwrap();
     let counts = recover_pass(&rec).await.unwrap();
     assert_eq!(counts.interrupted, 2, "{counts:?}");
@@ -2598,4 +3134,128 @@ async fn the_orphan_sweep_sends_an_end_for_a_locally_fenced_orphan_only() {
         !p.deps.live_turns.is_locally_fenced(&fenced.to_string()),
         "the note is consumed"
     );
+}
+
+// ---------- version-aware claiming (HA-D6) ----------
+
+/// Registers a peer row with `binary` (schema 110), ready or not, started `age_secs` ago.
+async fn versioned_peer(pool: &PgPool, binary: &str, ready: bool, age_secs: i64) -> Uuid {
+    let id = Uuid::new_v4();
+    register_row(pool, id).await;
+    sqlx::query(
+        "UPDATE coordinator_instance SET binary_version = $2, started_at = now() - make_interval(secs => $3::float8), \
+         ready_since = CASE WHEN $4 THEN now() ELSE NULL END WHERE id = $1",
+    )
+    .bind(id)
+    .bind(binary)
+    .bind(age_secs as f64)
+    .bind(ready)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A recovery of the process `p` whose version is `0.1.0` (schema 110) with the gate on.
+fn gated(p: &Proc) -> Recovery {
+    p.recovery(3, 3600).with_claims(ClaimPolicy {
+        gate: Some(Arc::new(VersionGate::new(ReplicaVersion {
+            id: p.id(),
+            schema: 110,
+            binary: "0.1.0".into(),
+        }))),
+        ..ClaimPolicy::local()
+    })
+}
+
+async fn assert_left_alone(pool: &PgPool, id: Uuid, execution: i32) {
+    let r = row(pool, id).await;
+    assert_eq!(
+        (r.state, r.resume_count, r.execution),
+        (TurnState::Running, 0, execution),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_replica_with_a_newer_ready_peer_leaves_dead_owner_running_rows_and_still_recovers_queued_ones(
+) {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let running = seed_plain_inbound(&pool, "chan-gate", "c1", user).await;
+    let queued = seed_queued(&pool, "chan-gate", "c2", user, 0).await;
+    let e_run = row(&pool, running).await.execution;
+    let p = process(&pool);
+    let rec = gated(&p);
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    assert_left_alone(&pool, running, e_run).await;
+    recover_pass(&rec).await.unwrap();
+    assert_left_alone(&pool, running, e_run).await;
+    assert_eq!(row(&pool, queued).await.owner_instance, p.id());
+    until_ended(&pool, queued).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_claims_a_running_row_lapsed_over_60_seconds_anyway() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate2", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let held = seed_plain_inbound(&pool, "chan-gate2", "c1", user).await;
+    let lapsed = seed_plain_inbound(&pool, "chan-gate2", "c2", user).await;
+    let owner = row(&pool, lapsed).await.owner_instance;
+    abandon(&pool, lapsed, owner, -90).await;
+    let e_held = row(&pool, held).await.execution;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_left_alone(&pool, held, e_held).await;
+    assert_taken_over(&p, lapsed).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_claims_when_the_newer_peer_is_not_ready_and_old() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate3", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", false, 3600).await;
+    let id = seed_plain_inbound(&pool, "chan-gate3", "c1", user).await;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_holds_for_a_newer_peer_still_starting() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate4", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", false, 5).await;
+    let id = seed_plain_inbound(&pool, "chan-gate4", "c1", user).await;
+    let e = row(&pool, id).await.execution;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_left_alone(&pool, id, e).await;
+}
+
+#[tokio::test]
+async fn a_single_mode_recovery_has_no_gate() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate5", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let id = seed_plain_inbound(&pool, "chan-gate5", "c1", user).await;
+    let p = process(&pool);
+    assert!(ClaimPolicy::local().gate.is_none());
+    assert!(ClaimPolicy::probing("postgres://unused").gate.is_none());
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
+    assert_taken_over(&p, id).await;
 }

@@ -1075,20 +1075,26 @@ async fn task_end_ends_waiting_runs_cancels_their_requests_and_deletes_the_trans
 // ---- sweeps, previews, recovery ----
 
 #[tokio::test]
-async fn sweep_pending_keeps_parked_rows_and_cancels_the_others() {
+async fn the_dead_owner_cancel_keeps_parked_rows_and_cancels_the_stale_others() {
     let w = world().await;
     let o = Uuid::new_v4();
     let (run, _t, a) = parked(&w, o).await;
     let plain = Uuid::new_v4();
     ar::insert(&w.pool, &req(&w, plain)).await.unwrap();
-    assert_eq!(ar::sweep_pending(&w.pool).await.unwrap(), 1);
+    // Stale (30 s past its expiry) so it needs no owner; the parked row is not (it is still decidable below).
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '31 seconds' WHERE id = $1")
+        .bind(plain)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(ar::cancel_pending_for_dead_owners(&w.pool, &[], ar::STALE_PENDING_AFTER).await.unwrap(), 1);
     assert_eq!(state(&w, a).await.0, "pending");
     assert_eq!(
         state(&w, plain).await,
         ("cancelled".into(), Some("coordinator_restart".into()))
     );
     assert_eq!(status(&w, run).await, "waiting");
-    // still decidable after the sweep (a restart)
+    // still decidable after the cancel (a restart)
     assert!(matches!(
         decide(
             &w,

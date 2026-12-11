@@ -2,7 +2,7 @@
 //
 // Turn resume (docs/specs/2026-12-01-v2-turn-resume.md section 18, extending durable turns, docs/specs/2026-11-30-v2-durable-turns.md): a
 // turn that was `running` when the coordinator died is CONTINUED after the restart, under its ORIGINAL turn id, from its durable
-// transcript. Startup recovery claims every foreign `running` row regardless of its lease, so recovery is immediate (no lease to wait out).
+// transcript. Startup recovery claims every `running` row of a dead owner (its instance row stopped or silent, or its instance lock free) whatever its lease, so recovery is immediate (no lease to wait out).
 //
 // The turn is held inside a tool call, not in the model: the fake LLM answers `CALL_TOOL:echo__sleep:{"ms":10000}` with a `tool_use`
 // for capability-echo's `sleep` tool (10 s is echo's maximum, under the 120 s capability call timeout), and the interruption lands
@@ -36,6 +36,8 @@
 // normally, never needed a resume (`resume_count` 0), and the assertions below would fail misleadingly; the test then fails with a
 // `HARNESS_SLOW` message instead.
 //
+// `kill_container` (the SIGKILL through `minikube ssh -- docker kill`) lives in `support::replicas`, shared with `replica_recovery.rs`.
+//
 // Runs on any shard (the restart only touches the cluster of the shard running it; cluster files run one at a time).
 //
 // COMPILE ONLY from an implementer's session -- the coordinator session runs it. It needs a cluster whose coordinator image carries
@@ -47,6 +49,7 @@ mod support;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use support::replicas::kill_container;
 use support::*;
 
 const USER: &str = "restart-recovery-user";
@@ -139,36 +142,6 @@ fn coordinator_state() -> Result<CoordinatorState> {
         restarts,
         ready,
     })
-}
-
-/// SIGKILLs the coordinator container in place, through the cluster node. The node runs docker (the harness inspects images with
-/// `minikube ssh -- docker image inspect`), so `docker kill` is a SIGKILL at once; `crictl stop --timeout 0` is the fallback for a
-/// containerd node. The container id is hex only (checked), so the remote command line carries nothing else.
-fn kill_container(container_id: &str) -> Result<()> {
-    if container_id.is_empty() || !container_id.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("unexpected container id {container_id:?}");
-    }
-    let remote_cmd =
-        format!("sudo docker kill {container_id} || sudo crictl stop --timeout 0 {container_id}");
-    let out = std::process::Command::new("timeout")
-        .args([
-            "60",
-            "minikube",
-            "-p",
-            &kube_context(),
-            "ssh",
-            "--",
-            &remote_cmd,
-        ])
-        .output()?;
-    if !out.status.success() {
-        bail!(
-            "killing the coordinator container failed: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(())
 }
 
 fn coordinator_pods() -> Result<Vec<String>> {

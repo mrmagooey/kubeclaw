@@ -678,9 +678,16 @@ async fn a_grant_revoked_during_the_park_refuses_the_call_at_resume() {
 async fn a_restart_while_waiting_keeps_the_request_listed_and_deciding_it_resumes_the_run() {
     let w = world("rs_restart", vec![park_batch("x@y")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
-    // The restart: a new process (empty registry), the startup sweep, the same database.
+    // The restart: a new process (empty registry), the same database. The startup recovery cancels a dead owner's pending approvals
+    // (`cancel_pending_for_dead_owners`) and leaves a parked row alone.
     drop(w.a.deps.clone());
-    kubeclaw_store::approval_request::sweep_pending(&w.pool).await.unwrap();
+    kubeclaw_store::approval_request::cancel_pending_for_dead_owners(
+        &w.pool,
+        &[w.a.deps.background.instance_id()],
+        kubeclaw_store::approval_request::STALE_PENDING_AFTER,
+    )
+    .await
+    .unwrap();
     let b = instance(&w.pool, Router::new(vec![], vec![text("REPORT")]), Duration::from_secs(3600), None, 0).await;
     assert!(b.deps.turn_control.approvals().pending_all().is_empty(), "nothing is in memory");
     let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?status=pending", None).await;

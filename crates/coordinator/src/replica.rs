@@ -150,6 +150,7 @@ impl Default for ReplicaTiming {
 /// This process's identity among the replicas: its id, mode, lock sessions and leader gate.
 pub struct Replica {
     id: Uuid,
+    version: crate::turn::claim_gate::ReplicaVersion,
     mode: CoordinatorMode,
     instance: SingletonLock,
     gate: LeaderGate,
@@ -175,6 +176,15 @@ impl Replica {
                 .await
                 .context("reading the applied schema version timed out")?
                 .context("reading the applied schema version")?;
+        let binary_version = config
+            .binary_version
+            .clone()
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        let version = crate::turn::claim_gate::ReplicaVersion {
+            id: lock.id,
+            schema: schema_version,
+            binary: binary_version.clone(),
+        };
         let row = store::NewInstance {
             id: lock.id,
             pod_name,
@@ -183,7 +193,7 @@ impl Replica {
             admin_port: i32::from(config.admin_bind.port()),
             grpc_port: i32::from(config.grpc_bind.port()),
             tls: config.listener_tls.is_some(),
-            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            binary_version,
             schema_version,
             mode: mode.as_str().to_string(),
         };
@@ -217,6 +227,7 @@ impl Replica {
             loops_stop: StopOnDrop(loops_stop),
             loops_stopped,
             id,
+            version,
             mode,
             instance,
             gate,
@@ -226,6 +237,11 @@ impl Replica {
 
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// The id and the versions this replica wrote to its row, for the version gate.
+    pub fn version(&self) -> crate::turn::claim_gate::ReplicaVersion {
+        self.version.clone()
     }
 
     pub fn mode(&self) -> CoordinatorMode {

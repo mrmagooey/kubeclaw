@@ -207,7 +207,7 @@ pub(super) async fn close_dangling(
         tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn resume: closing a dangling tool call failed");
         refused(Outcome::Failed)
     };
-    // `sweep_on_start` has cancelled every pending request at startup; this per-turn form is the same rule for a row it did not see.
+    // The claim transaction of a resumed row already cancelled its pending requests; this per-turn form covers one raised since.
     let fence = super::durable::fence_of(deps, &ctx.turn_id.0);
     kubeclaw_store::approval_request::cancel_pending_for_turn_fenced(
         &deps.pool,

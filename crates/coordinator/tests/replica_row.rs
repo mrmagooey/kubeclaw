@@ -529,3 +529,45 @@ async fn a_dropped_replica_ends_its_loops_without_spinning() {
             .unwrap();
     assert_eq!(after, later, "the heartbeat kept beating after the drop");
 }
+
+#[tokio::test]
+async fn registered_binary_version_follows_the_unstable_override_only_with_the_gate() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    for (gate, want) in [(Some("1"), "9.9.9"), (None, env!("CARGO_PKG_VERSION"))] {
+        let (u, d) = (url.clone(), gate);
+        let cfg = CoordinatorConfig::from_lookup(&move |k| match k {
+            "KUBECLAW_UNSTABLE_BINARY_VERSION" => Some("9.9.9".into()),
+            "KUBECLAW_UNSTABLE_ALLOW_ACTIVE" => d.map(Into::into),
+            "KUBECLAW_COORDINATOR_MODE" => d.map(|_| "active".into()),
+            "KUBECLAW_DATABASE_URL" => Some(u.clone().into()),
+            "KUBECLAW_NAMESPACE" => Some("kubeclaw".into()),
+            "KUBECLAW_KEYRING_PATH" => Some("/nonexistent/keyring".into()),
+            "KUBECLAW_RESTRICTED_DNS_IP" => Some("10.0.0.1".into()),
+            "KUBECLAW_WORKSPACE_INIT_IMAGE" => Some("img".into()),
+            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => Some("http://127.0.0.1:1/anthropic".into()),
+            "KUBECLAW_CATALOG_PATH" => Some("/nonexistent/catalog".into()),
+            _ => None,
+        });
+        let cfg = match cfg {
+            Ok(c) => c,
+            Err(e) => panic!("{gate:?}: {e:#}"),
+        };
+        let id = Uuid::new_v4();
+        let s = open_instance_session(&url, id).await.unwrap();
+        let held = s.take().await.unwrap();
+        let r = Replica::register(&pool, held, &cfg, CoordinatorMode::Single)
+            .await
+            .unwrap();
+        let row = ci::list(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == r.id())
+            .unwrap();
+        assert_eq!(row.binary_version, want, "{gate:?}");
+        assert_eq!(r.version().binary, want);
+        assert_eq!(r.version().schema, row.schema_version);
+        assert_eq!(r.version().id, r.id());
+    }
+}

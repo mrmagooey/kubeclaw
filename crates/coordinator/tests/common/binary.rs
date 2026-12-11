@@ -152,6 +152,12 @@ impl Coordinator {
         assert!(st.success());
     }
 
+    /// SIGKILL and reap: the process dies at once, without a shutdown path.
+    pub fn kill9(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     /// Freezes the process (SIGSTOP, through `kill`).
     pub fn sigstop(&self) {
         self.signal("-STOP");

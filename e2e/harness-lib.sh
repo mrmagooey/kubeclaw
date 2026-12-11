@@ -10,6 +10,10 @@
 #   * port-forwards are stopped by PID file (e2e/tests/support/mod.rs records each one it starts), never by pattern;
 #   * KUBECLAW_E2E_DRY_RUN=1 prints each destructive action instead of running it.
 #
+# Coordinator replicas: KUBECLAW_E2E_COORDINATOR_REPLICAS (1 default, or 2). 2 applies e2e/manifests-replicas (the e2e overlay with
+#   replicas 2 and KUBECLAW_COORDINATOR_MODE=active) instead of e2e/manifests; only e2e/tests/replica_recovery.rs needs it, and
+#   it can also switch a running profile itself (support::replicas::ensure_active_replicas).
+#
 # Sharding (e2e/gate-shards.sh, e2e/shards-up.sh): several profiles can run side by side on one host docker daemon.
 #   KUBECLAW_E2E_SUBNET         the profile's docker subnet, a.b.c.0/24 (default 192.168.58.0/24). cluster-up.sh refuses one
 #                               that overlaps any other docker network. On a subnet other than 192.168.58.0/24 the overlay is
@@ -39,6 +43,7 @@ HARNESS_FIXTURE_SUBNET="192.168.58.0/24"
 HARNESS_SUBNET="${KUBECLAW_E2E_SUBNET:-${HARNESS_FIXTURE_SUBNET}}"
 HARNESS_SUBNET_PREFIX="${HARNESS_SUBNET%.0/24}"
 HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
+HARNESS_COORDINATOR_REPLICAS="${KUBECLAW_E2E_COORDINATOR_REPLICAS:-1}"
 # The acme.test fixture CA, leaf and key (secret-backends-up.sh), mounted by acme-https-ext. Like HARNESS_ERGO_TLS_DIR it
 # lives outside every checkout, so deleting the worktree that brought the fixture profile up cannot pull it out from under
 # the running container, and a fixture-less shard reads the fixture profile's ca.pem whichever checkout it runs from.
@@ -103,6 +108,10 @@ harness_check_shard_config() {
   fi
   case "${HARNESS_HOST_FIXTURES}" in 0 | 1) ;; *)
     echo "REFUSING: KUBECLAW_E2E_HOST_FIXTURES='${HARNESS_HOST_FIXTURES}' must be 0 or 1." >&2
+    return 1 ;;
+  esac
+  case "${HARNESS_COORDINATOR_REPLICAS}" in 1 | 2) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1 or 2." >&2
     return 1 ;;
   esac
   if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "${HARNESS_SUBNET}" != "${HARNESS_FIXTURE_SUBNET}" ]; then
@@ -630,12 +639,24 @@ harness_apply_kustomization() {
   fi
 }
 
+# The overlay directory (under e2e/) the coordinator replica count selects.
+harness_overlay_dir() {
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 2 ]; then echo manifests-replicas; else echo manifests; fi
+}
+
 harness_apply_overlay() {
-  local dir="${BASH_SOURCE[0]%/*}" out
-  echo "== applying the e2e overlay (deploy/base + fixtures)$([ "${HARNESS_SUBNET}" = "${HARNESS_FIXTURE_SUBNET}" ] || echo ", 192.168.58.x rewritten to ${HARNESS_SUBNET_PREFIX}.x") =="
-  out="$(harness_apply_kustomization "${dir}/manifests")"
+  local dir="${BASH_SOURCE[0]%/*}" out overlay
+  overlay="$(harness_overlay_dir)"
+  echo "== applying the e2e overlay e2e/${overlay} (deploy/base + fixtures, ${HARNESS_COORDINATOR_REPLICAS} coordinator replica(s))$([ "${HARNESS_SUBNET}" = "${HARNESS_FIXTURE_SUBNET}" ] || echo ", 192.168.58.x rewritten to ${HARNESS_SUBNET_PREFIX}.x") =="
+  out="$(harness_apply_kustomization "${dir}/${overlay}")"
   echo "== applying the secret namespaces + broker RBAC (secret backends) =="
   out+=$'\n'"$(harness_apply_kustomization "${dir}/secret-namespaces")"
   printf '%s\n' "${out}"
   HARNESS_APPLY_OUT="${out}"
+  # `kubectl apply -k` never removes env it did not own: a 2-replica test killed before its restore guard ran leaves
+  # KUBECLAW_COORDINATOR_MODE / KUBECLAW_UNSTABLE_ALLOW_ACTIVE (added by `kubectl set env`) on the Deployment. A trailing
+  # `-` unsets a variable; unsetting an absent one changes nothing (no rollout).
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" != 2 ]; then
+    kubectl set env -n "${NAMESPACE}" deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_UNSTABLE_ALLOW_ACTIVE- >/dev/null
+  fi
 }

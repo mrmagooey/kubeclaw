@@ -142,6 +142,27 @@ pub async fn list_alive(pool: &PgPool) -> Result<Vec<InstanceView>, sqlx::Error>
     .await
 }
 
+/// A live peer as the version gate sees it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PeerView {
+    pub id: Uuid,
+    pub schema_version: i32,
+    pub binary_version: String,
+    pub ready: bool,
+    pub started_age_secs: f64,
+}
+
+/// The live rows with readiness (`ready_since` set and not draining) and age by the database clock, newest first.
+pub async fn list_alive_peers(pool: &PgPool) -> Result<Vec<PeerView>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT id, schema_version, binary_version, (ready_since IS NOT NULL AND draining_since IS NULL) AS ready, \
+         EXTRACT(EPOCH FROM (now() - started_at))::float8 AS started_age_secs \
+         FROM coordinator_instance WHERE {ALIVE_SQL} ORDER BY started_at DESC, id"
+    ))
+    .fetch_all(pool)
+    .await
+}
+
 /// Deletes rows whose `COALESCE(stopped_at, last_seen_at)` is older than `older_than_hours`. Idempotent; safe on every replica.
 pub async fn prune_old(pool: &PgPool, older_than_hours: i64) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
