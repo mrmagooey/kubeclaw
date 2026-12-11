@@ -20,6 +20,7 @@ mod body;
 pub mod stt;
 mod held;
 pub mod hooks;
+pub mod lease;
 pub mod live;
 pub mod metrics;
 pub mod notice;
@@ -4788,7 +4789,7 @@ async fn run_turn_inner(
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    let _live = match deps.live_turns.register_with_approval_context(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency(), approval_context_of(&ctx)) {
+    let mut _live = match deps.live_turns.register_with_approval_context(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency(), approval_context_of(&ctx)) {
         Ok(g) => g,
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
@@ -4834,55 +4835,13 @@ async fn run_turn_inner(
         _ => user_message.clone(),
     };
     let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
-    let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(
-            deps,
-            &ctx,
-            user_message,
-            attachments,
-            &trail,
-            injections,
-            group,
-            deadline_at,
-            &tap,
-            resume.as_ref(),
-        );
-        tokio::pin!(body);
-        let cancelled = async {
-            match &cancel {
-                Some(token) => token.cancelled().await,
-                // No slot (a direct `run_turn` call): nothing can cancel this turn.
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep_until(deadline_at);
-        tokio::pin!(deadline);
-        tokio::select! {
-            biased;
-            r = &mut body => Step::Finished(r),
-            _ = &mut cancelled => Step::Cancelled,
-            _ = &mut deadline => Step::TimedOut,
-        }
-    })
-    .catch_unwind()
-    .await;
-    // A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the
-    // follow-up #18 wedge): close this turn's own rows from the database, then let the panic
-    // continue to the channel's recovery handler (spec §14 C3). The body future is already dropped.
+    let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at, &tap, resume.as_ref());
+    let raced = race_body(body, cancel, deadline_at, &mut _live).await;
     let step = match raced {
         Ok(step) => step,
         Err(panic) => {
             log_finished("failed", None);
-            if let Err(e) =
-                reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await
-            {
-                tracing::error!(
-                    error = ?e, turn_id = %ctx.turn_id.0,
-                    "turn panicked: reconciling unanswered tool_use rows failed"
-                );
-            }
-            std::panic::resume_unwind(panic)
+            unwind_after_panic(deps, &ctx, &trail, panic).await
         }
     };
     // Turn resume (spec 13): a refusal at the resumed body's entry sends nothing and leaves the row to the caller
@@ -4903,6 +4862,11 @@ async fn run_turn_inner(
         }
         step => step,
     };
+    // HA-D2: stopped (fenced, or the lease clock went stale) or a write was fenced: nothing is written or sent.
+    if let Some(reason) = fenced_reason(&step) {
+        end_fenced(&ctx, &mut timer, activity, &trail, &mut row_guard, reason);
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
@@ -4937,6 +4901,11 @@ async fn run_turn_inner(
         p.finish().await;
     }
     let ending_error_kind = EndingError::of(&ending);
+    // HA-D11 rule 0b: the End goes out only while this process still owns the turn.
+    if deps.live_turns.admit(&ctx.turn_id.0, Some(deps.live_turns.epoch_or_zero(&ctx.turn_id.0))) != live::Admission::Admitted {
+        end_fenced(&ctx, &mut timer, None, &trail, &mut row_guard, "fenced");
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
     let (outcome, drain_left) = send_ending(deps, &ctx, ending, &trail).await;
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
@@ -4947,10 +4916,83 @@ async fn run_turn_inner(
     } else {
         row_guard.end(row_reason).await;
     }
+    _live.finishing();
 
     run_turn_post(deps, &ctx, end_outcome, post_text, post_reply, &trail).await;
 
     outcome
+}
+
+/// The raced body of a turn (spec 4.4): the body against the cancel token, the deadline and the lease stop. `biased`, body first, so a
+/// finished body wins over a stop that fires in the same poll. A body PANIC comes back as `Err` (the body future is already dropped).
+async fn race_body(
+    body: impl std::future::Future<Output = anyhow::Result<TurnOutput>>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    deadline_at: tokio::time::Instant,
+    live: &mut live::LiveTurnGuard,
+) -> Result<Step, Box<dyn std::any::Any + Send>> {
+    std::panic::AssertUnwindSafe(async {
+        tokio::pin!(body);
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                // No slot (a direct `run_turn` call): nothing can cancel this turn.
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancelled);
+        let deadline = tokio::time::sleep_until(deadline_at);
+        tokio::pin!(deadline);
+        tokio::select! {
+            biased;
+            r = &mut body => Step::Finished(r),
+            _ = &mut cancelled => Step::Cancelled,
+            _ = &mut deadline => Step::TimedOut,
+            reason = live.stopped() => Step::Fenced(reason),
+        }
+    })
+    .catch_unwind()
+    .await
+}
+
+/// A body PANIC (not a cancel) may have persisted an assistant `tool_use` with no result (the follow-up #18 wedge): close this turn's own
+/// rows from the database, then let the panic continue to the channel's recovery handler (spec section 14 C3).
+async fn unwind_after_panic(deps: &TurnDeps, ctx: &TurnContext, trail: &TurnTrail, panic: Box<dyn std::any::Any + Send>) -> ! {
+    if let Err(e) = reconcile_unanswered_tool_uses(&deps.pool, ctx.conversation, &trail.rows()).await {
+        tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn panicked: reconciling unanswered tool_use rows failed");
+    }
+    std::panic::resume_unwind(panic)
+}
+
+/// Why a step is a fenced ending: the lease stop, or a body that failed on a fenced write. `None` for every other step.
+fn fenced_reason(step: &Step) -> Option<&'static str> {
+    match step {
+        Step::Fenced(live::StopReason::Fenced) => Some("fenced"),
+        Step::Fenced(live::StopReason::LeaseLost) => Some("lease_lost"),
+        Step::Finished(Err(e)) if kubeclaw_store::fence::is_fenced(e) => Some("fenced"),
+        _ => None,
+    }
+}
+
+/// The `Fenced` ending (HA-D2): writes nothing and sends nothing. The row is left to its new owner, the activity entry ends `Failed`, the
+/// presence indicator is dropped without a frame, the outcome is `fenced` and one line says why.
+fn end_fenced(
+    ctx: &TurnContext,
+    timer: &mut metrics::TurnTimer,
+    activity: Option<activity::ActivityTurn>,
+    trail: &TurnTrail,
+    row_guard: &mut durable::TurnRowGuard,
+    reason: &'static str,
+) {
+    tracing::info!(turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0, reason, "turn fenced");
+    timer.set_outcome(metrics::TurnOutcome::Fenced);
+    if let Some(a) = activity {
+        a.end(activity::Outcome::Failed);
+    }
+    if let Some(p) = trail.take_presence() {
+        p.abandon();
+    }
+    row_guard.leave_running();
 }
 
 /// What kind of error a turn ended with, read before `send_ending` consumes the ending (S3-6).
@@ -5608,6 +5650,8 @@ enum Step {
     Finished(anyhow::Result<TurnOutput>),
     Cancelled,
     TimedOut,
+    /// The lease stop fired (`LiveTurnGuard::stopped`); `run_turn_inner` ends it `Fenced` before `resolve_end`.
+    Fenced(live::StopReason),
 }
 
 /// How the turn ends once `begin_end` has been asked. Pure, so every combination is unit
@@ -5629,6 +5673,8 @@ fn resolve_end(step: Step, decision: control::EndDecision) -> Ending {
         }
         (control::EndDecision::Natural, Step::TimedOut) => Ending::Interrupted(Interrupt::TimedOut),
         (control::EndDecision::Natural, Step::Finished(r)) => Ending::Finished(r),
+        // `run_turn_inner` ends a fenced step before it gets here; a caller that does not is told it failed.
+        (control::EndDecision::Natural, Step::Fenced(_)) => Ending::Finished(Err(anyhow::Error::new(kubeclaw_store::fence::Fenced))),
     }
 }
 

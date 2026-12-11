@@ -17,6 +17,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::control::Owner;
+use super::lease;
 
 /// How long a row's lease runs from each grant or renewal (T5).
 pub const LEASE: Duration = Duration::from_secs(60);
@@ -383,14 +384,31 @@ pub async fn wait_gate_or_fire(gate: &Phase1Gate, cap: Duration) -> bool {
 /// once). STOP DESIGN: it ends on the shutdown signal, between renewals (a renewal in flight is completed first), and the returned
 /// handle resolves only after its last renewal, so a caller that awaits the handle can call `release_leases` knowing no later
 /// renewal re-extends a released lease (T9 does this at the end of `serve`).
+///
+/// R2 (HA-D2): a renewal that succeeds confirms `live`'s lease clock by the instant taken before the statement; one that times out
+/// ([`lease::RENEW_TIMEOUT`]) or fails confirms nothing, so the turns' own timers stop them before the lease lapses. A live turn the
+/// statement did not renew whose row is held elsewhere is fenced (stopped locally).
 pub fn spawn_lease_loop(
     pool: PgPool,
     owner: Uuid,
     shutdown: kubeclaw_broker::shutdown::Shutdown,
+    live: std::sync::Arc<super::live::LiveTurns>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_lease_loop_with(pool, owner, shutdown, live, lease::LeaseTiming::default())
+}
+
+/// [`spawn_lease_loop`] with its own tick and renewal timeout (tests).
+#[doc(hidden)]
+pub fn spawn_lease_loop_with(
+    pool: PgPool,
+    owner: Uuid,
+    shutdown: kubeclaw_broker::shutdown::Shutdown,
+    live: std::sync::Arc<super::live::LiveTurns>,
+    timing: lease::LeaseTiming,
 ) -> tokio::task::JoinHandle<()> {
     use crate::supervise::{self, FailureEpisode, PassResult, Transition};
     supervise::spawn_loop("turn_lease", move |handle| async move {
-        let mut interval = tokio::time::interval(RENEW_EVERY);
+        let mut interval = tokio::time::interval(timing.every);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let stop = shutdown.wait();
         tokio::pin!(stop);
@@ -404,7 +422,25 @@ pub fn spawn_lease_loop(
                 }
                 _ = interval.tick() => {}
             }
-            let result = store::renew_leases(&pool, owner, LEASE).await;
+            // The turns registered before the statement are judged by it; a later registration is not.
+            let before = live.snapshot();
+            let started = tokio::time::Instant::now();
+            let result = match tokio::time::timeout(
+                timing.timeout,
+                store::renew_leases(&pool, owner, LEASE),
+            )
+            .await
+            {
+                Ok(r) => r.map_err(anyhow::Error::from),
+                Err(_) => Err(anyhow::anyhow!(
+                    "the renewal timed out after {:?}",
+                    timing.timeout
+                )),
+            };
+            if let Ok(renewed) = &result {
+                live.lease_clock().confirm(started);
+                fence_lost_turns(&pool, owner, &live, before, renewed).await;
+            }
             match episode.observe(result.is_err()) {
                 Transition::Failed => {
                     tracing::warn!(error = ?result.as_ref().err(), "renewing the turn row leases failed; retrying at the next tick")
@@ -419,6 +455,46 @@ pub fn spawn_lease_loop(
             });
         }
     })
+}
+
+/// Stops every live turn of `before` that `renewed` does not list and whose row is held elsewhere (`FenceState::Lost`). An absent row
+/// (a turn without a durable record) or a row still ours changes nothing.
+async fn fence_lost_turns(
+    pool: &PgPool,
+    owner: Uuid,
+    live: &super::live::LiveTurns,
+    before: Vec<(String, i32)>,
+    renewed: &[(Uuid, i32)],
+) {
+    use kubeclaw_store::fence::{self, FenceState};
+    for (turn_id, execution) in before {
+        let Some(id) = turn_uuid(&turn_id) else {
+            continue;
+        };
+        if renewed.contains(&(id, execution)) {
+            continue;
+        }
+        match fence::state(
+            pool,
+            &Fence {
+                turn: id,
+                owner,
+                execution,
+            },
+        )
+        .await
+        {
+            Ok(FenceState::Lost) => {
+                if live.fence_turn(&turn_id) {
+                    tracing::warn!(turn_id = %turn_id, "a turn is no longer owned by this process (recovered elsewhere): stopping it");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, turn_id = %turn_id, "reading a turn row's fence state failed; the turn is not judged this tick")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

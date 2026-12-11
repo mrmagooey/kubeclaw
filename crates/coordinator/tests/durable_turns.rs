@@ -966,8 +966,12 @@ async fn the_turn_lease_loop_renews_this_owners_unfinished_rows_and_stops_on_shu
     };
     let before = db_now().await;
     let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-    let handle =
-        kubeclaw_coordinator::turn::durable::spawn_lease_loop(pool.clone(), owner, shutdown);
+    let handle = kubeclaw_coordinator::turn::durable::spawn_lease_loop(
+        pool.clone(),
+        owner,
+        shutdown,
+        std::sync::Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default()),
+    );
     let renewed = until_row(&pool, &mine.to_string(), |r| {
         r.lease_until > before + chrono::Duration::seconds(30)
     })

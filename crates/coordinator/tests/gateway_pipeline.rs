@@ -2179,6 +2179,24 @@ async fn start_mcp_full(
     task_poll: Option<Duration>,
     scan_budget: Option<Duration>,
 ) -> (Gw, Arc<Recorder>) {
+    let opts = McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed: None };
+    start_mcp_clock(config, rec, opts).await
+}
+
+/// The knobs of `start_mcp_clock`.
+struct McpOpts {
+    deadline: Option<Duration>,
+    max_in_flight: Option<usize>,
+    health: Option<kubeclaw_coordinator::capability::health::CapabilityHealth>,
+    task_poll: Option<Duration>,
+    scan_budget: Option<Duration>,
+    /// The live-turn lease clock's allowed time (default 40 s).
+    clock_allowed: Option<Duration>,
+}
+
+/// `start_mcp_full` with the live-turn lease clock's allowed time overridable.
+async fn start_mcp_clock(config: GatewayConfig, rec: Recorder, opts: McpOpts) -> (Gw, Arc<Recorder>) {
+    let McpOpts { deadline, max_in_flight, health, task_poll, scan_budget, clock_allowed } = opts;
     let rec = Arc::new(rec);
     install_log_capture();
     // The mock is also the broker URL (was an unreachable 127.0.0.1:1) so a gateway LLM call works in the /mcp fixture; tests that
@@ -2187,7 +2205,10 @@ async fn start_mcp_full(
     let (pool, c) = test_pool().await;
     let log_guard = LOG_LOCK.clone().lock_owned().await;
     let ring = KeyRing::generate("k1");
-    let live = Arc::new(LiveTurns::default());
+    let live = Arc::new(match clock_allowed {
+        Some(d) => LiveTurns::with_lease_clock(Arc::new(kubeclaw_coordinator::turn::lease::LeaseClock::new(d))),
+        None => LiveTurns::default(),
+    });
     let state = GatewayState::try_new(
         pool.clone(),
         Arc::new(SqlPolicyEngine::new(pool.clone())),
@@ -8951,4 +8972,31 @@ async fn the_service_window_runs_before_the_quota_which_still_applies() {
     assert!(s == 429 && msg(&v).starts_with("quota_exceeded"), "the window (2) admitted it, the quota (1) refused: {s} {v}");
     let (s, v) = post_tok(&gw, &tok, &body()).await;
     assert!(is_service_budget(s, &v), "{s} {v}");
+}
+
+/// HA-D11 rule 0b: a turn whose lease clock went stale (renewals stopped) is refused at the gateway's mode check, before quota or audit.
+#[tokio::test]
+async fn a_stale_clock_makes_admission_refuse_a_gateway_turn_call() {
+    let rec = Recorder::default().with_tools(&ep("mail"), &["send"]);
+    let (gw, rec) = start_mcp_clock(cfg(), rec, McpOpts { deadline: None, max_in_flight: None, health: None, task_poll: None, scan_budget: None, clock_allowed: Some(Duration::from_millis(200)) }).await;
+    let (user, tok) = tool_world(&gw).await;
+    let _g = gw.live.register("t1", kubeclaw_store::PrincipalId(uuid::Uuid::nil()), 0, 4).unwrap();
+    gw.live.lease_clock().confirm(tokio::time::Instant::now());
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, is_error_text(&v)), (200, None), "positive control: a fresh clock admits: {v}");
+    let after_ok = quota_tokens(&gw.pool, user).await;
+    let audits = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE principal = $1").bind(user).fetch_one(&pool).await.unwrap()
+    };
+    let audit_before = audits(gw.pool.clone()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (s, v) = call(&gw, &tok, "mail__send").await;
+    assert_eq!((s, msg_code(&v).as_str()), (401, "turn_ended"), "{v}");
+    assert_eq!(rec.calls().len(), 1, "only the first call was dialled");
+    assert_eq!(quota_tokens(&gw.pool, user).await, after_ok, "no quota consumed");
+    // Only the refusal itself is audited (the F1 step-5 deny row); the call's own invoke row is behind the step.
+    assert_eq!(audits(gw.pool.clone()).await - audit_before, 1, "one audit row: the refusal");
+    let denies: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND reason LIKE 'turn_ended%'")
+        .bind(user).fetch_one(&gw.pool).await.unwrap();
+    assert_eq!(denies, 1, "the new row is the turn_ended deny");
 }
