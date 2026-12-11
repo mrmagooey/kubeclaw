@@ -653,4 +653,10 @@ harness_apply_overlay() {
   out+=$'\n'"$(harness_apply_kustomization "${dir}/secret-namespaces")"
   printf '%s\n' "${out}"
   HARNESS_APPLY_OUT="${out}"
+  # `kubectl apply -k` never removes env it did not own: a 2-replica test killed before its restore guard ran leaves
+  # KUBECLAW_COORDINATOR_MODE / KUBECLAW_UNSTABLE_ALLOW_ACTIVE (added by `kubectl set env`) on the Deployment. A trailing
+  # `-` unsets a variable; unsetting an absent one changes nothing (no rollout).
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" != 2 ]; then
+    kubectl set env -n "${NAMESPACE}" deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_UNSTABLE_ALLOW_ACTIVE- >/dev/null
+  fi
 }

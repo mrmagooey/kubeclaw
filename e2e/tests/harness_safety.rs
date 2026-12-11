@@ -46,6 +46,7 @@ case "$name" in
       "kustomize "*) printf 'cidr: 192.168.58.0/24\nhost: 192.168.58.13\nother: 10.96.0.1\n' ;;
       "apply -f - "*|"apply -f -") cat > "$SHIM_APPLIED" ;;
       "apply -k "*) ;;
+      "set env "*) ;;
       *) unexpected "$@" ;;
     esac ;;
   docker)
@@ -1422,6 +1423,16 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
     assert!(!sb.log().contains("kustomize"), "{}", sb.log());
+    // A single-replica apply clears the 2-replica test's leftover env (an idempotent unset) after the last apply.
+    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_UNSTABLE_ALLOW_ACTIVE-";
+    let log = sb.log();
+    assert_eq!(log.matches(unset).count(), 1, "{log}");
+    assert!(log.rfind("apply -k").unwrap() < log.find(unset).unwrap(), "{log}");
+    // The 2-replica overlay sets that env itself and is left alone.
+    let sb2 = Sandbox::new();
+    let out = lib_bash(&sb2, "KUBECLAW_E2E_COORDINATOR_REPLICAS=2; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb2.log().contains("set env"), "{}", sb2.log());
 
     // The rewrite on the real manifests leaves no fixture-subnet address behind and changes nothing else.
     let mut text = String::new();
@@ -1524,6 +1535,7 @@ case "$name" in
       *"get svc registry"*) printf 10.96.0.9 ;;
       "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
       *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
+      "set env "*) ;;
       *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
       *"rollout status "*) echo "$a" >> "$RS/waited" ;;
       *"get secret broker-signing-key"*|*"create token"*) ;;

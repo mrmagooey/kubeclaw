@@ -607,7 +607,7 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
         )
         .await
         {
-            tracing::error!(error = %e, "recovery: cancelling the pending approvals of dead owners failed");
+            tracing::warn!(error = %e, "recovery: cancelling the pending approvals of dead owners failed; the next pass repeats it");
         }
     }
     out

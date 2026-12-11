@@ -111,7 +111,7 @@ pub type Warned = Mutex<std::collections::HashSet<Uuid>>;
 /// the probe finds free. An owner whose row is not stopped but whose heartbeat has aged is dead too, and is probed only to warn (once,
 /// see [`Warned`]) when its lock is still held (a frozen or stalled process; its rows are claimed now and fenced by `take_over`). At
 /// most [`MAX_PROBES_PER_PASS`] owners are probed, the live-looking first so aged owners never use up their budget; one beyond waits for
-/// the next pass. A probe error skips that owner for this pass (logged) and never hides the owners that are clearly dead.
+/// the next pass. A probe error skips that owner for this pass (logged), ends the pass's probing (a per-pass breaker: the unprobed owners are skipped too, never claimed on an error) and never hides the owners that are clearly dead.
 pub async fn dead_owners(
     pool: &PgPool,
     probe: &dyn LockProbe,
@@ -127,31 +127,39 @@ pub async fn dead_owners(
         .retain(|w| owners.iter().any(|o| o.owner == *w && !o.row_alive));
     let mut dead = Vec::new();
     let mut probed = 0usize;
+    // The per-pass breaker: after the first probe error (a failed connect or a timeout) the rest of the pass probes nobody, so a slow
+    // database costs one probe's bound instead of one per owner. The owners left unprobed are skipped, never claimed.
+    let mut tripped = false;
     for o in &owners {
         if !o.row_alive {
             dead.push(o.owner);
-        } else if probed < MAX_PROBES_PER_PASS {
+        } else if probed < MAX_PROBES_PER_PASS && !tripped {
             probed += 1;
             match probe.takeable(o.owner).await {
                 Ok(true) => dead.push(o.owner),
                 Ok(false) => {}
                 Err(e) => {
+                    tripped = true;
                     tracing::warn!(owner = %o.owner, error = %format!("{e:#}"), "recovery: probing an owner's lock failed; skipping it for this pass")
                 }
             }
         }
     }
     for o in owners.iter().filter(|o| !o.row_alive && o.heartbeat_aged) {
-        if probed >= MAX_PROBES_PER_PASS {
+        if probed >= MAX_PROBES_PER_PASS || tripped {
             break;
         }
         if warned.lock().unwrap().contains(&o.owner) {
             continue;
         }
         probed += 1;
-        if let Ok(false) = probe.takeable(o.owner).await {
-            warned.lock().unwrap().insert(o.owner);
-            tracing::warn!(owner = %o.owner, "recovery: owner heartbeat aged, lock held: frozen or stalled; its rows are claimed now and fenced by take_over");
+        match probe.takeable(o.owner).await {
+            Ok(false) => {
+                warned.lock().unwrap().insert(o.owner);
+                tracing::warn!(owner = %o.owner, "recovery: owner heartbeat aged, lock held: frozen or stalled; its rows are claimed now and fenced by take_over");
+            }
+            Ok(true) => {}
+            Err(_) => tripped = true,
         }
     }
     Ok(dead)
@@ -321,6 +329,40 @@ mod tests {
         want.sort();
         assert_eq!(got, want, "the live-looking owner is skipped, not guessed");
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_first_probe_error_stops_the_probes_of_the_pass() {
+        let (pool, _g) = pool().await;
+        let (me, rowless) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_turn(&pool, rowless).await;
+        let live: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        for o in &live {
+            seed_turn(&pool, *o).await;
+            register_alive(&pool, *o).await;
+        }
+        let aged = Uuid::new_v4();
+        seed_turn(&pool, aged).await;
+        register_alive(&pool, aged).await;
+        sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() - interval '30 seconds' WHERE id = $1")
+            .bind(aged)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let p = probe(Err("connect refused"));
+        let got = dead_owners(&pool, &p, &Warned::default(), me)
+            .await
+            .unwrap();
+        assert!(got.contains(&rowless) && got.contains(&aged), "{got:?}");
+        assert!(
+            live.iter().all(|o| !got.contains(o)),
+            "a probe error never claims: {got:?}"
+        );
+        assert_eq!(
+            p.calls.load(Ordering::SeqCst),
+            1,
+            "one failed probe ends the pass's probing"
+        );
     }
 
     #[tokio::test]

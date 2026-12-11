@@ -3412,7 +3412,7 @@ Be clear about what this install is: **a single-instance deployment that recover
   between), so the kubelet restarts it; durable turns resume, and it waits behind a new holder if there is one. A SIGTERM already under way ends it normally instead. A coordinator that loses a node releases the lock when Postgres notices the dead connection (keepalives, about 25 s, at once
   when the socket resets). **Requirements.** The lock connection needs a SESSION-mode connection to Postgres: behind a transaction pooler (PgBouncer in
   transaction mode) an advisory lock means nothing; the pooler check logs a WARN when it sees the connection change sessions, but it cannot see every pooler, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
-  connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections`.
+  connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections` (recovery also holds one short-lived probe connection per process).
   **The per-replica lock and row.** Every coordinator process also takes a second session lock, one of its own, and writes a `coordinator_instance` row (its id, pod, ports, mode and
   a heartbeat every 5 s; a clean stop marks it stopped, and rows older than 7 days are pruned). Losing that second session exits the process with code 70 the same way. The row is
   informational today and never changes how one coordinator behaves. A future change between one replica and several is a

@@ -414,6 +414,57 @@ async fn cancel_pending_for_dead_owners_cancels_by_turn_owner_run_owner_and_stal
 }
 
 #[tokio::test]
+async fn cancel_pending_for_dead_owners_gives_up_on_a_locked_row_within_the_lock_timeout() {
+    let w = world().await;
+    let dead = Uuid::new_v4();
+    let turn = running(&w, dead, 60).await;
+    let id = pending(&w, &turn.to_string(), None, false, 300).await;
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM approval_request WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let r = ar::cancel_pending_for_dead_owners(&w.pool, &[dead], ar::STALE_PENDING_AFTER).await;
+    assert!(r.is_err(), "a locked row fails the call: {r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(state_of(&w, id).await.0, "pending");
+    holder.rollback().await.unwrap();
+    let n = ar::cancel_pending_for_dead_owners(&w.pool, &[dead], ar::STALE_PENDING_AFTER)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state_of(&w, id).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn a_pending_approval_of_an_ended_dead_turn_is_left_to_the_stale_clause() {
+    let w = world().await;
+    let dead = Uuid::new_v4();
+    let turn = running(&w, dead, 60).await;
+    sqlx::query(
+        "UPDATE turn SET state = 'ended', end_reason = 'completed', ended_at = now() WHERE id = $1",
+    )
+    .bind(turn)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let fresh = pending(&w, &turn.to_string(), None, false, 300).await;
+    let stale = pending(&w, &turn.to_string(), None, false, -31).await;
+    let n = ar::cancel_pending_for_dead_owners(&w.pool, &[dead], ar::STALE_PENDING_AFTER)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state_of(&w, fresh).await.0, "pending");
+    assert_eq!(state_of(&w, stale).await.0, "cancelled");
+}
+
+#[tokio::test]
 async fn a_heartbeat_twelve_seconds_old_is_still_alive() {
     let w = world().await;
     let me = Uuid::new_v4();

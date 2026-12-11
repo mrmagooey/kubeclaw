@@ -310,25 +310,33 @@ pub async fn list_page_for(
 /// resolve a row this old).
 pub const STALE_PENDING_AFTER: Duration = Duration::from_secs(30);
 
-/// Cancels (`coordinator_restart`) every `pending`, non-parked row whose turn or agent run belongs to one of `dead`, plus rows more
-/// than `stale_after` past `expires_at` (unattributable leftovers). Returns how many.
+/// Cancels (`coordinator_restart`) every `pending`, non-parked row whose UNFINISHED turn or agent run belongs to one of `dead`, plus
+/// rows more than `stale_after` past `expires_at` (unattributable leftovers). A row whose turn has ended belongs to no live turn, so
+/// only that stale clause cancels it. Returns how many.
+///
+/// The UPDATE runs in a transaction that starts with `SET LOCAL lock_timeout = '2s'`: a frozen owner holding a row lock fails the call
+/// (SQLSTATE 55P03) instead of blocking it forever; the next call repeats the sweep.
 pub async fn cancel_pending_for_dead_owners(
-    exec: impl sqlx::PgExecutor<'_>,
+    pool: &PgPool,
     dead: &[Uuid],
     stale_after: Duration,
 ) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
+    let n = sqlx::query(
         "UPDATE approval_request a SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
          WHERE a.state = 'pending' AND NOT a.parked AND ( \
-           EXISTS (SELECT 1 FROM turn t WHERE t.id::text = a.turn_id AND t.owner_instance = ANY($1)) \
+           EXISTS (SELECT 1 FROM turn t WHERE t.state <> 'ended' AND t.id::text = a.turn_id AND t.owner_instance = ANY($1)) \
            OR EXISTS (SELECT 1 FROM agent_run r WHERE r.id = a.agent_run_id AND r.owner_instance = ANY($1)) \
            OR a.expires_at < now() - make_interval(secs => $2))",
     )
     .bind(dead)
     .bind(stale_after.as_secs_f64())
-    .execute(exec)
+    .execute(&mut *tx)
     .await?
-    .rows_affected())
+    .rows_affected();
+    tx.commit().await?;
+    Ok(n)
 }
 
 /// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`cancel_pending_for_dead_owners`] for
