@@ -219,7 +219,7 @@ pub(super) async fn close_dangling(
     let cancelled =
         kubeclaw_store::approval_request::restart_cancelled_for_turn(&deps.pool, &ctx.turn_id.0)
             .await
-            .map_err(|e| fail(e.into()))?;
+            .map_err(fail)?;
     let assistant = rows.iter().find(|r| r.id == *assistant_row_id);
     // Only approval rows raised after the dangling assistant row can belong to its calls: a row cancelled by an EARLIER restart of the
     // same turn (a turn resumed more than once) must not make a later identical call "did not run".
@@ -245,7 +245,7 @@ pub(super) async fn close_dangling(
             fence.as_ref(),
         )
         .await
-        .map_err(|e| fail(e.into()))?;
+        .map_err(fail)?;
     }
     Ok(())
 }
