@@ -183,6 +183,12 @@ fn a_killed_owner_replica_s_turn_is_resumed_by_its_peer_under_its_id() -> Result
         Duration::from_secs(1),
         || {
             let now = turn_field(&conv, "owner_instance::text", None)?;
+            if now == old_owner
+                && tool_progress(&conv)?.1 != "0"
+                && turn_field(&conv, "resume_count::text", None)? == "0"
+            {
+                bail!("HARNESS_SLOW: the tool call finished before the kill took effect (tool row stored, resume_count 0); the turn was never taken over");
+            }
             Ok((!now.is_empty() && now != old_owner).then_some(now))
         },
         describe,
@@ -191,7 +197,7 @@ fn a_killed_owner_replica_s_turn_is_resumed_by_its_peer_under_its_id() -> Result
     assert_eq!(
         psql_scalar(&format!("SELECT now() < '{lease}'::timestamptz"))?.trim(),
         "t",
-        "the takeover happened before the captured lease {lease} expired"
+        "the takeover was detected before the lease lapsed ({lease})"
     );
     let resumed_by = turn_owner_pod(&turn_id)?;
     eprintln!("turn {turn_id} resumed by instance {new_owner} on pod {resumed_by:?} (killed pod was {owner_pod}, peer {peer_pod})");

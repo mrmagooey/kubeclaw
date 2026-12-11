@@ -312,4 +312,4 @@ crates/coordinator/src/turn/dead_owner.rs restart_recovery replica_recovery
 crates/coordinator/src/turn/claim_gate.rs restart_recovery replica_recovery
 crates/coordinator/src/replica.rs restart_recovery replica_recovery
 crates/store/src/coordinator_instance.rs restart_recovery replica_recovery
-e2e/manifests-replicas/* install_render
+e2e/manifests-replicas/* install_render replica_recovery

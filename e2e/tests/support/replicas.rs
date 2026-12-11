@@ -4,7 +4,6 @@
 // and keeps the returned guard: when it had to switch the Deployment from single mode, dropping the guard (also after a failed
 // assertion) puts single mode back. Failures print and never panic.
 //
-// Not rustfmt'd (support files are formatted by hand, like mod.rs).
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -118,6 +117,11 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         });
     }
     let was_active = mode_is_active()?;
+    // The guard exists before the first change, so a failure at any step restores single mode (idempotent).
+    let mut guard = ActiveReplicas {
+        pods: Vec::new(),
+        restore_single: !was_active,
+    };
     scale(0)?;
     wait_no_pods()?;
     k(&[
@@ -128,11 +132,6 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         &format!("{ALLOW_VAR}=1"),
     ])?;
     scale(n)?;
-    // From here the guard exists, so a failed wait still restores single mode.
-    let mut guard = ActiveReplicas {
-        pods: Vec::new(),
-        restore_single: !was_active,
-    };
     guard.pods = wait_ready(want)?;
     Ok(guard)
 }
