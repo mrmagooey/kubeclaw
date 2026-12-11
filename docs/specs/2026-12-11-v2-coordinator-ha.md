@@ -517,7 +517,7 @@ Items the review marked unverified, with the answer where the code was read for 
 ## 11. As built
 
 - [x] R1 replica identity: merged 9fc6d45e. `coordinator_instance` (migration 0110), instance lock + row in both modes, leader session and supervised `leader_try` behind `KUBECLAW_UNSTABLE_ALLOW_ACTIVE`, pooler self-check (single: WARN on false or error; active: exit 70), ping bound incl. mutex wait, health-only listener after the singleton lock and before migrations, `/readyz` `starting: <phase>` until gRPC is bound and served, heartbeat and instance ping run from register until `Replica::stop`, rows pruned after 7 days by every replica (moves behind the leader gate in R9). Single-mode changes: row and instance lock registered; early health routes; `/readyz` waits for serve. Active mode skips `sweep_on_start` and the claim-all until R3. `KUBECLAW_POD_IP` (default 127.0.0.1) is hidden until R11.
-- [ ] R2 fencing
+- [x] R2 fencing: merged 34688a66. `store::fence` (Fence, fence() FOR SHARE, guarded CTE writes, state(), FenceError incl. TimedOut with bounded recheck); writer table section 8 item 13 (52 rows; usage ledger exempt by ruling); lease clock: 20 s renew, 5 s renew timeout, 5 s retry after a failure, 40 s self-stop; LiveTurns::admit gates A-class writes; acks End and fenced row end in one transaction; recovery takes over before it ends; claim transaction lock_timeout 2 s. Single mode: a self-stopped turn whose row is still its own ends `interrupted` with an End coded `lease_lost` (or the orphan sweep sends it); a stale clock at end admission with the row still own keeps its normal ending. Process test fencing_process.rs (SIGSTOP past the lease, takeover, thaw).
 - [ ] R3 dead-owner recovery
 - [ ] R4 singletons
 - [ ] R5 shared admin state
