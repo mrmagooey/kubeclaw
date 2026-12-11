@@ -399,6 +399,12 @@ impl BackgroundJobs {
         true
     }
 
+    /// Uses `id` as this process's instance id (the replica row's id), so the turn and agent-run owner id equals the row id.
+    pub fn with_instance_id(mut self, id: Uuid) -> Self {
+        self.instance_id = id;
+        self
+    }
+
     /// This process's instance id (L2): the owner of every `agent_run` row it acquires.
     pub fn instance_id(&self) -> Uuid {
         self.instance_id

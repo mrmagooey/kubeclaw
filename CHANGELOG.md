@@ -141,6 +141,10 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
+- Coordinator: replica identity (coordinator HA, R1). Single mode behaves as before; no operator setting changes.
+  - New table `coordinator_instance` (migration 0110) and a per-replica session lock: every coordinator process takes its own advisory lock and writes one row (id, pod, ports, mode, heartbeat every 5 s, `stopped_at` on a clean stop; rows older than 7 days are pruned). Losing the lock session exits the process with code 70, like the singleton lock. The pooler check now logs a WARN when the lock connection does not stay on one session.
+  - Early health routes: from the moment the coordinator holds its locks, the blob port answers `/healthz` 200 and `/readyz` 503 `starting: <phase>` while it migrates and builds, then serves normally; `/readyz` turns 200 only once the gRPC listener is bound. A long migration is no longer a connection refused on the probes. The startupProbe still applies.
+  - The singleton-lock ping is bounded: every 3 s, with the wait for the connection inside the 5 s timeout, so a lost lock session is noticed within about 8 s however busy the connection is (INSTALL and risk 417 said 15 s in one place).
 - Coordinator: gateway `/mcp tools/list` is bounded (gateway gaps D2, D3, D6).
   - `uses.capabilities` accepts at most 32 names (`maxItems: 32` in both manifest schemas, and a validation error). A stored manifest over the cap still works but lists, and may call, only its first 32 names in sorted order (a call to the 33rd is `not_declared`; one warning per capability epoch). Re-registering such a manifest is refused, so ANY edit to it, however unrelated, fails until the list is trimmed.
   - Each callee's listing now comes from the same cache as `tools/call` (10 s, single-flight, 2 s failure memo): at most one listing dial per (callee, principal, epoch) per 10 s, at most 8 dials at once. A `tools/list` still does one registry read and one authorize audit row per declared callee, and stays uncharged. New metric `kubeclaw_gateway_listing_total{result="hit|miss|failed"}`.

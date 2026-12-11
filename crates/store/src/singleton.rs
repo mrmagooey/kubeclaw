@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 /// The text the advisory key is hashed from.
 pub const LOCK_NAME: &str = "kubeclaw-coordinator-singleton";
@@ -37,11 +38,73 @@ pub async fn set_keepalives(conn: &mut PgConnection) -> Vec<(&'static str, sqlx:
 
 /// The signed bigint key, `hashtextextended('kubeclaw-coordinator-singleton', 0)`.
 pub async fn lock_key(conn: &mut PgConnection) -> Result<i64, sqlx::Error> {
+    lock_key_for(conn, LOCK_NAME).await
+}
+
+/// The signed bigint key `hashtextextended(name, 0)` for any lock name.
+pub async fn lock_key_for(conn: &mut PgConnection, name: &str) -> Result<i64, sqlx::Error> {
     let (k,): (i64,) = sqlx::query_as("SELECT hashtextextended($1, 0)")
-        .bind(LOCK_NAME)
+        .bind(name)
         .fetch_one(conn)
         .await?;
     Ok(k)
+}
+
+/// The lock name of one coordinator instance (HA-D4): held for the life of its process on a dedicated connection.
+pub fn instance_lock_name(id: Uuid) -> String {
+    format!("kubeclaw-coordinator-instance:{id}")
+}
+
+/// `pg_backend_pid()` of `conn`.
+pub async fn backend_pid(conn: &mut PgConnection) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+}
+
+/// Whether backend `pid` holds the session advisory lock `key` (a non-acquiring `pg_locks` read). `classid` is the high 32 bits of the
+/// key, `objid` the low 32 bits.
+pub async fn lock_held_by(
+    conn: &mut PgConnection,
+    pid: i32,
+    key: i64,
+) -> Result<bool, sqlx::Error> {
+    let (classid, objid) = ((key >> 32) & 0xFFFF_FFFF, key & 0xFFFF_FFFF);
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted AND objsubid = 1 \
+         AND classid = $2::bigint::oid AND objid = $3::bigint::oid \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+    )
+    .bind(pid)
+    .bind(classid)
+    .bind(objid)
+    .fetch_one(conn)
+    .await
+}
+
+/// Whether `key` is free: `try_lock`, and on success `unlock` at once on the same connection. True means its holder is dead.
+pub async fn lock_takeable(conn: &mut PgConnection, key: i64) -> Result<bool, sqlx::Error> {
+    if try_lock(&mut *conn, key).await? {
+        unlock(&mut *conn, key).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Whether consecutive statements on `conn` stay on one backend (no transaction pooler): `backend_pid`, `try_lock(probe_key)`, then in a
+/// second statement `lock_held_by(pid, probe_key)`, then `unlock`. False means the statements did not stay on one backend.
+pub async fn pooler_session_ok(
+    conn: &mut PgConnection,
+    probe_key: i64,
+) -> Result<bool, sqlx::Error> {
+    let pid = backend_pid(&mut *conn).await?;
+    if !try_lock(&mut *conn, probe_key).await? {
+        return Ok(false);
+    }
+    let held = lock_held_by(&mut *conn, pid, probe_key).await;
+    unlock(&mut *conn, probe_key).await?;
+    held
 }
 
 /// `pg_try_advisory_lock(key)` on `conn`.

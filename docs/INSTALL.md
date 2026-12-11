@@ -319,7 +319,7 @@ Every one must fall inside your cluster's real Service CIDR, or be the right add
 | the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
 | `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
 | `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
-| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 323) |
+| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 325) |
 | the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
 | the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
 | the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
@@ -2294,7 +2294,7 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 | Where | Probe |
 |---|---|
 | Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication; `503` with `{"status":"loop_ended","loops":[...]}` once a background loop ended unexpectedly ("Background loops") |
-| Coordinator 9001 (blob) | also `GET /readyz`: 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
+| Coordinator 9001 (blob) | also `GET /readyz`: 503 `starting: <phase>` (`migrating`, then `starting`) until the coordinator serves, then 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
 | Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
 | Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
@@ -2306,7 +2306,9 @@ background loops ended unexpectedly (a loop that registered and then ended outsi
 names); it does not report the state of Postgres or the broker. The 9003 (gateway) `/healthz` is its own handler and stays a constant `ok`.
 The kubelet's liveness probe on 9001 therefore restarts a coordinator whose loop died (after the probe's `failureThreshold`, 3 probes 10 s apart, by default).
 
-**Readiness (`/readyz`, 9001 only).** A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
+**Readiness (`/readyz`, 9001 only).** Until the coordinator has started serving (its locks held, migrations applied, the replica row registered)
+`/readyz` answers 503 with the body `starting: <phase>` (`migrating` during the migrations, then `starting`); only then does it follow the database
+check described next. A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
 one-connection pool, so a busy main pool never makes the pod unready and a probe never queries the database. The pod is unready
 until the first check succeeds, after 3 consecutive failures (database unreachable, or the checker's dedicated connection cannot be
 obtained, for example because Postgres is out of connection slots), and when no check has completed for 9 s (a dead checker cannot hold the
@@ -2511,9 +2513,10 @@ broker:8443, postgres:5432 and restricted-dns:53 not). The recorded run (2026-12
   `KUBECLAW_ADMIN_OIDC_AUDIENCE` returns `501` with code `admin_oidc_disabled`, instead of a bare `401`. The check runs before the
   login limiter, so it is neither counted as a failed login nor audited as one. The trade-off: anyone who can reach the admin
   port can learn that admin OIDC login is disabled. The coordinator also logs this once at startup.
-- **The coordinator has a `startupProbe`.** Nothing listens on 9001 until the first-boot migrations have finished, because the
-  listeners bind after `run_migrations`; the liveness and readiness probes therefore start only after the `startupProbe`
-  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes so that a slow disk or a long migration is
+- **The coordinator has a `startupProbe`.** Once the coordinator holds its locks, a health-only listener binds 9001 BEFORE the first-boot
+  migrations: `GET /healthz` answers 200 during them and `GET /readyz` answers 503 `starting: migrating`, so the pod is not Ready until the
+  coordinator serves (the full listeners take over 9001 without a gap). The liveness and readiness probes start only after the `startupProbe`
+  (`GET /healthz` on 9001, every 5 s, 60 failures allowed) succeeds, a budget of 5 minutes kept so that a slow disk or a long migration is
   not killed at about 30 seconds. With listener TLS on, add `scheme: HTTPS` to the `startupProbe` as well as to the readiness
   and liveness probes (see "Network exposure and listener TLS").
 
@@ -3405,11 +3408,17 @@ Be clear about what this install is: **a single-instance deployment that recover
   (it looks like a crash loop while the first coordinator is alive: intended, scale back to one). A SIGTERM while it waits ends it at once with exit code 0. A Postgres that is reachable but not ready (starting up, shutting down, too many connections) is waited for the same way, retrying every 2 s with a WARN every 30 s; an unreachable host (refused, unresolvable), wrong credentials or a malformed URL stop the process at once and the kubelet restarts it with backoff.
   The holder keeps serving untouched. Any loss of the lock connection restarts the coordinator: if the lock session stops answering (a ping, at once and then
   every 3 s under a 5 s timeout, fails or times out) or the database dropped it (a Postgres restart included), the coordinator logs an ERROR and exits with
-  code 70 at once, without draining (within about 8 s of the loss) and without trying to re-take the lock (a re-taken lock could not rule out that another coordinator held it in
+  code 70 at once, without draining (within about 8 s of the loss: the ping runs every 3 s, and the wait for the connection is inside its 5 s timeout, so a busy connection does not stretch the bound) and without trying to re-take the lock (a re-taken lock could not rule out that another coordinator held it in
   between), so the kubelet restarts it; durable turns resume, and it waits behind a new holder if there is one. A SIGTERM already under way ends it normally instead. A coordinator that loses a node releases the lock when Postgres notices the dead connection (keepalives, about 25 s, at once
   when the socket resets). **Requirements.** The lock connection needs a SESSION-mode connection to Postgres: behind a transaction pooler (PgBouncer in
-  transaction mode) an advisory lock means nothing and nothing detects it, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
+  transaction mode) an advisory lock means nothing; the pooler check logs a WARN when it sees the connection change sessions, but it cannot see every pooler, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
   connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections`.
+  **The per-replica lock and row.** Every coordinator process also takes a second session lock, one of its own, and writes a `coordinator_instance` row (its id, pod, ports, mode and
+  a heartbeat every 5 s; a clean stop marks it stopped, and rows older than 7 days are pruned). Losing that second session exits the process with code 70 the same way. The row is
+  informational today and never changes how one coordinator behaves. A future change between one replica and several is a
+  full stop (scale to 0, change, scale up), never a rolling change.
+  Early in start-up the coordinator answers `/healthz` (200) and `/readyz` (503 `starting: <phase>`) on the blob port (9001) while it migrates, so a long migration is not a failed
+  liveness probe; the startupProbe still applies, and the pod becomes Ready only when the coordinator serves.
   Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
   (risks 111, 169, 420; the lock's own residuals are risks 417 and 443).
 - **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
@@ -3470,7 +3479,7 @@ process resumes every row the dead one owned, with no lease to wait out.
   scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
   the missed occurrences collapsed. The singleton lock above keeps a second process from starting beside the first; a frozen owner now waits behind the lock
   too. What remains (risk 417) is the time between the database dropping the owner's session (a Postgres restart, `pg_terminate_backend`, a partition) and
-  the owner noticing it, at most about 15 s, during which a successor may hold the lock while the old process still writes.
+  the owner noticing it, at most about 8 s (a database-side drop of a client that died is found by the server keepalives in about 25 s), during which a successor may hold the lock while the old process still writes.
 
 The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
 replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
@@ -4954,6 +4963,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_loop_last_success_timestamp_seconds{loop}` | gauge | Unix time of the last successful pass of a loop, 0 before the first |
 | `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
 | `kubeclaw_coordinator_singleton_held` | gauge | 1 while this coordinator holds the Postgres singleton lock, 0 otherwise (alert on `== 0`) |
+| `kubeclaw_coordinator_leader` | gauge | 1 while this coordinator is the leader (always 1 in a shipped install, where the one coordinator is the leader by construction), 0 otherwise |
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
@@ -5036,7 +5046,7 @@ The broker serves its own families on a separate opt-in listener, with no databa
 The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
 
 - **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler`, `retention` (the retention pass, see "Retention"), `turn_lease` and `turn_recovery` (the durable-turn loops, see "Operating turn control (G5a)").
-- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled) and `singleton_lock` (the singleton lock's 3 s liveness ping; on in every shipped coordinator, see "High availability and restarts").
+- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled), `singleton_lock` (the singleton lock's 3 s liveness ping; on in every shipped coordinator, see "High availability and restarts"), `instance_heartbeat` (the per-replica row's 5 s heartbeat; every coordinator that registers a replica row), `instance_lock` (the per-replica lock's 3 s liveness ping; every coordinator with the lock hook on), `leader_lock` (the leader connection's ping; not started by any shipped install) and `leader_try` (the leader election attempts, every `leader_poll`; not started by any shipped install).
 - **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends outside shutdown is logged as an error, is not restarted inside the process, and turns `/healthz` on 9001 and 9002 into `503 {"status":"loop_ended","loops":[...]}` (a conditional loop that never started cannot fail it), so the kubelet's liveness probe restarts the pod; a loop that fails persistently on start therefore shows as CrashLoopBackOff (risk 442) and in the `kubeclaw_loop_*` series. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
 **Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.

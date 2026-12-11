@@ -141,6 +141,38 @@ impl Default for LoopTiming {
     }
 }
 
+/// Which lock a [`SingletonLock`] session carries. `SingletonLock` keeps its name (not renamed, to keep the diff reviewable) but the
+/// type now carries all three kinds; each runs the same ping loop under its own loop name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// The classic singleton lock taken by [`acquire`]; the only kind that drives the `HELD` gauge.
+    Singleton,
+    /// The per-replica instance lock (HA-D3), held for the life of the process.
+    Instance,
+    /// The leader connection (HA-D4): its own session, never shared with the instance lock.
+    Leader,
+}
+
+impl LockKind {
+    /// The supervised loop name of this kind.
+    pub const fn loop_name(self) -> &'static str {
+        match self {
+            LockKind::Singleton => "singleton_lock",
+            LockKind::Instance => "instance_lock",
+            LockKind::Leader => "leader_lock",
+        }
+    }
+}
+
+/// The refusal for a failed pooler self-check (active mode exits 70 with it; single mode only warns).
+pub fn pooler_refusal(url_host: &str) -> String {
+    format!(
+        "the database connection to {url_host} is not session-mode: consecutive statements did not stay on one backend, which means a \
+         transaction pooler sits in front of Postgres. The coordinator's advisory locks need a session-mode connection; point \
+         KUBECLAW_DATABASE_URL at Postgres directly or at a session-mode pooler endpoint"
+    )
+}
+
 /// The outcome of [`acquire`].
 #[derive(Debug)]
 pub enum Acquired {
@@ -150,6 +182,7 @@ pub enum Acquired {
 }
 
 struct Inner {
+    kind: LockKind,
     key: i64,
     conn: tokio::sync::Mutex<Option<PgConnection>>,
     identity: LockIdentity,
@@ -180,7 +213,7 @@ impl Drop for SingletonLock {
         if self.inner.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        HELD.set(0.0);
+        self.inner.clear_held();
         self.inner.abandoned.store(true, Ordering::SeqCst);
         // Dropping the connection closes its socket. When the loop is mid-operation it holds the mutex: wake it, it drops the connection.
         if let Ok(mut c) = self.inner.conn.try_lock() {
@@ -190,7 +223,91 @@ impl Drop for SingletonLock {
     }
 }
 
+impl Inner {
+    /// Zeroes the `HELD` gauge; only the singleton kind owns it.
+    fn clear_held(&self) {
+        if self.kind == LockKind::Singleton {
+            HELD.set(0.0);
+        }
+    }
+}
+
 impl SingletonLock {
+    /// Which kind of lock this session carries.
+    pub fn kind(&self) -> LockKind {
+        self.inner.kind
+    }
+
+    /// The backend pid of the session.
+    pub fn pid(&self) -> i32 {
+        self.inner.identity.pid
+    }
+
+    /// One `pg_try_advisory_lock` of this session's own key (HA-D4 step 3 for an instance; the leader try for a leader session). `false`
+    /// means another session holds it: for an instance key (a fresh uuid) the caller treats that as an error, never a wait. Sets `HELD`
+    /// only for the singleton kind.
+    ///
+    /// The connection mutex wait AND the statement sit inside ONE [`STATEMENT_TIMEOUT`], the same discipline as the ping, so it may run
+    /// while [`spawn_loop`](Self::spawn_loop) is running (the leader try does). Residual bound: an attempt that is slow but answers
+    /// holds the mutex for up to 5 s, and a ping queued behind it still gives up at its own 5 s bound, so a try plus a ping that
+    /// together exceed 5 s read as a lost session (exit 70); a lost session is noticed within `ping_every + ping_timeout` either way.
+    pub async fn try_take(&self) -> anyhow::Result<bool> {
+        let attempt = async {
+            let mut guard = self.inner.conn.lock().await;
+            let conn = guard.as_mut().context("the lock session is closed")?;
+            try_lock(conn, self.inner.key)
+                .await
+                .context("taking the session lock")
+        };
+        let got = match tokio::time::timeout(STATEMENT_TIMEOUT, attempt).await {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(anyhow::Error::from(TimedOut(STATEMENT_TIMEOUT))
+                    .context("taking the session lock"))
+            }
+        };
+        if got && self.inner.kind == LockKind::Singleton {
+            HELD.set(1.0);
+        }
+        Ok(got)
+    }
+
+    /// HA-D4 step 2: whether consecutive statements on this session stay on one backend (no transaction pooler), probing the key of
+    /// `probe_name` (`kubeclaw-pooler-check:<instance id>`, supplied by the caller) under the same bound as every statement here.
+    /// Call it before [`spawn_loop`](Self::spawn_loop) on this session: it holds the connection mutex across bounded statements.
+    pub async fn pooler_self_check(&self, probe_name: &str) -> anyhow::Result<bool> {
+        let mut guard = self.inner.conn.lock().await;
+        let conn = guard.as_mut().context("the lock session is closed")?;
+        let probe = bounded(kubeclaw_store::singleton::lock_key_for(conn, probe_name))
+            .await
+            .context("computing the pooler probe key")?;
+        bounded(kubeclaw_store::singleton::pooler_session_ok(conn, probe))
+            .await
+            .context("the pooler self-check")
+    }
+
+    /// Test hook: holds the connection mutex, as a long statement on it would.
+    #[doc(hidden)]
+    pub async fn hold_connection_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<PgConnection>> {
+        self.inner.conn.lock().await
+    }
+
+    /// Whether this session's backend still holds its own lock, by a bounded non-acquiring `pg_locks` read on the session itself. A
+    /// closed or unanswering session is an error (the caller treats it as not held).
+    pub async fn held_by_me(&self) -> anyhow::Result<bool> {
+        let mut guard = self.inner.conn.lock().await;
+        let conn = guard.as_mut().context("the lock session is closed")?;
+        bounded(kubeclaw_store::singleton::lock_held_by(
+            conn,
+            self.inner.identity.pid,
+            self.inner.key,
+        ))
+        .await
+        .context("verifying the lock is held")
+    }
+
     /// The recorded identity of the lock session.
     pub fn identity(&self) -> LockIdentity {
         self.inner.identity.clone()
@@ -204,10 +321,15 @@ impl SingletonLock {
     /// `pg_advisory_unlock`, then closes the connection (each bounded). Called LAST by `serve`, after the loops, `shutdown_agents` and
     /// `release_leases`.
     pub async fn release(self) {
+        self.release_shared().await;
+    }
+
+    /// [`release`](Self::release) for a session shared behind an `Arc` (the leader gate keeps one): the same unlock and close, once.
+    pub async fn release_shared(&self) {
         if self.inner.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        HELD.set(0.0);
+        self.inner.clear_held();
         let mut guard = self.inner.conn.lock().await;
         if let Some(mut c) = guard.take() {
             if let Err(e) = bounded(kubeclaw_store::singleton::unlock(&mut c, self.inner.key)).await
@@ -227,9 +349,13 @@ impl SingletonLock {
         timing: LoopTiming,
     ) -> JoinHandle<()> {
         let inner = self.inner.clone();
-        crate::supervise::spawn_loop("singleton_lock", move |h| {
-            run_loop(inner, h, shutdown, on_loss, timing)
-        })
+        let run = move |h| run_loop(inner, h, shutdown, on_loss, timing);
+        // Literal names: the loop-name lists are checked against the registrations in the source.
+        match self.inner.kind {
+            LockKind::Singleton => crate::supervise::spawn_loop("singleton_lock", run),
+            LockKind::Instance => crate::supervise::spawn_loop("instance_lock", run),
+            LockKind::Leader => crate::supervise::spawn_loop("leader_lock", run),
+        }
     }
 
     /// [`spawn_loop`](Self::spawn_loop) with the production action and timings.
@@ -291,6 +417,33 @@ async fn try_once(
     Ok(Some((key, identity)))
 }
 
+/// HA-D4 step 1: connects a dedicated session (connect timeout, keepalives) and takes NO lock. `kind` is `Instance` or `Leader`; `name`
+/// is the advisory-lock name (`instance_lock_name(id)` for an instance). Take the lock with [`SingletonLock::try_take`].
+pub async fn open_session(url: &str, kind: LockKind, name: &str) -> anyhow::Result<SingletonLock> {
+    anyhow::ensure!(
+        kind != LockKind::Singleton,
+        "open_session opens instance and leader sessions; the singleton lock is taken by acquire"
+    );
+    let mut conn = connect_session(url).await?;
+    let key = bounded(kubeclaw_store::singleton::lock_key_for(&mut conn, name))
+        .await
+        .context("computing the session lock key")?;
+    let identity = bounded(read_identity(&mut conn))
+        .await
+        .context("reading the lock session identity")?;
+    Ok(SingletonLock {
+        inner: Arc::new(Inner {
+            kind,
+            key,
+            conn: tokio::sync::Mutex::new(Some(conn)),
+            identity,
+            released: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            dropped: tokio::sync::Notify::new(),
+        }),
+    })
+}
+
 /// Takes the lock on a dedicated connection to `url`, waiting while another coordinator holds it: polls every 2 s and logs a WARN every
 /// 30 s. `wait` is `None` in production (never times out) and a bound in tests (exceeding it is an error, so a mistaken test fails
 /// instead of hanging). A refused or reset connect (Postgres not up yet) is retried on the poll with a WARN every 30 s; authentication and URL errors stay fatal. The shutdown signal at any point during the wait (even mid-statement) returns [`Acquired::Shutdown`]. A
@@ -328,6 +481,7 @@ pub async fn acquire_with(
                 HELD.set(1.0);
                 return Ok(Acquired::Held(SingletonLock {
                     inner: Arc::new(Inner {
+                        kind: LockKind::Singleton,
                         key,
                         conn: tokio::sync::Mutex::new(conn.take()),
                         identity,
@@ -391,14 +545,19 @@ async fn nap(inner: &Inner, shutdown: &Shutdown, d: Duration) {
 
 /// One liveness ping, bounded by `timeout`, abandoned on shutdown or a drop of the lock (the caller then sees `stopped`).
 async fn ping(inner: &Inner, shutdown: &Shutdown, timeout: Duration) -> Result<(), String> {
+    // The mutex wait is inside the timeout: a task holding the connection cannot stretch the bound past `ping_every + ping_timeout`.
     let work = async {
-        let mut guard = inner.conn.lock().await;
-        let Some(conn) = guard.as_mut() else {
-            return Err("no connection".to_string());
+        let bounded_ping = async {
+            let mut guard = inner.conn.lock().await;
+            let Some(conn) = guard.as_mut() else {
+                return Err("no connection".to_string());
+            };
+            kubeclaw_store::singleton::ping(conn)
+                .await
+                .map_err(|e| e.to_string())
         };
-        match tokio::time::timeout(timeout, kubeclaw_store::singleton::ping(conn)).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.to_string()),
+        match tokio::time::timeout(timeout, bounded_ping).await {
+            Ok(r) => r,
             Err(_) => Err(format!("no answer within {timeout:?}")),
         }
     };
@@ -441,8 +600,8 @@ async fn run_loop(
                     return;
                 }
                 h.pass(crate::supervise::PassResult::Failed);
-                HELD.set(0.0);
-                tracing::error!(error = %e, "the singleton lock session is lost; marking shutdown and exiting");
+                inner.clear_held();
+                tracing::error!(error = %e, kind = ?inner.kind, "the lock session is lost; marking shutdown and exiting");
                 (on_loss)();
                 h.finish();
                 return;
@@ -469,6 +628,14 @@ mod tests {
             let (hi, lo) = split_key(k);
             assert_eq!(((u64::from(hi) << 32) | u64::from(lo)) as i64, k);
         }
+    }
+
+    #[test]
+    fn a_failed_self_check_error_names_the_pooler_requirement() {
+        let m = pooler_refusal("db.example");
+        assert!(m.contains("session-mode"), "{m}");
+        assert!(m.contains("transaction pooler"), "{m}");
+        assert!(m.contains("db.example"), "{m}");
     }
 
     #[test]

@@ -13,12 +13,40 @@ use std::time::Duration;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_broker::Catalog;
 use kubeclaw_coordinator::gateway::token_review::FakeTokenReviewer;
+use kubeclaw_coordinator::replica::{open_instance_session, Replica};
 use kubeclaw_coordinator::server::{serve, BoundAddrs};
 use kubeclaw_coordinator::singleton::{acquire, acquire_with, held, Acquired};
 use server_world::{config, wiring_with_llm};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Connection;
 use tokio::sync::watch;
+
+async fn instance_row(
+    pool: &sqlx::PgPool,
+    id: uuid::Uuid,
+) -> (
+    Option<chrono::DateTime<chrono::Utc>>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    sqlx::query_as("SELECT ready_since, stopped_at FROM coordinator_instance WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn instance_lock_held(url: &str, id: uuid::Uuid) -> bool {
+    let mut probe = sqlx::PgConnection::connect(url).await.unwrap();
+    let key = kubeclaw_store::singleton::lock_key_for(
+        &mut probe,
+        &kubeclaw_store::singleton::instance_lock_name(id),
+    )
+    .await
+    .unwrap();
+    !kubeclaw_store::singleton::lock_takeable(&mut probe, key)
+        .await
+        .unwrap()
+}
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -57,6 +85,23 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     .await
     .unwrap();
     w.singleton = Some(lock);
+    // A replica as `open_database` registers it: the instance lock taken first, then the row.
+    let replica_id = uuid::Uuid::new_v4();
+    let instance = open_instance_session(&url, replica_id)
+        .await
+        .unwrap()
+        .take()
+        .await
+        .unwrap();
+    let replica = Replica::register(&pool, instance, &w.config, w.config.mode)
+        .await
+        .unwrap();
+    assert_eq!(replica.id(), replica_id);
+    assert!(
+        instance_row(&pool, replica_id).await.0.is_none(),
+        "registered, not ready"
+    );
+    w.replica = Some(replica);
 
     let (trigger, shutdown) = Shutdown::channel();
     let (btx, mut brx) = watch::channel(BoundAddrs::default());
@@ -76,6 +121,16 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     .expect("listeners bound")
     .unwrap();
 
+    // `serve` binds gRPC first and then marks the replica ready: wait for that, never assert it at the instant the binds land.
+    let ready_deadline = tokio::time::Instant::now() + WAIT;
+    while instance_row(&pool, replica_id).await.0.is_none() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "ready_since is set while serving"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(instance_lock_held(&url, replica_id).await);
     // While serving: held, watched by its loop, visible in the metrics, and another coordinator on this database waits.
     assert!(held());
     assert!(
@@ -145,6 +200,17 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
         .expect("serve returned")
         .unwrap()
         .unwrap();
+
+    // Shutdown stopped the replica: `stopped_at` is set, ready cleared, and the instance lock is free.
+    let (ready, stopped) = instance_row(&pool, replica_id).await;
+    assert!(
+        ready.is_none() && stopped.is_some(),
+        "stopped_at is set after serve returns"
+    );
+    assert!(
+        !instance_lock_held(&url, replica_id).await,
+        "the instance lock is released"
+    );
 
     // A full-serve shutdown leaves the loop registry clean: every loop ended on the signal (or announced it), none counts as a crash,
     // so `/healthz` stays 200 through the drain. (This binary holds the one `serve` of its process.)

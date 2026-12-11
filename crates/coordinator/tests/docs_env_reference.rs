@@ -15,6 +15,11 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_SERVICE_URL",
     "KUBECLAW_PROXY_TOKEN",
     "KUBECLAW_PROXY_HOSTPORT",
+    // Hidden until R11 (HA-D27); R11 removes these entries and adds the INSTALL rows.
+    "KUBECLAW_COORDINATOR_MODE",
+    "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
+    "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
+    "KUBECLAW_POD_IP",
 ];
 
 fn repo_root() -> PathBuf {

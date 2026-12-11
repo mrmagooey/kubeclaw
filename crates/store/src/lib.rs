@@ -27,6 +27,7 @@ pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;
 pub mod conversation;
+pub mod coordinator_instance;
 pub mod db;
 pub mod egress;
 #[doc(hidden)]

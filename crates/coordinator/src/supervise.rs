@@ -42,8 +42,17 @@ pub const LOOP_NAMES: &[&str] = &[
 ];
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
-/// `singleton_lock` (the singleton lock hook, on in production).
-pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper", "singleton_lock"];
+/// `singleton_lock` (the singleton lock hook, on in production), `instance_heartbeat`, `instance_lock`, `leader_lock` and `leader_try` (the replica loops, which
+/// exist only when a `Replica` does).
+pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
+    "parked_notice",
+    "activity_sweeper",
+    "singleton_lock",
+    "instance_lock",
+    "leader_lock",
+    "instance_heartbeat",
+    "leader_try",
+];
 
 /// The outcome of one pass of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

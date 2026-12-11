@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use crate::replica::Replica;
 use kubeclaw_broker::{Catalog, KeyRing};
 use sqlx::PgPool;
 
@@ -39,6 +40,10 @@ pub struct Base {
     pub readiness: crate::readiness::Readiness,
     /// The singleton lock `open_database` took (carried to the end of `serve`).
     pub singleton: Option<crate::singleton::SingletonLock>,
+    /// This process's replica identity (instance lock, row, leader gate); `None` only with the singleton-lock test hook off.
+    pub replica: Option<crate::replica::Replica>,
+    /// The health-only listener `open_database` bound; `serve_blob` hands it over to the blob router.
+    pub early_health: Option<super::EarlyHealth>,
     pub catalog: Catalog,
     pub keyring: KeyRing,
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
@@ -59,6 +64,10 @@ pub struct Wiring {
     pub readiness: crate::readiness::Readiness,
     /// Released LAST by `serve`; dropping it without that closes its connection.
     pub singleton: Option<crate::singleton::SingletonLock>,
+    /// Stopped by `shutdown_sequence` (row marked stopped, instance lock released) before the singleton lock; `None` in tests that build a `Wiring` directly.
+    pub replica: Option<crate::replica::Replica>,
+    /// `None` in tests that build a `Wiring` directly; `serve` hands it to the blob listener.
+    pub early_health: Option<super::EarlyHealth>,
     pub keyring: KeyRing,
     pub registry: Arc<ConnectionRegistry>,
     pub sink: Arc<RegistryOutboundSink>,
@@ -519,14 +528,69 @@ fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<cr
     gateway_state.set_approver(approver).context("wiring the nested-call approver into the gateway")
 }
 
+/// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
+/// equals the row id), a fresh one otherwise.
+fn background_jobs(
+    config: &CoordinatorConfig,
+    output_rules: &Arc<crate::output_rules::OutputRules>,
+    replica: Option<&crate::replica::Replica>,
+) -> Arc<BackgroundJobs> {
+    let jobs = BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone());
+    Arc::new(match replica {
+        Some(r) => jobs.with_instance_id(r.id()),
+        None => jobs,
+    })
+}
+
+/// The state of the attachment blob upload server (spec A3), the listener `CoordinatorConfig::blob_bind` declares.
+fn build_blob_state(
+    pool: &PgPool,
+    config: &CoordinatorConfig,
+    large_reads: &Arc<tokio::sync::Semaphore>,
+    keyring: &KeyRing,
+    catalog: &Catalog,
+    large_attachment_max_bytes: usize,
+) -> Arc<BlobState> {
+    Arc::new(
+        BlobState::new(pool.clone())
+            .with_large_attachment_max_bytes(large_attachment_max_bytes)
+            .with_large_reads(large_reads.clone())
+            .with_channel_token_minting(keyring.clone(), Arc::new(catalog.clone()), config.channel_token_max_ttl_secs),
+    )
+}
+
 /// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
 /// listener binds. Binds nothing.
-pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+///
+/// The replica and the early health listener travel through unchanged; when any step fails, the replica is stopped (its row marked
+/// stopped, its locks released) before the error returns.
+pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+    let (replica, early_health) = (base.replica.take(), base.early_health.take());
+    let pool = base.pool.clone();
+    match build_components(base, externals, replica.as_ref()).await {
+        Ok(mut wiring) => {
+            wiring.replica = replica;
+            wiring.early_health = early_health;
+            Ok(wiring)
+        }
+        Err(e) => {
+            if let Some(r) = replica {
+                r.stop(&pool).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
+async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
         params,
         pool,
         readiness,
         singleton,
+        replica: _,
+        early_health: _,
         catalog,
         keyring,
         egress_profiles,
@@ -610,7 +674,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         services: service_ctx.clone(),
         usage: usage.clone(),
         egress_tag_grace: config.egress_tag_grace,
-        background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
+        background: background_jobs(&config, &output_rules, replica),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -713,20 +777,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_usage(usage.clone()),
     );
 
-    // The attachment blob upload server (spec A3) -- a third listener,
-    // alongside admin REST above and gRPC ChannelService below, on the
-    // bind address `CoordinatorConfig::blob_bind` has declared since M2a
-    // with nothing behind it until now.
-    let blob_state = Arc::new(
-        BlobState::new(pool.clone())
-            .with_large_attachment_max_bytes(large_attachment_max_bytes)
-            .with_large_reads(large_reads.clone())
-            .with_channel_token_minting(
-                keyring.clone(),
-                Arc::new(catalog.clone()),
-                config.channel_token_max_ttl_secs,
-            ),
-    );
+    // The attachment blob upload server's state (spec A3).
+    let blob_state = build_blob_state(&pool, &config, &large_reads, &keyring, &catalog, large_attachment_max_bytes);
 
     Ok(Wiring {
         config,
@@ -734,6 +786,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         pool,
         readiness,
         singleton,
+        replica: None,
+        early_health: None,
         keyring,
         registry,
         sink,

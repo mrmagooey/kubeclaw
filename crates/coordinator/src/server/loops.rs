@@ -38,6 +38,11 @@ pub fn spawn_background_loops(
             let _singleton_loop = lock.spawn_default_loop(shutdown.clone());
         }
     }
+    // The instance lock watchdog and the heartbeat start in `open_database` right after the row is written and end in `Replica::stop`;
+    // the leader loops (active mode) start here and end on the shutdown signal.
+    if let Some(replica) = &wiring.replica {
+        let _leader_loops = replica.spawn_leader_loops(shutdown.clone(), crate::singleton::process_loss_action());
+    }
     // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
     let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
     // Hourly retention: the store classes, then the conversation step (needs the turn dependencies, so it starts here, not with the
