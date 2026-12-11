@@ -425,6 +425,71 @@ Items the review marked unverified, with the answer where the code was read for 
 10. **`TurnControl` admission outcomes.** A first-pass table is in HA-D9. **R7's first task is to confirm it against the code** (every caller of `enter`, `enter_recovered`, `try_start`, the `maintenance` kind, and per-owner fairness at `turn/control.rs:22-28`) before the schema is committed.
 11. **Is the lease renewal statement's runtime bounded well under the lease?** **Open** (R2): `renew_leases` has no client timeout today (`turn/durable.rs:365-375`); the self-stop needs one.
 12. **Tool-Job cleanup and capability lifecycle on a replica that never received the call.** **Open** (R10): confirm that no capability lifecycle hook depends on the replica that dialled it.
+13. **Turn-attributed writers (R2).** **Checked** against the code at HEAD fd5b0cd1 (the store and coordinator code is unchanged since db578b3b): every write that takes a turn id, a `TurnContext`, a `TurnLink` or a delegation claim, with the class that guards it. Tasks 2, 3 and 5 of R2 guard exactly the functions named here. Paths are relative to `crates/coordinator/src/` unless prefixed `crates/store/src/` (written `store/`); a store function and its coordinator callers share one row.
+
+    Classes: **F** = guarded by `fence` in the write's own transaction (or by an inline `owner_instance`/`execution` predicate); **A** = behind `LiveTurns::admit` immediately before the write, so a fenced turn writes nothing; **O** = already conditional on the instance's own lease or on the `agent_run` owner and execution (not turn-attributed, no change); **X** = exempt, the reason in the row.
+
+    | Id | Writer (store function; coordinator caller) | Class | How |
+    |----|---------------------------------------------|-------|-----|
+    | W1 | `turn::mark_running` (`store/turn.rs:391`); `durable::mark_running` (`turn/durable.rs:202`) from `channel/mod.rs:2406` | F | inline owner and execution predicate; `Fence` from `fence_of(turn_id)` |
+    | W2 | `turn::end` (`store/turn.rs:413`); `TurnRowGuard::end` and `Drop` (`turn/durable.rs:251`, `:258`) | F | strict `Fence` captured at registration |
+    | W3 | `turn::end` by `durable::end_row` fallbacks (`turn/durable.rs:180`; `channel/mod.rs:1846`, `:2413`, `:2448`, `:2506`, `:2519`; `schedule/mod.rs:432`; `task/delivery.rs:786`, `:1033`; `turn/recovery.rs:875`, `:919`) | F | `end_if_owned` (owner predicate only), ambiguity 6 |
+    | W4 | `turn::end` by recovery (`turn/recovery.rs:282`, `:290` in `settle_row`; `:580` orphan sweep; `:679` over cap; `:740` `settle_refused_row`) | F | `take_over` first (new at `:282`, `:290`), then `end` with `Fence::of(&row)` |
+    | W5 | `turn::release` (`store/turn.rs:430`) | F | follows `end` |
+    | W6 | `turn::release_inbound_turn` (`store/turn.rs:437`); `channel/mod.rs:2492` | F | `fence` first in the same transaction |
+    | W7 | `turn::set_conversation_id` (`store/turn.rs:657`); `durable::set_conversation` (`turn/durable.rs:210`) from `channel/mod.rs:2593` | F | inline predicate |
+    | W8 | `turn::set_end_routed` (`store/turn.rs:643`); `turn/mod.rs:4704`, `turn/recovery.rs:979` | F | inline predicate |
+    | W9 | `turn::merge_resume` (`store/turn.rs:286`); from `store/conversation.rs:959`, `store/task.rs:1467`, `store/task_group.rs:396` | F | inline predicate; the caller's transaction already holds `fence` |
+    | W10 | `turn::null_payload` (`store/turn.rs:449`); `store/conversation.rs:964` (inside the `append_user_row_for_turn` transaction of W13) | F | inline predicate |
+    | W11 | `turn::renew_leases` (`store/turn.rs:461`); `turn/durable.rs:369` | F | owner predicate exists; now returns `(id, execution)` |
+    | W12 | `conversation::append_message` (`store/conversation.rs:695`) via `Transcript::append` (`turn/mod.rs:1532`; assistant row `turn/body.rs:1045`) | F | new `append_message_fenced` |
+    | W13 | `conversation::append_user_row_for_turn` (`store/conversation.rs:880`); `persist_user_row` `turn/mod.rs:4269` (user row, attachment bind, retained text, retraction tombstone) | F | `fence` first in its transaction |
+    | W14 | `conversation::finish_assistant_rows` (`store/conversation.rs:742`); `turn/mod.rs:396` | F | `fence` first |
+    | W15 | `conversation::set_delivered_summary` (`store/conversation.rs:787`); `turn/body.rs:508` | F | `fence` first |
+    | W16 | `conversation::insert_summary_if_newer` (`store/conversation.rs:1173`); compaction `turn/mod.rs:4231` | F | `fence` first |
+    | W17 | `conversation::insert_tool_result_unless_answered` (`store/conversation.rs:2231`); `turn/mod.rs:5153` (panic reconcile), `turn/resume.rs:230` (dangling heal) | F | `fence` first; the heal passes the resumed turn's fence |
+    | W18 | `task::inject_result` (`store/task.rs:1403`); `turn/mod.rs:5482` | F | uses `TurnLink` fence |
+    | W19 | `task_group::inject_group_results` (`store/task_group.rs:301`); `turn/mod.rs:5515` | F | uses `TurnLink` fence |
+    | W20 | `attachment::store_outbound_attachments` (`store/attachment.rs:341`); `turn/mod.rs:455` | F | `fence` first |
+    | W21 | `approval_request::insert_in` (`store/approval_request.rs:113`); `turn/approval_row.rs:167` | F | fence argument; the row task carries the turn's `Fence` |
+    | W22 | `approval_request::resolve_with_audit_by` (`store/approval_request.rs:155`); `turn/approval_row.rs:271` | F | same |
+    | W23 | `task::create_task` (`store/task.rs:433`); `task/create.rs:153`, `task/background.rs:1195`, `turn/agent/mod.rs:1294`; `agent_run::insert` (`store/agent_run.rs:253`); `turn/agent/mod.rs:999`, `:1337` | F | `create_task_for_turn` and `insert` take `Option<&Fence>`; a fenced turn creates no task or run row |
+    | W24 | quota `LlmTurn` consume (`turn/body.rs:574`) | A | `admit` before |
+    | W25 | quota `ToolInvocation` consume (`turn/mod.rs:1915`, `admit_call`) | A | `admit` at the top of `admit_call`; covers W27 |
+    | W26 | quota `TaskCreate` / `AgentRun` consume (`task/create.rs:137`, `task/background.rs:1173`, `turn/agent/mod.rs:1280`, `:953`) | A | `admit` before |
+    | W27 | audit rows on the turn path (`turn/mod.rs:953`, `:1194`, `:2612`; `turn/hooks.rs:1163`; `turn/agent/launcher.rs:254`, `:267`; `turn/warm.rs:198`) | A | the `admit_call` admission; none written when refused |
+    | W28 | hook notice enqueue (`turn/notice.rs:105`) | A | `admit` before |
+    | W29 | tool output rule counters and audit (`turn/body.rs:729`, `:753`, `:764`; `task/store_result.rs:176`) | A | `admit` before |
+    | W30 | egress workload registration (`turn/egress.rs:44`; store `register_workload` `store/egress.rs:167`) | A | `admit` before the Job |
+    | W31 | gateway turn-mode writes after step 5: refusal audit (`gateway/mod.rs:991`), authorize audit (`policy.authorize` at `:1300`), approval-required audit (`gateway/mod.rs:1242`, `gateway/mcp.rs:1246`), run-scope audit note (`gateway/mcp.rs:902`), attachment read audit and quota (`gateway/attachments.rs:40`, `:93`), quota consume (`gateway/mod.rs:1394`) | A | step 5 (`gateway/mod.rs:1099`) swaps `is_live_at` for `admit`; every write above runs after it |
+    | W32 | stored End frame: `channel_outbound::enqueue` and `mark_sent_by_turn` (`channel/sink.rs:589`, `:605`) | A | the `Fenced` ending sends nothing; R9 owns the durable outbox |
+    | W33 | volume lease rows (`turn/volume.rs:173`, `:319`, `:544`, `:608`, `:658`, `:667`) | O | conditional on the instance's own lease owner |
+    | W34 | warm sandbox rows (`turn/warm.rs:63`, `:137`, `:193`, `:251`, `:300`, `:486`, `:545`) | O | same |
+    | W35 | `agent_run` transcript, park, finish writes (`turn/agent/run.rs:967`, `:1026`, `:1054`; `task/agent.rs`) | O | already owner and execution conditional (the model) |
+    | W36 | `turn::release_leases` (`store/turn.rs:478`), `release_for_reclaim` (`:601`) | O | owner conditional |
+    | W37 | new-row inserts: `admit_inbound_turn` (`channel/mod.rs:1734`), `insert_running` (`schedule/mod.rs:669`), `insert_followup_row` (`turn/durable.rs:189`; `task/delivery.rs:706`, `:964`) | X | create a row, no owner yet; slot ordering is R4 and R7 |
+    | W38 | `take_over`, `take_over_for_resume`, `claim_lapsed*` (`store/turn.rs:493`-`:600`) | X | the fence's counterpart |
+    | W39 | approval cancel-on-drop (`turn/approval_row.rs:283`, `:294`) | X | CAS `pending -> cancelled`; R8 |
+    | W40 | `insert_turn_cancel_audit` (`turn/mod.rs:5662`, from `audit_turn_cancel`; callers `turn/mod.rs:5043`, `channel/mod.rs:2414`) | X | written by the canceller, not the owner |
+    | W41 | egress ingest (`gateway/egress_events.rs:476`) | X | broker-originated, serialised by its advisory lock |
+    | W42 | task-mode gateway writes (`gateway/tasks.rs`, `gateway/task_self.rs`, task-mode audit `gateway/mod.rs:1318`) | X | attributed to a task id, not a turn |
+    | W43 | schedule fire: quota, deny audit, advance (`schedule/mod.rs:106`, `:493`, `:708`; `set_last_turn_id_tx` `:665`) | X | creates the turn; R4 CAS |
+    | W44 | task delivery: quota peek, defer (`task/delivery.rs:641`, `:904`) | X | creates the turn; R4 |
+    | W45 | usage ledger: `usage::record_at` (`store/usage.rs:70`) via `RecordOnDrop` (`turn/body.rs:896`, `turn/channel_output.rs:587`, `turn/mod.rs:4188`, `turn/agent/run.rs:447`, gateway turn mode `gateway/operation.rs:232`) | X | **Deliberate deviation from the literal HA-D2 text** (moved here from the draft's W23, ruling of the controller): an in-flight LLM call's tokens are real cost, and the usage ledger is append-only attribution, not turn state, so a fenced turn still records the call it already paid for |
+    | W46 | `approval_request::cancel_pending_for_turn` (`store/approval_request.rs:304`), `restart_cancelled_for_turn` (`:824`); `turn/resume.rs:207`, `:211` | F | **Added.** Resume writes approval rows of the resumed turn after `take_over_for_resume`; `fence` first with the resumed turn's fence |
+    | W47 | agent-run API start: quota, `create_task`, `agent_run::insert` (`turn/agent/api.rs:417`, `:459`, `:545`) | X | **Added.** Started by an API key, no owning turn; the run's own owner and execution model (W35) takes over after insert |
+    | W48 | `schedule::clear_pending_delivery_by_last_turn_id` (`store/schedule.rs:392`); `turn/recovery.rs:949` | X | **Added.** Schedule-row flag cleared by recovery after it ended and routed the turn; keyed by turn id but idempotent and not turn state |
+    | W49 | task-complete hook notice enqueue (`task/events.rs:341`) | X | **Added.** Attributed to a task event, not a turn (`turn_ref: None`); deduped by event id |
+
+    Counts: **F 24** (W1 to W23, W46), **A 9** (W24 to W32), **O 4** (W33 to W36), **X 12** (W37 to W45, W47 to W49), 49 rows. W3, W4, W23, W31 and W45 each bundle several call sites.
+
+    Corrections to HA-D2:
+    1. **Recovery does not take over before it ends today.** HA-D2 says recovery ends rows only after `take_over` in the same transaction (`turn/recovery.rs:282`, `:290`); the code ends them with the row still naming the dead owner. R2 makes the code match: `take_over` first (bumping `execution`), then `end` with the new `Fence`.
+    2. **A missing turn row is not fenced.** `fence` returns `Absent` and passes, so turns without a durable row (`AdmitOutcome::KeyOnly`, non-recorded test turns) still run; only a row held by another owner or execution, or ended, is `Lost`.
+    3. **`renew_leases` returns a count today**, not the renewed ids HA-D2 describes; it becomes `(id, execution)` pairs.
+    4. **Usage rows are exempt (W45).** HA-D2 says a fenced turn creates no spend row; R2 keeps recording the usage of an in-flight call because the tokens are real cost and the ledger is attribution, not turn state.
+    5. **Fallback ends use an owner-only predicate (W3)**, because the turn has left the live set and its execution is no longer known in memory.
+    6. **HA-D2's helper signature** `fence(conn, turn_id, owner, execution) -> Result<(), Fenced>` is refined by R2 to take a `Fence` value and return `FenceState` (`Lost`, `Absent`, held), with statement and lock timeouts counted as `Fenced`.
 
 ## 9. Config summary
 
