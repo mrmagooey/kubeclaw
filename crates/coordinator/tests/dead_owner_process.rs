@@ -4,8 +4,6 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
-
 use common::binary::Coordinator;
 use common::llm_stub::LlmStub;
 use common::process::{
@@ -371,12 +369,13 @@ async fn an_older_replica_leaves_resumable_rows_to_the_newer_ready_peer() {
         &url,
         &env(&stub, &[("KUBECLAW_UNSTABLE_BINARY_VERSION", "0.0.1")]),
     );
-    ready(&pool, &mut o).await;
+    let o_id = ready(&pool, &mut o).await;
     until("O's gate line", || async {
         o.log().contains(GATE_LINE).then_some(())
     })
     .await;
 
+    let o_base = o.metric(TURN_RECOVERY_OK).unwrap_or(0.0);
     let user = insert_instance_and_user(&pool, "chan-g").await;
     let mut ids = Vec::new();
     for i in 0..6 {
@@ -398,14 +397,18 @@ async fn an_older_replica_leaves_resumable_rows_to_the_newer_ready_peer() {
         (owned == 6).then_some(())
     })
     .await;
-    let log = o.log();
-    for id in &ids {
-        assert!(
-            !log.contains(&id.to_string()),
-            "O touched {id}\n{}",
-            logs(&n, &o)
-        );
-    }
+    // O keeps running its recovery passes while the rows are N's: it left them alone, and none is O's.
+    until("O completes three more recovery passes", || async {
+        (o.metric(TURN_RECOVERY_OK).unwrap_or(0.0) >= o_base + 3.0).then_some(())
+    })
+    .await;
+    let (mine, total): (i64, i64) =
+        sqlx::query_as("SELECT count(*) FILTER (WHERE owner_instance = $1), count(*) FROM turn")
+            .bind(o_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((mine, total), (0, ids.len() as i64), "{}", logs(&n, &o));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -424,25 +427,40 @@ async fn a_single_mode_restart_resumes_a_killed_processs_turn_in_its_startup_pas
         until("the running turn row", || async { the_turn(&pool).await }).await;
 
     a.kill9();
-    // Far below the 15 s heartbeat window: the restart's STARTUP pass, with the real lock probe wired by `serve`, takes the row.
-    let t0 = Instant::now();
+    // Single mode registers an instance row too. Refreshing the dead process's heartbeat makes its row read alive (not stopped, beat
+    // younger than 15 s) for the next 15 s whatever its last beat was, so only the lock probe `serve` wires into the restart's STARTUP
+    // pass can explain a takeover while the row says alive.
+    sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() WHERE id = $1")
+        .bind(old_owner)
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut a2 = single(&url, &stub);
     let adapter = {
         a2.wait_ready(START);
         connect(&a2.grpc, "chan-s").await
     };
-    until("the restarted process completes the turn", || async {
-        let (_, s, r, o, x, n) = the_turn(&pool).await?;
-        ((s.as_str(), r.as_deref(), x, n) == ("ended", Some("completed"), 1, 1) && o != old_owner)
-            .then_some(())
+    let hb = until("the restarted process takes the turn over", || async {
+        let (_, _, _, owner, _, _) = the_turn(&pool).await?;
+        (owner != old_owner).then_some(())?;
+        let hb = sqlx::query_as::<_, (bool, f64)>(
+            "SELECT stopped_at IS NULL, extract(epoch from now() - last_seen_at)::float8 FROM coordinator_instance WHERE id = $1",
+        )
+        .bind(old_owner)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        Some(hb)
     })
     .await;
-    assert!(
-        t0.elapsed() < Duration::from_secs(12),
-        "took {:?}\n{}",
-        t0.elapsed(),
-        a2.log()
-    );
+    let (not_stopped, age) = hb.expect("the old owner's instance row exists");
+    assert!(not_stopped, "the old owner's row was stopped");
+    assert!(age < 15.0, "the old owner's heartbeat had aged: {age}s");
+    until("the restarted process completes the turn", || async {
+        let (_, s, r, _, x, n) = the_turn(&pool).await?;
+        ((s.as_str(), r.as_deref(), x, n) == ("ended", Some("completed"), 1, 1)).then_some(())
+    })
+    .await;
     assert_eq!(stub.calls(), 2);
     until("the adapter's End", || async {
         (!adapter.ends.lock().unwrap().is_empty()).then_some(())

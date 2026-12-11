@@ -16,8 +16,11 @@ use tonic::metadata::MetadataValue;
 use tonic::Request;
 use uuid::Uuid;
 
+/// The deadline of every poll and of the registration handshake.
 pub const START: Duration = Duration::from_secs(60);
+/// The credential every seeded channel instance accepts.
 pub const CRED: &str = "cred";
+/// Polls `f` every 100 ms until it returns `Some`; panics naming `what` after [`START`].
 pub async fn until<T, F, Fut>(what: &str, mut f: F) -> T
 where
     F: FnMut() -> Fut,
