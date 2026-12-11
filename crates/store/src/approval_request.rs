@@ -334,6 +334,19 @@ pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &
     .rows_affected())
 }
 
+/// [`cancel_pending_for_turn`] for the resumed turn's own heal (W46): with `Some(fence)` the update runs in a transaction that starts with
+/// [`fence`](crate::fence::fence), so a turn another process took over cancels nothing and fails `Fenced` (`is_fenced`).
+pub async fn cancel_pending_for_turn_fenced(
+    pool: &PgPool,
+    turn_id: &str,
+    fence: Option<&crate::fence::Fence>,
+) -> Result<u64, crate::fence::FenceError> {
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
+    let n = cancel_pending_for_turn(&mut *tx, turn_id).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
 /// `inbound::prune_inbound_seen`. Pending rows are never deleted. Returns the number removed.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {

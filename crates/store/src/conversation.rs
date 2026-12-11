@@ -960,39 +960,49 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
         audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
     }
     if let Some(turn) = turn {
-        let mut patch = crate::turn::ResumePatch {
-            phase: Some(crate::turn::ResumePhase::Input),
-            input_last_id: Some(id),
-            user_message_id: Some(id),
-            started_via: turn.started_via.clone(),
-            ..Default::default()
-        };
-        if turn.kind == crate::turn::TurnKind::Inbound {
-            let payload: Option<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM turn WHERE id = $1 FOR UPDATE")
-                .bind(turn.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("append_user_row: read the turn payload")?
-                .flatten();
-            if let Some(p) = payload {
-                let text = |k: &str| p.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-                patch.direct = p.get("direct").and_then(|v| v.as_bool());
-                patch.conversation_kind = p.get("conversation_kind").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
-                patch.native_identity = text("native_identity");
-                patch.native_message_id = text("native_message_id");
-                patch.owner_anon_subject = text("owner_anon_subject");
-                patch.weak_sender = text("weak_sender");
-            }
-        }
-        let recorded = crate::turn::merge_resume(&mut *tx, &turn.fence(), &patch).await.context("append_user_row: record the turn resume state")?;
-        if !recorded {
-            // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
-            tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
-        }
-        crate::turn::null_payload(&mut *tx, &turn.fence()).await.context("append_user_row: null the turn payload")?;
+        record_input(&mut tx, &turn, id).await?;
     }
     tx.commit().await.context("append_user_row: commit")?;
     Ok(id)
+}
+
+/// The turn-side half of [`append_user_row_for_turn`], in the caller's transaction: records the turn's `resume` phase `input` (with the
+/// new row's id, `started_via` and, for an inbound turn, the origin fields copied from the row's payload, read `FOR UPDATE` just before
+/// it is nulled) and nulls the payload. Both writes carry the turn's fence: a turn another process took over fails `Fenced` and the
+/// caller's transaction rolls back.
+async fn record_input(tx: &mut sqlx::PgConnection, turn: &crate::turn::TurnLink, id: i64) -> anyhow::Result<()> {
+    let mut patch = crate::turn::ResumePatch {
+        phase: Some(crate::turn::ResumePhase::Input),
+        input_last_id: Some(id),
+        user_message_id: Some(id),
+        started_via: turn.started_via.clone(),
+        ..Default::default()
+    };
+    if turn.kind == crate::turn::TurnKind::Inbound {
+        let payload: Option<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM turn WHERE id = $1 FOR UPDATE")
+            .bind(turn.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("append_user_row: read the turn payload")?
+            .flatten();
+        if let Some(p) = payload {
+            let text = |k: &str| p.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+            patch.direct = p.get("direct").and_then(|v| v.as_bool());
+            patch.conversation_kind = p.get("conversation_kind").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+            patch.native_identity = text("native_identity");
+            patch.native_message_id = text("native_message_id");
+            patch.owner_anon_subject = text("owner_anon_subject");
+            patch.weak_sender = text("weak_sender");
+        }
+    }
+    let recorded = crate::turn::merge_resume(&mut *tx, &turn.fence(), &patch).await.context("append_user_row: record the turn resume state")?;
+    if !recorded {
+        // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
+        tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
+    }
+    crate::turn::null_payload(&mut *tx, &turn.fence()).await.context("append_user_row: null the turn payload")?;
+
+    Ok(())
 }
 
 /// One raw `message` row after a turn's input, for resume (docs/specs/2026-12-01-v2-turn-resume.md 10.2): the row as stored, including

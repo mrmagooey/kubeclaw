@@ -609,3 +609,118 @@ async fn a_fenced_turns_usage_record_still_lands() {
     .unwrap();
     assert_eq!((ledger, daily), (1, 1));
 }
+
+/// Holds an uncommitted `take_over` by B, starts `write` as turn A (carrying its stale link), asserts it BLOCKS behind the taker, then
+/// commits and returns the write's result: it must be `Fenced`, with nothing written.
+async fn waits_behind_a_taker<F, Fut>(w: &World, write: F) -> anyhow::Result<()>
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let mut taker = w.pool.begin().await.unwrap();
+    assert!(turn::take_over(&mut *taker, w.turn, B, LEASE)
+        .await
+        .unwrap());
+    let h = tokio::spawn(write(w.pool.clone()));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!h.is_finished(), "the write did not wait for the taker");
+    taker.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), h)
+        .await
+        .expect("the write finishes once the taker commits")
+        .unwrap()
+}
+
+async fn message_count(w: &World) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM message")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_inject_result_that_waits_behind_a_taker_is_fenced_and_writes_nothing() {
+    let w = world().await;
+    let id = finished_job(&w).await;
+    let link = Who::A.link(&w);
+    let conv = w.conv;
+    let (a, t) = pair(&[id]);
+    let err = waits_behind_a_taker(&w, move |pool| async move {
+        task::inject_result(&pool, id, conv, &a, &t[0], None, Some(link))
+            .await
+            .and_then(injected)
+    })
+    .await
+    .unwrap_err();
+    assert!(is_fenced(&err), "{err:#}");
+    let status: String = sqlx::query_scalar("SELECT delivery_status FROM task WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(message_count(&w).await, 0, "a transcript pair was stored");
+}
+
+#[tokio::test]
+async fn an_inject_group_results_that_waits_behind_a_taker_is_fenced_and_writes_nothing() {
+    let w = world().await;
+    let fx = fixtures(&w).await;
+    let base = message_count(&w).await;
+    let link = Who::A.link(&w);
+    let (conv, group, members) = (w.conv, fx.group, fx.members);
+    let (a, t) = pair(&members);
+    let err = waits_behind_a_taker(&w, move |pool| async move {
+        let ms: Vec<_> = members.iter().map(|m| (*m, None)).collect();
+        task_group::inject_group_results(&pool, group, conv, &ms, &[], &a, &t, Some(link))
+            .await
+            .and_then(injected)
+    })
+    .await
+    .unwrap_err();
+    assert!(is_fenced(&err), "{err:#}");
+    assert_eq!(
+        message_count(&w).await,
+        base,
+        "a transcript pair was stored"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task WHERE delivery_status = 'pending' AND id = ANY($1)",
+    )
+    .bind(members.iter().map(|m| m.0).collect::<Vec<_>>())
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 2, "a member was delivered");
+}
+
+#[tokio::test]
+async fn an_append_user_row_for_turn_that_waits_behind_a_taker_is_fenced_and_writes_nothing() {
+    let w = world().await;
+    let link = Who::A.link(&w);
+    let conv = w.conv;
+    let err = waits_behind_a_taker(&w, move |pool| async move {
+        let content = text("user text");
+        let row = NewUserRow {
+            conversation: conv,
+            instance: "c1",
+            conversation_ref: "room",
+            content: &content,
+            attachment_shas: &[],
+            native_identity: None,
+            native_message_id: None,
+            retained: &[],
+        };
+        conversation::append_user_row_for_turn(&pool, row, Some(link))
+            .await
+            .map(|_| ())
+    })
+    .await
+    .unwrap_err();
+    assert!(is_fenced(&err), "{err:#}");
+    assert_eq!(message_count(&w).await, 0, "the user row was stored");
+    let after = turn::get(&w.pool, w.turn).await.unwrap().unwrap();
+    assert!(after.payload.is_some(), "the payload was nulled");
+    assert!(after.resume.is_none(), "a resume record was written");
+    assert_eq!((after.owner_instance, after.execution), (B, 1));
+}
