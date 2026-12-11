@@ -305,24 +305,9 @@ pub async fn list_page_for(
     .await?)
 }
 
-/// Startup sweep: sets every `pending` row that is NOT `parked` to `cancelled` / `coordinator_restart`, returning how many. A parked row
-/// (P9) is durable: its run is `waiting` in the database and the decision does not need the registry of the previous process.
-///
-/// Correct only because the coordinator runs as a single replica with a `Recreate` rollout (spec section 3): when
-/// this runs, no other process can own a live pending approval, and the in-memory registry of the previous process
-/// is gone, so nothing can ever resolve these rows. With more than one replica this would cancel a peer's approvals.
-pub async fn sweep_pending(pool: &PgPool) -> anyhow::Result<u64> {
-    let r = sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
-         WHERE state = 'pending' AND NOT parked",
-    )
-    .execute(pool)
-    .await?;
-    Ok(r.rows_affected())
-}
-
-/// A `pending` row this long past `expires_at` with no live owner is cancelled by [`cancel_pending_for_dead_owners`] even when it
-/// cannot be attributed to an owner.
+/// A `pending`, non-parked row this long past `expires_at` is cancelled by [`cancel_pending_for_dead_owners`] whatever its owner, even
+/// when it cannot be attributed to one (the gate resolves a live approval within seconds of its deadline, so nothing is still about to
+/// resolve a row this old).
 pub const STALE_PENDING_AFTER: Duration = Duration::from_secs(30);
 
 /// Cancels (`coordinator_restart`) every `pending`, non-parked row whose turn or agent run belongs to one of `dead`, plus rows more
@@ -346,7 +331,7 @@ pub async fn cancel_pending_for_dead_owners(
     .rows_affected())
 }
 
-/// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`sweep_pending`] for
+/// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`cancel_pending_for_dead_owners`] for
 /// restart recovery of a turn another process owned (docs/specs/2026-11-30-v2-durable-turns.md T7). Returns how many were cancelled.
 pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &str) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(

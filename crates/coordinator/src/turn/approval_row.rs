@@ -287,7 +287,7 @@ async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Wri
     match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by, fence).await {
         Ok(true) => return true,
         Ok(false) => {
-            // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is
+            // The row left `pending` by another path (the recovery cancel of a dead owner's approvals, or a cancel). It is already closed, so there is
             // nothing to repair, and nothing was recorded: report not committed.
             tracing::warn!(approval_id = %view.id, state = state_s, "approval row was no longer pending");
             return false;
@@ -318,16 +318,6 @@ async fn cancel_row(pool: &PgPool, mut view: ApprovalView, reason: &str, resolut
     view.resolution = Some(resolution);
     view.decided_at = Some(Utc::now());
     turn_control.approvals().emit(ApprovalEvent::Resolved(view));
-}
-
-/// Startup sweep: no live registry survives a restart, so every `pending` row is cancelled. Correct only because the
-/// coordinator runs as a single replica with strategy `Recreate` (deploy/base/coordinator.yaml): when this runs, no other
-/// process can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
-pub async fn sweep_on_start(pool: &PgPool) {
-    match approval_request::sweep_pending(pool).await {
-        Ok(n) => tracing::info!(cancelled = n, "swept pending approval rows at startup"),
-        Err(e) => tracing::error!(error = %e, "sweeping pending approval rows failed"),
-    }
 }
 
 /// Hourly prune of resolved rows for the life of the process; same never-die loop shape as `channel::run_inbound_pruner`.

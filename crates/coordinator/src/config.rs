@@ -233,10 +233,6 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default 3600; `60..=86400`): a `running` row whose `lease_until` is older than this at
     /// startup is not resumed (`interrupted`).
     pub turn_resume_max_age_secs: u64,
-    /// Test hook (no environment variable; default `true`): the startup recovery claims EVERY unfinished row of another owner whatever
-    /// its lease (spec 7). Tests that run two `Wiring`s on one database set it `false`, so `serve` keeps the lapsed-only claim.
-    #[doc(hidden)]
-    pub startup_claim_all: bool,
     /// Test hook (no environment variable; default `true`): `open_database` takes the Postgres singleton lock before migrating and
     /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
     #[doc(hidden)]
@@ -245,6 +241,14 @@ pub struct CoordinatorConfig {
     pub mode: CoordinatorMode,
     /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
     pub leader_poll: std::time::Duration,
+    /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with the active-mode gate; `100..=60000`): how often the
+    /// `turn_recovery` loop ticks. Default 30000 in single mode and 5000 in active mode (HA R3); a tick shorter than 30 s runs a
+    /// claim-only pass, the full pass (claim plus orphan sweep) staying at 30 s.
+    pub recovery_tick: std::time::Duration,
+    /// `KUBECLAW_UNSTABLE_BINARY_VERSION` (hidden; honoured only with the active-mode gate): replaces the crate version in the replica
+    /// row, so a process test can run an "old" binary.
+    pub binary_version: Option<String>,
+
     /// `KUBECLAW_RETENTION_TICK_SECS` (`1..=3600`): both the initial delay and the period of the retention loop. `None` (unset):
     /// 300 s initial delay, 3600 s period. A short period only makes passes more frequent; the batch limits are unchanged.
     pub retention_tick_secs: Option<u64>,
@@ -402,10 +406,11 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
             .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
-            .field("startup_claim_all", &self.startup_claim_all)
             .field("singleton_lock", &self.singleton_lock)
             .field("mode", &self.mode)
             .field("leader_poll", &self.leader_poll)
+            .field("recovery_tick", &self.recovery_tick)
+            .field("binary_version", &self.binary_version)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -615,7 +620,7 @@ impl CoordinatorConfig {
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
         let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
         let (grpc_bind, blob_bind, admin_bind, gateway_bind, database_url) = parse_binds(&var)?;
-        let (mode, leader_poll) = ReplicaSettings::from_lookup(lookup)?;
+        let (mode, leader_poll, recovery_tick, binary_version) = ReplicaSettings::from_lookup(lookup)?;
         let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
@@ -833,10 +838,8 @@ impl CoordinatorConfig {
             turn_recovery_max_age_secs,
             turn_max_resumes,
             turn_resume_max_age_secs,
-            startup_claim_all: true,
             singleton_lock: true,
-            mode,
-            leader_poll,
+            mode, leader_poll, recovery_tick, binary_version,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1151,17 +1154,38 @@ pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::t
     parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
 }
 
+/// Hidden override of the recovery loop's tick (HA R3), honoured only with [`ALLOW_ACTIVE_VAR`]=1. R11 removes it with the gate.
+pub const RECOVERY_TICK_VAR: &str = "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS";
+/// Hidden override of the binary version written to the replica row (HA R3), honoured only with [`ALLOW_ACTIVE_VAR`]=1.
+pub const BINARY_VERSION_VAR: &str = "KUBECLAW_UNSTABLE_BINARY_VERSION";
+
+/// The recovery tick: `raw` (milliseconds, `100..=60000`) or the mode's default, 30 s in single mode and 5 s in active mode.
+pub fn parse_recovery_tick(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode) -> anyhow::Result<std::time::Duration> {
+    let default = match mode {
+        CoordinatorMode::Single => crate::turn::recovery::FULL_PASS_EVERY,
+        CoordinatorMode::Active => crate::turn::recovery::RECOVERY_TICK_ACTIVE,
+    };
+    let default_ms = u64::try_from(default.as_millis()).unwrap_or(u64::MAX);
+    parse_bounded_seconds(RECOVERY_TICK_VAR, raw, default_ms, 100, 60000).map(std::time::Duration::from_millis)
+}
+
 /// The replica-identity settings (mode, gate, leader poll), read together so `CoordinatorConfig::from_lookup` stays short.
 pub struct ReplicaSettings;
 
 impl ReplicaSettings {
     pub fn from_lookup(
         lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration)> {
+    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>)> {
         let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
         let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
         let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
-        Ok((mode, leader_poll))
+        let tick_override = lookup(RECOVERY_TICK_VAR).filter(|_| allow_active);
+        let recovery_tick = parse_recovery_tick(tick_override.as_deref(), mode)?;
+        let binary_version = lookup(BINARY_VERSION_VAR)
+            .filter(|_| allow_active)
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty());
+        Ok((mode, leader_poll, recovery_tick, binary_version))
     }
 }
 
@@ -1637,6 +1661,8 @@ mod tests {
         "KUBECLAW_COORDINATOR_MODE",
         "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
         "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
+        "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
+        "KUBECLAW_UNSTABLE_BINARY_VERSION",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
@@ -1777,6 +1803,33 @@ mod tests {
     }
 
     #[test]
+    fn recovery_tick_defaults_per_mode_is_bounded_and_needs_the_gate() {
+        use std::time::Duration;
+        assert_eq!(parse_recovery_tick(None, CoordinatorMode::Single).unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_recovery_tick(None, CoordinatorMode::Active).unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_recovery_tick(Some(&os("100")), CoordinatorMode::Active).unwrap(), Duration::from_millis(100));
+        assert_eq!(parse_recovery_tick(Some(&os("60000")), CoordinatorMode::Single).unwrap(), Duration::from_secs(60));
+        for bad in ["99", "60001", "abc", ""] {
+            let e = parse_recovery_tick(Some(&os(bad)), CoordinatorMode::Active).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_UNSTABLE_RECOVERY_TICK_MS"), "{bad}: {e}");
+        }
+        let lookup = |gate: Option<&'static str>| {
+            move |k: &str| -> Option<std::ffi::OsString> {
+                match k {
+                    ALLOW_ACTIVE_VAR => gate.map(os),
+                    RECOVERY_TICK_VAR => Some(os("250")),
+                    BINARY_VERSION_VAR => Some(os("0.0.1")),
+                    _ => None,
+                }
+            }
+        };
+        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
+        assert_eq!((tick, version), (Duration::from_secs(30), None), "ignored without the gate");
+        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
+        assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
+    }
+
+    #[test]
     fn from_lookup_reads_the_gate_only_as_exactly_1() {
         let lookup = |gate: Option<&'static str>| {
             move |k: &str| -> Option<std::ffi::OsString> {
@@ -1791,7 +1844,7 @@ mod tests {
             let e = ReplicaSettings::from_lookup(&lookup(g)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{g:?}: {e}");
         }
-        let (m, _) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
+        let (m, ..) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
         assert_eq!(m, CoordinatorMode::Active);
     }
 
@@ -2102,10 +2155,11 @@ mod tests {
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
             turn_resume_max_age_secs: 3600,
-            startup_claim_all: true,
             singleton_lock: true,
             mode: CoordinatorMode::Single,
             leader_poll: std::time::Duration::from_millis(2000),
+            recovery_tick: crate::turn::recovery::FULL_PASS_EVERY,
+            binary_version: None,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -3107,7 +3161,7 @@ mod tests {
         set_none_mode_env("http://b/anthropic");
         std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
         let c = CoordinatorConfig::from_env().unwrap();
-        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
+        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs), (3, 3600));
         assert!(c.singleton_lock, "the singleton lock hook defaults on");
         assert_eq!(c.mode, CoordinatorMode::Single);
         assert_eq!(c.leader_poll, std::time::Duration::from_millis(2000));

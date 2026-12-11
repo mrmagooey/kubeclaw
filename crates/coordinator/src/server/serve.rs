@@ -222,9 +222,9 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
     // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
     // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
-    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
-    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots; every foreign row is dead because this process holds
-    // the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1) runs as its own task holding a signal that fires the
+    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats the claim (every 30 s in single mode, every 5 s in active mode).
+    // (3) Phase 1 (claim the rows of dead owners, decide, take over, reserve the slots; in single mode the previous process is dead because
+    // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
     // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
     let recovery = crate::turn::recovery::Recovery::new(
         deps.clone(),
@@ -234,8 +234,13 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     .with_resume(
         config.turn_max_resumes,
         std::time::Duration::from_secs(config.turn_resume_max_age_secs),
-        startup_claim_all(config),
     )
+    // Single mode probes too: a process that died less than a heartbeat window ago still has a live-looking row, and only its free
+    // instance lock proves it gone. Only active mode staggers the claim.
+    .with_claims(match config.mode {
+        crate::config::CoordinatorMode::Active => crate::turn::recovery::ClaimPolicy::active(&config.database_url),
+        crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+    })
     // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
     .await_startup();
     {
@@ -245,9 +250,9 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
             match crate::turn::recovery::recover_startup(&recovery, signal).await {
                 Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
                 Ok(_) => {}
-                // Not fatal, but not retried either: the claim was already retried with backoff, and the 30 s loop only SETTLES what is left
-                // (it ends a `running` row `interrupted` and never resumes it); the lazy heal still covers an orphan `tool_use`.
-                Err(e) => tracing::error!(error = %e, "startup turn recovery failed after its retries; the rows it did not reach will be ended interrupted by the periodic turn_recovery loop (it does not resume them)"),
+                // Not fatal, but not retried either: the claim was already retried with backoff, and the periodic loop claims what is left
+                // (it decides each `running` row again, so it may resume it); the lazy heal still covers an orphan `tool_use`.
+                Err(e) => tracing::error!(error = %e, "startup turn recovery failed after its retries; the rows it did not reach are claimed by the periodic turn_recovery loop"),
             }
         });
     }
@@ -268,13 +273,7 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
         });
     }
     // (5) The periodic loop, then the listeners below.
-    crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
-}
-
-/// Whether startup recovery claims every foreign unfinished turn row. Active mode never does: a live peer owns its rows, and R3 replaces
-/// the claim-all (and `sweep_on_start`) with per-replica ownership.
-fn startup_claim_all(config: &crate::CoordinatorConfig) -> bool {
-    config.startup_claim_all && config.mode == crate::config::CoordinatorMode::Single
+    crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone(), config.recovery_tick);
 }
 
 /// Starts the blob listener: the health-only listener already on the port is handed the real router at once (synchronously, so the
@@ -541,22 +540,6 @@ async fn serve_gateway(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn active_mode_never_claims_every_foreign_row_at_startup() {
-        let mut config = crate::config::CoordinatorConfig::from_lookup(&|k| match k {
-            "KUBECLAW_DATABASE_URL" => Some("postgres://u:p@h/k".into()),
-            "KUBECLAW_JOB_RUNNER" => Some("none".into()),
-            "KUBECLAW_CATALOG_PATH" => Some("/c.json".into()),
-            "KUBECLAW_KEYRING_PATH" => Some("/k.json".into()),
-            "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => Some("http://b/anthropic".into()),
-            _ => None,
-        })
-        .unwrap();
-        assert!(startup_claim_all(&config), "single mode keeps the claim-all");
-        config.mode = crate::config::CoordinatorMode::Active;
-        assert!(!startup_claim_all(&config));
-    }
 
     #[tokio::test]
     async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {

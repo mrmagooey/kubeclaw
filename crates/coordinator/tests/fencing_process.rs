@@ -2,8 +2,8 @@
 //! SIGSTOP while the other takes its turn over, then thawed with SIGCONT. The model is a stub Anthropic server in this process: its first
 //! request is held open until released, every later one is answered at once.
 //!
-//! B takes the turn through R1's active startup pass: `claim_all` is false in active mode, so the pass claims LAPSED rows only
-//! (`claim_lapsed_excluding`) and the startup branch of `settle_row` resumes a lapsed `running` row under the same id (R3 is not needed).
+//! B takes the turn through its startup pass: A is alive by heartbeat and holds its lock, so only the LAPSED lease makes the row
+//! claimable (`claim_recoverable_excluding`), and `settle_row` resumes a lapsed `running` row under the same id.
 //! The test backdates the turn's lease by SQL instead of waiting 60 s. Nothing sleeps on timing: every wait polls a table, a route or a metric.
 
 mod common;

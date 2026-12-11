@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::Utc;
 use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
 use kubeclaw_coordinator::turn::approval_row::{
-    run_approval_pruner, set_test_insert_delay, set_test_resolve_panic, spawn_row_task, sweep_on_start, RowResolution, APPROVAL_RETENTION_DAYS,
+    run_approval_pruner, set_test_insert_delay, set_test_resolve_panic, spawn_row_task, RowResolution, APPROVAL_RETENTION_DAYS,
 };
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
@@ -305,12 +305,24 @@ async fn denied_record_failure_still_resolves_the_row() {
     assert_eq!((got.state.as_str(), got.resolution.as_deref()), ("denied", Some("channel")));
 }
 
+/// HA R3: nothing sweeps every pending row at startup any more. `cancel_pending_for_dead_owners` (run by recovery; the per-owner
+/// attribution is covered by `turn_resume_recovery.rs` and the store's `dead_owner_claim.rs`) cancels a row that names no owner only once
+/// it is stale.
 #[tokio::test]
-async fn sweep_on_start_cancels_pending_rows() {
+async fn cancel_pending_for_dead_owners_is_the_only_startup_cancel() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let f = fixture();
     ar::insert(&pool, &f.new).await.unwrap();
-    sweep_on_start(&pool).await;
+    let n = ar::cancel_pending_for_dead_owners(&pool, &[], ar::STALE_PENDING_AFTER).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(row(&pool, f.view.id).await.state, "pending", "a live, unattributed row survives");
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '31 seconds' WHERE id = $1")
+        .bind(f.view.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let n = ar::cancel_pending_for_dead_owners(&pool, &[], ar::STALE_PENDING_AFTER).await.unwrap();
+    assert_eq!(n, 1);
     let got = row(&pool, f.view.id).await;
     assert_eq!((got.state.as_str(), got.resolution.as_deref()), ("cancelled", Some("coordinator_restart")));
 }

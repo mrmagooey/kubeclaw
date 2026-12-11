@@ -11,6 +11,7 @@ pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
+pub mod dead_owner;
 pub mod durable;
 #[cfg(test)]
 pub mod fence_census;

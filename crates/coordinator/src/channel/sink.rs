@@ -190,6 +190,11 @@ impl RegistryOutboundSink {
         }
     }
 
+    /// Whether this process holds a live session of the channel instance (the claim preference of dead-owner recovery).
+    pub fn has_session(&self, instance_id: &str) -> bool {
+        self.registry.has_session(instance_id)
+    }
+
     /// Whether the instance's adapter declared `acks` (its Ends are stored in `channel_outbound`).
     pub fn instance_acks(&self, instance_id: &str) -> bool {
         self.registry.instance_acks(instance_id)

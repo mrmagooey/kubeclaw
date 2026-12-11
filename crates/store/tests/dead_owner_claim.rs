@@ -407,3 +407,124 @@ async fn cancel_pending_for_dead_owners_cancels_by_turn_owner_run_owner_and_stal
         assert_eq!(state_of(&w, id).await.0, "pending");
     }
 }
+
+#[tokio::test]
+async fn a_heartbeat_twelve_seconds_old_is_still_alive() {
+    let w = world().await;
+    let me = Uuid::new_v4();
+    let peer = instance(&w, true).await;
+    seen_ago(&w, peer, 12).await;
+    running(&w, peer, 60).await;
+    let owners = foreign_owners(&w.pool, me).await.unwrap();
+    assert_eq!(
+        owners,
+        vec![ForeignOwner {
+            owner: peer,
+            row_alive: true
+        }]
+    );
+    let peers = ci::list_alive_peers(&w.pool).await.unwrap();
+    assert!(peers.iter().any(|p| p.id == peer), "{peers:?}");
+}
+
+#[tokio::test]
+async fn under_the_hold_a_live_owners_and_a_nil_owners_running_rows_wait_until_lapsed_more_than_60_seconds(
+) {
+    let w = world().await;
+    let me = Uuid::new_v4();
+    let live = instance(&w, true).await;
+    let live_55 = running(&w, live, -55).await;
+    let live_65 = running(&w, live, -65).await;
+    let nil_55 = running(&w, NIL_OWNER, -55).await;
+    let nil_65 = running(&w, NIL_OWNER, -65).await;
+    let held = ClaimScope {
+        me,
+        dead_owners: &[],
+        hold_resumable: true,
+    };
+    assert_eq!(claim(&w, &held, 100, &[]).await, vec![live_65, nil_65]);
+    let open = ClaimScope {
+        hold_resumable: false,
+        ..held
+    };
+    assert_eq!(
+        claim(&w, &open, 100, &[]).await,
+        vec![live_55, live_65, nil_55, nil_65]
+    );
+}
+
+#[tokio::test]
+async fn an_approval_29_seconds_past_its_expiry_stays_pending() {
+    let w = world().await;
+    let near = pending(&w, "nonesuch", None, false, -29).await;
+    let far = pending(&w, "nonesuch", None, false, -31).await;
+    let n = ar::cancel_pending_for_dead_owners(&w.pool, &[], ar::STALE_PENDING_AFTER)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state_of(&w, near).await.0, "pending");
+    assert_eq!(state_of(&w, far).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn a_parked_agent_run_approval_of_a_dead_owner_is_left_alone() {
+    let w = world().await;
+    let dead = Uuid::new_v4();
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text, owner_instance) \
+         VALUES ($1, 'general', 'background', $2, $3, 'c1', 'room', $4, 'u', 'waiting', '{}', '[]', '', $5)",
+    )
+    .bind(run)
+    .bind(w.user)
+    .bind(w.conv)
+    .bind(Uuid::new_v4().to_string())
+    .bind(dead)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let parked = pending(&w, "nonesuch", Some(run), true, 300).await;
+    let live_row = pending(&w, "nonesuch", Some(run), false, 300).await;
+    let n = ar::cancel_pending_for_dead_owners(&w.pool, &[dead], ar::STALE_PENDING_AFTER)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "only the non-parked row of the dead run");
+    assert_eq!(state_of(&w, parked).await.0, "pending");
+    assert_eq!(state_of(&w, live_row).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn foreign_owners_lists_the_owner_of_a_live_agent_run_that_owns_no_turn() {
+    let w = world().await;
+    let me = Uuid::new_v4();
+    let (run_only, ended_run, own_run) = (Uuid::new_v4(), Uuid::new_v4(), me);
+    for (owner, status) in [
+        (run_only, "running"),
+        (ended_run, "completed"),
+        (own_run, "running"),
+    ] {
+        sqlx::query(
+            "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+                parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text, owner_instance) \
+             VALUES ($1, 'general', 'foreground', $2, $3, 'c1', 'room', $4, 'u', $5, '{}', '[]', '', $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(w.user)
+        .bind(w.conv)
+        .bind(Uuid::new_v4().to_string())
+        .bind(status)
+        .bind(owner)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    let got = foreign_owners(&w.pool, me).await.unwrap();
+    assert_eq!(
+        got,
+        vec![ForeignOwner {
+            owner: run_only,
+            row_alive: false
+        }]
+    );
+}

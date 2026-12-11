@@ -571,15 +571,19 @@ pub struct ForeignOwner {
     pub row_alive: bool,
 }
 
-/// The distinct owners of unfinished rows other than `me`, each with its instance-row liveness (no row counts as not alive; the caller
-/// decides whether a lock probe says otherwise).
+/// The distinct owners of unfinished turn rows and of `pending` or `running` agent runs, other than `me`, each with its instance-row
+/// liveness (no row counts as not alive; the caller decides whether a lock probe says otherwise). Agent-run owners are listed so a dead
+/// owner's agent-run approvals are cancelled even when it owns no turn row.
 pub async fn foreign_owners(
     exec: impl PgExecutor<'_>,
     me: Uuid,
 ) -> Result<Vec<ForeignOwner>, sqlx::Error> {
     let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
-        "SELECT DISTINCT t.owner_instance, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = t.owner_instance AND {}) \
-         FROM turn t WHERE t.state <> 'ended' AND t.owner_instance <> $1 ORDER BY 1",
+        "SELECT o.owner, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND {}) FROM ( \
+           SELECT owner_instance AS owner FROM turn WHERE state <> 'ended' AND owner_instance <> $1 \
+           UNION \
+           SELECT owner_instance FROM agent_run WHERE status IN ('pending', 'running') AND owner_instance <> $1 \
+         ) o ORDER BY 1",
         crate::coordinator_instance::ALIVE_SQL
     ))
     .bind(me)
@@ -645,36 +649,6 @@ pub async fn take_over(
     .await?
     .rows_affected()
         == 1)
-}
-
-/// Startup recovery (docs/specs/2026-12-01-v2-turn-resume.md section 7): like [`claim_lapsed`] WITHOUT the lease predicate. With one
-/// replica and a Recreate rollout every row of another owner is dead when the new process starts, however fresh its lease. Same order,
-/// locking and caller contract as [`claim_lapsed`]; own rows are never claimed.
-pub async fn claim_all_foreign_unfinished(
-    conn: &mut PgConnection,
-    self_owner: Uuid,
-    limit: i64,
-) -> Result<Vec<TurnRow>, sqlx::Error> {
-    claim_all_foreign_unfinished_excluding(conn, self_owner, limit, &[]).await
-}
-
-/// [`claim_all_foreign_unfinished`] that leaves out the rows in `exclude` (see [`claim_lapsed_excluding`]).
-pub async fn claim_all_foreign_unfinished_excluding(
-    conn: &mut PgConnection,
-    self_owner: Uuid,
-    limit: i64,
-    exclude: &[Uuid],
-) -> Result<Vec<TurnRow>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 AND id <> ALL($3) \
-         ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
-    ))
-    .bind(self_owner)
-    .bind(limit)
-    .bind(exclude)
-    .fetch_all(conn)
-    .await?;
-    rows.iter().map(TurnRow::from_row).collect()
 }
 
 /// [`take_over`] for a `running` row that will be resumed: also increments `resume_count`, only while it is below `max_resumes`.

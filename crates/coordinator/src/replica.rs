@@ -183,7 +183,10 @@ impl Replica {
             admin_port: i32::from(config.admin_bind.port()),
             grpc_port: i32::from(config.grpc_bind.port()),
             tls: config.listener_tls.is_some(),
-            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            binary_version: config
+                .binary_version
+                .clone()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
             schema_version,
             mode: mode.as_str().to_string(),
         };

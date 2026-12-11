@@ -202,21 +202,30 @@ async fn list_page_filters_by_principal_and_state_and_pages_by_keyset() {
 }
 
 #[tokio::test]
-async fn sweep_pending_cancels_only_pending_rows() {
+async fn cancel_pending_for_dead_owners_cancels_only_stale_pending_rows_when_no_owner_is_dead() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let u = user(&pool, "alice").await;
     let pending = new_approval(u, "a");
-    let done = new_approval(u, "b");
-    ar::insert(&pool, &pending).await.unwrap();
-    ar::insert(&pool, &done).await.unwrap();
+    let stale = new_approval(u, "b");
+    let done = new_approval(u, "c");
+    for a in [&pending, &stale, &done] {
+        ar::insert(&pool, a).await.unwrap();
+    }
     assert!(ar::resolve_row(&pool, done.id, "approved", "channel").await.unwrap());
-    assert_eq!(ar::sweep_pending(&pool).await.unwrap(), 1);
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '31 seconds' WHERE id = $1")
+        .bind(stale.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ar::cancel_pending_for_dead_owners(&pool, &[], ar::STALE_PENDING_AFTER).await.unwrap(), 1);
     let p = ar::get(&pool, pending.id).await.unwrap().unwrap();
-    assert_eq!((p.state.as_str(), p.resolution.as_deref()), ("cancelled", Some("coordinator_restart")));
-    assert!(p.decided_at.is_some());
+    assert_eq!(p.state, "pending", "an unexpired row of no known owner is left alone");
+    let s = ar::get(&pool, stale.id).await.unwrap().unwrap();
+    assert_eq!((s.state.as_str(), s.resolution.as_deref()), ("cancelled", Some("coordinator_restart")));
+    assert!(s.decided_at.is_some());
     let d = ar::get(&pool, done.id).await.unwrap().unwrap();
     assert_eq!((d.state.as_str(), d.resolution.as_deref()), ("approved", Some("channel")));
-    assert_eq!(ar::sweep_pending(&pool).await.unwrap(), 0);
+    assert_eq!(ar::cancel_pending_for_dead_owners(&pool, &[], ar::STALE_PENDING_AFTER).await.unwrap(), 0);
 }
 
 #[tokio::test]

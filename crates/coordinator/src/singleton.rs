@@ -1,13 +1,13 @@
 //! The coordinator singleton lock (docs/specs/2026-12-02-v2-runtime-safety.md section 1).
 //!
-//! Startup recovery claims every foreign unfinished turn row and `sweep_on_start` cancels every pending approval, both correct only
-//! while no other coordinator is alive. A session-level Postgres advisory lock, held for the life of the process on a DEDICATED
-//! connection (outside the pool), makes that true: [`acquire`] waits for it before migrations, [`SingletonLock::release`] gives it back
-//! last, and the `singleton_lock` loop pings the session (at once, then every 3 s). ANY loss of the session (a ping error, a ping
-//! timeout) ends the process: the loss action marks the process shutting down and exits 70. A lock re-taken on a new session would not
-//! rule out another coordinator holding it in between and claiming every turn and cancelling every approval, so there is no
-//! reconnect. A restart is cheap: durable turns resume. Pinging stops at the shutdown signal: a session lost DURING the drain is not
-//! noticed (bounded by the drain deadline and the server-side keepalives); the lock is still released only at the end of `serve`.
+//! The singleton lock keeps single mode single: while one process holds it no second coordinator runs against the database (two
+//! writers on one deployment would double-run channel and scheduler work). A session-level Postgres advisory lock, held for the life of
+//! the process on a DEDICATED connection (outside the pool), makes that true: [`acquire`] waits for it before migrations,
+//! [`SingletonLock::release`] gives it back last, and the `singleton_lock` loop pings the session (at once, then every 3 s). ANY loss of
+//! the session (a ping error, a ping timeout) ends the process: the loss action marks the process shutting down and exits 70. A lock
+//! re-taken on a new session would not rule out another coordinator holding it in between, so there is no reconnect. A restart is
+//! cheap: durable turns resume. Pinging stops at the shutdown signal: a session lost DURING the drain is not noticed (bounded by the
+//! drain deadline and the server-side keepalives); the lock is still released only at the end of `serve`.
 //!
 //! Every statement on the dedicated connection is bounded by [`STATEMENT_TIMEOUT`]; a timeout counts as an error.
 //!
@@ -366,7 +366,7 @@ impl SingletonLock {
 
 /// A fresh session connection with the server-side TCP keepalives set, so a dead peer's session (and its lock) is gone within ~25 s.
 /// (sqlx 0.8 has no client-side socket keepalive option; the server-side setting is the contract and the 3 s ping covers the client.)
-async fn connect_session(url: &str) -> anyhow::Result<PgConnection> {
+pub(crate) async fn connect_session(url: &str) -> anyhow::Result<PgConnection> {
     let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect(url))
         .await
         .map_err(|_| anyhow::Error::from(TimedOut(CONNECT_TIMEOUT)))

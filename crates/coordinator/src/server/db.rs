@@ -158,13 +158,8 @@ async fn database_stage(
         }
         return Err(e.context("starting the readiness checker"));
     }
-    // No live approval registry survives a restart, so every `pending` approval row is stale. Single mode only: it is correct only
-    // because no other coordinator is alive (the singleton lock taken in the lock stage, deploy/base/coordinator.yaml's one replica
-    // with `Recreate`), so no peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3). In
-    // active mode a live peer may own pending approvals, so nothing is swept until R3 replaces this.
-    if config.mode == CoordinatorMode::Single {
-        crate::turn::approval_row::sweep_on_start(&pool).await;
-    }
+    // No approval sweep here: a live peer may own pending approvals. Recovery cancels the pending approvals of a dead owner's turns
+    // (per recovered turn, and `cancel_pending_for_dead_owners`; docs/specs/2026-12-11-v2-coordinator-ha.md HA-D5).
     Ok(Database {
         pool,
         readiness,

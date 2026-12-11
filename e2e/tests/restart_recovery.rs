@@ -2,7 +2,7 @@
 //
 // Turn resume (docs/specs/2026-12-01-v2-turn-resume.md section 18, extending durable turns, docs/specs/2026-11-30-v2-durable-turns.md): a
 // turn that was `running` when the coordinator died is CONTINUED after the restart, under its ORIGINAL turn id, from its durable
-// transcript. Startup recovery claims every foreign `running` row regardless of its lease, so recovery is immediate (no lease to wait out).
+// transcript. Startup recovery claims every `running` row of a dead owner (its instance row stopped or silent, or its instance lock free) whatever its lease, so recovery is immediate (no lease to wait out).
 //
 // The turn is held inside a tool call, not in the model: the fake LLM answers `CALL_TOOL:echo__sleep:{"ms":10000}` with a `tool_use`
 // for capability-echo's `sleep` tool (10 s is echo's maximum, under the 120 s capability call timeout), and the interruption lands

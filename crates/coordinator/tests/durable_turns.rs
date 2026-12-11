@@ -695,7 +695,7 @@ async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_origi
     let (tx2, mut rx2) = mpsc::channel(64);
     registry2.attach("chan-sd".to_string(), Default::default(), tx2, "h".into());
     let recovery = Recovery::new(deps2.clone(), sink2.clone(), Duration::from_secs(900))
-        .with_resume(3, Duration::from_secs(3600), true);
+        .with_resume(3, Duration::from_secs(3600));
     recover_startup(&recovery, Phase1Gate::new().signal())
         .await
         .unwrap();
