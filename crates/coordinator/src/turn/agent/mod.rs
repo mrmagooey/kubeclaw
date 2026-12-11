@@ -1022,7 +1022,7 @@ async fn admit_core(
                 // D4: the task is stored once dispatch starts (`dispatch_foreground`), after the argument guards passed.
                 task_text: String::new(),
                 attachments: attachments.clone(),
-            }, owner, deps.background.agent_lease()
+            }, owner, deps.background.agent_lease(), None /* R2 Task 5 */
         )
         .await?;
         guard = Some(RunRowGuard::new(&deps.pool, run_id, owner, &profile.name, "foreground", 0));
@@ -1360,7 +1360,7 @@ pub(super) async fn dispatch_background(
             model: adm.profile.model.clone(),
             task_text: adm.task.clone(),
             attachments: adm.attachments.clone(),
-        }, deps.background.instance_id(), deps.background.agent_lease()
+        }, deps.background.instance_id(), deps.background.agent_lease(), None /* R2 Task 5 */
     )
     .await;
     if let Err(error) = inserted {

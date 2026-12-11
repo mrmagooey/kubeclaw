@@ -399,7 +399,7 @@ async fn finish_covered_turn(
         &restores,
         &content,
         fin.measured,
-        delivered_summary.as_deref(),
+        delivered_summary.as_deref(), None /* R2 Task 5 */,
     )
     .await?;
     trail.record(assistant_id);
@@ -456,7 +456,7 @@ async fn finish_turn(
         &deps.pool,
         &ctx.channel_instance,
         assistant_id,
-        &new,
+        &new, None /* R2 Task 5 */,
     )
     .await;
     if let Err(e) = &stored {
@@ -4235,7 +4235,7 @@ async fn compact(
         covers_through,
         i32::try_from(estimate).unwrap_or(i32::MAX),
         &retained,
-        ctxw.retraction_epoch,
+        ctxw.retraction_epoch, None /* R2 Task 5 */,
     )
     .await?;
     if won {
@@ -4702,8 +4702,11 @@ async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: 
                 // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
                 if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
                     if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
-                        let f = durable::placeholder_fence(&deps.pool, id).await; // R2 Task 5
-                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, &f).await {
+                        let recorded = match durable::placeholder_fence(&deps.pool, id).await { // R2 Task 5
+                            Ok(f) => kubeclaw_store::turn::set_end_routed(&deps.pool, &f).await.map_err(|e| e.into_sqlx()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = recorded {
                             tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
                         }
                     }
@@ -5157,7 +5160,7 @@ pub async fn reconcile_unanswered_tool_uses(
                 conversation,
                 &content,
                 id,
-                *row,
+                *row, None /* R2 Task 5 */,
             )
             .await;
             match res {

@@ -153,7 +153,7 @@ async fn erase_cascades_the_transcript_summary_and_attachment_links_and_counts_t
         "summary",
         first,
         10,
-        &[first], 0,
+        &[first], 0, None,
     )
     .await
     .unwrap();

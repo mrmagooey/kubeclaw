@@ -2731,7 +2731,7 @@ async fn task_and_run_chain_depth_default_0() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -2771,7 +2771,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();

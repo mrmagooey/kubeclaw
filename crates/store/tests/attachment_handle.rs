@@ -215,7 +215,7 @@ async fn an_assistant_sent_file_is_resolvable_with_no_name() {
         &pool,
         "chan-a",
         msg,
-        &[NewOutboundBlob { sha256: &digest, mime: "image/png", bytes: &bytes }],
+        &[NewOutboundBlob { sha256: &digest, mime: "image/png", bytes: &bytes }], None,
     )
     .await
     .unwrap();

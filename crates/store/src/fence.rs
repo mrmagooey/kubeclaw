@@ -157,6 +157,19 @@ pub async fn state(exec: impl PgExecutor<'_>, f: &Fence) -> Result<FenceState, s
     })
 }
 
+/// Opens the transaction of a guarded multi-statement write: with `Some(f)` the first statement is [`fence`] (its `FOR SHARE` lock lasts
+/// to the commit), with `None` this is a plain `begin` (the write is not attributed to a turn: the old behaviour).
+pub(crate) async fn begin_guarded(
+    pool: &sqlx::PgPool,
+    f: Option<&Fence>,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, FenceError> {
+    let mut tx = pool.begin().await?;
+    if let Some(f) = f {
+        fence(&mut tx, f).await?;
+    }
+    Ok(tx)
+}
+
 /// Runs a guarded single-statement write and classifies a zero-row result in the SAME statement, so `exec` (a pool or a connection) is
 /// used once. `update` is an `UPDATE turn SET ... WHERE id = $1 AND <conditions> AND owner_instance = $2 AND execution = $3` WITHOUT a
 /// `RETURNING` clause; `bind` adds the parameters from `$4`. The row is read `FOR NO KEY UPDATE` in a sibling CTE: a locking read waits

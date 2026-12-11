@@ -326,3 +326,90 @@ async fn an_inline_write_that_waits_behind_a_taker_reports_fenced_not_false() {
         .end_routed_at
         .is_none());
 }
+
+/// Runs `write` while a taker holds the row lock (taken over, not yet committed): the write must wait, then report `Fenced`.
+async fn waits_behind_a_taker_then_fenced<F, Fut>(running: bool, write: F)
+where
+    F: FnOnce(PgPool, Uuid) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, FenceError>> + Send + 'static,
+{
+    let w = world().await;
+    let id = row(&w, "k1", running).await;
+    let mut tx1 = w.pool.begin().await.unwrap();
+    assert!(take_over(&mut *tx1, id, B, LEASE).await.unwrap());
+    let h = tokio::spawn(write(w.pool.clone(), id));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!h.is_finished(), "the write did not wait for the taker");
+    tx1.commit().await.unwrap();
+    assert!(fenced(h.await.unwrap()));
+    let row = get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.owner_instance, B);
+    assert_ne!(row.state, TurnState::Ended);
+}
+
+#[tokio::test]
+async fn end_that_waits_behind_a_taker_reports_fenced_not_false() {
+    waits_behind_a_taker_then_fenced(true, |pool, id| async move {
+        end(&pool, &Fence::fresh(id, A), EndReason::Completed).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mark_running_that_waits_behind_a_taker_reports_fenced_not_false() {
+    waits_behind_a_taker_then_fenced(false, |pool, id| async move {
+        mark_running(&pool, &Fence::fresh(id, A), LEASE).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn end_if_owned_that_waits_behind_a_taker_reports_fenced_not_false() {
+    waits_behind_a_taker_then_fenced(true, |pool, id| async move {
+        end_if_owned(&pool, id, A, EndReason::Failed).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn release_inbound_turn_on_a_row_this_owner_already_ended_still_releases_the_key() {
+    let w = world().await;
+    let id = row(&w, "kend", true).await;
+    let f = Fence::fresh(id, A);
+    assert!(end(&w.pool, &f, EndReason::Completed).await.unwrap());
+    let mut tx = w.pool.begin().await.unwrap();
+    assert!(!release_inbound_turn(&mut tx, "c1", "kend", &f)
+        .await
+        .unwrap());
+    tx.commit().await.unwrap();
+    assert!(
+        kubeclaw_store::inbound::mark_inbound_seen(&w.pool, "c1", "kend")
+            .await
+            .unwrap(),
+        "the key was not released"
+    );
+}
+
+#[tokio::test]
+async fn release_inbound_turn_on_a_row_ended_under_another_owner_is_fenced_and_keeps_the_key() {
+    let w = world().await;
+    let id = row(&w, "kother", true).await;
+    take(&w, id, Take::Plain).await;
+    let taker = Fence {
+        turn: id,
+        owner: B,
+        execution: 1,
+    };
+    assert!(end(&w.pool, &taker, EndReason::Completed).await.unwrap());
+    let mut tx = w.pool.begin().await.unwrap();
+    assert!(fenced(
+        release_inbound_turn(&mut tx, "c1", "kother", &Fence::fresh(id, A)).await
+    ));
+    tx.rollback().await.unwrap();
+    assert!(
+        !kubeclaw_store::inbound::mark_inbound_seen(&w.pool, "c1", "kother")
+            .await
+            .unwrap(),
+        "a fenced release dropped the key"
+    );
+}

@@ -164,7 +164,7 @@ pub fn spawn_row_task(
         let run = view.agent_run.as_ref().map(|a| a.id);
         let insert = async {
             let mut conn = pool.acquire().await?;
-            approval_request::insert_in(&mut conn, &row, run, false).await
+            approval_request::insert_in(&mut conn, &row, run, false, None /* R2 Task 5 */).await
         };
         let inserted_ok = match insert.await {
             Ok(()) => {
@@ -268,7 +268,7 @@ async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Wri
         rationale: view.rationale.as_deref(),
         agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
-    match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by).await {
+    match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by, None /* R2 Task 5 */).await {
         Ok(true) => return true,
         Ok(false) => {
             // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is

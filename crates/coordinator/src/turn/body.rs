@@ -505,7 +505,7 @@ fn request_tool_defs(deps: &TurnDeps, ctx: &TurnContext, visible: &[tools::Visib
 
 /// O8: stores the delivered summary on the final row; a miss is counted and logged, never an error (History fails closed, O9).
 async fn store_delivered_summary(deps: &TurnDeps, ctx: &TurnContext, assistant_id: i64, summary: &str) {
-    match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
+    match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary, None /* R2 Task 5 */).await {
         Ok(true) => {}
         Ok(false) => {
             channel_output::count_summary_store_failure();

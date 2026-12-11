@@ -102,7 +102,7 @@ pub async fn turn_link(
     kind: Option<TurnKind>,
 ) -> Option<kubeclaw_store::turn::TurnLink> {
     let id = turn_uuid(&ctx.turn_id.0)?;
-    let f = placeholder_fence(pool, id).await;
+    let f = fence_or_skip(pool, id, "the durable turn link").await?;
     Some(kubeclaw_store::turn::TurnLink {
         id,
         kind: kind?,
@@ -184,18 +184,32 @@ pub fn running_row(
 }
 
 /// The fence of `id`'s row as it stands, or an owner-less fence for a missing row (which then passes: [`kubeclaw_store::fence`]).
-/// R2 Task 5 replaces this placeholder with the fence the turn captured at registration.
-pub async fn placeholder_fence(pool: &PgPool, id: Uuid) -> Fence {
-    match store::get(pool, id).await {
-        Ok(Some(row)) => Fence::of(&row),
-        _ => Fence::fresh(id, Uuid::nil()),
+/// A read error is returned, never turned into a nil-owner fence: that would be `Fenced` against any real row. The caller skips or
+/// propagates. R2 Task 5 replaces this placeholder with the fence the turn captured at registration.
+pub async fn placeholder_fence(pool: &PgPool, id: Uuid) -> Result<Fence, sqlx::Error> {
+    Ok(match store::get(pool, id).await? {
+        Some(row) => Fence::of(&row),
+        None => Fence::fresh(id, Uuid::nil()),
+    })
+}
+
+/// [`placeholder_fence`] for a best-effort write: a read error is logged (naming `what`) and the write is skipped (`None`).
+async fn fence_or_skip(pool: &PgPool, id: Uuid, what: &str) -> Option<Fence> {
+    match placeholder_fence(pool, id).await {
+        Ok(f) => Some(f),
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %id, "reading the turn row's fence failed; skipping {what}");
+            None
+        }
     }
 }
 
 /// Best-effort: ends the row of `turn_id` with `reason`. A turn id that is not a uuid has no row; a database error is logged only.
 pub async fn end_row(pool: &PgPool, turn_id: &str, reason: EndReason) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    let f = placeholder_fence(pool, id).await; // R2 Task 5
+    let Some(f) = fence_or_skip(pool, id, "ending the turn row").await else {
+        return;
+    };
     if let Err(e) = store::end(pool, &f, reason).await {
         tracing::warn!(error = %e, turn_id = %turn_id, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
     }
@@ -218,7 +232,9 @@ pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
 /// Best-effort: `queued -> running` for the queued inbound path (T4).
 pub async fn mark_running(pool: &PgPool, _owner: Uuid, turn_id: &str) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    let f = placeholder_fence(pool, id).await; // R2 Task 5: the row's owner and execution (a recovered row is already taken over)
+    let Some(f) = fence_or_skip(pool, id, "marking the turn row running").await else {
+        return;
+    };
     if let Err(e) = store::mark_running(pool, &f, LEASE).await {
         tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
     }
@@ -227,7 +243,9 @@ pub async fn mark_running(pool: &PgPool, _owner: Uuid, turn_id: &str) {
 /// Best-effort: records the conversation of a turn once known.
 pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) {
     let Some(id) = turn_uuid(turn_id) else { return };
-    let f = placeholder_fence(pool, id).await; // R2 Task 5
+    let Some(f) = fence_or_skip(pool, id, "recording the turn row's conversation").await else {
+        return;
+    };
     if let Err(e) = store::set_conversation_id(pool, &f, conversation).await {
         tracing::warn!(error = %e, turn_id = %turn_id, "recording the turn row's conversation failed");
     }
@@ -286,7 +304,7 @@ impl Drop for TurnRowGuard {
         };
         let pool = self.pool.clone();
         rt.spawn(async move {
-            let f = placeholder_fence(&pool, id).await; // R2 Task 5
+            let Some(f) = fence_or_skip(&pool, id, "ending the turn row after an abnormal exit").await else { return };
             if let Err(e) = store::end(&pool, &f, EndReason::Failed).await {
                 tracing::warn!(error = %e, turn_id = %id, "ending the turn row after an abnormal exit failed; recovery will settle it");
             }

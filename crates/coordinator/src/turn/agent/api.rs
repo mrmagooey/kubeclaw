@@ -547,6 +547,7 @@ impl TurnAgentLauncher {
             &new_run,
             deps.background.instance_id(),
             deps.background.agent_lease(),
+            None, /* R2 Task 5 */
         )
         .await;
         if let Err(error) = inserted {

@@ -250,7 +250,16 @@ fn secs(d: Duration) -> f64 {
 
 /// Inserts the run and returns its id. A `Running` row gets `started_at = now()` and, in the same statement, `owner_instance = owner`
 /// and `lease_until = now() + lease` (L4); a `Pending` one has no owner and gets all three from `claim_pending`.
-pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> anyhow::Result<Uuid> {
+///
+/// `fence` is the creating turn's: with `Some` the insert runs in a transaction that starts with [`fence`](crate::fence::fence), so a
+/// turn another process took over inserts no run and fails `Fenced` (`is_fenced`); `None` is not a turn write.
+pub async fn insert(
+    pool: &PgPool,
+    r: &NewRun,
+    owner: Uuid,
+    lease: Duration,
+    fence: Option<&crate::fence::Fence>,
+) -> anyhow::Result<Uuid> {
     anyhow::ensure!(
         matches!(r.status, RunStatus::Pending | RunStatus::Running),
         "a new agent run starts pending or running, not {}",
@@ -262,6 +271,7 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     );
     debug_assert!(!owner.is_nil(), "an agent_run owner is a real instance id, never nil");
     let id = r.id.unwrap_or_else(Uuid::new_v4);
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     sqlx::query(
         "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
             parent_turn_id, parent_tool_use_id, task_id, status, profile_snapshot, effective_tools, model, task_text, \
@@ -297,8 +307,9 @@ pub async fn insert(pool: &PgPool, r: &NewRun, owner: Uuid, lease: Duration) -> 
     .bind(r.parent_run_id)
     .bind(r.api_key.as_ref().map(|k| k.0))
     .bind(r.api_key.as_ref().map(|k| &k.1))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -1381,7 +1392,7 @@ pub async fn park_run(
     anyhow::ensure!(principal == req.principal, "the parked request's principal is not the run's principal");
     insert_rows(&mut tx, run, rows_from_seq, rows).await?;
     req.expires_at = req.expires_at.min(deadline);
-    crate::approval_request::insert_in(&mut tx, &req, Some(run), true).await?;
+    crate::approval_request::insert_in(&mut tx, &req, Some(run), true, None).await?;
     if let Some(n) = &notice {
         crate::approval_notice::insert_created(&mut tx, req.id, n).await?;
     }

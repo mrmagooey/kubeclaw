@@ -592,13 +592,13 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         if control.is_live(&row.id.to_string()) {
             continue;
         }
-        match store::end(
-            pool,
-            &placeholder_fence(pool, row.id).await,
-            EndReason::Interrupted,
-        )
-        .await
-        {
+        let ended = match placeholder_fence(pool, row.id).await {
+            Ok(f) => store::end(pool, &f, EndReason::Interrupted)
+                .await
+                .map_err(kubeclaw_store::fence::FenceError::into_sqlx),
+            Err(e) => Err(e),
+        };
+        match ended {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -697,13 +697,13 @@ async fn admit_runs(
                 // The key's queue is full (or the same key is somehow already held): the row cannot run.
                 Entered::Busy(_) | Entered::Duplicate => {
                     tracing::warn!(turn_id = %row.id, "recovery: no queue room for a recovered turn; ending it expired");
-                    if let Err(e) = store::end(
-                        pool,
-                        &placeholder_fence(pool, row.id).await,
-                        EndReason::Expired,
-                    )
-                    .await
-                    {
+                    let ended = match placeholder_fence(pool, row.id).await {
+                        Ok(f) => store::end(pool, &f, EndReason::Expired)
+                            .await
+                            .map_err(kubeclaw_store::fence::FenceError::into_sqlx),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = ended {
                         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending an over-cap turn row failed");
                         release_for_reclaim(pool, rec.deps.background.instance_id(), row.id).await;
                         continue;
@@ -766,7 +766,7 @@ async fn admit_runs(
 async fn settle_refused_row(pool: &sqlx::PgPool, row: &TurnRow) -> Result<(), sqlx::Error> {
     store::end(
         pool,
-        &placeholder_fence(pool, row.id).await,
+        &placeholder_fence(pool, row.id).await?,
         EndReason::Interrupted,
     )
     .await
@@ -1009,9 +1009,13 @@ async fn send_end(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow, r
     if row.kind == TurnKind::Scheduled && reason == EndReason::Interrupted {
         settle_scheduled_pending(deps, sink, &turn_id, &row.channel_instance_id, outcome).await;
     }
-    if let Err(e) =
-        store::set_end_routed(&deps.pool, &placeholder_fence(&deps.pool, row.id).await).await
-    {
+    let recorded = match placeholder_fence(&deps.pool, row.id).await {
+        Ok(f) => store::set_end_routed(&deps.pool, &f)
+            .await
+            .map_err(kubeclaw_store::fence::FenceError::into_sqlx),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = recorded {
         tracing::warn!(error = %e, turn_id = %turn_id, "recovery: recording end_routed_at failed");
     }
 }

@@ -194,7 +194,7 @@ async fn insert_summary_if_newer_scrubs_a_nul_byte_to_the_replacement_character(
     let (pool, _c) = test_pool().await;
     let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
     assert!(
-        insert_summary_if_newer(&pool, conv, "bad\u{0}summary", ids[0], 10, &[], 0)
+        insert_summary_if_newer(&pool, conv, "bad\u{0}summary", ids[0], 10, &[], 0, None)
             .await
             .expect("a NUL byte must be scrubbed, not fail the insert")
     );
@@ -215,10 +215,10 @@ async fn load_context_starts_after_the_latest_summary_and_carries_it() {
         ],
     )
     .await;
-    assert!(insert_summary_if_newer(&pool, conv, "S1", ids[0], 10, &[], 0)
+    assert!(insert_summary_if_newer(&pool, conv, "S1", ids[0], 10, &[], 0, None)
         .await
         .unwrap());
-    assert!(insert_summary_if_newer(&pool, conv, "S2", ids[1], 20, &[], 0)
+    assert!(insert_summary_if_newer(&pool, conv, "S2", ids[1], 20, &[], 0, None)
         .await
         .unwrap());
     let ctx = load_context(&pool, conv).await.unwrap();
@@ -250,16 +250,16 @@ async fn insert_summary_if_newer_refuses_one_that_does_not_reach_further() {
         ],
     )
     .await;
-    assert!(insert_summary_if_newer(&pool, conv, "far", ids[1], 1, &[], 0)
+    assert!(insert_summary_if_newer(&pool, conv, "far", ids[1], 1, &[], 0, None)
         .await
         .unwrap());
     assert!(
-        !insert_summary_if_newer(&pool, conv, "same", ids[1], 1, &[], 0)
+        !insert_summary_if_newer(&pool, conv, "same", ids[1], 1, &[], 0, None)
             .await
             .unwrap()
     );
     assert!(
-        !insert_summary_if_newer(&pool, conv, "shorter", ids[0], 1, &[], 0)
+        !insert_summary_if_newer(&pool, conv, "shorter", ids[0], 1, &[], 0, None)
             .await
             .unwrap()
     );
@@ -287,7 +287,7 @@ async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversat
         .await
         .unwrap();
 
-    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1, &[], 0).await;
+    let result = insert_summary_if_newer(&pool, conv_a, "bad", foreign_id, 1, &[], 0, None).await;
     assert!(
         result.is_err(),
         "a covers_through from another conversation must error, never be treated as a lost race"
@@ -301,7 +301,7 @@ async fn insert_summary_if_newer_rejects_a_covers_through_from_another_conversat
 
     // Control: the same call with an id from the right conversation succeeds.
     assert!(
-        insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1, &[], 0)
+        insert_summary_if_newer(&pool, conv_a, "good", ids_a[0], 1, &[], 0, None)
             .await
             .unwrap()
     );
@@ -322,8 +322,8 @@ async fn concurrent_summary_inserts_for_the_same_reach_have_exactly_one_winner()
             .unwrap();
         let (p1, p2) = (pool.clone(), pool.clone());
         let (a, b) = tokio::join!(
-            insert_summary_if_newer(&p1, conv, "x", reach, round, &[], 0),
-            insert_summary_if_newer(&p2, conv, "y", reach, round, &[], 0),
+            insert_summary_if_newer(&p1, conv, "x", reach, round, &[], 0, None),
+            insert_summary_if_newer(&p2, conv, "y", reach, round, &[], 0, None),
         );
         let wins = [a.unwrap(), b.unwrap()].iter().filter(|w| **w).count();
         assert_eq!(wins, 1, "round {round}");
@@ -406,7 +406,7 @@ async fn a_summarys_retained_message_ids_round_trip_through_insert_and_load() {
     let (pool, _c) = test_pool().await;
     let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
     assert!(
-        insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[7, 3, 3, 9], 0)
+        insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[7, 3, 3, 9], 0, None)
             .await
             .unwrap()
     );
@@ -422,7 +422,7 @@ async fn a_summarys_retained_message_ids_round_trip_through_insert_and_load() {
 async fn a_summary_with_no_retained_ids_loads_an_empty_list() {
     let (pool, _c) = test_pool().await;
     let (conv, ids) = conv_with(&pool, &[("user", serde_json::json!("a"))]).await;
-    assert!(insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[], 0)
+    assert!(insert_summary_if_newer(&pool, conv, "S", ids[0], 10, &[], 0, None)
         .await
         .unwrap());
     let s = load_context(&pool, conv).await.unwrap().summary.unwrap();
@@ -454,14 +454,14 @@ async fn finish_assistant_rows_restores_rows_and_inserts_the_final_row_in_one_st
     let held = append_message(&pool, conv, "assistant", &tool_use, Some(7)).await.unwrap();
     let full = serde_json::json!([{"type": "text", "text": "before"}, {"type": "tool_use", "id": "c1", "name": "t", "input": {}}]);
     let final_content = serde_json::json!([{"type": "text", "text": "after"}]);
-    let id = finish_assistant_rows(&pool, conv, &[(held, full.clone())], &final_content, Some(42), None).await.unwrap();
+    let id = finish_assistant_rows(&pool, conv, &[(held, full.clone())], &final_content, Some(42), None, None).await.unwrap();
     assert_eq!(text_of(&pool, held).await, full, "the held row has its text block back");
     assert_eq!(text_of(&pool, id).await, final_content);
     let (role, pt): (String, Option<i32>) = sqlx::query_as("SELECT role, prompt_tokens FROM message WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap();
     assert_eq!((role.as_str(), pt), ("assistant", Some(42)));
     assert!(id > held, "the final row is inserted after the held one");
     // no restores: only the final row is inserted (the redaction path)
-    let id2 = finish_assistant_rows(&pool, conv, &[], &final_content, None, None).await.unwrap();
+    let id2 = finish_assistant_rows(&pool, conv, &[], &final_content, None, None, None).await.unwrap();
     assert!(id2 > id);
     assert_eq!(text_of(&pool, held).await, full, "untouched");
 }
@@ -477,7 +477,7 @@ async fn finish_assistant_rows_scopes_the_update_to_the_conversation_and_the_ass
     let tool_row = append_message(&pool, a, "tool", &serde_json::json!([{"type": "tool_result", "tool_use_id": "x", "content": "r"}]), None).await.unwrap();
     let tool_before = text_of(&pool, tool_row).await;
     let overwrite = serde_json::json!([{"type": "text", "text": "OVERWRITE"}]);
-    finish_assistant_rows(&pool, a, &[(in_b, overwrite.clone()), (tool_row, overwrite.clone())], &serde_json::json!([]), None, None).await.unwrap();
+    finish_assistant_rows(&pool, a, &[(in_b, overwrite.clone()), (tool_row, overwrite.clone())], &serde_json::json!([]), None, None, None).await.unwrap();
     assert_eq!(text_of(&pool, in_b).await, orig, "another conversation's row is not touched");
     assert_eq!(text_of(&pool, tool_row).await, tool_before, "a non-assistant row is not touched");
 }
@@ -487,7 +487,7 @@ async fn finish_assistant_rows_tolerates_an_erased_row() {
     let (pool, _c) = test_pool().await;
     seed_channel_instance(&pool, "chan-1").await;
     let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
-    let id = finish_assistant_rows(&pool, conv, &[(9_999_999, serde_json::json!([{"type": "text", "text": "gone"}]))], &serde_json::json!([{"type": "text", "text": "ok"}]), None, None)
+    let id = finish_assistant_rows(&pool, conv, &[(9_999_999, serde_json::json!([{"type": "text", "text": "gone"}]))], &serde_json::json!([{"type": "text", "text": "ok"}]), None, None, None)
         .await
         .expect("a row erased meanwhile updates zero rows and is not an error");
     assert_eq!(text_of(&pool, id).await, serde_json::json!([{"type": "text", "text": "ok"}]));
@@ -505,7 +505,7 @@ async fn finish_assistant_rows_rolls_both_steps_back_when_the_insert_fails() {
     sqlx::query("CREATE TRIGGER boom_trg BEFORE INSERT ON message FOR EACH ROW WHEN (NEW.content::text LIKE '%BOOM%') EXECUTE FUNCTION boom()").execute(&pool).await.unwrap();
     let restored = serde_json::json!([{"type": "text", "text": "restored"}]);
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&pool).await.unwrap();
-    let err = finish_assistant_rows(&pool, conv, &[(held, restored)], &serde_json::json!([{"type": "text", "text": "BOOM"}]), None, None).await;
+    let err = finish_assistant_rows(&pool, conv, &[(held, restored)], &serde_json::json!([{"type": "text", "text": "BOOM"}]), None, None, None).await;
     assert!(err.is_err());
     assert_eq!(text_of(&pool, held).await, orig, "the restore was rolled back with the failed insert");
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM message").fetch_one(&pool).await.unwrap();
@@ -519,7 +519,7 @@ async fn finish_assistant_rows_scrubs_nul_bytes_like_append_message() {
     let conv = load_or_create_conversation(&pool, "chan-1", "C-1").await.unwrap();
     let held = append_message(&pool, conv, "assistant", &serde_json::json!([]), None).await.unwrap();
     let nul = serde_json::json!([{"type": "text", "text": "a\u{0}b"}]);
-    let id = finish_assistant_rows(&pool, conv, &[(held, nul.clone())], &nul, None, None).await.expect("a NUL in a hook's replacement must not fail the turn");
+    let id = finish_assistant_rows(&pool, conv, &[(held, nul.clone())], &nul, None, None, None).await.expect("a NUL in a hook's replacement must not fail the turn");
     let want = serde_json::json!([{"type": "text", "text": "a\u{FFFD}b"}]);
     assert_eq!(text_of(&pool, id).await, want);
     assert_eq!(text_of(&pool, held).await, want);

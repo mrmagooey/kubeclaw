@@ -1,5 +1,6 @@
 use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
 use anyhow::Context as _;
+use crate::fence::Fence;
 use sqlx::PgPool;
 
 /// A conversation's identifier. `Copy` because `uuid::Uuid` is `Copy` and
@@ -711,6 +712,21 @@ pub async fn append_message_from(
     prompt_tokens: Option<i32>,
     native_identity: Option<&str>,
 ) -> anyhow::Result<i64> {
+    append_message_fenced(pool, conv, role, content, prompt_tokens, native_identity, None).await
+}
+
+/// [`append_message_from`] for a write attributed to a turn: with `Some(fence)` the insert runs in a transaction that starts with
+/// [`fence`](crate::fence::fence), so a stale owner or execution writes nothing and fails `Fenced` (`is_fenced`). `None` is "not a
+/// turn write": no transaction, the old behaviour (admin and test callers).
+pub async fn append_message_fenced(
+    pool: &PgPool,
+    conv: ConversationId,
+    role: &str,
+    content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+    native_identity: Option<&str>,
+    fence: Option<&Fence>,
+) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(content) {
         let mut owned = content.clone();
@@ -720,7 +736,7 @@ pub async fn append_message_from(
     } else {
         content
     };
-    let id: i64 = sqlx::query_scalar(
+    let insert = sqlx::query_scalar(
         "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
@@ -728,9 +744,13 @@ pub async fn append_message_from(
     .bind(role)
     .bind(content)
     .bind(prompt_tokens)
-    .bind(native_identity)
-    .fetch_one(pool)
-    .await?;
+    .bind(native_identity);
+    let Some(f) = fence else {
+        return Ok(insert.fetch_one(pool).await?);
+    };
+    let mut tx = crate::fence::begin_guarded(pool, Some(f)).await?;
+    let id: i64 = insert.fetch_one(&mut *tx).await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -746,6 +766,7 @@ pub async fn finish_assistant_rows(
     final_content: &serde_json::Value,
     prompt_tokens: Option<i32>,
     delivered_summary: Option<&str>,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<i64> {
     fn scrubbed(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
         if contains_nul(v) {
@@ -756,7 +777,7 @@ pub async fn finish_assistant_rows(
             std::borrow::Cow::Borrowed(v)
         }
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     for (id, content) in restores {
         sqlx::query(
             "UPDATE message SET content = $2, delivered_summary = NULL WHERE id = $1 AND conversation_id = $3 AND role = 'assistant'",
@@ -789,8 +810,10 @@ pub async fn set_delivered_summary(
     conv: ConversationId,
     message_id: i64,
     summary: &str,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<bool> {
     let summary = scrub_nul_str(summary);
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let n = sqlx::query(
         "UPDATE message SET delivered_summary = $3 \
          WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' AND retracted_at IS NULL",
@@ -798,9 +821,10 @@ pub async fn set_delivered_summary(
     .bind(message_id)
     .bind(conv.0)
     .bind(&*summary)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     Ok(n == 1)
 }
 
@@ -877,6 +901,10 @@ pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Resu
 /// docs/specs/2026-12-01-v2-turn-resume.md section 6 item 2: in the same transaction the turn's `resume` record gets phase `input`,
 /// `input_last_id` and `user_message_id` (the new row), `started_via`, and for an inbound turn the origin fields copied from the row's
 /// own payload (read `FOR UPDATE` just before it is nulled). A turn id with no `running` row records nothing.
+///
+/// The fence is the turn's own (`turn.fence()`), carried by the `merge_resume` and `null_payload` writes in this transaction: a turn another
+/// process took over fails `Fenced` there and the whole transaction (user row, blob binds, tombstone) rolls back. No `FOR SHARE` fence comes
+/// first: those writes take the row `FOR NO KEY UPDATE`, and upgrading from SHARE while a taker waits would deadlock (40P01).
 pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: Option<crate::turn::TurnLink>) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(row.content) {
@@ -1170,6 +1198,7 @@ pub async fn find_tool_use_name(
 /// The conversation row lock serialises concurrent inserts so NOT EXISTS
 /// cannot pass for both. It is held only for this statement, never across
 /// the summarize LLM call.
+#[allow(clippy::too_many_arguments)] // the turn's fence is the eighth
 pub async fn insert_summary_if_newer(
     pool: &PgPool,
     conv: ConversationId,
@@ -1178,8 +1207,9 @@ pub async fn insert_summary_if_newer(
     trigger_estimate: i32,
     retained_message_ids: &[i64],
     expected_epoch: i32,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1 FOR UPDATE")
         .bind(conv.0)
         .fetch_one(&mut *tx)
@@ -2229,12 +2259,14 @@ pub async fn channel_instance_and_conversation_exist(
 /// A synthetic `tool` row answering `tool_use_id` with `content`, unless a `tool` row answering it already exists after
 /// message `after_id` (one `INSERT .. SELECT .. WHERE NOT EXISTS`). Returns the rows written (0 or 1).
 pub async fn insert_tool_result_unless_answered(
-    db: impl sqlx::PgExecutor<'_>,
+    pool: &PgPool,
     conversation: ConversationId,
     content: &serde_json::Value,
     tool_use_id: &str,
     after_id: i64,
-) -> Result<u64, sqlx::Error> {
+    fence: Option<&Fence>,
+) -> anyhow::Result<u64> {
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let res = sqlx::query(
         "INSERT INTO message (conversation_id, role, content) \
          SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
@@ -2245,7 +2277,8 @@ pub async fn insert_tool_result_unless_answered(
     .bind(content)
     .bind(tool_use_id)
     .bind(after_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }

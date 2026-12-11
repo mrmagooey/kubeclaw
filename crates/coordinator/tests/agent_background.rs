@@ -868,7 +868,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
                 effective_tools: json!([]),
                 model: None,
                 task_text: "old".into(),
-            }, dead_owner, Duration::from_secs(60)
+            }, dead_owner, Duration::from_secs(60), None
         )
         .await
         .unwrap();
@@ -902,7 +902,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
             effective_tools: json!([]),
             model: None,
             task_text: "own".into(),
-        }, w.deps.background.instance_id(), w.deps.background.agent_lease()
+        }, w.deps.background.instance_id(), w.deps.background.agent_lease(), None
     )
     .await
     .unwrap();
@@ -935,7 +935,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, dead_owner, Duration::from_secs(60)
+        }, dead_owner, Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -982,7 +982,7 @@ async fn lease_recovery_fails_expired_runs_and_keeps_pending_and_live_ones() {
             effective_tools: json!([]),
             model: None,
             task_text: "new".into(),
-        }, other_owner, Duration::from_secs(60)
+        }, other_owner, Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -1047,7 +1047,7 @@ async fn a_failed_task_completion_in_recovery_is_retried_by_the_sweep() {
             effective_tools: json!([]),
             model: None,
             task_text: "old".into(),
-        }, Uuid::new_v4(), Duration::from_secs(60)
+        }, Uuid::new_v4(), Duration::from_secs(60), None
     )
     .await
     .unwrap();

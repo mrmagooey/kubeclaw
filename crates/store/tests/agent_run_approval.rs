@@ -87,7 +87,7 @@ fn new_run(w: &World, task: Uuid) -> NewRun {
 /// A claimed (running) background run owned by `owner`; returns (run, task).
 async fn claimed(w: &World, owner: Uuid) -> (Uuid, Uuid) {
     let t = task(w).await;
-    let id = agent_run::insert(&w.pool, &new_run(w, t), owner, LEASE)
+    let id = agent_run::insert(&w.pool, &new_run(w, t), owner, LEASE, None)
         .await
         .unwrap();
     let got = agent_run::claim_pending(&w.pool, 10, owner, LEASE)
@@ -1434,7 +1434,7 @@ async fn principal_erase_cancels_pending_parked_requests() {
     let o = Uuid::new_v4();
     let mut nr = new_run(&w, t);
     nr.principal = victim;
-    let run = agent_run::insert(&w.pool, &nr, o, LEASE).await.unwrap();
+    let run = agent_run::insert(&w.pool, &nr, o, LEASE, None).await.unwrap();
     agent_run::claim_pending(&w.pool, 10, o, LEASE)
         .await
         .unwrap();
@@ -1548,7 +1548,7 @@ async fn the_unique_index_refuses_a_second_pending_parked_request_for_one_run() 
     let o = Uuid::new_v4();
     let (run, _t, first) = parked(&w, o).await;
     let mut conn = w.pool.acquire().await.unwrap();
-    let err = ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true)
+    let err = ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true, None)
         .await
         .unwrap_err();
     let code = err
@@ -1557,14 +1557,14 @@ async fn the_unique_index_refuses_a_second_pending_parked_request_for_one_run() 
         .and_then(|d| d.code().map(|c| c.to_string()));
     assert_eq!(code.as_deref(), Some("23505"), "{err:#}");
     // a non-parked request for the run, and a second one once the first resolved, are fine
-    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), false)
+    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), false, None)
         .await
         .unwrap();
     drop(conn);
     past_due(&w, first).await;
     ar::expire_parked(&w.pool, 10).await.unwrap();
     let mut conn = w.pool.acquire().await.unwrap();
-    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true)
+    ar::insert_in(&mut conn, &req(&w, Uuid::new_v4()), Some(run), true, None)
         .await
         .unwrap();
 }
@@ -1599,7 +1599,7 @@ async fn an_erase_racing_a_park_leaves_no_orphan_pending_parked_request() {
         let mut nr = new_run(&w, t);
         nr.conversation_id = conv;
         nr.conversation_ref = room.clone();
-        let run = agent_run::insert(&w.pool, &nr, o, LEASE).await.unwrap();
+        let run = agent_run::insert(&w.pool, &nr, o, LEASE, None).await.unwrap();
         agent_run::claim_pending(&w.pool, 10, o, LEASE)
             .await
             .unwrap();

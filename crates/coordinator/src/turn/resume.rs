@@ -233,6 +233,7 @@ pub(super) async fn close_dangling(
             &content,
             &id,
             *assistant_row_id,
+            None, /* R2 Task 5 */
         )
         .await
         .map_err(|e| fail(&e))?;

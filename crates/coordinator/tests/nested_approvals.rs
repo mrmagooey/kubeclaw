@@ -851,6 +851,7 @@ async fn agent_run_nested_call_is_still_refused() {
         },
         Uuid::new_v4(),
         Duration::from_secs(60),
+        None,
     )
     .await
     .unwrap();

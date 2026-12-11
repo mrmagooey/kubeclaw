@@ -645,7 +645,7 @@ async fn a_stored_final_reply_in_summary_mode_sends_the_stored_summary_else_the_
         .await;
         if let Some(sum) = summary {
             assert!(kubeclaw_store::conversation::set_delivered_summary(
-                &w.pool, s.conv, ids[0], sum
+                &w.pool, s.conv, ids[0], sum, None
             )
             .await
             .unwrap());

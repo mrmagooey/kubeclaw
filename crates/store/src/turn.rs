@@ -474,7 +474,11 @@ pub async fn release(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, Fence
 }
 
 /// T3: ends the row `released` AND deletes its inbound dedupe key (`release_inbound_seen`'s statement), so a released key can never be
-/// recovered and run twice. Both in the caller's transaction, after [`fence`](crate::fence::fence) (`Err(Fenced)` releases nothing).
+/// recovered and run twice. Both in the caller's transaction. The row is ended FIRST: [`end`] takes the row lock `FOR NO KEY UPDATE`
+/// and is `Err(Fenced)` (releasing nothing) when another owner or execution holds the row, including one that ended it; a row this
+/// fence's own owner and execution already ended is not fenced, and its key is released as before. There is deliberately no
+/// `FOR SHARE` [`fence`](crate::fence::fence) before it: two concurrent releases of one row would each hold SHARE and then wait to
+/// upgrade, a 40P01 deadlock (no such path exists today; keep it that way if a fence is ever added here).
 /// The key is released even when the row is already ended or absent (a row from before the table existed); the return value is whether
 /// this call ended the row.
 pub async fn release_inbound_turn(
@@ -483,7 +487,6 @@ pub async fn release_inbound_turn(
     dedupe_key: &str,
     f: &Fence,
 ) -> Result<bool, FenceError> {
-    crate::fence::fence(&mut *conn, f).await?;
     let ended = end(&mut *conn, f, EndReason::Released).await?;
     crate::inbound::try_release_inbound_seen(&mut *conn, instance_id, dedupe_key).await?;
     Ok(ended)
