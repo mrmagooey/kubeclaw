@@ -157,22 +157,27 @@ async fn foreign_owners_lists_each_unfinished_owner_once_with_its_row_liveness()
         ForeignOwner {
             owner: fresh,
             row_alive: true,
+            heartbeat_aged: false,
         },
         ForeignOwner {
             owner: stopped,
             row_alive: false,
+            heartbeat_aged: false,
         },
         ForeignOwner {
             owner: old,
             row_alive: false,
+            heartbeat_aged: true,
         },
         ForeignOwner {
             owner: norow,
             row_alive: false,
+            heartbeat_aged: false,
         },
         ForeignOwner {
             owner: twice,
             row_alive: true,
+            heartbeat_aged: false,
         },
     ];
     want.sort_by_key(|f| f.owner);
@@ -420,7 +425,8 @@ async fn a_heartbeat_twelve_seconds_old_is_still_alive() {
         owners,
         vec![ForeignOwner {
             owner: peer,
-            row_alive: true
+            row_alive: true,
+            heartbeat_aged: false
         }]
     );
     let peers = ci::list_alive_peers(&w.pool).await.unwrap();
@@ -524,7 +530,8 @@ async fn foreign_owners_lists_the_owner_of_a_live_agent_run_that_owns_no_turn() 
         got,
         vec![ForeignOwner {
             owner: run_only,
-            row_alive: false
+            row_alive: false,
+            heartbeat_aged: false
         }]
     );
 }

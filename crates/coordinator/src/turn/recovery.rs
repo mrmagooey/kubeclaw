@@ -47,9 +47,10 @@ use kubeclaw_proto::channel::Error as WireError;
 use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, ResumeRecord, TurnKind, TurnRow, TurnState};
 use kubeclaw_store::PrincipalId;
-use sqlx::Acquire;
+use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
+use super::claim_gate::{ReplicaVersion, VersionGate};
 use super::control::{Admission, Entered, Owner, SlotKey};
 use super::dead_owner::{
     dead_owners, ClaimPreference, LockProbe, NoProbe, PgLockProbe, CLAIM_STAGGER,
@@ -191,6 +192,9 @@ pub struct ClaimPolicy {
     pub probe: Arc<dyn LockProbe>,
     /// The claim stagger of the replicas that hold no session of a row's channel instance.
     pub preference: Arc<ClaimPreference>,
+    /// The version gate (HA-D6): when it holds, resumable `running` rows are left to a newer ready replica. None: never gated (single
+    /// mode, tests).
+    pub gate: Option<Arc<VersionGate>>,
 }
 
 impl ClaimPolicy {
@@ -199,6 +203,7 @@ impl ClaimPolicy {
         Self {
             probe: Arc::new(NoProbe),
             preference: Arc::new(ClaimPreference::new(Duration::ZERO)),
+            gate: None,
         }
     }
 
@@ -207,15 +212,28 @@ impl ClaimPolicy {
         Self {
             probe: Arc::new(PgLockProbe::new(database_url)),
             preference: Arc::new(ClaimPreference::new(Duration::ZERO)),
+            gate: None,
         }
     }
 
-    /// Active mode: the probe and the [`CLAIM_STAGGER`].
-    pub fn active(database_url: &str) -> Self {
+    /// Active mode: the probe, the [`CLAIM_STAGGER`] and the version gate of this replica.
+    pub fn active(database_url: &str, me: ReplicaVersion) -> Self {
         Self {
             probe: Arc::new(PgLockProbe::new(database_url)),
             preference: Arc::new(ClaimPreference::new(CLAIM_STAGGER)),
+            gate: Some(Arc::new(VersionGate::new(me))),
         }
+    }
+
+    /// Who is dead, and whether resumable `running` rows are to be left to a newer replica. An error (the owner list, the peer list)
+    /// is the attempt's error.
+    async fn verdict(&self, pool: &PgPool, me: Uuid) -> anyhow::Result<(Vec<Uuid>, bool)> {
+        let dead = dead_owners(pool, self.probe.as_ref(), me).await?;
+        let hold = match &self.gate {
+            Some(g) => g.hold_now(pool).await?,
+            None => false,
+        };
+        Ok((dead, hold))
     }
 }
 
@@ -438,7 +456,7 @@ impl Run {
 /// next pass.
 async fn claim_batch(
     rec: &Recovery,
-    dead: &[Uuid],
+    (dead, hold): (&[Uuid], bool),
     pref: &ClaimPreference,
     limit: i64,
     exclude: &[Uuid],
@@ -462,7 +480,7 @@ async fn claim_batch(
     let scope = store::ClaimScope {
         me,
         dead_owners: dead,
-        hold_resumable: false,
+        hold_resumable: hold,
     };
     let rows = store::claim_recoverable_excluding(&mut tx, &scope, limit, exclude).await?;
     claimed.fetched = i64::try_from(rows.len()).unwrap_or(i64::MAX);
@@ -549,8 +567,8 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
             out.err = None;
         }
         let me = rec.deps.background.instance_id();
-        let dead = match dead_owners(&rec.deps.pool, rec.claims.probe.as_ref(), me).await {
-            Ok(d) => d,
+        let (dead, hold) = match rec.claims.verdict(&rec.deps.pool, me).await {
+            Ok(v) => v,
             Err(e) => {
                 out.err = Some(e);
                 continue;
@@ -558,7 +576,7 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
         };
         let mut failed: Vec<Uuid> = Vec::new();
         let mut deferred: Vec<Uuid> = Vec::new();
-        let args = (&dead[..], pref);
+        let args = ((&dead[..], hold), pref);
         claim_batches(
             rec,
             args,
@@ -593,7 +611,7 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
 /// The batch loop of [`claim_and_admit`]; `rows.0` collects the rows whose savepoint rolled back, `rows.1` the rows the preference held.
 async fn claim_batches(
     rec: &Recovery,
-    (dead, pref): (&[Uuid], &ClaimPreference),
+    (dead, pref): ((&[Uuid], bool), &ClaimPreference),
     counts: &mut RecoveryCounts,
     out: &mut Phase1,
     remaining: &mut i64,
@@ -1200,6 +1218,13 @@ async fn send_end(
     }
 }
 
+/// Whether a tick runs the full pass: `since_last_full` has reached [`FULL_PASS_EVERY`], with half a tick of tolerance (the interval
+/// delivers ticks a little late, so the sixth 5 s tick would otherwise land just short of 30 s and the full pass would wait for the
+/// seventh), or `tick` is at least that long.
+fn full_pass_due(tick: Duration, since_last_full: Duration) -> bool {
+    tick >= FULL_PASS_EVERY || since_last_full >= FULL_PASS_EVERY.saturating_sub(tick / 2)
+}
+
 /// The `turn_recovery` loop: a pass every `tick` (the first one a tick after start; the startup pass is `serve`'s own). A tick runs the
 /// full pass ([`recover_pass`]) once [`FULL_PASS_EVERY`] has passed since the last one, or whenever `tick` is at least that long; the
 /// ticks between run [`recover_claims`]. It ends on the shutdown signal.
@@ -1225,7 +1250,7 @@ pub fn spawn_recovery_loop(
                 }
                 _ = interval.tick() => {}
             }
-            let full = tick >= FULL_PASS_EVERY || last_full.elapsed() >= FULL_PASS_EVERY;
+            let full = full_pass_due(tick, last_full.elapsed());
             if full {
                 last_full = Instant::now();
             }
@@ -1262,6 +1287,20 @@ pub fn spawn_recovery_loop(
 #[cfg(test)]
 mod end_code_tests {
     use super::*;
+
+    #[test]
+    fn the_full_pass_fires_on_the_sixth_five_second_tick_and_not_the_fifth() {
+        let tick = RECOVERY_TICK_ACTIVE;
+        // Ticks arrive a little late; the sixth is a hair short of 30 s since the last full pass when measured at its start.
+        assert!(!full_pass_due(tick, Duration::from_millis(25_050)));
+        assert!(full_pass_due(tick, Duration::from_millis(29_980)));
+        assert!(full_pass_due(tick, Duration::from_secs(30)));
+        assert!(full_pass_due(FULL_PASS_EVERY, Duration::ZERO));
+        assert!(!full_pass_due(
+            Duration::from_secs(10),
+            Duration::from_secs(10)
+        ));
+    }
 
     #[test]
     fn a_locally_fenced_orphan_gets_the_lease_lost_code_and_every_other_end_the_restart_code() {

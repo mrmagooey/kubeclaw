@@ -569,6 +569,9 @@ pub const HOLD_ESCAPE_LAPSED: Duration = Duration::from_secs(60);
 pub struct ForeignOwner {
     pub owner: Uuid,
     pub row_alive: bool,
+    /// The row exists, is not stopped, and its heartbeat is older than the alive window (a frozen or stalled process, or one that died
+    /// less than the window ago): the caller may probe its lock to tell which.
+    pub heartbeat_aged: bool,
 }
 
 /// The distinct owners of unfinished turn rows and of `pending` or `running` agent runs, other than `me`, each with its instance-row
@@ -578,8 +581,9 @@ pub async fn foreign_owners(
     exec: impl PgExecutor<'_>,
     me: Uuid,
 ) -> Result<Vec<ForeignOwner>, sqlx::Error> {
-    let rows: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
-        "SELECT o.owner, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND {}) FROM ( \
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(&format!(
+        "SELECT o.owner, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND {0}), \
+                EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND c.stopped_at IS NULL AND NOT ({0})) FROM ( \
            SELECT owner_instance AS owner FROM turn WHERE state <> 'ended' AND owner_instance <> $1 \
            UNION \
            SELECT owner_instance FROM agent_run WHERE status IN ('pending', 'running') AND owner_instance <> $1 \
@@ -591,7 +595,11 @@ pub async fn foreign_owners(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(owner, row_alive)| ForeignOwner { owner, row_alive })
+        .map(|(owner, row_alive, heartbeat_aged)| ForeignOwner {
+            owner,
+            row_alive,
+            heartbeat_aged,
+        })
         .collect())
 }
 

@@ -238,7 +238,10 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // Single mode probes too: a process that died less than a heartbeat window ago still has a live-looking row, and only its free
     // instance lock proves it gone. Only active mode staggers the claim.
     .with_claims(match config.mode {
-        crate::config::CoordinatorMode::Active => crate::turn::recovery::ClaimPolicy::active(&config.database_url),
+        crate::config::CoordinatorMode::Active => match wiring.replica.as_ref() {
+            Some(r) => crate::turn::recovery::ClaimPolicy::active(&config.database_url, r.version()),
+            None => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+        },
         crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
     })
     // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.

@@ -102,8 +102,11 @@ impl LockProbe for PgLockProbe {
     }
 }
 
-/// The owners of unfinished rows other than `me` that are dead: every owner whose row is not alive, and the live-looking ones (the first
-/// [`MAX_PROBES_PER_PASS`]) whose lock the probe finds free. A probe error is the pass's error.
+/// The owners of unfinished rows other than `me` that are dead: every owner whose row is not alive, and the live-looking ones whose lock
+/// the probe finds free. An owner whose row is not stopped but whose heartbeat has aged is dead too, and is probed only to warn when its
+/// lock is still held (a frozen or stalled process; its rows are taken by their lapsed leases anyway). At most [`MAX_PROBES_PER_PASS`]
+/// owners are probed; one beyond waits for the next pass. A probe error skips that owner for this pass (logged) and never hides the
+/// owners that are clearly dead.
 pub async fn dead_owners(
     pool: &PgPool,
     probe: &dyn LockProbe,
@@ -117,10 +120,20 @@ pub async fn dead_owners(
     for o in owners {
         if !o.row_alive {
             dead.push(o.owner);
+            if o.heartbeat_aged && probed < MAX_PROBES_PER_PASS {
+                probed += 1;
+                if let Ok(false) = probe.takeable(o.owner).await {
+                    tracing::warn!(owner = %o.owner, "recovery: owner heartbeat aged, lock held: frozen or stalled; its rows are claimed by lapsed lease");
+                }
+            }
         } else if probed < MAX_PROBES_PER_PASS {
             probed += 1;
-            if probe.takeable(o.owner).await? {
-                dead.push(o.owner);
+            match probe.takeable(o.owner).await {
+                Ok(true) => dead.push(o.owner),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(owner = %o.owner, error = %format!("{e:#}"), "recovery: probing an owner's lock failed; skipping it for this pass")
+                }
             }
         }
     }
@@ -170,6 +183,7 @@ impl ClaimPreference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kubeclaw_store::turn::NIL_OWNER;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingProbe {
@@ -260,15 +274,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_probe_error_is_a_pass_error_not_a_verdict() {
+    async fn a_probe_error_skips_that_owner_but_the_clearly_dead_are_still_returned() {
         let (pool, _g) = pool().await;
-        let (me, live) = (Uuid::new_v4(), Uuid::new_v4());
-        seed_turn(&pool, live).await;
+        let (me, live, rowless, stopped) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        for o in [live, rowless, stopped] {
+            seed_turn(&pool, o).await;
+        }
+        seed_turn(&pool, NIL_OWNER).await;
         register_alive(&pool, live).await;
-        let err = dead_owners(&pool, &probe(Err("boom")), me)
+        register_alive(&pool, stopped).await;
+        kubeclaw_store::coordinator_instance::mark_stopped(&pool, stopped)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err:#}");
+            .unwrap();
+        let p = probe(Err("boom"));
+        let mut got = dead_owners(&pool, &p, me).await.unwrap();
+        got.sort();
+        let mut want = vec![rowless, stopped, NIL_OWNER];
+        want.sort();
+        assert_eq!(got, want, "the live-looking owner is skipped, not guessed");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_aged_heartbeat_is_dead_and_its_lock_is_probed_and_a_held_lock_is_warned_about() {
+        let (pool, _g) = pool().await;
+        let (me, aged) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_turn(&pool, aged).await;
+        register_alive(&pool, aged).await;
+        sqlx::query("UPDATE coordinator_instance SET last_seen_at = now() - interval '30 seconds' WHERE id = $1")
+            .bind(aged)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let buf = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _g2 = tracing::subscriber::set_default(sub);
+        let held = probe(Ok(false));
+        assert_eq!(dead_owners(&pool, &held, me).await.unwrap(), vec![aged]);
+        assert_eq!(
+            held.calls.load(Ordering::SeqCst),
+            1,
+            "an aged owner is probed"
+        );
+        assert!(
+            buf.text()
+                .contains("heartbeat aged, lock held: frozen or stalled"),
+            "{}",
+            buf.text()
+        );
+        let free = LogBuf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(free.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _g3 = tracing::subscriber::set_default(sub);
+        assert_eq!(
+            dead_owners(&pool, &probe(Ok(true)), me).await.unwrap(),
+            vec![aged]
+        );
+        assert!(
+            !free.text().contains("frozen or stalled"),
+            "{}",
+            free.text()
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
     }
 
     #[tokio::test]

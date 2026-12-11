@@ -20,6 +20,7 @@ use kubeclaw_coordinator::llm::{
     CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
 };
 use kubeclaw_coordinator::replica::{open_instance_session, InstanceLockHeld};
+use kubeclaw_coordinator::turn::claim_gate::{ReplicaVersion, VersionGate};
 use kubeclaw_coordinator::turn::control::SlotKey;
 use kubeclaw_coordinator::turn::dead_owner::{ClaimPreference, LockProbe, PgLockProbe};
 use kubeclaw_coordinator::turn::durable::{
@@ -770,7 +771,7 @@ fn flaky(fails: u32, then: bool) -> Arc<Flaky> {
 }
 
 #[tokio::test]
-async fn a_probe_error_fails_the_pass_without_touching_any_row() {
+async fn a_probe_error_skips_that_owner_for_the_pass_and_touches_nothing_of_its_rows() {
     let _m = METRICS.lock().await;
     let (pool, _g) = test_pool().await;
     insert_instance(&pool, "chan-perr", "none").await;
@@ -780,25 +781,21 @@ async fn a_probe_error_fails_the_pass_without_touching_any_row() {
     let id = seed_plain_inbound(&pool, "chan-perr", "c1", user).await;
     abandon(&pool, id, owner, 50).await;
     let approval = pending_approval(&pool, "chan-perr", user, &id.to_string(), None, 300).await;
-    let stale = pending_approval(&pool, "chan-perr", user, "nonesuch", None, -60).await;
     let exec = row(&pool, id).await.execution;
     let p = process(&pool);
     let rec = p.recovery(3, 3600).with_claims(ClaimPolicy {
         probe: flaky(100, true),
         ..ClaimPolicy::local()
     });
-    assert!(recover_pass(&rec).await.is_err());
+    recover_pass(&rec)
+        .await
+        .expect("a probe error is skipped, not the pass's error");
     untouched(&pool, id, owner, exec).await;
     assert_eq!(approval_state(&pool, approval).await.0, "pending");
-    assert_eq!(
-        approval_state(&pool, stale).await.0,
-        "pending",
-        "nothing is cancelled on the strength of an error"
-    );
 }
 
 #[tokio::test]
-async fn the_startup_pass_retries_a_failed_probe() {
+async fn the_startup_pass_skips_an_owner_whose_probe_fails_and_the_next_pass_claims_it() {
     let _m = METRICS.lock().await;
     let (pool, _g) = test_pool().await;
     insert_instance(&pool, "chan-retry-probe", "none").await;
@@ -807,17 +804,19 @@ async fn the_startup_pass_retries_a_failed_probe() {
     register_row(&pool, owner).await;
     let id = seed_plain_inbound(&pool, "chan-retry-probe", "c1", user).await;
     abandon(&pool, id, owner, 50).await;
+    let exec = row(&pool, id).await.execution;
     let p = process(&pool);
-    let probe = flaky(2, true);
-    let mut rec = p.recovery(3, 3600).with_claims(ClaimPolicy {
+    let probe = flaky(1, true);
+    let rec = p.recovery(3, 3600).with_claims(ClaimPolicy {
         probe: probe.clone(),
         ..ClaimPolicy::local()
     });
-    rec.retry_base = Duration::from_millis(5);
     recover_startup(&rec, Phase1Gate::new().signal())
         .await
-        .expect("a failed probe is retried, not returned");
-    assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        .expect("a failed probe is skipped, not returned");
+    assert_eq!(probe.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    untouched(&pool, id, owner, exec).await;
+    recover_pass(&rec).await.unwrap();
     assert_taken_over(&p, id).await;
 }
 
@@ -3135,4 +3134,128 @@ async fn the_orphan_sweep_sends_an_end_for_a_locally_fenced_orphan_only() {
         !p.deps.live_turns.is_locally_fenced(&fenced.to_string()),
         "the note is consumed"
     );
+}
+
+// ---------- version-aware claiming (HA-D6) ----------
+
+/// Registers a peer row with `binary` (schema 110), ready or not, started `age_secs` ago.
+async fn versioned_peer(pool: &PgPool, binary: &str, ready: bool, age_secs: i64) -> Uuid {
+    let id = Uuid::new_v4();
+    register_row(pool, id).await;
+    sqlx::query(
+        "UPDATE coordinator_instance SET binary_version = $2, started_at = now() - make_interval(secs => $3::float8), \
+         ready_since = CASE WHEN $4 THEN now() ELSE NULL END WHERE id = $1",
+    )
+    .bind(id)
+    .bind(binary)
+    .bind(age_secs as f64)
+    .bind(ready)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A recovery of the process `p` whose version is `0.1.0` (schema 110) with the gate on.
+fn gated(p: &Proc) -> Recovery {
+    p.recovery(3, 3600).with_claims(ClaimPolicy {
+        gate: Some(Arc::new(VersionGate::new(ReplicaVersion {
+            id: p.id(),
+            schema: 110,
+            binary: "0.1.0".into(),
+        }))),
+        ..ClaimPolicy::local()
+    })
+}
+
+async fn assert_left_alone(pool: &PgPool, id: Uuid, execution: i32) {
+    let r = row(pool, id).await;
+    assert_eq!(
+        (r.state, r.resume_count, r.execution),
+        (TurnState::Running, 0, execution),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_replica_with_a_newer_ready_peer_leaves_dead_owner_running_rows_and_still_recovers_queued_ones(
+) {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let running = seed_plain_inbound(&pool, "chan-gate", "c1", user).await;
+    let queued = seed_queued(&pool, "chan-gate", "c2", user, 0).await;
+    let e_run = row(&pool, running).await.execution;
+    let p = process(&pool);
+    let rec = gated(&p);
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    assert_left_alone(&pool, running, e_run).await;
+    recover_pass(&rec).await.unwrap();
+    assert_left_alone(&pool, running, e_run).await;
+    assert_eq!(row(&pool, queued).await.owner_instance, p.id());
+    until_ended(&pool, queued).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_claims_a_running_row_lapsed_over_60_seconds_anyway() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate2", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let held = seed_plain_inbound(&pool, "chan-gate2", "c1", user).await;
+    let lapsed = seed_plain_inbound(&pool, "chan-gate2", "c2", user).await;
+    let owner = row(&pool, lapsed).await.owner_instance;
+    abandon(&pool, lapsed, owner, -90).await;
+    let e_held = row(&pool, held).await.execution;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_left_alone(&pool, held, e_held).await;
+    assert_taken_over(&p, lapsed).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_claims_when_the_newer_peer_is_not_ready_and_old() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate3", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", false, 3600).await;
+    let id = seed_plain_inbound(&pool, "chan-gate3", "c1", user).await;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+#[tokio::test]
+async fn an_older_replica_holds_for_a_newer_peer_still_starting() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate4", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", false, 5).await;
+    let id = seed_plain_inbound(&pool, "chan-gate4", "c1", user).await;
+    let e = row(&pool, id).await.execution;
+    let p = process(&pool);
+    recover_pass(&gated(&p)).await.unwrap();
+    assert_left_alone(&pool, id, e).await;
+}
+
+#[tokio::test]
+async fn a_single_mode_recovery_has_no_gate() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-gate5", "none").await;
+    let user = insert_active_user(&pool).await;
+    versioned_peer(&pool, "0.1.1", true, 3600).await;
+    let id = seed_plain_inbound(&pool, "chan-gate5", "c1", user).await;
+    let p = process(&pool);
+    assert!(ClaimPolicy::local().gate.is_none());
+    assert!(ClaimPolicy::probing("postgres://unused").gate.is_none());
+    recover_pass(&p.recovery(3, 3600)).await.unwrap();
+    assert_taken_over(&p, id).await;
 }
