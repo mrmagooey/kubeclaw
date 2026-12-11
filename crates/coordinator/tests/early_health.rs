@@ -55,7 +55,7 @@ async fn opened(cfg: &CoordinatorConfig, shutdown: Shutdown) -> anyhow::Result<D
         .await
         .expect("open_database finished")?
     {
-        Opened::Ready(db) => Ok(db),
+        Opened::Ready(db) => Ok(*db),
         Opened::Shutdown => panic!("unexpected shutdown"),
     }
 }

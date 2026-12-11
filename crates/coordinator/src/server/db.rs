@@ -32,7 +32,7 @@ pub struct Database {
 
 /// What stage 2 ended in.
 pub enum Opened {
-    Ready(Database),
+    Ready(Box<Database>),
     /// The shutdown signal arrived while waiting for the singleton lock: nothing was started, the caller exits 0.
     Shutdown,
 }
@@ -208,9 +208,9 @@ async fn open_with(
     } else {
         None
     };
-    Ok(Opened::Ready(
+    Ok(Opened::Ready(Box::new(
         database_stage(config, locks, readiness, early_health).await?,
-    ))
+    )))
 }
 
 impl Database {
