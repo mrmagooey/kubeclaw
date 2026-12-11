@@ -199,6 +199,18 @@ pub trait OutboundSink: Send + Sync {
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let _ = (turn_id, frame);
     }
+    /// HA R2 (W32): asks the sink to write the turn's fenced row `end` and the stored End in ONE transaction when it finishes the turn.
+    /// `true` only for an `acks` instance that stores its Ends (the sink then also ends the row); the default `false` leaves the row end to
+    /// the caller.
+    fn stage_end(&self, turn_id: &str, fence: kubeclaw_store::fence::Fence, reason: kubeclaw_store::turn::EndReason) -> bool {
+        let _ = (turn_id, fence, reason);
+        false
+    }
+    /// Whether the sink refused the turn's End as fenced (a stale staged fence, or owner admission); read once.
+    fn take_end_fenced(&self, turn_id: &str) -> bool {
+        let _ = turn_id;
+        false
+    }
     /// Whether `instance_id`'s adapter declared `acks` (its Ends are stored, not only buffered). Default `false`: a sink that does not
     /// model sessions stores nothing.
     fn instance_acks(&self, instance_id: &str) -> bool {
@@ -4287,6 +4299,8 @@ async fn persist_user_row(
     let (content, shas) = user_row_content(text, owned_blobs, names);
     // T12: the turn row's inbound payload is nulled in the same transaction as this insert (`append_user_row` already runs one, so
     // no behaviour changes); a turn id with no row (a scheduled turn, a test) changes nothing.
+    // `turn_link` is `None` only for kinds that persist no user row (a task result, a group result): Inbound and Scheduled always carry
+    // their fence here.
     let appended = kubeclaw_store::conversation::append_user_row_for_turn(
         &deps.pool,
         kubeclaw_store::conversation::NewUserRow {
@@ -4851,7 +4865,8 @@ async fn run_turn_inner(
         _ => user_message.clone(),
     };
     let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
-    let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at, &tap, resume.as_ref());
+    // Boxed: the body's future would otherwise sit in the frames of `race_body` and its `select!` (debug frames overflow a 2 MB test stack).
+    let body = Box::pin(run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at, &tap, resume.as_ref()));
     let raced = race_body(body, cancel, deadline_at, &mut _live).await;
     let step = match raced {
         Ok(step) => step,
@@ -4951,6 +4966,13 @@ async fn conclude_turn(deps: &TurnDeps, ctx: &TurnContext, step: Step, post_text
     }
     let ending_error_kind = EndingError::of(&ending);
     let (outcome, drain_left) = send_ending(deps, ctx, ending, trail).await;
+    // A staged end the sink refused as fenced: the End was not stored or sent, and the row belongs to its new owner.
+    if deps.outbound.take_end_fenced(&ctx.turn_id.0) {
+        timer.set_outcome(metrics::TurnOutcome::Fenced);
+        row_guard.leave_running();
+        live.finishing();
+        return Err(anyhow::Error::new(kubeclaw_store::fence::Fenced));
+    }
     // The row already ended before the End went out (`end_row_before_end`), except while the process drains: then the End goes first and
     // the row ends after it, never changing what was sent (a database error is only logged; a fenced write is moot, the End is out).
     // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process,
@@ -5028,8 +5050,17 @@ async fn end_row_before_end(
     if matches!(ending, Ending::Interrupted(_)) {
         Box::pin(close_interrupted_history(deps, ctx, trail)).await?;
     }
+    // Sampled once, here: a shutdown that starts after this point only means the End goes out under the non-drain order (row already
+    // ended), which is the safe order; the drain tail below re-reads the flag for its own decision. The race is benign.
     if deps.turn_control.is_shut_down() {
         return Ok(());
+    }
+    // An `acks` instance stores its End: the sink then writes this fenced `end` and the stored End in ONE transaction (all or nothing,
+    // so a crash between the two cannot lose the End), and the guard's own `end` after the send is a no-op on the ended row.
+    if let Some(fence) = row_guard.fence() {
+        if deps.outbound.stage_end(&ctx.turn_id.0, fence, reason) {
+            return Ok(());
+        }
     }
     row_guard.end(reason).await
 }

@@ -1128,7 +1128,14 @@ pub fn combine_reply_for(records: &[HookRecord], has_rich: bool) -> (ReplyVerdic
 
 /// Writes the guard audit rows, best effort: a failed insert is logged (ids and reason only, never text) and never alters the
 /// verdict (spec 8).
-pub(super) async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
+///
+/// HA-D2 (W27): written only under owner admission; a turn that was fenced or whose lease clock is stale writes no audit row.
+#[doc(hidden)]
+pub async fn write_guard_audits(deps: &TurnDeps, ctx: &TurnContext, audits: &[GuardAudit]) {
+    if super::durable::admit(deps, ctx).is_err() {
+        tracing::info!(turn_id = %ctx.turn_id.0, audits = audits.len(), "guard audit rows not written: the turn is fenced");
+        return;
+    }
     let (audit_id, audit_via) = turn_audit_keys(ctx);
     write_guard_audits_in_run(&deps.pool, ctx.principal, &audit_id, &audit_via, ctx.agent_run(), audits).await;
 }

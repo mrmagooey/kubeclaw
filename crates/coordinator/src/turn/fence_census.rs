@@ -20,6 +20,8 @@ const DENIED: &[(Option<&str>, &str)] = &[
     (None, "append_message_from"),
     (None, "create_task"),
     (Some("usage"), "record"),
+    // The fence-less test form of the approval row task: production spawns `spawn_row_task_for_turn`.
+    (None, "spawn_row_task"),
 ];
 
 /// Guarded store writers: a call must name a `fence` identifier in its arguments.
@@ -34,6 +36,7 @@ const GUARDED: &[(Option<&str>, &str)] = &[
     (None, "insert_in"),
     (None, "resolve_with_audit_by"),
     (None, "append_message_fenced"),
+    (None, "cancel_pending_for_turn_fenced"),
 ];
 
 /// Guarded calls that legitimately pass no fence: `(file, name)`, class X sites of the writer table.

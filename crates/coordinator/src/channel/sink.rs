@@ -70,6 +70,17 @@ pub struct RegistryOutboundSink {
     pool: std::sync::OnceLock<PgPool>,
     /// HA-D11 rule 0b (W32): the live-turn set whose owner admission gates the stored End. Unset (tests, or before wiring) = no gate.
     live: std::sync::OnceLock<Arc<crate::turn::live::LiveTurns>>,
+    /// Row ends staged by `stage_end` for `acks` instances: `finish` writes the fenced `end` and the stored End in ONE transaction.
+    staged_ends: Mutex<HashMap<String, (kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>>,
+    /// Turns whose staged end or admission was refused as fenced (read once by `take_end_fenced`).
+    fenced_ends: Mutex<HashSet<String>>,
+}
+
+/// Why `store_end` stored nothing.
+enum StoreEndError {
+    /// The staged fence is stale: another owner or execution holds the row.
+    Fenced,
+    Other(anyhow::Error),
 }
 
 /// What `take_end_parts` releases about a turn at its terminal message.
@@ -85,6 +96,8 @@ impl RegistryOutboundSink {
         RegistryOutboundSink {
             pool: std::sync::OnceLock::new(),
             live: std::sync::OnceLock::new(),
+            staged_ends: Mutex::new(HashMap::new()),
+            fenced_ends: Mutex::new(HashSet::new()),
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
@@ -109,6 +122,38 @@ impl RegistryOutboundSink {
     fn admits_end(&self, turn_id: &str) -> bool {
         let Some(live) = self.live.get() else { return true };
         live.admit(turn_id, Some(live.announced_epoch(turn_id))) != crate::turn::live::Admission::Fenced
+    }
+
+    /// Writes the stored End. With a staged row end (`stage_end`) the fenced `end` and the `enqueue` are ONE transaction: both commit or
+    /// neither does (a crash leaves the row `running` for recovery, which resends nothing it could lose), and a stale fence stores no End.
+    async fn store_end(
+        &self,
+        pool: &PgPool,
+        instance_id: &str,
+        turn_id: &str,
+        conversation_ref: &str,
+        frame: &[u8],
+        staged: Option<(kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>,
+    ) -> Result<EnqueueOutcome, StoreEndError> {
+        let Some((fence, reason)) = staged else {
+            return kubeclaw_store::channel_outbound::enqueue(pool, instance_id, turn_id, conversation_ref, frame)
+                .await
+                .map_err(StoreEndError::Other);
+        };
+        let mut tx = pool.begin().await.map_err(|e| StoreEndError::Other(e.into()))?;
+        match kubeclaw_store::turn::end(&mut *tx, &fence, reason).await {
+            Ok(_) => {}
+            Err(kubeclaw_store::fence::FenceError::Fenced) => return Err(StoreEndError::Fenced),
+            Err(kubeclaw_store::fence::FenceError::Db(e)) => return Err(StoreEndError::Other(e.into())),
+        }
+        let outcome = kubeclaw_store::channel_outbound::enqueue(&mut *tx, instance_id, turn_id, conversation_ref, frame)
+            .await
+            .map_err(StoreEndError::Other)?;
+        if outcome == EnqueueOutcome::Stored {
+            tx.commit().await.map_err(|e| StoreEndError::Other(e.into()))?;
+        }
+        // Not stored (no conversation): the transaction rolls back on drop and the row ends through the turn's own fallback.
+        Ok(outcome)
     }
 
     /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
@@ -168,6 +213,8 @@ impl RegistryOutboundSink {
         self.turn_conversations.lock().unwrap().remove(turn_id);
         self.consumed.lock().unwrap().remove(turn_id);
         self.turn_sessions.lock().unwrap().remove(turn_id);
+        self.staged_ends.lock().unwrap().remove(turn_id);
+        self.fenced_ends.lock().unwrap().remove(turn_id);
     }
 
     fn target_of(&self, turn_id: &str) -> Option<SessionId> {
@@ -238,6 +285,19 @@ impl RegistryOutboundSink {
 
 #[async_trait::async_trait]
 impl OutboundSink for RegistryOutboundSink {
+    fn stage_end(&self, turn_id: &str, fence: kubeclaw_store::fence::Fence, reason: kubeclaw_store::turn::EndReason) -> bool {
+        let Some(instance) = self.instance_for(turn_id) else { return false };
+        if self.pool.get().is_none() || !self.registry.instance_acks(&instance) {
+            return false;
+        }
+        self.staged_ends.lock().unwrap().insert(turn_id.to_string(), (fence, reason));
+        true
+    }
+
+    fn take_end_fenced(&self, turn_id: &str) -> bool {
+        self.fenced_ends.lock().unwrap().remove(turn_id)
+    }
+
     /// Must be called before the turn this `turn_id` belongs to starts
     /// producing any outbound message -- see `channel::mod`'s
     /// `handle_inbound` and `schedule::fire_one`, its two callers.
@@ -582,6 +642,8 @@ impl RegistryOutboundSink {
         error: Option<WireError>,
         rich: OutboundRich,
     ) -> RouteOutcome {
+        // Taken before the parts: releasing the turn's binding (`forget_turn`) drops everything staged for it.
+        let staged = self.staged_ends.lock().unwrap().remove(turn_id);
         let Some(parts) = self.take_end_parts(turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
@@ -590,6 +652,7 @@ impl RegistryOutboundSink {
         // never land ahead of the new owner's) and a live one alike.
         if !self.admits_end(turn_id) {
             tracing::warn!(instance_id, turn_id, "a fenced turn's End was not sent: this process no longer owns the turn");
+            self.fenced_ends.lock().unwrap().insert(turn_id.to_string());
             return RouteOutcome::Dropped;
         }
         let pinned_features = || {
@@ -607,15 +670,16 @@ impl RegistryOutboundSink {
             return self.registry.route_end_to(instance_id, end, parts.target);
         };
         let frame = end.encode_to_vec();
-        match kubeclaw_store::channel_outbound::enqueue(
-            pool,
-            instance_id,
-            turn_id,
-            &parts.conversation_ref,
-            &frame,
-        )
-        .await
-        {
+        let stored = match self.store_end(pool, instance_id, turn_id, &parts.conversation_ref, &frame, staged).await {
+            Ok(outcome) => Ok(outcome),
+            Err(StoreEndError::Fenced) => {
+                tracing::warn!(instance_id, turn_id, "a fenced turn's End was not stored: another process holds the turn row");
+                self.fenced_ends.lock().unwrap().insert(turn_id.to_string());
+                return RouteOutcome::Dropped;
+            }
+            Err(StoreEndError::Other(e)) => Err(e),
+        };
+        match stored {
             Ok(EnqueueOutcome::Stored) => {
                 // Accepted race: the row is inserted with `next_resend_at = now()`, and `mark_sent_by_turn` below runs
                 // only after the live send. A resend tick landing in that window resends the End just sent, so an

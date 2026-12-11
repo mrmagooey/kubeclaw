@@ -806,3 +806,210 @@ async fn the_live_end_is_sent_after_the_row_ended() {
         "the End arrived before the row ended"
     );
 }
+
+// ---------- the atomic row end and stored End of an `acks` instance ----------
+
+/// The real sink over an `acks` instance, with the turn's row inserted and bound; returns the sink, the fence of the row and the turn id.
+async fn acks_sink(
+    w: &World,
+) -> (
+    Arc<kubeclaw_coordinator::RegistryOutboundSink>,
+    Fence,
+    String,
+) {
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let sink = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+        registry.clone(),
+    ));
+    sink.set_pool(w.pool.clone());
+    sink.set_live_turns(w.deps.live_turns.clone());
+    registry.ensure_instance(CHAN);
+    registry.set_instance_acks(CHAN, true);
+    insert_row(w, 0).await;
+    let id = w.ctx.turn_id.0.clone();
+    sink.bind_turn(&id, CHAN);
+    sink.send_start(&id, "c1").await.unwrap();
+    (sink, Fence::fresh(turn_id(w), w.owner), id)
+}
+
+async fn stored(w: &World) -> bool {
+    kubeclaw_store::channel_outbound::exists_for_turn(&w.pool, CHAN, &w.ctx.turn_id.0)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_acks_end_and_the_ended_row_commit_together_or_neither_does() {
+    let _s = SERIAL.lock().await;
+    // Both commit.
+    let w = world().await;
+    let (sink, fence, id) = acks_sink(&w).await;
+    assert!(sink.stage_end(&id, fence, EndReason::Completed));
+    sink.send_end(&id, "hi", None, OutboundRich::default())
+        .await
+        .unwrap();
+    assert!(stored(&w).await, "the End was stored");
+    assert_eq!(
+        row_of(&w.pool, turn_id(&w)).await.state,
+        TurnState::Ended,
+        "the row ended in the same transaction"
+    );
+    // Neither: the enqueue fails, so the row end rolls back and the row stays `running` for recovery.
+    let w = world().await;
+    let (sink, fence, id) = acks_sink(&w).await;
+    sqlx::query("CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER boom BEFORE INSERT ON channel_outbound FOR EACH ROW EXECUTE FUNCTION boom()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(sink.stage_end(&id, fence, EndReason::Completed));
+    sink.send_end(&id, "hi", None, OutboundRich::default())
+        .await
+        .unwrap();
+    assert!(!stored(&w).await, "no End was stored");
+    assert_eq!(
+        row_of(&w.pool, turn_id(&w)).await.state,
+        TurnState::Running,
+        "the row end rolled back with the failed enqueue"
+    );
+}
+
+/// Takes the row over (SQL) the moment the turn stages its end: after the body, before the end write.
+struct TakeoverOnStage {
+    inner: Arc<kubeclaw_coordinator::RegistryOutboundSink>,
+    pool: PgPool,
+    taker: Uuid,
+}
+
+#[async_trait::async_trait]
+impl OutboundSink for TakeoverOnStage {
+    fn bind_turn(&self, t: &str, i: &str) {
+        self.inner.bind_turn(t, i)
+    }
+    async fn send_start(&self, t: &str, c: &str) -> anyhow::Result<()> {
+        self.inner.send_start(t, c).await
+    }
+    async fn send_chunk(&self, t: &str, d: &str) -> anyhow::Result<()> {
+        self.inner.send_chunk(t, d).await
+    }
+    async fn send_end(
+        &self,
+        t: &str,
+        text: &str,
+        e: Option<String>,
+        r: OutboundRich,
+    ) -> anyhow::Result<RouteOutcome> {
+        self.inner.send_end(t, text, e, r).await
+    }
+    async fn send_end_coded(&self, t: &str, c: &str, m: &str) -> anyhow::Result<RouteOutcome> {
+        self.inner.send_end_coded(t, c, m).await
+    }
+    fn instance_acks(&self, i: &str) -> bool {
+        self.inner.instance_acks(i)
+    }
+    fn stage_end(&self, t: &str, fence: Fence, reason: EndReason) -> bool {
+        let (pool, taker) = (self.pool.clone(), self.taker);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                turn_store::take_over(&pool, fence.turn, taker, LEASE)
+                    .await
+                    .unwrap();
+            })
+        });
+        self.inner.stage_end(t, fence, reason)
+    }
+    fn take_end_fenced(&self, t: &str) -> bool {
+        self.inner.take_end_fenced(t)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_between_the_body_and_the_end_stores_no_outbox_row_and_sends_no_end() {
+    let _s = SERIAL.lock().await;
+    let mut w = world().await;
+    let registry = Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
+    let real = Arc::new(kubeclaw_coordinator::RegistryOutboundSink::new(
+        registry.clone(),
+    ));
+    real.set_pool(w.pool.clone());
+    real.set_live_turns(w.deps.live_turns.clone());
+    registry.ensure_instance(CHAN);
+    registry.set_instance_acks(CHAN, true);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    registry.attach(CHAN.to_string(), Default::default(), tx, "h".to_string());
+    let taker = Uuid::new_v4();
+    let sink = Arc::new(TakeoverOnStage {
+        inner: real.clone(),
+        pool: w.pool.clone(),
+        taker,
+    });
+    let llm = gated_llm(&mut w);
+    let mut deps = rich_deps(
+        w.pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(vec![], Default::default())),
+        sink,
+    );
+    deps.live_turns = w.deps.live_turns.clone();
+    w.owner = deps.background.instance_id();
+    w.deps = Arc::new(deps);
+    insert_row(&w, 0).await;
+    real.bind_turn(&w.ctx.turn_id.0, CHAN);
+    let turn = spawn_turn(&w, ctx_again(&w).await);
+    w.started.recv().await.unwrap();
+    w.release.add_permits(1);
+    let e = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends")
+        .unwrap()
+        .expect_err("fenced");
+    assert!(is_fenced(&e), "{e:?}");
+    assert!(!stored(&w).await, "no outbox row");
+    while let Ok(m) = rx.try_recv() {
+        assert!(
+            !matches!(
+                m.unwrap().payload,
+                Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(_))
+            ),
+            "an End reached the adapter"
+        );
+    }
+    let row = row_of(&w.pool, turn_id(&w)).await;
+    assert_eq!((row.owner_instance, row.state), (taker, TurnState::Running));
+}
+
+#[tokio::test]
+async fn guard_audit_rows_are_written_only_under_owner_admission() {
+    use kubeclaw_coordinator::turn::hooks::{write_guard_audits, GuardAudit, GuardReason};
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    let audits = [GuardAudit {
+        capability: "echo".into(),
+        reason: GuardReason::TurnDenied,
+    }];
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    let base = count().await;
+    let mut guard = w
+        .deps
+        .live_turns
+        .register(&w.ctx.turn_id.0, w.ctx.principal, 0, 1)
+        .unwrap();
+    write_guard_audits(&w.deps, &w.ctx, &audits).await;
+    assert_eq!(
+        count().await,
+        base + 1,
+        "an admitted turn writes its audit row"
+    );
+    assert!(w.deps.live_turns.fence_turn(&w.ctx.turn_id.0));
+    write_guard_audits(&w.deps, &w.ctx, &audits).await;
+    assert_eq!(count().await, base + 1, "a fenced turn writes none");
+    let _ = &mut guard;
+}

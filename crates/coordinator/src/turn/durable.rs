@@ -301,6 +301,11 @@ impl TurnRowGuard {
         }
     }
 
+    /// The fence the guard would end the row with (`None` once disarmed or ended).
+    pub fn fence(&self) -> Option<Fence> {
+        self.fence
+    }
+
     /// Disarms the guard without writing: the row stays `running` (the shutdown flag's gate for a failing turn, spec 11 item 2).
     pub fn leave_running(&mut self) {
         self.fence = None;
