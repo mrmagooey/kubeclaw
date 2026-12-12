@@ -327,7 +327,10 @@ impl CapabilityHealth {
         let disabled = self.inner.is_none();
         let inner = self.inner.as_mut().and_then(Arc::get_mut);
         // A cloned handle would drop the writer silently; the caller stamps before cloning.
-        debug_assert!(inner.is_some() || disabled, "with_writer called on a shared or disabled handle");
+        debug_assert!(
+            inner.is_some() || disabled,
+            "with_writer called on a shared or disabled handle"
+        );
         if let Some(inner) = inner {
             inner.writer = Some(writer);
         }
