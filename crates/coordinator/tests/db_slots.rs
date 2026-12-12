@@ -502,3 +502,36 @@ async fn build_components_creates_the_bus_before_the_turn_control() {
         r.stop(&pool).await;
     }
 }
+
+#[tokio::test]
+async fn a_cancel_while_waiting_for_the_local_slot_denies_cancelled_even_when_the_database_write_would_fail(
+) {
+    let _s = SERIAL.lock().await;
+    let w = world(HOUR).await;
+    let (a, b) = running_and_queued(&w, "room").await;
+    let held = match w.control.enter(key_of(&a), admission(&w, &a)) {
+        kubeclaw_coordinator::turn::control::Entered::Running(g) => g,
+        other => panic!("{other:?}"),
+    };
+    let waiter = spawn_wait(&w, &b);
+    until("the first pass ran", || async { w.slots.passes() == 1 }).await;
+    end_row(&w.pool, a.id).await;
+    until("B is promoted in the database", || async {
+        state_of(&w.pool, b.id).await == TurnState::Running
+    })
+    .await;
+    // Every database write fails from here on; the in-memory cancel of the waiting turn still reaches the caller.
+    w.pool.close().await;
+    let by = Canceller::Principal(PrincipalId(w.user));
+    let report = w.control.cancel_for_owner(
+        &key_of(&b),
+        &Owner::new(PrincipalId(w.user), "native"),
+        by.clone(),
+    );
+    assert_eq!(report.queued, 1);
+    match finished(waiter).await {
+        Err(Denied::Cancelled(c)) => assert_eq!(c, by),
+        other => panic!("the user must get the cancelled outcome, not a silent drop: {other:?}"),
+    }
+    drop(held);
+}

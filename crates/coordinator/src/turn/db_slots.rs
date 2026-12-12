@@ -161,8 +161,12 @@ impl DbSlots {
         f: &Fence,
         adm: &Admission,
     ) -> Option<Grant> {
+        // Once the shutdown flag is seen no row is promoted: it stays queued for the next process's recovery.
+        if control.is_shut_down() {
+            return Some(Err(Denied::Shutdown));
+        }
         match promote(&self.pool, f, LEASE).await {
-            Ok(Promote::Promoted) => Some(self.take_slot(control, key, f, adm).await),
+            Ok(Promote::Promoted) => Some(self.take_slot(control, key, adm).await),
             Ok(Promote::NotYet) => None,
             Ok(Promote::Cancelled { by }) => {
                 let canceller = canceller_of(by, adm.owner.principal(), &key.channel_instance);
@@ -176,13 +180,15 @@ impl DbSlots {
         }
     }
 
+    /// A waiter dropped between `Promoted` and this entry (its task aborted or panicked) leaves a `running` row with no in-memory
+    /// turn: the row's lease lapses and recovery settles it.
+    ///
     /// The row is `running` under this fence: take the in-memory slot (waiting for a local turn that has not released it yet) and
     /// check the cancel flag once the turn is registered.
     async fn take_slot(
         self: &Arc<Self>,
         control: &Arc<TurnControl>,
         key: &SlotKey,
-        f: &Fence,
         adm: &Admission,
     ) -> Grant {
         let admission = Admission {
@@ -194,12 +200,9 @@ impl DbSlots {
             Entered::Running(guard) => guard,
             Entered::Queued(waiter) => match waiter.wait().await {
                 Ok(guard) => guard,
-                Err(Denied::Cancelled(by)) => {
-                    return self
-                        .end_cancelled(f, by)
-                        .await
-                        .unwrap_or(Err(Denied::Fenced))
-                }
+                // The caller's cancelled arm ends the row under its fence, audits it and sends the coded End: a failed write
+                // here must not become a silent drop, so nothing is written in this arm.
+                Err(Denied::Cancelled(by)) => return Err(Denied::Cancelled(by)),
                 Err(other) => return Err(other),
             },
             Entered::Shutdown => return Err(Denied::Shutdown),
