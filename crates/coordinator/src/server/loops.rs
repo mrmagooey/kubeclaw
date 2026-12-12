@@ -23,6 +23,12 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
     crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).spawn(shutdown.clone());
 }
 
+/// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups
+/// (each polls), so it never ends the process.
+fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
+    wiring.signal_bus.spawn(wiring.config.database_url.clone(), shutdown.clone());
+}
+
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
 /// the pruners and the service, lifecycle and task-event workers. Returns the background-job registry that
 /// `serve` shuts down last, and the `turn_lease` loop's handle (it ends on the shutdown signal; a caller that must release this
@@ -68,6 +74,7 @@ pub fn spawn_background_loops(
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
+    spawn_signal_bus(wiring, shutdown);
     crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();

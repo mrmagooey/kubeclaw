@@ -241,6 +241,8 @@ pub struct CoordinatorConfig {
     pub mode: CoordinatorMode,
     /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
     pub leader_poll: std::time::Duration,
+    /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook; default 2000, `500..=10000`): the poll period of the signal bus consumers that poll at 2 s.
+    pub signal_poll: std::time::Duration,
     /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with the active-mode gate; `100..=60000`): how often the
     /// `turn_recovery` loop ticks. Default 30000 in single mode and 5000 in active mode (HA R3); a tick shorter than 30 s runs a
     /// claim-only pass, the full pass (claim plus orphan sweep) staying at 30 s.
@@ -409,6 +411,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("singleton_lock", &self.singleton_lock)
             .field("mode", &self.mode)
             .field("leader_poll", &self.leader_poll)
+            .field("signal_poll", &self.signal_poll)
             .field("recovery_tick", &self.recovery_tick)
             .field("binary_version", &self.binary_version)
             .field("retention_tick_secs", &self.retention_tick_secs)
@@ -839,7 +842,7 @@ impl CoordinatorConfig {
             turn_max_resumes,
             turn_resume_max_age_secs,
             singleton_lock: true,
-            mode, leader_poll, recovery_tick, binary_version,
+            mode, leader_poll, recovery_tick, binary_version, signal_poll: parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1147,6 +1150,11 @@ pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::
         )),
         _ => Err(anyhow::anyhow!("KUBECLAW_COORDINATOR_MODE must be `single` or `active`, got {raw:?}")),
     }
+}
+
+/// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook): default 2000, `500..=10000`.
+pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
 }
 
 /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS`: default 2000, `500..=10000`.
@@ -1661,6 +1669,7 @@ mod tests {
         "KUBECLAW_COORDINATOR_MODE",
         "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
         "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
+        "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
         "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
         "KUBECLAW_UNSTABLE_BINARY_VERSION",
         "KUBECLAW_TURN_MAX_SECONDS",
@@ -1789,6 +1798,18 @@ mod tests {
     #[test]
     fn the_gate_alone_changes_nothing() {
         assert_eq!(parse_mode(None, true).unwrap(), CoordinatorMode::Single);
+    }
+
+    #[test]
+    fn parse_signal_poll_bounds_and_names_the_variable() {
+        use std::time::Duration;
+        assert_eq!(parse_signal_poll(None).unwrap(), Duration::from_millis(2000));
+        assert_eq!(parse_signal_poll(Some(&os("500"))).unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_signal_poll(Some(&os("10000"))).unwrap(), Duration::from_millis(10000));
+        for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
+            let e = parse_signal_poll(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS"), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -2158,6 +2179,7 @@ mod tests {
             singleton_lock: true,
             mode: CoordinatorMode::Single,
             leader_poll: std::time::Duration::from_millis(2000),
+            signal_poll: std::time::Duration::from_millis(2000),
             recovery_tick: crate::turn::recovery::FULL_PASS_EVERY,
             binary_version: None,
             retention_tick_secs: None,

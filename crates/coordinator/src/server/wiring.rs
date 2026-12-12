@@ -85,6 +85,8 @@ pub struct Wiring {
     /// The ONLY strong reference to the agent launcher: the gateway holds a `Weak` (G6), so the launcher lives exactly as long as
     /// this `Wiring` (which `serve` keeps until it returns). Dropping it makes gateway agent runs answer `agent_runs_unavailable`.
     pub agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    /// The signal bus (HA R6): no connection until `spawn_background_loops` starts it, so a test `Wiring` runs on polls alone.
+    pub signal_bus: Arc<crate::signal_bus::SignalBus>,
 }
 
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
@@ -813,7 +815,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         capabilities,
         live_turns,
         large_reads,
-        agent_launcher,
+        agent_launcher, signal_bus: crate::signal_bus::SignalBus::new(),
     })
 }
 

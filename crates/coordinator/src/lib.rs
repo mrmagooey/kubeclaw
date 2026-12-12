@@ -41,6 +41,7 @@ pub mod admin_prune;
 pub mod registry_sync;
 pub mod schedule;
 pub mod secrets;
+pub mod signal_bus;
 pub mod server;
 pub mod singleton;
 pub mod singletons;
