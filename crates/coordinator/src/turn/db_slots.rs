@@ -1,0 +1,253 @@
+//! The database half of the conversation slot (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9; R7). In active mode a queued turn
+//! waits in its `turn` row, not in [`TurnControl`]'s in-memory queue: [`DbSlots::wait`] promotes it by compare-and-set when it becomes
+//! the head of its key and no row of the key runs, then enters the in-memory slot through [`TurnControl::enter_granted`]. A wait is a
+//! pass of reads and writes against the row followed by a sleep that a `kc_queue` signal of its key, a `kc_cancel` signal of its turn
+//! or its own poll ends, so a lost notify or a dead dispatcher costs latency only.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_store::fence::{Fence, FenceError};
+use kubeclaw_store::turn::{self as store, EndReason, TurnState};
+use kubeclaw_store::turn_slot::{key_hash, promote, Promote};
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::control::{Admission, Canceller, Denied, Entered, Grant, SlotKey, TurnControl};
+use super::durable::{turn_uuid, LEASE};
+use crate::signal_bus::{CancelTopic, QueueTopic, SignalBus, Subscription};
+use crate::signal_keyed::KeyedWaiters;
+
+type Subs = (Subscription<QueueTopic>, Subscription<CancelTopic>);
+
+/// Waits for queued rows of this replica to become promotable.
+pub struct DbSlots {
+    pool: PgPool,
+    poll: Duration,
+    queue: Arc<KeyedWaiters<String>>,
+    cancel: Arc<KeyedWaiters<Uuid>>,
+    waiting: AtomicUsize,
+    passes: AtomicUsize,
+    /// Taken by [`start`](Self::start).
+    subs: Mutex<Option<Subs>>,
+    dispatchers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// Counts one waiter in [`DbSlots::waiting`] for as long as it lives.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Waiting(n)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl DbSlots {
+    /// A waiter set subscribed to `bus` (so no signal after this call is missed) whose dispatchers are not running yet: the process
+    /// shutdown handle exists only once it serves ([`start`](Self::start)). Until then every waiter runs on its poll.
+    pub fn unstarted(pool: PgPool, bus: &Arc<SignalBus>, poll: Duration) -> Arc<DbSlots> {
+        Arc::new(DbSlots {
+            pool,
+            poll,
+            queue: KeyedWaiters::new(),
+            cancel: KeyedWaiters::new(),
+            waiting: AtomicUsize::new(0),
+            passes: AtomicUsize::new(0),
+            subs: Mutex::new(Some((bus.subscribe(), bus.subscribe()))),
+            dispatchers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// [`unstarted`](Self::unstarted) and [`start`](Self::start).
+    pub fn new(
+        pool: PgPool,
+        bus: &Arc<SignalBus>,
+        poll: Duration,
+        shutdown: Shutdown,
+    ) -> Arc<DbSlots> {
+        let slots = Self::unstarted(pool, bus, poll);
+        slots.start(shutdown);
+        slots
+    }
+
+    /// Starts the two dispatchers (one plain task each, no loop name). Idempotent.
+    pub fn start(&self, shutdown: Shutdown) {
+        let Some((queue, cancel)) = self.subs.lock().unwrap_or_else(|e| e.into_inner()).take()
+        else {
+            return;
+        };
+        let tasks = vec![
+            self.queue
+                .spawn_dispatch(queue, |hash| hash.clone(), self.poll, shutdown.clone()),
+            self.cancel
+                .spawn_dispatch(cancel, |id| *id, self.poll, shutdown),
+        ];
+        *self.dispatchers.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
+    }
+
+    /// Aborts the dispatchers (tests: a dead dispatcher costs latency only).
+    #[doc(hidden)]
+    pub fn abort_dispatchers(&self) {
+        for t in self
+            .dispatchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            t.abort();
+        }
+    }
+
+    /// Turns waiting for their key's slot in the database (the queued gauge adds them).
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Read-and-promote passes finished so far (tests: "the first pass ran" without a sleep).
+    #[doc(hidden)]
+    pub fn passes(&self) -> usize {
+        self.passes.load(Ordering::SeqCst)
+    }
+
+    /// Wakes every waiter (process shutdown: each sees the flag on its next pass).
+    pub fn wake_all(&self) {
+        self.queue.wake_all();
+        self.cancel.wake_all();
+    }
+
+    /// Waits until the queued row of `f` is promoted and enters the in-memory slot, or says why it will not run. Subscribe-then-read:
+    /// both handles are registered before the first pass, so a change between registering and the first read is served by that read.
+    /// The pool is used per pass and never held across a wait.
+    pub async fn wait(
+        self: &Arc<Self>,
+        control: &Arc<TurnControl>,
+        key: SlotKey,
+        f: Fence,
+        adm: Admission,
+    ) -> Grant {
+        let _counted = Waiting::new(&self.waiting);
+        let mut queue = self
+            .queue
+            .register(key_hash(&key.channel_instance, &key.conversation_ref));
+        let mut cancel = self.cancel.register(f.turn);
+        loop {
+            if control.is_shut_down() {
+                return Err(Denied::Shutdown);
+            }
+            let done = self.pass(control, &key, &f, &adm).await;
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            if let Some(done) = done {
+                return done;
+            }
+            tokio::select! { _ = queue.wait(self.poll) => {}, _ = cancel.wait(self.poll) => {} }
+        }
+    }
+
+    /// One read-and-promote pass: `Some` when the wait is over.
+    async fn pass(
+        self: &Arc<Self>,
+        control: &Arc<TurnControl>,
+        key: &SlotKey,
+        f: &Fence,
+        adm: &Admission,
+    ) -> Option<Grant> {
+        match promote(&self.pool, f, LEASE).await {
+            Ok(Promote::Promoted) => Some(self.take_slot(control, key, f, adm).await),
+            Ok(Promote::NotYet) => None,
+            Ok(Promote::Cancelled { by }) => {
+                let canceller = canceller_of(by, adm.owner.principal(), &key.channel_instance);
+                self.end_cancelled(f, canceller).await
+            }
+            Ok(Promote::Ended | Promote::Fenced) => Some(Err(Denied::Fenced)),
+            Err(e) => {
+                tracing::warn!(error = %e, turn_id = %f.turn, "promoting a queued turn failed; the next pass retries");
+                None
+            }
+        }
+    }
+
+    /// The row is `running` under this fence: take the in-memory slot (waiting for a local turn that has not released it yet) and
+    /// check the cancel flag once the turn is registered.
+    async fn take_slot(
+        self: &Arc<Self>,
+        control: &Arc<TurnControl>,
+        key: &SlotKey,
+        f: &Fence,
+        adm: &Admission,
+    ) -> Grant {
+        let admission = Admission {
+            turn_id: adm.turn_id.clone(),
+            owner: adm.owner.clone(),
+            idempotency_key: adm.idempotency_key.clone(),
+        };
+        let guard = match control.enter_granted(key.clone(), admission) {
+            Entered::Running(guard) => guard,
+            Entered::Queued(waiter) => match waiter.wait().await {
+                Ok(guard) => guard,
+                Err(Denied::Cancelled(by)) => {
+                    return self
+                        .end_cancelled(f, by)
+                        .await
+                        .unwrap_or(Err(Denied::Fenced))
+                }
+                Err(other) => return Err(other),
+            },
+            Entered::Shutdown => return Err(Denied::Shutdown),
+            Entered::Duplicate | Entered::Busy(_) => return Err(Denied::Fenced),
+        };
+        self.gate_flag(control, guard.turn_id()).await;
+        Ok(guard)
+    }
+
+    /// Ends the row `cancelled` under the fence. `Some(Err(Cancelled))` when this call ended it, `Some(Err(Fenced))` when another
+    /// holder has the row (nothing written), `None` when the write failed (the next pass sees the flag again).
+    async fn end_cancelled(&self, f: &Fence, by: Canceller) -> Option<Grant> {
+        match store::end(&self.pool, f, EndReason::Cancelled).await {
+            Ok(_) => Some(Err(Denied::Cancelled(by))),
+            Err(FenceError::Fenced | FenceError::TimedOut(_)) => Some(Err(Denied::Fenced)),
+            Err(FenceError::Db(e)) => {
+                tracing::warn!(error = %e, turn_id = %f.turn, "ending a cancelled queued turn failed; the next pass retries");
+                None
+            }
+        }
+    }
+
+    /// After a turn registered in memory: a cancel flag written between its promotion (or admission) and now has no token to reach,
+    /// so read the flag once and cancel the turn through `control` when it is set. The cancel poll is the backstop.
+    pub async fn gate_flag(&self, control: &Arc<TurnControl>, turn_id: &str) {
+        let Some(id) = turn_uuid(turn_id) else { return };
+        match store::get(&self.pool, id).await {
+            Ok(Some(row)) if row.state != TurnState::Ended && row.cancel_requested_at.is_some() => {
+                let by = canceller_of(
+                    row.cancel_requested_by,
+                    PrincipalId(row.principal_id),
+                    &row.channel_instance_id,
+                );
+                control.cancel_turn(turn_id, by);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, turn_id, "reading the cancel flag of a registered turn failed; the cancel poll is the backstop")
+            }
+        }
+    }
+}
+
+/// Who a cancel flag names: the turn's own principal, another principal (an admin), or nobody (a channel or system cancel).
+fn canceller_of(by: Option<Uuid>, principal: PrincipalId, instance: &str) -> Canceller {
+    match by {
+        Some(id) if id == principal.0 => Canceller::Principal(principal),
+        Some(id) => Canceller::Admin(PrincipalId(id)),
+        None => Canceller::Channel(instance.to_string()),
+    }
+}

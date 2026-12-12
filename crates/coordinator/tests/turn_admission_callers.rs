@@ -18,6 +18,12 @@ const CALLERS: &[(&str, &str, usize, &str)] = &[
         1,
         "Owner cancel poll (HA-D10, R6)",
     ),
+    (
+        "turn/db_slots.rs",
+        "cancel_turn",
+        1,
+        "Post-registration flag gate (HA-D10, R7)",
+    ),
     ("channel/mod.rs", "enter", 1, "Inbound message"),
     (
         "channel/mod.rs",

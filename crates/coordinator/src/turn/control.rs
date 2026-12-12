@@ -134,6 +134,8 @@ pub enum Denied {
     Cancelled(Canceller),
     /// `TurnControl::shutdown` ran (process shutdown) while the message waited.
     Shutdown,
+    /// Another replica took the row over (or it ended elsewhere) while this one waited: nothing is written and nothing is sent.
+    Fenced,
 }
 
 /// What a queued message eventually receives: the slot, or why it will not run.
@@ -162,6 +164,13 @@ pub enum Entered {
     Busy(BusyReason),
     /// `TurnControl::shutdown` ran: nothing new is admitted.
     Shutdown,
+}
+
+/// How [`TurnControl::admit`] treats a caller.
+#[derive(Clone, Copy)]
+enum Mode {
+    Fresh { may_queue: bool, owner_cap: bool },
+    Granted,
 }
 
 struct Running {
@@ -444,6 +453,8 @@ pub struct TurnControl {
     output_rules: Arc<crate::output_rules::OutputRules>,
     /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
     stt: Option<Arc<super::stt::Stt>>,
+    /// The database slot waiter; `Some` in active mode only (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9).
+    db_slots: Option<Arc<super::db_slots::DbSlots>>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -572,6 +583,7 @@ impl TurnControl {
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
+            db_slots: None,
         }
     }
 
@@ -666,6 +678,17 @@ impl TurnControl {
 
     pub fn stt(&self) -> Option<&Arc<super::stt::Stt>> {
         self.stt.as_ref()
+    }
+
+    /// Installs the database slot waiter (active mode).
+    pub fn with_db_slots(mut self, slots: Arc<super::db_slots::DbSlots>) -> Self {
+        self.db_slots = Some(slots);
+        self
+    }
+
+    /// The database slot waiter; `None` in single mode.
+    pub fn db_slots(&self) -> Option<&Arc<super::db_slots::DbSlots>> {
+        self.db_slots.as_ref()
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -830,7 +853,8 @@ impl TurnControl {
             running += usize::from(slot.running.is_some());
             queued += slot.queue.len();
         }
-        TurnCounts { queued, running }
+        let waiting = self.db_slots.as_ref().map_or(0, |d| d.waiting());
+        TurnCounts { queued: queued + waiting, running }
     }
 
     /// The wall-clock turn deadline `run_turn` applies (spec D13).
@@ -879,13 +903,27 @@ impl TurnControl {
         }
     }
 
+    /// A turn the database already granted (`running` row, active mode): no duplicate check, no caps. Its slot may still be held by a
+    /// local turn that just ended, so it queues behind it (FIFO) without a second row. `Running` or `Queued`, or `Shutdown`.
+    pub fn enter_granted(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
+        self.admit_with(key, adm, Mode::Granted)
+    }
+
     fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool, owner_cap: bool) -> Entered {
+        self.admit_with(key, adm, Mode::Fresh { may_queue, owner_cap })
+    }
+
+    fn admit_with(self: &Arc<Self>, key: SlotKey, adm: Admission, mode: Mode) -> Entered {
+        let (may_queue, owner_cap, granted) = match mode {
+            Mode::Fresh { may_queue, owner_cap } => (may_queue, owner_cap, false),
+            Mode::Granted => (true, false, true),
+        };
         let now = Utc::now();
         let mut inner = self.lock();
         if inner.shut_down {
             return Entered::Shutdown;
         }
-        if let (Some(k), Some(slot)) = (adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
+        if let (false, Some(k), Some(slot)) = (granted, adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
             if slot.has_key(k) {
                 return Entered::Duplicate;
             }
@@ -930,7 +968,7 @@ impl TurnControl {
         if !may_queue {
             return Entered::Busy(BusyReason::Busy);
         }
-        if queued_len >= MAX_QUEUED_PER_KEY {
+        if !granted && queued_len >= MAX_QUEUED_PER_KEY {
             return Entered::Busy(BusyReason::QueueFull);
         }
         if owner_cap && owner_queued >= MAX_QUEUED_PER_OWNER {
@@ -1254,6 +1292,11 @@ impl TurnControl {
         }
         for id in gone {
             inner.by_turn.remove(&id);
+        }
+        drop(inner);
+        // Waiters of the database slot see the flag on their next pass; wake them now.
+        if let Some(d) = &self.db_slots {
+            d.wake_all();
         }
     }
 
@@ -1919,6 +1962,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), idle)
             .await
             .expect("hang guard: the release must wake wait_idle");
+    }
+
+    #[tokio::test]
+    async fn enter_granted_skips_duplicate_and_cap_checks_and_queues_behind_a_held_slot() {
+        let c = Arc::new(TurnControl::default());
+        // An idle key: runs at once, even with an idempotency key a running turn of the key already carries elsewhere.
+        let g1 = running(c.enter_granted(key(), adm("g1", 1, Some("k"))));
+        // Behind a held slot, the same idempotency key is not a duplicate and more than the per-key cap queues: the rows exist.
+        let mut waiters = Vec::new();
+        for i in 0..(MAX_QUEUED_PER_KEY + 2) {
+            waiters.push(queued(c.enter_granted(key(), adm(&format!("g{}", i + 2), 1, Some("k")))));
+        }
+        assert_eq!(c.counts(), TurnCounts { queued: MAX_QUEUED_PER_KEY + 2, running: 1 });
+        // FIFO: releasing hands the slot to the first.
+        drop(g1);
+        let mut it = waiters.into_iter();
+        let g2 = granted(it.next().unwrap(), "g2 is first").await;
+        assert_eq!(g2.turn_id(), "g2");
+        // After shutdown nothing new is admitted, as `enter`.
+        c.shutdown();
+        assert!(matches!(c.enter_granted(key(), adm("late", 1, None)), Entered::Shutdown));
     }
 
     /// Awaits a grant with a hang guard (a broken hand-off must fail, not hang).

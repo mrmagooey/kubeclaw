@@ -291,6 +291,7 @@ async fn build_control_parts(
     cancel_task_tool: &CancelTaskBuiltin,
     stt: Option<Arc<crate::turn::stt::Stt>>,
     replica: Option<&Replica>,
+    bus: &Arc<crate::signal_bus::SignalBus>,
 ) -> anyhow::Result<ControlParts> {
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(crate::turn::live::LiveTurns::default());
@@ -307,9 +308,13 @@ async fn build_control_parts(
     let output_rules = crate::output_rules::OutputRules::load(pool, config.tool_output_scan_budget)
         .await
         .context("loading tool output rules")?;
-    let turn_control = Arc::new(
+    let turn_control = Arc::new(with_db_slots(
         crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()).with_stt(stt),
-    );
+        pool,
+        config,
+        replica,
+        bus,
+    ));
     crate::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
@@ -324,6 +329,23 @@ async fn build_control_parts(
         None => health,
     };
     Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
+}
+
+/// Active mode only: queued turns wait in their database rows, so the turn control gets the slot waiter (R7). Single mode keeps its
+/// in-memory queue and no waiter.
+fn with_db_slots(
+    control: crate::turn::control::TurnControl,
+    pool: &PgPool,
+    config: &CoordinatorConfig,
+    replica: Option<&Replica>,
+    bus: &Arc<crate::signal_bus::SignalBus>,
+) -> crate::turn::control::TurnControl {
+    match replica {
+        Some(r) if r.mode() == crate::config::CoordinatorMode::Active => {
+            control.with_db_slots(crate::turn::db_slots::DbSlots::unstarted(pool.clone(), bus, config.signal_poll))
+        }
+        _ => control,
+    }
 }
 
 /// The secret backend, the service boundary policy and the user service tools (sub-phase: secrets and services).
@@ -623,6 +645,29 @@ async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool)
     Ok(())
 }
 
+/// The task and identity builtins every coordinator offers; the cancel-task tool is returned by name because its activity hub is set
+/// once the turn control exists.
+fn base_builtins(
+    pool: &PgPool,
+    policy: &Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
+    context_window_tokens: u32,
+) -> (Vec<Arc<dyn crate::turn::tools::BuiltinTool>>, Arc<CancelTaskBuiltin>) {
+    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
+    let builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
+        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+        Arc::new(ListTasksBuiltin::new(pool.clone())),
+        cancel_task_tool.clone(),
+        Arc::new(JoinTasksBuiltin::new(pool.clone())),
+        Arc::new(ReadMessageBuiltin::new(pool.clone(), policy.clone(), context_window_tokens)),
+        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
+        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
+        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(pool.clone(), policy.clone())),
+    ];
+    (builtins, cancel_task_tool)
+}
+
 /// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
 async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
@@ -660,27 +705,9 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
 
     let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
 
-    // Kept by name: its activity hub is set once the turn control exists (below).
-    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
-    let mut builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
-        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
-        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
-        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
-        Arc::new(ListTasksBuiltin::new(pool.clone())),
-        cancel_task_tool.clone(),
-        Arc::new(JoinTasksBuiltin::new(pool.clone())),
-        Arc::new(ReadMessageBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-            context_window_tokens,
-        )),
-        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
-        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
-        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-        )),
-    ];
+    // Created before the turn control: the database slot waiter subscribes to it (R7).
+    let signal_bus = crate::signal_bus::SignalBus::new();
+    let (mut builtins, cancel_task_tool) = base_builtins(&pool, &policy, context_window_tokens);
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(
         HttpMcpClient::with_extra_roots(
@@ -695,7 +722,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         build_verifiers(&config, &keyring, &pool);
     let audio = build_audio(&keyring, &broker_bare_base_url, &catalog, sink.clone(), &mut builtins)?;
     let ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health } =
-        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone(), replica).await?;
+        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone(), replica, &signal_bus).await?;
     let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
         build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
     spawn_notice_workers(&pool, &sink, &config);
@@ -834,7 +861,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         live_turns,
         large_reads,
         agent_launcher,
-        signal_bus: crate::signal_bus::SignalBus::new(),
+        signal_bus,
     })
 }
 

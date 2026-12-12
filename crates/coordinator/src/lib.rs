@@ -42,6 +42,7 @@ pub mod registry_sync;
 pub mod schedule;
 pub mod secrets;
 pub mod signal_bus;
+pub mod signal_keyed;
 pub mod server;
 pub mod singleton;
 pub mod singletons;

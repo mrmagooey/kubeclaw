@@ -28,6 +28,9 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
 fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
     wiring.signal_bus.spawn(wiring.config.database_url.clone(), shutdown.clone());
     wiring.gateway_state.spawn_mcp_cancel_listener(&wiring.signal_bus, shutdown.clone());
+    if let Some(slots) = wiring.turn_control.db_slots() {
+        slots.start(shutdown.clone());
+    }
 }
 
 /// Both modes (HA R6): applies admin cancels that any replica flagged on this replica's turn rows. A notify or the bus poll wakes it.

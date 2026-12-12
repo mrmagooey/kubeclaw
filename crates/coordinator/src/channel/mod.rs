@@ -2344,6 +2344,8 @@ pub(crate) enum Dequeued {
     /// The process is shutting down and the queued message was left `queued` with its dedupe key and NO End, for the next process's
     /// startup recovery to run under its original turn id (docs/specs/2026-12-02-v2-runtime-safety.md section 2).
     LeftForRecovery,
+    /// Another replica took the row over while this one waited: nothing was written and no End was sent (the new holder settles it).
+    Fenced,
 }
 
 /// What happens to a queued inbound turn once its wait ended (docs/specs/2026-11-30-v2-durable-turns.md T6): the ONE function the
@@ -2414,6 +2416,10 @@ async fn run_dequeued(
             audit_turn_cancel(&deps.pool, turn_id, &by).await;
             end_coded(sink, turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;
             Dequeued::Cancelled
+        }
+        Err(Denied::Fenced) => {
+            tracing::info!(instance_id = %instance_id, turn_id = %turn_id, "a queued message's row is held elsewhere; not running it here");
+            Dequeued::Fenced
         }
         Err(Denied::Shutdown) => {
             if queued_left_for_recovery(deps, turn_id).await {

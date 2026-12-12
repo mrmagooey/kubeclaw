@@ -47,6 +47,9 @@ pub trait Topic {
     const CHANNEL: Channel;
     type Payload: Send + 'static;
     fn parse(raw: &str) -> Option<Self::Payload>;
+    /// The raw payload a sender puts on the channel: the inverse of [`parse`](Self::parse), at most
+    /// [`MAX_PAYLOAD`](kubeclaw_store::signal::MAX_PAYLOAD) bytes for every payload a topic parses.
+    fn encode(p: &Self::Payload) -> String;
 }
 
 fn identifier(raw: &str) -> Option<String> {
@@ -54,7 +57,7 @@ fn identifier(raw: &str) -> Option<String> {
 }
 
 macro_rules! topic {
-    ($doc:literal, $name:ident, $chan:ident, $payload:ty, $parse:expr) => {
+    ($doc:literal, $name:ident, $chan:ident, $payload:ty, $parse:expr, $encode:expr) => {
         #[doc = $doc]
         pub struct $name;
         impl Topic for $name {
@@ -63,6 +66,10 @@ macro_rules! topic {
             fn parse(raw: &str) -> Option<$payload> {
                 let f: fn(&str) -> Option<$payload> = $parse;
                 f(raw)
+            }
+            fn encode(p: &$payload) -> String {
+                let f: fn(&$payload) -> String = $encode;
+                f(p)
             }
         }
     };
@@ -73,42 +80,48 @@ topic!(
     CancelTopic,
     Cancel,
     Uuid,
-    |r| Uuid::parse_str(r).ok()
+    |r| Uuid::parse_str(r).ok(),
+    |p| p.to_string()
 );
 topic!(
     "`kc_queue`: the conversation key hash.",
     QueueTopic,
     Queue,
     String,
-    identifier
+    identifier,
+    |p| p.clone()
 );
 topic!(
     "`kc_approval`: the approval id.",
     ApprovalTopic,
     Approval,
     Uuid,
-    |r| Uuid::parse_str(r).ok()
+    |r| Uuid::parse_str(r).ok(),
+    |p| p.to_string()
 );
 topic!(
     "`kc_outbox`: the channel instance id.",
     OutboxTopic,
     Outbox,
     String,
-    identifier
+    identifier,
+    |p| p.clone()
 );
 topic!(
     "`kc_revoke`: the channel instance id.",
     RevokeTopic,
     Revoke,
     String,
-    identifier
+    identifier,
+    |p| p.clone()
 );
 topic!(
     "`kc_registry`: the new registry generation.",
     RegistryTopic,
     Registry,
     i64,
-    |r| r.parse().ok()
+    |r| r.parse().ok(),
+    |p| p.to_string()
 );
 topic!(
     "`kc_mcp_cancel`: the lowercase hex SHA-256 of the cancelled call's key.",
@@ -120,14 +133,16 @@ topic!(
             && r.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         .then(|| r.to_string())
-    }
+    },
+    |p| p.clone()
 );
 topic!(
     "`kc_session`: the session id.",
     SessionTopic,
     Session,
     String,
-    identifier
+    identifier,
+    |p| p.clone()
 );
 
 /// Why a [`Subscription::wait`] returned. A consumer re-reads its rows on every variant; they exist so tests and metrics can tell them apart.
@@ -381,6 +396,28 @@ mod tests {
     use super::*;
 
     const P: Duration = Duration::from_millis(500);
+
+    fn round_trip<T: Topic>(p: T::Payload)
+    where
+        T::Payload: PartialEq + std::fmt::Debug,
+    {
+        let raw = T::encode(&p);
+        assert!(raw.len() <= kubeclaw_store::signal::MAX_PAYLOAD, "{raw}");
+        assert_eq!(T::parse(&raw), Some(p));
+    }
+
+    #[test]
+    fn encode_round_trips_through_parse_for_every_topic_and_stays_under_200_bytes() {
+        round_trip::<CancelTopic>(Uuid::new_v4());
+        round_trip::<QueueTopic>("a".repeat(64));
+        round_trip::<ApprovalTopic>(Uuid::new_v4());
+        round_trip::<OutboxTopic>("ci-1".into());
+        round_trip::<RevokeTopic>("ci-2".into());
+        round_trip::<RegistryTopic>(i64::MAX);
+        round_trip::<RegistryTopic>(-1);
+        round_trip::<McpCancelTopic>("0123456789abcdef".repeat(4));
+        round_trip::<SessionTopic>("s".repeat(200));
+    }
 
     #[tokio::test]
     async fn the_dispatcher_routes_each_channel_to_its_own_topic_only() {
