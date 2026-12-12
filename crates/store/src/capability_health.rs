@@ -100,7 +100,7 @@ const FOREIGN_KEY_CONSTRAINT: &str = "capability_health_name_fkey";
 
 /// Idempotent upsert. One writer's writes are ordered by `seq` (Correction C2; never by `updated_at`, which can tie), so two spawned
 /// writes cannot land out of order. Writes of different writers (replicas, HA-D7) are not comparable by `seq`: the later statement
-/// wins. NULL against NULL is the same writer, so an unidentified process keeps the `seq` rule.
+/// wins. NULL against NULL is the same writer, so an unidentified process keeps the `seq` rule. A NULL-writer write over an identified row is accepted too: writers that differ mean the later statement wins.
 pub async fn upsert(pool: &PgPool, row: &HealthRow) -> anyhow::Result<Upserted> {
     let res = sqlx::query(UPSERT_SQL)
         .bind(&row.name)

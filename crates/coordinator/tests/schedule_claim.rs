@@ -293,3 +293,32 @@ async fn a_pending_delivery_set_by_a_peer_after_the_snapshot_is_suppressed() {
     assert_eq!(out, FireOutcome::Suppressed);
     assert_eq!(tokens(&pool, principal).await, 10.0);
 }
+
+#[tokio::test]
+async fn a_quota_exceeded_schedule_in_active_mode_is_denied_without_blocking_or_consuming() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (principal, _channel, id) = due_schedule_fixture(&pool).await;
+    // An exhausted bucket that never refills.
+    sqlx::query(
+        "INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) \
+         VALUES ($1, NULL, 'schedule_fire', 0, 10, 0.0, now())",
+    )
+    .bind(principal.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let deps = active_deps(&pool);
+    let row = snapshot(&pool, id).await;
+    let out = tokio::time::timeout(HANG, fire_one(&deps, &row, later()))
+        .await
+        .expect("no deadlock")
+        .unwrap();
+    match out {
+        FireOutcome::Denied(reason) => assert!(reason.starts_with("quota exceeded"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tokens(&pool, principal).await, 0.0, "nothing consumed");
+    assert_eq!(audit_rows(&pool, id).await, 1, "one deny audit row");
+    assert!(failed_reason(&pool, id).await.is_some());
+    assert_eq!(scheduled_turns(&pool).await, 0);
+}

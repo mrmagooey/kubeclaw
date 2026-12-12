@@ -439,7 +439,7 @@ pub async fn resume_interrupted(
     let mut done = 0;
     for user in users {
         if stop() {
-            tracing::info!("self-erase resume: stopping on shutdown; the next start continues");
+            tracing::info!("self-erase resume: stopping (shutdown or no longer leader); the next start continues");
             break;
         }
         // Asked again right before the erase: an operator may have re-enabled the user since the listing (a re-enabled user keeps their data).

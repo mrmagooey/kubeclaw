@@ -465,7 +465,7 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
         after = Some((last.last_activity, last.id));
         let full = batch.len() as i64 >= opts.batch;
         for c in batch {
-            if stop() {
+            if stop() || !gate.is_leader() {
                 r.stopped = true;
                 return r;
             }

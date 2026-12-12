@@ -324,7 +324,11 @@ impl CapabilityHealth {
     /// Stamps every later write with this replica's id, so two replicas' writes are ordered by arrival rather than by their
     /// unrelated `seq` counters (HA-D7). Call before the handle is cloned.
     pub fn with_writer(mut self, writer: Uuid) -> Self {
-        if let Some(inner) = self.inner.as_mut().and_then(Arc::get_mut) {
+        let disabled = self.inner.is_none();
+        let inner = self.inner.as_mut().and_then(Arc::get_mut);
+        // A cloned handle would drop the writer silently; the caller stamps before cloning.
+        debug_assert!(inner.is_some() || disabled, "with_writer called on a shared or disabled handle");
+        if let Some(inner) = inner {
             inner.writer = Some(writer);
         }
         self
