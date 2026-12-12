@@ -39,8 +39,8 @@ macro_rules! string_enum {
 }
 
 string_enum! {
-    /// Which of the four `run_turn` sources a row belongs to.
-    TurnKind { Inbound => "inbound", Scheduled => "scheduled", TaskResult => "task_result", TaskGroupResult => "task_group_result" }
+    /// Which of the four `run_turn` sources a row belongs to, or `maintenance`: a slot holder with no turn (migration 0114).
+    TurnKind { Inbound => "inbound", Scheduled => "scheduled", TaskResult => "task_result", TaskGroupResult => "task_group_result", Maintenance => "maintenance" }
 }
 string_enum! {
     /// `queued` (admitted, waiting for its slot), `running`, `ended` (always with an [`EndReason`]).
@@ -71,6 +71,10 @@ pub struct NewTurn {
     pub lease: Duration,
     /// Written by the insert (docs/specs/2026-12-01-v2-turn-resume.md section 6 item 1: a scheduled fire's `pre_input` record).
     pub resume: Option<ResumeRecord>,
+    /// The replica that holds a queued row's waiter (migration 0114); `None` = claimable by any replica.
+    pub admitted_by: Option<Uuid>,
+    /// The anonymous subject of an inbound row (the payload is nulled once the user message exists).
+    pub owner_subject: Option<String>,
 }
 
 /// A full `turn` row.
@@ -103,11 +107,17 @@ pub struct TurnRow {
     pub cancel_requested_at: Option<DateTime<Utc>>,
     /// Who requested it (a principal id; no foreign key).
     pub cancel_requested_by: Option<Uuid>,
+    /// The only order of queued rows of a key (migration 0114).
+    pub queue_seq: i64,
+    /// The replica that holds a queued row's waiter; `None` = claimable by any replica.
+    pub admitted_by: Option<Uuid>,
+    /// The anonymous subject of an inbound row.
+    pub owner_subject: Option<String>,
 }
 
 const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
                        end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count, execution, \
-                       cancel_requested_at, cancel_requested_by";
+                       cancel_requested_at, cancel_requested_by, queue_seq, admitted_by, owner_subject";
 
 fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
     v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
@@ -143,6 +153,9 @@ impl TurnRow {
             execution: r.try_get("execution")?,
             cancel_requested_at: r.try_get("cancel_requested_at")?,
             cancel_requested_by: r.try_get("cancel_requested_by")?,
+            queue_seq: r.try_get("queue_seq")?,
+            admitted_by: r.try_get("admitted_by")?,
+            owner_subject: r.try_get("owner_subject")?,
         })
     }
 
@@ -344,9 +357,9 @@ async fn insert_row(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, \
-                           state, owner_instance, lease_until, started_at, resume) \
+                           state, owner_instance, lease_until, started_at, resume, admitted_by, owner_subject) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(secs => $11), \
-                 CASE WHEN $9 = 'running' THEN now() END, $12)",
+                 CASE WHEN $9 = 'running' THEN now() END, $12, $13, $14)",
     )
     .bind(row.id)
     .bind(row.kind.as_str())
@@ -360,6 +373,8 @@ async fn insert_row(
     .bind(row.owner)
     .bind(secs(row.lease))
     .bind(row.resume.as_ref().map(ResumeRecord::to_value))
+    .bind(row.admitted_by)
+    .bind(&row.owner_subject)
     .execute(conn)
     .await?;
     Ok(())

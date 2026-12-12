@@ -38,6 +38,8 @@ async fn add(w: &World, key: &str, owner: Uuid, running: bool) -> Uuid {
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let mut tx = w.pool.begin().await.unwrap();
     admit_inbound_turn(&mut tx, "c1", Some(key), &t, running)

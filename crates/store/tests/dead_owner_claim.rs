@@ -38,11 +38,13 @@ async fn world() -> World {
 
 /// A running turn row owned by `owner` whose lease is `lease_offset_secs` from now (negative: lapsed).
 async fn running(w: &World, owner: Uuid, lease_offset_secs: i64) -> Uuid {
+    let id = Uuid::new_v4();
     let t = NewTurn {
-        id: Uuid::new_v4(),
+        id,
         kind: TurnKind::TaskResult,
         channel_instance_id: "c1".into(),
-        conversation_ref: "room".into(),
+        // One running row per conversation key (migration 0114).
+        conversation_ref: format!("room-{id}"),
         principal_id: w.user,
         conversation_id: Some(w.conv),
         source_ref: None,
@@ -50,6 +52,8 @@ async fn running(w: &World, owner: Uuid, lease_offset_secs: i64) -> Uuid {
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let mut conn = w.pool.acquire().await.unwrap();
     insert_running(&mut conn, &t).await.unwrap();

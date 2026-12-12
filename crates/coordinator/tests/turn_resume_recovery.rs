@@ -283,7 +283,24 @@ async fn seed_running_row(
 ) -> Uuid {
     let id = Uuid::new_v4();
     let dead = Uuid::new_v4();
-    let mut new = running_row(dead, kind, id, instance, conv_ref, user, conv.0, source_ref);
+    // One running row per conversation key (migration 0114): a further seeded row of a key that already has one gets a key of its own
+    // (the row names its conversation by id, so recovery does not read the ref).
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 AND state = 'running')",
+    )
+    .bind(instance)
+    .bind(conv_ref)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let conv_ref = if taken {
+        format!("{conv_ref}-{id}")
+    } else {
+        conv_ref.to_string()
+    };
+    let mut new = running_row(
+        dead, kind, id, instance, &conv_ref, user, conv.0, source_ref,
+    );
     new.resume = record;
     let mut conn = pool.acquire().await.unwrap();
     turn_store::insert_running(&mut conn, &new).await.unwrap();

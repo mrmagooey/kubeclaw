@@ -139,6 +139,8 @@ pub fn inbound_row(
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     }
 }
 
@@ -179,6 +181,8 @@ pub fn running_row(
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     }
 }
 

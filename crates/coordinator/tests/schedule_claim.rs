@@ -181,6 +181,8 @@ async fn a_conversation_running_on_a_peer_defers_over_several_ticks_and_consumes
         owner: Uuid::new_v4(),
         lease: Duration::from_secs(60),
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     insert_running(&mut pool.acquire().await.unwrap(), &foreign)
         .await

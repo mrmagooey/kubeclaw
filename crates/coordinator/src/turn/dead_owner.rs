@@ -247,11 +247,13 @@ mod tests {
         let user = insert_user(pool, &format!("u-{}", Uuid::new_v4()), None, "active").await;
         sqlx::query(
             "INSERT INTO turn (id, kind, state, owner_instance, lease_until, channel_instance_id, conversation_ref, principal_id) \
-             VALUES ($1, 'inbound', 'running', $2, now() + interval '60 seconds', 'c', 'r', $3)",
+             VALUES ($1, 'inbound', 'running', $2, now() + interval '60 seconds', 'c', $4, $3)",
         )
         .bind(Uuid::new_v4())
         .bind(owner)
         .bind(user)
+        // One running row per conversation key (migration 0114).
+        .bind(Uuid::new_v4().to_string())
         .execute(pool)
         .await
         .unwrap();

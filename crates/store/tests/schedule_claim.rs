@@ -116,6 +116,8 @@ async fn running_in_conversation_sees_only_running_rows_of_the_key() {
         owner: Uuid::new_v4(),
         lease: Duration::from_secs(60),
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let check = || async {
         running_in_conversation(&w.pool, "c1", "room")

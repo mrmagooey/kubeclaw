@@ -27,11 +27,13 @@ async fn world() -> World {
 }
 
 fn new_turn(w: &World) -> NewTurn {
+    let id = Uuid::new_v4();
     NewTurn {
-        id: Uuid::new_v4(),
+        id,
         kind: TurnKind::Inbound,
         channel_instance_id: "c1".into(),
-        conversation_ref: "room".into(),
+        // One running row per conversation key (migration 0114).
+        conversation_ref: format!("room-{id}"),
         principal_id: w.user,
         conversation_id: None,
         source_ref: None,
@@ -39,6 +41,8 @@ fn new_turn(w: &World) -> NewTurn {
         owner: A,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     }
 }
 

@@ -346,13 +346,16 @@ async fn rebuild_ctx(
         }
     };
     let inbound = row.kind == Stored::Inbound;
+    let kind = match row.kind {
+        Stored::Inbound => super::TurnKind::Inbound,
+        Stored::Scheduled => super::TurnKind::Scheduled,
+        Stored::TaskResult | Stored::TaskGroupResult => super::TurnKind::TaskResult,
+        // A maintenance row has no turn to run.
+        Stored::Maintenance => return Err(Outcome::Refused),
+    };
     Ok(super::TurnContext {
         started_via: record.started_via.as_deref().map(Arc::from),
-        kind: match row.kind {
-            Stored::Inbound => super::TurnKind::Inbound,
-            Stored::Scheduled => super::TurnKind::Scheduled,
-            Stored::TaskResult | Stored::TaskGroupResult => super::TurnKind::TaskResult,
-        },
+        kind,
         origin: crate::secrets::resolve::TurnOrigin {
             direct: inbound && record.direct.unwrap_or(false),
         },

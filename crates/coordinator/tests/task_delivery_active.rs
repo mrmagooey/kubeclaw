@@ -88,6 +88,8 @@ async fn foreign_running(d: &D) -> Uuid {
         owner: Uuid::new_v4(),
         lease: Duration::from_secs(60),
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let mut conn = d.pool.acquire().await.unwrap();
     insert_running(&mut conn, &row).await.unwrap();
