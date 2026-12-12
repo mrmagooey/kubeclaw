@@ -314,6 +314,9 @@ struct LoginResponse {
 }
 
 fn throttled_response(refused: &super::login_limiter::Refused) -> Response {
+    if refused.fail_closed {
+        return AdminError::internal().into_response();
+    }
     let mut resp = AdminError::new(
         StatusCode::TOO_MANY_REQUESTS,
         "login_throttled",
@@ -369,7 +372,7 @@ async fn login_route(
         )
         .into_response();
     }
-    let reservation = match state.login_limiter.reserve(username, &ip) {
+    let reservation = match state.login_limiter.reserve(username, &ip).await {
         Ok(r) => r,
         Err(refused) => {
             // One audit row per key per backoff window, not one per request.
@@ -380,11 +383,11 @@ async fn login_route(
         }
     };
     let Ok(Principal::User(id)) = state.authenticator.authenticate(&creds).await else {
-        reservation.failure();
+        reservation.failure().await;
         audit_login_failure(&state, "bad_credentials", username, &ip).await;
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    reservation.success();
+    reservation.success().await;
     // (fix round 3) Fails closed: a DB error here means no session is created at all, never a session with an unverifiable `issued_at`.
     let Ok(issued) = state.sessions.issue(&state.pool, id).await else {
         return AdminError::internal().into_response();
@@ -488,7 +491,7 @@ async fn verify_current(
     ip: &str,
     current: &str,
 ) -> Result<(), Response> {
-    let reservation = match state.login_limiter.reserve(username, ip) {
+    let reservation = match state.login_limiter.reserve(username, ip).await {
         Ok(r) => r,
         Err(refused) => {
             if refused.audit {
@@ -503,11 +506,11 @@ async fn verify_current(
     };
     match state.authenticator.authenticate(&creds).await {
         Ok(Principal::User(id)) if id == me => {
-            reservation.success();
+            reservation.success().await;
             Ok(())
         }
         _ => {
-            reservation.failure();
+            reservation.failure().await;
             if let Err(e) = audit::insert_admin_refusal(
                 &state.pool,
                 me.0,

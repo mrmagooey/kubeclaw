@@ -87,10 +87,10 @@ async fn a_logout_on_b_revokes_the_token_on_a_at_once() {
 }
 
 #[tokio::test]
-async fn disabling_the_user_through_b_ends_the_session_on_a_at_once() {
+async fn disabling_the_user_ends_the_session_at_once_and_re_enabling_does_not_resurrect_it() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     seed_user(&pool, "alice").await;
-    let (a, _b) = two_servers(&pool).await;
+    let a = spawn(&pool).await;
     let token = common::http_login(a, "alice", PASSWORD).await;
     assert_eq!(get_session(a, &token).await.status(), 200);
     kubeclaw_store::rbac::set_user_status(&pool, "alice", false)
@@ -127,14 +127,15 @@ async fn a_password_set_ends_sessions_on_the_other_server() {
 }
 
 #[tokio::test]
-async fn a_session_survives_a_restart_of_the_server() {
+async fn a_server_started_later_on_the_same_database_accepts_an_earlier_session() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     seed_user(&pool, "alice").await;
     let a = spawn(&pool).await;
     let token = common::http_login(a, "alice", PASSWORD).await;
-    // The first server's state is gone with its task; a new server on the same database knows the token.
-    let restarted = spawn(&pool).await;
-    assert_eq!(get_session(restarted, &token).await.status(), 200);
+    // The helper cannot stop server A, so this proves only that a server started afterwards knows the token from the database alone;
+    // the real-binary restart is pinned in Task 8.
+    let later = spawn(&pool).await;
+    assert_eq!(get_session(later, &token).await.status(), 200);
 }
 
 #[tokio::test]
@@ -147,17 +148,9 @@ async fn an_expired_session_is_refused_and_pruned() {
         .await
         .unwrap();
     assert_eq!(get_session(a, token).await.status(), 200);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        if get_session(a, token).await.status() == 401 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the 1 s session never expired"
-        );
-        tokio::task::yield_now().await;
-    }
+    // One sleep just past the 1 s TTL (the expiry is a database comparison, so there is nothing to poll).
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(get_session(a, token).await.status(), 401);
     assert_eq!(admin_session::prune_expired(&pool).await.unwrap(), 1);
 }
 

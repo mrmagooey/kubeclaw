@@ -1597,9 +1597,8 @@ async fn parked_decision_reply(
     if principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL {
         return failure();
     }
-    let limiter = deps.turn_control.code_limiter();
-    let now = std::time::Instant::now();
-    if limiter.blocked(instance_id, conversation_ref, principal.0, now) {
+    let limiter = crate::turn::approval::CodeLimiter::new(deps.pool.clone());
+    if limiter.blocked(instance_id, conversation_ref, principal.0, None).await {
         return failure();
     }
     let hash = crate::turn::approval::code_hash(code);
@@ -1611,7 +1610,7 @@ async fn parked_decision_reply(
         }
     };
     let Some(found) = found else {
-        limiter.record_failure(instance_id, conversation_ref, principal.0, now);
+        limiter.record_failure(instance_id, conversation_ref, principal.0, None).await;
         return failure();
     };
     if decision == Decision::Approve && !found.channel_approve {

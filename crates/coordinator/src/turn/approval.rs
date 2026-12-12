@@ -337,55 +337,40 @@ pub fn code_hash(code: &str) -> String {
     arguments_sha256(code)
 }
 
-/// A12: the failed-code limiter of the parked fallback. Per (instance, conversation_ref, principal), in memory (single replica): after
-/// `MAX_FAILURES` failed parked lookups within `WINDOW`, further codes of that key are answered with the failure text, without a lookup, for
-/// `WINDOW`. Registry-path failures are never recorded. Keyed by principal so another member of a shared conversation cannot lock the owner out.
-#[derive(Default)]
+/// A12: the failed-code limiter of the parked fallback, as rows shared by every replica (HA-D19; arithmetic and SQL in
+/// `kubeclaw_store::code_attempt`). Per (instance, conversation_ref, principal): after `MAX_FAILURES` failed parked lookups within a sliding
+/// `WINDOW`, further codes of that key are answered with the failure text, without a lookup, for `WINDOW`. Registry-path failures are never
+/// recorded. Keyed by principal so another member of a shared conversation cannot lock the owner out. A database error FAILS CLOSED
+/// (`blocked` answers true).
 pub struct CodeLimiter {
-    keys: std::sync::Mutex<std::collections::HashMap<(String, String, Uuid), LimiterState>>,
-}
-
-#[derive(Default)]
-struct LimiterState {
-    failures: Vec<std::time::Instant>,
-    blocked_until: Option<std::time::Instant>,
+    pool: sqlx::PgPool,
 }
 
 impl CodeLimiter {
-    pub const MAX_FAILURES: usize = 10;
-    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
-    /// Entries beyond this many are swept of expired state before a new key is added.
-    const SWEEP_AT: usize = 4096;
+    pub const MAX_FAILURES: usize = kubeclaw_store::code_attempt::MAX_FAILURES;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(kubeclaw_store::code_attempt::WINDOW_SECS as u64);
 
-    /// Whether lookups of this key are currently refused.
-    pub fn blocked(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: std::time::Instant) -> bool {
-        let mut keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = (instance.to_string(), conversation_ref.to_string(), principal);
-        match keys.get_mut(&key) {
-            Some(st) => match st.blocked_until {
-                Some(until) if until > now => true,
-                Some(_) => {
-                    keys.remove(&key);
-                    false
-                }
-                None => false,
-            },
-            None => false,
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Whether lookups of this key are currently refused (`now: None` is the database's clock).
+    pub async fn blocked(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+        let key = kubeclaw_store::code_attempt::code_key(instance, conversation_ref, principal);
+        match kubeclaw_store::code_attempt::blocked_at(&self.pool, now, &key).await {
+            Ok(b) => b,
+            Err(error) => {
+                tracing::warn!(?error, "reading the approval-code limiter failed; refusing the lookup");
+                true
+            }
         }
     }
 
     /// Records one failed parked lookup; the tenth within the window starts the block.
-    pub fn record_failure(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: std::time::Instant) {
-        let mut keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if keys.len() >= Self::SWEEP_AT {
-            keys.retain(|_, st| st.blocked_until.is_some_and(|u| u > now) || st.failures.iter().any(|t| now.duration_since(*t) < Self::WINDOW));
-        }
-        let st = keys.entry((instance.to_string(), conversation_ref.to_string(), principal)).or_default();
-        st.failures.retain(|t| now.duration_since(*t) < Self::WINDOW);
-        st.failures.push(now);
-        if st.failures.len() >= Self::MAX_FAILURES {
-            st.failures.clear();
-            st.blocked_until = Some(now + Self::WINDOW);
+    pub async fn record_failure(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: Option<chrono::DateTime<chrono::Utc>>) {
+        let key = kubeclaw_store::code_attempt::code_key(instance, conversation_ref, principal);
+        if let Err(error) = kubeclaw_store::code_attempt::record_failure_at(&self.pool, now, &key).await {
+            tracing::warn!(?error, "recording a failed approval code failed");
         }
     }
 }
@@ -1331,27 +1316,30 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_code_limiter_blocks_after_ten_failures_for_ten_minutes_per_key() {
-        let l = CodeLimiter::default();
+    #[tokio::test]
+    async fn the_code_limiter_blocks_after_ten_failures_for_ten_minutes_per_key() {
+        use chrono::Duration as D;
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        let l = CodeLimiter::new(pool);
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let t0 = std::time::Instant::now();
-        for i in 0..9u64 {
-            l.record_failure("i", "c", a, t0 + std::time::Duration::from_secs(i));
-            assert!(!l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(i)), "failure {i}");
+        let t0 = chrono::Utc::now();
+        let at = |s: i64| Some(t0 + D::seconds(s));
+        for i in 0..9i64 {
+            l.record_failure("i", "c", a, at(i)).await;
+            assert!(!l.blocked("i", "c", a, at(i)).await, "failure {i}");
         }
-        l.record_failure("i", "c", a, t0 + std::time::Duration::from_secs(9));
-        assert!(l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(10)));
-        assert!(!l.blocked("i", "c", b, t0 + std::time::Duration::from_secs(10)), "another principal is not locked out");
-        assert!(!l.blocked("i", "d", a, t0 + std::time::Duration::from_secs(10)), "another conversation");
-        assert!(!l.blocked("j", "c", a, t0 + std::time::Duration::from_secs(10)), "another instance");
-        assert!(l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(9 + 599)));
-        assert!(!l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(9 + 601)), "the block ends");
+        l.record_failure("i", "c", a, at(9)).await;
+        assert!(l.blocked("i", "c", a, at(10)).await);
+        assert!(!l.blocked("i", "c", b, at(10)).await, "another principal is not locked out");
+        assert!(!l.blocked("i", "d", a, at(10)).await, "another conversation");
+        assert!(!l.blocked("j", "c", a, at(10)).await, "another instance");
+        assert!(l.blocked("i", "c", a, at(9 + 599)).await);
+        assert!(!l.blocked("i", "c", a, at(9 + 601)).await, "the block ends");
         // Failures older than the window do not add up.
-        for i in 0..9u64 {
-            l.record_failure("i", "e", a, t0 + std::time::Duration::from_secs(i * 100));
+        for i in 0..9i64 {
+            l.record_failure("i", "e", a, at(i * 100)).await;
         }
-        assert!(!l.blocked("i", "e", a, t0 + std::time::Duration::from_secs(900)));
+        assert!(!l.blocked("i", "e", a, at(900)).await);
     }
 
     #[test]
