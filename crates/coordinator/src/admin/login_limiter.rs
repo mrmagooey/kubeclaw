@@ -62,14 +62,16 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    /// `done` is set only after the store call returns: a handler cancelled mid-call drops the reservation un-done, and `Drop` records
+    /// the failure instead of losing the outcome.
     pub(crate) async fn success(mut self) {
-        self.done = true;
         self.limiter.succeed(&self.username, &self.ip).await;
+        self.done = true;
     }
 
     pub(crate) async fn failure(mut self) {
-        self.done = true;
         self.limiter.record_failure(&self.username, &self.ip).await;
+        self.done = true;
     }
 }
 
@@ -379,6 +381,36 @@ mod tests {
         // The hourly prune (a separate pass in the store, not the insert) drops the idle rows.
         store::prune_idle(&l.pool).await.unwrap();
         assert_eq!(l.sizes().await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_key_idle_past_the_prune_window_starts_afresh_without_a_prune_pass() {
+        let (l, _g) = limiter().await;
+        let t = Utc::now();
+        fail_n(&l, "alice", "ip", 4, t).await;
+        let later = t + Cd::minutes(16);
+        // Five free attempts again, as with the former in-memory limiter.
+        for i in 0..5 {
+            l.record_failure_at("alice", "ip", later).await;
+            let want = if i < 4 { None } else { Some(INITIAL_BACKOFF) };
+            assert_eq!(l.check_at("alice", "ip", later).await, want, "failure {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_failure_call_is_still_recorded() {
+        let (l, _g) = limiter().await;
+        let r = l.reserve("alice", "ip").await.unwrap();
+        // Zero timeout: the store call is polled once, then dropped mid-flight.
+        let _ = tokio::time::timeout(Duration::ZERO, r.failure()).await;
+        l.settled().await;
+        let (f, i): (i32, i32) = sqlx::query_as(
+            "SELECT failures, in_flight FROM login_attempt WHERE key = 'user:alice'",
+        )
+        .fetch_one(&l.pool)
+        .await
+        .unwrap();
+        assert_eq!((f, i), (1, 0));
     }
 
     #[tokio::test]

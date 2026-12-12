@@ -191,7 +191,22 @@ async fn lock_row(
     .bind(now)
     .fetch_one(&mut **tx)
     .await?;
+    let mut row = row;
     let is_new = row.is_new;
+    // The former in-memory limiter forgot a key idle for `IDLE_PRUNE_SECS`: such a row (no live backoff, nothing in flight) starts afresh.
+    if !is_new
+        && row.failures > 0
+        && row.in_flight == 0
+        && row.blocked_secs <= 0.0
+        && row.idle_secs > IDLE_PRUNE_SECS as f64
+    {
+        sqlx::query("UPDATE login_attempt SET failures = 0, audited = false WHERE key = $1")
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        row.failures = 0;
+        row.audited = false;
+    }
     if is_new && !make_room(tx, key, now, caps).await? {
         delete_key(tx, key).await?;
         return Ok(None);
