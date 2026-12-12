@@ -348,7 +348,11 @@ impl<T: Topic> Subscription<T> {
                         None => tracing::debug!(channel = T::CHANNEL.name(), "dropped a malformed signal payload"),
                     },
                     Err(broadcast::error::RecvError::Lagged(_)) => return Wake::Resync,
-                    Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        // Same as a closed epoch: only the poll can end this wait.
+                        (&mut sleep).await;
+                        return Wake::Poll;
+                    }
                 },
             }
         }

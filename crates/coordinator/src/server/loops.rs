@@ -20,13 +20,14 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
         channels: wiring.registry.clone(),
     };
     let gate = wiring.deps.background.singletons().gate().clone();
-    crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).spawn(shutdown.clone());
+    crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
 }
 
 /// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups
 /// (each polls), so it never ends the process.
 fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
     wiring.signal_bus.spawn(wiring.config.database_url.clone(), shutdown.clone());
+    wiring.gateway_state.spawn_mcp_cancel_listener(&wiring.signal_bus, shutdown.clone());
 }
 
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,

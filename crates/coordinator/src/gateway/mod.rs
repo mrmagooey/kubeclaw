@@ -825,6 +825,11 @@ impl GatewayState {
         self
     }
 
+    /// Starts the task that applies a peer's `kc_mcp_cancel` to this gateway's in-flight `/mcp` calls (HA R6).
+    pub fn spawn_mcp_cancel_listener(&self, bus: &crate::signal_bus::SignalBus, shutdown: kubeclaw_broker::shutdown::Shutdown) {
+        inflight::spawn_cancel_listener(self.inflight.clone(), bus, shutdown);
+    }
+
     /// Test hook (the production value is 5 s).
     pub fn with_task_poll_interval(mut self, d: std::time::Duration) -> Self {
         self.task_poll_interval = d;
