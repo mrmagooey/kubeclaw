@@ -4,6 +4,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthRow {
@@ -15,6 +16,8 @@ pub struct HealthRow {
     pub last_error: Option<String>,
     /// Write ordering (Correction C2): assigned under the coordinator's entry lock, strictly increasing per process.
     pub seq: i64,
+    /// The coordinator instance that wrote the row (HA-D7); `None` for a writer without an identity and for pre-0111 rows.
+    pub writer: Option<Uuid>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -35,6 +38,7 @@ type SqlRow = (
     Option<DateTime<Utc>>,
     Option<String>,
     i64,
+    Option<Uuid>,
     DateTime<Utc>,
 );
 
@@ -47,12 +51,13 @@ fn from_sql(r: SqlRow) -> HealthRow {
         last_checked_at: r.4,
         last_error: r.5,
         seq: r.6,
-        updated_at: r.7,
+        writer: r.7,
+        updated_at: r.8,
     }
 }
 
 const COLUMNS: &str =
-    "name, status, consecutive_failures, last_ok_at, last_checked_at, last_error, seq, updated_at";
+    "name, status, consecutive_failures, last_ok_at, last_checked_at, last_error, seq, writer, updated_at";
 
 pub async fn load_all(pool: &PgPool) -> anyhow::Result<Vec<HealthRow>> {
     let rows: Vec<SqlRow> = sqlx::query_as(&format!(
@@ -82,19 +87,20 @@ pub async fn list_by_name(pool: &PgPool) -> anyhow::Result<HashMap<String, Healt
 }
 
 const UPSERT_SQL: &str = "\
-INSERT INTO capability_health (name, status, consecutive_failures, last_ok_at, last_checked_at, last_error, seq, updated_at)
-SELECT $1::text, $2::text, $3::int4, $4::timestamptz, $5::timestamptz, $6::text, $7::int8, $8::timestamptz
+INSERT INTO capability_health (name, status, consecutive_failures, last_ok_at, last_checked_at, last_error, seq, writer, updated_at)
+SELECT $1::text, $2::text, $3::int4, $4::timestamptz, $5::timestamptz, $6::text, $7::int8, $8::uuid, $9::timestamptz
 WHERE EXISTS (SELECT 1 FROM capability_manifest WHERE name = $1)
 ON CONFLICT (name) DO UPDATE SET status = EXCLUDED.status, consecutive_failures = EXCLUDED.consecutive_failures,
   last_ok_at = EXCLUDED.last_ok_at, last_checked_at = EXCLUDED.last_checked_at, last_error = EXCLUDED.last_error,
-  seq = EXCLUDED.seq, updated_at = EXCLUDED.updated_at
-WHERE capability_health.seq <= EXCLUDED.seq";
+  seq = EXCLUDED.seq, writer = EXCLUDED.writer, updated_at = EXCLUDED.updated_at
+WHERE capability_health.writer IS DISTINCT FROM EXCLUDED.writer OR capability_health.seq <= EXCLUDED.seq";
 
 /// The `name -> capability_manifest` foreign key (Postgres' default name for the inline `REFERENCES` of migration 0032).
 const FOREIGN_KEY_CONSTRAINT: &str = "capability_health_name_fkey";
 
-/// Idempotent upsert, ordered by `seq` (Correction C2; never by `updated_at`, which can tie): two spawned writes cannot land
-/// out of order.
+/// Idempotent upsert. One writer's writes are ordered by `seq` (Correction C2; never by `updated_at`, which can tie), so two spawned
+/// writes cannot land out of order. Writes of different writers (replicas, HA-D7) are not comparable by `seq`: the later statement
+/// wins. NULL against NULL is the same writer, so an unidentified process keeps the `seq` rule.
 pub async fn upsert(pool: &PgPool, row: &HealthRow) -> anyhow::Result<Upserted> {
     let res = sqlx::query(UPSERT_SQL)
         .bind(&row.name)
@@ -104,6 +110,7 @@ pub async fn upsert(pool: &PgPool, row: &HealthRow) -> anyhow::Result<Upserted> 
         .bind(row.last_checked_at)
         .bind(&row.last_error)
         .bind(row.seq)
+        .bind(row.writer)
         .bind(row.updated_at)
         .execute(pool)
         .await;

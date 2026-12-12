@@ -288,6 +288,7 @@ async fn build_control_parts(
     config: &CoordinatorConfig,
     cancel_task_tool: &CancelTaskBuiltin,
     stt: Option<Arc<crate::turn::stt::Stt>>,
+    replica: Option<&Replica>,
 ) -> anyhow::Result<ControlParts> {
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(crate::turn::live::LiveTurns::default());
@@ -315,6 +316,11 @@ async fn build_control_parts(
     let health = crate::capability::health::CapabilityHealth::load(pool.clone())
         .await
         .context("loading capability health")?;
+    // HA-D7: a replica stamps its writes so two replicas' health rows are ordered by arrival, not by unrelated seq counters.
+    let health = match replica {
+        Some(r) => health.with_writer(r.id()),
+        None => health,
+    };
     Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
 }
 
@@ -668,7 +674,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         build_verifiers(&config, &keyring, &pool);
     let audio = build_audio(&keyring, &broker_bare_base_url, &catalog, sink.clone(), &mut builtins)?;
     let ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health } =
-        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone()).await?;
+        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone(), replica).await?;
     let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
         build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
     spawn_notice_workers(&pool, &sink, &config);

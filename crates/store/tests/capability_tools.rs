@@ -48,6 +48,7 @@ fn health_row(name: &str) -> HealthRow {
         last_checked_at: Some(Utc::now()),
         last_error: None,
         seq: 1,
+        writer: None,
         updated_at: Utc::now(),
     }
 }

@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 fn health_row(name: &str) -> HealthRow {
     HealthRow {
         name: name.into(), status: "healthy".into(), consecutive_failures: 0, last_ok_at: Some(Utc::now()),
-        last_checked_at: Some(Utc::now()), last_error: None, seq: 1, updated_at: Utc::now(),
+        last_checked_at: Some(Utc::now()), last_error: None, seq: 1, writer: None, updated_at: Utc::now(),
     }
 }
 

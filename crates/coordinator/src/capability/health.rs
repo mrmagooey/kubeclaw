@@ -10,6 +10,7 @@ use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 pub const DEGRADED_AFTER: u32 = 1;
 pub const UNREACHABLE_AFTER: u32 = 3;
@@ -252,7 +253,7 @@ impl HealthView {
     }
 }
 
-fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRow {
+fn row_of(name: &str, s: &HealthState, seq: i64, writer: Option<Uuid>, now: DateTime<Utc>) -> HealthRow {
     HealthRow {
         name: name.to_string(),
         status: s.status.as_str().to_string(),
@@ -261,6 +262,7 @@ fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRo
         last_checked_at: s.last_checked_at,
         last_error: s.last_error.clone(),
         seq,
+        writer,
         updated_at: now,
     }
 }
@@ -274,6 +276,8 @@ struct Inner {
     /// Write ordering (Correction C2): handed out under the `entries` lock, so seq order == state order. Seeded from the
     /// table's `max(seq)` on `load`, so a restarted process never issues a seq the table already refuses.
     last_seq: AtomicI64,
+    /// This replica's identity, stamped on every write (HA-D7); `None` stores NULL.
+    writer: Option<Uuid>,
     /// Epoch source (review I4): globally monotonic across `reset`/`forget`, so a deleted-then-re-registered name can never
     /// reuse an epoch an in-flight observation still carries.
     next_epoch: AtomicU64,
@@ -305,9 +309,19 @@ impl CapabilityHealth {
                 writes: AtomicU64::new(0),
                 pending: AtomicU64::new(0),
                 last_seq: AtomicI64::new(last_seq),
+                writer: None,
                 next_epoch: AtomicU64::new(0),
             })),
         }
+    }
+
+    /// Stamps every later write with this replica's id, so two replicas' writes are ordered by arrival rather than by their
+    /// unrelated `seq` counters (HA-D7). Call before the handle is cloned.
+    pub fn with_writer(mut self, writer: Uuid) -> Self {
+        if let Some(inner) = self.inner.as_mut().and_then(Arc::get_mut) {
+            inner.writer = Some(writer);
+        }
+        self
     }
 
     pub fn new(pool: PgPool) -> Self {
@@ -408,7 +422,7 @@ impl CapabilityHealth {
                 });
                 // Under the lock: seq order is state order, whatever order the spawned writes run in.
                 let seq = inner.last_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                Some(row_of(name, &entry.state, seq, now))
+                Some(row_of(name, &entry.state, seq, inner.writer, now))
             } else {
                 None
             }
@@ -981,6 +995,7 @@ mod tests {
             last_checked_at: None,
             last_error: None,
             seq: 1,
+        writer: None,
             updated_at: t,
         };
         let e = Entry::from_row(&row);
@@ -1021,6 +1036,7 @@ mod tests {
             last_checked_at: Some(t + chrono::Duration::seconds(28)),
             last_error: Some("connect_refused".into()),
             seq: 1,
+        writer: None,
             updated_at: t,
         };
         assert_eq!(

@@ -516,6 +516,55 @@ async fn two_contending_gates_run_a_duty_on_exactly_one() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retention_pass_stops_erasing_when_leadership_is_lost_between_batches() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    insert_channel(&pool, "c1").await;
+    let mut convs = vec![];
+    for i in 0..3 {
+        convs.push(old_conversation(&pool, &format!("room{i}")).await);
+    }
+    let a = replica(&pool, &url).await;
+    let (trigger, shutdown) = Shutdown::channel();
+    let loss: LockLossAction = Arc::new(|| {});
+    let handles = a.spawn_leader_loops_with(shutdown, loss, fast());
+    let gate = a.gate();
+    until("leadership", || async { gate.is_leader() }).await;
+    let deps = Arc::new(with_gate(test_deps(pool.clone()), gate.clone()));
+    // One conversation per batch. The first stop check (inside batch one) kills the leader session: batch one still finishes (it
+    // verified before the kill), the verify before batch two fails and the pass ends.
+    let calls = AtomicUsize::new(0);
+    let kill_url = url.clone();
+    let kill = || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let pid = leader_pid(&kill_url).await.unwrap();
+                    let mut c = PgConnection::connect(&kill_url).await.unwrap();
+                    sqlx::query("SELECT pg_terminate_backend($1)").bind(pid).execute(&mut c).await.unwrap();
+                })
+            });
+        }
+        false
+    };
+    let opts = kubeclaw_coordinator::retention::ConversationOptions { batch: 1, max_batches: 5 };
+    let r = run_conversation_pass(&deps, 30, opts, &kill).await;
+    assert_eq!((r.examined, r.erased), (1, 1), "only the first batch ran: {r:?}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE id = ANY($1)")
+        .bind(&convs)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 2, "the demoted replica erased nothing more");
+    trigger.fire();
+    a.stop(&pool).await;
+    for h in handles {
+        h.await.unwrap();
+    }
+}
+
 // ---------- ensure_api_channel (spec section 8 item 6) ----------
 
 #[tokio::test]

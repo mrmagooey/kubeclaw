@@ -520,15 +520,22 @@ pub async fn run_on_leadership(
     stop: Shutdown,
 ) {
     let stopping = stop.clone();
+    let leader = gate.clone();
     run_each_leadership(gate, stop, move || {
         let deps = deps.clone();
         let writer = writer.clone();
         let stopping = stopping.clone();
+        let gate = leader.clone();
         async move {
-            resume_interrupted(&deps, writer, &|| stopping.is_triggered()).await;
+            resume_while_leader(&deps, writer, &gate, &stopping).await;
         }
     })
     .await;
+}
+
+/// One resume pass that also ends, between users, when `gate` stops being the leader: a demoted replica must not carry on erasing.
+pub async fn resume_while_leader(deps: &TurnDeps, writer: Arc<dyn SecretWriter>, gate: &LeaderGate, stopping: &Shutdown) -> usize {
+    resume_interrupted(deps, writer, &|| stopping.is_triggered() || !gate.is_leader()).await
 }
 
 #[cfg(test)]

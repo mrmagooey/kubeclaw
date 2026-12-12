@@ -1041,3 +1041,41 @@ async fn the_self_erase_family_is_exposed_at_zero() {
         );
     }
 }
+
+/// HA-D7: a replica that is no longer the leader does not resume erases (the stop condition includes the gate).
+#[tokio::test]
+async fn a_demoted_replica_does_not_resume_an_interrupted_erase() {
+    use kubeclaw_broker::shutdown::Shutdown;
+    use kubeclaw_coordinator::leader::LeaderGate;
+    let h = H::start(Wiring::Enabled).await;
+    h.seed_service("acme").await;
+    kubeclaw_store::audit::insert_audit(
+        &h.pool,
+        h.alice,
+        "admin",
+        &format!("user:{}", h.alice),
+        "allow",
+        "self-erase confirmed",
+        Some("self"),
+    )
+    .await
+    .unwrap();
+    kubeclaw_store::rbac::set_user_status_as(&h.pool, "alice", false, Some(h.alice))
+        .await
+        .unwrap();
+    let deps = TurnDeps {
+        turn_control: h.turns.clone(),
+        ..common::test_deps(h.pool.clone())
+    };
+    let (_trigger, stop) = Shutdown::channel();
+    assert_eq!(
+        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::follower(), &stop).await,
+        0
+    );
+    assert_eq!(h.status().await, ("disabled".to_string(), false), "a follower erased nothing");
+    assert_eq!(
+        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::always(), &stop).await,
+        1
+    );
+    assert_eq!(h.status().await, ("disabled".to_string(), true), "the leader finished it");
+}

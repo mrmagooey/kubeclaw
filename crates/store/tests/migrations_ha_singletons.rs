@@ -71,6 +71,7 @@ async fn the_ha_singletons_migration_adds_nullable_supervisor_instance_and_write
         &pool,
         &HealthRow {
             seq: 1,
+            writer: None,
             name: "docs".into(),
             status: "healthy".into(),
             consecutive_failures: 0,
