@@ -205,6 +205,14 @@ fn a_due_schedule_fires_exactly_once_across_two_replicas_and_exactly_one_replica
         assert_eq!(allows, "1", "schedule {id} has {allows} allow audit row(s)");
     }
 
+    // Both replicas must have lived through the whole test, or "once" and "one leader" would pass vacuously.
+    assert_eq!(replicas.pods.len(), 2, "two coordinator pods expected");
+    let alive = count(
+        "SELECT count(*) FROM coordinator_instance WHERE stopped_at IS NULL AND last_seen_at > now() - interval '15 seconds'"
+            .to_string(),
+    )?;
+    assert_eq!(alive, "2", "both replicas must still be alive, got {alive}");
+
     let holders = lock_holders()?;
     assert_eq!(
         holders, "1",
