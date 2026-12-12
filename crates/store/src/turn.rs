@@ -880,21 +880,44 @@ pub async fn request_cancel(
     Ok(CancelRequest::Requested(row))
 }
 
-/// The unfinished turns owned by `owner` that carry a cancel request, oldest request first.
+/// What the owner's cancel poll needs of a flagged turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelFlag {
+    pub id: Uuid,
+    pub principal_id: Uuid,
+    pub cancel_requested_by: Option<Uuid>,
+    pub cancel_requested_at: DateTime<Utc>,
+}
+
+/// A page of the unfinished turns owned by `owner` that carry a cancel request, oldest request first, strictly after `after`
+/// (the `(cancel_requested_at, id)` of the last row of the previous page; `None` for the first page).
 pub async fn list_cancel_requested(
     pool: &PgPool,
     owner: Uuid,
+    after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
-) -> Result<Vec<TurnRow>, sqlx::Error> {
-    sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM turn WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
-         ORDER BY cancel_requested_at, id LIMIT $2"
-    ))
+) -> Result<Vec<CancelFlag>, sqlx::Error> {
+    let (after_at, after_id) = after.unzip();
+    let rows = sqlx::query(
+        "SELECT id, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
+         WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
+           AND ($2::timestamptz IS NULL OR (cancel_requested_at, id) > ($2, $3)) \
+         ORDER BY cancel_requested_at, id LIMIT $4",
+    )
     .bind(owner)
+    .bind(after_at)
+    .bind(after_id)
     .bind(limit)
     .fetch_all(pool)
-    .await?
-    .iter()
-    .map(TurnRow::from_row)
-    .collect()
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(CancelFlag {
+                id: r.try_get("id")?,
+                principal_id: r.try_get("principal_id")?,
+                cancel_requested_by: r.try_get("cancel_requested_by")?,
+                cancel_requested_at: r.try_get("cancel_requested_at")?,
+            })
+        })
+        .collect()
 }

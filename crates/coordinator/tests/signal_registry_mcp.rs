@@ -105,6 +105,17 @@ struct Replica {
 }
 
 async fn replica(pool: &PgPool, url: &str, ring: &KeyRing, shutdown: &Shutdown) -> Replica {
+    replica_with(pool, url, ring, shutdown, true).await
+}
+
+/// `broadcast` is the active-mode setting: a single coordinator does not send `kc_mcp_cancel`.
+async fn replica_with(
+    pool: &PgPool,
+    url: &str,
+    ring: &KeyRing,
+    shutdown: &Shutdown,
+    broadcast: bool,
+) -> Replica {
     let callee = Arc::new(Blocker::default());
     let live = Arc::new(LiveTurns::default());
     let state = GatewayState::try_new(
@@ -117,7 +128,8 @@ async fn replica(pool: &PgPool, url: &str, ring: &KeyRing, shutdown: &Shutdown) 
     )
     .unwrap()
     .with_capabilities(callee.clone())
-    .with_mcp_deadline(Duration::from_secs(20));
+    .with_mcp_deadline(Duration::from_secs(20))
+    .with_cancel_broadcast(broadcast);
     let agents = common::wire_launcher(
         &state,
         kubeclaw_coordinator::turn::TurnDeps {
@@ -499,6 +511,35 @@ async fn a_cancel_that_finds_no_local_call_notifies_and_changes_nothing() {
     assert!(!n.payload().contains("ursula") && !n.payload().contains("t1"));
     assert_eq!(a.callee.dialled.load(Ordering::SeqCst), 0);
     assert!(!a.callee.dropped.load(Ordering::SeqCst));
+    w.trigger.fire();
+}
+
+#[tokio::test]
+async fn a_cancel_that_finds_no_local_call_sends_no_notify_in_single_mode() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    seed_capabilities(&w.pool).await;
+    let (_, token) = turn_user(&w, "ursula").await;
+    let a = replica_with(&w.pool, &w.url, &w.ring, &w.shutdown, false).await;
+    let _live = a
+        .live
+        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
+        .unwrap();
+    let mut plain = PgListener::connect(&w.url).await.unwrap();
+    plain.listen("kc_mcp_cancel").await.unwrap();
+    assert_eq!(cancel(a.addr, &token, 9).await, 202);
+    // A positive control follows on the same channel: had the cancel notified, it would arrive first.
+    kubeclaw_store::signal::notify_pool(
+        &w.pool,
+        kubeclaw_store::signal::Channel::McpCancel,
+        "control",
+    )
+    .await;
+    let n = tokio::time::timeout(Duration::from_secs(10), plain.recv())
+        .await
+        .expect("the control notify arrives")
+        .unwrap();
+    assert_eq!(n.payload(), "control", "no notify was sent by the cancel");
     w.trigger.fire();
 }
 

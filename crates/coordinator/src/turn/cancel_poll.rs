@@ -16,23 +16,33 @@ use super::control::{Canceller, TurnCancel, TurnControl};
 use crate::signal_bus::{CancelTopic, SignalBus, Subscription};
 use crate::supervise::{FailureEpisode, PassResult, Transition};
 
-/// Rows read per pass; more are picked up by the next pass (each cancelled turn leaves the flagged-and-unfinished set soon).
+/// Rows read per page of a pass.
 const BATCH: i64 = 64;
 
-/// One pass: cancels each of this replica's flagged unfinished turns that is live in `turns`. Returns how many it newly cancelled.
+/// One pass: cancels each of this replica's flagged unfinished turns that is live in `turns`, paging by `(cancel_requested_at, id)` until
+/// a short page so stale flagged rows (queued, or owned by a dead run) cannot hide a newer live one. Returns how many it newly cancelled.
 pub async fn pass(pool: &PgPool, instance: Uuid, turns: &TurnControl) -> anyhow::Result<usize> {
-    let rows = kubeclaw_store::turn::list_cancel_requested(pool, instance, BATCH).await?;
     let mut cancelled = 0;
-    for row in rows {
-        // A null requester cancels as the turn's own principal.
-        let by = PrincipalId(row.cancel_requested_by.unwrap_or(row.principal_id));
-        match turns.cancel_turn(&row.id.to_string(), Canceller::Admin(by)) {
-            TurnCancel::Running | TurnCancel::Queued => cancelled += 1,
-            // Already cancelling, or not live here (queued and not in memory, or already ending): nothing to do.
-            TurnCancel::AlreadyCancelling | TurnCancel::NotFound => {}
+    let mut after = None;
+    loop {
+        let rows =
+            kubeclaw_store::turn::list_cancel_requested(pool, instance, after, BATCH).await?;
+        for row in &rows {
+            // A null requester cancels as the turn's own principal.
+            let by = PrincipalId(row.cancel_requested_by.unwrap_or(row.principal_id));
+            match turns.cancel_turn(&row.id.to_string(), Canceller::Admin(by)) {
+                TurnCancel::Running | TurnCancel::Queued => cancelled += 1,
+                // Already cancelling, or not live here (queued and not in memory, or already ending): nothing to do.
+                TurnCancel::AlreadyCancelling | TurnCancel::NotFound => {}
+            }
+        }
+        match rows.last() {
+            Some(last) if rows.len() as i64 == BATCH => {
+                after = Some((last.cancel_requested_at, last.id))
+            }
+            _ => return Ok(cancelled),
         }
     }
-    Ok(cancelled)
 }
 
 /// Starts the supervised `turn_cancel_poll` loop: a pass now, then one per `kc_cancel` signal, bus (re)connect or `poll`, until
@@ -202,6 +212,21 @@ mod tests {
         assert_eq!(pass(&w.pool, OWN, &w.turns).await.unwrap(), 0);
         assert!(!cancelled(&w, foreign));
         assert!(!cancelled(&w, ended));
+    }
+
+    #[tokio::test]
+    async fn stale_flagged_rows_cannot_starve_a_newer_live_one() {
+        let w = world().await;
+        let mut guards = Vec::new();
+        for n in 0..70 {
+            let (id, g) = running(&w, &format!("stale{n}"), OWN, false).await;
+            guards.push(g);
+            request_cancel(&w.pool, id, w.admin).await.unwrap();
+        }
+        let (live, _g) = running(&w, "live", OWN, true).await;
+        request_cancel(&w.pool, live, w.admin).await.unwrap();
+        assert_eq!(pass(&w.pool, OWN, &w.turns).await.unwrap(), 1);
+        assert!(cancelled(&w, live));
     }
 
     #[tokio::test]

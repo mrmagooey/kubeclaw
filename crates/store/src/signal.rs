@@ -52,7 +52,7 @@ impl Channel {
     ];
 
     /// The Postgres channel name.
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Channel::Cancel => "kc_cancel",
             Channel::Queue => "kc_queue",

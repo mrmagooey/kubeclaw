@@ -160,13 +160,24 @@ async fn list_cancel_requested_returns_only_own_unfinished_flagged_rows() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let rows = list_cancel_requested(&w.pool, A, 10).await.unwrap();
+    let rows = list_cancel_requested(&w.pool, A, None, 10).await.unwrap();
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     assert_eq!(ids, vec![mine_old, mine_new]);
     assert!(!ids.contains(&unflagged));
-    let limited = list_cancel_requested(&w.pool, A, 1).await.unwrap();
+    let limited = list_cancel_requested(&w.pool, A, None, 1).await.unwrap();
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].id, mine_old);
+    let key = (limited[0].cancel_requested_at, limited[0].id);
+    let next = list_cancel_requested(&w.pool, A, Some(key), 1)
+        .await
+        .unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id, mine_new, "the page after the cursor");
+    let key = (next[0].cancel_requested_at, next[0].id);
+    assert!(list_cancel_requested(&w.pool, A, Some(key), 1)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -179,7 +190,7 @@ async fn the_cancel_flag_survives_take_over() {
     assert_eq!(row.owner_instance, B);
     assert!(row.cancel_requested_at.is_some());
     assert_eq!(row.cancel_requested_by, Some(w.user));
-    let mine = list_cancel_requested(&w.pool, B, 10).await.unwrap();
+    let mine = list_cancel_requested(&w.pool, B, None, 10).await.unwrap();
     assert_eq!(mine.len(), 1);
 }
 

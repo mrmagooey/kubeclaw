@@ -125,6 +125,19 @@ fn a_turn_cancelled_through_replica_b_stops_on_replica_a() -> Result<()> {
     clean();
     let _clean = CleanOnExit;
 
+    // Everything the cancel needs is ready before the turn starts: the tool's hold is only 10 s, and a login or a port-forward
+    // after the turn is running would eat it.
+    let http = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("building the HTTP client")?;
+    let mut admin_access = Vec::new();
+    for pod in &replicas.pods {
+        let pf = port_forward_to_pod(pod, 9002)?;
+        let token = login(&http, &base(&pf))?;
+        admin_access.push((pod.clone(), pf, token));
+    }
+
     let binary = channel_http_binary()?;
     let entry_pf = port_forward_to_pod(&replicas.pods[0], 9000)?;
     let adapter = ChannelHttpProcess::start(
@@ -167,15 +180,13 @@ fn a_turn_cancelled_through_replica_b_stops_on_replica_a() -> Result<()> {
         .clone();
     eprintln!("turn {turn_id} runs on {owner_pod}; cancelling through {other_pod}");
 
-    let other_pf = port_forward_to_pod(&other_pod, 9002)?;
-    let http = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("building the HTTP client")?;
-    let token = login(&http, &base(&other_pf))?;
+    let (_, other_pf, token) = admin_access
+        .iter()
+        .find(|(pod, _, _)| *pod == other_pod)
+        .with_context(|| format!("no admin access prepared for {other_pod}"))?;
     let resp = http
-        .post(format!("{}/admin/turns/{turn_id}/cancel", base(&other_pf)))
-        .bearer_auth(&token)
+        .post(format!("{}/admin/turns/{turn_id}/cancel", base(other_pf)))
+        .bearer_auth(token)
         .send()
         .context("POST /admin/turns/:id/cancel")?;
     let status = resp.status().as_u16();

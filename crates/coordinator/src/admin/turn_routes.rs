@@ -119,6 +119,9 @@ fn row_json(t: &kubeclaw_store::turn::TurnRow, users: &UserRefs) -> serde_json::
     })
 }
 
+/// The bound on the row write that follows a local cancel.
+const FLAG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Records the cancel on the turn's row and notifies `kc_cancel` (HA R6), so the owning replica cancels it whether or not it is this one.
 /// `Ok(None)` when no unfinished row exists.
 async fn flag_row(
@@ -183,9 +186,11 @@ pub async fn cancel_turn_route(
         TurnCancel::Queued => ("queued", StatusCode::ACCEPTED),
         TurnCancel::NotFound => return cancel_remote(&state, id, principal).await,
     };
-    // The local cancel stands whatever this write does; the row flag makes the cancel durable and visible to the other replicas.
-    // A failure was logged by `flag_row`.
-    let _ = flag_row(&state, id, principal).await;
+    // The local cancel stands whatever this write does; the row flag makes the cancel durable. A failure was logged by `flag_row`;
+    // the write is bounded so a saturated pool cannot hold the reply.
+    if tokio::time::timeout(FLAG_TIMEOUT, flag_row(&state, id, principal)).await.is_err() {
+        tracing::warn!(turn = %id, "recording an admin turn cancel timed out; the local cancel stands");
+    }
     tracing::info!(
         admin = %principal.0, kind = "turn", name = %turn_id, action = "cancel",
         outcome = was, "admin turn cancel"
@@ -200,12 +205,12 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
     use super::openapi::doc;
     use super::openapi::schema::*;
     vec![
-        doc("GET", "/admin/turns", "List the live turns (running and queued) of this replica, oldest first.", "turns")
+        doc("GET", "/admin/turns", "List the live turns (running and queued) of this coordinator, oldest first.", "turns")
             .paged()
             .query("user", string(), "Only turns of this user (username).")
             .ok(200, page(r("Turn"))),
         doc("GET", "/admin/turns/:turn_id", "One live turn.", "turns").ok(200, r("Turn")),
-        doc("POST", "/admin/turns/:turn_id/cancel", "Cancel a turn: one live on this replica is cancelled at once, any other unfinished turn is cancelled through its row by the replica that owns it (202 requested, 200 when it is already cancelling, 404 unknown or ended).", "turns")
+        doc("POST", "/admin/turns/:turn_id/cancel", "Cancel a turn. A turn running here is cancelled at once; any other unfinished turn is cancelled through its row (202; 200 if already requested; 404 when unknown or ended) and stops within about 2 s.", "turns")
             .ok(202, r("Turn"))
             .ok(200, r("Turn")),
     ]

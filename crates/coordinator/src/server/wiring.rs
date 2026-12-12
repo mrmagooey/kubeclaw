@@ -744,7 +744,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_pending_attachments(pending_attachments.clone())
         .with_large_reads(large_reads.clone())
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
-        .with_token_reviewer(token_reviewer),
+        .with_token_reviewer(token_reviewer).with_cancel_broadcast(deps.background.singletons().is_active()),
     );
     wire_launcher(&gateway_state, &agent_launcher)?;
     gateway_state.set_activity(turn_control.activity().clone());
