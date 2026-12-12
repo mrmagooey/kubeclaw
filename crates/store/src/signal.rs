@@ -109,6 +109,40 @@ pub enum Event {
     Reconnected,
 }
 
+/// Maps a received notification to an event; `None` for a channel that is not one of the bus's.
+fn to_event(channel: &str, payload: &str) -> Option<Event> {
+    Some(Event::Notification {
+        channel: Channel::parse(channel)?,
+        payload: payload.to_string(),
+    })
+}
+
+/// The dedicated single-connection pool behind the listener: application name, keepalives and a 5 s `statement_timeout` (an idle
+/// LISTEN session runs no other statement, and sqlx's re-LISTEN after a reconnect has no timeout of its own).
+#[doc(hidden)]
+pub fn bus_pool(url: &str) -> anyhow::Result<PgPool> {
+    let options = PgConnectOptions::from_str(url)
+        .context("parsing the database url")?
+        .application_name(APPLICATION_NAME)
+        .log_statements(tracing::log::LevelFilter::Debug);
+    Ok(PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(1)
+        .acquire_timeout(BOUND)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                for (statement, e) in crate::singleton::set_keepalives(conn).await {
+                    tracing::warn!(error = %e, statement, "could not set a keepalive on the signal bus session");
+                }
+                sqlx::query("SET statement_timeout = '5s'")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(options))
+}
+
 /// The dedicated LISTEN connection: one connection outside any shared pool, all eight channels, server-side keepalives.
 pub struct Listener {
     inner: PgListener,
@@ -117,23 +151,7 @@ pub struct Listener {
 impl Listener {
     /// Connects and listens to every channel, each step bounded by five seconds.
     pub async fn connect(url: &str) -> anyhow::Result<Listener> {
-        let options = PgConnectOptions::from_str(url)
-            .context("parsing the database url")?
-            .application_name(APPLICATION_NAME)
-            .log_statements(tracing::log::LevelFilter::Debug);
-        let pool = PgPoolOptions::new()
-            .min_connections(0)
-            .max_connections(1)
-            .acquire_timeout(BOUND)
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    for (statement, e) in crate::singleton::set_keepalives(conn).await {
-                        tracing::warn!(error = %e, statement, "could not set a keepalive on the signal bus session");
-                    }
-                    Ok(())
-                })
-            })
-            .connect_lazy_with(options);
+        let pool = bus_pool(url)?;
         let mut inner = tokio::time::timeout(BOUND, PgListener::connect_with(&pool))
             .await
             .context("connecting the signal bus listener timed out")?
@@ -147,20 +165,36 @@ impl Listener {
     }
 
     /// The next event. A lost connection is reported as [`Event::Reconnected`] once sqlx has re-established it and listened again;
-    /// an error means the connection could not be re-established now (call again to retry, or drop the listener).
+    /// an error means the connection could not be re-established now: a later call retries the reconnect (or drop the listener). The
+    /// re-`LISTEN` runs inside sqlx and is bounded by the session `statement_timeout`, so a stalled backend errors rather than hangs.
     pub async fn recv(&mut self) -> anyhow::Result<Event> {
         loop {
             match self.inner.try_recv().await.context("signal bus recv")? {
                 None => return Ok(Event::Reconnected),
                 Some(n) => {
-                    if let Some(channel) = Channel::parse(n.channel()) {
-                        return Ok(Event::Notification {
-                            channel,
-                            payload: n.payload().to_string(),
-                        });
+                    if let Some(ev) = to_event(n.channel(), n.payload()) {
+                        return Ok(ev);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_foreign_channel_maps_to_no_event_and_a_bus_channel_to_one() {
+        assert_eq!(to_event("kc_unrelated", "x"), None);
+        assert_eq!(to_event("", "x"), None);
+        assert_eq!(
+            to_event("kc_queue", "h"),
+            Some(Event::Notification {
+                channel: Channel::Queue,
+                payload: "h".into()
+            })
+        );
     }
 }

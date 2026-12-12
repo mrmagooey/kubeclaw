@@ -853,29 +853,28 @@ pub async fn request_cancel(
     by: Uuid,
 ) -> Result<CancelRequest, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // The prior flag is read under the row lock, so exactly one concurrent requester sees `None` and notifies.
-    let prior: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
-        "SELECT cancel_requested_at FROM turn WHERE id = $1 AND state <> 'ended' FOR UPDATE",
-    )
+    // The row lock serialises concurrent requesters: exactly one sees the flag unset and notifies.
+    let found = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE id = $1 AND state <> 'ended' FOR UPDATE"
+    ))
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((prior,)) = prior else {
+    let Some(found) = found else {
         return Ok(CancelRequest::NotLive);
     };
+    let row = TurnRow::from_row(&found)?;
+    if row.cancel_requested_at.is_some() {
+        return Ok(CancelRequest::AlreadyRequested(row));
+    }
     let row = sqlx::query(&format!(
-        "UPDATE turn SET cancel_requested_at = coalesce(cancel_requested_at, now()), \
-         cancel_requested_by = coalesce(cancel_requested_by, $2) WHERE id = $1 AND state <> 'ended' RETURNING {COLUMNS}"
+        "UPDATE turn SET cancel_requested_at = now(), cancel_requested_by = $2 WHERE id = $1 RETURNING {COLUMNS}"
     ))
     .bind(id)
     .bind(by)
     .fetch_one(&mut *tx)
     .await?;
     let row = TurnRow::from_row(&row)?;
-    if prior.is_some() {
-        tx.commit().await?;
-        return Ok(CancelRequest::AlreadyRequested(row));
-    }
     crate::signal::notify(&mut tx, crate::signal::Channel::Cancel, &id.to_string()).await?;
     tx.commit().await?;
     Ok(CancelRequest::Requested(row))

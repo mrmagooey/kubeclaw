@@ -128,10 +128,11 @@ async fn a_killed_listener_backend_yields_reconnected_then_delivers_again() {
 }
 
 #[tokio::test]
-async fn an_unknown_channel_is_skipped() {
+async fn an_unlistened_channel_is_not_delivered() {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let mut l = Listener::connect(g.url()).await.unwrap();
-    // Not LISTENed by the bus, so nothing arrives; a known channel after it is the next event.
+    // Not LISTENed by the bus, so nothing arrives; a known channel after it is the next event (the skip of a foreign channel name
+    // is unit-tested on the pure mapping in src/signal.rs).
     sqlx::query("SELECT pg_notify('kc_unrelated', 'x')")
         .execute(&pool)
         .await
@@ -148,4 +149,22 @@ async fn an_unknown_channel_is_skipped() {
             payload: "s1".into()
         }
     );
+}
+
+#[tokio::test]
+async fn the_listener_session_carries_a_five_second_statement_timeout() {
+    // A stalled re-LISTEN cannot be provoked portably (LISTEN takes no blocking lock), so this pins the setting that bounds it: the
+    // pool every listener (and every reconnect) draws its connection from sets it in `after_connect`.
+    let (_pool, g) = kubeclaw_test_support::fresh_db().await;
+    let bus = kubeclaw_store::signal::bus_pool(g.url()).unwrap();
+    let t: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&bus)
+        .await
+        .unwrap();
+    assert_eq!(t, "5s");
+    let name: String = sqlx::query_scalar("SHOW application_name")
+        .fetch_one(&bus)
+        .await
+        .unwrap();
+    assert_eq!(name, APPLICATION_NAME);
 }

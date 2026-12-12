@@ -182,3 +182,61 @@ async fn the_cancel_flag_survives_take_over() {
     let mine = list_cancel_requested(&w.pool, B, 10).await.unwrap();
     assert_eq!(mine.len(), 1);
 }
+
+#[tokio::test]
+async fn two_racing_requests_yield_one_requested_one_already_and_one_notification() {
+    let w = world().await;
+    let id = add(&w, "r1", A, true).await;
+    let mut l = Listener::connect(w.g.url()).await.unwrap();
+    let other = Uuid::new_v4();
+    let (a, b) = tokio::join!(
+        request_cancel(&w.pool, id, w.user),
+        request_cancel(&w.pool, id, other)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let requested = [&a, &b]
+        .iter()
+        .filter(|r| matches!(r, CancelRequest::Requested(_)))
+        .count();
+    let already = [&a, &b]
+        .iter()
+        .filter(|r| matches!(r, CancelRequest::AlreadyRequested(_)))
+        .count();
+    assert_eq!((requested, already), (1, 1));
+    let winner = [a, b]
+        .into_iter()
+        .find_map(|r| match r {
+            CancelRequest::Requested(row) => Some(row),
+            _ => None,
+        })
+        .unwrap();
+    let stored = get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(stored.cancel_requested_by, winner.cancel_requested_by);
+    assert_eq!(
+        cancels(&mut l, Duration::from_millis(500)).await,
+        vec![id.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_racing_a_turn_end_never_flags_an_ended_row() {
+    let w = world().await;
+    let id = add(&w, "r1", A, true).await;
+    let f = kubeclaw_store::fence::Fence {
+        turn: id,
+        owner: A,
+        execution: 0,
+    };
+    let (req, ended) = tokio::join!(
+        request_cancel(&w.pool, id, w.user),
+        end(&w.pool, &f, EndReason::Completed)
+    );
+    assert!(ended.unwrap(), "the end is never refused by the flag");
+    let row = get(&w.pool, id).await.unwrap().unwrap();
+    assert_eq!(row.state, TurnState::Ended);
+    match req.unwrap() {
+        CancelRequest::Requested(_) => assert!(row.cancel_requested_at.is_some()),
+        CancelRequest::NotLive => assert!(row.cancel_requested_at.is_none()),
+        CancelRequest::AlreadyRequested(_) => panic!("first request cannot be already"),
+    }
+}
