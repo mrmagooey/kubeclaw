@@ -141,6 +141,8 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
+- Coordinator: admin sessions and login throttles are stored in the database. No operator setting changes.
+  - Admin login sessions are now stored in the database (SHA-256 of the token, 1 h lifetime unchanged) and survive a coordinator restart; the upgrade ends every current session once, so users log in again. The login throttle and the failed approval-code throttle are also stored, so a restart no longer clears a backoff. Expired sessions and idle throttle rows are pruned hourly.
 - Coordinator: dead-owner recovery (coordinator HA, R3). No operator setting changes.
   - Recovery claims the turns of dead owners (instance lock free, heartbeat older than 15 s, no instance row, or a lapsed lease) instead of every row of another instance, and the 30 s pass now resumes a dead owner's running turn like startup does. Approvals are cancelled per recovered turn, and a pending approval that belongs to no turn or agent run is cancelled 30 s after its expiry instead of at startup. A turn of another process that is alive is not touched.
 - Coordinator: turn fencing (coordinator HA, R2). No operator setting changes.

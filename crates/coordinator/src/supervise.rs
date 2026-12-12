@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 /// The loops started unconditionally by `kubeclaw-coordinator`.
 pub const LOOP_NAMES: &[&str] = &[
+    "admin_state_prune",
     "channel_outbox",
     "service_notice",
     "hook_notice",
@@ -43,7 +44,7 @@ pub const LOOP_NAMES: &[&str] = &[
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
 /// `singleton_lock` (the singleton lock hook, on in production), `instance_heartbeat`, `instance_lock`, `leader_lock` and `leader_try` (the replica loops, which
-/// exist only when a `Replica` does).
+/// exist only when a `Replica` does), `registry_sync` (active mode only).
 pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "parked_notice",
     "activity_sweeper",
@@ -52,6 +53,7 @@ pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "leader_lock",
     "instance_heartbeat",
     "leader_try",
+    "registry_sync",
 ];
 
 /// How a loop behaves when several coordinators run active/active (HA-D7), pinned by [`LOOP_CLASSES`].
@@ -73,6 +75,7 @@ pub enum LoopClass {
 /// classified here, which forces the question "what happens when two replicas run it".
 pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("activity_sweeper", LoopClass::PerReplica),
+    ("admin_state_prune", LoopClass::Leader),
     ("approval_pruner", LoopClass::Idempotent),
     ("background_heartbeat", LoopClass::Cas),
     ("capability_prober", LoopClass::Leader),
@@ -89,6 +92,7 @@ pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("output_rules_refresher", LoopClass::PerReplica),
     ("parked_notice", LoopClass::SkipLocked),
     ("readiness_checker", LoopClass::PerReplica),
+    ("registry_sync", LoopClass::PerReplica),
     ("retention", LoopClass::Idempotent),
     ("scheduler", LoopClass::Cas),
     ("service_notice", LoopClass::SkipLocked),
@@ -578,6 +582,6 @@ mod tests {
         assert_eq!(sorted.len(), classed.len(), "a loop is classified twice");
         assert_eq!(classed, named);
         let leaders: Vec<&str> = LOOP_CLASSES.iter().filter(|(_, c)| *c == LoopClass::Leader).map(|(n, _)| *n).collect();
-        assert_eq!(leaders, ["capability_prober", "service_reaper"]);
+        assert_eq!(leaders, ["admin_state_prune", "capability_prober", "service_reaper"]);
     }
 }

@@ -48,8 +48,8 @@ token (or key) is, until when it lives, what it may do and what this server supp
 route's access class is a grant on an `admin:*` resource, and no `/v1/*` route's access class is a grant. There is no exception today.
 
 - **Session bearer token.** Obtained from `POST /v1/session` with a local username and password, or an OIDC `id_token`.
-  A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions live in the coordinator's
-  memory: a coordinator restart ends them all, and an expired or unknown token is a `401`. Log in again.
+  A session lasts **one hour** from login (3600 s, fixed, not extended by use). Sessions are stored in the database
+  (a digest of the token, never the token): a coordinator restart does not end them, and an expired or unknown token is a `401`. Log in again.
 - **API keys.** Non-interactive clients use a long-lived, revocable API key instead of a session: send
   `Authorization: Bearer kcak_...`. A key authenticates as its owning user with exactly that user's grants, and stops
   working when it is revoked, expires, or its owner is disabled (all answered with the same `401`). Keys are created

@@ -385,6 +385,36 @@ impl CapabilityHealth {
         Ok(())
     }
 
+    /// The registry generation moved (HA R5): resets every entry that is not `unknown` and has no row any more. A manifest PUT or a
+    /// delete removes the row in its own transaction, and the replica that wrote it called `reset`/`forget` itself; this is that
+    /// effect on every other replica. `reset` bumps the entry's epoch, which is part of the listing cache key. Entries with a row
+    /// are left alone (`reload` owns them). A no-op without a pool.
+    pub async fn sync_deleted(&self) -> anyhow::Result<()> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let Some(pool) = &inner.pool else {
+            return Ok(());
+        };
+        let rows = store::load_all(pool).await?;
+        let with_row: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.name.as_str()).collect();
+        let stale: Vec<String> = self
+            .with_entries(|m| {
+                m.iter()
+                    .filter(|(n, e)| {
+                        e.state.status != Status::Unknown && !with_row.contains(n.as_str())
+                    })
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in stale {
+            self.reset(&name);
+        }
+        Ok(())
+    }
+
     fn with_entries<R>(&self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> Option<R> {
         let inner = self.inner.as_ref()?;
         let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
@@ -1081,6 +1111,73 @@ mod tests {
             serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11.000Z",
                                "last_checked_at": "2026-10-08T14:02:39.000Z", "last_error": "connect_refused"})
         );
+    }
+
+    // `sync_deleted` (HA R5), real Postgres.
+    async fn put_cap(pool: &PgPool, name: &str) {
+        kubeclaw_store::registry::put_capability(
+            pool,
+            &kubeclaw_store::registry::CapabilityManifest {
+                upstream: None,
+                tools: None,
+                approval_tools: Vec::new(),
+                parallel_tools: Vec::new(),
+                name: name.to_string(),
+                image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                endpoint: format!("http://{name}.acme.svc.cluster.local:8080/mcp"),
+                credentials: vec![],
+                user_credentials: Vec::new(),
+                hooks: vec![],
+                hook_config: Default::default(),
+                uses: Default::default(),
+                identity_claims: None,
+                workload: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_deleted_resets_an_entry_whose_row_vanished_and_bumps_its_epoch() {
+        let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
+        put_cap(&pool, "docs").await;
+        let h = CapabilityHealth::new(pool.clone());
+        let e = h.epoch("docs");
+        h.record("docs", e, fail(ErrorClass::ConnectRefused, None));
+        h.wait_for_writes().await;
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Degraded);
+        // Another replica's PUT with a changed manifest deleted the row.
+        store::delete(&pool, "docs").await.unwrap();
+        let before = h.epoch("docs");
+        h.sync_deleted().await.unwrap();
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Unknown);
+        assert!(
+            h.epoch("docs") > before,
+            "the epoch moves, so an old observation and listing key are dead"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_deleted_leaves_unknown_entries_and_entries_with_rows_alone() {
+        let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
+        put_cap(&pool, "kept").await;
+        put_cap(&pool, "fresh").await;
+        let h = CapabilityHealth::new(pool.clone());
+        let e = h.epoch("kept");
+        h.record("kept", e, fail(ErrorClass::ConnectRefused, None));
+        h.wait_for_writes().await;
+        h.reset("fresh");
+        let (kept_epoch, fresh_epoch) = (h.epoch("kept"), h.epoch("fresh"));
+        h.sync_deleted().await.unwrap();
+        assert_eq!(h.epoch("kept"), kept_epoch);
+        assert_eq!(h.epoch("fresh"), fresh_epoch);
+        assert_eq!(h.snapshot("kept").unwrap().status, Status::Degraded);
+        // No pool: a no-op.
+        CapabilityHealth::in_memory(system_clock())
+            .sync_deleted()
+            .await
+            .unwrap();
     }
 }
 

@@ -37,6 +37,8 @@ pub mod outbox_metrics;
 pub mod retention;
 pub mod readiness;
 pub mod registration;
+pub mod admin_prune;
+pub mod registry_sync;
 pub mod schedule;
 pub mod secrets;
 pub mod server;

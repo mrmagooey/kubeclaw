@@ -271,10 +271,16 @@ pub async fn seed_e2e_fixture(pool: &PgPool, f: &SeedFixture<'_>) -> anyhow::Res
         .await?;
     }
 
+    commit_with_bump(tx).await?;
+    Ok(user_id)
+}
+
+/// Seeding writes registry tables, so it bumps the registry generation like every other writer, then commits.
+async fn commit_with_bump(mut tx: sqlx::Transaction<'_, sqlx::Postgres>) -> anyhow::Result<()> {
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit()
         .await
-        .context("committing seed-e2e-fixture transaction")?;
-    Ok(user_id)
+        .context("committing seed-e2e-fixture transaction")
 }
 
 /// Grants `invoke` on `resource` to both `user_id` (the principal's own
