@@ -78,11 +78,16 @@ impl<'a> Admission<'a> {
     async fn dead_set(&mut self, me: Uuid) -> &HashSet<Uuid> {
         if self.dead.is_none() {
             let s = self.deps.background.singletons();
-            let set = match dead_supervisors(&self.deps.pool, s.probe().as_ref(), me).await {
-                Ok(set) => set,
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "job supervision: finding dead supervisors failed; foreign rows are left alone this pass");
-                    HashSet::new()
+            // Only the leader adopts, so a non-leader has no use for the dead set and runs no lock probes.
+            let set = if !s.gate().is_leader() {
+                HashSet::new()
+            } else {
+                match dead_supervisors(&self.deps.pool, s.probe().as_ref(), me).await {
+                    Ok(set) => set,
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "job supervision: finding dead supervisors failed; foreign rows are left alone this pass");
+                        HashSet::new()
+                    }
                 }
             };
             self.dead = Some(set);

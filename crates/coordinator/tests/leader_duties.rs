@@ -116,41 +116,136 @@ async fn a_follower_prober_tick_dials_no_capability_and_reports_ok() {
     task.await.unwrap();
 }
 
+/// A client that records the health snapshot the first time it is asked to list tools (the prober's first dial).
+struct SnapshotSpy {
+    health: kubeclaw_coordinator::capability::health::CapabilityHealth,
+    first: std::sync::Mutex<Option<Option<kubeclaw_coordinator::capability::health::HealthState>>>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_coordinator::capability::CapabilityClient for SnapshotSpy {
+    async fn list_tools(
+        &self,
+        _endpoint: &str,
+        _token: &str,
+    ) -> anyhow::Result<Vec<kubeclaw_coordinator::capability::McpTool>> {
+        let mut first = self.first.lock().unwrap();
+        if first.is_none() {
+            *first = Some(self.health.snapshot("probed"));
+        }
+        Ok(vec![tool("search")])
+    }
+
+    async fn call_tool(
+        &self,
+        _endpoint: &str,
+        _token: &str,
+        _tool: &str,
+        _arguments: serde_json::Value,
+        _delegation: Option<&str>,
+        _call: &kubeclaw_coordinator::capability::CallContext,
+    ) -> anyhow::Result<kubeclaw_coordinator::capability::CallResult> {
+        anyhow::bail!("the prober never calls a tool")
+    }
+}
+
 #[tokio::test]
-async fn a_promoted_prober_reloads_the_health_rows_another_writer_wrote() {
+async fn a_prober_started_as_leader_reloads_health_before_its_first_probe() {
     use kubeclaw_coordinator::capability::health::{CapabilityHealth, Status};
     use kubeclaw_store::capability_health::{self as store_health, HealthRow};
     let _s = SERIAL.lock().await;
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     seed_capability(&pool, "probed", "http://probed.test/mcp", &[]).await;
-    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    // Loaded at start with no row; then the previous leader writes one.
+    let health = CapabilityHealth::load(pool.clone()).await.unwrap();
+    store_health::upsert(
+        &pool,
+        &HealthRow {
+            name: "probed".into(),
+            status: "degraded".into(),
+            consecutive_failures: 2,
+            last_ok_at: None,
+            last_checked_at: None,
+            last_error: Some("timeout".into()),
+            seq: 7,
+            writer: Some(Uuid::new_v4()),
+            updated_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    let spy = Arc::new(SnapshotSpy {
+        health: health.clone(),
+        first: std::sync::Mutex::new(None),
+    });
     let cfg = ProbeConfig {
         interval: Duration::from_millis(40),
         jitter: 0.0,
         first_tick_max: Duration::ZERO,
         ..ProbeConfig::default()
     };
-    // Loaded at start: no row yet, so the capability is unknown.
-    let health = CapabilityHealth::load(pool.clone()).await.unwrap();
-    assert!(health.snapshot("probed").is_none());
-    let gate = LeaderGate::follower();
     let (trigger, shutdown) = Shutdown::channel();
-    let before = ok_passes("capability_prober");
     let task = tokio::spawn(run_capability_prober(
         pool.clone(),
         health.clone(),
-        fake.clone(),
+        spy.clone(),
+        KeyRing::generate("k1"),
+        cfg,
+        LeaderGate::always(),
+        shutdown,
+    ));
+    until("the first probe", || async {
+        spy.first.lock().unwrap().is_some()
+    })
+    .await;
+    trigger.fire();
+    task.await.unwrap();
+    let seen = spy.first.lock().unwrap().clone().unwrap();
+    let seen = seen.expect("the first probe saw the row the other writer wrote");
+    assert_eq!(
+        (seen.status, seen.consecutive_failures),
+        (Status::Degraded, 2)
+    );
+}
+
+#[tokio::test]
+async fn a_promoted_prober_reloads_health_rows_another_writer_wrote_before_its_first_probe() {
+    use kubeclaw_coordinator::capability::health::{CapabilityHealth, Status};
+    use kubeclaw_store::capability_health::{self as store_health, HealthRow};
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    seed_capability(&pool, "probed", "http://probed.test/mcp", &[]).await;
+    let replica = replica(&pool, &url).await;
+    let gate = replica.gate();
+    assert!(!gate.is_leader());
+    let health = CapabilityHealth::load(pool.clone()).await.unwrap();
+    let spy = Arc::new(SnapshotSpy {
+        health: health.clone(),
+        first: std::sync::Mutex::new(None),
+    });
+    let cfg = ProbeConfig {
+        interval: Duration::from_millis(40),
+        jitter: 0.0,
+        first_tick_max: Duration::ZERO,
+        ..ProbeConfig::default()
+    };
+    let (trigger, shutdown) = Shutdown::channel();
+    let task = tokio::spawn(run_capability_prober(
+        pool.clone(),
+        health.clone(),
+        spy.clone(),
         KeyRing::generate("k1"),
         cfg,
         gate.clone(),
-        shutdown,
+        shutdown.clone(),
     ));
+    // A follower tick passes and dials nothing; the old leader writes a row meanwhile.
+    let before = ok_passes("capability_prober");
     until("a follower tick", || async {
         ok_passes("capability_prober") > before
     })
     .await;
-    // The old leader writes a row while this replica follows; the follower's memory is not touched.
-    let old_leader = Uuid::new_v4();
     store_health::upsert(
         &pool,
         &HealthRow {
@@ -161,26 +256,34 @@ async fn a_promoted_prober_reloads_the_health_rows_another_writer_wrote() {
             last_checked_at: None,
             last_error: Some("timeout".into()),
             seq: 7,
-            writer: Some(old_leader),
+            writer: Some(Uuid::new_v4()),
             updated_at: chrono::Utc::now(),
         },
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
-        health.snapshot("probed").is_none(),
-        "a follower never reloads"
+        spy.first.lock().unwrap().is_none(),
+        "a follower dials nothing"
     );
-    gate.promote();
-    until("the promotion's reload", || async {
-        health
-            .snapshot("probed")
-            .is_some_and(|s| s.status == Status::Unreachable && s.consecutive_failures == 5)
+    let loss: LockLossAction = Arc::new(|| {});
+    let handles = replica.spawn_leader_loops_with(shutdown, loss, fast());
+    until("the first leader probe", || async {
+        spy.first.lock().unwrap().is_some()
     })
     .await;
+    let seen = spy.first.lock().unwrap().clone().unwrap();
+    let seen = seen.expect("the first leader probe saw the other writer's row");
+    assert_eq!(
+        (seen.status, seen.consecutive_failures),
+        (Status::Unreachable, 5)
+    );
     trigger.fire();
     task.await.unwrap();
+    replica.stop(&pool).await;
+    for h in handles {
+        h.await.unwrap();
+    }
 }
 
 // ---------- the service reaper ----------
