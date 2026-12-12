@@ -14,7 +14,7 @@ use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{delegation, job_result_to_content, TurnContext, TurnDeps};
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
-use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{self, CompleteOutcome, SupervisedJob, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task::{CreateOutcome, NewTask};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -932,12 +932,13 @@ pub async fn reconcile_until(
     let start_bound = Duration::from_secs(deps.background.config.start_seconds);
     let bounds = deps.background.config.bounds;
     let mut report = ReconcileReport::default();
-    for row in task::running_job_rows(&deps.pool, RECONCILE_BATCH).await? {
+    let mut admission = super::supervision::Admission::new(deps);
+    for SupervisedJob { row, supervisor } in task::running_job_rows_supervised(&deps.pool, RECONCILE_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reconcile hit its tick budget; the remaining rows wait for the next tick");
             break;
         }
-        if deps.background.is_inflight(row.id) {
+        if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, true).await {
             continue;
         }
         let obs = match bounded(
@@ -1058,13 +1059,14 @@ pub async fn reap_until(
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<ReapReport> {
     let mut report = ReapReport::default();
-    for row in task::unreaped_job_rows(&deps.pool, REAP_BATCH).await? {
+    let mut admission = super::supervision::Admission::new(deps);
+    for SupervisedJob { row, supervisor } in task::unreaped_job_rows_supervised(&deps.pool, REAP_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
             break;
         }
         // The supervisor still owns it (it may be inside start_background); the next tick reaps.
-        if deps.background.is_inflight(row.id) {
+        if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, false).await {
             continue;
         }
         let gone = match bounded(
@@ -1212,7 +1214,7 @@ async fn start_inner(
     let description = job_description(name);
     let external_id = task::job_external_id(task_id.0);
     let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
-    let outcome = task::create_task_for_turn(
+    let outcome = task::create_task_supervised(
         &deps.pool,
         &NewTask {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
@@ -1232,6 +1234,7 @@ async fn start_inner(
             origin_tool: None,
         },
         fence.as_ref(),
+        Some(deps.background.instance_id()),
     )
     .await;
     match outcome {
