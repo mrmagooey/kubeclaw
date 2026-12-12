@@ -595,7 +595,6 @@ pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Resul
     }
 }
 
-/// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
 /// The external agent-run API's system channel (see the comment at the call site): ensured when `KUBECLAW_AGENT_RUN_API` is on.
 async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool) -> anyhow::Result<()> {
     if config.agent_run_api {
@@ -611,6 +610,7 @@ async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool)
     Ok(())
 }
 
+/// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
 async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
         params,
