@@ -536,6 +536,19 @@ fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<cr
     gateway_state.set_approver(approver).context("wiring the nested-call approver into the gateway")
 }
 
+/// Hands the gateway what it needs from the rest of the wiring: the launcher and approver, the activity hub and the output rules.
+fn wire_gateway(
+    gateway_state: &crate::gateway::GatewayState,
+    launcher: &Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    turn_control: &crate::turn::control::TurnControl,
+    output_rules: &Arc<crate::output_rules::OutputRules>,
+) -> anyhow::Result<()> {
+    wire_launcher(gateway_state, launcher)?;
+    gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_output_rules(output_rules.clone());
+    Ok(())
+}
+
 /// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
 /// equals the row id), a fresh one otherwise.
 fn background_jobs(
@@ -744,11 +757,10 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_pending_attachments(pending_attachments.clone())
         .with_large_reads(large_reads.clone())
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
-        .with_token_reviewer(token_reviewer).with_cancel_broadcast(deps.background.singletons().is_active()),
+        .with_token_reviewer(token_reviewer)
+        .with_cancel_broadcast(deps.background.singletons().is_active()),
     );
-    wire_launcher(&gateway_state, &agent_launcher)?;
-    gateway_state.set_activity(turn_control.activity().clone());
-    gateway_state.set_output_rules(output_rules.clone());
+    wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
