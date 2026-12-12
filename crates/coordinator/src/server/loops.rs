@@ -30,6 +30,18 @@ fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
     wiring.gateway_state.spawn_mcp_cancel_listener(&wiring.signal_bus, shutdown.clone());
 }
 
+/// Both modes (HA R6): applies admin cancels that any replica flagged on this replica's turn rows. A notify or the bus poll wakes it.
+fn spawn_turn_cancel_poll(wiring: &Wiring, shutdown: &Shutdown) {
+    crate::turn::cancel_poll::spawn(
+        wiring.pool.clone(),
+        wiring.deps.background.instance_id(),
+        wiring.turn_control.clone(),
+        &wiring.signal_bus,
+        wiring.config.signal_poll,
+        shutdown.clone(),
+    );
+}
+
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
 /// the pruners and the service, lifecycle and task-event workers. Returns the background-job registry that
 /// `serve` shuts down last, and the `turn_lease` loop's handle (it ends on the shutdown signal; a caller that must release this
@@ -76,6 +88,7 @@ pub fn spawn_background_loops(
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
     spawn_signal_bus(wiring, shutdown);
+    spawn_turn_cancel_poll(wiring, shutdown);
     crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();

@@ -39,6 +39,7 @@ pub const LOOP_NAMES: &[&str] = &[
     "outbox_sampler",
     "retention",
     "signal_bus",
+    "turn_cancel_poll",
     "turn_lease",
     "turn_recovery",
 ];
@@ -101,6 +102,7 @@ pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("signal_bus", LoopClass::PerReplica),
     ("singleton_lock", LoopClass::PerReplica),
     ("task_event_worker", LoopClass::SkipLocked),
+    ("turn_cancel_poll", LoopClass::PerReplica),
     ("turn_lease", LoopClass::Cas),
     ("turn_recovery", LoopClass::Cas),
 ];

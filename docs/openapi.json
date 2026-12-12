@@ -29420,7 +29420,7 @@
             "bearer": []
           }
         ],
-        "summary": "Cancel a live turn (202 requested, 200 when it is already cancelling).",
+        "summary": "Cancel a turn: one live on this replica is cancelled at once, any other unfinished turn is cancelled through its row by the replica that owns it (202 requested, 200 when it is already cancelling, 404 unknown or ended).",
         "tags": [
           "turns"
         ],
