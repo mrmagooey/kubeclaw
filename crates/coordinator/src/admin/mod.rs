@@ -16,10 +16,8 @@ use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::identity;
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use std::time::Duration;
 use uuid::Uuid;
 
 use self::access::{Access, AdminRoutes, Authed};
@@ -114,34 +112,6 @@ pub use validation::AgentLimits;
 /// How long a bearer token issued by `POST /v1/session` stays valid.
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 
-struct Session {
-    principal: PrincipalId,
-    expires_at: Instant,
-    /// (S3-T4 fix round 2) Wall-clock time this token was issued --
-    /// `Instant` (above) is monotonic but has no relationship to a
-    /// Postgres `TIMESTAMPTZ`, so a second, wall-clock timestamp is needed
-    /// to compare against `"user".status_changed_at`. This is the field
-    /// that makes `enable` not silently resurrect a session issued before
-    /// the principal was disabled: `authenticated_principal_with_kind` refuses any
-    /// session whose `issued_at` predates the principal's most recent
-    /// status transition, disable or enable either way.
-    ///
-    /// (fix round 3, code-quality review) Read from Postgres's own `now()`
-    /// at issuance (`SessionStore::issue`), NOT `chrono::Utc::now()` on the
-    /// coordinator process -- `status_changed_at` is a Postgres timestamp,
-    /// and comparing it against a value from a DIFFERENT clock (the
-    /// coordinator's) would compare two independent wall clocks with zero
-    /// margin. On a topology where the coordinator and Postgres run on
-    /// different hosts (any real Kubernetes deployment), clock drift
-    /// between them could either resurrect a stale token (skew one way) or
-    /// falsely reject a brand-new one (skew the other way). Sourcing both
-    /// values from the SAME clock removes the skew entirely rather than
-    /// merely bounding it with a margin.
-    issued_at: chrono::DateTime<chrono::Utc>,
-    /// `issued_at` + the TTL: the expiry `GET /v1/session` reports (the check itself uses the monotonic `expires_at`).
-    expires_at_utc: chrono::DateTime<chrono::Utc>,
-}
-
 /// A session just issued: the bearer token and its lifetime.
 struct Issued {
     token: String,
@@ -149,89 +119,70 @@ struct Issued {
     expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// In-memory bearer-token store.
+/// Bearer-token sessions, stored as rows (`kubeclaw_store::admin_session`, HA-D19) and read from Postgres on every request: there is
+/// no in-process map or cache, so a restart logs nobody out and a revoke on one replica is seen by every other on its next request.
 ///
-/// ponytail: tokens live only in this process's memory (lost on restart,
-/// invisible to a second coordinator replica). Expired entries are swept on
-/// every `issue` (and skipped on lookup); `revoke` backs `DELETE /v1/session`.
-/// Fine for a single-process install with a read-mostly, low-traffic admin
-/// surface; upgrade path if
-/// the coordinator ever runs more than one replica or needs sessions to
-/// survive a restart: persist `(token_hash, principal, expires_at)` in
-/// Postgres instead of this map.
-///
-/// (S3-T4 fix round 2) This is also why disable-time session revocation is
-/// DB-anchored (`"user".status_changed_at`, checked on every lookup) rather
-/// than sweeping this map on disable: a sweep here would only ever reach
-/// whichever coordinator replica happened to serve the disable request,
-/// silently missing every session held by another one the moment a second
-/// replica exists. The DB check is correct regardless of how many replicas
-/// exist.
+/// `issued_at` and `expires_at` come from the database's own `now()` (the insert's), never the process clock: `"user".status_changed_at`
+/// is a Postgres timestamp, and comparing it with a second wall clock could resurrect a stale token or refuse a fresh one under drift.
+/// Disable and password-set revocation stay the DB check in `authenticated_principal_with_kind` (`issued_at >= status_changed_at`).
+/// Every store error is returned, never turned into "no session": the callers answer `500`, not an accepted session and not a `401`.
 #[derive(Default)]
-struct SessionStore {
-    sessions: RwLock<HashMap<String, Session>>,
-}
+struct SessionStore {}
 
 impl SessionStore {
-    /// (fix round 3) Takes `issued_at` from Postgres's own `now()` rather
-    /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
-    /// comment for why. One extra query per login only: `POST /v1/session` is
-    /// a rare, human-driven operation, never the hot per-request lookup
-    /// path (`authenticated_principal_with_kind`, which does its own separate query
-    /// already and does not go through this function at all). Fails
-    /// closed on a DB error -- `?` propagates before any session is
-    /// created, so a DB outage refuses login rather than issuing a session
-    /// with no verifiable `issued_at`.
+    /// Mints a token (high-entropy, machine-generated; the same construction `seed-e2e-fixture` uses for its channel credential)
+    /// and stores its digest. A DB error, including a (practically impossible) duplicate digest, creates no session.
     async fn issue(&self, pool: &sqlx::PgPool, principal: PrincipalId) -> anyhow::Result<Issued> {
-        let issued_at: chrono::DateTime<chrono::Utc> = kubeclaw_store::db::now(pool).await?;
-        let token = self.insert(principal, issued_at, SESSION_TTL).await;
-        Ok(Issued { token, issued_at, expires_at: issued_at + SESSION_TTL })
+        self.insert_with_ttl(pool, principal, SESSION_TTL).await
     }
 
-    /// Mints the token and stores the session, sweeping expired entries first.
-    async fn insert(
+    async fn insert_with_ttl(
         &self,
+        pool: &sqlx::PgPool,
         principal: PrincipalId,
-        issued_at: chrono::DateTime<chrono::Utc>,
         ttl: Duration,
-    ) -> String {
-        // High-entropy, machine-generated bearer token -- same construction
-        // `seed-e2e-fixture` already uses for its channel credential.
+    ) -> anyhow::Result<Issued> {
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let now = Instant::now();
-        let mut sessions = self.sessions.write().await;
-        sessions.retain(|_, s| s.expires_at >= now);
-        sessions.insert(
-            token.clone(),
-            Session {
-                principal,
-                expires_at: now + ttl,
-                issued_at,
-                expires_at_utc: issued_at + ttl,
-            },
-        );
-        token
+        let hash = kubeclaw_store::admin_session::token_hash(&token);
+        let secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        let row = kubeclaw_store::admin_session::issue(pool, &hash, principal.0, secs).await?;
+        Ok(Issued { token, issued_at: row.issued_at, expires_at: row.expires_at })
     }
 
-    /// Forgets `token` (logout). Returns whether it was present.
-    async fn revoke(&self, token: &str) -> bool {
-        self.sessions.write().await.remove(token).is_some()
+    /// Test helper: a token with the given lifetime (whole seconds).
+    #[cfg(test)]
+    async fn insert(&self, pool: &sqlx::PgPool, principal: PrincipalId, ttl: Duration) -> String {
+        self.insert_with_ttl(pool, principal, ttl).await.expect("insert session").token
+    }
+
+    /// Deletes the session. Returns whether it was present.
+    async fn revoke(&self, pool: &sqlx::PgPool, token: &str) -> Result<bool, sqlx::Error> {
+        kubeclaw_store::admin_session::revoke(pool, &kubeclaw_store::admin_session::token_hash(token)).await
+    }
+
+    async fn row(
+        &self,
+        pool: &sqlx::PgPool,
+        token: &str,
+    ) -> Result<Option<kubeclaw_store::admin_session::SessionRow>, sqlx::Error> {
+        kubeclaw_store::admin_session::lookup(pool, &kubeclaw_store::admin_session::token_hash(token)).await
     }
 
     /// `(issued_at, expires_at)` of a live token.
-    async fn times(&self, token: &str) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(token).filter(|s| s.expires_at >= Instant::now())?;
-        Some((session.issued_at, session.expires_at_utc))
+    async fn times(
+        &self,
+        pool: &sqlx::PgPool,
+        token: &str,
+    ) -> Result<Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
+        Ok(self.row(pool, token).await?.map(|r| (r.issued_at, r.expires_at)))
     }
 
-    async fn lookup(&self, token: &str) -> Option<(PrincipalId, chrono::DateTime<chrono::Utc>)> {
-        let sessions = self.sessions.read().await;
-        let session = sessions.get(token)?;
-        if session.expires_at < Instant::now() {
-            return None;
-        }
-        Some((session.principal, session.issued_at))
+    async fn lookup(
+        &self,
+        pool: &sqlx::PgPool,
+        token: &str,
+    ) -> Result<Option<(PrincipalId, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
+        Ok(self.row(pool, token).await?.map(|r| (PrincipalId(r.principal), r.issued_at)))
     }
 }
 
@@ -842,8 +793,9 @@ pub(crate) async fn authenticated_principal_with_kind(
     }
     let (principal, issued_at) = state
         .sessions
-        .lookup(token)
+        .lookup(&state.pool, token)
         .await
+        .map_err(|_| AdminError::internal())?
         .ok_or_else(AdminError::unauthorized)?;
 
     // S3-T4: a session issued before its principal was disabled must stop
@@ -1248,44 +1200,31 @@ mod tests {
              succeed with a locally-computed timestamp: {:?}",
             result.as_ref().map(|i| i.expires_at)
         );
-        assert!(
-            store.sessions.read().await.is_empty(),
-            "a failed issuance must leave no session behind"
-        );
-    }
-
-    #[tokio::test]
-    async fn issuing_sweeps_expired_sessions_and_keeps_live_ones() {
-        let store = SessionStore::default();
-        let p = PrincipalId(Uuid::new_v4());
-        let now = chrono::Utc::now();
-        let stale = store.insert(p, now, Duration::from_millis(1)).await;
-        let live = store.insert(p, now, Duration::from_secs(60)).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let fresh = store.insert(p, now, Duration::from_secs(60)).await;
-        let sessions = store.sessions.read().await;
-        assert!(
-            !sessions.contains_key(&stale),
-            "expired entry must be swept"
-        );
-        assert!(sessions.contains_key(&live) && sessions.contains_key(&fresh));
-        assert_eq!(sessions.len(), 2);
     }
 
     #[tokio::test]
     async fn revoke_removes_the_session_once() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         let store = SessionStore::default();
-        let t = store
-            .insert(
-                PrincipalId(Uuid::new_v4()),
-                chrono::Utc::now(),
-                Duration::from_secs(60),
-            )
-            .await;
-        assert!(store.lookup(&t).await.is_some());
-        assert!(store.revoke(&t).await);
-        assert!(store.lookup(&t).await.is_none());
-        assert!(!store.revoke(&t).await, "second revoke finds nothing");
-        assert!(!store.revoke("never-issued").await);
+        let id: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status) VALUES ('rv', 'active') RETURNING id"#)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let t = store.insert(&pool, PrincipalId(id), Duration::from_secs(60)).await;
+        assert!(store.lookup(&pool, &t).await.unwrap().is_some());
+        assert!(store.revoke(&pool, &t).await.unwrap());
+        assert!(store.lookup(&pool, &t).await.unwrap().is_none());
+        assert!(!store.revoke(&pool, &t).await.unwrap(), "second revoke finds nothing");
+        assert!(!store.revoke(&pool, "never-issued").await.unwrap());
+    }
+
+    #[test]
+    fn login_lookup_issues_no_in_process_cache() {
+        let src = include_str!("mod.rs");
+        let decl = src.find("struct SessionStore {").expect("SessionStore declaration");
+        assert!(
+            src[decl..].starts_with("struct SessionStore {}"),
+            "SessionStore must hold no fields: sessions are read from Postgres on every request"
+        );
     }
 }

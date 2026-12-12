@@ -283,8 +283,9 @@ async fn describe_route(
             let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
             let (issued_at, expires_at) = state
                 .sessions
-                .times(token)
+                .times(&state.pool, token)
                 .await
+                .map_err(|_| AdminError::internal())?
                 .ok_or_else(AdminError::unauthorized)?;
             Described::Session {
                 issued_at,
@@ -428,8 +429,18 @@ async fn logout_route(
             "an API key is not a session; revoke it with DELETE /v1/api-keys/:id",
         ));
     }
-    state.sessions.revoke(token).await;
+    revoke_session(&state, token).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes the caller's session row; a database error answers `500` (fail closed: the caller must not believe it logged out).
+async fn revoke_session(state: &AdminState, token: &str) -> Result<(), AdminError> {
+    state
+        .sessions
+        .revoke(&state.pool, token)
+        .await
+        .map(|_| ())
+        .map_err(|_| AdminError::internal())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
