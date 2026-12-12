@@ -77,11 +77,11 @@ async fn a_follower_pass_deletes_nothing_and_reports_ok() {
 }
 
 #[tokio::test]
-async fn a_leader_pass_deletes_expired_sessions_and_idle_limiter_rows_but_keeps_live_ones() {
+async fn prune_once_deletes_expired_sessions_and_idle_limiter_rows_but_keeps_live_ones() {
     let _s = SERIAL.lock().await;
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     seed(&pool).await;
-    // The work a verified leader's pass runs (a gate with a lock session needs the real binary; Task 8 covers it).
+    // Calls `prune_once` directly: the leader gate (a lock session) needs the real binary, covered by tests/admin_state_process.rs.
     let counts_done = admin_prune::prune_once(&pool).await.unwrap();
     assert_eq!(
         counts_done,

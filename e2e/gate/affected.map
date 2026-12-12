@@ -316,3 +316,10 @@ e2e/manifests-replicas/* install_render replica_recovery
 crates/coordinator/src/task/supervision.rs replica_singletons
 crates/store/src/schedule.rs replica_singletons
 crates/store/src/task.rs replica_singletons
+crates/store/src/admin_session.rs replica_admin_state
+crates/store/src/login_attempt.rs replica_admin_state
+crates/store/src/registry_generation.rs replica_admin_state
+crates/coordinator/src/admin/login_limiter.rs replica_admin_state
+crates/coordinator/src/admin/session_routes.rs replica_admin_state
+crates/coordinator/src/admin_prune.rs replica_admin_state
+crates/coordinator/src/registry_sync.rs replica_admin_state

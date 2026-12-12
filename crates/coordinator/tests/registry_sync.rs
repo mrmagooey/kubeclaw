@@ -221,6 +221,45 @@ async fn a_probe_failure_written_by_the_leader_reaches_a_follower_without_a_mani
 }
 
 #[tokio::test]
+async fn a_demoted_leader_reloads_health_written_behind_its_back() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    put(&pool, "docs", "docs").await;
+    let other = CapabilityHealth::load(pool.clone()).await.unwrap();
+    let health = CapabilityHealth::load(pool.clone()).await.unwrap();
+    // A gate that is the leader now and loses it on its next verification (it has no lock session to confirm).
+    let gate = LeaderGate::follower();
+    gate.promote();
+    let r = replica(&pool, health.clone(), gate.clone(), FAST);
+    r.sync.tick().await.unwrap();
+    // Another process (the real leader) persists three failures for `docs`.
+    for _ in 0..3 {
+        let e = other.epoch("docs");
+        other.record(
+            "docs",
+            e,
+            Observation::Failure(ErrorClass::ConnectRefused, None),
+        );
+    }
+    other.wait_for_writes().await;
+    assert_eq!(
+        store::get(&pool, "docs").await.unwrap().unwrap().status,
+        "unreachable"
+    );
+    r.sync.tick().await.unwrap();
+    assert!(
+        !health.is_unreachable("docs"),
+        "a leader's tick keeps its own in-memory counters"
+    );
+    assert!(!gate.verify().await, "the gate demotes");
+    assert!(!gate.is_leader());
+    r.sync.tick().await.unwrap();
+    assert!(
+        health.is_unreachable("docs"),
+        "the first tick after the demotion reloads the row"
+    );
+}
+
+#[tokio::test]
 async fn a_database_outage_leaves_the_last_values_and_recovers() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     put(&pool, "docs", "docs").await;

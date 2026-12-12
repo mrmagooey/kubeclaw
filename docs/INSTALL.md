@@ -1598,8 +1598,8 @@ Session lifetime, logout and brute-force protection:
   password is not even checked, so the correct password is refused too. Attempts still being checked count as
   provisional failures, so parallel guesses cannot beat the limit (at most 5 per key reach the password check at once).
   OIDC logins have no username and count against the IP counter only. If the tracking table is full of backed-off
-  keys, a brand-new username or IP is refused (429) rather than evicting an active lockout. Counters are stored in the database (a restart does not clear a backoff; rows idle for 15 min are
-  pruned hourly) and bounded in size.
+  keys, a brand-new username or IP is refused (429) rather than evicting an active lockout. Counters are stored in the database (a restart does not clear a backoff or a block) and bounded in size. A row with an active backoff or block is kept;
+  idle login rows are pruned after 15 min and code rows after 600 s, pruned hourly.
 * Trade-off: because the per-username counter is global, someone who keeps failing as `admin` from anywhere can keep
   the real `admin` backed off from every IP -- but never for longer than the 15 min cap after their last failure, and
   they must keep sending failures to extend it. Wait out `Retry-After`, or log in as another admin account.
@@ -3491,7 +3491,7 @@ process resumes every row the dead one owned, with no lease to wait out.
 
 The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
 replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
-**What does not survive:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
+**What does not survive:** the in-memory state above (live agent sessions, activity buffers, metrics counters; admin login sessions do survive, they are stored in the database), an `End` buffered for a non-`acks` channel
 when a second restart comes before an adapter attaches (the first restart's drain-window End is resent, see "After a restart"), a queued message whose
 successor started more than about 120 s after SIGTERM (it ends `expired` and the sender resends), and everything in a bundled Postgres whose volume is lost.
 
