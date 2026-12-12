@@ -4824,8 +4824,8 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
 * **Run one coordinator replica.** Each Job row records the coordinator process that supervises it (migration 0111,
   `task.supervisor_instance`). The reconciler and the reaper always handle the rows this process supervises. A row
   that names another process is adopted, by a compare-and-set on that column, only when that process is dead
-  (stopped, or silent for 15 s with its instance lock takeable) and only by the leader; a row with no supervisor is
-  adopted the same way. A process that was frozen and thaws can still drive its Job for a moment after another
+  (no instance row, stopped, or heartbeat older than 15 s; or a live-looking row whose instance lock is free) and
+  only by one coordinator at a time; a row with no supervisor is adopted the same way. A process that was frozen and thaws can still drive its Job for a moment after another
   process adopted it; completion writes are idempotent, so the result is recorded once (risk 203).
 * **Monitoring.** Besides the `warn!` above: `authz_audit` rows with `via = 'tool:<name>'` record each task's creation
   (`task created`), completion (`task completed by tool <name>`), refusals (`task result refused: ...`) and system

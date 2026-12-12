@@ -116,6 +116,70 @@ async fn a_follower_prober_tick_dials_no_capability_and_reports_ok() {
     task.await.unwrap();
 }
 
+#[tokio::test]
+async fn a_promoted_prober_reloads_the_health_rows_another_writer_wrote() {
+    use kubeclaw_coordinator::capability::health::{CapabilityHealth, Status};
+    use kubeclaw_store::capability_health::{self as store_health, HealthRow};
+    let _s = SERIAL.lock().await;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    seed_capability(&pool, "probed", "http://probed.test/mcp", &[]).await;
+    let fake = Arc::new(FakeCapability::new(vec![tool("search")], HashMap::new()));
+    let cfg = ProbeConfig {
+        interval: Duration::from_millis(40),
+        jitter: 0.0,
+        first_tick_max: Duration::ZERO,
+        ..ProbeConfig::default()
+    };
+    // Loaded at start: no row yet, so the capability is unknown.
+    let health = CapabilityHealth::load(pool.clone()).await.unwrap();
+    assert!(health.snapshot("probed").is_none());
+    let gate = LeaderGate::follower();
+    let (trigger, shutdown) = Shutdown::channel();
+    let before = ok_passes("capability_prober");
+    let task = tokio::spawn(run_capability_prober(
+        pool.clone(),
+        health.clone(),
+        fake.clone(),
+        KeyRing::generate("k1"),
+        cfg,
+        gate.clone(),
+        shutdown,
+    ));
+    until("a follower tick", || async {
+        ok_passes("capability_prober") > before
+    })
+    .await;
+    // The old leader writes a row while this replica follows; the follower's memory is not touched.
+    let old_leader = Uuid::new_v4();
+    store_health::upsert(
+        &pool,
+        &HealthRow {
+            name: "probed".into(),
+            status: "unreachable".into(),
+            consecutive_failures: 5,
+            last_ok_at: None,
+            last_checked_at: None,
+            last_error: Some("timeout".into()),
+            seq: 7,
+            writer: Some(old_leader),
+            updated_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(health.snapshot("probed").is_none(), "a follower never reloads");
+    gate.promote();
+    until("the promotion's reload", || async {
+        health
+            .snapshot("probed")
+            .is_some_and(|s| s.status == Status::Unreachable && s.consecutive_failures == 5)
+    })
+    .await;
+    trigger.fire();
+    task.await.unwrap();
+}
+
 // ---------- the service reaper ----------
 
 #[tokio::test]

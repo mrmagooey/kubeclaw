@@ -178,14 +178,29 @@ pub fn run_capability_prober(
     gate: crate::leader::LeaderGate,
     shutdown: Shutdown,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Subscribed now, so a promotion between the spawn and the first tick is seen.
+    let mut promotions = gate.promotions();
     crate::supervise::guarded("capability_prober", move |handle| async move {
         let mut wait = first_delay(&cfg, rand::random::<f64>());
+        // A promotion makes the in-memory health stale (the old leader wrote it): reload before the first pass as the leader, retrying
+        // each tick until the read succeeds. Single mode never promotes, so nothing changes there.
+        let mut reload_due = false;
         loop {
             tokio::select! {
                 _ = shutdown.clone().wait() => { handle.finish(); return; }
                 _ = tokio::time::sleep(wait) => {}
             }
             let started = tokio::time::Instant::now();
+            if promotions.has_changed().unwrap_or(false) {
+                promotions.mark_unchanged();
+                reload_due = true;
+            }
+            if reload_due && gate.is_leader() {
+                match health.reload().await {
+                    Ok(()) => reload_due = false,
+                    Err(e) => tracing::warn!(error = ?e, "reloading capability health after promotion failed; retried next tick"),
+                }
+            }
             tokio::select! {
                 _ = shutdown.clone().wait() => { handle.finish(); return; }
                 // A follower's tick dials nothing and reports an `ok` pass (HA-D7: the leader alone probes).

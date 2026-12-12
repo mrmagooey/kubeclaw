@@ -29,24 +29,27 @@ pub(crate) fn stake(supervisor: Option<Uuid>, me: Uuid, dead: &HashSet<Uuid>) ->
     }
 }
 
-/// The supervisors of Job rows other than `me` that are dead: a supervisor without a live instance row needs no probe, a live-looking one
-/// is dead when its lock is free (a process that died less than a heartbeat window ago). At most [`MAX_PROBES_PER_PASS`] are probed; the
-/// first probe error is returned (nobody is adopted on an error).
+/// The supervisors of Job rows other than `me` that are dead: every supervisor without a live instance row (no probe needed) first,
+/// then the live-looking ones whose lock is free (a process that died less than a heartbeat window ago). At most
+/// [`MAX_PROBES_PER_PASS`] are probed. The first probe error trips a per-call breaker (as in `dead_owners`): probing stops, the
+/// partial set is kept, one warning is logged, and the unprobed supervisors are skipped, never adopted on an error. Only listing the
+/// supervisors can fail.
 pub async fn dead_supervisors(
     pool: &sqlx::PgPool,
     probe: &dyn LockProbe,
     me: Uuid,
 ) -> anyhow::Result<HashSet<Uuid>> {
     let owners = task::foreign_supervisors(pool, me).await?;
-    let mut dead = HashSet::new();
-    let mut probed = 0usize;
-    for o in owners {
-        if !o.row_alive {
-            dead.insert(o.owner);
-        } else if probed < MAX_PROBES_PER_PASS {
-            probed += 1;
-            if probe.takeable(o.owner).await? {
+    let mut dead: HashSet<Uuid> = owners.iter().filter(|o| !o.row_alive).map(|o| o.owner).collect();
+    for o in owners.iter().filter(|o| o.row_alive).take(MAX_PROBES_PER_PASS) {
+        match probe.takeable(o.owner).await {
+            Ok(true) => {
                 dead.insert(o.owner);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(supervisor = %o.owner, error = %format!("{e:#}"), "job supervision: probing a supervisor's lock failed; the unprobed supervisors are skipped this pass");
+                break;
             }
         }
     }
@@ -87,7 +90,8 @@ impl<'a> Admission<'a> {
         limit: i64,
     ) -> anyhow::Result<Vec<task::SupervisedJob>> {
         let (me, dead) = self.me_and_dead().await;
-        task::running_job_rows_supervised(&self.deps.pool, me, &dead, limit).await
+        let adoptable = self.deps.background.singletons().gate().is_leader();
+        task::running_job_rows_supervised(&self.deps.pool, me, &dead, adoptable, limit).await
     }
 
     /// The terminal, unreaped Job rows this pass may act on (see [`running_rows`](Self::running_rows)).
@@ -96,7 +100,8 @@ impl<'a> Admission<'a> {
         limit: i64,
     ) -> anyhow::Result<Vec<task::SupervisedJob>> {
         let (me, dead) = self.me_and_dead().await;
-        task::unreaped_job_rows_supervised(&self.deps.pool, me, &dead, limit).await
+        let adoptable = self.deps.background.singletons().gate().is_leader();
+        task::unreaped_job_rows_supervised(&self.deps.pool, me, &dead, adoptable, limit).await
     }
 
     async fn me_and_dead(&mut self) -> (Uuid, Vec<Uuid>) {
@@ -256,13 +261,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_probe_error_is_an_error_not_a_verdict() {
+    async fn a_probe_error_keeps_the_clearly_dead_and_stops_probing() {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
-        let (me, live) = (Uuid::new_v4(), Uuid::new_v4());
-        seed_job(&pool, live).await;
-        register_alive(&pool, live).await;
+        let (me, rowless, stopped) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        seed_job(&pool, rowless).await;
+        seed_job(&pool, stopped).await;
+        register_alive(&pool, stopped).await;
+        kubeclaw_store::coordinator_instance::mark_stopped(&pool, stopped)
+            .await
+            .unwrap();
+        let live: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        for o in &live {
+            seed_job(&pool, *o).await;
+            register_alive(&pool, *o).await;
+        }
         let p = probe(Err("boom"));
-        assert!(dead_supervisors(&pool, &p, me).await.is_err());
-        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        let got = dead_supervisors(&pool, &p, me).await.unwrap();
+        assert_eq!(got, HashSet::from([rowless, stopped]));
+        assert_eq!(
+            p.calls.load(Ordering::SeqCst),
+            1,
+            "one failed probe ends the probing"
+        );
     }
 }

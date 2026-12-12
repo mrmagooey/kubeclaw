@@ -361,6 +361,26 @@ impl CapabilityHealth {
         Ok(Self::build(Some(pool), system_clock(), entries, last_seq))
     }
 
+    /// Re-reads every persisted row into memory (HA-D7): a replica promoted to leader starts its probing from what the old leader
+    /// wrote, not from the rows it loaded at its own start. A row replaces its entry's state and keeps the entry's epoch (a `reset`
+    /// in flight stays effective); an entry without a row (a capability that has none) is left alone. The sequence counter only moves
+    /// forward.
+    pub async fn reload(&self) -> anyhow::Result<()> {
+        let Some(inner) = &self.inner else { return Ok(()) };
+        let Some(pool) = &inner.pool else { return Ok(()) };
+        let rows = store::load_all(pool).await?;
+        let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
+        for row in &rows {
+            inner.last_seq.fetch_max(row.seq, Ordering::Relaxed);
+            let mut fresh = Entry::from_row(row);
+            if let Some(old) = map.get(&row.name) {
+                fresh.epoch = old.epoch;
+            }
+            map.insert(row.name.clone(), fresh);
+        }
+        Ok(())
+    }
+
     fn with_entries<R>(&self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> Option<R> {
         let inner = self.inner.as_ref()?;
         let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());

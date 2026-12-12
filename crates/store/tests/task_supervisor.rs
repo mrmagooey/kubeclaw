@@ -141,7 +141,7 @@ async fn create_task_supervised_stores_the_supervisor_and_create_task_stores_nul
     let without = job(&pool, p, None).await;
     assert_eq!(supervisor_of(&pool, with).await, Some(s));
     assert_eq!(supervisor_of(&pool, without).await, None);
-    let rows = task::running_job_rows_supervised(&pool, Uuid::new_v4(), &[], 10)
+    let rows = task::running_job_rows_supervised(&pool, Uuid::new_v4(), &[], true, 10)
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
@@ -178,14 +178,14 @@ async fn a_batch_of_live_peer_rows_does_not_hide_a_dead_peers_or_unsupervised_ro
     let dead_row = job(&pool, p, Some(dead)).await;
     let null_row = job(&pool, p, None).await;
     let own_row = job(&pool, p, Some(me)).await;
-    let rows = task::running_job_rows_supervised(&pool, me, &[], 3)
+    let rows = task::running_job_rows_supervised(&pool, me, &[], true, 3)
         .await
         .unwrap();
     let ids: Vec<_> = rows.iter().map(|r| r.row.id).collect();
     assert_eq!(ids, vec![dead_row, null_row, own_row]);
     // A live-looking peer the caller found dead (its lock is free) is visible again.
     let looks_alive_dead = job(&pool, p, Some(live)).await;
-    let rows = task::running_job_rows_supervised(&pool, me, &[live], 10)
+    let rows = task::running_job_rows_supervised(&pool, me, &[live], true, 10)
         .await
         .unwrap();
     assert!(rows.iter().any(|r| r.row.id == looks_alive_dead));
@@ -196,7 +196,7 @@ async fn a_batch_of_live_peer_rows_does_not_hide_a_dead_peers_or_unsupervised_ro
     }
     let live_row = job(&pool, p, Some(live)).await;
     end_row(&pool, live_row).await;
-    let reap = task::unreaped_job_rows_supervised(&pool, me, &[], 10)
+    let reap = task::unreaped_job_rows_supervised(&pool, me, &[], true, 10)
         .await
         .unwrap();
     let mut got: Vec<_> = reap.iter().map(|r| r.row.id.0).collect();
@@ -204,6 +204,29 @@ async fn a_batch_of_live_peer_rows_does_not_hide_a_dead_peers_or_unsupervised_ro
     let mut want = vec![dead_row.0, null_row.0, own_row.0];
     want.sort();
     assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn a_non_leader_sees_only_its_own_rows_even_behind_a_batch_of_foreign_dead_ones() {
+    let (pool, _g, p) = world().await;
+    let me = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    for _ in 0..3 {
+        job(&pool, p, Some(dead)).await;
+    }
+    job(&pool, p, None).await;
+    let own_row = job(&pool, p, Some(me)).await;
+    let rows = task::running_job_rows_supervised(&pool, me, &[], false, 3)
+        .await
+        .unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r.row.id).collect();
+    assert_eq!(ids, vec![own_row]);
+    end_row(&pool, own_row).await;
+    let reap = task::unreaped_job_rows_supervised(&pool, me, &[], false, 3)
+        .await
+        .unwrap();
+    assert_eq!(reap.len(), 1);
+    assert_eq!(reap[0].row.id, own_row);
 }
 
 async fn end_row(pool: &PgPool, id: TaskId) {
