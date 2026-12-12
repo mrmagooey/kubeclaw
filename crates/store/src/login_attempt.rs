@@ -172,6 +172,54 @@ async fn make_room(
     Ok(count_kind(tx, prefix).await? <= caps.max_entries as i64)
 }
 
+/// The former in-memory limiter forgot a key idle for `IDLE_PRUNE_SECS`: such a row (no live backoff, nothing in flight) starts afresh.
+async fn forget_idle(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    row: &mut Row,
+) -> sqlx::Result<()> {
+    if !row.is_new
+        && row.failures > 0
+        && row.in_flight == 0
+        && row.blocked_secs <= 0.0
+        && row.idle_secs > IDLE_PRUNE_SECS as f64
+    {
+        sqlx::query("UPDATE login_attempt SET failures = 0, audited = false WHERE key = $1")
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        row.failures = 0;
+        row.audited = false;
+    }
+    Ok(())
+}
+
+/// Locks the EXISTING row of `key` without creating one (`None` if there is none): a refusal that is already decided by the other key
+/// only needs this row for its wait and audit, and must not cost an upsert, a size check or a delete.
+async fn peek_row(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<Locked>> {
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT failures, in_flight, \
+                CASE WHEN backoff_until > $2 THEN EXTRACT(EPOCH FROM (backoff_until - $2))::float8 ELSE 0::float8 END AS blocked_secs, \
+                audited, EXTRACT(EPOCH FROM ($2 - updated_at))::float8 AS idle_secs, false AS is_new \
+         FROM login_attempt WHERE key = $1 FOR UPDATE",
+    )
+    .bind(key)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(mut row) = row else { return Ok(None) };
+    forget_idle(tx, key, &mut row).await?;
+    Ok(Some(Locked {
+        key: key.to_string(),
+        row,
+        is_new: false,
+    }))
+}
+
 /// Insert-if-missing then lock the row of `key`. `None`: a new key at a full table, its fresh row already deleted (fails closed).
 async fn lock_row(
     tx: &mut Transaction<'_, Postgres>,
@@ -193,20 +241,7 @@ async fn lock_row(
     .await?;
     let mut row = row;
     let is_new = row.is_new;
-    // The former in-memory limiter forgot a key idle for `IDLE_PRUNE_SECS`: such a row (no live backoff, nothing in flight) starts afresh.
-    if !is_new
-        && row.failures > 0
-        && row.in_flight == 0
-        && row.blocked_secs <= 0.0
-        && row.idle_secs > IDLE_PRUNE_SECS as f64
-    {
-        sqlx::query("UPDATE login_attempt SET failures = 0, audited = false WHERE key = $1")
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-        row.failures = 0;
-        row.audited = false;
-    }
+    forget_idle(tx, key, &mut row).await?;
     if is_new && !make_room(tx, key, now, caps).await? {
         delete_key(tx, key).await?;
         return Ok(None);
@@ -272,12 +307,22 @@ pub async fn reserve_at(
     let now = resolve_now(&mut tx, now).await?;
     let mut locked = Vec::new();
     let mut full = false;
+    let mut ip_refuses = false;
     for k in ordered(user_key, ip_key) {
-        match lock_row(&mut tx, &k, now, caps).await? {
+        // `ip:` comes first; once it refuses, a `user:` key is only read, never created (an attacker on a backed-off IP spraying
+        // random usernames must not cost upserts and size scans).
+        let got = if ip_refuses {
+            peek_row(&mut tx, &k, now).await?
+        } else {
+            lock_row(&mut tx, &k, now, caps).await?
+        };
+        match got {
             Some(mut l) => {
                 fold_stale(&mut tx, &mut l, now).await?;
+                ip_refuses |= l.row.admit().is_err();
                 locked.push(l);
             }
+            None if ip_refuses => {}
             None => full = true,
         }
     }

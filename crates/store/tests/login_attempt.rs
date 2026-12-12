@@ -319,3 +319,32 @@ async fn an_empty_username_has_no_user_counter() {
         .unwrap();
     assert_eq!(key_counts(&pool).await.unwrap(), (0, 1));
 }
+
+#[tokio::test]
+async fn a_backed_off_ip_refuses_a_never_seen_username_without_creating_its_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = t0();
+    fail_n(&pool, "alice", "9.9.9.9", 5, at(t, 0)).await;
+    let (users_before, ips_before) = key_counts(&pool).await.unwrap();
+    let same_as_known = reserve_at(&pool, at(t, 0), Some("alice"), "9.9.9.9", Caps::default())
+        .await
+        .unwrap();
+    let Reserve::Refused { wait, .. } = reserve_at(
+        &pool,
+        at(t, 0),
+        Some("never-seen"),
+        "9.9.9.9",
+        Caps::default(),
+    )
+    .await
+    .unwrap() else {
+        panic!("the backed-off ip must refuse")
+    };
+    assert!(wait > Std::ZERO && wait <= Std::from_secs(1));
+    assert!(matches!(same_as_known, Reserve::Refused { .. }));
+    assert_eq!(
+        key_counts(&pool).await.unwrap(),
+        (users_before, ips_before),
+        "no `user:` row was created for the unknown username"
+    );
+}

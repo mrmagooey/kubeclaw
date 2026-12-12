@@ -47,6 +47,9 @@ pub struct RegistrySync {
     /// The last generation fully applied; `None` until [`prime`](Self::prime) or the first tick.
     seen: Mutex<Option<i64>>,
     wake: Notify,
+    /// Makes the follower's health reload fail (tests only).
+    #[cfg(test)]
+    fail_reload: std::sync::atomic::AtomicBool,
 }
 
 impl RegistrySync {
@@ -60,6 +63,8 @@ impl RegistrySync {
             period: REGISTRY_POLL,
             seen: Mutex::new(None),
             wake: Notify::new(),
+            #[cfg(test)]
+            fail_reload: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -95,18 +100,26 @@ impl RegistrySync {
     /// applied by the next one, and a failed pass leaves `seen` alone so the change is applied when the database returns.
     pub async fn tick(&self) -> anyhow::Result<TickOutcome> {
         let generation = registry_generation::current(&self.pool).await?;
+        let outcome = if self.seen() == Some(generation) {
+            TickOutcome::Unchanged
+        } else {
+            self.targets.health.sync_deleted().await?;
+            self.targets.listings.clear();
+            let flags = kubeclaw_store::registry::load_acks_flags(&self.pool).await?;
+            self.targets.channels.replace_acks_flags(flags);
+            *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(generation);
+            TickOutcome::Applied(generation)
+        };
+        // After the apply, so a failing health read never delays the listing and acks invalidation; its error is still reported
+        // (and retried by the next pass, since it does not depend on `seen`).
         if !self.gate.is_leader() {
+            #[cfg(test)]
+            if self.fail_reload.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("injected health reload failure");
+            }
             self.targets.health.reload().await?;
         }
-        if self.seen() == Some(generation) {
-            return Ok(TickOutcome::Unchanged);
-        }
-        self.targets.health.sync_deleted().await?;
-        self.targets.listings.clear();
-        let flags = kubeclaw_store::registry::load_acks_flags(&self.pool).await?;
-        self.targets.channels.replace_acks_flags(flags);
-        *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(generation);
-        Ok(TickOutcome::Applied(generation))
+        Ok(outcome)
     }
 
     /// Starts the supervised `registry_sync` loop: a pass now, then one every period or poke, until `shutdown`.
@@ -114,20 +127,22 @@ impl RegistrySync {
         let this = self.clone();
         crate::supervise::spawn_loop("registry_sync", move |handle| async move {
             let mut stop = Box::pin(shutdown.wait());
-            let mut failures = 0u32;
+            let mut episode = crate::supervise::FailureEpisode::default();
             loop {
                 match this.tick().await {
                     Ok(_) => {
-                        failures = 0;
+                        if episode.observe(false) == crate::supervise::Transition::Recovered {
+                            tracing::info!("registry sync recovered");
+                        }
                         handle.pass(PassResult::Ok);
                     }
                     Err(e) => {
-                        failures = failures.saturating_add(1);
                         handle.pass(PassResult::Failed);
-                        if failures >= 3 {
-                            tracing::error!(error = %e, failures, "registry sync keeps failing; this replica is serving stale registry caches");
+                        // ERROR once, when the failure episode starts; repeats during an outage are WARN.
+                        if episode.observe(true) == crate::supervise::Transition::Failed {
+                            tracing::error!(error = %e, "registry sync failed; this replica may serve stale registry caches until it recovers");
                         } else {
-                            tracing::warn!(error = %e, "registry sync failed; keeping the current caches");
+                            tracing::warn!(error = %e, "registry sync still failing; keeping the current caches");
                         }
                     }
                 }
@@ -322,6 +337,25 @@ mod tests {
         );
         blocker.rollback().await.unwrap();
         assert!(matches!(sync.tick().await.unwrap(), TickOutcome::Applied(g) if g > primed));
+    }
+
+    #[tokio::test]
+    async fn a_health_reload_failure_does_not_prevent_the_generation_apply() {
+        let w = world().await;
+        let sync = RegistrySync::new(w.pool.clone(), w.targets.clone(), LeaderGate::follower());
+        sync.prime().await.unwrap();
+        let primed = sync.seen().unwrap();
+        w.targets.listings.seed("docs", 1).await;
+        seed(&w.pool, "docs").await; // bumps
+        sync.fail_reload
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(sync.tick().await.is_err(), "the reload error is reported");
+        assert!(sync.seen().is_some_and(|g| g > primed), "seen advanced");
+        assert_eq!(
+            w.targets.listings.held(),
+            0,
+            "the listing cache was cleared"
+        );
     }
 
     #[tokio::test]
