@@ -91,7 +91,7 @@ impl std::fmt::Debug for ListedTool {
 }
 
 /// Single-flight, TTL-bounded, size-bounded cache of capability listings.
-pub(crate) struct ListingCache {
+pub struct ListingCache {
     ttl: Duration,
     failure_ttl: Duration,
     lock_wait: Duration,
@@ -189,6 +189,44 @@ impl ListingCache {
                 Err(e)
             }
         }
+    }
+
+    /// Drops every cached listing (the registry generation moved: a manifest, endpoint or capability changed on some replica). A
+    /// listing in flight finishes into a cell no later call can find, so its result is used once and then forgotten.
+    pub fn clear(&self) {
+        self.cells
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .clear();
+    }
+
+    /// How many cells are held (tests).
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
+        self.cells
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map
+            .len()
+    }
+
+    /// Caches an empty complete listing of `capability` at `epoch` (tests).
+    #[doc(hidden)]
+    pub async fn seed(&self, capability: &str, epoch: u64) {
+        let key: ListingKey = (
+            capability.to_string(),
+            PrincipalId(uuid::Uuid::nil()),
+            epoch,
+        );
+        let _ = self
+            .get_or_list(key, (), || async {
+                Ok::<_, ()>(ListReport {
+                    tools: Vec::new(),
+                    complete: true,
+                })
+            })
+            .await;
     }
 
     #[cfg(test)]
@@ -592,6 +630,27 @@ mod tests {
         assert_eq!(
             held, 2,
             "the expired listed and failed cells went; the locked cell and the new one stayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_drops_cached_listings_and_the_next_call_relists() {
+        let cache = ListingCache::with_limits(Duration::from_secs(60), 8);
+        let n = AtomicUsize::new(0);
+        count_list(&cache, key("a", 1, 1), &n).await;
+        count_list(&cache, key("a", 1, 1), &n).await;
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            1,
+            "the second call is served from the cache"
+        );
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        count_list(&cache, key("a", 1, 1), &n).await;
+        assert_eq!(
+            n.load(Ordering::SeqCst),
+            2,
+            "after clear the listing is taken again"
         );
     }
 

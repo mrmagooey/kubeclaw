@@ -8,6 +8,21 @@ use super::Wiring;
 use crate::channel::{run_inbound_pruner, run_link_code_pruner};
 use crate::task::background::BackgroundJobs;
 
+/// Active mode only (HA R5): polls the registry generation and refreshes this replica's capability health, listing cache and `acks`
+/// flags. A single replica has no writer but itself, whose own handlers already apply every change locally.
+fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
+    if !wiring.deps.background.singletons().is_active() {
+        return;
+    }
+    let targets = crate::registry_sync::SyncTargets {
+        health: Arc::new(wiring.health.clone()),
+        listings: wiring.gateway_state.listing_cache.clone(),
+        channels: wiring.registry.clone(),
+    };
+    let gate = wiring.deps.background.singletons().gate().clone();
+    crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).spawn(shutdown.clone());
+}
+
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
 /// the pruners and the service, lifecycle and task-event workers. Returns the background-job registry that
 /// `serve` shuts down last, and the `turn_lease` loop's handle (it ends on the shutdown signal; a caller that must release this
@@ -52,6 +67,7 @@ pub fn spawn_background_loops(
     turn_control.activity().spawn_sweeper();
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
+    spawn_registry_sync(wiring, shutdown);
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).

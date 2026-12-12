@@ -15,7 +15,7 @@ pub mod embeddings;
 pub mod error;
 pub mod exchange;
 pub(crate) mod inflight;
-pub(crate) mod listing;
+pub mod listing;
 pub mod mcp;
 pub(crate) mod nested_rules;
 pub mod metrics;
@@ -486,7 +486,7 @@ pub struct GatewayState {
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
     /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
-    pub(crate) listing_cache: listing::ListingCache,
+    pub listing_cache: Arc<listing::ListingCache>,
     /// The pre-auth pool (C4): taken first on every route but agent runs, dropped once the route permit is taken.
     pub(crate) pre_auth: Arc<Semaphore>,
     /// The route pools (C4), each with a per-`via` cap.
@@ -640,7 +640,7 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
-            listing_cache: listing::ListingCache::default(),
+            listing_cache: Arc::new(listing::ListingCache::default()),
             pre_auth,
             pools,
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),

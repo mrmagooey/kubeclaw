@@ -229,6 +229,17 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Replaces the cached flags wholesale with `flags` (the generation poller: another replica's `set_acks` or a deleted instance),
+    /// EXCEPT an instance with a live session that declared `Features.acks` in this process: its value was set by the `Register` just
+    /// handled and the stored row may not have caught up yet.
+    pub fn replace_acks_flags(&self, flags: impl IntoIterator<Item = (String, bool)>) {
+        let held: HashSet<String> = self.acks_session_instances().into_iter().collect();
+        let mut cache = self.acks_flags.lock().unwrap();
+        let kept: Vec<(String, bool)> = cache.iter().filter(|(k, _)| held.contains(*k)).map(|(k, v)| (k.clone(), *v)).collect();
+        *cache = flags.into_iter().filter(|(k, _)| !held.contains(k)).collect();
+        cache.extend(kept);
+    }
+
     /// Records the `acks` value a `Register` declared (latest wins); returns the previous cached value.
     pub fn set_instance_acks(&self, instance_id: &str, acks: bool) -> Option<bool> {
         self.acks_flags
@@ -2582,6 +2593,21 @@ mod acks_tests {
         assert_eq!(r.route_start("chan", start("t2")), RouteOutcome::Dropped);
         let _ = rx.try_recv();
         assert!(r.instances.lock().unwrap()["chan"].pending.is_empty());
+    }
+
+    #[test]
+    fn replace_acks_flags_keeps_the_value_of_a_session_registered_in_this_process() {
+        let r = ConnectionRegistry::new();
+        r.set_instance_acks("live", true);
+        r.set_instance_acks("gone", true);
+        r.set_instance_acks("flipped", true);
+        let (tx, _rx) = mpsc::channel(4);
+        r.attach_session("live".into(), acking(), tx, "h".into());
+        r.replace_acks_flags([("live".to_string(), false), ("flipped".to_string(), false), ("new".to_string(), true)]);
+        assert!(r.instance_acks("live"), "a live acks session's value stands");
+        assert!(!r.instance_acks("flipped"), "another replica's flip is applied");
+        assert!(r.instance_acks("new"));
+        assert!(!r.instance_acks("gone"), "an instance with no row any more is dropped");
     }
 
     #[test]
