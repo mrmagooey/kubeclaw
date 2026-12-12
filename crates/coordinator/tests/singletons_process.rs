@@ -39,6 +39,7 @@ fn gauge(c: &Coordinator) -> f64 {
 async fn lock_holder(pool: &PgPool) -> Option<i32> {
     sqlx::query_scalar(
         "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
          AND ((classid::bigint << 32) | objid::bigint) = hashtextextended('kubeclaw-coordinator-singleton', 0)",
     )
     .fetch_optional(pool)
