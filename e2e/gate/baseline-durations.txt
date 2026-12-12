@@ -30,6 +30,7 @@
 42.00 tool_approval 9
 41.00 tunnel 6
 40.00 replica_recovery 1
+40.00 replica_singletons 1
 37.00 range_egress 10
 33.00 conversation_ownership 4
 32.00 capability_upstream 3
