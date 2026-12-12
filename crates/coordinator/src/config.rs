@@ -623,7 +623,7 @@ impl CoordinatorConfig {
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
         let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
         let (grpc_bind, blob_bind, admin_bind, gateway_bind, database_url) = parse_binds(&var)?;
-        let (mode, leader_poll, recovery_tick, binary_version) = ReplicaSettings::from_lookup(lookup)?;
+        let (mode, leader_poll, recovery_tick, binary_version, signal_poll) = ReplicaSettings::from_lookup(lookup)?;
         let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
@@ -842,7 +842,7 @@ impl CoordinatorConfig {
             turn_max_resumes,
             turn_resume_max_age_secs,
             singleton_lock: true,
-            mode, leader_poll, recovery_tick, binary_version, signal_poll: parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?,
+            mode, leader_poll, recovery_tick, binary_version, signal_poll,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1183,7 +1183,7 @@ pub struct ReplicaSettings;
 impl ReplicaSettings {
     pub fn from_lookup(
         lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>)> {
+    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>, std::time::Duration)> {
         let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
         let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
         let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
@@ -1193,7 +1193,8 @@ impl ReplicaSettings {
             .filter(|_| allow_active)
             .and_then(|v| v.into_string().ok())
             .filter(|v| !v.is_empty());
-        Ok((mode, leader_poll, recovery_tick, binary_version))
+        let signal_poll = parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?;
+        Ok((mode, leader_poll, recovery_tick, binary_version, signal_poll))
     }
 }
 
@@ -1844,9 +1845,9 @@ mod tests {
                 }
             }
         };
-        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
         assert_eq!((tick, version), (Duration::from_secs(30), None), "ignored without the gate");
-        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
         assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
     }
 

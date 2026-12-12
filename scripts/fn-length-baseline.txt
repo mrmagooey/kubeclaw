@@ -34,7 +34,7 @@ crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 406
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
 # reason: egress visibility E2 (V8) wires the tag grace into TurnDeps; HA R1 renamed build_wiring's body build_components (build_wiring is now a thin stop-on-error wrapper), same length
-crates/coordinator/src/server/wiring.rs::build_components 222
+crates/coordinator/src/server/wiring.rs::build_components 214
 crates/coordinator/src/task/agent.rs::execute 208
 crates/coordinator/src/turn/agent/run.rs::drive 256
 crates/coordinator/src/turn/body.rs::run_turn_body 367

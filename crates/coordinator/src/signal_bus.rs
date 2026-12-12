@@ -335,7 +335,13 @@ impl<T: Topic> Subscription<T> {
             }
             tokio::select! {
                 _ = &mut sleep => return Wake::Poll,
-                _ = self.epoch.changed() => {}
+                changed = self.epoch.changed() => {
+                    // The bus is gone: no epoch will come, so only the poll can end this wait (never spin on the closed channel).
+                    if changed.is_err() {
+                        (&mut sleep).await;
+                        return Wake::Poll;
+                    }
+                }
                 r = self.rx.recv() => match r {
                     Ok(raw) => match T::parse(&raw) {
                         Some(p) => return Wake::Signal(p),
@@ -517,6 +523,17 @@ mod tests {
         bus.drop_notifications(false);
         bus.publish(Channel::Queue, "k2");
         assert_eq!(q.wait(P).await, Wake::Signal("k2".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_bus_leaves_wait_on_its_poll_without_spinning() {
+        let bus = SignalBus::new();
+        let mut q = bus.subscribe::<QueueTopic>();
+        drop(bus);
+        let start = tokio::time::Instant::now();
+        assert_eq!(q.wait(P).await, Wake::Poll);
+        assert_eq!(start.elapsed(), P);
+        assert_eq!(q.wait(P).await, Wake::Poll);
     }
 
     #[test]

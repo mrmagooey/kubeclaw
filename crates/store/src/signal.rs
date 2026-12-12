@@ -145,12 +145,14 @@ pub fn bus_pool(url: &str) -> anyhow::Result<PgPool> {
 
 /// The dedicated LISTEN connection: one connection outside any shared pool, all eight channels, server-side keepalives.
 pub struct Listener {
-    inner: PgListener,
+    url: String,
+    /// `None` after an error: the next `recv` builds a fresh listener and reports [`Event::Reconnected`]. sqlx's own retry after a
+    /// failed eager reconnect would reconnect silently inside a later `try_recv`, and the lost-signals marker would never be seen.
+    inner: Option<PgListener>,
 }
 
 impl Listener {
-    /// Connects and listens to every channel, each step bounded by five seconds.
-    pub async fn connect(url: &str) -> anyhow::Result<Listener> {
+    async fn open(url: &str) -> anyhow::Result<PgListener> {
         let pool = bus_pool(url)?;
         let mut inner = tokio::time::timeout(BOUND, PgListener::connect_with(&pool))
             .await
@@ -161,17 +163,34 @@ impl Listener {
             .await
             .context("LISTEN timed out")?
             .context("LISTEN")?;
-        Ok(Listener { inner })
+        Ok(inner)
     }
 
-    /// The next event. A lost connection is reported as [`Event::Reconnected`] once sqlx has re-established it and listened again;
-    /// an error means the connection could not be re-established now: a later call retries the reconnect (or drop the listener). The
-    /// re-`LISTEN` runs inside sqlx and is bounded by the session `statement_timeout`, so a stalled backend errors rather than hangs.
+    /// Connects and listens to every channel, each step bounded by five seconds.
+    pub async fn connect(url: &str) -> anyhow::Result<Listener> {
+        Ok(Listener {
+            url: url.to_string(),
+            inner: Some(Self::open(url).await?),
+        })
+    }
+
+    /// The next event. A lost connection is reported as [`Event::Reconnected`] once it has been re-established and every channel
+    /// listened to again: either sqlx did it inside the call, or (after an error) this call rebuilds the connection. An error means
+    /// the connection could not be re-established now: a later call retries, and its success is a `Reconnected`. Every step is
+    /// bounded (connect and `LISTEN` by five seconds, the rest by the session `statement_timeout`).
     pub async fn recv(&mut self) -> anyhow::Result<Event> {
+        let Some(inner) = self.inner.as_mut() else {
+            self.inner = Some(Self::open(&self.url).await?);
+            return Ok(Event::Reconnected);
+        };
         loop {
-            match self.inner.try_recv().await.context("signal bus recv")? {
-                None => return Ok(Event::Reconnected),
-                Some(n) => {
+            match inner.try_recv().await {
+                Err(e) => {
+                    self.inner = None;
+                    return Err(anyhow::Error::new(e).context("signal bus recv"));
+                }
+                Ok(None) => return Ok(Event::Reconnected),
+                Ok(Some(n)) => {
                     if let Some(ev) = to_event(n.channel(), n.payload()) {
                         return Ok(ev);
                     }

@@ -153,24 +153,36 @@ async fn a_killed_listener_connection_is_reopened_and_every_subscriber_resyncs_o
     assert_eq!(next_wake(&mut registry).await, Wake::Signal(9));
 }
 
-/// A TCP forwarder to the real database, started on a port that was refusing before.
-async fn forward(port: u16, to: String) -> tokio::task::JoinHandle<()> {
+/// A TCP forwarder to the real database; aborting the returned set kills the listener and every stream through it.
+async fn forward(port: u16, to: String) -> tokio::task::JoinSet<()> {
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .unwrap();
-    tokio::spawn(async move {
+    let mut set = tokio::task::JoinSet::new();
+    set.spawn(async move {
+        let mut streams = tokio::task::JoinSet::new();
         loop {
             let Ok((mut a, _)) = l.accept().await else {
                 return;
             };
             let to = to.clone();
-            tokio::spawn(async move {
+            streams.spawn(async move {
                 if let Ok(mut b) = tokio::net::TcpStream::connect(to).await {
                     let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
                 }
             });
         }
-    })
+    });
+    set
+}
+
+/// A port that refuses connections until a forwarder binds it.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 #[tokio::test]
@@ -180,10 +192,7 @@ async fn a_database_outage_leaves_the_poll_working() {
     let real: sqlx::postgres::PgConnectOptions = real_url.parse().unwrap();
     let real_addr = format!("{}:{}", real.get_host(), real.get_port());
     // A port that refuses connections now and is served later.
-    let port = {
-        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let port = free_port();
     let url = real_url.replace(&real_addr, &format!("127.0.0.1:{port}"));
     let failed = |s: &str| {
         s.lines()
@@ -210,4 +219,30 @@ async fn a_database_outage_leaves_the_poll_working() {
     })
     .await;
     assert_eq!(next_wake(&mut sub).await, Wake::Resync);
+}
+
+#[tokio::test]
+async fn a_cut_established_connection_degrades_to_the_poll_and_recovers_with_a_resync() {
+    let _s = SERIAL.lock().await;
+    let (real_url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let real: sqlx::postgres::PgConnectOptions = real_url.parse().unwrap();
+    let real_addr = format!("{}:{}", real.get_host(), real.get_port());
+    let port = free_port();
+    let url = real_url.replace(&real_addr, &format!("127.0.0.1:{port}"));
+    let mut proxy = forward(port, real_addr.clone()).await;
+    let before = reconnects();
+    let (bus, _trigger) = start(&url).await;
+    let mut sub = bus.subscribe::<QueueTopic>();
+    assert_eq!(next_wake(&mut sub).await, Wake::Resync);
+    assert!(bus.connected());
+    // Cut the link: the listener's stream dies with the forwarder (abort drops the accept task, which aborts its streams).
+    proxy.abort_all();
+    while proxy.join_next().await.is_some() {}
+    until("disconnected", || async { !bus.connected() }).await;
+    assert_eq!(series("kubeclaw_signal_bus_connected"), 0.0);
+    assert_eq!(sub.wait(POLL).await, Wake::Poll);
+    let _proxy = forward(port, real_addr).await;
+    assert_eq!(next_wake(&mut sub).await, Wake::Resync);
+    until("connected again", || async { bus.connected() }).await;
+    assert_eq!(reconnects(), before + 1.0);
 }

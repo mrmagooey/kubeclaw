@@ -596,6 +596,21 @@ pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Resul
 }
 
 /// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
+/// The external agent-run API's system channel (see the comment at the call site): ensured when `KUBECLAW_AGENT_RUN_API` is on.
+async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool) -> anyhow::Result<()> {
+    if config.agent_run_api {
+        let ensured = kubeclaw_store::registry::ensure_api_channel(pool)
+            .await
+            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
+        tracing::info!(
+            manifest_created = ensured.manifest_created,
+            instance_created = ensured.instance_created,
+            "agent runs API enabled; system channel ensured"
+        );
+    }
+    Ok(())
+}
+
 async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
         params,
@@ -628,16 +643,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
     // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
     // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
     // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
-    if config.agent_run_api {
-        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
-            .await
-            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
-        tracing::info!(
-            manifest_created = ensured.manifest_created,
-            instance_created = ensured.instance_created,
-            "agent runs API enabled; system channel ensured"
-        );
-    }
+    ensure_agent_run_api_channel(&config, &pool).await?;
 
     let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
 
@@ -815,7 +821,8 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         capabilities,
         live_turns,
         large_reads,
-        agent_launcher, signal_bus: crate::signal_bus::SignalBus::new(),
+        agent_launcher,
+        signal_bus: crate::signal_bus::SignalBus::new(),
     })
 }
 
