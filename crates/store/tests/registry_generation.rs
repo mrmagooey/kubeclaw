@@ -291,35 +291,69 @@ async fn a_notify_is_delivered_on_commit_with_the_new_value() {
     assert_eq!(n.payload(), "1");
 }
 
-/// Source scan: every `pub async fn` of `registry.rs` that writes one of the registry tables bumps the generation.
+/// `seed_e2e_fixture` (offline seeding) is a registry writer too.
+#[tokio::test]
+async fn seeding_the_e2e_fixture_bumps_the_generation() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let before = current(&pool).await.unwrap();
+    let f = kubeclaw_store::fixture::SeedFixture {
+        channel_instance_id: "fx-ci",
+        channel_type: "fx-type",
+        principal_username: "fx-user",
+        credential: "cred",
+        rewrite_verification: false,
+        verification: "none",
+        ceiling_role: "unverified-ceiling",
+        tools: vec![],
+        tool_grants: vec![],
+        capabilities: vec![],
+        grants: vec![],
+    };
+    kubeclaw_store::fixture::seed_e2e_fixture(&pool, &f)
+        .await
+        .unwrap();
+    assert!(current(&pool).await.unwrap() > before);
+}
+
+/// Source scan: every function in a non-test file of `crates/store/src` that writes one of the registry tables bumps the generation.
+/// `fixture.rs` is allowlisted as a known bumping writer (its one transaction bumps in `commit_with_bump`).
 #[test]
 fn registry_writers_bump() {
-    let src = include_str!("../src/registry.rs");
     let tables = [
         "tool_manifest",
         "capability_manifest",
         "channel_manifest",
         "channel_instance",
     ];
-    let mut starts: Vec<usize> = src.match_indices("pub async fn ").map(|(i, _)| i).collect();
-    starts.push(src.len());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut checked = 0;
-    for w in starts.windows(2) {
-        let body = &src[w[0]..w[1]];
-        let name = body["pub async fn ".len()..]
-            .split(['(', '<'])
-            .next()
-            .unwrap();
-        let writes = tables.iter().any(|t| {
-            ["INSERT INTO", "UPDATE", "DELETE FROM"]
-                .iter()
-                .any(|v| body.contains(&format!("{v} {t}")))
-        });
-        if writes {
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_str().unwrap().to_string();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let raw = raw.split("#[cfg(test)]").next().unwrap();
+        let src = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut starts: Vec<usize> = src.match_indices("fn ").map(|(i, _)| i).collect();
+        starts.push(src.len());
+        for w in starts.windows(2) {
+            let body = &src[w[0]..w[1]];
+            let name = body["fn ".len()..].split(['(', '<']).next().unwrap();
+            let writes = tables.iter().any(|t| {
+                ["INSERT INTO", "UPDATE", "DELETE FROM", "DO UPDATE SET"]
+                    .iter()
+                    .any(|v| body.contains(&format!("{v} {t}")))
+                    || body.contains("DO UPDATE SET") && body.contains(&format!("INSERT INTO {t}"))
+            });
+            if !writes {
+                continue;
+            }
             checked += 1;
             assert!(
-                body.contains("registry_generation::bump"),
-                "registry.rs `{name}` writes a registry table but never calls registry_generation::bump"
+                file == "fixture.rs" || body.contains("registry_generation::bump"),
+                "{file} `{name}` writes a registry table but never calls registry_generation::bump"
             );
         }
     }

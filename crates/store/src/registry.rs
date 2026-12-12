@@ -1951,26 +1951,18 @@ pub async fn set_acks_returning_previous(
     .bind(acks)
     .fetch_optional(&mut *tx)
     .await?;
-    if previous.is_some() {
+    // Only a changed flag is a registry change: a reconnect storm re-declaring the same value must not bump or notify.
+    if previous.is_some_and(|p| p != acks) {
         crate::registry_generation::bump(&mut tx).await?;
     }
     tx.commit().await?;
     Ok(previous)
 }
 
-/// #155: records the `Features.acks` the instance's latest Register declared. `true` iff the instance exists.
+/// #155: records the `Features.acks` the instance's latest Register declared. `true` iff the instance exists. Bumps the registry
+/// generation only when the stored value changed (through `set_acks_returning_previous`).
 pub async fn set_acks(pool: &PgPool, instance: &str, acks: bool) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
-    let res = sqlx::query("UPDATE channel_instance SET acks = $2 WHERE id = $1")
-        .bind(instance)
-        .bind(acks)
-        .execute(&mut *tx)
-        .await?;
-    if res.rows_affected() == 1 {
-        crate::registry_generation::bump(&mut tx).await?;
-    }
-    tx.commit().await?;
-    Ok(res.rows_affected() == 1)
+    Ok(set_acks_returning_previous(pool, instance, acks).await?.is_some())
 }
 
 /// #155: every instance's `acks` flag, for the coordinator's startup cache.
