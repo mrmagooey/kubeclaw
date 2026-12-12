@@ -48,12 +48,12 @@ fn login(http: &reqwest::blocking::Client, base: &str) -> Result<String> {
             .context("POST /v1/session")?;
         let status = resp.status().as_u16();
         let body = resp.text().unwrap_or_default();
-        if status == 200 {
+        if status == 201 {
             let v: serde_json::Value = serde_json::from_str(&body)
                 .with_context(|| format!("login body was not JSON: {body}"))?;
             return match v["token"].as_str() {
                 Some(t) => Ok(t.to_string()),
-                None => bail!("login answered 200 without a token: {body}"),
+                None => bail!("login answered 201 without a token: {body}"),
             };
         }
         if status != 429 || Instant::now() >= deadline {
