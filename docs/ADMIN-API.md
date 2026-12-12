@@ -1547,7 +1547,7 @@ Grant `admin:tasks`, admin. Cancels a running task and answers `200` with the ta
 
 ### GET /admin/turns
 
-Grant `admin:turns`, read. List of live turns (running or queued). Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:turns`, read. List of live turns (running or queued) of the coordinator process that serves the request (each process lists its own turns; a turn running elsewhere is not listed here, though a cancel of it works through any coordinator). Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/turns/:turn_id
 
@@ -1555,7 +1555,7 @@ Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_re
 
 ### POST /admin/turns/:turn_id/cancel
 
-Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `202` with the turn object (`cancelling: true`): the turn ends within moments; `200` with the object when a cancellation is already under way. `404` for an unknown or ending turn (turns are live objects: an ended turn is no longer readable). Replaces `DELETE /admin/turns/:turn_id`, which meant "cancel" and is gone.
+Grant `admin:turns`, admin. Cancels a running turn or removes a queued one. `202` with the turn object (`cancelling: true`): the turn ends within moments; `200` with the object when a cancellation is already under way. `404` only when the turn row is ended or unknown (turns are live objects: an ended turn is no longer readable). A turn that is not running on the coordinator serving the request but is unfinished in the database also answers `202`: the request is recorded on the turn row (`cancel_requested_at` and the requesting user), and the coordinator that owns the turn cancels it within the cancel poll (about 2 s) or at once when the notification arrives; asking again answers `200`. If the owning process is gone, the request stays on the row. Replaces `DELETE /admin/turns/:turn_id`, which meant "cancel" and is gone.
 
 ## User approvals
 

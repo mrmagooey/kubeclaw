@@ -271,15 +271,9 @@ async fn a_registry_write_through_a_reaches_b_without_waiting_for_a_poll() {
     }
 }
 
-/// A session on `c` (sessions are shared, but logging in once per call keeps the helper trivial; cached per process below).
+/// A fresh login on `c`. Not cached: ephemeral ports are reused across rigs, so a token keyed by address could be stale.
 async fn token_for(c: &Coordinator) -> String {
-    static CACHE: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
-    if let Some((_, t)) = CACHE.lock().unwrap().iter().find(|(a, _)| *a == c.admin) {
-        return t.clone();
-    }
-    let t = http_login(c.admin.parse().unwrap(), USER, PASSWORD).await;
-    CACHE.lock().unwrap().push((c.admin.clone(), t.clone()));
-    t
+    http_login(c.admin.parse().unwrap(), USER, PASSWORD).await
 }
 
 /// Two replicas, an admin, the stub model and a chat channel; the turn is started through A's adapter session.

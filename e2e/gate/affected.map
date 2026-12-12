@@ -330,3 +330,9 @@ crates/coordinator/src/channel/registry.rs replica_admin_state
 crates/coordinator/src/gateway/listing.rs replica_admin_state
 crates/coordinator/src/capability/health.rs replica_admin_state
 crates/coordinator/src/server/loops.rs replica_admin_state
+crates/coordinator/src/signal_bus.rs replica_signal_bus
+crates/coordinator/src/turn/cancel_poll.rs replica_signal_bus
+crates/store/src/signal.rs replica_signal_bus
+crates/coordinator/src/admin/turn_routes.rs replica_signal_bus
+crates/coordinator/src/registry_sync.rs replica_signal_bus
+crates/coordinator/src/gateway/mcp.rs replica_signal_bus
