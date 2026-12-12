@@ -141,6 +141,10 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
+- Coordinator: change notifications and the admin cancel flag (coordinator HA, R6). One migration, no operator setting changes.
+  - Migration 0113 adds `turn.cancel_requested_at` and `turn.cancel_requested_by` (nullable; no backfill). Highest accepted risk stays 502.
+  - Each coordinator now keeps one more dedicated Postgres connection for change notifications (LISTEN), outside `KUBECLAW_DB_MAX_CONNECTIONS` and counted against the server's `max_connections`; polls cover it while it is down. New loops `signal_bus` and `turn_cancel_poll`, new series `kubeclaw_signal_bus_reconnects_total` and `kubeclaw_signal_bus_connected`.
+  - An admin cancel of a turn now records the request in the turn row before cancelling; a cancel of a turn that is not running on the serving coordinator but is unfinished answers `202` and is applied by its owner within about 2 s. `404` stays for an ended or unknown turn.
 - Coordinator: admin sessions and login throttles are stored in the database. No operator setting changes.
   - Admin login sessions are now stored in the database (SHA-256 of the token, 1 h lifetime unchanged) and survive a coordinator restart; the upgrade ends every current session once, so users log in again. The login throttle and the failed approval-code throttle are also stored, so a restart no longer clears a backoff. Expired sessions and idle throttle rows are pruned hourly.
 - Coordinator: dead-owner recovery (coordinator HA, R3). No operator setting changes.

@@ -509,6 +509,8 @@ pub struct GatewayState {
     pub(crate) task_poll_interval: std::time::Duration,
     /// C10 D7: the in-flight `/mcp tools/call`s a `notifications/cancelled` can end.
     pub(crate) inflight: Arc<inflight::Inflight>,
+    /// Whether a `/mcp` cancel that finds no local call is broadcast on `kc_mcp_cancel`: only when a peer can hear it.
+    pub(crate) broadcast_cancel: bool,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
@@ -654,6 +656,7 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
             inflight: Arc::default(),
+            broadcast_cancel: false,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
@@ -823,6 +826,17 @@ impl GatewayState {
     pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
         self.mcp_deadline = d;
         self
+    }
+
+    /// Whether a cancel that finds no local call is sent to the other coordinators (set from the process mode at wiring).
+    pub fn with_cancel_broadcast(mut self, on: bool) -> Self {
+        self.broadcast_cancel = on;
+        self
+    }
+
+    /// Starts the task that applies a peer's `kc_mcp_cancel` to this gateway's in-flight `/mcp` calls (HA R6).
+    pub fn spawn_mcp_cancel_listener(&self, bus: &crate::signal_bus::SignalBus, shutdown: kubeclaw_broker::shutdown::Shutdown) {
+        inflight::spawn_cancel_listener(self.inflight.clone(), bus, shutdown);
     }
 
     /// Test hook (the production value is 5 s).

@@ -57,6 +57,46 @@ pub(crate) fn key_for(claims: &DelegationClaims, id: &Value) -> Option<CallKey> 
     ))
 }
 
+/// The `kc_mcp_cancel` payload for `key`: the lowercase hex SHA-256 of its fields joined with `\x1f`, so no subject or id travels in
+/// clear text. Each field carries its byte length, so a `\x1f` inside a field cannot alias a key whose fields split elsewhere.
+pub(crate) fn key_hash(key: &CallKey) -> String {
+    use sha2::{Digest, Sha256};
+    let (sub, via, scope, depth, rpc_id) = key;
+    let depth = depth.to_string();
+    let joined = [sub, via, scope, &depth, rpc_id]
+        .iter()
+        .map(|f| format!("{}:{f}", f.len()))
+        .collect::<Vec<_>>()
+        .join("\x1f");
+    Sha256::digest(joined.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A plain task of the bus (not a named loop): a `kc_mcp_cancel` from a peer cancels the matching live call here. Advisory (HA-D21):
+/// no poll, so a lost notify cancels nothing and the call's own deadline still ends it. Subscribes before returning.
+pub(crate) fn spawn_cancel_listener(
+    inflight: Arc<Inflight>,
+    bus: &crate::signal_bus::SignalBus,
+    shutdown: kubeclaw_broker::shutdown::Shutdown,
+) {
+    let mut sub = bus.subscribe::<crate::signal_bus::McpCancelTopic>();
+    tokio::spawn(async move {
+        let mut stop = Box::pin(shutdown.wait());
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                hash = sub.next_signal() => {
+                    let Some(hash) = hash else { break };
+                    let cancelled = inflight.cancel_hashed(&hash);
+                    tracing::debug!(cancelled, "kc_mcp_cancel");
+                }
+            }
+        }
+    });
+}
+
 /// Removes its entry on drop, only if the entry is still the one it registered.
 pub(crate) struct Registration {
     owner: Arc<Inflight>,
@@ -84,17 +124,36 @@ impl Inflight {
         })
     }
 
-    /// Cancels the call under `key`; a missing key is a no-op.
-    pub(crate) fn cancel(&self, key: &CallKey) {
+    /// Cancels the call under `key`; returns whether a live call was found (a missing key is a no-op).
+    pub(crate) fn cancel(&self, key: &CallKey) -> bool {
         let token = self
             .calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .map(|(_, t)| t.clone());
-        if let Some(t) = token {
+        token.map(|t| t.cancel()).is_some()
+    }
+
+    /// Cancels every live call whose [`key_hash`] is `hash` (a `kc_mcp_cancel` notify from a peer); returns how many.
+    pub(crate) fn cancel_hashed(&self, hash: &str) -> usize {
+        // Clone under the lock, hash and match outside it.
+        let live: Vec<(CallKey, CancellationToken)> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, (_, t))| (k.clone(), t.clone()))
+            .collect();
+        let tokens: Vec<CancellationToken> = live
+            .into_iter()
+            .filter(|(k, _)| key_hash(k) == hash)
+            .map(|(_, t)| t)
+            .collect();
+        for t in &tokens {
             t.cancel();
         }
+        tokens.len()
     }
 
     #[cfg(test)]
@@ -200,5 +259,78 @@ mod tests {
         drop(second);
         assert_eq!(reg.len(), 0);
         reg.cancel(&key("1")); // after completion: no-op
+    }
+
+    #[test]
+    fn cancel_returns_whether_a_call_was_found() {
+        let reg = Arc::new(Inflight::default());
+        assert!(!reg.cancel(&key("1")));
+        let live = reg.register(key("1")).unwrap();
+        assert!(reg.cancel(&key("1")));
+        assert!(live.token.is_cancelled());
+        assert!(!reg.cancel(&key("2")));
+    }
+
+    #[test]
+    fn key_hash_is_stable_and_differs_per_field() {
+        let base = key("1");
+        assert_eq!(key_hash(&base), key_hash(&key("1")));
+        assert_eq!(key_hash(&base).len(), 64);
+        let mut variants = Vec::new();
+        let mut k = base.clone();
+        k.0 = "v".into();
+        variants.push(k);
+        let mut k = base.clone();
+        k.1 = "capability:b".into();
+        variants.push(k);
+        let mut k = base.clone();
+        k.2 = "task:t1".into();
+        variants.push(k);
+        let mut k = base.clone();
+        k.3 = 2;
+        variants.push(k);
+        let mut k = base.clone();
+        k.4 = "2".into();
+        variants.push(k);
+        for v in &variants {
+            assert_ne!(key_hash(v), key_hash(&base));
+        }
+        // A separator inside a field cannot alias a key whose fields split elsewhere.
+        let a = (
+            "a\x1fb".to_string(),
+            "c".to_string(),
+            "s".to_string(),
+            1,
+            "i".to_string(),
+        );
+        let b = (
+            "a".to_string(),
+            "b\x1fc".to_string(),
+            "s".to_string(),
+            1,
+            "i".to_string(),
+        );
+        assert_ne!(key_hash(&a), key_hash(&b));
+    }
+
+    #[test]
+    fn cancel_hashed_cancels_only_the_matching_call() {
+        let reg = Arc::new(Inflight::default());
+        let one = reg.register(key("1")).unwrap();
+        let two = reg.register(key("2")).unwrap();
+        assert_eq!(reg.cancel_hashed(&key_hash(&key("1"))), 1);
+        assert!(one.token.is_cancelled());
+        assert!(!two.token.is_cancelled());
+        assert_eq!(reg.cancel_hashed(&key_hash(&key("9"))), 0);
+    }
+
+    #[test]
+    fn a_hash_of_the_same_key_for_another_sub_cancels_nothing() {
+        let reg = Arc::new(Inflight::default());
+        let live = reg.register(key("1")).unwrap();
+        let mut other = key("1");
+        other.0 = "y".into();
+        assert_eq!(reg.cancel_hashed(&key_hash(&other)), 0);
+        assert!(!live.token.is_cancelled());
     }
 }

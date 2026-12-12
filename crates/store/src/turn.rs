@@ -14,7 +14,7 @@ use crate::fence::{guarded, Fence, FenceError};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{postgres::PgRow, PgConnection, PgExecutor, Row};
+use sqlx::{postgres::PgRow, PgConnection, PgExecutor, PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -99,10 +99,15 @@ pub struct TurnRow {
     /// The execution epoch (migration 0098): 0 for the first execution, +1 for every re-execution under this id ([`take_over`],
     /// [`take_over_for_resume`]). A turn-mode delegation token carries it; the gateway refuses a token of an earlier execution.
     pub execution: i32,
+    /// When a cancel was requested for this unfinished turn (migration 0113, HA-D10); the first request wins ([`request_cancel`]).
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    /// Who requested it (a principal id; no foreign key).
+    pub cancel_requested_by: Option<Uuid>,
 }
 
 const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
-                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count, execution";
+                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count, execution, \
+                       cancel_requested_at, cancel_requested_by";
 
 fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
     v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
@@ -136,6 +141,8 @@ impl TurnRow {
             resume: r.try_get("resume")?,
             resume_count: r.try_get("resume_count")?,
             execution: r.try_get("execution")?,
+            cancel_requested_at: r.try_get("cancel_requested_at")?,
+            cancel_requested_by: r.try_get("cancel_requested_by")?,
         })
     }
 
@@ -825,4 +832,92 @@ pub async fn delete_for_conversation(
     .execute(conn)
     .await?
     .rows_affected())
+}
+
+/// The outcome of [`request_cancel`].
+#[derive(Debug, Clone)]
+pub enum CancelRequest {
+    /// This call set the flag (and sent `NOTIFY kc_cancel`).
+    Requested(TurnRow),
+    /// An earlier request already set it; the first requester stays and nothing was sent.
+    AlreadyRequested(TurnRow),
+    /// No such turn, or it has ended.
+    NotLive,
+}
+
+/// Flags an unfinished turn as cancel-requested by `by` (HA-D10) and notifies `kc_cancel` with the turn id, in one transaction. Not
+/// fenced: any replica writes it to a row it does not own, so it carries only `state <> 'ended'`. The first writer wins.
+pub async fn request_cancel(
+    pool: &PgPool,
+    id: Uuid,
+    by: Uuid,
+) -> Result<CancelRequest, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // The row lock serialises concurrent requesters: exactly one sees the flag unset and notifies.
+    let found = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE id = $1 AND state <> 'ended' FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(found) = found else {
+        return Ok(CancelRequest::NotLive);
+    };
+    let row = TurnRow::from_row(&found)?;
+    if row.cancel_requested_at.is_some() {
+        return Ok(CancelRequest::AlreadyRequested(row));
+    }
+    let row = sqlx::query(&format!(
+        "UPDATE turn SET cancel_requested_at = now(), cancel_requested_by = $2 WHERE id = $1 RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(by)
+    .fetch_one(&mut *tx)
+    .await?;
+    let row = TurnRow::from_row(&row)?;
+    crate::signal::notify(&mut tx, crate::signal::Channel::Cancel, &id.to_string()).await?;
+    tx.commit().await?;
+    Ok(CancelRequest::Requested(row))
+}
+
+/// What the owner's cancel poll needs of a flagged turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelFlag {
+    pub id: Uuid,
+    pub principal_id: Uuid,
+    pub cancel_requested_by: Option<Uuid>,
+    pub cancel_requested_at: DateTime<Utc>,
+}
+
+/// A page of the unfinished turns owned by `owner` that carry a cancel request, oldest request first, strictly after `after`
+/// (the `(cancel_requested_at, id)` of the last row of the previous page; `None` for the first page).
+pub async fn list_cancel_requested(
+    pool: &PgPool,
+    owner: Uuid,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Vec<CancelFlag>, sqlx::Error> {
+    let (after_at, after_id) = after.unzip();
+    let rows = sqlx::query(
+        "SELECT id, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
+         WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
+           AND ($2::timestamptz IS NULL OR (cancel_requested_at, id) > ($2, $3)) \
+         ORDER BY cancel_requested_at, id LIMIT $4",
+    )
+    .bind(owner)
+    .bind(after_at)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(CancelFlag {
+                id: r.try_get("id")?,
+                principal_id: r.try_get("principal_id")?,
+                cancel_requested_by: r.try_get("cancel_requested_by")?,
+                cancel_requested_at: r.try_get("cancel_requested_at")?,
+            })
+        })
+        .collect()
 }

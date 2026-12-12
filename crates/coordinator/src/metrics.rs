@@ -22,6 +22,7 @@ pub fn render_all() -> String {
     crate::supervise::render(&mut out);
     crate::singleton::render(&mut out);
     crate::leader::render(&mut out);
+    crate::signal_bus::render(&mut out);
     crate::db_metrics::render(&mut out);
     crate::outbox_metrics::render(&mut out);
     crate::retention::render(&mut out);
@@ -92,6 +93,8 @@ mod tests {
             ("kubeclaw_loop_running", "gauge"),
             ("kubeclaw_coordinator_singleton_held", "gauge"),
             ("kubeclaw_coordinator_leader", "gauge"),
+            ("kubeclaw_signal_bus_reconnects_total", "counter"),
+            ("kubeclaw_signal_bus_connected", "gauge"),
             ("kubeclaw_outbox_backlog", "gauge"),
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
             ("kubeclaw_outbox_gave_up", "gauge"),

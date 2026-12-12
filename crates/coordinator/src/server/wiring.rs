@@ -85,6 +85,8 @@ pub struct Wiring {
     /// The ONLY strong reference to the agent launcher: the gateway holds a `Weak` (G6), so the launcher lives exactly as long as
     /// this `Wiring` (which `serve` keeps until it returns). Dropping it makes gateway agent runs answer `agent_runs_unavailable`.
     pub agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    /// The signal bus (HA R6): no connection until `spawn_background_loops` starts it, so a test `Wiring` runs on polls alone.
+    pub signal_bus: Arc<crate::signal_bus::SignalBus>,
 }
 
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
@@ -534,6 +536,19 @@ fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<cr
     gateway_state.set_approver(approver).context("wiring the nested-call approver into the gateway")
 }
 
+/// Hands the gateway what it needs from the rest of the wiring: the launcher and approver, the activity hub and the output rules.
+fn wire_gateway(
+    gateway_state: &crate::gateway::GatewayState,
+    launcher: &Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    turn_control: &crate::turn::control::TurnControl,
+    output_rules: &Arc<crate::output_rules::OutputRules>,
+) -> anyhow::Result<()> {
+    wire_launcher(gateway_state, launcher)?;
+    gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_output_rules(output_rules.clone());
+    Ok(())
+}
+
 /// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
 /// equals the row id), a fresh one otherwise.
 fn background_jobs(
@@ -593,6 +608,21 @@ pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Resul
     }
 }
 
+/// The external agent-run API's system channel (see the comment at the call site): ensured when `KUBECLAW_AGENT_RUN_API` is on.
+async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool) -> anyhow::Result<()> {
+    if config.agent_run_api {
+        let ensured = kubeclaw_store::registry::ensure_api_channel(pool)
+            .await
+            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
+        tracing::info!(
+            manifest_created = ensured.manifest_created,
+            instance_created = ensured.instance_created,
+            "agent runs API enabled; system channel ensured"
+        );
+    }
+    Ok(())
+}
+
 /// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
 async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
@@ -626,16 +656,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
     // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
     // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
     // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
-    if config.agent_run_api {
-        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
-            .await
-            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
-        tracing::info!(
-            manifest_created = ensured.manifest_created,
-            instance_created = ensured.instance_created,
-            "agent runs API enabled; system channel ensured"
-        );
-    }
+    ensure_agent_run_api_channel(&config, &pool).await?;
 
     let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
 
@@ -736,11 +757,10 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_pending_attachments(pending_attachments.clone())
         .with_large_reads(large_reads.clone())
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
-        .with_token_reviewer(token_reviewer),
+        .with_token_reviewer(token_reviewer)
+        .with_cancel_broadcast(deps.background.singletons().is_active()),
     );
-    wire_launcher(&gateway_state, &agent_launcher)?;
-    gateway_state.set_activity(turn_control.activity().clone());
-    gateway_state.set_output_rules(output_rules.clone());
+    wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
@@ -814,6 +834,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         live_turns,
         large_reads,
         agent_launcher,
+        signal_bus: crate::signal_bus::SignalBus::new(),
     })
 }
 

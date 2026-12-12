@@ -172,3 +172,4 @@
 40.00 voice 4
 8.00 gateway_gaps 1
 40.00 replica_admin_state 1
+40.00 replica_signal_bus 1

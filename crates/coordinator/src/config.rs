@@ -241,6 +241,8 @@ pub struct CoordinatorConfig {
     pub mode: CoordinatorMode,
     /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
     pub leader_poll: std::time::Duration,
+    /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook; default 2000, `500..=10000`): the poll period of the signal bus consumers that poll at 2 s.
+    pub signal_poll: std::time::Duration,
     /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with the active-mode gate; `100..=60000`): how often the
     /// `turn_recovery` loop ticks. Default 30000 in single mode and 5000 in active mode (HA R3); a tick shorter than 30 s runs a
     /// claim-only pass, the full pass (claim plus orphan sweep) staying at 30 s.
@@ -409,6 +411,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("singleton_lock", &self.singleton_lock)
             .field("mode", &self.mode)
             .field("leader_poll", &self.leader_poll)
+            .field("signal_poll", &self.signal_poll)
             .field("recovery_tick", &self.recovery_tick)
             .field("binary_version", &self.binary_version)
             .field("retention_tick_secs", &self.retention_tick_secs)
@@ -620,7 +623,7 @@ impl CoordinatorConfig {
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
         let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
         let (grpc_bind, blob_bind, admin_bind, gateway_bind, database_url) = parse_binds(&var)?;
-        let (mode, leader_poll, recovery_tick, binary_version) = ReplicaSettings::from_lookup(lookup)?;
+        let (mode, leader_poll, recovery_tick, binary_version, signal_poll) = ReplicaSettings::from_lookup(lookup)?;
         let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
@@ -839,7 +842,7 @@ impl CoordinatorConfig {
             turn_max_resumes,
             turn_resume_max_age_secs,
             singleton_lock: true,
-            mode, leader_poll, recovery_tick, binary_version,
+            mode, leader_poll, recovery_tick, binary_version, signal_poll,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1149,6 +1152,11 @@ pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::
     }
 }
 
+/// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook): default 2000, `500..=10000`.
+pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
 /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS`: default 2000, `500..=10000`.
 pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
     parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
@@ -1175,7 +1183,7 @@ pub struct ReplicaSettings;
 impl ReplicaSettings {
     pub fn from_lookup(
         lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>)> {
+    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>, std::time::Duration)> {
         let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
         let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
         let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
@@ -1185,7 +1193,8 @@ impl ReplicaSettings {
             .filter(|_| allow_active)
             .and_then(|v| v.into_string().ok())
             .filter(|v| !v.is_empty());
-        Ok((mode, leader_poll, recovery_tick, binary_version))
+        let signal_poll = parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?;
+        Ok((mode, leader_poll, recovery_tick, binary_version, signal_poll))
     }
 }
 
@@ -1661,6 +1670,7 @@ mod tests {
         "KUBECLAW_COORDINATOR_MODE",
         "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
         "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
+        "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
         "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
         "KUBECLAW_UNSTABLE_BINARY_VERSION",
         "KUBECLAW_TURN_MAX_SECONDS",
@@ -1792,6 +1802,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_signal_poll_bounds_and_names_the_variable() {
+        use std::time::Duration;
+        assert_eq!(parse_signal_poll(None).unwrap(), Duration::from_millis(2000));
+        assert_eq!(parse_signal_poll(Some(&os("500"))).unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_signal_poll(Some(&os("10000"))).unwrap(), Duration::from_millis(10000));
+        for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
+            let e = parse_signal_poll(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn leader_poll_parses_within_bounds_and_names_the_variable() {
         assert_eq!(parse_leader_poll(None).unwrap(), std::time::Duration::from_millis(2000));
         assert_eq!(parse_leader_poll(Some(&os("500"))).unwrap(), std::time::Duration::from_millis(500));
@@ -1823,9 +1845,9 @@ mod tests {
                 }
             }
         };
-        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
         assert_eq!((tick, version), (Duration::from_secs(30), None), "ignored without the gate");
-        let (_, _, tick, version) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
         assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
     }
 
@@ -2158,6 +2180,7 @@ mod tests {
             singleton_lock: true,
             mode: CoordinatorMode::Single,
             leader_poll: std::time::Duration::from_millis(2000),
+            signal_poll: std::time::Duration::from_millis(2000),
             recovery_tick: crate::turn::recovery::FULL_PASS_EVERY,
             binary_version: None,
             retention_tick_secs: None,

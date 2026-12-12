@@ -302,7 +302,7 @@ async fn dispatch(
         m if m.starts_with("notifications/") => {
             admit_session(state, &claims, "mcp:session", false).await?;
             if m == "notifications/cancelled" {
-                cancel_inflight(state, &claims, &req.params);
+                cancel_inflight(state, &claims, &req.params).await;
             }
             Ok(StatusCode::ACCEPTED.into_response())
         }
@@ -729,11 +729,22 @@ pub(super) struct CallPlan {
 }
 
 /// C10 D7: ends the in-flight call of the notifying caller named by `params.requestId`. The key is built from the notifier's own
-/// claims, so a foreign, unknown, finished or mistyped id finds nothing; the reply is 202 either way.
-fn cancel_inflight(state: &GatewayState, claims: &DelegationClaims, params: &Value) {
+/// claims, so a foreign, unknown, finished or mistyped id finds nothing; the reply is 202 either way. A call this replica does not
+/// hold may live on a peer, so a miss, when other coordinators run, broadcasts the key's hash on `kc_mcp_cancel` from a detached task bounded to 2 s (HA R6; best effort, advisory: no poll, no retry).
+async fn cancel_inflight(state: &GatewayState, claims: &DelegationClaims, params: &Value) {
     let key = params.get("requestId").and_then(|id| super::inflight::key_for(claims, id));
     if let Some(key) = key {
-        state.inflight.cancel(&key);
+        if !state.inflight.cancel(&key) && state.broadcast_cancel {
+            // Detached and bounded: the 202 never waits on the database (a saturated pool would hold it for the acquire timeout).
+            let pool = state.pool.clone();
+            let hash = super::inflight::key_hash(&key);
+            tokio::spawn(async move {
+                let send = kubeclaw_store::signal::notify_pool(&pool, kubeclaw_store::signal::Channel::McpCancel, &hash);
+                if tokio::time::timeout(std::time::Duration::from_secs(2), send).await.is_err() {
+                    tracing::debug!("kc_mcp_cancel notify timed out");
+                }
+            });
+        }
     }
 }
 

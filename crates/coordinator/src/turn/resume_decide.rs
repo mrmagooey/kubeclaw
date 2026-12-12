@@ -548,6 +548,8 @@ mod tests {
             resume: rec.map(ResumeRecord::to_value),
             resume_count: 0,
             execution: 0,
+            cancel_requested_at: None,
+            cancel_requested_by: None,
         }
     }
 

@@ -5,7 +5,7 @@
 use sqlx::{PgConnection, PgExecutor};
 
 /// The `NOTIFY` channel carrying the new generation as text.
-pub const CHANNEL: &str = "kc_registry";
+pub const CHANNEL: &str = crate::signal::Channel::Registry.name();
 
 /// Increment the generation and notify. Call it on the writer's own transaction connection, last before commit.
 pub async fn bump(conn: &mut PgConnection) -> sqlx::Result<i64> {

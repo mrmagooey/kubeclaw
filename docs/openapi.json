@@ -29094,7 +29094,7 @@
             "bearer": []
           }
         ],
-        "summary": "List the live turns (running and queued) of this replica, oldest first.",
+        "summary": "List the live turns (running and queued) of this coordinator, oldest first.",
         "tags": [
           "turns"
         ],
@@ -29420,7 +29420,7 @@
             "bearer": []
           }
         ],
-        "summary": "Cancel a live turn (202 requested, 200 when it is already cancelling).",
+        "summary": "Cancel a turn. A turn running here is cancelled at once; any other unfinished turn is cancelled through its row (202; 200 if already requested; 404 when unknown or ended) and stops within about 2 s.",
         "tags": [
           "turns"
         ],

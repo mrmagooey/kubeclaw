@@ -20,7 +20,26 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
         channels: wiring.registry.clone(),
     };
     let gate = wiring.deps.background.singletons().gate().clone();
-    crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).spawn(shutdown.clone());
+    crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
+}
+
+/// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups
+/// (each polls), so it never ends the process.
+fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
+    wiring.signal_bus.spawn(wiring.config.database_url.clone(), shutdown.clone());
+    wiring.gateway_state.spawn_mcp_cancel_listener(&wiring.signal_bus, shutdown.clone());
+}
+
+/// Both modes (HA R6): applies admin cancels that any replica flagged on this replica's turn rows. A notify or the bus poll wakes it.
+fn spawn_turn_cancel_poll(wiring: &Wiring, shutdown: &Shutdown) {
+    crate::turn::cancel_poll::spawn(
+        wiring.pool.clone(),
+        wiring.deps.background.instance_id(),
+        wiring.turn_control.clone(),
+        &wiring.signal_bus,
+        wiring.config.signal_poll,
+        shutdown.clone(),
+    );
 }
 
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
@@ -68,6 +87,8 @@ pub fn spawn_background_loops(
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
+    spawn_signal_bus(wiring, shutdown);
+    spawn_turn_cancel_poll(wiring, shutdown);
     crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
