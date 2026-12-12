@@ -2265,6 +2265,7 @@ async fn registry_list_and_get_capability_print_the_health_object_as_json() {
             last_checked_at: Some(now),
             last_error: Some("http_503".into()),
             seq: 1,
+            writer: None,
             updated_at: now,
         },
     )

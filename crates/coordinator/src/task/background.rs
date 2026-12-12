@@ -14,7 +14,7 @@ use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::{delegation, job_result_to_content, TurnContext, TurnDeps};
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
-use kubeclaw_store::task::{self, CompleteOutcome, TaskId, TaskRow, TaskStatus};
+use kubeclaw_store::task::{self, CompleteOutcome, SupervisedJob, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task::{CreateOutcome, NewTask};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -99,6 +99,8 @@ pub struct BackgroundJobs {
     /// L2: this process's identity, `Uuid::new_v4()` at construction (one per `BackgroundJobs`, never a global, so a test can run two
     /// instances against one database). It owns the `agent_run` rows this process acquires.
     instance_id: Uuid,
+    /// The leader gate, the mode and the shared lock probe of the singleton duties (HA-D7).
+    singletons: crate::singletons::Singletons,
     /// The background runs in flight in THIS process by run id, each with its stop handle (L5): the heartbeat aborts the ones the
     /// database no longer lists as ours, and shutdown aborts all of them.
     run_stops: Arc<Mutex<HashMap<Uuid, Arc<RunStop>>>>,
@@ -290,6 +292,7 @@ impl BackgroundJobs {
             }),
             agent_wake: Notify::new(),
             instance_id: Uuid::new_v4(),
+            singletons: crate::singletons::Singletons::local(),
             run_stops: Arc::new(Mutex::new(HashMap::new())),
             confirmed: tokio::sync::watch::channel(MonoInstant::now()).0,
             heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
@@ -403,6 +406,17 @@ impl BackgroundJobs {
     pub fn with_instance_id(mut self, id: Uuid) -> Self {
         self.instance_id = id;
         self
+    }
+
+    /// Uses `singletons` as this process's gate, mode and lock probe (default: [`Singletons::local`](crate::singletons::Singletons::local)).
+    pub fn with_singletons(mut self, singletons: crate::singletons::Singletons) -> Self {
+        self.singletons = singletons;
+        self
+    }
+
+    /// The singleton handle (gate, mode, probe).
+    pub fn singletons(&self) -> &crate::singletons::Singletons {
+        &self.singletons
     }
 
     /// This process's instance id (L2): the owner of every `agent_run` row it acquires.
@@ -918,12 +932,13 @@ pub async fn reconcile_until(
     let start_bound = Duration::from_secs(deps.background.config.start_seconds);
     let bounds = deps.background.config.bounds;
     let mut report = ReconcileReport::default();
-    for row in task::running_job_rows(&deps.pool, RECONCILE_BATCH).await? {
+    let mut admission = super::supervision::Admission::new(deps);
+    for SupervisedJob { row, supervisor } in admission.running_rows(RECONCILE_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reconcile hit its tick budget; the remaining rows wait for the next tick");
             break;
         }
-        if deps.background.is_inflight(row.id) {
+        if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, true).await {
             continue;
         }
         let obs = match bounded(
@@ -1044,13 +1059,14 @@ pub async fn reap_until(
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<ReapReport> {
     let mut report = ReapReport::default();
-    for row in task::unreaped_job_rows(&deps.pool, REAP_BATCH).await? {
+    let mut admission = super::supervision::Admission::new(deps);
+    for SupervisedJob { row, supervisor } in admission.unreaped_rows(REAP_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
             break;
         }
         // The supervisor still owns it (it may be inside start_background); the next tick reaps.
-        if deps.background.is_inflight(row.id) {
+        if deps.background.is_inflight(row.id) || !admission.admit(row.id, supervisor, false).await {
             continue;
         }
         let gone = match bounded(
@@ -1198,7 +1214,7 @@ async fn start_inner(
     let description = job_description(name);
     let external_id = task::job_external_id(task_id.0);
     let fence = crate::turn::durable::fence_of(deps, &ctx.turn_id.0);
-    let outcome = task::create_task_for_turn(
+    let outcome = task::create_task_supervised(
         &deps.pool,
         &NewTask {
             chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
@@ -1218,6 +1234,7 @@ async fn start_inner(
             origin_tool: None,
         },
         fence.as_ref(),
+        Some(deps.background.instance_id()),
     )
     .await;
     match outcome {

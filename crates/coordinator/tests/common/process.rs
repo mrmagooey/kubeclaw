@@ -171,3 +171,37 @@ pub async fn replica_id(pool: &PgPool, port: &str) -> Uuid {
     })
     .await
 }
+
+/// A schedule that is due now: its conversation, a one-shot schedule with the production invoke grants, then `next_fire_at` moved
+/// into the past (HA R4, Task 6). Returns the schedule id.
+pub async fn seed_due_schedule(
+    pool: &PgPool,
+    instance: &str,
+    user: Uuid,
+    conversation_ref: &str,
+    payload: &str,
+) -> Uuid {
+    kubeclaw_store::conversation::load_or_create_conversation(pool, instance, conversation_ref)
+        .await
+        .unwrap();
+    let principal = kubeclaw_store::PrincipalId(user);
+    let id = kubeclaw_store::schedule::create_schedule(
+        pool,
+        principal,
+        instance,
+        conversation_ref,
+        payload,
+        kubeclaw_store::schedule::Trigger::OneShot(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    kubeclaw_store::schedule::grant_schedule_invoke(pool, id, principal, instance)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE schedule SET next_fire_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id.0)
+        .execute(pool)
+        .await
+        .unwrap();
+    id.0
+}

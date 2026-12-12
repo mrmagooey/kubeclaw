@@ -3255,7 +3255,11 @@ async fn a_single_mode_recovery_has_no_gate() {
     let id = seed_plain_inbound(&pool, "chan-gate5", "c1", user).await;
     let p = process(&pool);
     assert!(ClaimPolicy::local().gate.is_none());
-    assert!(ClaimPolicy::probing("postgres://unused").gate.is_none());
+    assert!(ClaimPolicy::probing(std::sync::Arc::new(
+        kubeclaw_coordinator::turn::dead_owner::NoProbe
+    ))
+    .gate
+    .is_none());
     recover_pass(&p.recovery(3, 3600)).await.unwrap();
     assert_taken_over(&p, id).await;
 }

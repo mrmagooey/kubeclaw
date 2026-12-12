@@ -69,6 +69,7 @@ pub fn spawn_background_loops(
                 interval: std::time::Duration::from_secs(config.capability_probe_interval_secs),
                 ..crate::capability::probe::ProbeConfig::default()
             },
+            deps.background.singletons().gate().clone(),
             shutdown.clone(),
         ),
     );
@@ -88,6 +89,7 @@ pub fn spawn_background_loops(
             pool: pool.clone(),
             writer: secret_writer.clone(),
         },
+        deps.background.singletons().gate().clone(),
     );
     // #99: delivers principal-lifecycle events (disabled / enabled / erased) from the outbox to the capabilities that declare the hooks.
     let _lifecycle_worker = crate::lifecycle::spawn_lifecycle_worker(

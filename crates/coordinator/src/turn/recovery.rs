@@ -52,9 +52,7 @@ use uuid::Uuid;
 
 use super::claim_gate::{ReplicaVersion, VersionGate};
 use super::control::{Admission, Entered, Owner, SlotKey};
-use super::dead_owner::{
-    dead_owners, ClaimPreference, LockProbe, NoProbe, PgLockProbe, CLAIM_STAGGER,
-};
+use super::dead_owner::{dead_owners, ClaimPreference, LockProbe, NoProbe, CLAIM_STAGGER};
 use super::durable::{InboundTurnPayload, Phase1Signal, LEASE};
 use super::metrics::{note_recovered, note_resume};
 use super::resume::ResumedTurn;
@@ -210,20 +208,20 @@ impl ClaimPolicy {
         }
     }
 
-    /// The probe of a real process on `database_url`, without the stagger (single mode: there is no other replica to prefer).
-    pub fn probing(database_url: &str) -> Self {
+    /// The process's shared `probe`, without the stagger (single mode: there is no other replica to prefer).
+    pub fn probing(probe: Arc<dyn LockProbe>) -> Self {
         Self {
-            probe: Arc::new(PgLockProbe::new(database_url)),
+            probe,
             preference: Arc::new(ClaimPreference::new(Duration::ZERO)),
             gate: None,
             warned: Default::default(),
         }
     }
 
-    /// Active mode: the probe, the [`CLAIM_STAGGER`] and the version gate of this replica.
-    pub fn active(database_url: &str, me: ReplicaVersion) -> Self {
+    /// Active mode: the shared `probe`, the [`CLAIM_STAGGER`] and the version gate of this replica.
+    pub fn active(probe: Arc<dyn LockProbe>, me: ReplicaVersion) -> Self {
         Self {
-            probe: Arc::new(PgLockProbe::new(database_url)),
+            probe,
             preference: Arc::new(ClaimPreference::new(CLAIM_STAGGER)),
             gate: Some(Arc::new(VersionGate::new(me))),
             warned: Default::default(),

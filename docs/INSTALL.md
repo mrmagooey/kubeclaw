@@ -4588,7 +4588,8 @@ kubeclaw-admin task cancel <task-id>   # idempotent: POST /admin/tasks/:id/cance
   `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
   memory. A second replica would run a second worker; the atomic delivery update prevents a double injection but
-  not interleaving with the other replica's turns (risk 189).
+  not interleaving with the other replica's turns (risk 189). A task row is never started or adopted by another
+  process while the process that supervises it is alive (risk 203).
 - Existing installs need no change: nothing declares `uses.tasks` until an operator re-`put`s a manifest.
 
 ### Task completion notifications
@@ -4820,8 +4821,12 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   the loop redelivers its result: see "Durable turns" under turn control). A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
   than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default; risk 210), so that user hears of it up to that long
   after the restart.
-* **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
-  orphaned; with two replicas one would fail or double-drive the other's Jobs (risk 203).
+* **Run one coordinator replica.** Each Job row records the coordinator process that supervises it (migration 0111,
+  `task.supervisor_instance`). The reconciler and the reaper always handle the rows this process supervises. A row
+  that names another process is adopted, by a compare-and-set on that column, only when that process is dead
+  (no instance row, stopped, or heartbeat older than 15 s; or a live-looking row whose instance lock is free) and
+  only by one coordinator at a time; a row with no supervisor is adopted the same way. A process that was frozen and thaws can still drive its Job for a moment after another
+  process adopted it; completion writes are idempotent, so the result is recorded once (risk 203).
 * **Monitoring.** Besides the `warn!` above: `authz_audit` rows with `via = 'tool:<name>'` record each task's creation
   (`task created`), completion (`task completed by tool <name>`), refusals (`task result refused: ...`) and system
   cancellations (`task cancelled by system: tool_removed | background_undeclared | conversation_deleted |

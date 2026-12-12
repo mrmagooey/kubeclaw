@@ -41,6 +41,7 @@ pub mod schedule;
 pub mod secrets;
 pub mod server;
 pub mod singleton;
+pub mod singletons;
 pub mod supervise;
 pub mod task;
 pub mod turn;

@@ -214,19 +214,15 @@ async fn serve_inner(
     Ok(())
 }
 
-/// Startup turn recovery (turn resume spec 7, steps 3 to 5) and the durable self-erase resume, started once before the listeners below.
-async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crate::turn::durable::Phase1Gate) {
+/// The turn recovery of this process: its claim policy uses the one lock probe of the process's [`Singletons`](crate::singletons::Singletons)
+/// (HA-D7), never a probe of its own. `doc(hidden)` pub so a test can bind that to the value `serve` actually runs.
+#[doc(hidden)]
+pub fn build_recovery(wiring: &Wiring) -> crate::turn::recovery::Recovery {
     let config = &wiring.config;
     let deps = &wiring.deps;
-    let secret_writer = &wiring.secret_writer;
-    // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
-    // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
-    // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
-    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats the claim (every 30 s in single mode, every 5 s in active mode).
-    // (3) Phase 1 (claim the rows of dead owners, decide, take over, reserve the slots; in single mode the previous process is dead because
-    // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
-    // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
-    let recovery = crate::turn::recovery::Recovery::new(
+    // One lock probe per process: the singleton duties and recovery share it (HA-D7).
+    let probe = deps.background.singletons().probe().clone();
+    crate::turn::recovery::Recovery::new(
         deps.clone(),
         wiring.sink.clone(),
         std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
@@ -239,13 +235,28 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     // instance lock proves it gone. Only active mode staggers the claim.
     .with_claims(match config.mode {
         crate::config::CoordinatorMode::Active => match wiring.replica.as_ref() {
-            Some(r) => crate::turn::recovery::ClaimPolicy::active(&config.database_url, r.version()),
-            None => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+            Some(r) => crate::turn::recovery::ClaimPolicy::active(probe, r.version()),
+            None => crate::turn::recovery::ClaimPolicy::probing(probe),
         },
-        crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(&config.database_url),
+        crate::config::CoordinatorMode::Single => crate::turn::recovery::ClaimPolicy::probing(probe),
     })
     // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
-    .await_startup();
+    .await_startup()
+}
+
+/// Startup turn recovery (turn resume spec 7, steps 3 to 5) and the durable self-erase resume, started once before the listeners below.
+async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crate::turn::durable::Phase1Gate) {
+    let config = &wiring.config;
+    let deps = &wiring.deps;
+    let secret_writer = &wiring.secret_writer;
+    // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
+    // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
+    // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
+    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats the claim (every 30 s in single mode, every 5 s in active mode).
+    // (3) Phase 1 (claim the rows of dead owners, decide, take over, reserve the slots; in single mode the previous process is dead because
+    // this process holds the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1, in active mode the instance liveness and lock say so) runs as its own task holding a signal that fires the
+    // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
+    let recovery = build_recovery(wiring);
     {
         let recovery = recovery.clone();
         let signal = phase1_gate.signal();
@@ -265,16 +276,14 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     if !crate::turn::durable::wait_gate_or_fire(phase1_gate, STARTUP_PHASE1_CAP).await {
         tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
     }
-    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished once, after phase 1, off the serving path.
-    // Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told it was happening.
-    {
-        let deps = deps.clone();
-        let writer = secret_writer.clone();
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            crate::self_erase::resume_interrupted(&deps, writer, &|| stop.is_triggered()).await;
-        });
-    }
+    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished by the leader, after phase 1, off the
+    // serving path, and again at each later promotion (HA-D7). Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told.
+    tokio::spawn(crate::self_erase::run_on_leadership(
+        deps.clone(),
+        secret_writer.clone(),
+        deps.background.singletons().gate().clone(),
+        shutdown.clone(),
+    ));
     // (5) The periodic loop, then the listeners below.
     crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone(), config.recovery_tick);
 }

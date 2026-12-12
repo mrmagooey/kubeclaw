@@ -87,7 +87,7 @@ crates/coordinator/src/secrets* secret_backends capability_user_credentials type
 crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals voice
 crates/coordinator/src/audio_config.rs voice
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a small_interface_items
-crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures
+crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures replica_singletons
 reference/channel-http/* @full structured_approvals
 reference/channel-irc/* irc
 reference/channel-matrix/* matrix
@@ -143,7 +143,7 @@ e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes
 crates/coordinator/src/task/mod.rs warm_sandboxes managed_volumes
-crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes
+crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes replica_singletons
 crates/coordinator/src/admin/user_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/admin/conversation_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/channel/delete.rs warm_sandboxes managed_volumes
@@ -313,3 +313,6 @@ crates/coordinator/src/turn/claim_gate.rs restart_recovery replica_recovery
 crates/coordinator/src/replica.rs restart_recovery replica_recovery
 crates/store/src/coordinator_instance.rs restart_recovery replica_recovery
 e2e/manifests-replicas/* install_render replica_recovery
+crates/coordinator/src/task/supervision.rs replica_singletons
+crates/store/src/schedule.rs replica_singletons
+crates/store/src/task.rs replica_singletons

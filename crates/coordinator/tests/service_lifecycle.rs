@@ -382,7 +382,11 @@ async fn the_spawned_reaper_converges_on_its_own() {
     w.writer
         .set_failure(Some(SecretWriteError::Unavailable("down".into())));
     let _ = delete_service(&w.deps, id).await;
-    let handle = spawn_service_reaper_with_interval(w.deps.clone(), Duration::from_millis(50));
+    let handle = spawn_service_reaper_with_interval(
+        w.deps.clone(),
+        kubeclaw_coordinator::leader::LeaderGate::always(),
+        Duration::from_millis(50),
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         w.service_status(id).await.as_deref(),
@@ -455,7 +459,11 @@ async fn a_panicking_tick_does_not_kill_the_reaper_loop() {
     };
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let handle = spawn_service_reaper_with_interval(deps, Duration::from_millis(50));
+    let handle = spawn_service_reaper_with_interval(
+        deps,
+        kubeclaw_coordinator::leader::LeaderGate::always(),
+        Duration::from_millis(50),
+    );
     let mut gone = false;
     for _ in 0..100 {
         let row: Option<String> = sqlx::query_scalar("SELECT status FROM service WHERE id = $1")

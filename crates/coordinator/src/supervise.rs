@@ -54,6 +54,51 @@ pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "leader_try",
 ];
 
+/// How a loop behaves when several coordinators run active/active (HA-D7), pinned by [`LOOP_CLASSES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopClass {
+    /// Acts outside a transaction: every pass goes through the leader gate (`LeaderGate::pass` / `verify`).
+    Leader,
+    /// Safe on every replica through a compare-and-set, an owner or lease predicate (some duties inside are leader-gated).
+    Cas,
+    /// A `SKIP LOCKED` worker: nothing needed.
+    SkipLocked,
+    /// An idempotent delete or write, safe on every replica.
+    Idempotent,
+    /// Per-process memory, metric or connection: nothing to do.
+    PerReplica,
+}
+
+/// The class of every loop in [`LOOP_NAMES`] and [`CONDITIONAL_LOOP_NAMES`] (a unit test pins the two to each other). A new loop must be
+/// classified here, which forces the question "what happens when two replicas run it".
+pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
+    ("activity_sweeper", LoopClass::PerReplica),
+    ("approval_pruner", LoopClass::Idempotent),
+    ("background_heartbeat", LoopClass::Cas),
+    ("capability_prober", LoopClass::Leader),
+    ("channel_outbox", LoopClass::SkipLocked),
+    ("hook_notice", LoopClass::SkipLocked),
+    ("inbound_pruner", LoopClass::Idempotent),
+    ("instance_heartbeat", LoopClass::Idempotent),
+    ("instance_lock", LoopClass::PerReplica),
+    ("leader_lock", LoopClass::PerReplica),
+    ("leader_try", LoopClass::PerReplica),
+    ("lifecycle_worker", LoopClass::SkipLocked),
+    ("link_code_pruner", LoopClass::Idempotent),
+    ("outbox_sampler", LoopClass::PerReplica),
+    ("output_rules_refresher", LoopClass::PerReplica),
+    ("parked_notice", LoopClass::SkipLocked),
+    ("readiness_checker", LoopClass::PerReplica),
+    ("retention", LoopClass::Idempotent),
+    ("scheduler", LoopClass::Cas),
+    ("service_notice", LoopClass::SkipLocked),
+    ("service_reaper", LoopClass::Leader),
+    ("singleton_lock", LoopClass::PerReplica),
+    ("task_event_worker", LoopClass::SkipLocked),
+    ("turn_lease", LoopClass::Cas),
+    ("turn_recovery", LoopClass::Cas),
+];
+
 /// The outcome of one pass of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassResult {
@@ -519,5 +564,20 @@ mod tests {
         listed.dedup();
         assert_eq!(listed.len(), n, "a name is listed twice");
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), listed);
+    }
+
+    #[test]
+    fn every_loop_name_has_exactly_one_class() {
+        let mut named: Vec<&str> = LOOP_NAMES.iter().chain(CONDITIONAL_LOOP_NAMES).copied().collect();
+        named.sort_unstable();
+        let classed: Vec<&str> = LOOP_CLASSES.iter().map(|(n, _)| *n).collect();
+        let mut sorted = classed.clone();
+        sorted.sort_unstable();
+        assert_eq!(classed, sorted, "LOOP_CLASSES is kept sorted by name");
+        sorted.dedup();
+        assert_eq!(sorted.len(), classed.len(), "a loop is classified twice");
+        assert_eq!(classed, named);
+        let leaders: Vec<&str> = LOOP_CLASSES.iter().filter(|(_, c)| *c == LoopClass::Leader).map(|(n, _)| *n).collect();
+        assert_eq!(leaders, ["capability_prober", "service_reaper"]);
     }
 }

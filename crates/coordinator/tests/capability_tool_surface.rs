@@ -72,7 +72,7 @@ async fn seed(pool: &PgPool, tools_column: Option<Value>) {
     // surface UPDATE matches nothing and the next probe retries.)
     capability_health::upsert(
         pool,
-        &HealthRow { name: "cap".into(), status: "healthy".into(), consecutive_failures: 0, last_ok_at: Some(Utc::now()), last_checked_at: Some(Utc::now()), last_error: None, seq: 0, updated_at: Utc::now() },
+        &HealthRow { name: "cap".into(), status: "healthy".into(), consecutive_failures: 0, last_ok_at: Some(Utc::now()), last_checked_at: Some(Utc::now()), last_error: None, seq: 0, writer: None, updated_at: Utc::now() },
     )
     .await
     .unwrap();
