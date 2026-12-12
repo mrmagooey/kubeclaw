@@ -534,8 +534,16 @@ pub async fn run_on_leadership(
 }
 
 /// One resume pass that also ends, between users, when `gate` stops being the leader: a demoted replica must not carry on erasing.
-pub async fn resume_while_leader(deps: &TurnDeps, writer: Arc<dyn SecretWriter>, gate: &LeaderGate, stopping: &Shutdown) -> usize {
-    resume_interrupted(deps, writer, &|| stopping.is_triggered() || !gate.is_leader()).await
+pub async fn resume_while_leader(
+    deps: &TurnDeps,
+    writer: Arc<dyn SecretWriter>,
+    gate: &LeaderGate,
+    stopping: &Shutdown,
+) -> usize {
+    resume_interrupted(deps, writer, &|| {
+        stopping.is_triggered() || !gate.is_leader()
+    })
+    .await
 }
 
 #[cfg(test)]

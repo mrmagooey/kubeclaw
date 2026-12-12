@@ -1069,13 +1069,23 @@ async fn a_demoted_replica_does_not_resume_an_interrupted_erase() {
     };
     let (_trigger, stop) = Shutdown::channel();
     assert_eq!(
-        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::follower(), &stop).await,
+        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::follower(), &stop)
+            .await,
         0
     );
-    assert_eq!(h.status().await, ("disabled".to_string(), false), "a follower erased nothing");
     assert_eq!(
-        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::always(), &stop).await,
+        h.status().await,
+        ("disabled".to_string(), false),
+        "a follower erased nothing"
+    );
+    assert_eq!(
+        self_erase::resume_while_leader(&deps, h.writer.clone(), &LeaderGate::always(), &stop)
+            .await,
         1
     );
-    assert_eq!(h.status().await, ("disabled".to_string(), true), "the leader finished it");
+    assert_eq!(
+        h.status().await,
+        ("disabled".to_string(), true),
+        "the leader finished it"
+    );
 }

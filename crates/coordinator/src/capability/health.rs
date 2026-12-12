@@ -253,7 +253,13 @@ impl HealthView {
     }
 }
 
-fn row_of(name: &str, s: &HealthState, seq: i64, writer: Option<Uuid>, now: DateTime<Utc>) -> HealthRow {
+fn row_of(
+    name: &str,
+    s: &HealthState,
+    seq: i64,
+    writer: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> HealthRow {
     HealthRow {
         name: name.to_string(),
         status: s.status.as_str().to_string(),
@@ -995,7 +1001,7 @@ mod tests {
             last_checked_at: None,
             last_error: None,
             seq: 1,
-        writer: None,
+            writer: None,
             updated_at: t,
         };
         let e = Entry::from_row(&row);
@@ -1036,7 +1042,7 @@ mod tests {
             last_checked_at: Some(t + chrono::Duration::seconds(28)),
             last_error: Some("connect_refused".into()),
             seq: 1,
-        writer: None,
+            writer: None,
             updated_at: t,
         };
         assert_eq!(

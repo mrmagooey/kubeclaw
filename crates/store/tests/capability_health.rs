@@ -451,13 +451,20 @@ async fn a_write_from_a_new_writer_is_accepted_whatever_its_seq() {
     put_capability(&pool, &cap("docs")).await.unwrap();
     let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let t = now();
-    health::upsert(&pool, &by(Some(a), 500, "unreachable", t)).await.unwrap();
+    health::upsert(&pool, &by(Some(a), 500, "unreachable", t))
+        .await
+        .unwrap();
     assert_eq!(
-        health::upsert(&pool, &by(Some(b), 1, "healthy", t)).await.unwrap(),
+        health::upsert(&pool, &by(Some(b), 1, "healthy", t))
+            .await
+            .unwrap(),
         Upserted::Written
     );
     let got = health::get(&pool, "docs").await.unwrap().unwrap();
-    assert_eq!((got.status.as_str(), got.writer, got.seq), ("healthy", Some(b), 1));
+    assert_eq!(
+        (got.status.as_str(), got.writer, got.seq),
+        ("healthy", Some(b), 1)
+    );
 }
 
 #[tokio::test]
@@ -466,12 +473,19 @@ async fn a_stale_write_of_the_same_writer_is_still_refused() {
     put_capability(&pool, &cap("docs")).await.unwrap();
     let a = uuid::Uuid::new_v4();
     let t = now();
-    health::upsert(&pool, &by(Some(a), 5, "unreachable", t)).await.unwrap();
+    health::upsert(&pool, &by(Some(a), 5, "unreachable", t))
+        .await
+        .unwrap();
     assert_eq!(
-        health::upsert(&pool, &by(Some(a), 4, "healthy", t)).await.unwrap(),
+        health::upsert(&pool, &by(Some(a), 4, "healthy", t))
+            .await
+            .unwrap(),
         Upserted::NotWritten
     );
-    assert_eq!(health::get(&pool, "docs").await.unwrap().unwrap().status, "unreachable");
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap().unwrap().status,
+        "unreachable"
+    );
 }
 
 #[tokio::test]
@@ -479,13 +493,20 @@ async fn a_row_without_a_writer_is_overwritten_by_any_writer() {
     let (pool, _c) = test_pool().await;
     put_capability(&pool, &cap("docs")).await.unwrap();
     let t = now();
-    health::upsert(&pool, &by(None, 500, "unreachable", t)).await.unwrap();
+    health::upsert(&pool, &by(None, 500, "unreachable", t))
+        .await
+        .unwrap();
     let a = uuid::Uuid::new_v4();
     assert_eq!(
-        health::upsert(&pool, &by(Some(a), 1, "healthy", t)).await.unwrap(),
+        health::upsert(&pool, &by(Some(a), 1, "healthy", t))
+            .await
+            .unwrap(),
         Upserted::Written
     );
-    assert_eq!(health::get(&pool, "docs").await.unwrap().unwrap().writer, Some(a));
+    assert_eq!(
+        health::get(&pool, "docs").await.unwrap().unwrap().writer,
+        Some(a)
+    );
 }
 
 #[tokio::test]
@@ -493,13 +514,19 @@ async fn two_null_writers_keep_the_seq_rule() {
     let (pool, _c) = test_pool().await;
     put_capability(&pool, &cap("docs")).await.unwrap();
     let t = now();
-    health::upsert(&pool, &by(None, 5, "unreachable", t)).await.unwrap();
+    health::upsert(&pool, &by(None, 5, "unreachable", t))
+        .await
+        .unwrap();
     assert_eq!(
-        health::upsert(&pool, &by(None, 4, "healthy", t)).await.unwrap(),
+        health::upsert(&pool, &by(None, 4, "healthy", t))
+            .await
+            .unwrap(),
         Upserted::NotWritten
     );
     assert_eq!(
-        health::upsert(&pool, &by(None, 5, "degraded", t)).await.unwrap(),
+        health::upsert(&pool, &by(None, 5, "degraded", t))
+            .await
+            .unwrap(),
         Upserted::Written
     );
 }

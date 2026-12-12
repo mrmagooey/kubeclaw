@@ -1814,8 +1814,10 @@ async fn two_replicas_health_writes_converge_on_the_later_arrival() {
     seed(&pool, "docs").await;
     seed(&pool, "calm").await;
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    let ha = CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(a);
-    let hb = CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(b);
+    let ha =
+        CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(a);
+    let hb =
+        CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(b);
     // "docs": A (seq 3, unreachable) writes first, B (seq 1, healthy) afterwards: B's arrival wins although its seq is lower.
     let e = ha.epoch("docs");
     for _ in 0..3 {
@@ -1825,7 +1827,10 @@ async fn two_replicas_health_writes_converge_on_the_later_arrival() {
     hb.record("docs", hb.epoch("docs"), Observation::Success);
     hb.wait_for_writes().await;
     let row = store::get(&pool, "docs").await.unwrap().unwrap();
-    assert_eq!((row.status.as_str(), row.writer, row.seq), ("healthy", Some(b), 1));
+    assert_eq!(
+        (row.status.as_str(), row.writer, row.seq),
+        ("healthy", Some(b), 1)
+    );
     // "calm", the other order: B (healthy) first, then A's three failures.
     hb.record("calm", hb.epoch("calm"), Observation::Success);
     hb.wait_for_writes().await;

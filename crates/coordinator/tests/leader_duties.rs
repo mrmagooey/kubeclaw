@@ -543,15 +543,26 @@ async fn a_retention_pass_stops_erasing_when_leadership_is_lost_between_batches(
                 tokio::runtime::Handle::current().block_on(async {
                     let pid = leader_pid(&kill_url).await.unwrap();
                     let mut c = PgConnection::connect(&kill_url).await.unwrap();
-                    sqlx::query("SELECT pg_terminate_backend($1)").bind(pid).execute(&mut c).await.unwrap();
+                    sqlx::query("SELECT pg_terminate_backend($1)")
+                        .bind(pid)
+                        .execute(&mut c)
+                        .await
+                        .unwrap();
                 })
             });
         }
         false
     };
-    let opts = kubeclaw_coordinator::retention::ConversationOptions { batch: 1, max_batches: 5 };
+    let opts = kubeclaw_coordinator::retention::ConversationOptions {
+        batch: 1,
+        max_batches: 5,
+    };
     let r = run_conversation_pass(&deps, 30, opts, &kill).await;
-    assert_eq!((r.examined, r.erased), (1, 1), "only the first batch ran: {r:?}");
+    assert_eq!(
+        (r.examined, r.erased),
+        (1, 1),
+        "only the first batch ran: {r:?}"
+    );
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE id = ANY($1)")
         .bind(&convs)
         .fetch_one(&pool)
