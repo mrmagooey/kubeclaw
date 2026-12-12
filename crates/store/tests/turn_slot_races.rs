@@ -5,8 +5,8 @@ use kubeclaw_store::fence::Fence;
 use kubeclaw_store::signal::{Channel, Event, Listener};
 use kubeclaw_store::turn::{self, CancelRequest, NewTurn, TurnKind, TurnState};
 use kubeclaw_store::turn_slot::{
-    admission_key, admit_active, claim_queued, promote, request_cancel_scope, Admit, CancelScope,
-    Caps, Promote,
+    acquire_maintenance, admission_key, admit_active, claim_queued, promote, request_cancel_scope,
+    Admit, CancelScope, Caps, Promote,
 };
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use serde_json::json;
@@ -273,7 +273,7 @@ async fn promote_classifies_flagged_ended_gone_and_taken_over_rows() {
     );
     let mut conn = w.pool.acquire().await.unwrap();
     assert!(
-        claim_queued(&mut conn, rows[2].id, Uuid::from_u128(5), LEASE)
+        claim_queued(&mut conn, &fence(&rows[2]), Uuid::from_u128(5), LEASE)
             .await
             .unwrap()
     );
@@ -301,10 +301,10 @@ async fn a_promote_racing_a_takeover_has_one_winner() {
         tokio::spawn(async move { promote(&pool, &f, LEASE).await.unwrap() })
     };
     let c = {
-        let (pool, id) = (w.pool.clone(), target.id);
+        let (pool, f) = (w.pool.clone(), fence(&target));
         tokio::spawn(async move {
             let mut conn = pool.acquire().await.unwrap();
-            claim_queued(&mut conn, id, Uuid::from_u128(5), LEASE)
+            claim_queued(&mut conn, &f, Uuid::from_u128(5), LEASE)
                 .await
                 .unwrap()
         })
@@ -559,4 +559,99 @@ async fn request_cancel_on_with_no_requester_records_a_null_by_and_keeps_the_fir
     ));
     tx.rollback().await.unwrap();
     assert!(!flagged(&w.pool, rows[1].id).await);
+}
+
+#[tokio::test]
+async fn a_claim_that_lost_the_race_to_another_claim_writes_nothing() {
+    let w = world().await;
+    let rows = admit_n(&w, "room", 2).await;
+    let (r2, r3) = (Uuid::from_u128(22), Uuid::from_u128(33));
+    // Both replicas read the row as (ME, execution 0). R2 claims and has not committed.
+    let stale = fence(&rows[1]);
+    let mut tx2 = w.pool.begin().await.unwrap();
+    assert!(claim_queued(&mut tx2, &stale, r2, LEASE).await.unwrap());
+    let third = {
+        let pool = w.pool.clone();
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            claim_queued(&mut conn, &stale, r3, LEASE).await.unwrap()
+        })
+    };
+    wait_blocked(&w.pool, 1).await;
+    tx2.commit().await.unwrap();
+    assert!(!third.await.unwrap(), "R3's claim must not steal R2's row");
+    let row = turn::get(&w.pool, rows[1].id).await.unwrap().unwrap();
+    assert_eq!(
+        (row.owner_instance, row.admitted_by, row.execution),
+        (r2, Some(r2), 1)
+    );
+}
+
+#[tokio::test]
+async fn acquire_maintenance_is_false_on_the_index_backstop_and_leaves_no_row() {
+    let w = world().await;
+    // A `running` row of the key is inserted by another connection and not committed: the occupancy check cannot see it.
+    let mut raw = w.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, state, owner_instance, lease_until, started_at) \
+         VALUES ($1, 'inbound', 'c1', 'room', $2, 'running', $3, now() + interval '1 minute', now())",
+    )
+    .bind(Uuid::new_v4())
+    .bind(w.user)
+    .bind(Uuid::from_u128(7))
+    .execute(&mut *raw)
+    .await
+    .unwrap();
+    let mut m = new_turn(&w, "room");
+    m.kind = TurnKind::Maintenance;
+    m.payload = None;
+    let id = m.id;
+    let t = {
+        let pool = w.pool.clone();
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            let got = acquire_maintenance(&mut tx, &m, true).await.unwrap();
+            tx.commit().await.unwrap();
+            got
+        })
+    };
+    // Blocked on the index entry (the admission lock was free).
+    wait_blocked(&w.pool, 1).await;
+    raw.commit().await.unwrap();
+    assert!(!t.await.unwrap());
+    assert!(turn::get(&w.pool, id).await.unwrap().is_none());
+}
+
+async fn lock_timeout(conn: &mut sqlx::PgConnection) -> String {
+    sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lock_timeout_is_restored_after_admit_active_and_request_cancel_scope() {
+    let w = world().await;
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout = '7s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    admit_active(&mut tx, None, &new_turn(&w, "room"), CAPS)
+        .await
+        .unwrap();
+    assert_eq!(lock_timeout(&mut tx).await, "7s");
+    let scope = CancelScope::Conversation {
+        instance: "c1",
+        conversation_ref: "room",
+    };
+    assert_eq!(
+        request_cancel_scope(&mut tx, scope, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(lock_timeout(&mut tx).await, "7s");
+    tx.commit().await.unwrap();
 }

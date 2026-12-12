@@ -354,7 +354,11 @@ async fn claim_queued_sets_admitted_by_and_bumps_execution() {
     let q = new_turn(w.user, "room", ME);
     admit(&w, &q, None, CAPS).await;
     let mut conn = w.pool.acquire().await.unwrap();
-    assert!(claim_queued(&mut conn, q.id, OTHER, LEASE).await.unwrap());
+    assert!(
+        claim_queued(&mut conn, &Fence::fresh(q.id, ME), OTHER, LEASE)
+            .await
+            .unwrap()
+    );
     let row = turn::get(&w.pool, q.id).await.unwrap().unwrap();
     assert_eq!(
         (
@@ -372,12 +376,16 @@ async fn claim_queued_sets_admitted_by_and_bumps_execution() {
         .fetch_one(&w.pool)
         .await
         .unwrap();
-    assert!(!claim_queued(&mut conn, running, OTHER, LEASE)
-        .await
-        .unwrap());
-    assert!(!claim_queued(&mut conn, Uuid::new_v4(), OTHER, LEASE)
-        .await
-        .unwrap());
+    assert!(
+        !claim_queued(&mut conn, &Fence::fresh(running, ME), OTHER, LEASE)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !claim_queued(&mut conn, &Fence::fresh(Uuid::new_v4(), ME), OTHER, LEASE)
+            .await
+            .unwrap()
+    );
 }
 
 async fn conn_is_held(pool: &PgPool, f: &Fence) -> bool {
@@ -487,6 +495,10 @@ async fn claim_takes_unowned_queued_rows_dead_admitters_and_stale_heads_only_whe
     raw_row(&w, "k-stale", "ended", live, Some(live), Some(6.0)).await;
     let stale_head = raw_row(&w, "k-stale", "queued", live, Some(live), None).await;
     let stale_second = raw_row(&w, "k-stale", "queued", live, Some(live), None).await;
+    // k-running: a predecessor runs, and an old row of the key ended long ago: the head is not stale.
+    raw_row(&w, "k-running", "ended", live, Some(live), Some(60.0)).await;
+    raw_row(&w, "k-running", "running", live, Some(live), None).await;
+    let running_head = raw_row(&w, "k-running", "queued", live, Some(live), None).await;
     // k-own: my own stale head is never taken.
     raw_row(&w, "k-own", "ended", ME, Some(ME), Some(6.0)).await;
     let own_head = raw_row(&w, "k-own", "queued", ME, Some(ME), None).await;
@@ -508,7 +520,7 @@ async fn claim_takes_unowned_queued_rows_dead_admitters_and_stale_heads_only_whe
     let mut got_sorted = got.clone();
     got_sorted.sort();
     assert_eq!(got_sorted, want);
-    for never in [live_head, recent_head, stale_second, own_head] {
+    for never in [live_head, recent_head, stale_second, own_head, running_head] {
         assert!(!got.contains(&never), "{never} must not be claimed");
     }
 }
@@ -575,4 +587,35 @@ async fn a_blocked_admission_lock_fails_closed_after_two_seconds_and_leaves_no_r
     .await
     .unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn a_redelivery_is_a_duplicate_even_when_the_queue_is_full_and_nothing_new_is_recorded() {
+    let w = world().await;
+    let caps = Caps {
+        per_key: 1,
+        per_owner: 1,
+    };
+    assert_eq!(
+        admit(&w, &new_turn(w.user, "room", ME), None, caps).await,
+        Admit::Running
+    );
+    assert!(matches!(
+        admit(&w, &new_turn(w.user, "room", ME), Some("m1"), caps).await,
+        Admit::Queued { .. }
+    ));
+    // The key is full and the owner is at its cap: the redelivery of m1 is a Duplicate, a new message is refused.
+    assert_eq!(
+        admit(&w, &new_turn(w.user, "room", ME), Some("m1"), caps).await,
+        Admit::Duplicate
+    );
+    assert_eq!(
+        admit(&w, &new_turn(w.user, "room", ME), Some("m2"), caps).await,
+        Admit::QueueFull
+    );
+    let kept: Vec<String> = sqlx::query_scalar("SELECT dedupe_key FROM inbound_seen")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, vec!["m1"]);
 }

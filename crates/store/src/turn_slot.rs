@@ -71,6 +71,24 @@ async fn set_lock_timeout(conn: &mut PgConnection, value: &str) -> Result<(), sq
     Ok(())
 }
 
+/// Debug builds only: a transaction-level advisory lock taken by an earlier statement and still held now proves the connection is
+/// inside a transaction block (outside one the lock would have been released at the end of its own statement). Every function of this
+/// module that takes the admission lock REQUIRES the caller's transaction; without it the lock protects nothing.
+async fn debug_assert_in_transaction(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    if cfg!(debug_assertions) {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND granted",
+        )
+        .fetch_one(conn)
+        .await?;
+        debug_assert!(
+            held > 0,
+            "turn_slot: the admission lock was taken outside a transaction"
+        );
+    }
+    Ok(())
+}
+
 async fn lock_key(
     conn: &mut PgConnection,
     instance: &str,
@@ -78,9 +96,9 @@ async fn lock_key(
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(admission_key(instance, conversation_ref))
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
-    Ok(())
+    debug_assert_in_transaction(conn).await
 }
 
 /// Takes the admission lock of a key, waiting at most [`ADMISSION_LOCK_TIMEOUT`], and returns the `lock_timeout` setting that was in
@@ -102,16 +120,20 @@ async fn restore_lock_timeout(conn: &mut PgConnection, prev: &str) -> Result<(),
     set_lock_timeout(conn, prev).await
 }
 
-/// Tries the admission lock of a key without waiting (held to the end of the caller's transaction); `false` = busy.
+/// Tries the admission lock of a key without waiting (held to the end of the caller's transaction, which is required); `false` = busy.
 pub async fn try_lock_admission(
     conn: &mut PgConnection,
     instance: &str,
     conversation_ref: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(admission_key(instance, conversation_ref))
-        .fetch_one(conn)
-        .await
+        .fetch_one(&mut *conn)
+        .await?;
+    if got {
+        debug_assert_in_transaction(conn).await?;
+    }
+    Ok(got)
 }
 
 /// True when any `running` or `queued` row holds the key (today's "busy").
@@ -161,7 +183,8 @@ async fn holding(conn: &mut PgConnection, row: &NewTurn) -> Result<Holding, sqlx
 /// checks the caps against the `queued` rows, records the dedupe key, and inserts `running` only when the key holds no `running` and no
 /// `queued` row (a newcomer never passes a queued head); otherwise `queued`. The `running` insert runs in a savepoint: a unique
 /// violation of the slot index (a row the lock does not cover) demotes it to a `queued` insert in the same transaction. A cap refusal
-/// returns before the key is recorded.
+/// returns before the key is recorded; an already recorded key is `Duplicate` before any cap is looked at. REQUIRES the caller's
+/// transaction (the admission lock is transaction-level; debug builds assert it).
 pub async fn admit_active(
     conn: &mut PgConnection,
     dedupe: Option<&str>,
@@ -174,12 +197,32 @@ pub async fn admit_active(
     Ok(out)
 }
 
+async fn already_seen(
+    conn: &mut PgConnection,
+    instance: &str,
+    key: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2)",
+    )
+    .bind(instance)
+    .bind(key)
+    .fetch_one(conn)
+    .await
+}
+
 async fn admit_locked(
     conn: &mut PgConnection,
     dedupe: Option<&str>,
     row: &NewTurn,
     caps: Caps,
 ) -> Result<Admit, sqlx::Error> {
+    // A redelivery answers Duplicate whatever the queue holds; the key is only RECORDED after the caps pass.
+    if let Some(key) = dedupe {
+        if already_seen(conn, &row.channel_instance_id, key).await? {
+            return Ok(Admit::Duplicate);
+        }
+    }
     let held = holding(conn, row).await?;
     let busy = held.running > 0 || held.queued > 0;
     if busy && held.queued >= caps.per_key {
@@ -211,7 +254,8 @@ async fn admit_locked(
 /// Takes a conversation slot for a maintenance holder (retention, conversation delete, erase, orphan heal) in the caller's
 /// transaction: try-locks the key, checks occupancy (`require_empty`: no `running` and no `queued` row; otherwise no `running` row) and
 /// inserts `row` as a `running` row of kind `maintenance`. `false` = busy (lock held, key occupied or the slot index refused it);
-/// nothing was written and the transaction is still usable.
+/// nothing was written and the transaction is still usable. REQUIRES the caller's transaction. A `false` return KEEPS the admission lock
+/// when it was taken (it is held to the end of the transaction): the caller must end the transaction promptly.
 pub async fn acquire_maintenance(
     conn: &mut PgConnection,
     row: &NewTurn,
@@ -304,21 +348,26 @@ async fn classify(pool: &PgPool, f: &Fence) -> Result<Promote, sqlx::Error> {
 }
 
 /// Takes over a `queued` row for `me` ([`crate::turn::take_over`] plus `admitted_by = me`, bumping `execution`, so the former holder's
-/// [`promote`] is `Fenced`). `false` when the row is not `queued` (promoted, ended or gone).
+/// [`promote`] is `Fenced`), only while the row still carries `seen`'s owner and execution (the pair the caller read). `false` when the
+/// row is not `queued`, or another replica claimed or took it since the read. The caller must hold the row lock from its read
+/// (`FOR UPDATE SKIP LOCKED`, as [`crate::turn::claim_recoverable_excluding`] takes it) in the same transaction: the predicates make
+/// the write a compare-and-set even when a claim committed between the caller's snapshot and this statement.
 pub async fn claim_queued(
     conn: &mut PgConnection,
-    id: Uuid,
+    seen: &Fence,
     me: Uuid,
     lease: Duration,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE turn SET owner_instance = $2, admitted_by = $2, lease_until = now() + make_interval(secs => $3), \
                          execution = execution + 1 \
-         WHERE id = $1 AND state = 'queued'",
+         WHERE id = $1 AND state = 'queued' AND owner_instance = $4 AND execution = $5",
     )
-    .bind(id)
+    .bind(seen.turn)
     .bind(me)
     .bind(secs(lease))
+    .bind(seen.owner)
+    .bind(seen.execution)
     .execute(conn)
     .await?
     .rows_affected()
@@ -359,7 +408,7 @@ pub enum CancelScope<'a> {
 /// Flags every unfinished, unflagged, non-maintenance turn of `scope` as cancel-requested by `by` and sends one `kc_cancel` notify per
 /// flagged id (the first [`MAX_CANCEL_NOTIFIES`]; the owners' poll covers the rest), all in the caller's transaction. The two
 /// key-scoped variants take the admission lock first (waiting at most 2 s), so an admission is ordered wholly before or after the
-/// flag. Returns the flagged ids.
+/// flag. Returns the flagged ids. REQUIRES the caller's transaction (debug builds assert it for the key-scoped variants).
 pub async fn request_cancel_scope(
     conn: &mut PgConnection,
     scope: CancelScope<'_>,
