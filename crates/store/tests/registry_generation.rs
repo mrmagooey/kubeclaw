@@ -179,6 +179,10 @@ async fn every_registry_writer_bumps_the_generation() {
         assert!(registry::set_acks(p, "i1", true).await.unwrap());
     })
     .await;
+    moves(p, "set_acks same value", 0, async {
+        assert!(registry::set_acks(p, "i1", true).await.unwrap());
+    })
+    .await;
     moves(p, "set_acks absent", 0, async {
         assert!(!registry::set_acks(p, "nope", true).await.unwrap());
     })
@@ -189,6 +193,15 @@ async fn every_registry_writer_bumps_the_generation() {
                 .await
                 .unwrap(),
             Some(true)
+        );
+    })
+    .await;
+    moves(p, "set_acks_returning_previous same value", 0, async {
+        assert_eq!(
+            registry::set_acks_returning_previous(p, "i1", false)
+                .await
+                .unwrap(),
+            Some(false)
         );
     })
     .await;
@@ -334,7 +347,7 @@ fn registry_writers_bump() {
         }
         let file = path.file_name().unwrap().to_str().unwrap().to_string();
         let raw = std::fs::read_to_string(&path).unwrap();
-        let raw = raw.split("#[cfg(test)]").next().unwrap();
+        let raw = raw.split("\n#[cfg(test)]\nmod ").next().unwrap();
         let src = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut starts: Vec<usize> = src.match_indices("fn ").map(|(i, _)| i).collect();
         starts.push(src.len());
