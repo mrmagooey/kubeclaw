@@ -59,18 +59,24 @@ fn cut(s: &str) -> &str {
     &s[..end]
 }
 
+/// Cut, then escaped so a NUL (which a `text` column refuses) cannot turn a bad username into a 500; `\\` is escaped too so the
+/// mapping stays injective.
+fn clean(s: &str) -> String {
+    cut(s).replace('\\', "\\\\").replace('\0', "\\0")
+}
+
 fn ukey(s: &str) -> String {
-    format!("user:{}", cut(s))
+    format!("user:{}", clean(s))
 }
 
 fn ikey(s: &str) -> String {
-    format!("ip:{}", cut(s))
+    format!("ip:{}", clean(s))
 }
 
 /// The keys to touch, `ip:` first (the lock order).
 fn ordered(user: Option<&str>, ip: &str) -> Vec<String> {
     let mut v = vec![ikey(ip)];
-    v.extend(user.map(ukey));
+    v.extend(user.filter(|u| !u.is_empty()).map(ukey));
     v
 }
 
@@ -80,7 +86,9 @@ struct Row {
     in_flight: i32,
     blocked_secs: f64,
     audited: bool,
+    /// Freshness clock: `updated_at` is touched by every reserve, so a hot key keeps deferring the stale fold of an old reservation.
     idle_secs: f64,
+    is_new: bool,
 }
 
 impl Row {
@@ -171,29 +179,24 @@ async fn lock_row(
     now: DateTime<Utc>,
     caps: Caps,
 ) -> sqlx::Result<Option<Locked>> {
-    let ins = sqlx::query(
-        "INSERT INTO login_attempt (key, updated_at) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+    // One atomic upsert: the conflict branch locks the existing row, so it cannot vanish between insert and lock.
+    let row: Row = sqlx::query_as(
+        "INSERT INTO login_attempt AS t (key, updated_at) VALUES ($1, $2) \
+         ON CONFLICT (key) DO UPDATE SET key = EXCLUDED.key \
+         RETURNING failures, in_flight, \
+                CASE WHEN backoff_until > $2 THEN EXTRACT(EPOCH FROM (backoff_until - $2))::float8 ELSE 0::float8 END AS blocked_secs, \
+                audited, EXTRACT(EPOCH FROM ($2 - t.updated_at))::float8 AS idle_secs, (xmax = 0) AS is_new",
     )
     .bind(key)
     .bind(now)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
-    let is_new = ins.rows_affected() == 1;
+    let is_new = row.is_new;
     if is_new && !make_room(tx, key, now, caps).await? {
         delete_key(tx, key).await?;
         return Ok(None);
     }
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT failures, in_flight, \
-                CASE WHEN backoff_until > $2 THEN EXTRACT(EPOCH FROM (backoff_until - $2))::float8 ELSE 0::float8 END AS blocked_secs, \
-                audited, EXTRACT(EPOCH FROM ($2 - updated_at))::float8 AS idle_secs \
-         FROM login_attempt WHERE key = $1 FOR UPDATE",
-    )
-    .bind(key)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(row.map(|row| Locked {
+    Ok(Some(Locked {
         key: key.to_string(),
         row,
         is_new,
@@ -354,7 +357,8 @@ pub async fn succeed_at(
         .bind(&ip)
         .execute(&mut *tx)
         .await?;
-    if let Some(u) = user_key {
+    // An empty username has no per-user counter.
+    if let Some(u) = user_key.filter(|u| !u.is_empty()) {
         sqlx::query(
             "UPDATE login_attempt SET in_flight = GREATEST(in_flight - 1, 0), failures = 0, \
              backoff_until = '-infinity', audited = false WHERE key = $1",
@@ -395,7 +399,10 @@ pub async fn key_counts(pool: &PgPool) -> sqlx::Result<(i64, i64)> {
 /// Deletes rows idle past `IDLE_PRUNE_SECS`, whatever their `in_flight`, except active backoffs; returns how many.
 pub async fn prune_idle(pool: &PgPool) -> sqlx::Result<u64> {
     let r = sqlx::query(
-        "DELETE FROM login_attempt WHERE updated_at < now() - make_interval(secs => $1::double precision) AND backoff_until <= now()",
+        "DELETE FROM login_attempt WHERE key IN (\
+           SELECT key FROM login_attempt \
+           WHERE updated_at < now() - make_interval(secs => $1::double precision) AND backoff_until <= now() \
+           ORDER BY key FOR UPDATE SKIP LOCKED)",
     )
     .bind(IDLE_PRUNE_SECS as f64)
     .execute(pool)

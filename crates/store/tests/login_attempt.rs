@@ -220,3 +220,102 @@ async fn prune_idle_removes_rows_idle_past_15_minutes_even_with_in_flight_and_ke
     left.sort();
     assert_eq!(left, ["user:backed_off", "user:fresh"]);
 }
+
+#[tokio::test]
+async fn a_row_deleted_by_a_concurrent_success_never_refuses_a_login() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = t0();
+    for _ in 0..30 {
+        // One reservation holds the (shared, proxy) ip row; its success deletes the row while another login reserves.
+        assert_eq!(
+            reserve_at(&pool, at(t, 0), None, "proxy", Caps::default())
+                .await
+                .unwrap(),
+            Reserve::Admitted
+        );
+        let (s, r) = tokio::join!(
+            succeed_at(&pool, at(t, 0), None, "proxy"),
+            reserve_at(&pool, at(t, 0), None, "proxy", Caps::default()),
+        );
+        s.unwrap();
+        assert_eq!(
+            r.unwrap(),
+            Reserve::Admitted,
+            "a vanished row is not a full table"
+        );
+        kubeclaw_store::login_attempt::release_at(&pool, None, "proxy")
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM login_attempt")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn racing_reserves_on_a_brand_new_key_with_four_in_flight_admit_exactly_one() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = t0();
+    for n in 0..4 {
+        assert_eq!(
+            reserve_at(
+                &pool,
+                at(t, 0),
+                Some("dave"),
+                &format!("ip{n}"),
+                Caps::default()
+            )
+            .await
+            .unwrap(),
+            Reserve::Admitted
+        );
+    }
+    let (a, b) = tokio::join!(
+        reserve_at(&pool, at(t, 1), Some("dave"), "raceA", Caps::default()),
+        reserve_at(&pool, at(t, 1), Some("dave"), "raceB", Caps::default()),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(
+        [&a, &b]
+            .iter()
+            .filter(|r| ***r == Reserve::Admitted)
+            .count(),
+        1,
+        "{a:?} {b:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_nul_byte_in_a_username_or_ip_is_a_normal_key_not_an_error() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = t0();
+    assert_eq!(
+        reserve_at(&pool, at(t, 0), Some("a\0b"), "1.1.1.1\0", Caps::default())
+            .await
+            .unwrap(),
+        Reserve::Admitted
+    );
+    fail_at(&pool, at(t, 0), Some("a\0b"), "1.1.1.1\0", Caps::default())
+        .await
+        .unwrap();
+    succeed_at(&pool, at(t, 0), Some("a\0b"), "1.1.1.1\0")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_empty_username_has_no_user_counter() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let t = t0();
+    assert_eq!(
+        reserve_at(&pool, at(t, 0), Some(""), "ip", Caps::default())
+            .await
+            .unwrap(),
+        Reserve::Admitted
+    );
+    fail_at(&pool, at(t, 0), Some(""), "ip", Caps::default())
+        .await
+        .unwrap();
+    assert_eq!(key_counts(&pool).await.unwrap(), (0, 1));
+}
