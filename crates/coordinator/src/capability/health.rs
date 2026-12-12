@@ -366,8 +366,12 @@ impl CapabilityHealth {
     /// in flight stays effective); an entry without a row (a capability that has none) is left alone. The sequence counter only moves
     /// forward.
     pub async fn reload(&self) -> anyhow::Result<()> {
-        let Some(inner) = &self.inner else { return Ok(()) };
-        let Some(pool) = &inner.pool else { return Ok(()) };
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let Some(pool) = &inner.pool else {
+            return Ok(());
+        };
         let rows = store::load_all(pool).await?;
         let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
         for row in &rows {

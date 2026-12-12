@@ -40,8 +40,16 @@ pub async fn dead_supervisors(
     me: Uuid,
 ) -> anyhow::Result<HashSet<Uuid>> {
     let owners = task::foreign_supervisors(pool, me).await?;
-    let mut dead: HashSet<Uuid> = owners.iter().filter(|o| !o.row_alive).map(|o| o.owner).collect();
-    for o in owners.iter().filter(|o| o.row_alive).take(MAX_PROBES_PER_PASS) {
+    let mut dead: HashSet<Uuid> = owners
+        .iter()
+        .filter(|o| !o.row_alive)
+        .map(|o| o.owner)
+        .collect();
+    for o in owners
+        .iter()
+        .filter(|o| o.row_alive)
+        .take(MAX_PROBES_PER_PASS)
+    {
         match probe.takeable(o.owner).await {
             Ok(true) => {
                 dead.insert(o.owner);

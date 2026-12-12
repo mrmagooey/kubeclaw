@@ -168,7 +168,10 @@ async fn a_promoted_prober_reloads_the_health_rows_another_writer_wrote() {
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(health.snapshot("probed").is_none(), "a follower never reloads");
+    assert!(
+        health.snapshot("probed").is_none(),
+        "a follower never reloads"
+    );
     gate.promote();
     until("the promotion's reload", || async {
         health
