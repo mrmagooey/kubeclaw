@@ -50,8 +50,8 @@ pub struct RegistrySync {
 }
 
 impl RegistrySync {
-    /// A poller with the default period. Call [`prime`](Self::prime) BEFORE the wiring's own initial loads (acks flags, health), so a
-    /// write landing between the two is applied on the first tick; without it the first tick applies unconditionally.
+    /// A poller with the default period. Production never primes: the first tick applies unconditionally, after the wiring's own
+    /// initial loads (acks flags, health), so a write landing before it is applied too.
     pub fn new(pool: PgPool, targets: SyncTargets, gate: LeaderGate) -> Arc<Self> {
         Arc::new(RegistrySync {
             pool,
@@ -63,7 +63,8 @@ impl RegistrySync {
         })
     }
 
-    /// Replaces the poll period (tests). Call before the handle is cloned.
+    /// Replaces the poll period (tests only). Panics if the handle is shared, so call it before the handle is cloned.
+    #[doc(hidden)]
     pub fn with_period(self: Arc<Self>, period: Duration) -> Arc<Self> {
         let mut this = Arc::try_unwrap(self)
             .unwrap_or_else(|_| panic!("with_period called on a shared handle"));
@@ -72,6 +73,8 @@ impl RegistrySync {
     }
 
     /// Reads the generation now and records it as seen, so everything the generation has produced since is applied by the next tick.
+    /// Tests only (production lets the first tick apply unconditionally); it stays public because integration tests call it.
+    #[doc(hidden)]
     pub async fn prime(&self) -> anyhow::Result<()> {
         let generation = registry_generation::current(&self.pool).await?;
         *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = Some(generation);
@@ -322,7 +325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_initial_generation_is_read_before_the_initial_loads() {
+    async fn a_primed_poller_applies_only_what_landed_after_the_prime() {
         let w = world().await;
         let sync = RegistrySync::new(w.pool.clone(), w.targets.clone(), LeaderGate::follower());
         sync.prime().await.unwrap();
@@ -337,6 +340,17 @@ mod tests {
             TickOutcome::Applied(g) => assert!(g > primed),
             other => panic!("the write was missed: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unprimed_first_tick_applies_unconditionally() {
+        let w = world().await;
+        let sync = RegistrySync::new(w.pool.clone(), w.targets.clone(), LeaderGate::follower());
+        assert_eq!(sync.seen(), None);
+        let current = registry_generation::current(&w.pool).await.unwrap();
+        assert_eq!(sync.tick().await.unwrap(), TickOutcome::Applied(current));
+        assert_eq!(sync.seen(), Some(current));
+        assert_eq!(sync.tick().await.unwrap(), TickOutcome::Unchanged);
     }
 
     #[tokio::test]

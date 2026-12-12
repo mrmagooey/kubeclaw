@@ -68,6 +68,7 @@ pub fn spawn_background_loops(
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
+    crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).

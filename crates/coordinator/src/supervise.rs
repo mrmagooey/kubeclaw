@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 /// The loops started unconditionally by `kubeclaw-coordinator`.
 pub const LOOP_NAMES: &[&str] = &[
+    "admin_state_prune",
     "channel_outbox",
     "service_notice",
     "hook_notice",
@@ -74,6 +75,7 @@ pub enum LoopClass {
 /// classified here, which forces the question "what happens when two replicas run it".
 pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("activity_sweeper", LoopClass::PerReplica),
+    ("admin_state_prune", LoopClass::Leader),
     ("approval_pruner", LoopClass::Idempotent),
     ("background_heartbeat", LoopClass::Cas),
     ("capability_prober", LoopClass::Leader),
@@ -580,6 +582,6 @@ mod tests {
         assert_eq!(sorted.len(), classed.len(), "a loop is classified twice");
         assert_eq!(classed, named);
         let leaders: Vec<&str> = LOOP_CLASSES.iter().filter(|(_, c)| *c == LoopClass::Leader).map(|(n, _)| *n).collect();
-        assert_eq!(leaders, ["capability_prober", "service_reaper"]);
+        assert_eq!(leaders, ["admin_state_prune", "capability_prober", "service_reaper"]);
     }
 }
