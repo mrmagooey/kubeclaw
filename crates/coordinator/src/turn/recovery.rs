@@ -484,6 +484,7 @@ async fn claim_batch(
         me,
         dead_owners: dead,
         hold_resumable: hold,
+        claimable_queued: false,
     };
     let rows = store::claim_recoverable_excluding(&mut tx, &scope, limit, exclude).await?;
     claimed.fetched = i64::try_from(rows.len()).unwrap_or(i64::MAX);

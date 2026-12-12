@@ -226,7 +226,16 @@ async fn start_turn(
     // Marked pending BEFORE the turn runs, not after: the guarantee is "at most one undelivered result", and the result becomes
     // undelivered the moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery_tx(&mut tx, row.id, true).await?;
-    kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
+    let inserted = kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
+    // Until the fire takes the admission lock (HA R7 Task 5) a busy slot is an error that rolls the whole fire back, as the unique
+    // violation was before `insert_running` classified it.
+    if inserted != kubeclaw_store::turn::InsertRunning::Inserted {
+        return Err(sqlx::Error::Protocol(format!(
+            "the conversation slot of schedule {} is busy",
+            row.id.0
+        ))
+        .into());
+    }
     tx.commit().await?;
 
     // Bind before `run_turn`'s first `send_*`, after the commit: an originated turn never passes through `channel::mod`'s

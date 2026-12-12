@@ -239,8 +239,14 @@ pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
         store::insert_running(&mut conn, &row).await
     }
     .await;
-    if let Err(e) = inserted {
-        tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+    match inserted {
+        Ok(store::InsertRunning::Inserted) => {}
+        Ok(store::InsertRunning::SlotBusy) => {
+            tracing::warn!(turn_id = %id, "the conversation slot row is held elsewhere; the follow-up runs without a durable record")
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+        }
     }
 }
 

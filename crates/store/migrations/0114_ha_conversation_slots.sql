@@ -6,6 +6,12 @@
 -- per-owner queue cap and `/stop` need it after the payload is nulled). The trigger sends `kc_queue` (payload = hash of the key, built
 -- as in `kubeclaw_store::turn_slot::key_hash`) when a running or queued row leaves; the notify commits with the writer's transaction.
 
+-- Operator notes (this migration rewrites data; read before upgrading):
+--  * The dedupe step ends the older duplicate `running` rows `interrupted` with NO End frame and no end routing: nothing is sent to the
+--    channel for those turns, and the `kc_queue` trigger below does not exist yet when it runs.
+--  * The `queue_seq` backfill rewrites EVERY `turn` row (ended ones too), so on a large table it takes a table-wide write and the
+--    space of a full row rewrite; run it in a maintenance window.
+
 -- 1. Dedupe. A key may already hold several `running` rows (a crash window of the old in-memory-only slot). Keep the newest by
 --    (started_at, id) and end the others `interrupted`, so the unique index below can be created. A running row has started_at set by
 --    every writer; created_at is the fallback for hand-edited data.

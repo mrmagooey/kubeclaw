@@ -4,21 +4,14 @@
 use chrono::{DateTime, Duration as Dur, Utc};
 use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self, EndReason};
+use kubeclaw_store::turn_slot::key_hash;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
-use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgListener, PgPoolOptions};
 use sqlx::PgPool;
 use std::time::Duration;
 use uuid::Uuid;
 
 const OWNER: Uuid = Uuid::from_u128(7);
-
-/// The Rust twin of the trigger's payload (`<octet_length(instance)>:<instance>:<ref>`, SHA-256, lowercase hex).
-fn key_hash(instance: &str, conversation_ref: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(format!("{}:{instance}:{conversation_ref}", instance.len()));
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
 
 async fn migrate_to(pool: &PgPool, version: i64) {
     let mut m = sqlx::migrate!("./migrations");

@@ -91,6 +91,20 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The length of the char literal at the start of `b` (`'x'`, `'\x'`, `'\u{..}'`, `'"'`), or `None` when it is a lifetime or a label
+/// (`'a`, `'static`, `'outer:`), which has no closing quote right after one character.
+fn char_literal_len(b: &[char]) -> Option<usize> {
+    if b.first() != Some(&'\'') {
+        return None;
+    }
+    if b.get(1) == Some(&'\\') {
+        let close = b.iter().skip(3).position(|&c| c == '\'')?;
+        // An escape is short (`'\n'`, `'\x7f'`, `'\u{10ffff}'`); a longer gap is no char literal.
+        return (close + 4 <= 12).then_some(close + 4);
+    }
+    (b.get(2) == Some(&'\'') && b.get(1) != Some(&'\'')).then_some(3)
+}
+
 /// `src` with comments and string or char literals blanked (newlines kept).
 fn strip(src: &str) -> String {
     let b: Vec<char> = src.chars().collect();
@@ -123,6 +137,11 @@ fn strip(src: &str) -> String {
                     i += 1;
                 }
             }
+        } else if let Some(len) = char_literal_len(&b[i..]) {
+            for &ch in &b[i..i + len] {
+                out.push(blank(ch));
+            }
+            i += len;
         } else if c == '"' {
             out.push(' ');
             i += 1;
@@ -223,4 +242,21 @@ fn the_scan_sees_a_call_in_production_code_and_ignores_comments_strings_and_test
     let text = strip("fn a() { c.enter(k, a); // c.try_start(x)\n let _ = \"c.enter(k, a)\"; }");
     assert_eq!(text.matches(".enter(").count(), 1);
     assert_eq!(text.matches(".try_start(").count(), 0);
+}
+
+#[test]
+fn strip_skips_char_literals_and_keeps_lifetimes() {
+    // A quote char literal must not open a string that swallows the call after it.
+    let text =
+        strip("fn a() { let q = '\"'; c.enter(k, a); let e = '\\''; let s = \"c.try_start(x)\"; }");
+    assert_eq!(text.matches(".enter(").count(), 1, "{text}");
+    assert_eq!(text.matches(".try_start(").count(), 0, "{text}");
+    // Plain, escaped and unicode char literals are blanked; a lifetime and a label are kept.
+    let text = strip("fn f<'a>(x: &'a str) { let c = 'x'; let n = '\\n'; let u = '\\u{1f600}'; 'outer: loop { c.enter(k, a); } }");
+    assert_eq!(text.matches(".enter(").count(), 1, "{text}");
+    assert!(
+        text.contains("<'a>") && text.contains("&'a str") && text.contains("'outer:"),
+        "{text}"
+    );
+    assert!(!text.contains("'x'") && !text.contains("1f600"), "{text}");
 }
