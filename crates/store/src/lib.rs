@@ -52,6 +52,7 @@ pub mod roster;
 pub mod sandbox;
 pub mod registration_policy;
 pub mod registry;
+pub mod registry_generation;
 pub mod retention;
 pub mod schedule;
 pub mod secret_meta;
