@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 const USER: &str = "admin";
 const PASSWORD: &str = "admin password 123";
+const RUNNING: &str = "kubeclaw_loop_running{loop=\"registry_sync\"}";
 const SYNC_OK: &str = "kubeclaw_loop_passes_total{loop=\"registry_sync\",result=\"ok\"}";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -150,10 +151,15 @@ async fn a_session_survives_a_restart_of_the_replica_that_issued_it() {
     let _s = SERIAL.lock().await;
     let mut r = rig().await;
     let token = login(&r.a).await;
-    assert_eq!(session_status(&r, &r.a, &token).await, 200);
+    assert_eq!(
+        session_status(&r, &r.a, &token).await,
+        200,
+        "{}",
+        logs(&r.a, &r.b)
+    );
     r.a.sigterm();
     let st = r.a.wait_exit(Duration::from_secs(30));
-    assert!(st.success(), "A exited with {st}\n{}", r.a.log());
+    assert!(st.success(), "A exited with {st}\n{}", logs(&r.a, &r.b));
     let mut a2 = active(&r.url, &r.stub);
     a2.wait_ready(START);
     let ctx = logs(&a2, &r.b);
@@ -277,9 +283,22 @@ async fn the_registry_poller_runs_in_active_mode_and_not_in_single_mode() {
         (active_replica.metric(SYNC_OK).unwrap_or(0.0) >= 1.0).then_some(())
     })
     .await;
-    // The active replica registered its loop series; the single one never did (its metrics are up, as ready proves).
+    // The single replica's metrics endpoint must be up, or the absence below proves nothing (`metric` is `None` for a failed scrape).
+    until("the single replica's metrics are up", || async {
+        single
+            .metric("kubeclaw_loop_running{loop=\"leader_try\"}")
+            .or_else(|| single.metric("kubeclaw_loop_running{loop=\"retention\"}"))
+            .map(|_| ())
+    })
+    .await;
+    assert_eq!(
+        active_replica.metric(RUNNING),
+        Some(1.0),
+        "{}",
+        active_replica.log()
+    );
     assert!(
-        single.metric(SYNC_OK).is_none(),
+        single.metric(RUNNING).is_none(),
         "single mode ran the poller\n{}",
         single.log()
     );

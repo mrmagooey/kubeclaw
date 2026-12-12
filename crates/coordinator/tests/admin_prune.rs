@@ -81,7 +81,8 @@ async fn prune_once_deletes_expired_sessions_and_idle_limiter_rows_but_keeps_liv
     let _s = SERIAL.lock().await;
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     seed(&pool).await;
-    // Calls `prune_once` directly: the leader gate (a lock session) needs the real binary, covered by tests/admin_state_process.rs.
+    // Calls `prune_once` directly. The leader-gated pass is not process-tested (hourly period, no override); follower gating is covered by
+    // `a_follower_pass_deletes_nothing_and_reports_ok`.
     let counts_done = admin_prune::prune_once(&pool).await.unwrap();
     assert_eq!(
         counts_done,

@@ -323,3 +323,5 @@ crates/coordinator/src/admin/login_limiter.rs replica_admin_state
 crates/coordinator/src/admin/session_routes.rs replica_admin_state
 crates/coordinator/src/admin_prune.rs replica_admin_state
 crates/coordinator/src/registry_sync.rs replica_admin_state
+crates/coordinator/src/admin/mod.rs replica_admin_state
+crates/store/src/registry.rs replica_admin_state
