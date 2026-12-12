@@ -540,6 +540,20 @@ mod tests {
         assert_eq!(q.wait(P).await, Wake::Poll);
     }
 
+    /// Which of the closed epoch and closed broadcast arms wins the select is random, so repeat: neither may hang `wait`.
+    #[tokio::test(start_paused = true)]
+    async fn wait_on_a_dropped_bus_returns_poll_after_the_period_every_time() {
+        for _ in 0..50 {
+            let bus = SignalBus::new();
+            let mut q = bus.subscribe::<QueueTopic>();
+            drop(bus);
+            let start = tokio::time::Instant::now();
+            let woke = tokio::time::timeout(P * 4, q.wait(P)).await;
+            assert_eq!(woke, Ok(Wake::Poll), "wait must not hang on a closed bus");
+            assert_eq!(start.elapsed(), P);
+        }
+    }
+
     #[test]
     fn render_always_emits_help_and_type_for_both_series() {
         let mut out = String::new();

@@ -39,11 +39,14 @@ async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
 struct Blocker {
     dialled: AtomicUsize,
     dropped: Arc<AtomicBool>,
+    /// Callee call futures dropped so far (each cancelled or ended call counts one).
+    drops: Arc<AtomicUsize>,
 }
-struct DropFlag(Arc<AtomicBool>);
+struct DropFlag(Arc<AtomicBool>, Arc<AtomicUsize>);
 impl Drop for DropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
+        self.1.fetch_add(1, Ordering::SeqCst);
     }
 }
 #[async_trait::async_trait]
@@ -68,7 +71,7 @@ impl CapabilityClient for Blocker {
         _call: &kubeclaw_coordinator::CallContext,
     ) -> anyhow::Result<CallResult> {
         self.dialled.fetch_add(1, Ordering::SeqCst);
-        let _flag = DropFlag(self.dropped.clone());
+        let _flag = DropFlag(self.dropped.clone(), self.drops.clone());
         std::future::pending::<()>().await;
         unreachable!()
     }
@@ -425,27 +428,45 @@ async fn a_mcp_cancel_from_another_caller_cancels_nothing() {
         .live
         .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
+    // The owner's call (id 41) and a sentinel under Mallory's own key (id 99), both live on B.
     let driver = async {
-        until("B dials the callee", || {
-            b.callee.dialled.load(Ordering::SeqCst) == 1
+        until("B dials both calls", || {
+            b.callee.dialled.load(Ordering::SeqCst) == 2
         })
         .await;
-        // Mallory's cancel (same turn and request id, another sub) is broadcast first and must find nothing on B.
+        // Mallory's cancel of id 41 (the owner's id, another sub) is broadcast first and must find nothing on B.
         assert_eq!(cancel(a.addr, &mallory, 41).await, 202);
-        // The owner's own cancel travels the same path after it, so by the time it lands Mallory's has been handled.
-        assert!(
-            !b.callee.dropped.load(Ordering::SeqCst),
-            "mallory's broadcast has not cancelled it yet"
+        // Ordering barrier: cancelling the sentinel is a later notify on the same channel, so once the sentinel's call future is
+        // dropped, B has already handled Mallory's first notify.
+        assert_eq!(cancel(a.addr, &mallory, 99).await, 202);
+        until("the sentinel is cancelled", || {
+            b.callee.drops.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        assert_eq!(
+            b.callee.drops.load(Ordering::SeqCst),
+            1,
+            "only the sentinel ended; the owner's call is still running"
         );
         assert_eq!(cancel(a.addr, &token, 41).await, 202);
     };
-    let (_, (s, v)) = tokio::join!(driver, call_with_id(b.addr, &token, 41));
-    assert_eq!(s, 200, "{v}");
+    let (_, (s, v), (s2, v2)) = tokio::join!(
+        driver,
+        call_with_id(b.addr, &token, 41),
+        call_with_id(b.addr, &mallory, 99)
+    );
+    assert_eq!((s, s2), (200, 200), "{v} {v2}");
+    assert_eq!(
+        text(&v2),
+        json!(CANCELLED),
+        "the sentinel was cancelled by its own caller: {v2}"
+    );
     assert_eq!(
         text(&v),
         json!(CANCELLED),
-        "the owner's cancel ended it: {v}"
+        "the owner's own cancel ended it: {v}"
     );
+    assert_eq!(b.callee.drops.load(Ordering::SeqCst), 2);
     w.trigger.fire();
 }
 

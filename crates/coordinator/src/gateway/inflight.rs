@@ -137,13 +137,18 @@ impl Inflight {
 
     /// Cancels every live call whose [`key_hash`] is `hash` (a `kc_mcp_cancel` notify from a peer); returns how many.
     pub(crate) fn cancel_hashed(&self, hash: &str) -> usize {
-        let tokens: Vec<CancellationToken> = self
+        // Clone under the lock, hash and match outside it.
+        let live: Vec<(CallKey, CancellationToken)> = self
             .calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .map(|(k, (_, t))| (k.clone(), t.clone()))
+            .collect();
+        let tokens: Vec<CancellationToken> = live
+            .into_iter()
             .filter(|(k, _)| key_hash(k) == hash)
-            .map(|(_, (_, t))| t.clone())
+            .map(|(_, t)| t)
             .collect();
         for t in &tokens {
             t.cancel();
@@ -317,5 +322,15 @@ mod tests {
         assert!(one.token.is_cancelled());
         assert!(!two.token.is_cancelled());
         assert_eq!(reg.cancel_hashed(&key_hash(&key("9"))), 0);
+    }
+
+    #[test]
+    fn a_hash_of_the_same_key_for_another_sub_cancels_nothing() {
+        let reg = Arc::new(Inflight::default());
+        let live = reg.register(key("1")).unwrap();
+        let mut other = key("1");
+        other.0 = "y".into();
+        assert_eq!(reg.cancel_hashed(&key_hash(&other)), 0);
+        assert!(!live.token.is_cancelled());
     }
 }
