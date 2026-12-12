@@ -1,0 +1,166 @@
+//! The signal bus channels and the dedicated LISTEN connection (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D8). A signal carries a
+//! short identifier only; whoever hears it re-reads the row, so a lost signal is covered by a consumer's poll. `NOTIFY` is sent on the
+//! writer's own transaction connection and is delivered on commit only. The coordinator's `signal_bus` module owns the supervision;
+//! every statement it runs is here (the store boundary).
+
+use anyhow::Context;
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::{ConnectOptions, PgConnection, PgPool};
+use std::str::FromStr;
+use std::time::Duration;
+
+/// The largest payload `notify` accepts (Postgres allows 8000; a payload is an identifier, so anything larger is a bug).
+pub const MAX_PAYLOAD: usize = 200;
+
+/// The `application_name` of the LISTEN connection.
+pub const APPLICATION_NAME: &str = "kubeclaw-signal-bus";
+
+/// Bound on the connect and on the `LISTEN` statements (the same bound as the lock connections).
+const BOUND: Duration = Duration::from_secs(5);
+
+/// A bus channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Channel {
+    /// Payload: the turn id (a cancel flag was written).
+    Cancel,
+    /// Payload: the conversation key hash.
+    Queue,
+    /// Payload: the approval id.
+    Approval,
+    /// Payload: the channel instance id.
+    Outbox,
+    /// Payload: the channel instance id.
+    Revoke,
+    /// Payload: the new registry generation.
+    Registry,
+    /// Payload: the hash of the cancelled call's key.
+    McpCancel,
+    /// Payload: the session id (HA-D15).
+    Session,
+}
+
+impl Channel {
+    pub const ALL: [Channel; 8] = [
+        Channel::Cancel,
+        Channel::Queue,
+        Channel::Approval,
+        Channel::Outbox,
+        Channel::Revoke,
+        Channel::Registry,
+        Channel::McpCancel,
+        Channel::Session,
+    ];
+
+    /// The Postgres channel name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Cancel => "kc_cancel",
+            Channel::Queue => "kc_queue",
+            Channel::Approval => "kc_approval",
+            Channel::Outbox => "kc_outbox",
+            Channel::Revoke => "kc_revoke",
+            Channel::Registry => "kc_registry",
+            Channel::McpCancel => "kc_mcp_cancel",
+            Channel::Session => "kc_session",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Channel> {
+        Channel::ALL.into_iter().find(|c| c.name() == s)
+    }
+}
+
+/// `pg_notify` on the writer's own connection (inside its transaction, so delivery is on commit). An oversized payload is an error.
+pub async fn notify(conn: &mut PgConnection, c: Channel, payload: &str) -> sqlx::Result<()> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(sqlx::Error::Protocol(format!(
+            "signal payload of {} bytes exceeds {MAX_PAYLOAD}",
+            payload.len()
+        )));
+    }
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(c.name())
+        .bind(payload)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A best-effort `pg_notify` outside any transaction (advisory signals); a failure is logged at DEBUG.
+pub async fn notify_pool(pool: &PgPool, c: Channel, payload: &str) {
+    let result = async {
+        let mut conn = pool.acquire().await?;
+        notify(&mut conn, c, payload).await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::debug!(error = %e, channel = c.name(), "signal notify failed");
+    }
+}
+
+/// What the listener heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Notification {
+        channel: Channel,
+        payload: String,
+    },
+    /// The connection was lost and re-established (and every channel listened to again): signals in between were missed.
+    Reconnected,
+}
+
+/// The dedicated LISTEN connection: one connection outside any shared pool, all eight channels, server-side keepalives.
+pub struct Listener {
+    inner: PgListener,
+}
+
+impl Listener {
+    /// Connects and listens to every channel, each step bounded by five seconds.
+    pub async fn connect(url: &str) -> anyhow::Result<Listener> {
+        let options = PgConnectOptions::from_str(url)
+            .context("parsing the database url")?
+            .application_name(APPLICATION_NAME)
+            .log_statements(tracing::log::LevelFilter::Debug);
+        let pool = PgPoolOptions::new()
+            .min_connections(0)
+            .max_connections(1)
+            .acquire_timeout(BOUND)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    for (statement, e) in crate::singleton::set_keepalives(conn).await {
+                        tracing::warn!(error = %e, statement, "could not set a keepalive on the signal bus session");
+                    }
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(options);
+        let mut inner = tokio::time::timeout(BOUND, PgListener::connect_with(&pool))
+            .await
+            .context("connecting the signal bus listener timed out")?
+            .context("connecting the signal bus listener")?;
+        let names: Vec<&str> = Channel::ALL.iter().map(|c| c.name()).collect();
+        tokio::time::timeout(BOUND, inner.listen_all(names))
+            .await
+            .context("LISTEN timed out")?
+            .context("LISTEN")?;
+        Ok(Listener { inner })
+    }
+
+    /// The next event. A lost connection is reported as [`Event::Reconnected`] once sqlx has re-established it and listened again;
+    /// an error means the connection could not be re-established now (call again to retry, or drop the listener).
+    pub async fn recv(&mut self) -> anyhow::Result<Event> {
+        loop {
+            match self.inner.try_recv().await.context("signal bus recv")? {
+                None => return Ok(Event::Reconnected),
+                Some(n) => {
+                    if let Some(channel) = Channel::parse(n.channel()) {
+                        return Ok(Event::Notification {
+                            channel,
+                            payload: n.payload().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
