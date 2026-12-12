@@ -79,6 +79,32 @@ impl<'a> Admission<'a> {
         self.dead.as_ref().expect("set above")
     }
 
+    /// The running Job rows this pass may act on, oldest first: a live peer's rows are filtered out in the query (see
+    /// `task::running_job_rows_supervised`), so they cannot fill the batch. The live-looking supervisors found dead are probed once and
+    /// the answer is reused by [`admit`](Self::admit).
+    pub(crate) async fn running_rows(
+        &mut self,
+        limit: i64,
+    ) -> anyhow::Result<Vec<task::SupervisedJob>> {
+        let (me, dead) = self.me_and_dead().await;
+        task::running_job_rows_supervised(&self.deps.pool, me, &dead, limit).await
+    }
+
+    /// The terminal, unreaped Job rows this pass may act on (see [`running_rows`](Self::running_rows)).
+    pub(crate) async fn unreaped_rows(
+        &mut self,
+        limit: i64,
+    ) -> anyhow::Result<Vec<task::SupervisedJob>> {
+        let (me, dead) = self.me_and_dead().await;
+        task::unreaped_job_rows_supervised(&self.deps.pool, me, &dead, limit).await
+    }
+
+    async fn me_and_dead(&mut self) -> (Uuid, Vec<Uuid>) {
+        let me = self.deps.background.instance_id();
+        let dead = self.dead_set(me).await.iter().copied().collect();
+        (me, dead)
+    }
+
     /// `true` when the row is to be handled now. An adoption re-verifies leadership immediately before it; with `claim` the supervisor
     /// is also taken by compare-and-set (reconcile), without it the caller's own idempotent step is the claim (reap).
     pub(crate) async fn admit(

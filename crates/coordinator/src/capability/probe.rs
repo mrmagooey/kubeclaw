@@ -167,13 +167,15 @@ pub async fn probe_once(
 /// scheduled from the tick START, so a tick that overruns starts the next immediately. Stops on `shutdown`.
 ///
 /// Reports to the `capability_prober` loop (registered when this is called): a pass is a tick, `failed` when the manifest list could
-/// not be read (a single capability's failed probe is the health tracker's business, not the loop's).
+/// not be read (a single capability's failed probe is the health tracker's business, not the loop's). Leader duty (HA-D7): the pass runs
+/// through `gate.pass`, so a follower reports `ok` and dials nothing.
 pub fn run_capability_prober(
     pool: PgPool,
     health: CapabilityHealth,
     client: Arc<dyn CapabilityClient>,
     keyring: KeyRing,
     cfg: ProbeConfig,
+    gate: crate::leader::LeaderGate,
     shutdown: Shutdown,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::supervise::guarded("capability_prober", move |handle| async move {
@@ -186,14 +188,16 @@ pub fn run_capability_prober(
             let started = tokio::time::Instant::now();
             tokio::select! {
                 _ = shutdown.clone().wait() => { handle.finish(); return; }
-                res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
-                    if let Err(e) = res {
-                        handle.pass(crate::supervise::PassResult::Failed);
-                        tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
-                    } else {
-                        handle.pass(crate::supervise::PassResult::Ok);
+                // A follower's tick dials nothing and reports an `ok` pass (HA-D7: the leader alone probes).
+                _ = gate.pass(&handle, || async {
+                    match probe_once(&pool, &health, client.as_ref(), &keyring, &cfg).await {
+                        Ok(_) => crate::supervise::PassResult::Ok,
+                        Err(e) => {
+                            tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
+                            crate::supervise::PassResult::Failed
+                        }
                     }
-                }
+                }) => {}
             }
             wait = wait_after_tick(&cfg, rand::random::<f64>(), started.elapsed());
         }

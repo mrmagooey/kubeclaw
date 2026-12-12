@@ -200,6 +200,52 @@ async fn a_peer_that_died_less_than_a_heartbeat_ago_is_adopted_through_the_lock_
     assert_eq!(supervisor_of(&w.pool, row.id).await, Some(me));
 }
 
+/// `n` more running Job rows like `template` (the per-principal running cap would refuse them born cancelled), each older than any
+/// row created later, with their own ids.
+async fn copies(pool: &PgPool, template: TaskId, n: i64) {
+    sqlx::query(
+        "INSERT INTO task SELECT (jsonb_populate_record(NULL::task, to_jsonb(t) || jsonb_build_object( \
+             'id', c.id, 'external_id', 'job:' || c.id, 'external_key', 'job:' || c.id))).* \
+         FROM task t, (SELECT gen_random_uuid() AS id FROM generate_series(1, $2::int)) c WHERE t.id = $1",
+    )
+    .bind(template.0)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_batch_of_live_peer_rows_does_not_hide_a_dead_peers_row_from_reconcile_or_reap() {
+    let w = world().await;
+    let (me, live, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    register_alive(&w.pool, live).await;
+    // A batch-sized run of the live peer's rows, oldest first, then the dead peer's rows behind them.
+    let template = job(&w, "peer", Some(live)).await;
+    // Created before the copies: the per-principal running cap would refuse them afterwards.
+    let orphan = job(&w, "c1", Some(gone)).await;
+    let dead_ended = job(&w, "c2", Some(gone)).await;
+    end(&w.pool, dead_ended.id).await;
+    copies(&w.pool, template.id, background::RECONCILE_BATCH - 1).await;
+    script_done(&w, &orphan);
+    let d = leader(&w, me);
+    let r = background::reconcile(&d).await.unwrap();
+    assert_eq!(r.completed, 1, "the dead peer's row is reached: {r:?}");
+    assert_eq!(supervisor_of(&w.pool, orphan.id).await, Some(me));
+    // The reaper: more than a batch of the live peer's ended rows in front of a dead peer's ended row.
+    copies(&w.pool, template.id, background::REAP_BATCH).await;
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now() - interval '1 hour', cancelled_by = 'system:x', cancel_reason = 'x' WHERE source = 'job' AND supervisor_instance = $1")
+        .bind(live)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let reaped = background::reap(&d).await.unwrap();
+    assert!(
+        w.fake.deleted().contains(&dead_ended.id),
+        "the dead peer's ended row is reaped behind a batch of live-peer rows: {reaped:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_follower_adopts_and_reaps_nothing_but_handles_its_own_rows() {
     let w = world().await;

@@ -141,7 +141,9 @@ async fn create_task_supervised_stores_the_supervisor_and_create_task_stores_nul
     let without = job(&pool, p, None).await;
     assert_eq!(supervisor_of(&pool, with).await, Some(s));
     assert_eq!(supervisor_of(&pool, without).await, None);
-    let rows = task::running_job_rows_supervised(&pool, 10).await.unwrap();
+    let rows = task::running_job_rows_supervised(&pool, Uuid::new_v4(), &[], 10)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows
         .iter()
@@ -149,4 +151,65 @@ async fn create_task_supervised_stores_the_supervisor_and_create_task_stores_nul
     assert!(rows
         .iter()
         .any(|r| r.row.id == without && r.supervisor.is_none()));
+}
+
+async fn register_alive(pool: &PgPool, id: Uuid) {
+    sqlx::query(
+        "INSERT INTO coordinator_instance (id, pod_name, pod_ip, gateway_port, admin_port, grpc_port, tls, binary_version, schema_version, mode) \
+         VALUES ($1, 'p', '10.0.0.1', 1, 2, 3, false, '0.1.0', 1, 'single')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_batch_of_live_peer_rows_does_not_hide_a_dead_peers_or_unsupervised_row() {
+    let (pool, _g, p) = world().await;
+    let me = Uuid::new_v4();
+    let live = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    register_alive(&pool, live).await;
+    // Oldest first: a batch-sized run of the live peer's rows comes before everything else.
+    for _ in 0..3 {
+        job(&pool, p, Some(live)).await;
+    }
+    let dead_row = job(&pool, p, Some(dead)).await;
+    let null_row = job(&pool, p, None).await;
+    let own_row = job(&pool, p, Some(me)).await;
+    let rows = task::running_job_rows_supervised(&pool, me, &[], 3)
+        .await
+        .unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r.row.id).collect();
+    assert_eq!(ids, vec![dead_row, null_row, own_row]);
+    // A live-looking peer the caller found dead (its lock is free) is visible again.
+    let looks_alive_dead = job(&pool, p, Some(live)).await;
+    let rows = task::running_job_rows_supervised(&pool, me, &[live], 10)
+        .await
+        .unwrap();
+    assert!(rows.iter().any(|r| r.row.id == looks_alive_dead));
+    end_row(&pool, looks_alive_dead).await;
+    // The same filter serves the reaper.
+    for id in [dead_row, null_row, own_row] {
+        end_row(&pool, id).await;
+    }
+    let live_row = job(&pool, p, Some(live)).await;
+    end_row(&pool, live_row).await;
+    let reap = task::unreaped_job_rows_supervised(&pool, me, &[], 10)
+        .await
+        .unwrap();
+    let mut got: Vec<_> = reap.iter().map(|r| r.row.id.0).collect();
+    got.sort();
+    let mut want = vec![dead_row.0, null_row.0, own_row.0];
+    want.sort();
+    assert_eq!(got, want);
+}
+
+async fn end_row(pool: &PgPool, id: TaskId) {
+    sqlx::query("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:x', cancel_reason = 'x' WHERE id = $1")
+        .bind(id.0)
+        .execute(pool)
+        .await
+        .unwrap();
 }

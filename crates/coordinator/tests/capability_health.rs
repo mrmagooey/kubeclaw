@@ -574,6 +574,7 @@ async fn the_prober_loop_probes_and_stops_on_shutdown() {
         fake.clone(),
         KeyRing::generate("k1"),
         ticking,
+        kubeclaw_coordinator::leader::LeaderGate::always(),
         shutdown,
     ));
     // Paused clock (after the real-I/O setup): the 30 s interval costs no wall time, and the tick count is exact.

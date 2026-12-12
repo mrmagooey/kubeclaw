@@ -445,6 +445,10 @@ impl ConversationReport {
 /// post-commit steps as the admin and channel deletes. Never cancels a turn. Per-conversation failures are counted and the next one runs.
 pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts: ConversationOptions, stop: &(dyn Fn() -> bool + Sync)) -> ConversationReport {
     let mut r = ConversationReport::default();
+    // Leader duty (HA-D7): the in-memory slot cannot see a turn on another replica, so only the leader runs this step.
+    if !deps.background.singletons().gate().verify().await {
+        return r;
+    }
     let default = i32::try_from(default_days).unwrap_or(i32::MAX);
     let mut after = None;
     for _ in 0..opts.max_batches {

@@ -229,14 +229,18 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
     Ok(report)
 }
 
-pub fn spawn_service_reaper(deps: LifecycleDeps) -> tokio::task::JoinHandle<()> {
-    spawn_service_reaper_with_interval(deps, REAPER_INTERVAL)
+pub fn spawn_service_reaper(
+    deps: LifecycleDeps,
+    gate: crate::leader::LeaderGate,
+) -> tokio::task::JoinHandle<()> {
+    spawn_service_reaper_with_interval(deps, gate, REAPER_INTERVAL)
 }
 
 /// The loop behind `spawn_service_reaper`, with the period injectable. The first pass runs at once (rows orphaned before a restart),
 /// a panic inside a pass is logged and the loop continues.
 pub fn spawn_service_reaper_with_interval(
     deps: LifecycleDeps,
+    gate: crate::leader::LeaderGate,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
     crate::supervise::spawn_loop("service_reaper", move |handle| async move {
@@ -244,25 +248,29 @@ pub fn spawn_service_reaper_with_interval(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match AssertUnwindSafe(reap_once(&deps)).catch_unwind().await {
-                Ok(Ok(report)) => {
-                    handle.pass(PassResult::Ok);
-                    if report.touched() {
-                        tracing::info!(?report, "service reaper pass");
+            // Leader duty (HA-D7): a follower's pass reports `ok` and deletes nothing.
+            gate.pass(&handle, || async {
+                match AssertUnwindSafe(reap_once(&deps)).catch_unwind().await {
+                    Ok(Ok(report)) => {
+                        if report.touched() {
+                            tracing::info!(?report, "service reaper pass");
+                        }
+                        PassResult::Ok
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!(error = %e, "service reaper pass failed");
+                        PassResult::Failed
+                    }
+                    Err(panic) => {
+                        tracing::error!(
+                            panic = %crate::panic_message(&*panic),
+                            "service reaper pass panicked; continuing"
+                        );
+                        PassResult::Panicked
                     }
                 }
-                Ok(Err(e)) => {
-                    handle.pass(PassResult::Failed);
-                    tracing::error!(error = %e, "service reaper pass failed")
-                }
-                Err(panic) => {
-                    handle.pass(PassResult::Panicked);
-                    tracing::error!(
-                        panic = %crate::panic_message(&*panic),
-                        "service reaper pass panicked; continuing"
-                    )
-                }
-            }
+            })
+            .await;
         }
     })
 }

@@ -933,7 +933,7 @@ pub async fn reconcile_until(
     let bounds = deps.background.config.bounds;
     let mut report = ReconcileReport::default();
     let mut admission = super::supervision::Admission::new(deps);
-    for SupervisedJob { row, supervisor } in task::running_job_rows_supervised(&deps.pool, RECONCILE_BATCH).await? {
+    for SupervisedJob { row, supervisor } in admission.running_rows(RECONCILE_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reconcile hit its tick budget; the remaining rows wait for the next tick");
             break;
@@ -1060,7 +1060,7 @@ pub async fn reap_until(
 ) -> anyhow::Result<ReapReport> {
     let mut report = ReapReport::default();
     let mut admission = super::supervision::Admission::new(deps);
-    for SupervisedJob { row, supervisor } in task::unreaped_job_rows_supervised(&deps.pool, REAP_BATCH).await? {
+    for SupervisedJob { row, supervisor } in admission.unreaped_rows(REAP_BATCH).await? {
         if tokio::time::Instant::now() >= deadline {
             tracing::warn!("the background Job reaper hit its tick budget; the remaining rows wait for the next tick");
             break;

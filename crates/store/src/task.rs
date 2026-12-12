@@ -1141,14 +1141,47 @@ async fn with_supervisors(pool: &PgPool, rows: Vec<TaskRow>) -> anyhow::Result<V
         .collect())
 }
 
-/// [`running_job_rows`] with each row's supervisor.
-pub async fn running_job_rows_supervised(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
-    with_supervisors(pool, running_job_rows(pool, limit).await?).await
+/// The rows a replica `me` may act on: its own, unsupervised ones, those of a supervisor that is not a live instance, and those of a
+/// supervisor in `dead` (a live-looking instance whose lock the caller found free). A live peer's rows are left out IN the query so that
+/// a batch of them cannot fill the `LIMIT` and starve a dead peer's rows behind them.
+fn supervisor_filter(me_param: &str, dead_param: &str) -> String {
+    format!(
+        "(supervisor_instance IS NULL OR supervisor_instance = {me_param} OR supervisor_instance = ANY({dead_param}) OR NOT EXISTS ( \
+           SELECT 1 FROM coordinator_instance c WHERE c.id = task.supervisor_instance AND {}))",
+        crate::coordinator_instance::ALIVE_SQL
+    )
 }
 
-/// [`unreaped_job_rows`] with each row's supervisor.
-pub async fn unreaped_job_rows_supervised(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
-    with_supervisors(pool, unreaped_job_rows(pool, limit).await?).await
+/// [`running_job_rows`] with each row's supervisor, without the rows of live peers of `me` (see [`supervisor_filter`]; `dead` are the
+/// live-looking supervisors known to be dead).
+pub async fn running_job_rows_supervised(pool: &PgPool, me: Uuid, dead: &[Uuid], limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND status = 'running' AND {} ORDER BY created_at, id LIMIT $1",
+        cols_without_content(),
+        supervisor_filter("$2", "$3")
+    ))
+    .bind(limit)
+    .bind(me)
+    .bind(dead)
+    .fetch_all(pool)
+    .await?;
+    with_supervisors(pool, rows(raw)?).await
+}
+
+/// [`unreaped_job_rows`] with each row's supervisor, without the rows of live peers of `me` (see [`supervisor_filter`]).
+pub async fn unreaped_job_rows_supervised(pool: &PgPool, me: Uuid, dead: &[Uuid], limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' AND {} \
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content(),
+        supervisor_filter("$2", "$3")
+    ))
+    .bind(limit)
+    .bind(me)
+    .bind(dead)
+    .fetch_all(pool)
+    .await?;
+    with_supervisors(pool, rows(raw)?).await
 }
 
 /// Takes the supervision of a running Job row from the supervisor the caller SAW (`None`: NULL) for `me`. `true` when this call won;

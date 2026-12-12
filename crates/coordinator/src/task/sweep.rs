@@ -78,6 +78,10 @@ pub async fn sweep(deps: &TurnDeps) -> anyhow::Result<SweepReport> {
 }
 
 async fn notify_capabilities(deps: &TurnDeps) -> anyhow::Result<usize> {
+    // Leader duty (HA-D7): a capability is told once. A follower sends nothing and leaves `cap_notified_at` alone.
+    if !deps.background.singletons().gate().verify().await {
+        return Ok(0);
+    }
     // Without a signing key this coordinator cannot authenticate to a capability: nobody is notified (the
     // capability still learns from the 409 of a late completion).
     let Some(keyring) = deps.keyring.as_ref() else {

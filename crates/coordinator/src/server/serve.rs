@@ -276,16 +276,14 @@ async fn start_recovery(wiring: &Wiring, shutdown: &Shutdown, phase1_gate: &crat
     if !crate::turn::durable::wait_gate_or_fire(phase1_gate, STARTUP_PHASE1_CAP).await {
         tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
     }
-    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished once, after phase 1, off the serving path.
-    // Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told it was happening.
-    {
-        let deps = deps.clone();
-        let writer = secret_writer.clone();
-        let stop = shutdown.clone();
-        tokio::spawn(async move {
-            crate::self_erase::resume_interrupted(&deps, writer, &|| stop.is_triggered()).await;
-        });
-    }
+    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished by the leader, after phase 1, off the
+    // serving path, and again at each later promotion (HA-D7). Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told.
+    tokio::spawn(crate::self_erase::run_on_leadership(
+        deps.clone(),
+        secret_writer.clone(),
+        deps.background.singletons().gate().clone(),
+        shutdown.clone(),
+    ));
     // (5) The periodic loop, then the listeners below.
     crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone(), config.recovery_tick);
 }

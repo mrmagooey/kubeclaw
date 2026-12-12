@@ -128,7 +128,9 @@ impl LeaderGate {
         }
     }
 
-    pub(crate) fn promote(&self) {
+    /// Marks this gate leader and counts the promotion (the try loop's step; public so tests can drive a gate).
+    #[doc(hidden)]
+    pub fn promote(&self) {
         self.state.leader.store(true, Ordering::SeqCst);
         LEADER.set(1.0);
         self.state.promotions.send_modify(|g| *g += 1);

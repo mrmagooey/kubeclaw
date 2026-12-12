@@ -41,11 +41,16 @@ pub struct WarmSweepReport {
 /// The task tick's entry: when this process is due, the sweep runs in its own task (bounded, panics caught), so a slow
 /// Kubernetes API never delays the tick.
 pub async fn tick(deps: &Arc<TurnDeps>) {
-    if !deps.background.warm_sweep_due(EVERY) {
+    // Leader duty (HA-D7): a follower returns before the timer is consumed, so it sweeps at once when it is promoted.
+    if !deps.background.singletons().gate().is_leader() || !deps.background.warm_sweep_due(EVERY) {
         return;
     }
     let deps = deps.clone();
     tokio::spawn(async move {
+        // Leadership is verified right before the side effects.
+        if !deps.background.singletons().gate().verify().await {
+            return;
+        }
         let run = std::panic::AssertUnwindSafe(tokio::time::timeout(BUDGET, sweep_once(&deps)))
             .catch_unwind()
             .await;
