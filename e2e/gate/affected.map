@@ -325,3 +325,8 @@ crates/coordinator/src/admin_prune.rs replica_admin_state
 crates/coordinator/src/registry_sync.rs replica_admin_state
 crates/coordinator/src/admin/mod.rs replica_admin_state
 crates/store/src/registry.rs replica_admin_state
+crates/coordinator/src/turn/approval.rs replica_admin_state
+crates/coordinator/src/channel/registry.rs replica_admin_state
+crates/coordinator/src/gateway/listing.rs replica_admin_state
+crates/coordinator/src/capability/health.rs replica_admin_state
+crates/coordinator/src/server/loops.rs replica_admin_state
