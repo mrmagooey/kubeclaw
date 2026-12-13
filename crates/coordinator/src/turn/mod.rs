@@ -1328,7 +1328,6 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
     }
 
-
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile), origin);
     let fresh = uuid::Uuid::new_v4().to_string();
@@ -1344,10 +1343,10 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     };
     if outcome != RouteOutcome::Delivered {
         registry.take(id);
-        // The row exists already (a decision must find it the moment the user sees the prompt) and nobody saw the prompt: withdraw it
-        // with the owner's fenced cancel, which ends it `cancelled` / `coordinator_restart` and announces nothing here. If that write
-        // fails, dropping `resolve` closes the row `cancelled` / `turn_cancelled` through the row task.
-        if let Err(e) = kubeclaw_store::approval_request::cancel_pending_for_turn_fenced(&deps.pool, subject.turn_id, durable::fence_of(deps, subject.turn_id).as_ref()).await {
+        // The row exists already (a decision must find it the moment the user sees the prompt) and nobody saw the prompt: withdraw THIS
+        // row (by id, so a sibling of the turn is untouched) as `cancelled` / `turn_cancelled`, with no audit row and nothing announced.
+        // If that write fails, dropping `resolve` lets the row task close it the same way.
+        if let Err(e) = kubeclaw_store::approval_request::resolve_row(&deps.pool, id, "cancelled", "turn_cancelled").await {
             tracing::warn!(approval_id = %id, error = ?e, "withdrawing the row of an undelivered prompt failed; the row task closes it");
         }
         return refuse(Refusal::PromptFailed).await;

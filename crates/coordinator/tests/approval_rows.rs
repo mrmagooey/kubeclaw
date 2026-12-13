@@ -70,7 +70,7 @@ fn fixture() -> Fixture {
 
 fn expiry(via: &str) -> (RowExpiry, oneshot::Receiver<bool>) {
     let (done, rx) = oneshot::channel();
-    (RowExpiry { via: via.to_string(), done }, rx)
+    (RowExpiry { via: via.to_string(), budget_end: tokio::time::Instant::now() + Duration::from_secs(1), done }, rx)
 }
 
 async fn row(pool: &PgPool, id: Uuid) -> ar::ApprovalRow {

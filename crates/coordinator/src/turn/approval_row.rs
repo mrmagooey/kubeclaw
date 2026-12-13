@@ -88,6 +88,8 @@ pub struct RowTask {
 pub struct RowExpiry {
     /// The audit row's `via`.
     pub via: String,
+    /// The end of the one grace budget the gate shares with this write: connection-class failures are retried until then.
+    pub budget_end: tokio::time::Instant,
     /// `true` when the transaction committed `expired`; `false` when the row had left `pending` first or the write failed. A dropped
     /// sender (the task panicked while writing) means it did not commit.
     pub done: oneshot::Sender<bool>,
@@ -201,7 +203,7 @@ pub fn spawn_row_task_for_turn(
 /// The deadline's write with its fallback; the gate learns whether this transaction committed `expired`. The task does not announce:
 /// the gate announces what it reads (whoever removes the registry entry announces).
 async fn write_expiry(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, r: RowExpiry, fence: Option<&kubeclaw_store::fence::Fence>) {
-    let RowExpiry { via, done } = r;
+    let RowExpiry { via, budget_end, done } = r;
     #[cfg(any(test, feature = "test-hooks"))]
     {
         let delay = TEST_RESOLVE_DELAY.lock().unwrap().filter(|(id, _)| *id == view.id).map(|(_, d)| d);
@@ -218,12 +220,12 @@ async fn write_expiry(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, 
         rationale: view.rationale.as_deref(),
         agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
-    // A database that fails at the deadline is retried for the grace (the gate reads the row for as long): the expiry must not be lost to a blip.
-    let (grace, backoff) = super::approval_wait::grace();
-    let began = tokio::time::Instant::now();
+    // A connection-class failure at the deadline is retried until the gate's budget ends (the gate reads the row for as long); a
+    // deterministic failure (an audit insert that always fails) is not, it falls through to the row-only write at once.
+    let (_, backoff) = super::approval_wait::grace();
     let written = loop {
         match approval_request::resolve_with_audit_by(pool, view.id, "expired", "timeout", &audit, None, fence).await {
-            Err(e) if !kubeclaw_store::fence::is_fenced(&e) && began.elapsed() < grace => {
+            Err(e) if is_connection_error(&e) && tokio::time::Instant::now() + backoff < budget_end => {
                 tracing::warn!(approval_id = %view.id, error = %e, "recording the approval expiry failed; retrying");
                 tokio::time::sleep(backoff).await;
             }
@@ -251,6 +253,16 @@ async fn write_expiry(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, 
         }
     };
     let _ = done.send(committed);
+}
+
+/// Whether `e` is the database being unreachable (worth retrying) rather than a statement that fails by itself: an I/O or TLS error, a
+/// closed or exhausted pool, a crashed worker, or SQLSTATE class 08 / admin shutdown / starting up.
+fn is_connection_error(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<sqlx::Error>()).any(|se| match se {
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Database(d) => d.code().is_some_and(|c| c.starts_with("08") || c == "57P01" || c == "57P02" || c == "57P03"),
+        _ => false,
+    })
 }
 
 /// Closes the row as `cancelled` with `reason` (no audit row) and announces it, but ONLY when this write changed the row: the turn was

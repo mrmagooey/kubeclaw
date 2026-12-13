@@ -213,8 +213,9 @@ pub(crate) fn outcome_metric(state: ApprovalState) -> &'static str {
     }
 }
 
-/// How long past its deadline a gate keeps trying to learn what became of its approval, and the pause between tries: the database may
-/// be briefly unreachable at the very moment the deadline's write and read are due. Bounded, inside the gate's own (cancellable) path.
+/// The ONE budget past its deadline in which a gate keeps trying to learn what became of its approval, and the pause between tries: the
+/// database may be briefly unreachable at the very moment the deadline's write and read are due. Bounded, inside the gate's own
+/// (cancellable) path; the expiry write's retries and the read loop share it.
 const EXPIRY_GRACE: Duration = Duration::from_secs(8);
 const EXPIRY_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -259,19 +260,28 @@ async fn read_after_deadline(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<S
     approval_request::state_of(pool, id).await
 }
 
-/// The deadline's write: sends the expiry to the row task and awaits its conditional write. A write that lost (a decider committed
-/// first) or failed is settled by READING the row, retried with a backoff for the grace, so a decision that won is honoured. `None`
-/// when the row is still unknown after the grace (unreadable, or still `pending` after a failed write): the caller must not claim
-/// `expired`, since a peer may have committed `approved`.
+/// The deadline's write: sends the expiry to the row task and awaits its conditional write. ONE budget (`grace` from the moment the
+/// deadline passed, ending at `budget_end`) is shared by the write's retries (connection-class failures only) and the read loop below,
+/// so the whole path ends within the grace plus the final attempt. A write that lost (a decider committed first) or failed is settled by
+/// READING the row, retried with a backoff until `budget_end`, so a decision that won is honoured. `None` when the row is still unknown
+/// then (unreadable, or still `pending` after a failed write): the caller must not claim `expired`, since a peer may have committed
+/// `approved`.
 pub(crate) async fn expire(
     pool: &PgPool,
     id: Uuid,
     via: String,
     resolve: oneshot::Sender<RowExpiry>,
 ) -> Option<Settled> {
+    let (grace, backoff) = grace();
+    let budget_end = Instant::now() + grace;
     let (done, done_rx) = oneshot::channel();
-    let sent = resolve.send(RowExpiry { via, done }).is_ok();
-    let began = Instant::now();
+    let sent = resolve
+        .send(RowExpiry {
+            via,
+            budget_end,
+            done,
+        })
+        .is_ok();
     if sent && done_rx.await.unwrap_or(false) {
         return Some(Settled {
             state: "expired".into(),
@@ -280,7 +290,6 @@ pub(crate) async fn expire(
             decided_at: Some(chrono::Utc::now()),
         });
     }
-    let (grace, backoff) = grace();
     loop {
         match read_after_deadline(pool, id).await {
             Ok(Some(s)) if s.state != "pending" => return Some(s),
@@ -290,7 +299,7 @@ pub(crate) async fn expire(
                 tracing::debug!(approval_id = %id, error = %e, "reading an approval after its deadline failed; retrying")
             }
         }
-        if began.elapsed() >= grace {
+        if Instant::now() + backoff >= budget_end {
             return None;
         }
         tokio::time::sleep(backoff).await;

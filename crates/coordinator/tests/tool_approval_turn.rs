@@ -1070,11 +1070,54 @@ async fn frame_delivery_failure_is_prompt_failed_and_withdraws_its_row_without_a
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     finish(&w, r).await;
     assert_eq!(text_of(&w, 1, "c1"), NOT_DELIVERED);
-    // The row is written before the prompt (a decision must find it the moment the user sees the code); nobody saw this prompt, so the
-    // owner's fenced cancel closes it `cancelled` / `coordinator_restart`, with no audit row of its own.
-    assert_eq!(rows(&w.pool).await, vec![("cancelled".to_string(), Some("coordinator_restart".to_string()))]);
+    // The row is written before the prompt (a decision must find it the moment the user sees the code); nobody saw this prompt, so it
+    // is withdrawn by id as `cancelled` / `turn_cancelled`, with no audit row of its own.
+    assert_eq!(rows(&w.pool).await, vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]);
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["prompt_failed"]);
     assert!(w.sink.resolved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_withdrawn_undelivered_row_is_turn_cancelled_leaves_its_sibling_and_is_not_a_restart_cancel() {
+    use kubeclaw_coordinator::turn::approval_row::set_test_insert_delay;
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    features_on(&w);
+    *w.sink.request_outcome.lock().unwrap() = RouteOutcome::Dropped;
+    // The gate's insert is delayed so that a sibling pending row of the same turn can be written first.
+    set_test_insert_delay(Some(Duration::from_millis(400)));
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    set_test_insert_delay(None);
+    let sibling = kubeclaw_store::approval_request::NewApproval {
+        id: uuid::Uuid::new_v4(),
+        principal: w.alice.0,
+        turn_id: r.turn_id.clone(),
+        channel_instance: CHAN.into(),
+        conversation_ref: "c1".into(),
+        tool: "mail__other".into(),
+        source: json!({}),
+        reasons: json!([]),
+        rewritten_by: None,
+        arguments_sha256: "ef".repeat(32),
+        rationale: None,
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
+    };
+    kubeclaw_store::approval_request::insert(&w.pool, &sibling).await.unwrap();
+    let turn_id = r.turn_id.clone();
+    finish(&w, r).await;
+    let got: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT tool, state, resolution FROM approval_request ORDER BY created_at").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let gate = got.iter().find(|r| r.0 == "mail__send").unwrap();
+    let other = got.iter().find(|r| r.0 == "mail__other").unwrap();
+    assert_eq!((gate.1.as_str(), gate.2.as_deref()), ("cancelled", Some("turn_cancelled")));
+    assert_eq!((other.1.as_str(), other.2.as_deref()), ("pending", None), "a sibling of the turn is untouched");
+    assert!(
+        kubeclaw_store::approval_request::restart_cancelled_for_turn(&w.pool, &turn_id).await.unwrap().is_empty(),
+        "resume must not word a withdrawn prompt as cancelled by a restart"
+    );
 }
 
 #[tokio::test]
