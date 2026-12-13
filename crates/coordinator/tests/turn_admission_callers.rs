@@ -38,22 +38,10 @@ const CALLERS: &[(&str, &str, usize, &str)] = &[
     ),
     ("channel/delete.rs", "cancel_key", 1, "Conversation delete"),
     (
-        "channel/delete.rs",
-        "try_start",
-        1,
-        "Retention and conversation delete (maintenance)",
-    ),
-    (
         "principal_erase.rs",
         "cancel_principal",
         1,
         "Principal erase (flag writer)",
-    ),
-    (
-        "retention.rs",
-        "try_start",
-        1,
-        "Retention conversation step (maintenance)",
     ),
     ("schedule/mod.rs", "try_start", 1, "Scheduled fire"),
     (
@@ -69,10 +57,10 @@ const CALLERS: &[(&str, &str, usize, &str)] = &[
         "Recovered queued inbound",
     ),
     (
-        "turn/recovery.rs",
+        "turn/maintenance.rs",
         "try_start",
         1,
-        "Orphan tool_use heal (maintenance)",
+        "Maintenance slots: conversation delete, principal erase, retention and the orphan tool_use heal",
     ),
 ];
 

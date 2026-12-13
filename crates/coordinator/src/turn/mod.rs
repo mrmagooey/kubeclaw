@@ -27,6 +27,7 @@ pub mod stt;
 mod held;
 pub mod hooks;
 pub mod lease;
+pub mod maintenance;
 pub mod live;
 pub mod metrics;
 pub mod notice;

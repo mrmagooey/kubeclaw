@@ -455,6 +455,8 @@ pub struct TurnControl {
     stt: Option<Arc<super::stt::Stt>>,
     /// The database slot waiter; `Some` in active mode only (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9).
     db_slots: Option<Arc<super::db_slots::DbSlots>>,
+    /// This replica's instance id, set with the slot waiter (active mode): the owner of the maintenance rows it writes (R7).
+    instance_id: Option<uuid::Uuid>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -584,6 +586,7 @@ impl TurnControl {
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
             db_slots: None,
+            instance_id: None,
         }
     }
 
@@ -684,6 +687,17 @@ impl TurnControl {
     pub fn with_db_slots(mut self, slots: Arc<super::db_slots::DbSlots>) -> Self {
         self.db_slots = Some(slots);
         self
+    }
+
+    /// Records this replica's instance id (active mode), the owner of its maintenance rows.
+    pub fn with_instance_id(mut self, id: uuid::Uuid) -> Self {
+        self.instance_id = Some(id);
+        self
+    }
+
+    /// The replica's instance id when the control runs in active mode (`None` in single mode).
+    pub fn instance_id(&self) -> Option<uuid::Uuid> {
+        self.instance_id
     }
 
     /// The database slot waiter; `None` in single mode.

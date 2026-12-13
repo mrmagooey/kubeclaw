@@ -464,13 +464,18 @@ async fn flag_rows(
             true,
         ),
     };
+    // The rows are locked in id order (`ORDER BY id FOR UPDATE` under the update), so two flag statements over overlapping rows, a
+    // principal scope and a conversation scope say, never wait on each other in a cycle.
     sqlx::query_scalar(
-        "UPDATE turn SET cancel_requested_at = now(), cancel_requested_by = $1 \
-         WHERE state <> 'ended' AND kind <> 'maintenance' AND cancel_requested_at IS NULL \
-           AND ($2::text IS NULL OR channel_instance_id = $2) AND ($3::text IS NULL OR conversation_ref = $3) \
-           AND ($4::uuid IS NULL OR principal_id = $4) \
-           AND (NOT $6 OR (owner_subject IS NOT DISTINCT FROM $5 AND ($5::text IS NOT NULL OR principal_id <> $7))) \
-         RETURNING id",
+        "WITH pick AS ( \
+             SELECT id FROM turn \
+             WHERE state <> 'ended' AND kind <> 'maintenance' AND cancel_requested_at IS NULL \
+               AND ($2::text IS NULL OR channel_instance_id = $2) AND ($3::text IS NULL OR conversation_ref = $3) \
+               AND ($4::uuid IS NULL OR principal_id = $4) \
+               AND (NOT $6 OR (owner_subject IS NOT DISTINCT FROM $5 AND ($5::text IS NOT NULL OR principal_id <> $7))) \
+             ORDER BY id FOR UPDATE) \
+         UPDATE turn t SET cancel_requested_at = now(), cancel_requested_by = $1 \
+         FROM pick WHERE t.id = pick.id RETURNING t.id",
     )
     .bind(by)
     .bind(instance)

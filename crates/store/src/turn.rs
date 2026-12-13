@@ -894,6 +894,11 @@ pub async fn count_unfinished(exec: impl PgExecutor<'_>) -> Result<i64, sqlx::Er
 
 /// T12: deletes every turn row of a conversation, inside the conversation erase's transaction. Matches by id and by
 /// `(instance, ref)` (a row whose `conversation_id` was never set). Returns the number deleted.
+///
+/// Active mode (HA R7): the erase runs under the holder's `maintenance` `running` row of the key, and every `queued` row of the key was
+/// admitted AFTER it (the holder's slot needs the key empty, so earlier ones were flagged and ended first). Those are messages for the
+/// fresh conversation: they are kept and run once the maintenance row is gone. Without a maintenance row (single mode, or an erase
+/// that holds no slot) every row goes, as before.
 pub async fn delete_for_conversation(
     conn: &mut PgConnection,
     channel_instance_id: &str,
@@ -901,7 +906,9 @@ pub async fn delete_for_conversation(
     conversation_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "DELETE FROM turn WHERE conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)",
+        "DELETE FROM turn WHERE (conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)) \
+           AND NOT (state = 'queued' AND EXISTS (SELECT 1 FROM turn m WHERE m.channel_instance_id = $1 AND m.conversation_ref = $2 \
+                                                 AND m.kind = 'maintenance' AND m.state = 'running'))",
     )
     .bind(channel_instance_id)
     .bind(conversation_ref)

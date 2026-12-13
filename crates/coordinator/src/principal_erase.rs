@@ -118,6 +118,30 @@ fn internal(e: impl Into<anyhow::Error>) -> EraseError {
     EraseError::Internal(e.into())
 }
 
+/// Bound of the principal's flag write (the local cancel stands whatever it does).
+const FLAG_BOUND: Duration = Duration::from_secs(2);
+
+/// Flags every unfinished turn of `target` on every replica as cancel-requested by the actor (HA-D10), one transaction bounded at
+/// [`FLAG_BOUND`]; the owners cancel on their notify or poll. Written in single mode too (one code path). A failed or timed-out write
+/// is logged: the local cancel stands, and each conversation's own flag-and-wait pass follows.
+async fn flag_principal_turns(pool: &sqlx::PgPool, target: PrincipalId, actor: PrincipalId) {
+    let flagged = async {
+        let mut tx = pool.begin().await?;
+        let scope = kubeclaw_store::turn_slot::CancelScope::Principal(target.0);
+        kubeclaw_store::turn_slot::request_cancel_scope(&mut tx, scope, Some(actor.0)).await?;
+        tx.commit().await
+    };
+    match tokio::time::timeout(FLAG_BOUND, flagged).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "flagging the principal's turns failed; the local cancel stands")
+        }
+        Err(_) => {
+            tracing::warn!("flagging the principal's turns timed out; the local cancel stands")
+        }
+    }
+}
+
 /// Erases the data held for `target` (a disabled human user): cancels the user's turns and running tasks, erases each owned
 /// conversation behind its turn slot, removes per-user services and secret values through the secret lifecycle, runs the transactional
 /// rest (`erase_principal_rows`, audited with the actor's `via`), then the post-commit announcements and warm-pod and PVC deletes.
@@ -147,6 +171,7 @@ pub async fn erase_principal(
     // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
     let by = actor.canceller();
     deps.turns.cancel_principal(target, by.clone());
+    flag_principal_turns(pool, target, actor_id).await;
     let running: Vec<uuid::Uuid> =
         kubeclaw_store::task::running_task_ids_of_principal(pool, target_uuid)
             .await
@@ -182,8 +207,10 @@ pub async fn erase_principal(
         let key = SlotKey::new(&instance, &conv_ref);
         let Some(_slot) = crate::channel::delete::acquire_slot(
             &deps.turns,
+            pool,
             &key,
             by.clone(),
+            "erase",
             deps.busy_wait,
             crate::channel::delete::BUSY_POLL,
         )

@@ -46,7 +46,6 @@ use futures::FutureExt;
 use kubeclaw_proto::channel::Error as WireError;
 use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, ResumeRecord, TurnKind, TurnRow, TurnState};
-use kubeclaw_store::PrincipalId;
 use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
@@ -1022,13 +1021,10 @@ async fn heal_interrupted(rec: &Recovery, settled: &[Settled]) {
         let Some(conv) = s.row.conversation_id else {
             continue;
         };
-        let adm = Admission {
-            turn_id: Uuid::new_v4().to_string(),
-            owner: Owner::new(PrincipalId(s.row.principal_id), ""),
-            idempotency_key: None,
-        };
         let key = SlotKey::new(&s.row.channel_instance_id, &s.row.conversation_ref);
-        let Some(_slot) = rec.deps.turn_control.try_start(key, adm) else {
+        let Some(slot) =
+            super::maintenance::acquire(&rec.deps.turn_control, &key, "heal", false).await
+        else {
             tracing::debug!(turn_id = %s.row.id, "recovery: a live turn holds the conversation; the orphan tool_use heal is left to its next turn");
             continue;
         };
@@ -1042,6 +1038,7 @@ async fn heal_interrupted(rec: &Recovery, settled: &[Settled]) {
                 tracing::error!(error = ?e, turn_id = %s.row.id, "recovery: healing an interrupted turn's history failed")
             }
         }
+        slot.finish().await;
     }
 }
 

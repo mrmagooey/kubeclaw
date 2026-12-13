@@ -655,3 +655,47 @@ async fn lock_timeout_is_restored_after_admit_active_and_request_cancel_scope() 
     assert_eq!(lock_timeout(&mut tx).await, "7s");
     tx.commit().await.unwrap();
 }
+
+/// Carry of the Task 2 review: two flag statements over overlapping rows must lock them in one order (by id), or they deadlock. A
+/// held row lock on the HIGHEST id forces the flag to take every lower row first and wait there; the holder then finds the lowest
+/// row locked (NOWAIT refuses), which an unordered statement does not guarantee.
+#[tokio::test]
+async fn a_flag_statement_locks_its_rows_in_id_order() {
+    let w = world().await;
+    let mut ids: Vec<Uuid> = Vec::new();
+    for key in ["ord-a", "ord-b", "ord-c"] {
+        let row = new_turn(&w, key);
+        ids.push(row.id);
+        admit_tx(w.pool.clone(), row, None).await;
+    }
+    ids.sort();
+    let (low, high) = (ids[0], ids[2]);
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR UPDATE")
+        .bind(high)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let flagger = async {
+        let mut tx = w.pool.begin().await.unwrap();
+        let flagged = request_cancel_scope(&mut tx, CancelScope::Principal(w.user), None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        flagged
+    };
+    let release = async {
+        wait_blocked(&w.pool, 1).await;
+        let refused = sqlx::query("SELECT 1 FROM turn WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(low)
+            .execute(&mut *holder)
+            .await;
+        assert!(
+            refused.is_err(),
+            "the flag already holds the lowest row while it waits for the highest"
+        );
+        holder.rollback().await.unwrap();
+    };
+    let (flagged, ()) = tokio::join!(flagger, release);
+    assert_eq!(flagged.len(), 3);
+}

@@ -552,6 +552,28 @@ async fn two_deliveries_to_one_conversation_on_two_wirings_start_one_follow_up()
     }
 }
 
+/// The deterministic half of the exactly-one claim: wiring A's follow-up holds a committed `running` row and the admission lock is
+/// free, so wiring B's delivery is `Deferred` and counted (the `join!` test above proves only "at most one").
+#[tokio::test]
+async fn a_delivery_on_b_defers_while_a_committed_running_row_of_a_holds_the_key() {
+    let d = deliver_world().await;
+    let (a, b) = (d.deps(true), d.deps(true));
+    let id = d.task("a").await;
+    let mut conn = d.pool.acquire().await.unwrap();
+    let mut row = d.foreign();
+    row.kind = TurnKind::TaskResult;
+    row.owner = a.background.instance_id();
+    insert_running(&mut conn, &row).await.unwrap();
+    drop(conn);
+    let out = tokio::time::timeout(HANG, task_tick_and_wait(&b))
+        .await
+        .unwrap();
+    assert_eq!(out, vec![(id, DeliveryOutcome::Deferred)]);
+    d.deferred_once(id).await;
+    assert_eq!(d.follow_ups().await, 1, "only A's row exists");
+    assert_eq!(d.llm.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn single_mode_delivery_ignores_a_held_admission_lock_as_before() {
     let d = deliver_world().await;

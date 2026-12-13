@@ -108,6 +108,11 @@ impl DbSlots {
         }
     }
 
+    /// The pool the waiter reads and writes through (maintenance slots use it too).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Turns waiting for their key's slot in the database (the queued gauge adds them).
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
