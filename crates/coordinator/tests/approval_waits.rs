@@ -546,25 +546,71 @@ async fn recovery_ownership_uses_owner_instance_not_admitted_by() {
 
 #[tokio::test]
 async fn an_approved_tool_never_runs_without_a_committed_approved_row() {
+    use kubeclaw_coordinator::turn::approval_wait::set_test_expiry_grace;
     let _s = SERIAL.lock().await;
+    set_test_expiry_grace(Some((
+        Duration::from_millis(600),
+        Duration::from_millis(100),
+    )));
     // B commits an approval A cannot read: A's pool is closed (a database that fails every read and write).
     let (w, b) = wired(HOUR, false, Duration::from_secs(2)).await;
+    let mut events = w.deps.turn_control.approvals().subscribe();
     let (r, id, sha) = start(&w, "c1").await;
     assert_eq!(b.decide(id, "approve", &sha).await.0, 200);
     let url = w._g.url().to_string();
     w.pool.close().await;
-    // The gate reads nothing and writes nothing at its deadline, so it never proceeds: fail closed, not "approved".
+    // The gate reads nothing and writes nothing at its deadline, and keeps trying for the grace; then the outcome is UNKNOWN: it never
+    // proceeds, never claims `expired` (the row says approved), and announces nothing.
     tokio::time::timeout(Duration::from_secs(20), r.handle)
         .await
-        .expect("the gate ended at its deadline")
+        .expect("the gate ended after its grace")
         .unwrap()
         .expect("run_turn");
+    set_test_expiry_grace(None);
     assert_eq!(sends(&w), 0, "no read of `approved`, no tool run");
+    assert_eq!(
+        w.llm.requests().len(),
+        1,
+        "an internal error ends the turn: the model was never shown an `expired` result"
+    );
+    let mut resolved = 0;
+    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+        resolved += usize::from(matches!(ev, ApprovalEvent::Resolved(_)));
+    }
+    assert_eq!(
+        resolved, 0,
+        "no Resolved(expired) is announced for a row that may say otherwise"
+    );
     let fresh = sqlx::PgPool::connect(&url).await.unwrap();
     assert_eq!(
         rows(&fresh).await,
         vec![("approved".to_string(), Some("api".to_string()))],
         "the row itself says approved"
+    );
+}
+
+#[tokio::test]
+async fn a_read_that_fails_twice_and_then_succeeds_within_the_grace_runs_the_tool() {
+    use kubeclaw_coordinator::turn::approval_wait::{
+        set_test_expiry_grace, set_test_read_failures,
+    };
+    let _s = SERIAL.lock().await;
+    set_test_expiry_grace(Some((Duration::from_secs(5), Duration::from_millis(50))));
+    // No bus, an hour's poll: A learns of B's approval only at its deadline, where its expiry write loses and the first two reads fail.
+    let (w, b) = wired(HOUR, false, Duration::from_secs(2)).await;
+    let (r, id, sha) = start(&w, "c1").await;
+    assert_eq!(b.decide(id, "approve", &sha).await.0, 200);
+    set_test_read_failures(2);
+    finish_within(&w, r, Duration::from_secs(20)).await;
+    set_test_expiry_grace(None);
+    assert_eq!(
+        sends(&w),
+        1,
+        "the third read found `approved` inside the grace: the tool ran"
+    );
+    assert_eq!(
+        rows(&w.pool).await,
+        vec![("approved".to_string(), Some("api".to_string()))]
     );
 }
 
@@ -630,12 +676,10 @@ async fn the_foreground_gate_still_registers_before_it_prompts_and_a_collision_f
         w.deps.turn_control.approvals().registered(id),
         "registered before the prompt reached the user"
     );
-    assert!(w.deps.turn_control.approvals().unpublished_id(id));
-    let sha = "0".repeat(64);
     assert_eq!(
-        decide(&w, id, "deny", &sha).await.0,
-        404,
-        "no row yet: nothing to decide"
+        rows(&w.pool).await,
+        vec![("pending".to_string(), None)],
+        "the row exists before the prompt is shown"
     );
     tokio::time::timeout(HANG, async {
         while w.deps.turn_control.approvals().get(id).is_none() {

@@ -218,7 +218,19 @@ async fn write_expiry(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, 
         rationale: view.rationale.as_deref(),
         agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
-    let committed = match approval_request::resolve_with_audit_by(pool, view.id, "expired", "timeout", &audit, None, fence).await {
+    // A database that fails at the deadline is retried for the grace (the gate reads the row for as long): the expiry must not be lost to a blip.
+    let (grace, backoff) = super::approval_wait::grace();
+    let began = tokio::time::Instant::now();
+    let written = loop {
+        match approval_request::resolve_with_audit_by(pool, view.id, "expired", "timeout", &audit, None, fence).await {
+            Err(e) if !kubeclaw_store::fence::is_fenced(&e) && began.elapsed() < grace => {
+                tracing::warn!(approval_id = %view.id, error = %e, "recording the approval expiry failed; retrying");
+                tokio::time::sleep(backoff).await;
+            }
+            r => break r,
+        }
+    };
+    let committed = match written {
         Ok(true) => true,
         Ok(false) => {
             // A decider (or a cancel) committed first: the row is closed and nothing was recorded here.

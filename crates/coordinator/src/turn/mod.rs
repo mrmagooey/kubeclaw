@@ -1313,8 +1313,23 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     };
     view.expires_at = expires_at;
 
-    // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
+    // Step 3 (before the prompt): the row task inserts the pending row and owns it from here. Dropping this future closes its channel,
+    // which resolves the row `cancelled` / `turn_cancelled`. The row exists before anyone can see the code, so a decision made the
+    // moment the prompt arrives finds it.
     let feature = deps.outbound.approvals_enabled(subject.turn_id);
+    let row = foreground_row(subject, &view, expires_at, required, &code, &owner);
+    let approval_row::RowTask { inserted, resolve } =
+        approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));
+    // A closed channel (the task died during the insert) is an insert failure too.
+    if !matches!(inserted.await, Ok(Ok(()))) {
+        registry.take(id);
+        // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
+        tracing::error!(turn_id = %subject.turn_id, tool = %name, reason = "record_failed", "tool approval could not be recorded");
+        return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
+    }
+
+
+    // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
     let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile), origin);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
@@ -1329,30 +1344,17 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     };
     if outcome != RouteOutcome::Delivered {
         registry.take(id);
-        return refuse(Refusal::PromptFailed).await; // no row was written
+        // The row exists already (a decision must find it the moment the user sees the prompt) and nobody saw the prompt: withdraw it
+        // with the owner's fenced cancel, which ends it `cancelled` / `coordinator_restart` and announces nothing here. If that write
+        // fails, dropping `resolve` closes the row `cancelled` / `turn_cancelled` through the row task.
+        if let Err(e) = kubeclaw_store::approval_request::cancel_pending_for_turn_fenced(&deps.pool, subject.turn_id, durable::fence_of(deps, subject.turn_id).as_ref()).await {
+            tracing::warn!(approval_id = %id, error = ?e, "withdrawing the row of an undelivered prompt failed; the row task closes it");
+        }
+        return refuse(Refusal::PromptFailed).await;
     }
 
     if let Some(t) = trace {
         t.shown.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
-    // resolves the row `cancelled` / `turn_cancelled`.
-    let row = foreground_row(subject, &view, expires_at, required, &code, &owner);
-    let approval_row::RowTask { inserted, resolve } =
-        approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));
-    // A closed channel (the task died during the insert) is an insert failure too.
-    if !matches!(inserted.await, Ok(Ok(()))) {
-        registry.take(id);
-        let mut failed = view.clone();
-        failed.state = approval::ApprovalState::Cancelled;
-        failed.resolution = Some(approval::Resolution::RecordFailed);
-        failed.decided_at = Some(chrono::Utc::now());
-        if feature {
-            deps.outbound.send_approval_resolved(subject.turn_id, resolved_frame(&failed)).await;
-        }
-        // The row never existed, so there is no approval audit row; this is an internal failure, not a refusal.
-        tracing::error!(turn_id = %subject.turn_id, tool = %name, reason = "record_failed", "tool approval could not be recorded");
-        return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
     }
 
     // Step 4: publish, then announce.
@@ -1368,7 +1370,10 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         // The run's deadline is what ended the wait: the run's own timeout is dropping this future right now, and the dropped gate
         // resolves the row `turn_cancelled` (P3), never `expired`. Never completes; the drop ends it.
         approval_wait::Waited::Deadline if run_bound.is_some_and(|d| tokio::time::Instant::now() >= d) => std::future::pending().await,
-        approval_wait::Waited::Deadline => approval_wait::expire(&deps.pool, id, via.clone(), resolve).await,
+        approval_wait::Waited::Deadline => match approval_wait::expire(&deps.pool, id, via.clone(), resolve).await {
+            Some(s) => s,
+            None => return unknown_outcome(subject, name, id, metric),
+        },
     };
 
     let refusal = conclude_prompt(deps, subject, metric, view, &settled, feature).await;
@@ -1379,6 +1384,15 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         }
         Some(r) => refuse_resolved(r),
     }
+}
+
+/// The deadline passed and the row stayed unreadable for the whole grace: what became of the approval is not known (a peer may have
+/// committed `approved`). The tool is not run, the failure is the "could not be recorded" text, the metric counts `cancelled`, and
+/// NOTHING is announced: a `Resolved(expired)` would contradict a row that may say otherwise.
+fn unknown_outcome(subject: &PromptSubject<'_>, name: &str, id: uuid::Uuid, metric: &RunApprovalMetric) -> GateOutcome {
+    metric.set("cancelled");
+    tracing::error!(approval_id = %id, turn_id = %subject.turn_id, tool = %name, "the approval row could not be read at its deadline; the tool call is not run");
+    GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT))
 }
 
 /// Steps 6 and 7 of `prompt_and_wait`: turns what the row says into the gate's outcome (the metric is counted here, once, whoever
@@ -7314,6 +7328,24 @@ mod tests {
         assert!(!note && matches!(&step, Step::Finished(Err(e)) if e.to_string() == "timed out"));
         let (step, note) = settle_timed_out(V::Ours, err());
         assert!(!note && matches!(&step, Step::Finished(Err(e)) if e.to_string().contains("still this process's")));
+    }
+
+    #[test]
+    fn an_unknown_outcome_is_the_could_not_be_recorded_internal_error_counted_as_cancelled() {
+        let subject = PromptSubject {
+            principal: kubeclaw_store::PrincipalId(uuid::Uuid::nil()),
+            turn_id: "t",
+            channel_instance: "c",
+            conversation_ref: "r",
+            native_identity: None,
+            agent_run: None,
+        };
+        let metric = RunApprovalMetric::new(None);
+        metric.set("expired");
+        let out = unknown_outcome(&subject, "mail__send", uuid::Uuid::nil(), &metric);
+        assert_eq!(*metric.outcome.lock().unwrap(), "cancelled");
+        let GateOutcome::Refused(code, _) = out else { panic!("expected a refusal") };
+        assert!(matches!(code, failure::FailureCode::InternalError));
     }
 
     #[test]

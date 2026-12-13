@@ -213,32 +213,87 @@ pub(crate) fn outcome_metric(state: ApprovalState) -> &'static str {
     }
 }
 
+/// How long past its deadline a gate keeps trying to learn what became of its approval, and the pause between tries: the database may
+/// be briefly unreachable at the very moment the deadline's write and read are due. Bounded, inside the gate's own (cancellable) path.
+const EXPIRY_GRACE: Duration = Duration::from_secs(8);
+const EXPIRY_BACKOFF: Duration = Duration::from_secs(1);
+
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_GRACE: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_READ_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Test hook: the grace and backoff (`None` restores the defaults).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_expiry_grace(g: Option<(Duration, Duration)>) {
+    *TEST_GRACE.lock().unwrap() = g;
+}
+
+/// Test hook: the next `n` reads of the gate's row after its deadline fail.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_read_failures(n: usize) {
+    TEST_READ_FAILURES.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `(grace, backoff)` of the deadline's write and read.
+pub(crate) fn grace() -> (Duration, Duration) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(g) = *TEST_GRACE.lock().unwrap() {
+        return g;
+    }
+    (EXPIRY_GRACE, EXPIRY_BACKOFF)
+}
+
+async fn read_after_deadline(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Settled>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if TEST_READ_FAILURES
+        .fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok()
+    {
+        anyhow::bail!("test hook: the read failed");
+    }
+    approval_request::state_of(pool, id).await
+}
+
 /// The deadline's write: sends the expiry to the row task and awaits its conditional write. A write that lost (a decider committed
-/// first), failed or never ran is settled by reading the row, so a decision that won is honoured; a row still `pending` after all of
-/// that reads as expired, which never runs the tool.
+/// first) or failed is settled by READING the row, retried with a backoff for the grace, so a decision that won is honoured. `None`
+/// when the row is still unknown after the grace (unreadable, or still `pending` after a failed write): the caller must not claim
+/// `expired`, since a peer may have committed `approved`.
 pub(crate) async fn expire(
     pool: &PgPool,
     id: Uuid,
     via: String,
     resolve: oneshot::Sender<RowExpiry>,
-) -> Settled {
+) -> Option<Settled> {
     let (done, done_rx) = oneshot::channel();
     let sent = resolve.send(RowExpiry { via, done }).is_ok();
-    let won = sent && done_rx.await.unwrap_or(false);
-    if !won {
-        match approval_request::state_of(pool, id).await {
-            Ok(Some(s)) if s.state != "pending" => return s,
-            Ok(_) => {}
+    let began = Instant::now();
+    if sent && done_rx.await.unwrap_or(false) {
+        return Some(Settled {
+            state: "expired".into(),
+            resolution: Some("timeout".into()),
+            decided_by_delegate: None,
+            decided_at: Some(chrono::Utc::now()),
+        });
+    }
+    let (grace, backoff) = grace();
+    loop {
+        match read_after_deadline(pool, id).await {
+            Ok(Some(s)) if s.state != "pending" => return Some(s),
+            Ok(None) => return Some(gone()),
+            Ok(Some(_)) => {}
             Err(e) => {
-                tracing::error!(approval_id = %id, error = %e, "reading an approval after its deadline failed; it reads as expired")
+                tracing::debug!(approval_id = %id, error = %e, "reading an approval after its deadline failed; retrying")
             }
         }
-    }
-    Settled {
-        state: "expired".into(),
-        resolution: Some("timeout".into()),
-        decided_by_delegate: None,
-        decided_at: Some(chrono::Utc::now()),
+        if began.elapsed() >= grace {
+            return None;
+        }
+        tokio::time::sleep(backoff).await;
     }
 }
 

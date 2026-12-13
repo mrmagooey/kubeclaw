@@ -1063,14 +1063,16 @@ async fn session_with_approvals_feature_gets_frame_not_text() {
 }
 
 #[tokio::test]
-async fn frame_delivery_failure_is_prompt_failed_with_no_row() {
+async fn frame_delivery_failure_is_prompt_failed_and_withdraws_its_row_without_announcing() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
     *w.sink.request_outcome.lock().unwrap() = RouteOutcome::Dropped;
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     finish(&w, r).await;
     assert_eq!(text_of(&w, 1, "c1"), NOT_DELIVERED);
-    assert_eq!(rows(&w.pool).await, Vec::<(String, Option<String>)>::new(), "no approval_request row");
+    // The row is written before the prompt (a decision must find it the moment the user sees the code); nobody saw this prompt, so the
+    // owner's fenced cancel closes it `cancelled` / `coordinator_restart`, with no audit row of its own.
+    assert_eq!(rows(&w.pool).await, vec![("cancelled".to_string(), Some("coordinator_restart".to_string()))]);
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["prompt_failed"]);
     assert!(w.sink.resolved.lock().unwrap().is_empty());
 }
@@ -1204,55 +1206,49 @@ async fn cancel_while_pending_marks_the_row_turn_cancelled() {
 }
 
 #[tokio::test]
-async fn row_insert_failure_refuses_with_internal_error_and_sends_resolved_record_failed() {
+async fn row_insert_failure_refuses_with_internal_error_and_never_shows_the_prompt() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
     sqlx::query("DROP TABLE approval_request CASCADE").execute(&w.pool).await.unwrap();
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
-    let req = request(&w, 1).await;
     finish(&w, r).await;
     assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
     assert_eq!(w.sink.last_failure_codes(), ["internal_error"]);
     assert_eq!(sends(&w), 0);
     assert!(approval_audit(&w.pool).await.is_empty(), "the row never existed, so there is no approval audit row");
-    let resolved = w.sink.resolved.lock().unwrap().clone();
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].approval_id, req.approval.as_ref().unwrap().id);
-    assert_eq!((resolved[0].state.as_str(), resolved[0].resolution.as_str()), ("cancelled", "record_failed"));
-    assert_eq!(resolved[0].conversation_ref, "c1");
-    assert!(w.deps.turn_control.approvals().get(approval_id(&req)).is_none());
+    // The row is inserted before the prompt, so a failed insert means the user never saw one: no frame, no resolved frame.
+    assert!(w.sink.requests.lock().unwrap().is_empty());
+    assert!(w.sink.resolved.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_decision_before_the_row_exists_is_refused_and_the_approval_stays_pending() {
-    use kubeclaw_coordinator::turn::approval_row::set_test_insert_delay;
+async fn a_decision_in_the_unpublished_window_resolves_the_approval() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
     let mut events = w.deps.turn_control.approvals().subscribe();
-    set_test_insert_delay(Some(Duration::from_millis(500)));
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let req = request(&w, 1).await;
-    set_test_insert_delay(None);
+    // The row is written before the frame is sent, so a decision made the instant the frame arrives (before the gate publishes the
+    // entry) finds it: straight to the store, with no wait for publication.
     let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
-    // The decision is one conditional write of the row, so with no row yet there is nothing to decide: nothing is written.
     let fields = kubeclaw_coordinator::turn::approval_decide::Fields::of(Decision::Deny, &Surface::Api, "");
-    let early = fields.live(approval_id(&req), Decider::Owner(w.alice.0), Check::Api { principal: w.alice.0 }, Some(&sha));
-    let early = kubeclaw_store::approval_request::decide_live(&w.pool, &early).await.expect("decide_live");
-    assert!(matches!(early, LiveOutcome::NotFound), "{early:?}");
-    assert!(approval_audit(&w.pool).await.is_empty());
-    // Once the row exists the same decision commits, and the stream saw Created before Resolved.
-    published(&w, approval_id(&req)).await;
-    let row = committed(decide_api(&w, &req, Decision::Deny).await);
-    assert_eq!(row.state, "denied");
+    let live = fields.live(approval_id(&req), Decider::Owner(w.alice.0), Check::Api { principal: w.alice.0 }, Some(&sha));
+    let out = kubeclaw_store::approval_request::decide_live(&w.pool, &live).await.expect("decide_live");
+    let LiveOutcome::Decided(row) = out else { panic!("the decision found no row: {out:?}") };
+    kubeclaw_coordinator::turn::approval_wait::decided_here(&w.deps.turn_control, &w.pool, &row);
     finish(&w, r).await;
-    let mut seen = Vec::new();
+    assert_eq!(rows(&w.pool).await, vec![("denied".to_string(), Some("api".to_string()))]);
+    assert_eq!(sends(&w), 0);
+    let mut resolved = 0;
+    let mut created = 0;
     while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
-        seen.push(match ev {
-            ApprovalEvent::Created(_) => "created",
-            ApprovalEvent::Resolved(_) => "resolved",
-        });
+        match ev {
+            ApprovalEvent::Created(_) => created += 1,
+            ApprovalEvent::Resolved(_) => resolved += 1,
+        }
     }
-    assert_eq!(seen, ["created", "resolved"]);
+    assert_eq!(resolved, 1, "announced once");
+    assert!(created <= 1, "Created at most once (not at all when the decision beat the publication)");
 }
 
 #[tokio::test]
