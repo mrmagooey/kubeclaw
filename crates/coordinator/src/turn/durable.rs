@@ -315,18 +315,37 @@ pub async fn record_followup_row(deps: &super::TurnDeps, lock: FollowupLock, row
     }
 }
 
-/// Best-effort: `queued -> running` for the queued inbound path (T4).
+/// How long [`mark_running`] retries a `queued -> running` that the slot index refused (the previous holder's end write is in flight).
+const MARK_RUNNING_RETRY: Duration = Duration::from_secs(2);
+const MARK_RUNNING_STEP: Duration = Duration::from_millis(50);
+
+/// Best-effort: `queued -> running` for the queued inbound path (T4). A write the slot index refuses (a row of the key still `running`:
+/// the previous turn's panic-path end is in flight, or a dead owner's row is not yet recovered) is retried for a bounded time; if the
+/// slot is still held the turn runs without a `running` record, as an admission that hit the same conflict does (`KeyOnly`).
 pub async fn mark_running(deps: &super::TurnDeps, turn_id: &str) {
     let Some(f) = fence_of(deps, turn_id) else {
         return;
     };
-    match store::mark_running(&deps.pool, &f, LEASE).await {
-        Ok(_) => {}
-        Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
-            tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running")
-        }
-        Err(FenceError::Db(e)) => {
-            tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed")
+    let deadline = tokio::time::Instant::now() + MARK_RUNNING_RETRY;
+    loop {
+        match store::mark_running(&deps.pool, &f, LEASE).await {
+            Ok(_) => return,
+            Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
+                tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running");
+                return;
+            }
+            Err(FenceError::Db(e)) if store::is_slot_violation(&e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(error = %e, turn_id = %turn_id, "{}: the key's slot is still held in the database; running with the row still queued", store::SLOT_CONFLICT);
+                    return;
+                }
+                tracing::debug!(turn_id = %turn_id, "{}: the key's slot is still held in the database; retrying", store::SLOT_CONFLICT);
+                tokio::time::sleep(MARK_RUNNING_STEP).await;
+            }
+            Err(FenceError::Db(e)) => {
+                tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
+                return;
+            }
         }
     }
 }

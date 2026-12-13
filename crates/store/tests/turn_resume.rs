@@ -407,7 +407,7 @@ async fn claim_dead(
         me,
         dead_owners: &[dead],
         hold_resumable: false,
-        claimable_queued: false,
+        claimable_queued: None,
     };
     claim_recoverable_excluding(conn, &scope, limit, &[]).await
 }
@@ -743,7 +743,7 @@ async fn the_claims_can_leave_out_rows_and_release_for_reclaim_parks_a_row_for_c
         me: ME,
         dead_owners: &[OTHER],
         hold_resumable: false,
-        claimable_queued: false,
+        claimable_queued: None,
     };
     let got = claim_recoverable_excluding(&mut tx, &scope, 10, &[a.id])
         .await

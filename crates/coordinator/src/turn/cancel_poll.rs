@@ -35,11 +35,14 @@ pub async fn pass(pool: &PgPool, instance: Uuid, turns: &TurnControl) -> anyhow:
             if row.state == TurnState::Queued && turns.db_slots().is_some() {
                 continue;
             }
-            // A null requester cancels as the turn's own principal.
-            // The turn's own principal (an owner's `/stop` on another replica) is audited as the owner, anyone else as an admin.
-            let principal = PrincipalId(row.principal_id);
-            let by = Some(row.cancel_requested_by.unwrap_or(row.principal_id));
-            match turns.cancel_turn(&row.id.to_string(), canceller_of(by, principal, "")) {
+            // The turn's own principal (an owner's `/stop` on another replica) is audited as the owner, anyone else as an admin, and a
+            // flag with no requester (a conversation delete or an erase) as its channel instance.
+            let by = canceller_of(
+                row.cancel_requested_by,
+                PrincipalId(row.principal_id),
+                &row.channel_instance_id,
+            );
+            match turns.cancel_turn(&row.id.to_string(), by) {
                 TurnCancel::Running | TurnCancel::Queued => cancelled += 1,
                 // Already cancelling, or not live here (queued and not in memory, or already ending): nothing to do.
                 TurnCancel::AlreadyCancelling | TurnCancel::NotFound => {}
@@ -121,7 +124,7 @@ async fn rest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::control::{Admission, Entered, Owner, SlotGuard, SlotKey};
+    use crate::turn::control::{Admission, Canceller, Entered, Owner, SlotGuard, SlotKey};
     use kubeclaw_store::turn::{
         admit_inbound_turn, end_if_owned, request_cancel, EndReason, NewTurn, TurnKind,
     };
@@ -313,7 +316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_null_requester_cancels_as_the_turn_principal() {
+    async fn a_null_requester_cancels_as_its_channel_instance_not_as_the_owner() {
         let w = world().await;
         let (id, _g) = running(&w, "k1", OWN, true).await;
         sqlx::query("UPDATE turn SET cancel_requested_at = now() WHERE id = $1")
@@ -323,5 +326,27 @@ mod tests {
             .unwrap();
         assert_eq!(pass(&w.pool, OWN, &w.turns).await.unwrap(), 1);
         assert!(cancelled(&w, id));
+        match w.turns.begin_end(&id.to_string()) {
+            crate::turn::control::EndDecision::Cancelled(by) => {
+                assert_eq!(by, Canceller::Channel("c1".to_string()))
+            }
+            other => panic!("expected a cancelled end, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owners_own_flag_is_audited_as_the_owner_and_another_requesters_as_an_admin() {
+        let w = world().await;
+        let (own, _g1) = running(&w, "k1", OWN, true).await;
+        let (other, _g2) = running(&w, "k2", OWN, true).await;
+        request_cancel(&w.pool, own, w.user).await.unwrap();
+        request_cancel(&w.pool, other, w.admin).await.unwrap();
+        assert_eq!(pass(&w.pool, OWN, &w.turns).await.unwrap(), 2);
+        let decided = |id: Uuid| match w.turns.begin_end(&id.to_string()) {
+            crate::turn::control::EndDecision::Cancelled(by) => by,
+            other => panic!("expected a cancelled end, got {other:?}"),
+        };
+        assert_eq!(decided(own), Canceller::Principal(PrincipalId(w.user)));
+        assert_eq!(decided(other), Canceller::Admin(PrincipalId(w.admin)));
     }
 }

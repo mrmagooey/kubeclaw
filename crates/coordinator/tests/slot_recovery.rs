@@ -12,7 +12,9 @@ use std::time::Duration;
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::delete::delete_conversation;
 use kubeclaw_coordinator::channel::history::INSTANCE_HEADER;
-use kubeclaw_coordinator::turn::durable::{inbound_row, InboundTurnPayload};
+use kubeclaw_coordinator::turn::control::{Admission, Owner, SlotKey};
+use kubeclaw_coordinator::turn::db_slots::DbWait;
+use kubeclaw_coordinator::turn::durable::{inbound_row, mark_running, InboundTurnPayload};
 use kubeclaw_coordinator::turn::recovery::{recover_pass, Recovery, RecoveryCounts};
 use kubeclaw_proto::channel::DeleteConversationRequest;
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
@@ -653,4 +655,145 @@ async fn a_flagged_queued_row_of_a_dead_admitter_blocks_a_delete_until_recovery_
         Some(EndReason::Cancelled)
     );
     delete(&b, &w, Duration::from_secs(10)).await.unwrap();
+}
+
+async fn age(w: &World, id: Uuid, secs: i64) {
+    sqlx::query("UPDATE turn SET created_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(id)
+        .bind(secs as f64)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// A queued row of this replica's own, held back by `peer`'s running row, with a database waiter for it.
+async fn own_queued_with_waiter(
+    w: &World,
+    b: &Node,
+    peer: Uuid,
+) -> (Uuid, Uuid, tokio::task::JoinHandle<()>) {
+    let (first, _) = admit(w, ROOM, peer, Some(peer), "first").await;
+    let (queued, out) = admit(w, ROOM, b.id, Some(b.id), "queued").await;
+    assert!(matches!(out, Admit::Queued { .. }));
+    age(w, queued, 120).await;
+    let slots = b.deps.turn_control.db_slots().expect("active").clone();
+    let wait = DbWait::row(
+        slots.clone(),
+        b.deps.turn_control.clone(),
+        SlotKey::new(&w.instance, ROOM),
+        Fence::fresh(queued, b.id),
+        Admission {
+            turn_id: queued.to_string(),
+            owner: Owner::new(kubeclaw_store::PrincipalId(w.alice), ""),
+            idempotency_key: None,
+        },
+    );
+    let task = tokio::spawn(async move {
+        let _ = wait.wait().await;
+    });
+    until("the wait is registered", || async {
+        slots.is_waiting(queued)
+    })
+    .await;
+    (first, queued, task)
+}
+
+#[tokio::test]
+async fn a_queued_row_whose_waiter_is_gone_is_ended_by_the_orphan_sweep_and_the_key_runs_again() {
+    let w = World::new().await;
+    let b = w.node(true).await;
+    let peer = Uuid::new_v4();
+    w.register_alive(b.id).await;
+    w.register_alive(peer).await;
+    let (first, queued, task) = own_queued_with_waiter(&w, &b, peer).await;
+    let rec = recovery(&b);
+    // A live waiter keeps its row: any number of passes leave it queued.
+    for _ in 0..3 {
+        recover_pass(&rec).await.unwrap();
+    }
+    assert_eq!(row(&w, queued).await.state, TurnState::Queued);
+    // The waiter's task is lost. The first pass that misses it only remembers the row; the second ends it.
+    task.abort();
+    let _ = task.await;
+    assert!(!b.deps.turn_control.db_slots().unwrap().is_waiting(queued));
+    recover_pass(&rec).await.unwrap();
+    assert_eq!(row(&w, queued).await.state, TurnState::Queued);
+    recover_pass(&rec).await.unwrap();
+    let r = row(&w, queued).await;
+    assert_eq!(
+        (r.state, r.end_reason),
+        (TurnState::Ended, Some(EndReason::Interrupted))
+    );
+    assert_eq!(
+        w.seen_count().await,
+        1,
+        "the dedupe key of the ended row is released"
+    );
+    // The key is free of it: once the peer's turn ends, a new message runs.
+    end_sql(&w, first, 0.0).await;
+    let (_, out) = admit(&w, ROOM, b.id, Some(b.id), "next").await;
+    assert!(matches!(out, Admit::Running), "{out:?}");
+}
+
+async fn queued_of_a_live_peer(
+    w: &World,
+    admitted_by: Option<Uuid>,
+    age_secs: i64,
+) -> (Uuid, Uuid) {
+    let live = Uuid::new_v4();
+    w.register_alive(live).await;
+    let (_first, _) = admit(w, ROOM, live, Some(live), "first").await;
+    let (queued, out) = admit(w, ROOM, live, admitted_by, "queued").await;
+    assert!(matches!(out, Admit::Queued { .. }));
+    age(w, queued, age_secs).await;
+    (queued, live)
+}
+
+#[tokio::test]
+async fn an_unowned_queued_row_older_than_the_recovery_age_is_not_claimed() {
+    let w = World::new().await;
+    let b = w.node(true).await;
+    w.register_alive(b.id).await;
+    let (queued, live) = queued_of_a_live_peer(&w, None, 1000).await;
+    let counts = recover_pass(&recovery(&b)).await.unwrap();
+    assert_eq!(counts, RecoveryCounts::default());
+    let r = row(&w, queued).await;
+    assert_eq!(
+        (r.state, r.owner_instance, r.execution),
+        (TurnState::Queued, live, 0),
+        "left to its live owner, not expired by a claimant"
+    );
+}
+
+#[tokio::test]
+async fn with_a_zero_recovery_age_no_queued_row_is_claimed() {
+    let w = World::new().await;
+    let b = w.node(true).await;
+    w.register_alive(b.id).await;
+    let (queued, live) = queued_of_a_live_peer(&w, None, 1).await;
+    let rec = Recovery::new(b.deps.clone(), b.sink.clone(), Duration::ZERO);
+    assert_eq!(recover_pass(&rec).await.unwrap(), RecoveryCounts::default());
+    let r = row(&w, queued).await;
+    assert_eq!((r.state, r.owner_instance), (TurnState::Queued, live));
+}
+
+#[tokio::test]
+async fn a_queued_to_running_write_that_the_slot_index_refuses_is_retried_then_degrades_to_queued()
+{
+    let w = World::new().await;
+    let b = w.node(true).await;
+    w.register_alive(b.id).await;
+    let peer = Uuid::new_v4();
+    w.register_alive(peer).await;
+    let (first, _) = admit(&w, ROOM, peer, Some(peer), "first").await;
+    let (queued, _) = admit(&w, ROOM, b.id, Some(b.id), "queued").await;
+    // The peer holds the slot throughout: the write is retried (bounded) and the row stays queued (no panic, no hang).
+    mark_running(&b.deps, &queued.to_string()).await;
+    assert_eq!(row(&w, queued).await.state, TurnState::Queued);
+    // The holder ends while the write is retrying: the retry then succeeds.
+    let queued_id = queued.to_string();
+    let (_, ()) = tokio::join!(mark_running(&b.deps, &queued_id), async {
+        end_sql(&w, first, 0.0).await
+    });
+    assert_eq!(row(&w, queued).await.state, TurnState::Running);
 }

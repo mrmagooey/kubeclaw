@@ -453,7 +453,7 @@ pub enum InsertRunning {
 pub(crate) const SLOT_INDEX: &str = "turn_one_running_per_conversation_idx";
 
 /// True when `e` is a unique violation of [`SLOT_INDEX`].
-pub(crate) fn is_slot_violation(e: &sqlx::Error) -> bool {
+pub fn is_slot_violation(e: &sqlx::Error) -> bool {
     e.as_database_error()
         .is_some_and(|d| d.code().as_deref() == Some("23505") && d.constraint() == Some(SLOT_INDEX))
 }
@@ -637,7 +637,7 @@ pub async fn claim_lapsed_excluding(
         me: self_owner,
         dead_owners: &[],
         hold_resumable: false,
-        claimable_queued: false,
+        claimable_queued: None,
     };
     claim_recoverable_excluding(conn, &scope, limit, exclude).await
 }
@@ -694,7 +694,9 @@ pub struct ClaimScope<'a> {
     pub hold_resumable: bool,
     /// Also take `queued` rows of live replicas that are claimable: `admitted_by IS NULL`, or the head of its key when the slot has
     /// been free for [`STALE_HEAD`] without a promotion and nobody has claimed the row yet (`execution = 0`; never own rows).
-    pub claimable_queued: bool,
+    /// `Some(max_age)` also takes such rows, but only those created within `max_age` (the recovery age bound: an older queued row is
+    /// never run, so claiming it would only end it expired; a zero `max_age` claims none).
+    pub claimable_queued: Option<Duration>,
 }
 
 /// How long a queued head may wait for its promotion after the slot became free before another replica may claim it.
@@ -725,7 +727,7 @@ pub async fn claim_recoverable_excluding(
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 AND id <> ALL($3) \
-         AND (lease_until < now() OR owner_instance = ANY($4) OR ($7 AND state = 'queued' AND ({CLAIMABLE_QUEUED}))) \
+         AND (lease_until < now() OR owner_instance = ANY($4) OR ($7 AND state = 'queued' AND created_at > now() - make_interval(secs => $9) AND ({CLAIMABLE_QUEUED}))) \
          AND NOT ($5 AND state = 'running' AND lease_until >= now() - make_interval(secs => $6)) \
          ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
     ))
@@ -735,8 +737,9 @@ pub async fn claim_recoverable_excluding(
     .bind(scope.dead_owners)
     .bind(scope.hold_resumable)
     .bind(secs(HOLD_ESCAPE_LAPSED))
-    .bind(scope.claimable_queued)
+    .bind(scope.claimable_queued.is_some())
     .bind(secs(STALE_HEAD))
+    .bind(secs(scope.claimable_queued.unwrap_or_default()))
     .fetch_all(conn)
     .await?;
     rows.iter().map(TurnRow::from_row).collect()
@@ -850,6 +853,29 @@ pub async fn list_running_owned_older_than(
     rows.iter().map(TurnRow::from_row).collect()
 }
 
+/// The `queued` rows `owner` holds that were created more than `older_than` ago, oldest first (the orphan sweep's candidates for rows
+/// whose waiter is gone: the caller drops the ones a live waiter still holds). `exclude` is filtered in SQL, before the `limit`.
+pub async fn list_queued_owned_older_than(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    older_than: Duration,
+    exclude: &[Uuid],
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state = 'queued' AND owner_instance = $1 \
+         AND created_at < now() - make_interval(secs => $2) AND id <> ALL($3) \
+         ORDER BY created_at, id LIMIT $4"
+    ))
+    .bind(owner)
+    .bind(secs(older_than))
+    .bind(exclude)
+    .bind(limit)
+    .fetch_all(exec)
+    .await?;
+    rows.iter().map(TurnRow::from_row).collect()
+}
+
 /// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent; `Err(Fenced)` when
 /// another owner or execution holds the row.
 pub async fn set_end_routed(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, FenceError> {
@@ -896,6 +922,12 @@ pub async fn count_unfinished(exec: impl PgExecutor<'_>) -> Result<i64, sqlx::Er
         .await
 }
 
+/// The statement of [`delete_for_conversation`] (public so the plan test can EXPLAIN it).
+#[doc(hidden)]
+pub const DELETE_FOR_CONVERSATION_SQL: &str = "DELETE FROM turn WHERE (conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)) \
+           AND NOT (state = 'queued' AND EXISTS (SELECT 1 FROM turn m WHERE m.channel_instance_id = $1 AND m.conversation_ref = $2 \
+                                                 AND m.kind = 'maintenance' AND m.state = 'running'))";
+
 /// T12: deletes every turn row of a conversation, inside the conversation erase's transaction. Matches by id and by
 /// `(instance, ref)` (a row whose `conversation_id` was never set). Returns the number deleted.
 ///
@@ -909,17 +941,13 @@ pub async fn delete_for_conversation(
     conversation_ref: &str,
     conversation_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "DELETE FROM turn WHERE (conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)) \
-           AND NOT (state = 'queued' AND EXISTS (SELECT 1 FROM turn m WHERE m.channel_instance_id = $1 AND m.conversation_ref = $2 \
-                                                 AND m.kind = 'maintenance' AND m.state = 'running'))",
-    )
-    .bind(channel_instance_id)
-    .bind(conversation_ref)
-    .bind(conversation_id)
-    .execute(conn)
-    .await?
-    .rows_affected())
+    Ok(sqlx::query(DELETE_FOR_CONVERSATION_SQL)
+        .bind(channel_instance_id)
+        .bind(conversation_ref)
+        .bind(conversation_id)
+        .execute(conn)
+        .await?
+        .rows_affected())
 }
 
 /// The outcome of [`request_cancel`].
@@ -985,6 +1013,7 @@ pub struct CancelFlag {
     pub id: Uuid,
     pub state: TurnState,
     pub principal_id: Uuid,
+    pub channel_instance_id: String,
     pub cancel_requested_by: Option<Uuid>,
     pub cancel_requested_at: DateTime<Utc>,
 }
@@ -999,7 +1028,7 @@ pub async fn list_cancel_requested(
 ) -> Result<Vec<CancelFlag>, sqlx::Error> {
     let (after_at, after_id) = after.unzip();
     let rows = sqlx::query(
-        "SELECT id, state, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
+        "SELECT id, state, principal_id, channel_instance_id, cancel_requested_by, cancel_requested_at FROM turn \
          WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
            AND ($2::timestamptz IS NULL OR (cancel_requested_at, id) > ($2, $3)) \
          ORDER BY cancel_requested_at, id LIMIT $4",
@@ -1017,6 +1046,7 @@ pub async fn list_cancel_requested(
                 id: r.try_get("id")?,
                 state: decode("state", TurnState::parse(&state))?,
                 principal_id: r.try_get("principal_id")?,
+                channel_instance_id: r.try_get("channel_instance_id")?,
                 cancel_requested_by: r.try_get("cancel_requested_by")?,
                 cancel_requested_at: r.try_get("cancel_requested_at")?,
             })

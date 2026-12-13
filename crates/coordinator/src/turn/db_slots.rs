@@ -4,6 +4,7 @@
 //! pass of reads and writes against the row followed by a sleep that a `kc_queue` signal of its key, a `kc_cancel` signal of its turn
 //! or its own poll ends, so a lost notify or a dead dispatcher costs latency only.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use super::control::{Admission, Canceller, Denied, Entered, Grant, SlotKey, Turn
 use super::durable::{turn_uuid, LEASE};
 use crate::signal_bus::{CancelTopic, QueueTopic, SignalBus, Subscription};
 use crate::signal_keyed::KeyedWaiters;
+use crate::supervise::{FailureEpisode, Transition};
 
 type Subs = (Subscription<QueueTopic>, Subscription<CancelTopic>);
 
@@ -30,6 +32,8 @@ pub struct DbSlots {
     queue: Arc<KeyedWaiters<String>>,
     cancel: Arc<KeyedWaiters<Uuid>>,
     waiting: AtomicUsize,
+    /// The turn ids a [`wait`](Self::wait) is running for (see [`Self::is_waiting`]).
+    waiting_ids: Mutex<HashSet<Uuid>>,
     passes: AtomicUsize,
     /// Taken by [`start`](Self::start).
     subs: Mutex<Option<Subs>>,
@@ -52,6 +56,25 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// Lists a turn id in [`DbSlots::waiting_ids`] for as long as it lives, whatever way its wait ends (return, cancel, abort).
+struct WaitingId<'a>(&'a Mutex<HashSet<Uuid>>, Uuid);
+
+impl<'a> WaitingId<'a> {
+    fn new(ids: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Self {
+        ids.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
+        WaitingId(ids, id)
+    }
+}
+
+impl Drop for WaitingId<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
 impl DbSlots {
     /// A waiter set subscribed to `bus` (so no signal after this call is missed) whose dispatchers are not running yet: the process
     /// shutdown handle exists only once it serves ([`start`](Self::start)). Until then every waiter runs on its poll.
@@ -62,6 +85,7 @@ impl DbSlots {
             queue: KeyedWaiters::new(),
             cancel: KeyedWaiters::new(),
             waiting: AtomicUsize::new(0),
+            waiting_ids: Mutex::new(HashSet::new()),
             passes: AtomicUsize::new(0),
             subs: Mutex::new(Some((bus.subscribe(), bus.subscribe()))),
             dispatchers: Mutex::new(Vec::new()),
@@ -118,6 +142,25 @@ impl DbSlots {
         self.waiting.load(Ordering::SeqCst)
     }
 
+    /// The turn ids a wait is running for right now: a `queued` row of this process that is NOT in this list has no waiter (its task
+    /// was aborted or lost), so nothing will ever promote or end it (the orphan sweep ends it).
+    pub fn waiting_ids(&self) -> Vec<Uuid> {
+        self.waiting_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Whether a wait is running for `id` right now.
+    pub fn is_waiting(&self, id: Uuid) -> bool {
+        self.waiting_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id)
+    }
+
     /// Read-and-promote passes finished so far (tests: "the first pass ran" without a sleep).
     #[doc(hidden)]
     pub fn passes(&self) -> usize {
@@ -141,15 +184,17 @@ impl DbSlots {
         adm: Admission,
     ) -> Grant {
         let _counted = Waiting::new(&self.waiting);
+        let _listed = WaitingId::new(&self.waiting_ids, f.turn);
         let mut queue = self
             .queue
             .register(key_hash(&key.channel_instance, &key.conversation_ref));
         let mut cancel = self.cancel.register(f.turn);
+        let mut episode = FailureEpisode::default();
         loop {
             if control.is_shut_down() {
                 return Err(Denied::Shutdown);
             }
-            let done = self.pass(control, &key, &f, &adm).await;
+            let done = self.pass(control, &key, &f, &adm, &mut episode).await;
             self.passes.fetch_add(1, Ordering::SeqCst);
             if let Some(done) = done {
                 return done;
@@ -165,12 +210,17 @@ impl DbSlots {
         key: &SlotKey,
         f: &Fence,
         adm: &Admission,
+        episode: &mut FailureEpisode,
     ) -> Option<Grant> {
         // Once the shutdown flag is seen no row is promoted: it stays queued for the next process's recovery.
         if control.is_shut_down() {
             return Some(Err(Denied::Shutdown));
         }
-        match promote(&self.pool, f, LEASE).await {
+        let promoted = promote(&self.pool, f, LEASE).await;
+        if promoted.is_ok() && episode.observe(false) == Transition::Recovered {
+            tracing::info!(turn_id = %f.turn, "promoting a queued turn works again");
+        }
+        match promoted {
             Ok(Promote::Promoted) => Some(self.take_slot(control, key, adm).await),
             Ok(Promote::NotYet) => None,
             Ok(Promote::Cancelled { by }) => {
@@ -178,8 +228,13 @@ impl DbSlots {
                 self.end_cancelled(f, canceller).await
             }
             Ok(Promote::Ended | Promote::Fenced) => Some(Err(Denied::Fenced)),
+            // One warn per failure episode of this wait (a database outage would otherwise log once per poll per waiter).
             Err(e) => {
-                tracing::warn!(error = %e, turn_id = %f.turn, "promoting a queued turn failed; the next pass retries");
+                if episode.observe(true) == Transition::Failed {
+                    tracing::warn!(error = %e, turn_id = %f.turn, "promoting a queued turn failed; the next pass retries");
+                } else {
+                    tracing::debug!(error = %e, turn_id = %f.turn, "promoting a queued turn failed again; the next pass retries");
+                }
                 None
             }
         }

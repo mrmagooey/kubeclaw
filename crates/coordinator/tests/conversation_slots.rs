@@ -250,11 +250,11 @@ async fn a_forced_unique_violation_demotes_to_queued_and_never_runs_without_a_ro
 }
 
 #[tokio::test]
-async fn a_failed_admission_transaction_fails_closed_records_no_key_and_starts_nothing() {
+async fn a_timed_out_admission_lock_answers_busy_records_no_key_and_starts_nothing() {
     let _s = SERIAL.lock().await;
     let w = World::new().await;
     let a = w.node(true).await;
-    // The admission lock is held past the 2 s lock timeout.
+    // The admission lock is held past the 2 s lock timeout: the key is busy (not "identity unavailable"), and nothing is recorded.
     let mut held = w.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(admission_key(&w.instance, ROOM))
@@ -265,7 +265,7 @@ async fn a_failed_admission_transaction_fails_closed_records_no_key_and_starts_n
     let end = a.end_of(&turn).await;
     assert_eq!(
         error_code(&end).as_deref(),
-        Some(kubeclaw_coordinator::channel::IDENTITY_UNAVAILABLE_CODE)
+        Some(kubeclaw_coordinator::channel::CONVERSATION_BUSY_CODE)
     );
     assert_eq!(w.seen_count().await, 0, "no dedupe key recorded");
     assert!(w.rows(ROOM).await.is_empty(), "no row");

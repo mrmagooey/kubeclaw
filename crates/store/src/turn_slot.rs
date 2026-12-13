@@ -136,20 +136,30 @@ pub async fn try_lock_admission(
     Ok(got)
 }
 
+/// The statement of [`occupied`] (public so the plan test can EXPLAIN it).
+#[doc(hidden)]
+pub const OCCUPIED_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 \
+                                AND state IN ('running', 'queued'))";
+
+/// The statement of the admission count (public so the plan test can EXPLAIN it).
+#[doc(hidden)]
+pub const HOLDING_SQL: &str = "SELECT count(*) FILTER (WHERE state = 'running') AS running, \
+                count(*) FILTER (WHERE state = 'queued') AS queued, \
+                count(*) FILTER (WHERE state = 'queued' AND principal_id = $3 AND owner_subject IS NOT DISTINCT FROM $4) AS owner_queued \
+         FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 AND state IN ('running', 'queued')";
+
 /// True when any `running` or `queued` row holds the key (today's "busy").
 pub async fn occupied(
     exec: impl PgExecutor<'_>,
     instance: &str,
     conversation_ref: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 \
-                        AND state IN ('running', 'queued'))",
-    )
-    .bind(instance)
-    .bind(conversation_ref)
-    .fetch_one(exec)
-    .await
+    sqlx::query_scalar(OCCUPIED_SQL)
+        .bind(instance)
+        .bind(conversation_ref)
+        .fetch_one(exec)
+        .await
 }
 
 /// What the key holds, for one admission.
@@ -160,18 +170,13 @@ struct Holding {
 }
 
 async fn holding(conn: &mut PgConnection, row: &NewTurn) -> Result<Holding, sqlx::Error> {
-    let r = sqlx::query(
-        "SELECT count(*) FILTER (WHERE state = 'running') AS running, \
-                count(*) FILTER (WHERE state = 'queued') AS queued, \
-                count(*) FILTER (WHERE state = 'queued' AND principal_id = $3 AND owner_subject IS NOT DISTINCT FROM $4) AS owner_queued \
-         FROM turn WHERE channel_instance_id = $1 AND conversation_ref = $2 AND state IN ('running', 'queued')",
-    )
-    .bind(&row.channel_instance_id)
-    .bind(&row.conversation_ref)
-    .bind(row.principal_id)
-    .bind(&row.owner_subject)
-    .fetch_one(conn)
-    .await?;
+    let r = sqlx::query(HOLDING_SQL)
+        .bind(&row.channel_instance_id)
+        .bind(&row.conversation_ref)
+        .bind(row.principal_id)
+        .bind(&row.owner_subject)
+        .fetch_one(conn)
+        .await?;
     Ok(Holding {
         running: r.try_get("running")?,
         queued: r.try_get("queued")?,

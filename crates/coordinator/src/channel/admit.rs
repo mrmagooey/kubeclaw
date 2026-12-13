@@ -190,12 +190,24 @@ async fn enter_active(
         }
         Ok(Admit::QueueFull) => ActiveEntry::Busy(BusyReason::QueueFull),
         Ok(Admit::OwnerCap) => ActiveEntry::Busy(BusyReason::OwnerCap),
+        // The admission lock was not free within its 2 s wait (`lock_timeout`): the key is busy, not the identity unavailable.
+        Err(err) if is_lock_timeout(&err) => {
+            tracing::info!(instance_id = %e.instance_id, "inbound admission lock wait timed out");
+            ActiveEntry::Busy(BusyReason::Busy)
+        }
         Err(err) => {
             // Fail closed: an inbound whose admission cannot be proven new and recorded must not start a turn.
             tracing::error!(error = %err, instance_id = %e.instance_id, "inbound admission failed");
             ActiveEntry::Failed
         }
     }
+}
+
+/// SQLSTATE 55P03: the `lock_timeout` of the admission lock wait fired.
+fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "55P03")
 }
 
 /// The row is `running`: take the in-memory slot as granted. A local turn that has ended its row but not yet released its slot

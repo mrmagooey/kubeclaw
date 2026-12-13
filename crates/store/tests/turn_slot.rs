@@ -440,7 +440,7 @@ async fn an_inbound_written_while_draining_is_claimable_at_once() {
         me: ME,
         dead_owners: &[],
         hold_resumable: false,
-        claimable_queued: true,
+        claimable_queued: Some(Duration::from_secs(900)),
     };
     assert_eq!(claimed(&w, &scope).await, vec![drained.id]);
 }
@@ -507,11 +507,11 @@ async fn claim_takes_unowned_queued_rows_dead_admitters_and_stale_heads_only_whe
         me: ME,
         dead_owners: &[dead],
         hold_resumable: false,
-        claimable_queued: false,
+        claimable_queued: None,
     };
     assert_eq!(claimed(&w, &off).await, vec![dead_row]);
     let on = ClaimScope {
-        claimable_queued: true,
+        claimable_queued: Some(Duration::from_secs(900)),
         ..off
     };
     let got = claimed(&w, &on).await;
@@ -536,7 +536,7 @@ async fn a_stale_head_one_replica_claimed_is_not_claimable_again_by_another() {
         me,
         dead_owners: &[],
         hold_resumable: false,
-        claimable_queued: true,
+        claimable_queued: Some(Duration::from_secs(900)),
     };
     // The first replica claims the stale head and commits.
     let mut tx = w.pool.begin().await.unwrap();
