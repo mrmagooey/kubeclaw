@@ -347,14 +347,25 @@ pub async fn pending_page(
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
 ) -> anyhow::Result<Vec<ApprovalRow>> {
+    let owners = principal.map(|p| vec![p]);
+    pending_page_in(pool, owners.as_deref(), after, limit).await
+}
+
+/// [`pending_page`] for a SET of owners (`None` is every owner; an empty set is none): the delegated list's read.
+pub async fn pending_page_in(
+    pool: &PgPool,
+    principals: Option<&[Uuid]>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} {FROM_JOINS} \
-         WHERE a.state = 'pending' AND a.expires_at > now() AND ($1::uuid IS NULL OR a.principal = $1) \
+         WHERE a.state = 'pending' AND a.expires_at > now() AND ($1::uuid[] IS NULL OR a.principal = ANY($1)) \
            AND ($2::timestamptz IS NULL OR (a.created_at, a.id) < ($2, $3)) \
          ORDER BY a.created_at DESC, a.id DESC LIMIT $4"
     ))
-    .bind(principal)
+    .bind(principals)
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)

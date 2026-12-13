@@ -22,7 +22,7 @@ pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.ch
 pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
 
 pub use crate::approval_live::{
-    decide_live, find_pending_by_code, get_many, owner_of_approval, pending_page, state_of, Check,
+    decide_live, find_pending_by_code, get_many, owner_of_approval, pending_page, pending_page_in, state_of, Check,
     LiveDecision, LiveOutcome, Settled,
 };
 

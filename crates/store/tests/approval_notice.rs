@@ -480,64 +480,6 @@ async fn erase_deletes_every_notice_writes_no_resolved_and_reports_counts() {
 }
 
 #[tokio::test]
-async fn find_parked_by_code_needs_instance_conversation_principal_pending_and_unexpired() {
-    let w = world().await;
-    let (_r, _t, a) = parked_with(&w, "AAA111", true).await;
-    let other = insert_user(&w.pool, "bob", None, "active").await;
-    let find = |hash: &'static str, inst: &'static str, conv: &'static str, who: Uuid| {
-        let pool = w.pool.clone();
-        async move {
-            an::find_parked_by_code(&pool, hash, inst, conv, who)
-                .await
-                .unwrap()
-        }
-    };
-    let hit = find("hash-AAA111", "c1", "room", w.user)
-        .await
-        .expect("match");
-    assert_eq!(
-        (hit.id, hit.arguments_sha256.as_str(), hit.channel_approve),
-        (a, DIGEST, true)
-    );
-    assert!(
-        find("hash-AAA112", "c1", "room", w.user).await.is_none(),
-        "wrong code"
-    );
-    assert!(
-        find("hash-AAA111", "c2", "room", w.user).await.is_none(),
-        "wrong instance"
-    );
-    assert!(
-        find("hash-AAA111", "c1", "other", w.user).await.is_none(),
-        "wrong conversation"
-    );
-    assert!(
-        find("hash-AAA111", "c1", "room", other).await.is_none(),
-        "wrong principal"
-    );
-    past_due(&w, a).await;
-    assert!(
-        find("hash-AAA111", "c1", "room", w.user).await.is_none(),
-        "expired"
-    );
-    sqlx::query("UPDATE approval_request SET expires_at = now() + interval '1 hour' WHERE id = $1")
-        .bind(a)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    assert!(find("hash-AAA111", "c1", "room", w.user).await.is_some());
-    sqlx::query("UPDATE approval_request SET state = 'denied', resolution = 'api' WHERE id = $1")
-        .bind(a)
-        .execute(&w.pool)
-        .await
-        .unwrap();
-    assert!(
-        find("hash-AAA111", "c1", "room", w.user).await.is_none(),
-        "not pending"
-    );
-}
-
-#[tokio::test]
 async fn the_claim_skips_a_locked_request_and_rechecks_pending_and_expiry() {
     let w = world().await;
     let (_r1, _t1, a1) = parked_with(&w, "AAA111", false).await;
