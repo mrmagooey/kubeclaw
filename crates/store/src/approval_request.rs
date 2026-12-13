@@ -12,11 +12,19 @@ use uuid::Uuid;
 /// Rows removed per `DELETE` in `prune_resolved_older_than`, so a large backlog is a series of short transactions.
 const PRUNE_BATCH_SIZE: i64 = 5000;
 
-const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
+pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
      (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources";
+
+/// The `FROM` and joins every [`COLUMNS`] select shares.
+pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
+
+pub use crate::approval_live::{
+    decide_live, find_pending_by_code, get_many, owner_of_approval, pending_page, state_of, Check,
+    LiveDecision, LiveOutcome, Settled,
+};
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]

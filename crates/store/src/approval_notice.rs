@@ -385,6 +385,8 @@ pub struct CodeMatch {
     pub id: Uuid,
     pub arguments_sha256: String,
     pub channel_approve: bool,
+    /// Whether the match is a parked request (decided with `decide_parked`) rather than a live one (`decide_live`).
+    pub parked: bool,
 }
 
 /// The first (oldest) pending, unexpired parked request whose `channel_code_hash` is `code_hash`, in exactly this instance and
@@ -397,7 +399,7 @@ pub async fn find_parked_by_code(
     principal: Uuid,
 ) -> anyhow::Result<Option<CodeMatch>> {
     sqlx::query_as(
-        "SELECT id, arguments_sha256, channel_approve FROM approval_request \
+        "SELECT id, arguments_sha256, channel_approve, parked FROM approval_request \
          WHERE parked AND state = 'pending' AND expires_at > now() AND channel_code_hash = $1 \
            AND channel_instance = $2 AND conversation_ref = $3 AND principal = $4 \
          ORDER BY created_at, id LIMIT 1",
