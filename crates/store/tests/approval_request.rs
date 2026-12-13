@@ -29,6 +29,8 @@ fn new_approval(principal: Uuid, tool: &str) -> NewApproval {
         rationale: None,
         expires_at: Utc::now() + Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 

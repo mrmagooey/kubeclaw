@@ -578,6 +578,8 @@ async fn agent_runs_references_are_nulled_not_blocking() {
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let mut conn = w.pool.acquire().await.unwrap();
     ar::insert_in(&mut conn, &approval, Some(parent), false, None).await.unwrap();

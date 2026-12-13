@@ -353,6 +353,8 @@ async fn pending(
             rationale: None,
             expires_at: Utc::now() + Dur::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

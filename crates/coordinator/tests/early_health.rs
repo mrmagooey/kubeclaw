@@ -86,6 +86,8 @@ async fn pending_approval(pool: &PgPool) -> Uuid {
             rationale: None,
             expires_at: Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

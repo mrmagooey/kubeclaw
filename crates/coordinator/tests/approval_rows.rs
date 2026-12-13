@@ -42,6 +42,8 @@ fn fixture() -> Fixture {
         rationale: None,
         expires_at,
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let view = ApprovalView {
         announced: false,

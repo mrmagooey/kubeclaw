@@ -334,6 +334,8 @@ fn approval(user: Uuid, turn_id: &str, instance: &str, conv_ref: &str) -> NewApp
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 

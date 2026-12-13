@@ -122,6 +122,8 @@ fn req(w: &World, id: Uuid) -> NewParkedApproval {
         rationale: Some("because".into()),
         expires_at: Utc::now() + Dur::minutes(30),
         required_resources: Some(vec!["tool:mail__send".into(), "agent:general".into()]),
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 

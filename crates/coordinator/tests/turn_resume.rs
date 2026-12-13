@@ -581,6 +581,8 @@ async fn a_call_that_waited_for_approval_gets_the_did_not_run_text() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -1624,6 +1626,8 @@ async fn a_cancelled_approval_row_of_an_earlier_restart_does_not_make_a_later_id
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

@@ -999,6 +999,8 @@ async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() 
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -1201,6 +1203,8 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

@@ -37,6 +37,8 @@ async fn seed_denied(w: &W, principal: Uuid, created_ago_secs: i64) -> Uuid {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

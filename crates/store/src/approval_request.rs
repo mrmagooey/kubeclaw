@@ -36,6 +36,11 @@ pub struct NewApproval {
     pub expires_at: DateTime<Utc>,
     /// The `invoke` resources the call needs (O3, migration 0106); `None` records nothing and makes the request not decidable by a delegate.
     pub required_resources: Option<Vec<String>>,
+    /// SHA-256 hex of the channel `/approve` code of a live request, stored while it is pending (cleared on every path out of `pending`);
+    /// `None` for a request with no channel code.
+    pub channel_code_hash: Option<String>,
+    /// The anonymous owner's channel-native subject (migration 0116); `None` for a linked owner. NULL never matches an anonymous decider.
+    pub owner_subject: Option<String>,
 }
 
 /// A stored approval. `username` is the principal's current username (`None` once the user is gone).
@@ -134,8 +139,9 @@ pub async fn insert_in(
 async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Option<Uuid>, parked: bool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
-         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources, \
+         channel_code_hash, owner_subject) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(a.id)
     .bind(a.principal)
@@ -152,6 +158,8 @@ async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id
     .bind(agent_run_id)
     .bind(parked)
     .bind(&a.required_resources)
+    .bind(&a.channel_code_hash)
+    .bind(&a.owner_subject)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -366,7 +374,7 @@ pub async fn cancel_pending_for_turn_fenced(
 }
 
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
-/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Returns the number removed.
+/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Also prunes the event log. Returns the number of rows removed.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
     let mut total: u64 = 0;
     loop {
@@ -385,6 +393,8 @@ pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::
             break;
         }
     }
+    // The event log (migration 0116) ages out with the rows it describes.
+    crate::approval_event::prune_older_than(pool, age).await?;
     Ok(total)
 }
 

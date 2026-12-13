@@ -921,6 +921,8 @@ fn foreground_row(
         rationale: view.rationale.clone(),
         expires_at,
         required_resources: required,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 
@@ -1068,6 +1070,8 @@ async fn approval_gate(
             // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
             expires_at: chrono::Utc::now(),
             required_resources: required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty())),
+            channel_code_hash: None,
+            owner_subject: None,
         };
         // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
         metric.disarm();
@@ -6442,6 +6446,8 @@ mod claims_site_tests {
                 rationale: None,
                 expires_at: chrono::Utc::now(),
                 required_resources: None,
+                channel_code_hash: None,
+                owner_subject: None,
             },
             tool_use_id: tool_use_id.into(),
             canonical_args: "{}".into(),
@@ -7628,6 +7634,8 @@ mod parked_call_debug_tests {
                 rationale: None,
                 expires_at: chrono::Utc::now(),
                 required_resources: None,
+                channel_code_hash: None,
+                owner_subject: None,
             },
             tool_use_id: "tu".into(),
             canonical_args: "{\"to\":\"SECRET-ARG\"}".into(),

@@ -178,6 +178,8 @@ async fn a_pending_row_past_its_deadline_without_a_registry_entry_reads_expired(
             rationale: None,
             expires_at: chrono::Utc::now() - chrono::Duration::seconds(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -479,6 +481,8 @@ async fn anonymous_approvals_never_appear() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -512,6 +516,8 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -557,6 +563,8 @@ async fn list_pages_newest_first_with_a_cursor() {
                 rationale: None,
                 expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
                 required_resources: None,
+                channel_code_hash: None,
+                owner_subject: None,
             },
         )
         .await
