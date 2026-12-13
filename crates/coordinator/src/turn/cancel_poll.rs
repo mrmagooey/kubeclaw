@@ -13,7 +13,8 @@ use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::control::{Canceller, TurnCancel, TurnControl};
+use super::control::{TurnCancel, TurnControl};
+use super::db_slots::canceller_of;
 use crate::signal_bus::{CancelTopic, SignalBus, Subscription};
 use crate::supervise::{FailureEpisode, PassResult, Transition};
 
@@ -35,8 +36,10 @@ pub async fn pass(pool: &PgPool, instance: Uuid, turns: &TurnControl) -> anyhow:
                 continue;
             }
             // A null requester cancels as the turn's own principal.
-            let by = PrincipalId(row.cancel_requested_by.unwrap_or(row.principal_id));
-            match turns.cancel_turn(&row.id.to_string(), Canceller::Admin(by)) {
+            // The turn's own principal (an owner's `/stop` on another replica) is audited as the owner, anyone else as an admin.
+            let principal = PrincipalId(row.principal_id);
+            let by = Some(row.cancel_requested_by.unwrap_or(row.principal_id));
+            match turns.cancel_turn(&row.id.to_string(), canceller_of(by, principal, "")) {
                 TurnCancel::Running | TurnCancel::Queued => cancelled += 1,
                 // Already cancelling, or not live here (queued and not in memory, or already ending): nothing to do.
                 TurnCancel::AlreadyCancelling | TurnCancel::NotFound => {}

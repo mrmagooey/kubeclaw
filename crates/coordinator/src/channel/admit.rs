@@ -161,6 +161,8 @@ async fn enter_active(
         &e.m.to_payload(&e.verified_hash),
     );
     // A message admitted while the process drains is claimable by any replica (R11 clears the rest).
+    // (R11's drain, which clears `admitted_by` on a draining replica's queued rows, drives the real path; until then the shutdown
+    // flag is the only drain state.)
     row.admitted_by = (!control.is_shut_down()).then_some(me);
     let caps = Caps {
         per_key: MAX_QUEUED_PER_KEY as i64,
@@ -174,7 +176,7 @@ async fn enter_active(
     }
     .await;
     match admitted {
-        Ok(Admit::Running) => granted_locally(slots, control, key, adm).await,
+        Ok(Admit::Running) => granted_locally(e, slots, key, adm).await,
         Ok(Admit::Queued { .. }) => ActiveEntry::Waiting(DbWait::row(
             slots.clone(),
             control.clone(),
@@ -199,11 +201,12 @@ async fn enter_active(
 /// The row is `running`: take the in-memory slot as granted. A local turn that has ended its row but not yet released its slot
 /// makes this a wait for it (the row stays `running`).
 async fn granted_locally(
+    e: &Entering,
     slots: &Arc<DbSlots>,
-    control: &Arc<crate::turn::control::TurnControl>,
     key: SlotKey,
     adm: Admission,
 ) -> ActiveEntry {
+    let control = &e.deps.turn_control;
     match control.enter_granted(key, adm) {
         Entered::Running(guard) => {
             slots.gate_flag(control, guard.turn_id()).await;
@@ -213,8 +216,12 @@ async fn granted_locally(
             ActiveEntry::Waiting(DbWait::local(slots.clone(), control.clone(), waiter))
         }
         Entered::Shutdown => ActiveEntry::Shutdown,
-        // `enter_granted` never answers these; fail closed rather than run a turn nobody holds the slot for.
-        Entered::Duplicate | Entered::Busy(_) => ActiveEntry::Failed,
+        // `enter_granted` never answers these; fail closed rather than run a turn nobody holds the slot for, and release the row and
+        // key so no `running` row is stranded.
+        Entered::Duplicate | Entered::Busy(_) => {
+            release_turn_and_seen(&e.deps, &e.instance_id, &e.turn_id, &e.m.idem).await;
+            ActiveEntry::Failed
+        }
     }
 }
 
@@ -275,6 +282,11 @@ async fn run_entered(e: Entering, entry: Entry, recorded: bool) {
     match entry {
         // Dropped before any turn exists (spec D3), but answered: Start (with the replay's key) + End `duplicate_delivery`.
         Entry::Duplicate => {
+            tracing::debug!(
+                instance_id = %instance_id,
+                conversation_ref = ?conversation_ref,
+                "dropping an inbound whose idempotency key is already running or queued"
+            );
             respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
         }
         Entry::Shutdown => {

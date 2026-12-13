@@ -60,6 +60,19 @@ async fn stop_on_b_cancels_the_owners_running_and_queued_turns_on_a_and_not_anot
         let end = a.end_of(turn).await;
         assert_eq!(error_code(&end).as_deref(), Some(CANCELLED), "{turn}");
     }
+    // An owner's stop is audited as the owner's own cancel (`invoke`), whichever replica the turn runs on and whether it ran or queued.
+    for turn in [&running, &queued] {
+        until("the cancel is audited", || async {
+            sqlx::query_scalar::<_, String>("SELECT verb FROM authz_audit WHERE resource = $1")
+                .bind(format!("turn:{turn}"))
+                .fetch_optional(&w.pool)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("invoke")
+        })
+        .await;
+    }
     // Bob's message is next in line and runs.
     w.llm.release(2);
     assert!(a.end_of(&bobs).await.error.is_none());

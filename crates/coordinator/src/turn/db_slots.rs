@@ -323,7 +323,7 @@ impl DbWait {
 }
 
 /// Who a cancel flag names: the turn's own principal, another principal (an admin), or nobody (a channel or system cancel).
-fn canceller_of(by: Option<Uuid>, principal: PrincipalId, instance: &str) -> Canceller {
+pub(crate) fn canceller_of(by: Option<Uuid>, principal: PrincipalId, instance: &str) -> Canceller {
     match by {
         Some(id) if id == principal.0 => Canceller::Principal(principal),
         Some(id) => Canceller::Admin(PrincipalId(id)),

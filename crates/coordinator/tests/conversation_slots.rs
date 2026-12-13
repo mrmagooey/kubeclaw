@@ -508,3 +508,86 @@ async fn single_mode_slot_conflict_stays_key_only() {
     w.llm.release(1);
     assert!(a.end_of(&turn).await.error.is_none());
 }
+
+#[tokio::test]
+async fn a_row_granted_while_a_local_turn_still_holds_the_slot_waits_for_it_and_runs() {
+    use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey};
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let a = w.node(true).await;
+    // A local turn whose row is already gone but whose in-memory slot is not released yet.
+    let held = match a.control.enter(
+        SlotKey::new(&w.instance, ROOM),
+        Admission {
+            turn_id: Uuid::new_v4().to_string(),
+            owner: Owner::new(kubeclaw_store::PrincipalId(w.alice), ALICE_NATIVE),
+            idempotency_key: None,
+        },
+    ) {
+        Entered::Running(g) => g,
+        other => panic!("{other:?}"),
+    };
+    a.send(Node::inbound(ALICE_NATIVE, ROOM, "k1", "m1")).await;
+    let start = a.start_of("k1").await;
+    assert!(start.queued, "it waits for the local slot");
+    let id = id_of(&start.turn_id);
+    assert_eq!(
+        row_of(&w.pool, id).await.state,
+        turn_store::TurnState::Running
+    );
+    assert!(w.llm.started().is_empty());
+    drop(held);
+    w.llm.release(1);
+    assert!(a.end_of(&start.turn_id).await.error.is_none());
+    assert_eq!(w.llm.started().len(), 1);
+}
+
+#[tokio::test]
+async fn a_shutdown_between_the_database_grant_and_the_local_slot_releases_the_row_and_the_key() {
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let a = w.node(true).await;
+    let mut held = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(admission_key(&w.instance, ROOM))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let (turn, _) = tokio::join!(a.say(ALICE_NATIVE, ROOM, "k1", "m1"), async {
+        until_a_lock_wait(&w.pool).await;
+        a.control.shutdown();
+        held.rollback().await.unwrap();
+    });
+    let end = a.end_of(&turn).await;
+    assert!(
+        end.error.is_some(),
+        "the shutdown answers with an error End"
+    );
+    assert_eq!(w.seen_count().await, 0, "the dedupe key is released");
+    assert!(
+        w.rows(ROOM).await.iter().all(|r| r.1 == "ended"),
+        "no unfinished row is left: {:?}",
+        w.rows(ROOM).await
+    );
+    assert!(w.llm.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_panicking_turn_followed_by_a_fast_inbound_for_the_same_key_queues_or_runs_and_never_errors(
+) {
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let a = w.node(true).await;
+    w.llm.panic_next();
+    let first = a.say(ALICE_NATIVE, ROOM, "k1", "boom").await;
+    let end = a.end_of(&first).await;
+    assert!(end.error.is_some(), "the panicked turn ends with an error");
+    // Straight away, while the panicked turn's row may still be ending asynchronously.
+    let second = a.say(ALICE_NATIVE, ROOM, "k2", "after").await;
+    w.llm.release(1);
+    let end = a.end_of(&second).await;
+    assert!(
+        end.error.is_none(),
+        "the next message is not refused: {end:?}"
+    );
+}

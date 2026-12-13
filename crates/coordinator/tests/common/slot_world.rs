@@ -44,6 +44,7 @@ pub struct HoldLlm {
     started: Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    panic_next: std::sync::atomic::AtomicBool,
 }
 
 impl HoldLlm {
@@ -53,7 +54,13 @@ impl HoldLlm {
             started: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            panic_next: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The next call panics (a panicking turn).
+    pub fn panic_next(&self) {
+        self.panic_next.store(true, Ordering::SeqCst);
     }
 
     /// Lets `n` more calls finish.
@@ -87,6 +94,9 @@ impl LlmProvider for HoldLlm {
             .last()
             .map(|m| m.content.to_string())
             .unwrap_or_default();
+        if self.panic_next.swap(false, Ordering::SeqCst) {
+            panic!("the model panicked (a test)");
+        }
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(now, Ordering::SeqCst);
         self.started.lock().unwrap().push(last);
