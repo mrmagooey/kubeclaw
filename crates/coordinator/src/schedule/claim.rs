@@ -5,6 +5,7 @@
 use super::FireOutcome;
 use crate::turn::TurnDeps;
 use kubeclaw_store::schedule::{claim_due, DueClaim, ScheduleRow};
+use kubeclaw_store::turn_slot::{occupied, try_lock_admission};
 
 /// A held claim: the transaction whose connection owns the row's lock, and the locked row. Every write for the fire goes on `tx`;
 /// a write on any other connection waits for the lock this transaction holds and never returns.
@@ -53,6 +54,8 @@ pub(super) async fn claim_first(
         );
         return Ok(Claimed::Done(FireOutcome::Suppressed));
     }
+    // HA R7: the cheap early-out first, then the admission lock (try, never waits) and `occupied` (running OR queued), so a fire that
+    // cannot take the slot has consumed nothing and stays due. The lock lives to the commit of the fire.
     if kubeclaw_store::turn::running_in_conversation(
         &mut *tx,
         &row.channel_instance,
@@ -60,6 +63,11 @@ pub(super) async fn claim_first(
     )
     .await?
     {
+        note_busy(deps, &row);
+        return Ok(Claimed::Done(FireOutcome::Deferred));
+    }
+    let locked = try_lock_admission(&mut tx, &row.channel_instance, &row.conversation_ref).await?;
+    if !locked || occupied(&mut *tx, &row.channel_instance, &row.conversation_ref).await? {
         note_busy(deps, &row);
         return Ok(Claimed::Done(FireOutcome::Deferred));
     }

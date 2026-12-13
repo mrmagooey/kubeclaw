@@ -565,6 +565,8 @@ async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
         owner: Uuid::new_v4(),
         lease: std::time::Duration::from_secs(60),
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let put = |row: NewTurn| {
         let pool = pool.clone();

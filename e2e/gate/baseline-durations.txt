@@ -173,3 +173,4 @@
 8.00 gateway_gaps 1
 40.00 replica_admin_state 1
 40.00 replica_signal_bus 1
+40.00 replica_conversation_slots 1

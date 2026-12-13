@@ -1007,7 +1007,8 @@ async fn insert_running(pool: &PgPool, owner: Uuid) -> Uuid {
             id,
             kind: TurnKind::TaskResult,
             channel_instance_id: "chan-lease".into(),
-            conversation_ref: "c".into(),
+            // One running row per conversation key (migration 0114).
+            conversation_ref: format!("c-{id}"),
             principal_id: principal.0,
             conversation_id: None,
             source_ref: Some("t".into()),
@@ -1015,6 +1016,8 @@ async fn insert_running(pool: &PgPool, owner: Uuid) -> Uuid {
             owner,
             lease: Duration::from_secs(60),
             resume: None,
+            admitted_by: None,
+            owner_subject: None,
         },
     )
     .await

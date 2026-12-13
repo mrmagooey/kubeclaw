@@ -584,7 +584,8 @@ async fn inject_group_results_records_the_resume_state_and_nothing_on_already_ha
             id,
             kind: TurnKind::TaskGroupResult,
             channel_instance_id: "chan-1".into(),
-            conversation_ref: "c1".into(),
+            // One running row per conversation key (migration 0114).
+            conversation_ref: format!("c1-{id}"),
             principal_id: w.principal.0,
             conversation_id: Some(w.conv.0),
             source_ref: None,
@@ -592,6 +593,8 @@ async fn inject_group_results_records_the_resume_state_and_nothing_on_already_ha
             owner: uuid::Uuid::from_u128(1),
             lease: std::time::Duration::from_secs(60),
             resume: None,
+            admitted_by: None,
+            owner_subject: None,
         };
         let mut conn = w.pool.acquire().await.unwrap();
         insert_running(&mut conn, &row).await.unwrap();

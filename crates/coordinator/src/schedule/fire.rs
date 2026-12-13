@@ -226,7 +226,14 @@ async fn start_turn(
     // Marked pending BEFORE the turn runs, not after: the guarantee is "at most one undelivered result", and the result becomes
     // undelivered the moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery_tx(&mut tx, row.id, true).await?;
-    kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
+    let inserted = kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
+    // The unique index is the backstop of the admission lock (HA R7): a lost slot drops the transaction, which rolls back the advance,
+    // `last_turn_id` and the pending flag, and the schedule stays due. (The quota unit is consumed already; only a row the lock does
+    // not cover reaches this.) The slot guard drops with the return.
+    if inserted != kubeclaw_store::turn::InsertRunning::Inserted {
+        super::claim::note_busy(deps, row);
+        return Ok(Prepared::Done(FireOutcome::Deferred));
+    }
     tx.commit().await?;
 
     // Bind before `run_turn`'s first `send_*`, after the commit: an originated turn never passes through `channel::mod`'s

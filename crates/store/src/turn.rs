@@ -39,8 +39,8 @@ macro_rules! string_enum {
 }
 
 string_enum! {
-    /// Which of the four `run_turn` sources a row belongs to.
-    TurnKind { Inbound => "inbound", Scheduled => "scheduled", TaskResult => "task_result", TaskGroupResult => "task_group_result" }
+    /// Which of the four `run_turn` sources a row belongs to, or `maintenance`: a slot holder with no turn (migration 0114).
+    TurnKind { Inbound => "inbound", Scheduled => "scheduled", TaskResult => "task_result", TaskGroupResult => "task_group_result", Maintenance => "maintenance" }
 }
 string_enum! {
     /// `queued` (admitted, waiting for its slot), `running`, `ended` (always with an [`EndReason`]).
@@ -71,6 +71,10 @@ pub struct NewTurn {
     pub lease: Duration,
     /// Written by the insert (docs/specs/2026-12-01-v2-turn-resume.md section 6 item 1: a scheduled fire's `pre_input` record).
     pub resume: Option<ResumeRecord>,
+    /// The replica that holds a queued row's waiter (migration 0114); `None` = claimable by any replica.
+    pub admitted_by: Option<Uuid>,
+    /// The anonymous subject of an inbound row (the payload is nulled once the user message exists).
+    pub owner_subject: Option<String>,
 }
 
 /// A full `turn` row.
@@ -103,11 +107,17 @@ pub struct TurnRow {
     pub cancel_requested_at: Option<DateTime<Utc>>,
     /// Who requested it (a principal id; no foreign key).
     pub cancel_requested_by: Option<Uuid>,
+    /// The only order of queued rows of a key (migration 0114).
+    pub queue_seq: i64,
+    /// The replica that holds a queued row's waiter; `None` = claimable by any replica.
+    pub admitted_by: Option<Uuid>,
+    /// The anonymous subject of an inbound row.
+    pub owner_subject: Option<String>,
 }
 
 const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
                        end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count, execution, \
-                       cancel_requested_at, cancel_requested_by";
+                       cancel_requested_at, cancel_requested_by, queue_seq, admitted_by, owner_subject";
 
 fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
     v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
@@ -143,6 +153,9 @@ impl TurnRow {
             execution: r.try_get("execution")?,
             cancel_requested_at: r.try_get("cancel_requested_at")?,
             cancel_requested_by: r.try_get("cancel_requested_by")?,
+            queue_seq: r.try_get("queue_seq")?,
+            admitted_by: r.try_get("admitted_by")?,
+            owner_subject: r.try_get("owner_subject")?,
         })
     }
 
@@ -155,7 +168,7 @@ impl TurnRow {
 /// The resume record's current schema version.
 pub const RESUME_VERSION: u32 = 1;
 
-fn secs(d: Duration) -> f64 {
+pub(crate) fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
@@ -325,6 +338,10 @@ pub async fn merge_resume(
     .await
 }
 
+/// The start of a [`AdmitOutcome::KeyOnly`] message when the row insert hit the slot index (a `running` row of the key that a
+/// not-yet-recovered dead owner left): the in-memory slot is already granted, so the turn runs without a durable record.
+pub const SLOT_CONFLICT: &str = "conversation slot conflict";
+
 /// What [`admit_inbound_turn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
@@ -337,16 +354,17 @@ pub enum AdmitOutcome {
     Duplicate,
 }
 
-async fn insert_row(
+/// Inserts one row in `state` and returns its `queue_seq`.
+pub(crate) async fn insert_row(
     conn: &mut PgConnection,
     row: &NewTurn,
     state: TurnState,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
         "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, \
-                           state, owner_instance, lease_until, started_at, resume) \
+                           state, owner_instance, lease_until, started_at, resume, admitted_by, owner_subject) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(secs => $11), \
-                 CASE WHEN $9 = 'running' THEN now() END, $12)",
+                 CASE WHEN $9 = 'running' THEN now() END, $12, $13, $14) RETURNING queue_seq",
     )
     .bind(row.id)
     .bind(row.kind.as_str())
@@ -360,9 +378,10 @@ async fn insert_row(
     .bind(row.owner)
     .bind(secs(row.lease))
     .bind(row.resume.as_ref().map(ResumeRecord::to_value))
-    .execute(conn)
-    .await?;
-    Ok(())
+    .bind(row.admitted_by)
+    .bind(&row.owner_subject)
+    .fetch_one(conn)
+    .await
 }
 
 /// T3: records the inbound dedupe key and inserts the turn row, as one unit inside the CALLER's transaction (`conn` must be in one,
@@ -390,13 +409,17 @@ pub async fn admit_inbound_turn(
         TurnState::Queued
     };
     match insert_row(&mut sp, row, state).await {
-        Ok(()) => {
+        Ok(_) => {
             sp.commit().await?;
             Ok(AdmitOutcome::Recorded)
         }
         Err(e) => {
             sp.rollback().await?;
-            Ok(AdmitOutcome::KeyOnly(e.to_string()))
+            Ok(AdmitOutcome::KeyOnly(if is_slot_violation(&e) {
+                format!("{SLOT_CONFLICT}: {e}")
+            } else {
+                e.to_string()
+            }))
         }
     }
 }
@@ -417,10 +440,44 @@ pub async fn running_in_conversation(
     .await
 }
 
+/// What [`insert_running`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertRunning {
+    Inserted,
+    /// Another `running` row holds the conversation key (the unique index `turn_one_running_per_conversation_idx`); nothing was
+    /// written and the caller's transaction is still usable.
+    SlotBusy,
+}
+
+/// The unique index that holds one `running` row per conversation key (migration 0114).
+pub(crate) const SLOT_INDEX: &str = "turn_one_running_per_conversation_idx";
+
+/// True when `e` is a unique violation of [`SLOT_INDEX`].
+pub fn is_slot_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| d.code().as_deref() == Some("23505") && d.constraint() == Some(SLOT_INDEX))
+}
+
 /// Inserts a row already `running` (`started_at = now()`): scheduled and follow-up turns, which hold their slot before they start
-/// (T10, T11). Runs in the caller's transaction when `conn` is in one (T10 merges it with the schedule advance).
-pub async fn insert_running(conn: &mut PgConnection, row: &NewTurn) -> Result<(), sqlx::Error> {
-    insert_row(conn, row, TurnState::Running).await
+/// (T10, T11). Runs in the caller's transaction when `conn` is in one (T10 merges it with the schedule advance). The insert runs in a
+/// savepoint: a unique violation of the slot index is [`InsertRunning::SlotBusy`] and leaves the caller's transaction usable; any other
+/// error is an `Err`.
+pub async fn insert_running(
+    conn: &mut PgConnection,
+    row: &NewTurn,
+) -> Result<InsertRunning, sqlx::Error> {
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    match insert_row(&mut sp, row, TurnState::Running).await {
+        Ok(_) => {
+            sp.commit().await?;
+            Ok(InsertRunning::Inserted)
+        }
+        Err(e) if is_slot_violation(&e) => {
+            sp.rollback().await?;
+            Ok(InsertRunning::SlotBusy)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `queued -> running`: the slot was granted. Sets `started_at` and a fresh lease. `false` when the row is not `queued` (already
@@ -580,6 +637,7 @@ pub async fn claim_lapsed_excluding(
         me: self_owner,
         dead_owners: &[],
         hold_resumable: false,
+        claimable_queued: None,
     };
     claim_recoverable_excluding(conn, &scope, limit, exclude).await
 }
@@ -634,7 +692,30 @@ pub struct ClaimScope<'a> {
     pub me: Uuid,
     pub dead_owners: &'a [Uuid],
     pub hold_resumable: bool,
+    /// Also take `queued` rows of live replicas that are claimable: `admitted_by IS NULL`, or the head of its key when the slot has
+    /// been free for [`STALE_HEAD`] without a promotion and nobody has claimed the row yet (`execution = 0`; never own rows).
+    /// `Some(max_age)` also takes such rows, but only those created within `max_age` (the recovery age bound: an older queued row is
+    /// never run, so claiming it would only end it expired; a zero `max_age` claims none).
+    pub claimable_queued: Option<Duration>,
 }
+
+/// How long a queued head may wait for its promotion after the slot became free before another replica may claim it.
+pub const STALE_HEAD: Duration = Duration::from_secs(5);
+
+/// The extra predicate of a claim with `claimable_queued` (a queued row of a live owner): nobody holds its waiter, or it is the head
+/// of its key, no row of the key runs and no row of the key ended within [`STALE_HEAD`] ($8 seconds; read through the
+/// `turn_ended_retention` index, whose leading column is `ended_at`). The stale-head branch also needs `execution = 0`: every claim
+/// bumps `execution` (and records the claimant as owner and admitter), so a row a replica has just claimed is not claimable again by
+/// a third one while its claimant's waiter is still starting (`FOR UPDATE SKIP LOCKED` follows the update chain, so without it the
+/// claimants would take the row from each other every pass). A claimant that dies or freezes is covered by the dead-owner and lapsed
+/// lease branches of the claim.
+const CLAIMABLE_QUEUED: &str = "admitted_by IS NULL OR ( execution = 0 AND \
+    queue_seq = (SELECT min(q.queue_seq) FROM turn q WHERE q.channel_instance_id = turn.channel_instance_id \
+                 AND q.conversation_ref = turn.conversation_ref AND q.state = 'queued') \
+    AND NOT EXISTS (SELECT 1 FROM turn r WHERE r.channel_instance_id = turn.channel_instance_id \
+                    AND r.conversation_ref = turn.conversation_ref AND r.state = 'running') \
+    AND NOT EXISTS (SELECT 1 FROM turn e WHERE e.state = 'ended' AND e.ended_at > now() - make_interval(secs => $8) \
+                    AND e.channel_instance_id = turn.channel_instance_id AND e.conversation_ref = turn.conversation_ref))";
 
 /// Selects up to `limit` unfinished rows not owned by `scope.me` that are recoverable under `scope`, oldest `created_at` first,
 /// `FOR UPDATE SKIP LOCKED`, leaving out `exclude`. Same locking and caller contract as [`claim_lapsed`].
@@ -646,7 +727,7 @@ pub async fn claim_recoverable_excluding(
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 AND id <> ALL($3) \
-         AND (lease_until < now() OR owner_instance = ANY($4)) \
+         AND (lease_until < now() OR owner_instance = ANY($4) OR ($7 AND state = 'queued' AND created_at > now() - make_interval(secs => $9) AND ({CLAIMABLE_QUEUED}))) \
          AND NOT ($5 AND state = 'running' AND lease_until >= now() - make_interval(secs => $6)) \
          ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
     ))
@@ -656,6 +737,9 @@ pub async fn claim_recoverable_excluding(
     .bind(scope.dead_owners)
     .bind(scope.hold_resumable)
     .bind(secs(HOLD_ESCAPE_LAPSED))
+    .bind(scope.claimable_queued.is_some())
+    .bind(secs(STALE_HEAD))
+    .bind(secs(scope.claimable_queued.unwrap_or_default()))
     .fetch_all(conn)
     .await?;
     rows.iter().map(TurnRow::from_row).collect()
@@ -769,6 +853,29 @@ pub async fn list_running_owned_older_than(
     rows.iter().map(TurnRow::from_row).collect()
 }
 
+/// The `queued` rows `owner` holds that were created more than `older_than` ago, oldest first (the orphan sweep's candidates for rows
+/// whose waiter is gone: the caller drops the ones a live waiter still holds). `exclude` is filtered in SQL, before the `limit`.
+pub async fn list_queued_owned_older_than(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    older_than: Duration,
+    exclude: &[Uuid],
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state = 'queued' AND owner_instance = $1 \
+         AND created_at < now() - make_interval(secs => $2) AND id <> ALL($3) \
+         ORDER BY created_at, id LIMIT $4"
+    ))
+    .bind(owner)
+    .bind(secs(older_than))
+    .bind(exclude)
+    .bind(limit)
+    .fetch_all(exec)
+    .await?;
+    rows.iter().map(TurnRow::from_row).collect()
+}
+
 /// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent; `Err(Fenced)` when
 /// another owner or execution holds the row.
 pub async fn set_end_routed(exec: impl PgExecutor<'_>, f: &Fence) -> Result<bool, FenceError> {
@@ -815,23 +922,32 @@ pub async fn count_unfinished(exec: impl PgExecutor<'_>) -> Result<i64, sqlx::Er
         .await
 }
 
+/// The statement of [`delete_for_conversation`] (public so the plan test can EXPLAIN it).
+#[doc(hidden)]
+pub const DELETE_FOR_CONVERSATION_SQL: &str = "DELETE FROM turn WHERE (conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)) \
+           AND NOT (state = 'queued' AND EXISTS (SELECT 1 FROM turn m WHERE m.channel_instance_id = $1 AND m.conversation_ref = $2 \
+                                                 AND m.kind = 'maintenance' AND m.state = 'running'))";
+
 /// T12: deletes every turn row of a conversation, inside the conversation erase's transaction. Matches by id and by
 /// `(instance, ref)` (a row whose `conversation_id` was never set). Returns the number deleted.
+///
+/// Active mode (HA R7): the erase runs under the holder's `maintenance` `running` row of the key, and every `queued` row of the key was
+/// admitted AFTER it (the holder's slot needs the key empty, so earlier ones were flagged and ended first). Those are messages for the
+/// fresh conversation: they are kept and run once the maintenance row is gone. Without a maintenance row (single mode, or an erase
+/// that holds no slot) every row goes, as before.
 pub async fn delete_for_conversation(
     conn: &mut PgConnection,
     channel_instance_id: &str,
     conversation_ref: &str,
     conversation_id: Uuid,
 ) -> Result<u64, sqlx::Error> {
-    Ok(sqlx::query(
-        "DELETE FROM turn WHERE conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)",
-    )
-    .bind(channel_instance_id)
-    .bind(conversation_ref)
-    .bind(conversation_id)
-    .execute(conn)
-    .await?
-    .rows_affected())
+    Ok(sqlx::query(DELETE_FOR_CONVERSATION_SQL)
+        .bind(channel_instance_id)
+        .bind(conversation_ref)
+        .bind(conversation_id)
+        .execute(conn)
+        .await?
+        .rows_affected())
 }
 
 /// The outcome of [`request_cancel`].
@@ -845,20 +961,32 @@ pub enum CancelRequest {
     NotLive,
 }
 
-/// Flags an unfinished turn as cancel-requested by `by` (HA-D10) and notifies `kc_cancel` with the turn id, in one transaction. Not
-/// fenced: any replica writes it to a row it does not own, so it carries only `state <> 'ended'`. The first writer wins.
+/// [`request_cancel_on`] in its own transaction, for a requester that is a principal.
 pub async fn request_cancel(
     pool: &PgPool,
     id: Uuid,
     by: Uuid,
 ) -> Result<CancelRequest, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let out = request_cancel_on(&mut tx, id, Some(by)).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// Flags an unfinished turn as cancel-requested by `by` (HA-D10; `None` = no requester, a system cancel) and notifies `kc_cancel`
+/// with the turn id, on the caller's connection: inside the caller's transaction the notify is delivered on its commit. Not fenced: any
+/// replica writes it to a row it does not own, so it carries only `state <> 'ended'`. The first writer wins.
+pub async fn request_cancel_on(
+    conn: &mut PgConnection,
+    id: Uuid,
+    by: Option<Uuid>,
+) -> Result<CancelRequest, sqlx::Error> {
     // The row lock serialises concurrent requesters: exactly one sees the flag unset and notifies.
     let found = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM turn WHERE id = $1 AND state <> 'ended' FOR UPDATE"
     ))
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(found) = found else {
         return Ok(CancelRequest::NotLive);
@@ -872,11 +1000,10 @@ pub async fn request_cancel(
     ))
     .bind(id)
     .bind(by)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     let row = TurnRow::from_row(&row)?;
-    crate::signal::notify(&mut tx, crate::signal::Channel::Cancel, &id.to_string()).await?;
-    tx.commit().await?;
+    crate::signal::notify(conn, crate::signal::Channel::Cancel, &id.to_string()).await?;
     Ok(CancelRequest::Requested(row))
 }
 
@@ -884,7 +1011,9 @@ pub async fn request_cancel(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelFlag {
     pub id: Uuid,
+    pub state: TurnState,
     pub principal_id: Uuid,
+    pub channel_instance_id: String,
     pub cancel_requested_by: Option<Uuid>,
     pub cancel_requested_at: DateTime<Utc>,
 }
@@ -899,7 +1028,7 @@ pub async fn list_cancel_requested(
 ) -> Result<Vec<CancelFlag>, sqlx::Error> {
     let (after_at, after_id) = after.unzip();
     let rows = sqlx::query(
-        "SELECT id, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
+        "SELECT id, state, principal_id, channel_instance_id, cancel_requested_by, cancel_requested_at FROM turn \
          WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
            AND ($2::timestamptz IS NULL OR (cancel_requested_at, id) > ($2, $3)) \
          ORDER BY cancel_requested_at, id LIMIT $4",
@@ -912,9 +1041,12 @@ pub async fn list_cancel_requested(
     .await?;
     rows.iter()
         .map(|r| {
+            let state: String = r.try_get("state")?;
             Ok(CancelFlag {
                 id: r.try_get("id")?,
+                state: decode("state", TurnState::parse(&state))?,
                 principal_id: r.try_get("principal_id")?,
+                channel_instance_id: r.try_get("channel_instance_id")?,
                 cancel_requested_by: r.try_get("cancel_requested_by")?,
                 cancel_requested_at: r.try_get("cancel_requested_at")?,
             })

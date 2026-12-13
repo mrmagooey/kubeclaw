@@ -113,7 +113,7 @@ pub fn turn_link(
 
 /// Removes U+0000 from a text column value (`conversation_ref`, `source_ref`): Postgres TEXT cannot hold it, the same reason
 /// [`scrub_nul`] cleans the payload. The slot key and the row then agree on the scrubbed form.
-fn scrub_str(s: &str) -> String {
+pub(crate) fn scrub_str(s: &str) -> String {
     s.replace('\0', "")
 }
 
@@ -139,6 +139,9 @@ pub fn inbound_row(
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        // The payload is nulled once the user message exists; `/stop` must still tell anonymous subjects apart.
+        owner_subject: payload.owner_anon_subject.as_deref().map(scrub_str),
     }
 }
 
@@ -179,6 +182,8 @@ pub fn running_row(
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     }
 }
 
@@ -227,31 +232,120 @@ pub async fn end_row(deps: &super::TurnDeps, turn_id: &str, reason: EndReason) {
 }
 
 /// T11: inserts a follow-up's row (`running`: its slot and lease are already held). Best-effort: a database error is logged and the
-/// follow-up runs without a durable record, exactly as it ran before the table existed.
-pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
+/// follow-up runs without a durable record, exactly as it ran before the table existed. The outcome is returned for a caller that
+/// acts on a lost slot (HA R7: the slot index is the backstop of the admission lock); a caller that does not may ignore it.
+pub async fn insert_followup_row(
+    pool: &PgPool,
+    row: NewTurn,
+) -> Result<store::InsertRunning, sqlx::Error> {
     let id = row.id;
     let inserted = async {
         let mut conn = pool.acquire().await?;
         store::insert_running(&mut conn, &row).await
     }
     .await;
-    if let Err(e) = inserted {
-        tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+    log_followup_insert(id, &inserted);
+    inserted
+}
+
+fn log_followup_insert(id: Uuid, inserted: &Result<store::InsertRunning, sqlx::Error>) {
+    match inserted {
+        Ok(store::InsertRunning::Inserted) => {}
+        Ok(store::InsertRunning::SlotBusy) => {
+            tracing::warn!(turn_id = %id, "the conversation slot row is held elsewhere; the follow-up runs without a durable record")
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+        }
     }
 }
 
-/// Best-effort: `queued -> running` for the queued inbound path (T4).
+/// The admission lock a follow-up delivery holds in active mode (HA R7, HA-D9): taken without waiting, in a transaction that also
+/// carries the follow-up's row insert, so a peer cannot take the slot between the check and the insert.
+pub enum FollowupLock {
+    /// Single mode: no lock, the process's in-memory slot is the whole story.
+    NotNeeded,
+    /// The lock is busy, or a `running` or `queued` row holds the key: defer, nothing consumed.
+    Busy,
+    /// The lock is held by this transaction (released at its commit or drop).
+    Held(sqlx::Transaction<'static, sqlx::Postgres>),
+}
+
+/// Takes the admission lock of a follow-up's conversation in active mode and checks the key is free. A database error is the caller's
+/// to treat as a deferral.
+pub async fn lock_followup_slot(
+    deps: &super::TurnDeps,
+    instance: &str,
+    conversation_ref: &str,
+) -> Result<FollowupLock, sqlx::Error> {
+    if !deps.background.singletons().is_active() {
+        return Ok(FollowupLock::NotNeeded);
+    }
+    let mut tx = deps.pool.begin().await?;
+    if !kubeclaw_store::turn_slot::try_lock_admission(&mut tx, instance, conversation_ref).await? {
+        return Ok(FollowupLock::Busy);
+    }
+    if kubeclaw_store::turn_slot::occupied(&mut *tx, instance, conversation_ref).await? {
+        return Ok(FollowupLock::Busy);
+    }
+    Ok(FollowupLock::Held(tx))
+}
+
+/// Records a follow-up's row under the lock of [`lock_followup_slot`]; `true` when the slot was lost to the unique index (the caller
+/// drops its guard and defers). Any other failure is logged and the follow-up runs without a record, as without the lock.
+pub async fn record_followup_row(deps: &super::TurnDeps, lock: FollowupLock, row: NewTurn) -> bool {
+    let id = row.id;
+    match lock {
+        FollowupLock::Held(mut tx) => {
+            let inserted = store::insert_running(&mut tx, &row).await;
+            let committed = match inserted {
+                Ok(store::InsertRunning::Inserted) => {
+                    tx.commit().await.map(|()| store::InsertRunning::Inserted)
+                }
+                other => other,
+            };
+            log_followup_insert(id, &committed);
+            matches!(committed, Ok(store::InsertRunning::SlotBusy))
+        }
+        // Single mode (no lock): a conflict is logged and the follow-up runs as it always did.
+        _ => {
+            let _ = insert_followup_row(&deps.pool, row).await;
+            false
+        }
+    }
+}
+
+/// How long [`mark_running`] retries a `queued -> running` that the slot index refused (the previous holder's end write is in flight).
+const MARK_RUNNING_RETRY: Duration = Duration::from_secs(2);
+const MARK_RUNNING_STEP: Duration = Duration::from_millis(50);
+
+/// Best-effort: `queued -> running` for the queued inbound path (T4). A write the slot index refuses (a row of the key still `running`:
+/// the previous turn's panic-path end is in flight, or a dead owner's row is not yet recovered) is retried for a bounded time; if the
+/// slot is still held the turn runs without a `running` record, as an admission that hit the same conflict does (`KeyOnly`).
 pub async fn mark_running(deps: &super::TurnDeps, turn_id: &str) {
     let Some(f) = fence_of(deps, turn_id) else {
         return;
     };
-    match store::mark_running(&deps.pool, &f, LEASE).await {
-        Ok(_) => {}
-        Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
-            tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running")
-        }
-        Err(FenceError::Db(e)) => {
-            tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed")
+    let deadline = tokio::time::Instant::now() + MARK_RUNNING_RETRY;
+    loop {
+        match store::mark_running(&deps.pool, &f, LEASE).await {
+            Ok(_) => return,
+            Err(FenceError::Fenced | FenceError::TimedOut(_)) => {
+                tracing::info!(turn_id = %turn_id, "the turn row is held elsewhere; not marking it running");
+                return;
+            }
+            Err(FenceError::Db(e)) if store::is_slot_violation(&e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(error = %e, turn_id = %turn_id, "{}: the key's slot is still held in the database; running with the row still queued", store::SLOT_CONFLICT);
+                    return;
+                }
+                tracing::debug!(turn_id = %turn_id, "{}: the key's slot is still held in the database; retrying", store::SLOT_CONFLICT);
+                tokio::time::sleep(MARK_RUNNING_STEP).await;
+            }
+            Err(FenceError::Db(e)) => {
+                tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
+                return;
+            }
         }
     }
 }

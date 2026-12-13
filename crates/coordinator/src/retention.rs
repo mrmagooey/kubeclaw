@@ -12,7 +12,7 @@
 use crate::config::CoordinatorConfig;
 use crate::supervise::{self, FailureEpisode, PassResult, Transition};
 use futures::FutureExt;
-use crate::turn::control::{Admission, Owner, SlotKey};
+use crate::turn::control::SlotKey;
 use crate::turn::TurnDeps;
 use kubeclaw_metrics::CounterVec;
 use kubeclaw_store::conversation::{self, EraseBy, Scope};
@@ -471,12 +471,7 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
             }
             r.examined += 1;
             let key = SlotKey::new(&c.instance, &c.conversation_ref);
-            let admission = Admission {
-                turn_id: format!("retention-{}", uuid::Uuid::new_v4()),
-                owner: Owner::new(kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL), ""),
-                idempotency_key: None,
-            };
-            let Some(_slot) = deps.turn_control.try_start(key, admission) else {
+            let Some(_slot) = crate::turn::maintenance::acquire(&deps.turn_control, &key, "retention", true).await else {
                 r.skip(c.id, "busy");
                 continue;
             };

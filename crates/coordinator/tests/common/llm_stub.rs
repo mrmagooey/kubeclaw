@@ -14,11 +14,16 @@ use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 
 struct Inner {
     calls: AtomicUsize,
     release: Notify,
+    /// Requests being served now (arrived, stream not finished or dropped) and the highest that was ever seen.
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    /// Gated mode: EVERY request holds its stream until a permit is added with [`LlmStub::release`].
+    gate: Option<Semaphore>,
 }
 
 pub struct LlmStub {
@@ -63,18 +68,31 @@ fn rest_events() -> String {
 
 async fn messages(State(inner): State<Arc<Inner>>) -> Response {
     let n = inner.calls.fetch_add(1, Ordering::SeqCst) + 1;
+    let now = inner.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    inner.max_in_flight.fetch_max(now, Ordering::SeqCst);
     let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream");
-    if n > 1 {
+    if n > 1 && inner.gate.is_none() {
         let all = format!("{}{}", start_event(), rest_events());
+        inner.in_flight.fetch_sub(1, Ordering::SeqCst);
         return builder.body(Body::from(all)).unwrap();
     }
     let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(4);
     tokio::spawn(async move {
         let _ = tx.send(Ok(start_event())).await;
-        inner.release.notified().await;
-        let _ = tx.send(Ok(rest_events())).await;
+        // Held until released, or until the client goes away (a cancelled or killed caller no longer counts as in flight).
+        let released = async {
+            match &inner.gate {
+                Some(g) => g.acquire().await.unwrap().forget(),
+                None => inner.release.notified().await,
+            }
+        };
+        tokio::select! {
+            _ = released => { let _ = tx.send(Ok(rest_events())).await; }
+            _ = tx.closed() => {}
+        }
+        inner.in_flight.fetch_sub(1, Ordering::SeqCst);
     });
     builder
         .body(Body::from_stream(
@@ -85,9 +103,22 @@ async fn messages(State(inner): State<Arc<Inner>>) -> Response {
 
 impl LlmStub {
     pub async fn start() -> LlmStub {
+        Self::start_with(false).await
+    }
+
+    /// A stub in gated mode: every request holds its stream until [`LlmStub::release`] gives it a permit (permits go to waiting
+    /// requests in arrival order).
+    pub async fn gated() -> LlmStub {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(gated: bool) -> LlmStub {
         let inner = Arc::new(Inner {
             calls: AtomicUsize::new(0),
             release: Notify::new(),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            gate: gated.then(|| Semaphore::new(0)),
         });
         let app = Router::new()
             .route("/anthropic/v1/messages", post(messages))
@@ -113,6 +144,25 @@ impl LlmStub {
     /// Lets the held first request finish its stream (a permit is stored when nobody waits yet).
     pub fn release_first(&self) {
         self.inner.release.notify_one();
+    }
+
+    /// Gated mode: lets `n` more requests finish.
+    pub fn release(&self, n: usize) {
+        self.inner
+            .gate
+            .as_ref()
+            .expect("a gated stub")
+            .add_permits(n);
+    }
+
+    /// Requests being served right now.
+    pub fn in_flight(&self) -> usize {
+        self.inner.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The highest number of requests served at once since the stub started.
+    pub fn max_in_flight(&self) -> usize {
+        self.inner.max_in_flight.load(Ordering::SeqCst)
     }
 
     /// Polls until at least `n` requests arrived; panics after 60 s.

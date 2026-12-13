@@ -336,3 +336,10 @@ crates/store/src/signal.rs replica_signal_bus
 crates/coordinator/src/admin/turn_routes.rs replica_signal_bus
 crates/coordinator/src/registry_sync.rs replica_signal_bus
 crates/coordinator/src/gateway/mcp.rs replica_signal_bus
+crates/store/src/turn_slot.rs replica_conversation_slots
+crates/coordinator/src/turn/db_slots.rs replica_conversation_slots
+crates/coordinator/src/channel/admit.rs replica_conversation_slots
+crates/coordinator/src/turn/maintenance.rs replica_conversation_slots
+crates/coordinator/src/turn/recovery.rs replica_conversation_slots
+crates/coordinator/src/schedule/claim.rs replica_conversation_slots
+crates/coordinator/src/task/delivery.rs replica_conversation_slots

@@ -38,11 +38,13 @@ async fn world() -> World {
 
 /// A running turn row owned by `owner` whose lease is `lease_offset_secs` from now (negative: lapsed).
 async fn running(w: &World, owner: Uuid, lease_offset_secs: i64) -> Uuid {
+    let id = Uuid::new_v4();
     let t = NewTurn {
-        id: Uuid::new_v4(),
+        id,
         kind: TurnKind::TaskResult,
         channel_instance_id: "c1".into(),
-        conversation_ref: "room".into(),
+        // One running row per conversation key (migration 0114).
+        conversation_ref: format!("room-{id}"),
         principal_id: w.user,
         conversation_id: Some(w.conv),
         source_ref: None,
@@ -50,6 +52,8 @@ async fn running(w: &World, owner: Uuid, lease_offset_secs: i64) -> Uuid {
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let mut conn = w.pool.acquire().await.unwrap();
     insert_running(&mut conn, &t).await.unwrap();
@@ -200,6 +204,7 @@ async fn claim_recoverable_takes_dead_owner_rows_whatever_their_lease_and_lapsed
         me,
         dead_owners: &[dead],
         hold_resumable: false,
+        claimable_queued: None,
     };
     let got = claim(&w, &scope, 100, &[]).await;
     assert_eq!(got, vec![dead_fresh, live_lapsed, nil]);
@@ -219,6 +224,7 @@ async fn claim_recoverable_orders_by_created_at_honours_exclude_and_skips_locked
         me,
         dead_owners: &[dead],
         hold_resumable: false,
+        claimable_queued: None,
     };
     assert_eq!(claim(&w, &scope, 100, &[]).await, ids.to_vec());
     assert_eq!(
@@ -256,12 +262,14 @@ async fn the_version_hold_leaves_running_rows_unless_lapsed_more_than_60_seconds
         me,
         dead_owners: &[dead],
         hold_resumable: true,
+        claimable_queued: None,
     };
     assert_eq!(claim(&w, &held, 100, &[]).await, vec![lapsed90, q]);
     let open = ClaimScope {
         me,
         dead_owners: &[dead],
         hold_resumable: false,
+        claimable_queued: None,
     };
     assert_eq!(claim(&w, &open, 100, &[]).await.len(), 4);
 }
@@ -498,10 +506,12 @@ async fn under_the_hold_a_live_owners_and_a_nil_owners_running_rows_wait_until_l
         me,
         dead_owners: &[],
         hold_resumable: true,
+        claimable_queued: None,
     };
     assert_eq!(claim(&w, &held, 100, &[]).await, vec![live_65, nil_65]);
     let open = ClaimScope {
         hold_resumable: false,
+        claimable_queued: None,
         ..held
     };
     assert_eq!(

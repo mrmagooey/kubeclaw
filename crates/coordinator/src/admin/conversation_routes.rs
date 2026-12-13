@@ -132,8 +132,10 @@ pub async fn delete_conversation_route(
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
         &state.turns,
+        &state.pool,
         &key,
         Canceller::Admin(principal),
+        "delete",
         state.conversation_busy_wait,
         BUSY_POLL,
     )

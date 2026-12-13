@@ -46,7 +46,6 @@ use futures::FutureExt;
 use kubeclaw_proto::channel::Error as WireError;
 use kubeclaw_store::fence::Fence;
 use kubeclaw_store::turn::{self as store, EndReason, ResumeRecord, TurnKind, TurnRow, TurnState};
-use kubeclaw_store::PrincipalId;
 use sqlx::{Acquire, PgPool};
 use uuid::Uuid;
 
@@ -270,6 +269,13 @@ fn end_error(reason: EndReason, lease_lost: bool) -> WireError {
             message: super::LEASE_LOST_MESSAGE.to_string(),
         };
     }
+    // A cancel flag that outlived its owner (the resume gate): the same code a live cancel ends with.
+    if reason == EndReason::Cancelled {
+        return WireError {
+            code: super::TURN_CANCELLED_CODE.to_string(),
+            message: super::TURN_CANCELLED_MESSAGE.to_string(),
+        };
+    }
     WireError {
         code: RESTARTED_CODE.to_string(),
         message: match reason {
@@ -300,6 +306,44 @@ pub(super) fn taken_fence(me: Uuid, row: &TurnRow) -> Fence {
     }
 }
 
+/// Takes a queued inbound row over for `me`. Active mode claims it as the database slot's compare-and-set does (owner and execution as
+/// read, `admitted_by = me`), so a former holder's promotion is fenced; single mode keeps the plain takeover.
+async fn take_queued(
+    conn: &mut sqlx::PgConnection,
+    rec: &Recovery,
+    row: &TurnRow,
+    me: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if rec.deps.turn_control.db_slots().is_none() {
+        return store::take_over(conn, row.id, me, LEASE).await;
+    }
+    // The claim query's `FOR UPDATE SKIP LOCKED` still holds the row, so the compare-and-set below cannot lose to another replica.
+    kubeclaw_store::turn_slot::claim_queued(conn, &Fence::of(row), me, LEASE).await
+}
+
+/// A dead owner's maintenance row (a delete, erase, retention or heal holder that never finished): taken over and ended `interrupted`
+/// with no End frame (it has no channel turn), no heal and no approval work, so the key it blocked admits again.
+async fn settle_maintenance(
+    conn: &mut sqlx::PgConnection,
+    me: Uuid,
+    mut row: TurnRow,
+) -> Result<RowOutcome, sqlx::Error> {
+    if !store::take_over(&mut *conn, row.id, me, LEASE).await? {
+        return Ok(RowOutcome::Skipped);
+    }
+    row.execution += 1;
+    store::end(&mut *conn, &taken_fence(me, &row), EndReason::Interrupted)
+        .await
+        .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
+    Ok(RowOutcome::Settled(Box::new(Settled {
+        row,
+        reason: EndReason::Interrupted,
+        label: None,
+        send: false,
+        lease_lost: false,
+    })))
+}
+
 /// Settles one claimed row inside `conn` (a savepoint): the writes only, no I/O outside the database.
 async fn settle_row(
     conn: &mut sqlx::PgConnection,
@@ -316,6 +360,10 @@ async fn settle_row(
         .is_some_and(|deadline| deadline >= now);
     let mut label = None;
     let reason = match (row.kind, row.state) {
+        (TurnKind::Maintenance, _) => return settle_maintenance(conn, me, row).await,
+        // The resume gate (HA-D10): a flag that outlived its owner ends the row, whatever its state; a flagged `running` row is never
+        // resumed and a flagged `queued` row is never run.
+        _ if row.cancel_requested_at.is_some() => EndReason::Cancelled,
         // Every pass decides every `running` row (spec 8; HA-D5).
         (_, TurnState::Running) => {
             let facts = DbFacts {
@@ -354,13 +402,17 @@ async fn settle_row(
                 .clone()
                 .and_then(|v| serde_json::from_value::<InboundTurnPayload>(v).ok());
             match payload {
-                Some(p) if store::take_over(&mut *conn, row.id, me, LEASE).await? => {
+                Some(p) => {
+                    // A refused claim means the row ended or another claimant took it meanwhile: nothing of ours to end or run.
+                    if !take_queued(&mut *conn, rec, &row, me).await? {
+                        return Ok(RowOutcome::Skipped);
+                    }
                     let mut row = row;
                     row.execution += 1;
                     return Ok(RowOutcome::Resume(Box::new((row, p))));
                 }
                 // No readable payload (cannot happen: it is nulled only with the user row or at the end): nothing to run.
-                _ => EndReason::Expired,
+                None => EndReason::Expired,
             }
         }
         (_, TurnState::Queued) => EndReason::Expired,
@@ -374,7 +426,7 @@ async fn settle_row(
     let mut row = row;
     row.execution += 1;
     let fence = taken_fence(me, &row);
-    if reason == EndReason::Interrupted
+    if matches!(reason, EndReason::Interrupted | EndReason::Cancelled)
         && row.state == TurnState::Running
         && end_already_routed(&mut *conn, &row).await?
     {
@@ -394,7 +446,7 @@ async fn settle_row(
     store::end(&mut *conn, &fence, reason)
         .await
         .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
-    if reason == EndReason::Interrupted {
+    if matches!(reason, EndReason::Interrupted | EndReason::Cancelled) {
         // The turn's pending, non-parked approvals can never be decided now (no live registry holds them).
         kubeclaw_store::approval_request::cancel_pending_for_turn(&mut *conn, &row.id.to_string())
             .await?;
@@ -451,6 +503,12 @@ impl Run {
             Run::Queued(row, _) | Run::Resumed(row, _) => row,
         }
     }
+
+    fn into_row(self) -> TurnRow {
+        match self {
+            Run::Queued(row, _) | Run::Resumed(row, _) => row,
+        }
+    }
 }
 
 /// One claim transaction of a pass: claims up to `limit` rows (those of the `dead` owners whatever their lease, and the lapsed ones),
@@ -484,6 +542,8 @@ async fn claim_batch(
         me,
         dead_owners: dead,
         hold_resumable: hold,
+        // Active mode: queued rows nobody holds, and the stale head of a key, are claimable too (HA-D9).
+        claimable_queued: rec.deps.turn_control.db_slots().map(|_| rec.max_age),
     };
     let rows = store::claim_recoverable_excluding(&mut tx, &scope, limit, exclude).await?;
     claimed.fetched = i64::try_from(rows.len()).unwrap_or(i64::MAX);
@@ -736,10 +796,12 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
             return Vec::new();
         }
     };
+    let queued = list_unwaited_queued(rec, &live).await;
     let orphans: HashSet<Uuid> = rows
         .iter()
         .filter(|r| !control.is_live(&r.id.to_string()))
         .map(|r| r.id)
+        .chain(queued.iter().map(|r| r.id))
         .collect();
     let confirmed: HashSet<Uuid> = {
         let mut seen = rec.orphan_seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -791,7 +853,80 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
             lease_lost,
         });
     }
+    for row in queued.into_iter().filter(|r| confirmed.contains(&r.id)) {
+        out.extend(end_unwaited_queued(rec, row).await);
+    }
     out
+}
+
+/// The `queued` rows this process owns, older than one lease, that no wait holds: active mode only (a row waits in the database, and
+/// its waiter is the only thing that promotes or ends it). The live turns and the waits in flight are left out in SQL.
+async fn list_unwaited_queued(rec: &Recovery, live: &[Uuid]) -> Vec<TurnRow> {
+    let Some(slots) = rec.deps.turn_control.db_slots() else {
+        return Vec::new();
+    };
+    let mut exclude = live.to_vec();
+    exclude.extend(slots.waiting_ids());
+    let me = rec.deps.background.instance_id();
+    match store::list_queued_owned_older_than(&rec.deps.pool, me, LEASE, &exclude, CLAIM_LIMIT)
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| !slots.is_waiting(r.id))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "recovery: listing this process's queued rows for the orphan sweep failed");
+            Vec::new()
+        }
+    }
+}
+
+/// Ends a queued row of this process that has had no waiter for two passes (its task was aborted or lost, so nothing would ever promote
+/// or end it, and every later row of the key and every delete would wait behind it): `interrupted` under the row's own fence, its
+/// dedupe key released so the platform's redelivery is not suppressed, and the coded End sent (the user is told, as for any
+/// interrupted turn). A wait that started or a row that left the state since the listing wins.
+async fn end_unwaited_queued(rec: &Recovery, row: TurnRow) -> Option<Settled> {
+    let pool = &rec.deps.pool;
+    let id = row.id.to_string();
+    if rec.deps.turn_control.is_live(&id)
+        || rec
+            .deps
+            .turn_control
+            .db_slots()
+            .is_some_and(|s| s.is_waiting(row.id))
+    {
+        return None;
+    }
+    match store::end(pool, &Fence::of(&row), EndReason::Interrupted).await {
+        Ok(true) => {}
+        Ok(false) | Err(kubeclaw_store::fence::FenceError::Fenced) => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %row.id, "recovery: ending a queued turn row without a waiter failed; retrying at the next pass");
+            return None;
+        }
+    }
+    tracing::warn!(turn_id = %row.id, "recovery: a queued turn row of this process has no waiter; ending it interrupted");
+    let idem = row
+        .payload
+        .clone()
+        .and_then(|v| serde_json::from_value::<InboundTurnPayload>(v).ok())
+        .and_then(|p| p.idem);
+    if let Some(key) = idem {
+        if let Err(e) =
+            kubeclaw_store::inbound::release_inbound_seen(pool, &row.channel_instance_id, &key)
+                .await
+        {
+            tracing::error!(error = %e, turn_id = %row.id, "recovery: releasing the dedupe key of an unwaited queued turn failed");
+        }
+    }
+    Some(Settled {
+        row,
+        reason: EndReason::Interrupted,
+        label: None,
+        send: true,
+        lease_lost: false,
+    })
 }
 
 /// Best effort after a failed write on a row this process took over: parks it under the nil owner with a lapsed lease so the periodic pass
@@ -842,6 +977,25 @@ async fn admit_runs(
                 idempotency_key: None,
             },
         };
+        // Active mode: a recovered queued row waits for its slot in the database (queue order, no per-key cap: the row was admitted
+        // once), whatever order the rows were claimed in.
+        if let (Run::Queued(..), Some(slots)) = (&run, rec.deps.turn_control.db_slots()) {
+            counts.resumed += 1;
+            note_recovered("resumed", 1);
+            let me = rec.deps.background.instance_id();
+            let wait = super::db_slots::DbWait::row(
+                slots.clone(),
+                rec.deps.turn_control.clone(),
+                key,
+                taken_fence(me, run.row()),
+                adm,
+            );
+            spawns.push(Spawn {
+                row: run.into_row(),
+                run: SpawnKind::Queued(Waiting::Db(wait)),
+            });
+            continue;
+        }
         let entered = rec.deps.turn_control.enter_recovered(key, adm);
         match run {
             Run::Queued(row, _) => match entered {
@@ -962,6 +1116,25 @@ pub async fn end_resume_refused(
     send_end(deps, sink, row, EndReason::Interrupted, false).await;
 }
 
+/// Whether a settled row's history is healed: an interrupted turn, or a `running` one the resume gate ended cancelled (it was cut
+/// mid-turn just the same; a cancelled `queued` row never ran).
+fn needs_heal(s: &Settled) -> bool {
+    (s.reason == EndReason::Interrupted && s.row.state != TurnState::Queued)
+        || (s.reason == EndReason::Cancelled && s.row.state == TurnState::Running)
+}
+
+/// Audits a row the resume gate ended cancelled, naming the requester as the live cancel paths do (`audit_turn_cancel`): a flag with no
+/// requester (the erase's) names the row's channel instance.
+async fn audit_gate_cancel(rec: &Recovery, row: &TurnRow) {
+    let by = super::db_slots::canceller_of(
+        row.cancel_requested_by,
+        kubeclaw_store::PrincipalId(row.principal_id),
+        &row.channel_instance_id,
+    );
+    tracing::info!(turn_id = %row.id, requested_by = ?row.cancel_requested_by, "recovery: a cancel flag outlived its owner; ended the row cancelled");
+    super::audit_turn_cancel(&rec.deps.pool, &row.id.to_string(), &by).await;
+}
+
 /// Eager heal of the interrupted turns' histories, AFTER the claim transaction (so the row locks are not held across it), HOLDING
 /// the conversation's slot: a live turn that started meanwhile cannot then be handed a synthetic `tool_result` for its own in-flight
 /// `tool_use`. A busy slot skips the heal (the next turn's lazy heal covers it; a key reserved by a resumed row is skipped the same way,
@@ -970,21 +1143,15 @@ pub async fn end_resume_refused(
 /// gauge) and `snapshot()` (the admin turn list), and the scheduler and delivery `try_start` see the key as busy, for the heal only.
 async fn heal_interrupted(rec: &Recovery, settled: &[Settled]) {
     let pool = &rec.deps.pool;
-    for s in settled
-        .iter()
-        .filter(|s| s.reason == EndReason::Interrupted)
-    {
+    for s in settled.iter().filter(|s| needs_heal(s)) {
         let Some(conv) = s.row.conversation_id else {
             continue;
         };
-        let adm = Admission {
-            turn_id: Uuid::new_v4().to_string(),
-            owner: Owner::new(PrincipalId(s.row.principal_id), ""),
-            idempotency_key: None,
-        };
         let key = SlotKey::new(&s.row.channel_instance_id, &s.row.conversation_ref);
-        let Some(_slot) = rec.deps.turn_control.try_start(key, adm) else {
-            tracing::debug!(turn_id = %s.row.id, "recovery: a live turn holds the conversation; the orphan tool_use heal is left to its next turn");
+        let Some(slot) =
+            super::maintenance::acquire(&rec.deps.turn_control, &key, "heal", false).await
+        else {
+            tracing::debug!(turn_id = %s.row.id, "recovery: a live turn or an admission in flight holds the conversation; the orphan tool_use heal is left to its next turn");
             continue;
         };
         match super::heal_orphan_tool_uses(pool, kubeclaw_store::conversation::ConversationId(conv))
@@ -997,6 +1164,7 @@ async fn heal_interrupted(rec: &Recovery, settled: &[Settled]) {
                 tracing::error!(error = ?e, turn_id = %s.row.id, "recovery: healing an interrupted turn's history failed")
             }
         }
+        slot.finish().await;
     }
 }
 
@@ -1010,6 +1178,8 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
             }
             // A row whose End had already gone out: settled, nothing sent, not an interruption.
             EndReason::Completed => {}
+            // The resume gate's cancel: audited like a live cancel, and in no recovery counter (it was neither cut nor expired).
+            EndReason::Cancelled => audit_gate_cancel(rec, &s.row).await,
             _ => {
                 counts.expired += 1;
                 note_recovered("expired", 1);
@@ -1046,6 +1216,8 @@ fn start_runs(rec: &Recovery, spawns: Vec<Spawn>) {
 enum Waiting {
     Granted(super::control::SlotGuard),
     Queued(super::control::Waiter),
+    /// Active mode: the row waits in the database.
+    Db(super::db_slots::DbWait),
 }
 
 /// Runs one resumed row on a detached task: waits for the slot, then the shared gates-and-run function. A panic ends the row `failed`.
@@ -1060,6 +1232,7 @@ fn spawn_run(rec: &Recovery, row: TurnRow, waiting: Waiting) {
             let grant = match waiting {
                 Waiting::Granted(g) => Ok(g),
                 Waiting::Queued(w) => w.wait().await,
+                Waiting::Db(w) => w.wait().await,
             };
             crate::channel::run_recovered_inbound(&deps, &sink, row, grant).await
         };
@@ -1201,7 +1374,9 @@ async fn send_end(
         tracing::warn!(turn_id = %turn_id, instance_id = %row.channel_instance_id, "recovery: the End of a recovered turn found no instance; leaving end_routed_at unset");
         return;
     }
-    if row.kind == TurnKind::Scheduled && reason == EndReason::Interrupted {
+    if row.kind == TurnKind::Scheduled
+        && matches!(reason, EndReason::Interrupted | EndReason::Cancelled)
+    {
         settle_scheduled_pending(
             deps,
             sink,

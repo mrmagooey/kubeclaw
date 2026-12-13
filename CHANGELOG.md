@@ -141,6 +141,11 @@ What changed in the coordinator, broker, store and deploy manifests. None of it 
 
 #### Added (since the 2026-10-15 heading)
 
+- Coordinator: a conversation runs one turn at a time at the database level (coordinator HA, R7). One migration, no operator setting changes. This release must be installed with a full stop (scale the coordinator to 0, upgrade, scale up), not a rolling update; a rolling update stalls with the new pod not ready, and an older binary refuses the newer schema (see INSTALL).
+  - Migration 0114 adds a unique index that allows one `running` turn row per conversation, the columns `turn.queue_seq`, `turn.admitted_by` and `turn.owner_subject`, the turn kind `maintenance`, and a trigger that sends a change notification when a `running` or `queued` turn row ends. Highest accepted risk stays 502.
+  - Stop the running coordinator before starting this release; do not roll across it. At migration time any older duplicate `running` rows of one conversation are ended `interrupted` (the newest is kept), so the index can be created. The migration rewrites every `turn` row once (`queue_seq` backfill), so it takes longer on a large table and needs temporary extra space until vacuum. Migration 0115 adds an index on the turn table's conversation key and state.
+  - `/stop`, deleting a conversation and erasing a user now also record a cancel request on the unfinished turn rows of the conversation; the reply and the local cancel are unchanged.
+  - A schedule fire or a task delivery whose conversation is busy is deferred as before: the schedule stays due and the delivery is retried, and nothing is charged for the deferred attempt.
 - Coordinator: change notifications and the admin cancel flag (coordinator HA, R6). One migration, no operator setting changes.
   - Migration 0113 adds `turn.cancel_requested_at` and `turn.cancel_requested_by` (nullable; no backfill). Highest accepted risk stays 502.
   - Each coordinator now keeps one more dedicated Postgres connection for change notifications (LISTEN), outside `KUBECLAW_DB_MAX_CONNECTIONS` and counted against the server's `max_connections`; polls cover it while it is down. New loops `signal_bus` and `turn_cancel_poll`, new series `kubeclaw_signal_bus_reconnects_total` and `kubeclaw_signal_bus_connected`.

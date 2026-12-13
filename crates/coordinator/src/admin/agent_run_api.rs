@@ -833,8 +833,10 @@ pub(crate) async fn delete(
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
         &state.turns,
+        &state.pool,
         &key,
         Canceller::Principal(principal),
+        "delete",
         state.conversation_busy_wait,
         BUSY_POLL,
     )

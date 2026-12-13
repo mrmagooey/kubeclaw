@@ -13,11 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_proto::channel::{DeleteConversationRequest, DeleteConversationResponse};
-use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
 use tonic::{Request, Response, Status};
 
 use super::history;
-use crate::turn::control::{Admission, Canceller, Owner, SlotGuard, SlotKey, TurnControl};
+use crate::turn::control::{Canceller, SlotKey, TurnControl};
+use crate::turn::maintenance::{self, MaintenanceSlot};
 use crate::turn::TurnDeps;
 
 /// How long a delete waits for the conversation's turn slot before answering ABORTED.
@@ -25,27 +25,67 @@ pub const DEFAULT_BUSY_WAIT: Duration = Duration::from_secs(10);
 /// Pause between cancel/try_start passes.
 pub const BUSY_POLL: Duration = Duration::from_millis(100);
 
-/// Cancels everything on `key` and takes its running slot, retrying until `busy_wait` elapses (a new inbound can enqueue
-/// between passes, so each pass cancels again). The guard is the existing "conversation lock" idiom (schedule fire, task
-/// delivery). Each `try_start` needs a fresh turn id. `None` = the slot could not be taken in time (also what a shut-down
-/// `TurnControl` yields: the process is stopping).
-pub(crate) async fn acquire_slot(
+/// How long the row flags of one `acquire_slot` pass may take (the local cancel stands whatever they do).
+const FLAG_BOUND: Duration = Duration::from_secs(2);
+
+/// Flags every unfinished turn of `key`, on every replica, as cancel-requested by `by` (HA-D10), in one transaction bounded at
+/// [`FLAG_BOUND`]. Single mode writes the flags too (one code path). A failed or timed-out write is logged: the local cancel stands.
+async fn flag_conversation(pool: &sqlx::PgPool, key: &SlotKey, by: &Canceller) {
+    let scope = kubeclaw_store::turn_slot::CancelScope::Conversation {
+        instance: &key.channel_instance,
+        conversation_ref: &key.conversation_ref,
+    };
+    let by = by.principal().map(|p| p.0);
+    let flagged = async {
+        let mut tx = pool.begin().await?;
+        kubeclaw_store::turn_slot::request_cancel_scope(&mut tx, scope, by).await?;
+        tx.commit().await
+    };
+    match tokio::time::timeout(FLAG_BOUND, flagged).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, instance_id = %key.channel_instance, "flagging the conversation's turns failed; the local cancel stands"),
+        Err(_) => tracing::warn!(instance_id = %key.channel_instance, "flagging the conversation's turns timed out; the local cancel stands"),
+    }
+}
+
+/// Cancels everything on `key` and takes its slot for `holder`, retrying until `busy_wait` elapses (a new inbound can enqueue between
+/// passes, so each pass cancels again). Every pass cancels the local turns and flags the rows of every replica (the pool of the
+/// control's slot waiter, or `pool`); in active mode the slot is then a maintenance row that needs the key empty, so a flagged queued
+/// row is ended by its waiter, and its End sent, before the erase deletes it. The guard is the existing "conversation lock" idiom.
+/// `None` = the slot could not be taken in time (also what a shut-down `TurnControl` yields: the process is stopping).
+pub async fn acquire_slot(
     control: &Arc<TurnControl>,
+    pool: &sqlx::PgPool,
     key: &SlotKey,
     by: Canceller,
+    holder: &'static str,
     busy_wait: Duration,
     poll: Duration,
-) -> Option<SlotGuard> {
+) -> Option<MaintenanceSlot> {
+    let flag = || flag_conversation(pool, key, &by);
+    acquire_with(control, key, &by, holder, busy_wait, poll, flag).await
+}
+
+/// [`acquire_slot`] with the row flagging as a parameter (the unit tests have no database).
+async fn acquire_with<F, Fut>(
+    control: &Arc<TurnControl>,
+    key: &SlotKey,
+    by: &Canceller,
+    holder: &'static str,
+    busy_wait: Duration,
+    poll: Duration,
+    flag: F,
+) -> Option<MaintenanceSlot>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let deadline = tokio::time::Instant::now() + busy_wait;
     loop {
         control.cancel_key(key, by.clone());
-        let admission = Admission {
-            turn_id: format!("delete-{}", uuid::Uuid::new_v4()),
-            owner: Owner::new(PrincipalId(ANONYMOUS_PRINCIPAL), ""),
-            idempotency_key: None,
-        };
-        if let Some(guard) = control.try_start(key.clone(), admission) {
-            return Some(guard);
+        flag().await;
+        if let Some(slot) = maintenance::acquire(control, key, holder, true).await {
+            return Some(slot);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;
@@ -65,10 +105,12 @@ pub async fn delete_conversation(
         return Err(Status::invalid_argument("conversation_ref is required"));
     }
     let key = SlotKey::new(&instance, &req.conversation_ref);
-    let Some(_slot) = acquire_slot(
+    let Some(slot) = acquire_slot(
         &deps.turn_control,
+        &deps.pool,
         &key,
         Canceller::Channel(instance.to_string()),
+        "delete",
         busy_wait,
         BUSY_POLL,
     ).await
@@ -76,7 +118,8 @@ pub async fn delete_conversation(
         tracing::warn!(instance_id = ?instance, "DeleteConversation: the conversation's turn slot was not released in time");
         return Err(Status::aborted("conversation busy, retry"));
     };
-    match kubeclaw_store::conversation::erase(&deps.pool, &instance, &req.conversation_ref).await {
+    let erased = kubeclaw_store::conversation::erase(&deps.pool, &instance, &req.conversation_ref).await;
+    let reply = match erased {
         Ok(Some(c)) => {
             crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &c.cancelled_approvals).await;
             crate::turn::warm::delete_pods(deps.jobs.as_ref(), &c.warm_pods).await;
@@ -98,8 +141,10 @@ pub async fn delete_conversation(
             tracing::error!(error = %e, instance_id = ?instance, "DeleteConversation failed; nothing was erased");
             Err(Status::internal("conversation deletion failed"))
         }
-    }
-    // `_slot` drops here, after the commit: a message that queued meanwhile now runs and creates a fresh conversation.
+    };
+    // The slot is released after the commit: a message that queued meanwhile now runs and creates a fresh conversation.
+    slot.finish().await;
+    reply
 }
 
 #[cfg(test)]
@@ -119,11 +164,12 @@ mod tests {
         }
     }
     const POLL: Duration = Duration::from_millis(10);
+    async fn noflag() {}
 
     #[tokio::test]
     async fn an_idle_key_is_acquired_at_once() {
         let c = Arc::new(TurnControl::default());
-        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(1), POLL).await;
+        let g = acquire_with(&c, &key(), &Canceller::Channel("chan".into()), "delete", Duration::from_secs(1), POLL, noflag).await;
         assert!(g.is_some());
         // While held, nobody else can start on the key.
         assert!(c.try_start(key(), adm("other")).is_none());
@@ -142,7 +188,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             drop(g1);
         });
-        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(2), POLL).await;
+        let g = acquire_with(&c, &key(), &Canceller::Channel("chan".into()), "delete", Duration::from_secs(2), POLL, noflag).await;
         assert!(
             g.is_some(),
             "slot acquired after the cancelled turn released it"
@@ -156,7 +202,7 @@ mod tests {
             panic!()
         };
         let started = std::time::Instant::now();
-        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_millis(150), POLL).await;
+        let g = acquire_with(&c, &key(), &Canceller::Channel("chan".into()), "delete", Duration::from_millis(150), POLL, noflag).await;
         assert!(g.is_none());
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
@@ -176,7 +222,7 @@ mod tests {
             drop(g1);
             w
         });
-        let g = acquire_slot(&c, &key(), Canceller::Channel("chan".into()), Duration::from_secs(2), POLL).await;
+        let g = acquire_with(&c, &key(), &Canceller::Channel("chan".into()), "delete", Duration::from_secs(2), POLL, noflag).await;
         assert!(g.is_some());
         // Only a repeated cancel_key pass cancels t2; otherwise releasing t1 would have granted t2 the slot.
         let w = queued.await.unwrap();
@@ -200,7 +246,7 @@ mod tests {
                 drop(g1);
                 d
             });
-            let g = acquire_slot(&c, &key(), by.clone(), Duration::from_secs(2), POLL).await;
+            let g = acquire_with(&c, &key(), &by, "delete", Duration::from_secs(2), POLL, noflag).await;
             assert!(g.is_some());
             match seen.await.unwrap() {
                 EndDecision::Cancelled(got) => assert_eq!(got, by),

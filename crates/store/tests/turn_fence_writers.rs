@@ -51,6 +51,8 @@ async fn world() -> World {
         owner: A,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let mut conn = pool.acquire().await.unwrap();
     turn::insert_running(&mut conn, &row).await.unwrap();

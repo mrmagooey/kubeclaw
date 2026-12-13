@@ -95,6 +95,8 @@ fn record_fits(kind: TurnKind, rec: &ResumeRecord) -> bool {
         // `pre_input` exists for a scheduled fire only.
         (TurnKind::Scheduled, ResumePhase::PreInput) => rec.schedule_id.is_some(),
         (_, ResumePhase::PreInput) => false,
+        // A maintenance row holds a slot only; it has no input to continue (recovery ends it).
+        (TurnKind::Maintenance, ResumePhase::Input) => false,
         // An inbound record always carries the conversation kind (`InboundTurnPayload::conversation_kind` is not optional and is copied in
         // the user-row transaction): a record without it is damaged, and the group gate must not read the missing kind as a direct chat.
         (TurnKind::Inbound, ResumePhase::Input) => {
@@ -204,6 +206,8 @@ async fn check_facts(row: &TurnRow, rec: &ResumeRecord, src: &dyn FactSource) ->
             }
             None
         }
+        // A maintenance row is never resumed.
+        TurnKind::Maintenance => return Err(refuse(Outcome::Refused)),
     };
     // 8. The safety nets (8.3).
     if let Some(input_last_id) = rec.input_last_id {
@@ -523,6 +527,7 @@ mod tests {
                 r.task_ids = vec![Uuid::new_v4(), Uuid::new_v4()];
                 r.group_id = Some(Uuid::new_v4());
             }
+            TurnKind::Maintenance => {}
         }
         r
     }
@@ -550,6 +555,9 @@ mod tests {
             execution: 0,
             cancel_requested_at: None,
             cancel_requested_by: None,
+            queue_seq: 0,
+            admitted_by: None,
+            owner_subject: None,
         }
     }
 
