@@ -374,7 +374,7 @@ pub async fn cancel_pending_for_turn_fenced(
 }
 
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
-/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Also prunes the event log. Returns the number of rows removed.
+/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Also prunes the event log, but the returned count is request rows only.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
     let mut total: u64 = 0;
     loop {

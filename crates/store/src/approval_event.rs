@@ -54,10 +54,10 @@ pub async fn read_after(
             Ok(EventRow {
                 id: r.try_get("id")?,
                 approval_id: r.try_get("approval_id")?,
-                kind: if kind == "created" {
-                    EventKind::Created
-                } else {
-                    EventKind::Resolved
+                kind: match kind.as_str() {
+                    "created" => EventKind::Created,
+                    "resolved" => EventKind::Resolved,
+                    other => anyhow::bail!("unknown approval_event kind {other:?}"),
                 },
                 principal: r.try_get("principal")?,
                 state: r.try_get::<Option<String>, _>("state")?.unwrap_or_default(),
@@ -69,12 +69,22 @@ pub async fn read_after(
 }
 
 /// The last id the sequence assigned (`0` when it was never called), so it survives a prune that empties the table.
+///
+/// Read inside a short transaction that first takes the global event lock: a committer that has called `nextval` holds that lock until
+/// its commit, so the id returned here is always visible. Callers must read `head` BEFORE their row snapshot, so any event after the
+/// snapshot has an id above it.
 pub async fn head(pool: &PgPool) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('approval_event', 0))")
+        .execute(&mut *tx)
+        .await?;
+    let id = sqlx::query_scalar(
         "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM approval_event_id_seq",
     )
-    .fetch_one(pool)
-    .await?)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 /// The oldest and newest held ids (`None` on an empty table).

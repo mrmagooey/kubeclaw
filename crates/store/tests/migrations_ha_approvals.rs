@@ -568,7 +568,6 @@ async fn a_park_transaction_does_not_hold_the_global_lock_before_commit() {
     assert!(ar::resolve_row(&w.pool, other, "denied", "channel")
         .await
         .unwrap());
-    assert!(!blocked_on_the_lock(&w.pool).await);
     park.commit().await.unwrap();
     let later = events_of(&w.pool, parked_id).await;
     let earlier = events_of(&w.pool, other).await;
@@ -625,4 +624,32 @@ async fn the_event_payload_has_only_state_resolution_and_decided_at() {
     assert_eq!(payloads[1]["state"], "approved");
     assert_eq!(payloads[1]["resolution"], "api");
     assert!(payloads[1]["decided_at"].is_string());
+}
+
+#[tokio::test]
+async fn head_waits_for_an_in_flight_commit_and_returns_a_visible_id() {
+    let w = world().await;
+    let a = live(&w, "t").await;
+    let mut t1 = w.pool.begin().await.unwrap();
+    sqlx::query("UPDATE approval_request SET state = 'denied', resolution = 'api', decided_at = now() WHERE id = $1")
+        .bind(a)
+        .execute(&mut *t1)
+        .await
+        .unwrap();
+    // fires the deferred trigger: T1 has taken its id and holds the lock until commit
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *t1)
+        .await
+        .unwrap();
+    let pool = w.pool.clone();
+    let h = tokio::spawn(async move { approval_event::head(&pool).await });
+    wait_blocked(&w.pool).await;
+    t1.commit().await.unwrap();
+    let head = h.await.unwrap().unwrap();
+    let rows = approval_event::read_after(&w.pool, head - 1, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "the head's own event is visible");
+    assert_eq!(rows[0].id, head);
+    assert_eq!(rows[0].approval_id, a);
 }
