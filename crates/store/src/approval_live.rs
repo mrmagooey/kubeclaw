@@ -149,6 +149,10 @@ type ClassifyRow = (String, bool, bool, bool, bool, bool);
 /// audit row too) and the refusal is classified read-only. A deadlock or serialization failure is retried once; a failed commit (the
 /// event lock's 2 s timeout, 55P03) is an error and the row stays pending (fail closed).
 pub async fn decide_live(pool: &PgPool, d: &LiveDecision<'_>) -> anyhow::Result<LiveOutcome> {
+    debug_assert!(
+        d.digest.is_some() || matches!(d.check, Check::Code { .. }),
+        "a live decision binds to the digest the decider saw; only a code decision may omit it"
+    );
     crate::approval_request::retry_once(|| decide_live_once(pool, d)).await
 }
 
@@ -367,11 +371,14 @@ pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<Approva
 }
 
 /// The instance that owns approval `id`: its turn's `owner_instance` (a `maintenance` row holds a slot and never owns an approval), else
-/// its agent run's. Never the turn's `admitted_by`: a queued turn claimed by a peer is owned by the claimer (R10 forwards by this).
+/// its agent run's. The turn is matched on its primary key (`turn_id` is text; a value that is not a canonical uuid, such as a test id,
+/// names no turn and cannot make the cast fail). Never the turn's `admitted_by`: a queued turn claimed by a peer is owned by the claimer (R10 forwards by this).
 pub async fn owner_of_approval(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE( \
-             (SELECT t.owner_instance FROM turn t WHERE t.id::text = a.turn_id AND t.kind <> 'maintenance'), \
+             (SELECT t.owner_instance FROM turn t WHERE t.id = CASE WHEN a.turn_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                                                                   THEN a.turn_id::uuid END \
+                                                    AND t.kind <> 'maintenance'), \
              (SELECT r.owner_instance FROM agent_run r WHERE r.id = a.agent_run_id)) \
          FROM approval_request a WHERE a.id = $1",
     )

@@ -940,3 +940,88 @@ async fn state_of_reports_the_delegate_and_none_for_a_missing_row() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn a_turn_id_that_is_not_a_uuid_has_no_owner_and_cannot_fail_the_lookup() {
+    let w = world().await;
+    for odd in [
+        "not-a-uuid",
+        "",
+        "0123456789abcdef0123456789abcdef",
+        "{00000000-0000-0000-0000-000000000000}",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+    ] {
+        let mut a = req(w.alice);
+        a.turn_id = odd.to_string();
+        insert(&w, &a).await;
+        assert_eq!(
+            ar::owner_of_approval(&w.pool, a.id).await.unwrap(),
+            None,
+            "turn_id {odd:?}"
+        );
+    }
+    // Only the canonical lowercase text names a turn (the form every turn id is stored in).
+    let (turn, owner) = (Uuid::new_v4(), Uuid::new_v4());
+    insert_turn(&w, turn, "inbound", owner, None).await;
+    let mut a = req(w.alice);
+    a.turn_id = turn.to_string().to_uppercase();
+    insert(&w, &a).await;
+    assert_eq!(
+        ar::owner_of_approval(&w.pool, a.id).await.unwrap(),
+        None,
+        "the stored form is the lowercase text of the uuid, as before"
+    );
+}
+
+#[tokio::test]
+#[should_panic(expected = "binds to the digest")]
+async fn an_api_decision_without_a_digest_is_a_caller_bug() {
+    let w = world().await;
+    let a = req(w.alice);
+    insert(&w, &a).await;
+    let dec = decision(
+        a.id,
+        ParkedDecision::Approve,
+        Decider::Owner(w.alice),
+        Check::Api { principal: w.alice },
+        None,
+    );
+    let _ = ar::decide_live(&w.pool, &dec).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "binds to the digest")]
+async fn an_admin_decision_without_a_digest_is_a_caller_bug() {
+    let w = world().await;
+    let a = req(w.alice);
+    insert(&w, &a).await;
+    let dec = decision(
+        a.id,
+        ParkedDecision::Deny,
+        Decider::Operator,
+        Check::Admin,
+        None,
+    );
+    let _ = ar::decide_live(&w.pool, &dec).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "binds to the digest")]
+async fn a_channel_decision_without_a_digest_is_a_caller_bug() {
+    let w = world().await;
+    let a = req(w.alice);
+    insert(&w, &a).await;
+    let check = Check::Channel {
+        instance: "c1",
+        conversation_ref: "room",
+        subject: None,
+    };
+    let dec = decision(
+        a.id,
+        ParkedDecision::Approve,
+        Decider::Owner(w.alice),
+        check,
+        None,
+    );
+    let _ = ar::decide_live(&w.pool, &dec).await;
+}
