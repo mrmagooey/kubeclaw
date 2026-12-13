@@ -1,13 +1,14 @@
 //! The owner's side of a durable admin cancel (HA R6, HA-D10). Any replica's admin cancel flags the `turn` row
 //! ([`kubeclaw_store::turn::request_cancel`]) and notifies `kc_cancel`; the replica that owns the row finds its own flagged turns and
 //! cancels them in its [`TurnControl`]. A notify only makes the pass early: the poll finds the flag when the notify was lost, and the
-//! pass never writes. A flagged row with no live turn here (a queued row not yet in memory, one whose owner died) is left for the
-//! resume gate (R7).
+//! pass never writes. A flagged row with no live turn here (one whose owner died) is left for the resume gate (R7); a flagged `queued`
+//! row is left to its waiter in active mode ([`super::db_slots::DbSlots::wait`] ends it).
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_store::turn::TurnState;
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,6 +29,11 @@ pub async fn pass(pool: &PgPool, instance: Uuid, turns: &TurnControl) -> anyhow:
         let rows =
             kubeclaw_store::turn::list_cancel_requested(pool, instance, after, BATCH).await?;
         for row in &rows {
+            // Active mode: a queued row waits in its admitter's slot waiter, which ends it `cancelled` itself. (Single mode queues in
+            // memory, where this pass is the only cross-replica cancel path of the flag.)
+            if row.state == TurnState::Queued && turns.db_slots().is_some() {
+                continue;
+            }
             // A null requester cancels as the turn's own principal.
             let by = PrincipalId(row.cancel_requested_by.unwrap_or(row.principal_id));
             match turns.cancel_turn(&row.id.to_string(), Canceller::Admin(by)) {
@@ -246,6 +252,60 @@ mod tests {
             "the flag stays for the resume gate"
         );
         assert_eq!(row.state, kubeclaw_store::turn::TurnState::Running);
+    }
+
+    #[tokio::test]
+    async fn a_flagged_queued_row_is_left_to_its_waiter() {
+        let mut w = world().await;
+        // Active mode: queued rows wait in their rows (this test also parks one in memory, which the pass must not touch).
+        let bus = crate::signal_bus::SignalBus::new();
+        w.turns = Arc::new(TurnControl::default().with_db_slots(
+            crate::turn::db_slots::DbSlots::unstarted(
+                w.pool.clone(),
+                &bus,
+                Duration::from_secs(3600),
+            ),
+        ));
+        let (_running, _g) = running(&w, "k1", OWN, true).await;
+        // A second message of the key: its row is `queued` and its turn waits in the control's queue.
+        let id = Uuid::new_v4();
+        let t = NewTurn {
+            id,
+            kind: TurnKind::Inbound,
+            channel_instance_id: "c1".into(),
+            conversation_ref: "k1".into(),
+            principal_id: w.user,
+            conversation_id: None,
+            source_ref: None,
+            payload: None,
+            owner: OWN,
+            lease: Duration::from_secs(60),
+            resume: None,
+            admitted_by: None,
+            owner_subject: None,
+        };
+        let mut tx = w.pool.begin().await.unwrap();
+        admit_inbound_turn(&mut tx, "c1", Some("q1"), &t, false)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let adm = Admission {
+            turn_id: id.to_string(),
+            owner: Owner::new(PrincipalId(w.user), ""),
+            idempotency_key: None,
+        };
+        let waiter = match w.turns.enter(SlotKey::new("c1", "k1"), adm) {
+            Entered::Queued(waiter) => waiter,
+            _ => panic!("expected a busy key"),
+        };
+        request_cancel(&w.pool, id, w.admin).await.unwrap();
+        assert_eq!(pass(&w.pool, OWN, &w.turns).await.unwrap(), 0);
+        assert_eq!(
+            w.turns.counts().queued,
+            1,
+            "the queued turn was not cancelled"
+        );
+        drop(waiter);
     }
 
     #[tokio::test]

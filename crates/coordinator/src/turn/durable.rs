@@ -113,7 +113,7 @@ pub fn turn_link(
 
 /// Removes U+0000 from a text column value (`conversation_ref`, `source_ref`): Postgres TEXT cannot hold it, the same reason
 /// [`scrub_nul`] cleans the payload. The slot key and the row then agree on the scrubbed form.
-fn scrub_str(s: &str) -> String {
+pub(crate) fn scrub_str(s: &str) -> String {
     s.replace('\0', "")
 }
 
@@ -140,7 +140,8 @@ pub fn inbound_row(
         lease: LEASE,
         resume: None,
         admitted_by: None,
-        owner_subject: None,
+        // The payload is nulled once the user message exists; `/stop` must still tell anonymous subjects apart.
+        owner_subject: payload.owner_anon_subject.as_deref().map(scrub_str),
     }
 }
 

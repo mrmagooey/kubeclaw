@@ -1,3 +1,4 @@
+mod admit;
 pub mod auth;
 pub mod delete;
 mod device;
@@ -32,7 +33,7 @@ use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ids::TurnId;
-use crate::turn::control::{Admission, Canceller, Denied, Entered, Owner, SlotGuard, SlotKey};
+use crate::turn::control::{Canceller, Denied, Owner, SlotGuard, SlotKey};
 use crate::turn::{
     audit_turn_cancel, run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps,
     TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE,
@@ -1875,7 +1876,7 @@ async fn handle_inbound_body(
         secret_chat,
         self_erase,
         session_id: _,
-        mut admitted,
+        admitted,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
@@ -1952,7 +1953,10 @@ async fn handle_inbound_body(
                         &owner,
                         Canceller::Principal(owner.principal()),
                     );
-                    if report.any() {
+                    // The same cancel as row flags, for the owner's turns on every replica (running and queued): bounded, and the
+                    // local cancel above stands whatever it does.
+                    let flagged = admit::flag_owner_turns(&deps, &instance_id, &conversation_ref, &owner).await;
+                    if report.any() || flagged > 0 {
                         Reply::Ack(CANCEL_ACK_TEXT)
                     } else {
                         nothing
@@ -2200,134 +2204,19 @@ async fn handle_inbound_body(
         }
         Admit::Message(m) => m,
     };
-    let key = SlotKey::new(&instance_id, &conversation_ref);
-    let admission = Admission {
-        turn_id: turn_id.clone(),
-        owner: m.owner.clone(),
-        idempotency_key: m.idem.clone(),
-    };
-    match deps.turn_control.enter(key, admission) {
-        // Dropped before any turn exists (spec D3), but answered: Start (with the replay's key) + End `duplicate_delivery`.
-        Entered::Duplicate => {
-            tracing::debug!(
-                instance_id = %instance_id,
-                conversation_ref = ?conversation_ref,
-                "dropping an inbound whose idempotency key is already running or queued"
-            );
-            respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-        }
-        Entered::Shutdown => {
-            // The coordinator is shutting down: nothing new is admitted (generic wire text).
-            respond(
-                &sink,
-                &instance_id,
-                &turn_id,
-                &conversation_ref,
-                &bound,
-                Reply::Error {
-                    code: crate::turn::TURN_ERROR_CODE,
-                    message: crate::turn::TURN_ERROR_MESSAGE,
-                },
-            )
-            .await;
-        }
-        Entered::Busy(reason) => {
-            // One wire text for every cause; the cause goes to the log only.
-            tracing::info!(
-                instance_id = %instance_id,
-                conversation_ref = ?conversation_ref,
-                reason = ?reason,
-                "refusing an inbound: conversation busy"
-            );
-            respond(
-                &sink,
-                &instance_id,
-                &turn_id,
-                &conversation_ref,
-                &bound,
-                Reply::Error {
-                    code: CONVERSATION_BUSY_CODE,
-                    message: CONVERSATION_BUSY_MESSAGE,
-                },
-            )
-            .await;
-        }
-        Entered::Running(guard) => match admit_turn(&deps, &instance_id, &turn_id, &conversation_ref, &m, &verified_hash, true).await {
-            // The key was recorded by an earlier delivery (spec R6): answered with Start + End `duplicate_delivery`.
-            Seen::Duplicate => {
-                respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-            }
-            Seen::Failed => {
-                respond(
-                    &sink,
-                    &instance_id,
-                    &turn_id,
-                    &conversation_ref,
-                    &bound,
-                    Reply::Error {
-                        code: IDENTITY_UNAVAILABLE_CODE,
-                        message: IDENTITY_UNAVAILABLE_MESSAGE,
-                    },
-                )
-                .await;
-            }
-            Seen::Proceed => {
-                accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-                admitted.fire();
-                // E16: a roster behind this Inbound waits for `run_accepted` to ensure the conversation row.
-                let ensure = slot.begin_ensure();
-                drop(slot);
-                run_accepted(
-                    &deps,
-                    &sink,
-                    &instance_id,
-                    &turn_id,
-                    conversation_ref,
-                    m,
-                    guard,
-                    Some(ensure),
-                )
-                .await;
-            }
-        },
-        Entered::Queued(waiter) => {
-            // #171: the key is recorded BEFORE the queued Start goes out, so a Start (queued or running) always
-            // means the dedupe key is durable. Whatever ends the wait without the turn running releases it again
-            // (a cancel keeps it: R5). The waiter is dropped first on a duplicate/failure, which removes its queue entry.
-            match admit_turn(&deps, &instance_id, &turn_id, &conversation_ref, &m, &verified_hash, false).await {
-                Seen::Duplicate => {
-                    drop(waiter);
-                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
-                        .await;
-                    return;
-                }
-                Seen::Failed => {
-                    drop(waiter);
-                    respond(
-                        &sink,
-                        &instance_id,
-                        &turn_id,
-                        &conversation_ref,
-                        &bound,
-                        Reply::Error {
-                            code: IDENTITY_UNAVAILABLE_CODE,
-                            message: IDENTITY_UNAVAILABLE_MESSAGE,
-                        },
-                    )
-                    .await;
-                    return;
-                }
-                Seen::Proceed => {}
-            }
-            sink.mark_queued(&turn_id);
-            accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-            admitted.fire();
-            drop(slot);
-            // DEQUEUE: wait for the slot (FIFO), then the same gates and run as a recovered row (`run_dequeued`).
-            let grant = waiter.wait().await;
-            run_dequeued(&deps, &sink, &instance_id, &turn_id, conversation_ref, m, &verified_hash, grant).await;
-        }
-    }
+    admit::admit_and_run(admit::Entering {
+        deps,
+        sink,
+        instance_id,
+        turn_id,
+        conversation_ref,
+        bound,
+        m,
+        verified_hash,
+        admitted,
+        slot,
+    })
+    .await;
 }
 
 /// How [`run_dequeued`] settled a queued turn.

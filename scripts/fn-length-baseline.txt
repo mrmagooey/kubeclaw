@@ -24,7 +24,7 @@ crates/broker/src/proxy.rs::proxy_inner 372
 crates/broker/src/websocket.rs::handle_inner 398
 crates/coordinator/src/channel/inbound_prep.rs::prepare 261
 crates/coordinator/src/channel/mod.rs::handle_connection_body 332
-crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
+crates/coordinator/src/channel/mod.rs::handle_inbound_body 357
 crates/coordinator/src/channel/mod.rs::verify_inbound 210
 # reason: egress visibility E1 (V7) adds KUBECLAW_EGRESS_EVENT_RETENTION_DAYS; E2 (V8) adds KUBECLAW_EGRESS_TAG_GRACE_MS
 crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 236

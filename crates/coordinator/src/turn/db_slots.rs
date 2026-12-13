@@ -16,7 +16,7 @@ use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::control::{Admission, Canceller, Denied, Entered, Grant, SlotKey, TurnControl};
+use super::control::{Admission, Canceller, Denied, Entered, Grant, SlotKey, TurnControl, Waiter};
 use super::durable::{turn_uuid, LEASE};
 use crate::signal_bus::{CancelTopic, QueueTopic, SignalBus, Subscription};
 use crate::signal_keyed::KeyedWaiters;
@@ -241,6 +241,82 @@ impl DbSlots {
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!(error = %e, turn_id, "reading the cancel flag of a registered turn failed; the cancel poll is the backstop")
+            }
+        }
+    }
+}
+
+/// A turn's claim on its conversation slot, held until it is awaited ([`wait`](Self::wait)): either a `queued` row waiting its turn in
+/// the database, or a `running` row granted at admission whose in-memory slot a local turn that just ended still holds. Nothing is
+/// registered (no waiter, no counter) before the wait starts; a dropped claim leaves its row to the lease and recovery.
+pub enum DbWait {
+    Row(Box<RowWait>),
+    Local(Box<LocalWait>),
+}
+
+pub struct RowWait {
+    slots: Arc<DbSlots>,
+    control: Arc<TurnControl>,
+    key: SlotKey,
+    fence: Fence,
+    adm: Admission,
+}
+
+pub struct LocalWait {
+    slots: Arc<DbSlots>,
+    control: Arc<TurnControl>,
+    waiter: Waiter,
+}
+
+impl DbWait {
+    /// The wait of a `queued` row held under `fence` ([`DbSlots::wait`]).
+    pub fn row(
+        slots: Arc<DbSlots>,
+        control: Arc<TurnControl>,
+        key: SlotKey,
+        fence: Fence,
+        adm: Admission,
+    ) -> DbWait {
+        DbWait::Row(Box::new(RowWait {
+            slots,
+            control,
+            key,
+            fence,
+            adm,
+        }))
+    }
+
+    /// The wait of a `running` row for the local slot: `waiter` came from [`TurnControl::enter_granted`].
+    pub fn local(slots: Arc<DbSlots>, control: Arc<TurnControl>, waiter: Waiter) -> DbWait {
+        DbWait::Local(Box::new(LocalWait {
+            slots,
+            control,
+            waiter,
+        }))
+    }
+
+    /// Resolves with the slot, or why the turn will not run (see [`Grant`]). A granted turn has had its cancel flag read once.
+    pub async fn wait(self) -> Grant {
+        match self {
+            DbWait::Row(w) => {
+                let RowWait {
+                    slots,
+                    control,
+                    key,
+                    fence,
+                    adm,
+                } = *w;
+                slots.wait(&control, key, fence, adm).await
+            }
+            DbWait::Local(w) => {
+                let LocalWait {
+                    slots,
+                    control,
+                    waiter,
+                } = *w;
+                let guard = waiter.wait().await?;
+                slots.gate_flag(&control, guard.turn_id()).await;
+                Ok(guard)
             }
         }
     }

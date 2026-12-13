@@ -24,7 +24,12 @@ const CALLERS: &[(&str, &str, usize, &str)] = &[
         1,
         "Post-registration flag gate (HA-D10, R7)",
     ),
-    ("channel/mod.rs", "enter", 1, "Inbound message"),
+    (
+        "channel/admit.rs",
+        "enter",
+        1,
+        "Inbound message (single mode; active mode admits through the database)",
+    ),
     (
         "channel/mod.rs",
         "cancel_for_owner",

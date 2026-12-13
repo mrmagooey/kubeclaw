@@ -338,6 +338,10 @@ pub async fn merge_resume(
     .await
 }
 
+/// The start of a [`AdmitOutcome::KeyOnly`] message when the row insert hit the slot index (a `running` row of the key that a
+/// not-yet-recovered dead owner left): the in-memory slot is already granted, so the turn runs without a durable record.
+pub const SLOT_CONFLICT: &str = "conversation slot conflict";
+
 /// What [`admit_inbound_turn`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
@@ -411,7 +415,11 @@ pub async fn admit_inbound_turn(
         }
         Err(e) => {
             sp.rollback().await?;
-            Ok(AdmitOutcome::KeyOnly(e.to_string()))
+            Ok(AdmitOutcome::KeyOnly(if is_slot_violation(&e) {
+                format!("{SLOT_CONFLICT}: {e}")
+            } else {
+                e.to_string()
+            }))
         }
     }
 }
@@ -964,6 +972,7 @@ pub async fn request_cancel_on(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CancelFlag {
     pub id: Uuid,
+    pub state: TurnState,
     pub principal_id: Uuid,
     pub cancel_requested_by: Option<Uuid>,
     pub cancel_requested_at: DateTime<Utc>,
@@ -979,7 +988,7 @@ pub async fn list_cancel_requested(
 ) -> Result<Vec<CancelFlag>, sqlx::Error> {
     let (after_at, after_id) = after.unzip();
     let rows = sqlx::query(
-        "SELECT id, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
+        "SELECT id, state, principal_id, cancel_requested_by, cancel_requested_at FROM turn \
          WHERE owner_instance = $1 AND cancel_requested_at IS NOT NULL AND state <> 'ended' \
            AND ($2::timestamptz IS NULL OR (cancel_requested_at, id) > ($2, $3)) \
          ORDER BY cancel_requested_at, id LIMIT $4",
@@ -992,8 +1001,10 @@ pub async fn list_cancel_requested(
     .await?;
     rows.iter()
         .map(|r| {
+            let state: String = r.try_get("state")?;
             Ok(CancelFlag {
                 id: r.try_get("id")?,
+                state: decode("state", TurnState::parse(&state))?,
                 principal_id: r.try_get("principal_id")?,
                 cancel_requested_by: r.try_get("cancel_requested_by")?,
                 cancel_requested_at: r.try_get("cancel_requested_at")?,

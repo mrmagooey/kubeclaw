@@ -300,6 +300,25 @@ pub(super) fn taken_fence(me: Uuid, row: &TurnRow) -> Fence {
     }
 }
 
+/// Takes a queued inbound row over for `me`. Active mode claims it as the database slot's compare-and-set does (owner and execution as
+/// read, `admitted_by = me`), so a former holder's promotion is fenced; single mode keeps the plain takeover.
+async fn take_queued(
+    conn: &mut sqlx::PgConnection,
+    rec: &Recovery,
+    row: &TurnRow,
+    me: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if rec.deps.turn_control.db_slots().is_none() {
+        return store::take_over(conn, row.id, me, LEASE).await;
+    }
+    let seen = Fence {
+        turn: row.id,
+        owner: row.owner_instance,
+        execution: row.execution,
+    };
+    kubeclaw_store::turn_slot::claim_queued(conn, &seen, me, LEASE).await
+}
+
 /// Settles one claimed row inside `conn` (a savepoint): the writes only, no I/O outside the database.
 async fn settle_row(
     conn: &mut sqlx::PgConnection,
@@ -354,7 +373,7 @@ async fn settle_row(
                 .clone()
                 .and_then(|v| serde_json::from_value::<InboundTurnPayload>(v).ok());
             match payload {
-                Some(p) if store::take_over(&mut *conn, row.id, me, LEASE).await? => {
+                Some(p) if take_queued(&mut *conn, rec, &row, me).await? => {
                     let mut row = row;
                     row.execution += 1;
                     return Ok(RowOutcome::Resume(Box::new((row, p))));
@@ -447,6 +466,12 @@ enum Run {
 
 impl Run {
     fn row(&self) -> &TurnRow {
+        match self {
+            Run::Queued(row, _) | Run::Resumed(row, _) => row,
+        }
+    }
+
+    fn into_row(self) -> TurnRow {
         match self {
             Run::Queued(row, _) | Run::Resumed(row, _) => row,
         }
@@ -843,6 +868,25 @@ async fn admit_runs(
                 idempotency_key: None,
             },
         };
+        // Active mode: a recovered queued row waits for its slot in the database (queue order, no per-key cap: the row was admitted
+        // once), whatever order the rows were claimed in.
+        if let (Run::Queued(..), Some(slots)) = (&run, rec.deps.turn_control.db_slots()) {
+            counts.resumed += 1;
+            note_recovered("resumed", 1);
+            let me = rec.deps.background.instance_id();
+            let wait = super::db_slots::DbWait::row(
+                slots.clone(),
+                rec.deps.turn_control.clone(),
+                key,
+                taken_fence(me, run.row()),
+                adm,
+            );
+            spawns.push(Spawn {
+                row: run.into_row(),
+                run: SpawnKind::Queued(Waiting::Db(wait)),
+            });
+            continue;
+        }
         let entered = rec.deps.turn_control.enter_recovered(key, adm);
         match run {
             Run::Queued(row, _) => match entered {
@@ -1047,6 +1091,8 @@ fn start_runs(rec: &Recovery, spawns: Vec<Spawn>) {
 enum Waiting {
     Granted(super::control::SlotGuard),
     Queued(super::control::Waiter),
+    /// Active mode: the row waits in the database.
+    Db(super::db_slots::DbWait),
 }
 
 /// Runs one resumed row on a detached task: waits for the slot, then the shared gates-and-run function. A panic ends the row `failed`.
@@ -1061,6 +1107,7 @@ fn spawn_run(rec: &Recovery, row: TurnRow, waiting: Waiting) {
             let grant = match waiting {
                 Waiting::Granted(g) => Ok(g),
                 Waiting::Queued(w) => w.wait().await,
+                Waiting::Db(w) => w.wait().await,
             };
             crate::channel::run_recovered_inbound(&deps, &sink, row, grant).await
         };
