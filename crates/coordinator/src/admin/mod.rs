@@ -36,6 +36,7 @@ mod agent_routes;
 pub mod agent_run_api;
 mod api_key_routes;
 pub mod approval_api;
+pub mod approval_stream;
 mod approval_routes;
 pub mod audit_export;
 mod audit_routes;

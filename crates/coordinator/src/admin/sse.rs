@@ -182,6 +182,61 @@ pub fn decide<R>(
     }
 }
 
+/// The `id:` of an approval stream's data frame: the decimal id of the `approval_event` row (HA-D13).
+#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
+pub fn numeric_event_id(id: i64) -> String {
+    id.to_string()
+}
+
+/// The request's `Last-Event-ID` on a stream whose ids are table ids.
+#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
+#[derive(Debug, PartialEq, Eq)]
+pub enum LastNumeric {
+    Absent,
+    /// Neither a decimal id nor an old `<epoch>-<seq>` one.
+    Malformed,
+    /// The `<epoch>-<seq>` shape of a per-process journal (a server that ran before ids were table ids).
+    OldEpoch,
+    At(i64),
+}
+
+/// Parses `^[0-9]{1,18}$` (so the value always fits an `i64`).
+#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
+pub fn last_numeric_id(headers: &HeaderMap) -> LastNumeric {
+    let Some(raw) = headers.get("last-event-id") else {
+        return LastNumeric::Absent;
+    };
+    let Ok(text) = raw.to_str() else {
+        return LastNumeric::Malformed;
+    };
+    if (1..=18).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().map_or(LastNumeric::Malformed, LastNumeric::At);
+    }
+    match last_event_id(headers) {
+        LastId::At { .. } => LastNumeric::OldEpoch,
+        _ => LastNumeric::Malformed,
+    }
+}
+
+/// Like [`decide`] for table ids: an old-format id is `restart`, junk is `unknown_id`, and `bounds` (the store's check of an id against
+/// what it holds) maps to `expired` or `unknown_id`.
+#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
+pub fn decide_numeric<R>(
+    headers: &HeaderMap,
+    bounds: impl FnOnce(i64) -> Result<R, ReplayErr>,
+) -> Start<R> {
+    match last_numeric_id(headers) {
+        LastNumeric::Absent => Start::Fresh,
+        LastNumeric::Malformed => Start::Reset(ResetReason::UnknownId),
+        LastNumeric::OldEpoch => Start::Reset(ResetReason::Restart),
+        LastNumeric::At(id) => match bounds(id) {
+            Ok(r) => Start::Replay(r, id as u64),
+            Err(ReplayErr::TooOld) => Start::Reset(ResetReason::Expired),
+            Err(ReplayErr::Future) => Start::Reset(ResetReason::UnknownId),
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The journal
 
@@ -596,6 +651,72 @@ mod tests {
             h.insert("last-event-id", id.parse().unwrap());
         }
         h
+    }
+
+    #[test]
+    fn numeric_ids_round_trip_and_are_at_most_18_digits() {
+        assert_eq!(numeric_event_id(42), "42");
+        assert_eq!(last_numeric_id(&headers(None)), LastNumeric::Absent);
+        assert_eq!(last_numeric_id(&headers(Some("42"))), LastNumeric::At(42));
+        assert_eq!(last_numeric_id(&headers(Some("0"))), LastNumeric::At(0));
+        let max = "9".repeat(18);
+        assert_eq!(
+            last_numeric_id(&headers(Some(&max))),
+            LastNumeric::At(999_999_999_999_999_999)
+        );
+        assert_eq!(numeric_event_id(999_999_999_999_999_999), max);
+        let too_long = "9".repeat(19);
+        assert_eq!(
+            last_numeric_id(&headers(Some(&too_long))),
+            LastNumeric::Malformed
+        );
+    }
+
+    #[test]
+    fn an_old_epoch_id_is_old_epoch_and_junk_is_malformed() {
+        assert_eq!(
+            last_numeric_id(&headers(Some("1f3a9c-12"))),
+            LastNumeric::OldEpoch
+        );
+        assert_eq!(
+            last_numeric_id(&headers(Some("7-7"))),
+            LastNumeric::OldEpoch
+        );
+        for junk in ["abc", "-5", "+5", "4 2", "", "1.5", "e-x"] {
+            assert_eq!(
+                last_numeric_id(&headers(Some(junk))),
+                LastNumeric::Malformed,
+                "{junk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_numeric_maps_every_start() {
+        let ok = |id: i64| Ok::<_, ReplayErr>(id * 2);
+        assert!(matches!(decide_numeric(&headers(None), ok), Start::Fresh));
+        assert!(matches!(
+            decide_numeric(&headers(Some("5")), ok),
+            Start::Replay(10, 5)
+        ));
+        assert!(matches!(
+            decide_numeric(&headers(Some("abc")), ok),
+            Start::Reset(ResetReason::UnknownId)
+        ));
+        assert!(matches!(
+            decide_numeric(&headers(Some("e-5")), ok),
+            Start::Reset(ResetReason::Restart)
+        ));
+        let old = |_| Err::<i64, _>(ReplayErr::TooOld);
+        assert!(matches!(
+            decide_numeric(&headers(Some("5")), old),
+            Start::Reset(ResetReason::Expired)
+        ));
+        let future = |_| Err::<i64, _>(ReplayErr::Future);
+        assert!(matches!(
+            decide_numeric(&headers(Some("5")), future),
+            Start::Reset(ResetReason::UnknownId)
+        ));
     }
 
     #[test]
