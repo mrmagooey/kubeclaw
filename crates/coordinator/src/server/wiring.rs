@@ -309,7 +309,10 @@ async fn build_control_parts(
         .await
         .context("loading tool output rules")?;
     let turn_control = Arc::new(with_db_slots(
-        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()).with_stt(stt),
+        crate::turn::control::TurnControl::from_config(config)
+            .with_output_rules(output_rules.clone())
+            .with_stt(stt)
+            .with_approval_waits(crate::turn::approval_wait::ApprovalWaits::unstarted(pool.clone(), bus, config.signal_poll)),
         pool,
         config,
         replica,

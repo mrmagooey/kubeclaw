@@ -466,6 +466,63 @@ async fn a_dead_owners_running_turn_is_interrupted_healed_and_its_end_is_stored_
     assert_eq!(stored[0].1.conversation_ref, "conv-a");
 }
 
+/// `(kind, state)` of every event of approval `id`, oldest first.
+async fn approval_events(pool: &PgPool, id: Uuid) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT kind, payload->>'state' FROM approval_event WHERE approval_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_flagged_turn_ended_by_the_recovery_gate_cancels_its_pending_approval_and_writes_the_event(
+) {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-flag").await;
+    let cut = seed_cut_turn(&pool, "chan-flag").await;
+    // An admin cancel flagged the dead owner's running turn: the recovery gate ends it `cancelled`.
+    sqlx::query("UPDATE turn SET cancel_requested_at = now() WHERE id = $1")
+        .bind(cut.turn)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = process(&pool, vec![]);
+    recover_pass(&p.recovery(900)).await.unwrap();
+    let r = row(&pool, cut.turn).await;
+    assert_eq!(
+        (r.state, r.end_reason),
+        (TurnState::Ended, Some(EndReason::Cancelled)),
+        "{r:?}"
+    );
+    assert_eq!(
+        approval_state(&pool, cut.approval).await,
+        (
+            "cancelled".to_string(),
+            Some("coordinator_restart".to_string())
+        )
+    );
+    assert_eq!(
+        approval_events(&pool, cut.approval).await,
+        vec![
+            ("created".to_string(), Some("pending".to_string())),
+            ("resolved".to_string(), Some("cancelled".to_string()))
+        ],
+        "the cancel wrote its event"
+    );
+    assert_eq!(
+        approval_state(&pool, cut.other_approval).await.0,
+        "pending",
+        "another turn's approval is untouched"
+    );
+    assert_eq!(
+        approval_events(&pool, cut.other_approval).await,
+        vec![("created".to_string(), Some("pending".to_string()))]
+    );
+}
+
 #[tokio::test]
 async fn a_dead_owners_running_turn_is_interrupted_and_its_end_is_buffered_then_delivered_on_attach_for_a_plain_instance(
 ) {

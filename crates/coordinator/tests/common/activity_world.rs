@@ -138,6 +138,7 @@ pub async fn world_with(
     let admin_token = super::http_login(addr, "root", PASSWORD).await;
     AW {
         w: W {
+            wired: None,
             pool,
             _g: g,
             alice,

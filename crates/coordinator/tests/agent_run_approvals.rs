@@ -388,8 +388,8 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_with_the_channel_code() {
     let r = spawn_turn(&w, TurnKind::Inbound, "conv-1").await;
     let code = code(&w, 0).await;
     // A wrong code is no match; the owner with the code decides.
-    assert!(w.deps.turn_control.approvals().decide(&key("conv-1"), &Owner::new(w.alice, NATIVE), "ZZZZZZ", Decision::Approve).is_err());
-    w.deps.turn_control.approvals().decide(&key("conv-1"), &Owner::new(w.alice, NATIVE), &code, Decision::Approve).expect("the owner approves by code");
+    assert!(common::decide_code(&w.deps, &key("conv-1"), &Owner::new(w.alice, NATIVE), "ZZZZZZ", Decision::Approve).await.is_err());
+    common::decide_code(&w.deps, &key("conv-1"), &Owner::new(w.alice, NATIVE), &code, Decision::Approve).await.expect("the owner approves by code");
     finish(&w, r).await;
     assert_eq!(gated_calls(&w), 1);
     assert_eq!(run_saw(&w, "t", "r1"), "reg_gated-out");

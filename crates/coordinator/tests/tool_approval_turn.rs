@@ -15,8 +15,7 @@ use common::{
 use kubeclaw_coordinator::jobs::JobResult;
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::approval::{
-    arguments_sha256, canonical_args, render_prompt, render_prompt_asked, ApprovalEvent, ApprovalState, DecideError, Decision, IdCheck, Recorded,
-    Resolution, Surface, DEFAULT_APPROVAL_MAX_ARGS_BYTES,
+    arguments_sha256, canonical_args, render_prompt, render_prompt_asked, ApprovalEvent, ApprovalState, ApprovalView, Decision, Resolution, Surface, DEFAULT_APPROVAL_MAX_ARGS_BYTES,
 };
 use kubeclaw_coordinator::turn::control::{Admission, Canceller, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
@@ -26,6 +25,7 @@ use kubeclaw_coordinator::{
     TurnDeps,
 };
 use kubeclaw_proto::channel::{ApprovalRequest, ApprovalResolved};
+use kubeclaw_store::approval_request::{ApprovalRow, Check, Decider, LiveOutcome};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -328,8 +328,8 @@ async fn prompt(w: &W, n: usize) -> (String, String) {
     .unwrap_or_else(|_| panic!("prompt {n} never arrived"))
 }
 
-fn decide(w: &W, conv: &str, code: &str, d: Decision) -> Result<(), kubeclaw_coordinator::turn::approval::NoMatch> {
-    w.deps.turn_control.approvals().decide(&key(conv), &owner(w), code, d)
+async fn decide(w: &W, conv: &str, code: &str, d: Decision) -> Result<(), kubeclaw_coordinator::turn::approval::NoMatch> {
+    common::decide_code(&w.deps, &key(conv), &owner(w), code, d).await
 }
 
 /// Joins the turn and asserts nothing is left pending (test 15, applied to every test).
@@ -393,7 +393,7 @@ async fn approve_runs_the_tool_with_the_approved_args_and_audits() {
     };
     assert_eq!(norm(&text), norm(&render_prompt("mail__send", &canon, &code, chrono::Utc::now(), 60)));
     assert!(sends(&w) == 0, "nothing ran before the decision");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
 
     assert_eq!(sends(&w), 1);
@@ -416,7 +416,7 @@ async fn deny_refuses_with_the_declined_text_and_does_not_call() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny).await, Ok(()));
     finish(&w, r).await;
     assert!(sends(&w) == 0);
     assert_eq!(text_of(&w, 1, "c1"), DECLINED);
@@ -450,11 +450,11 @@ async fn wrong_owner_then_right_owner() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
     let other = Owner::new(insert_user(&w.pool, "mallory").await, "mallory-native");
-    assert!(w.deps.turn_control.approvals().decide(&key("c1"), &other, &code, Decision::Approve).is_err());
+    assert!(common::decide_code(&w.deps, &key("c1"), &other, &code, Decision::Approve).await.is_err());
     assert!(w.deps.turn_control.approvals().pending(&key("c1")), "the entry survives a wrong owner");
     assert!(!r.handle.is_finished(), "the turn is still waiting");
     assert!(sends(&w) == 0);
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert!(sends(&w) > 0, "the right owner's approval ran the tool");
 }
@@ -464,9 +464,9 @@ async fn second_decide_is_no_match_after_approval() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
-    assert!(decide(&w, "c1", &code, Decision::Approve).is_err());
-    assert!(decide(&w, "c1", &code, Decision::Deny).is_err());
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
+    assert!(decide(&w, "c1", &code, Decision::Approve).await.is_err());
+    assert!(decide(&w, "c1", &code, Decision::Deny).await.is_err());
     finish(&w, r).await;
     assert_eq!(sends(&w), 1);
 }
@@ -480,7 +480,7 @@ async fn cancel_while_pending() {
     assert!(report.running);
     let turn_id = r.turn_id.clone();
     finish(&w, r).await;
-    assert!(decide(&w, "c1", &code, Decision::Approve).is_err(), "a later /approve gets the no-match path");
+    assert!(decide(&w, "c1", &code, Decision::Approve).await.is_err(), "a later /approve gets the no-match path");
     assert!(sends(&w) == 0);
     assert!(w.sink.ends.lock().unwrap().iter().any(|(t, c)| *t == turn_id && c.as_deref() == Some(TURN_CANCELLED_CODE)));
     assert!(approval_audit(&w.pool).await.is_empty(), "a cancel writes no approval row");
@@ -513,7 +513,7 @@ async fn flagged_background_tool_starts_only_after_inbound_approval() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
     assert!(w.jobs.started().is_empty(), "nothing starts before the decision");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.jobs.started().len(), 1, "exactly one Job after approval");
     assert_eq!(reasons(&approval_audit(&w.pool).await), vec!["approved"]);
@@ -533,7 +533,7 @@ async fn oversized_args_refused_without_a_prompt() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("reg_gated"), "only the 4000-byte call was prompted");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.sink.prompts().len(), 1);
     assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
@@ -556,7 +556,7 @@ async fn a_raised_ceiling_prompts_up_to_it_and_refuses_one_byte_over() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("reg_gated") && text.contains(&"y".repeat(7992)), "the 8000-byte call is prompted with its full arguments");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.sink.prompts().len(), 1, "no prompt for the call over the ceiling");
     assert_eq!(text_of(&w, 1, "c1"), TOO_LARGE);
@@ -630,10 +630,10 @@ async fn repeat_declined_does_not_prompt_again() {
     .await;
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny).await, Ok(()));
     let (code2, text2) = prompt(&w, 2).await; // the different flagged tool still prompts
     assert!(text2.contains("reg_gated"));
-    assert_eq!(decide(&w, "c1", &code2, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code2, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.sink.prompts().len(), 2, "the repeat of the declined tool was not prompted");
     assert_eq!(text_of(&w, 1, "c1"), DECLINED);
@@ -644,14 +644,14 @@ async fn repeat_declined_does_not_prompt_again() {
     // A following turn prompts again.
     let r2 = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code3, _) = prompt(&w, 3).await;
-    assert_eq!(decide(&w, "c1", &code3, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code3, Decision::Deny).await, Ok(()));
     finish(&w, r2).await;
     assert_eq!(w.sink.prompts().len(), 3);
 }
 
 #[tokio::test]
-async fn audit_insert_failure_on_approved_does_not_run_the_tool() {
-    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+async fn audit_insert_failure_on_approved_leaves_it_pending_and_does_not_run_the_tool() {
+    let w = world_with(vec![batch(vec![call("c1", "mail__send", send_args())]), done()], Duration::from_secs(2), None).await;
     // Only approval rows fail: a trigger in this test's own database (the fixture is per test).
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_approval_rows() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'no approval rows'; END $$ LANGUAGE plpgsql; \
@@ -663,9 +663,11 @@ async fn audit_insert_failure_on_approved_does_not_run_the_tool() {
     .unwrap();
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    // The decision and its audit row are one transaction: the failed audit write fails the decision (the chat failure text), the row
+    // stays pending, and the deadline ends the wait without running the tool.
+    assert!(decide(&w, "c1", &code, Decision::Approve).await.is_err());
     finish(&w, r).await;
-    assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
+    assert_eq!(text_of(&w, 1, "c1"), EXPIRED);
     assert!(is_error_of(&w, 1, "c1"));
     assert!(sends(&w) == 0, "the tool did not run");
 }
@@ -748,7 +750,7 @@ async fn no_pending_state_leaks() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
     assert!(w.deps.turn_control.approvals().pending(&key("c1")), "positive control: it is pending while waiting");
-    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny).await, Ok(()));
     finish(&w, r).await;
     assert!(!w.deps.turn_control.approvals().pending(&key("c1")));
 }
@@ -816,7 +818,7 @@ async fn a_profile_requires_approval_gates_an_unflagged_registry_tool() {
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("plain"), "{text}");
     assert!(w.jobs.received().is_empty(), "nothing runs before the decision");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.jobs.received().len(), 1, "exactly one Job after approval");
     assert!(text_of(&w, 1, "c1").contains("plain-out"));
@@ -919,7 +921,7 @@ async fn a_matched_image_on_a_gated_tool_prompts_exactly_once() {
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("reg_gated"), "{text}");
     assert_eq!(w.sink.prompts().len(), 1, "exactly one approval prompt");
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.jobs.received().len(), 1);
 }
@@ -931,7 +933,7 @@ async fn a_matched_background_tool_queues_exactly_one_task_row() {
     bind_one(&w, "bg_gated", &tool_image("bg_gated"), None);
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(w.jobs.started().len(), 1, "the background Job started");
     let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'job'")
@@ -977,23 +979,18 @@ async fn published(w: &W, id: uuid::Uuid) {
     .expect("the approval was never published");
 }
 
-/// An API decision with an ack, as the user API makes it.
-fn decide_api(
-    w: &W,
-    req: &ApprovalRequest,
-    d: Decision,
-) -> (Result<(), DecideError>, tokio::sync::oneshot::Receiver<Recorded>) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+/// An API decision as the user API makes it: the row's conditional write, owner check and digest.
+async fn decide_api(w: &W, req: &ApprovalRequest, d: Decision) -> LiveOutcome {
     let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
-    let r = w.deps.turn_control.approvals().decide_by_id(
-        approval_id(req),
-        IdCheck::Api { principal: w.alice, arguments_sha256: &sha },
-        d,
-        false,
-        Surface::Api,
-        Some(tx),
-    );
-    (r, rx)
+    common::decide_row(&w.deps, approval_id(req), Decider::Owner(w.alice.0), Check::Api { principal: w.alice.0 }, &sha, d, Surface::Api).await
+}
+
+/// The committed row of a decision that was expected to commit.
+fn committed(o: LiveOutcome) -> ApprovalRow {
+    match o {
+        LiveOutcome::Decided(row) => *row,
+        other => panic!("expected a committed decision, got {other:?}"),
+    }
 }
 
 /// `(state, resolution)` of every stored approval, oldest first.
@@ -1060,7 +1057,7 @@ async fn session_with_approvals_feature_gets_frame_not_text() {
     };
     assert_eq!(running, r.turn_id);
     assert_ne!(fresh, running, "the frame rides a fresh turn id");
-    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny).await, Ok(()));
     finish(&w, r).await;
     assert!(w.sink.prompts().is_empty(), "no text prompt is sent to a session with the feature");
 }
@@ -1083,7 +1080,7 @@ async fn approved_turn_writes_one_row_and_one_audit_row() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     finish(&w, r).await;
     assert_eq!(sends(&w), 1);
     assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("channel".to_string()))]);
@@ -1093,16 +1090,13 @@ async fn approved_turn_writes_one_row_and_one_audit_row() {
 }
 
 #[tokio::test]
-async fn api_decision_with_ack_gets_the_recorded_view() {
+async fn an_api_decision_answers_with_the_committed_row() {
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let req = request(&w, 1).await;
     published(&w, approval_id(&req)).await;
-    let (res, ack) = decide_api(&w, &req, Decision::Approve);
-    assert_eq!(res, Ok(()));
-    let recorded = tokio::time::timeout(HANG, ack).await.expect("ack hung").expect("ack dropped");
-    let Recorded::Resolved(view) = recorded else { panic!("expected Resolved, got {recorded:?}") };
+    let view = ApprovalView::from(&committed(decide_api(&w, &req, Decision::Approve).await));
     assert_eq!((view.state, view.resolution), (ApprovalState::Approved, Some(Resolution::Api)));
     assert!(view.decided_at.is_some());
     finish(&w, r).await;
@@ -1123,10 +1117,9 @@ async fn operator_deny_reaches_the_model_and_is_remembered() {
     let _ = prompt(&w, 1).await;
     let id = pending_id(&w).await;
     let admin = PrincipalId(uuid::Uuid::new_v4());
-    assert_eq!(
-        w.deps.turn_control.approvals().decide_by_id(id, IdCheck::Admin, Decision::Deny, true, Surface::Admin(admin), None),
-        Ok(())
-    );
+    let sha = w.deps.turn_control.approvals().get(id).expect("published").0.arguments_sha256;
+    let row = committed(common::decide_row(&w.deps, id, Decider::Operator, Check::Admin, &sha, Decision::Deny, Surface::Admin(admin)).await);
+    assert_eq!((row.state.as_str(), row.resolution.as_deref()), ("denied", Some("admin")));
     finish(&w, r).await;
     const OPERATOR: &str = "An operator declined this tool call.";
     assert_eq!(text_of(&w, 1, "c1"), OPERATOR);
@@ -1139,9 +1132,9 @@ async fn operator_deny_reaches_the_model_and_is_remembered() {
     assert_eq!(sends(&w), 0);
 }
 
-/// Sanity check of the gate against a decider contending at the deadline; the exact interleavings are pinned DB-free by the
-/// registry's `decide_and_take_expired_race_has_exactly_one_winner`. Real clock: a paused one would auto-advance past the
-/// deadline while the row task waits on Postgres.
+/// Sanity check of the gate against a decider contending at the deadline: the row's conditional writes have one winner (the exact
+/// interleavings are forced in `approval_waits.rs`). Real clock: a paused one would auto-advance past the deadline while the row task
+/// waits on Postgres.
 #[tokio::test]
 async fn decision_racing_the_deadline_records_one_outcome() {
     let w = world_with(vec![batch(vec![call("c1", "mail__send", send_args())]), done()], Duration::from_secs(3), None).await;
@@ -1153,18 +1146,12 @@ async fn decision_racing_the_deadline_records_one_outcome() {
     let expires = chrono::DateTime::parse_from_rfc3339(&req.approval.as_ref().unwrap().expires_at).unwrap();
     let wait = (expires.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default();
     tokio::time::sleep(wait.saturating_sub(Duration::from_millis(5))).await;
-    let mut acked = None;
     tokio::time::timeout(HANG, async {
         loop {
-            let (res, ack) = decide_api(&w, &req, Decision::Approve);
-            match res {
-                Ok(()) => {
-                    acked = Some(ack);
-                    return;
-                }
-                Err(DecideError::NotPending(_)) => return,
-                Err(DecideError::NotFound) if w.deps.turn_control.approvals().get(id).is_none() => return,
-                Err(_) => tokio::time::sleep(Duration::from_micros(500)).await,
+            match decide_api(&w, &req, Decision::Approve).await {
+                LiveOutcome::Decided(_) | LiveOutcome::NotPending { .. } => return,
+                LiveOutcome::NotFound if w.deps.turn_control.approvals().get(id).is_none() => return,
+                _ => tokio::time::sleep(Duration::from_micros(500)).await,
             }
         }
     })
@@ -1178,8 +1165,6 @@ async fn decision_racing_the_deadline_records_one_outcome() {
         "approved" => {
             assert_eq!(reasons(&audit), vec!["approved"]);
             assert_eq!(sends(&w), 1);
-            let ack = acked.expect("an approval needs a decider");
-            assert!(matches!(tokio::time::timeout(HANG, ack).await.expect("ack hung"), Ok(Recorded::Resolved(_))));
         }
         "expired" => {
             assert_eq!((reasons(&audit), rows[0].1.as_deref()), (vec!["expired"], Some("timeout")));
@@ -1212,7 +1197,7 @@ async fn cancel_while_pending_marks_the_row_turn_cancelled() {
     let report = w.deps.turn_control.cancel_for_owner(&key("c1"), &owner(&w), Canceller::Principal(w.alice));
     assert!(report.running);
     finish(&w, r).await;
-    assert!(decide(&w, "c1", &code, Decision::Approve).is_err());
+    assert!(decide(&w, "c1", &code, Decision::Approve).await.is_err());
     assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]);
     assert!(approval_audit(&w.pool).await.is_empty());
     assert_eq!(sends(&w), 0);
@@ -1220,32 +1205,12 @@ async fn cancel_while_pending_marks_the_row_turn_cancelled() {
 
 #[tokio::test]
 async fn row_insert_failure_refuses_with_internal_error_and_sends_resolved_record_failed() {
-    use kubeclaw_coordinator::turn::approval_row::set_test_insert_delay;
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
     sqlx::query("DROP TABLE approval_request CASCADE").execute(&w.pool).await.unwrap();
-    // The delayed insert leaves a window in which the unpublished entry can be decided by a channel control.
-    set_test_insert_delay(Some(Duration::from_millis(500)));
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let req = request(&w, 1).await;
-    set_test_insert_delay(None);
-    let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
-    let (tx, ack) = tokio::sync::oneshot::channel();
-    let (o, k) = (owner(&w), key("c1"));
-    let decided = w.deps.turn_control.approvals().decide_by_id(
-        approval_id(&req),
-        IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha },
-        Decision::Approve,
-        false,
-        Surface::Channel,
-        Some(tx),
-    );
-    assert_eq!(decided, Ok(()), "the unpublished entry accepts a channel decision");
     finish(&w, r).await;
-    let recorded = tokio::time::timeout(HANG, ack).await.expect("ack hung").expect("ack dropped");
-    let Recorded::Resolved(view) = recorded else { panic!("expected Resolved, got {recorded:?}") };
-    assert_eq!((view.state, view.resolution), (ApprovalState::Cancelled, Some(Resolution::RecordFailed)));
-    assert!(view.decided_at.is_some());
     assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
     assert_eq!(w.sink.last_failure_codes(), ["internal_error"]);
     assert_eq!(sends(&w), 0);
@@ -1259,7 +1224,7 @@ async fn row_insert_failure_refuses_with_internal_error_and_sends_resolved_recor
 }
 
 #[tokio::test]
-async fn a_decision_in_the_unpublished_window_resolves_without_a_created_event() {
+async fn a_decision_before_the_row_exists_is_refused_and_the_approval_stays_pending() {
     use kubeclaw_coordinator::turn::approval_row::set_test_insert_delay;
     let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
     features_on(&w);
@@ -1269,16 +1234,16 @@ async fn a_decision_in_the_unpublished_window_resolves_without_a_created_event()
     let req = request(&w, 1).await;
     set_test_insert_delay(None);
     let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
-    let (o, k) = (owner(&w), key("c1"));
-    let decided = w.deps.turn_control.approvals().decide_by_id(
-        approval_id(&req),
-        IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha },
-        Decision::Deny,
-        false,
-        Surface::Channel,
-        None,
-    );
-    assert_eq!(decided, Ok(()), "the unpublished entry accepts a channel decision");
+    // The decision is one conditional write of the row, so with no row yet there is nothing to decide: nothing is written.
+    let fields = kubeclaw_coordinator::turn::approval_decide::Fields::of(Decision::Deny, &Surface::Api, "");
+    let early = fields.live(approval_id(&req), Decider::Owner(w.alice.0), Check::Api { principal: w.alice.0 }, Some(&sha));
+    let early = kubeclaw_store::approval_request::decide_live(&w.pool, &early).await.expect("decide_live");
+    assert!(matches!(early, LiveOutcome::NotFound), "{early:?}");
+    assert!(approval_audit(&w.pool).await.is_empty());
+    // Once the row exists the same decision commits, and the stream saw Created before Resolved.
+    published(&w, approval_id(&req)).await;
+    let row = committed(decide_api(&w, &req, Decision::Deny).await);
+    assert_eq!(row.state, "denied");
     finish(&w, r).await;
     let mut seen = Vec::new();
     while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
@@ -1287,45 +1252,12 @@ async fn a_decision_in_the_unpublished_window_resolves_without_a_created_event()
             ApprovalEvent::Resolved(_) => "resolved",
         });
     }
-    assert_eq!(seen, ["resolved"], "no Created for an approval decided before publication");
+    assert_eq!(seen, ["created", "resolved"]);
 }
 
 #[tokio::test]
-async fn approve_whose_commit_fails_does_not_run_the_tool() {
-    use kubeclaw_coordinator::turn::approval_row::set_test_resolve_panic;
-    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
-    features_on(&w);
-    let mut events = w.deps.turn_control.approvals().subscribe();
-    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
-    let req = request(&w, 1).await;
-    let id = approval_id(&req);
-    assert_eq!(pending_id(&w).await, id);
-    set_test_resolve_panic(Some(id));
-    let (res, ack) = decide_api(&w, &req, Decision::Approve);
-    assert_eq!(res, Ok(()));
-    finish(&w, r).await;
-    set_test_resolve_panic(None);
-    assert_eq!(sends(&w), 0, "the tool never ran");
-    assert_eq!(text_of(&w, 1, "c1"), "The approval could not be recorded, so the tool call was not run.");
-    assert_eq!(w.sink.last_failure_codes(), ["internal_error"]);
-    // The panicking row task drops the ack sender, so the API decider sees a cancelled approval (not a recorded one).
-    assert!(tokio::time::timeout(HANG, ack).await.expect("ack hung").is_err());
-    let mut seen = Vec::new();
-    while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
-        if let ApprovalEvent::Resolved(v) = ev {
-            seen.push((v.state, v.resolution));
-        }
-    }
-    assert_eq!(seen, vec![(ApprovalState::Cancelled, Some(Resolution::RecordFailed))], "one Resolved event");
-    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
-    let resolved = w.sink.resolved.lock().unwrap().clone();
-    assert_eq!(resolved.len(), 1);
-    assert_eq!((resolved[0].state.as_str(), resolved[0].resolution.as_str()), ("cancelled", "record_failed"));
-}
-
-#[tokio::test]
-async fn approve_whose_audit_write_fails_acks_record_failed() {
-    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+async fn an_approve_whose_audit_write_fails_leaves_the_approval_pending_and_the_tool_does_not_run() {
+    let w = world_with(vec![batch(vec![call("c1", "mail__send", send_args())]), done()], Duration::from_secs(2), None).await;
     features_on(&w);
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_approval_rows() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'no approval rows'; END $$ LANGUAGE plpgsql; \
@@ -1338,15 +1270,16 @@ async fn approve_whose_audit_write_fails_acks_record_failed() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let req = request(&w, 1).await;
     published(&w, approval_id(&req)).await;
-    let (res, ack) = decide_api(&w, &req, Decision::Approve);
-    assert_eq!(res, Ok(()));
+    // The decision and its audit row are one transaction: a failed audit write fails the decision, and the row stays pending.
+    let sha = req.approval.as_ref().unwrap().arguments_sha256.clone();
+    let fields = kubeclaw_coordinator::turn::approval_decide::Fields::of(Decision::Approve, &Surface::Api, "");
+    let live = fields.live(approval_id(&req), Decider::Owner(w.alice.0), Check::Api { principal: w.alice.0 }, Some(&sha));
+    assert!(kubeclaw_store::approval_request::decide_live(&w.pool, &live).await.is_err());
+    assert_eq!(rows(&w.pool).await, vec![("pending".to_string(), None)]);
+    // Nothing approved it, so the deadline ends it and the tool never runs.
     finish(&w, r).await;
-    let Recorded::Resolved(v) = tokio::time::timeout(HANG, ack).await.expect("ack hung").expect("ack dropped") else {
-        panic!("expected Resolved")
-    };
-    assert_eq!((v.state, v.resolution), (ApprovalState::Cancelled, Some(Resolution::RecordFailed)));
     assert_eq!(sends(&w), 0);
-    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
+    assert_eq!(settled_rows(&w.pool).await, vec![("expired".to_string(), Some("timeout".to_string()))]);
 }
 
 #[tokio::test]
@@ -1360,7 +1293,7 @@ async fn events_created_after_publish_then_resolved() {
     assert_eq!(view.state, ApprovalState::Pending);
     assert!(!w.sink.prompts().is_empty(), "Created arrives after delivery");
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Approve), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Approve).await, Ok(()));
     let resolved = tokio::time::timeout(HANG, events.recv()).await.expect("no event").unwrap();
     let ApprovalEvent::Resolved(v) = resolved else { panic!("second event must be Resolved, got {resolved:?}") };
     assert_eq!((v.id, v.state, v.resolution), (view.id, ApprovalState::Approved, Some(Resolution::Channel)));
@@ -1379,7 +1312,7 @@ async fn frame_and_resolved_sent_only_when_the_feature_is_on() {
     // Off: the text prompt, and no frames at all.
     let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    assert_eq!(decide(&w, "c1", &code, Decision::Deny), Ok(()));
+    assert_eq!(decide(&w, "c1", &code, Decision::Deny).await, Ok(()));
     finish(&w, r).await;
     assert!(w.sink.requests.lock().unwrap().is_empty() && w.sink.resolved.lock().unwrap().is_empty());
     // On: the frame instead of text, then the resolved frame.
@@ -1387,8 +1320,7 @@ async fn frame_and_resolved_sent_only_when_the_feature_is_on() {
     let r = spawn_turn(&w, TurnKind::Inbound, "c2").await;
     let req = request(&w, 1).await;
     published(&w, approval_id(&req)).await;
-    let (res, _ack) = decide_api(&w, &req, Decision::Deny);
-    assert_eq!(res, Ok(()));
+    committed(decide_api(&w, &req, Decision::Deny).await);
     finish(&w, r).await;
     assert_eq!(w.sink.prompts().len(), 1, "no second text prompt");
     let resolved = w.sink.resolved.lock().unwrap().clone();

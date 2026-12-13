@@ -8,20 +8,20 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_store::approval_request::{self, Decider};
+use kubeclaw_store::approval_request::{self, Check, Decider, LiveOutcome};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{await_decision, check_status, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json};
+use super::approval_api::{not_pending_as, check_status, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json, undecided};
 use super::error::AdminError;
 use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::Authed;
 use super::{AdminState};
-use crate::turn::approval::{ApprovalView, Decision, IdCheck, Surface};
+use crate::turn::approval::{ApprovalView, Decision, Surface};
 
 
 #[derive(Deserialize)]
@@ -116,25 +116,7 @@ pub async fn deny_approval_route(
     StrictQuery(_): StrictQuery<NoParams>,
     _: NoBody,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
-    let (ack, acked) = tokio::sync::oneshot::channel();
-    let decided = state.turns.approvals().decide_by_id(
-        id,
-        IdCheck::Admin,
-        Decision::Deny,
-        true,
-        Surface::Admin(principal),
-        Some(ack),
-    );
-    // P8: a parked request is denied in the store (deny only; an operator never approves). The digest is the stored one: an operator deny
-    // is by id, not bound to arguments the operator is never shown.
-    let result = match decided {
-        Err(crate::turn::approval::DecideError::NotFound) => match parked_deny(&state, id, principal).await {
-            Ok(Some(view)) => Ok((StatusCode::OK, view)),
-            Ok(None) => await_decision(&state, id, None, decided, acked).await,
-            Err(e) => Err(e),
-        },
-        _ => await_decision(&state, id, None, decided, acked).await,
-    };
+    let result = operator_deny(&state, id, principal).await;
     let outcome = match &result {
         Ok((StatusCode::ACCEPTED, _)) => "accepted",
         Ok(_) => "denied",
@@ -148,6 +130,28 @@ pub async fn deny_approval_route(
     // The deny is already delivered and recorded, so a failed lookup only leaves the user unresolved.
     let users = users_of(&state, std::slice::from_ref(&view)).await;
     Ok((status, Json(deny_body(&view, users))))
+}
+
+/// An operator's deny of `id`: live rows by the row's conditional write (an operator may only deny, by id: the digest is the stored one, as
+/// the operator is never shown the arguments), parked rows in the store. `200` with the committed object, `409 not_pending`, `404`.
+async fn operator_deny(state: &AdminState, id: Uuid, operator: PrincipalId) -> Result<(StatusCode, ApprovalView), AdminError> {
+    let Some(row) = approval_request::get(&state.pool, id).await.map_err(internal)? else {
+        return Err(not_found());
+    };
+    let surface = Surface::Admin(operator);
+    let fields = crate::turn::approval_decide::Fields::of(Decision::Deny, &surface, "");
+    let live = fields.live(id, Decider::Operator, Check::Admin, Some(&row.arguments_sha256));
+    match approval_request::decide_live(&state.pool, &live).await.map_err(internal)? {
+        LiveOutcome::Decided(row) => {
+            crate::turn::approval_wait::decided_here(&state.turns, &state.pool, &row);
+            Ok((StatusCode::OK, ApprovalView::from(&*row)))
+        }
+        LiveOutcome::NotPending { state } => Err(not_pending_as(&state)),
+        LiveOutcome::NotFound | LiveOutcome::Mismatch => match parked_deny(state, id, operator).await? {
+            Some(view) => Ok((StatusCode::OK, view)),
+            None => Err(undecided(state, id, None).await),
+        },
+    }
 }
 
 /// Denies the parked request `id` as an operator; `Ok(None)` when there is none to deny.

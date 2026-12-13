@@ -222,6 +222,7 @@ async fn nested_opts(
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let w = W {
+        wired: None,
         pool,
         _g: g,
         alice,

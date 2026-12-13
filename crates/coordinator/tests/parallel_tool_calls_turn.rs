@@ -686,7 +686,7 @@ async fn a_gated_call_never_overlaps_and_still_prompts() {
     let prompt = sink.prompts.lock().unwrap()[0].clone();
     let code = prompt.split("/approve ").nth(1).expect("an approve line")[..6].to_string();
     assert_eq!(tool_rows(&w).await.len(), 1, "only a's row exists while the prompt for b is pending: a was persisted first");
-    w.deps.turn_control.approvals().decide(&key(), &Owner::new(w.alice, NATIVE), &code, Decision::Approve).expect("the owner approves");
+    common::decide_code(&w.deps, &key(), &Owner::new(w.alice, NATIVE), &code, Decision::Approve).await.expect("the owner approves");
     finish(r).await;
     assert_eq!(tr.entry_levels(), vec![1, 1], "a and c never met: the gated call between them is a barrier");
     assert_eq!(sink.prompts.lock().unwrap().len(), 1, "exactly one prompt");
@@ -1063,7 +1063,7 @@ async fn an_asked_call_in_a_parallel_segment_prompts_while_admitted_siblings_run
             until("a prompt", || sink.prompts.lock().unwrap().len() >= n).await;
             let text = sink.prompts.lock().unwrap()[n - 1].clone();
             assert!(text.contains("approval requested by guard ga"), "{text}");
-            w.deps.turn_control.approvals().decide(&key(), &Owner::new(w.alice, NATIVE), &approve_code(&text), Decision::Approve).expect("the owner approves");
+            common::decide_code(&w.deps, &key(), &Owner::new(w.alice, NATIVE), &approve_code(&text), Decision::Approve).await.expect("the owner approves");
         }
     };
     decide_n(1).await;

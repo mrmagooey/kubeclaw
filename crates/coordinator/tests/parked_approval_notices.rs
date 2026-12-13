@@ -678,57 +678,56 @@ async fn ten_failed_codes_lock_the_key_out_for_that_principal_only() {
     assert_eq!(say(&h, BOB, CONV, &format!("/approve {bob_code}")).await, IN_UI, "bob is not blocked");
 }
 
-/// Only failed PARKED lookups count. Nine of them, then a registry match of a live main-turn approval of the same conversation, a parked
-/// hit answered with the UI hint and another registry match: none of these count, so the tenth parked lookup (the right code) still decides.
-/// (Counting registry matches or UI hints would make the tenth call the tenth recorded failure and block it.)
-#[tokio::test]
-async fn registry_matches_and_ui_hints_are_not_counted_by_the_limiter() {
-    use kubeclaw_coordinator::turn::approval::{ApprovalState, ApprovalView};
-    use kubeclaw_coordinator::turn::control::{Owner, SlotKey};
-    let h = world("pn_limit9", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
-    let (_, code) = announced(&h).await;
-    let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
-    let alice = kubeclaw_store::PrincipalId(principal_of(&h.pool, ALICE).await);
-    let key = SlotKey::new(INSTANCE, CONV);
-    let register = |n: u128| {
-        let view = ApprovalView {
+/// A live (not parked) approval of the conversation, found by the stored hash of its code; returns the code.
+async fn live_row(pool: &PgPool, principal: Uuid, n: u128, code: &'static str) -> &'static str {
+    kubeclaw_store::approval_request::insert(
+        pool,
+        &kubeclaw_store::approval_request::NewApproval {
             id: Uuid::from_u128(n),
-            principal: alice,
-            state: ApprovalState::Pending,
-            resolution: None,
+            principal,
+            turn_id: "main-turn".into(),
+            channel_instance: INSTANCE.into(),
+            conversation_ref: CONV.into(),
             tool: "mail__send".into(),
             source: json!({}),
             reasons: json!([]),
             rewritten_by: None,
             arguments_sha256: "0".repeat(64),
-            turn_id: "main-turn".into(),
-            channel_instance: INSTANCE.into(),
-            conversation_ref: CONV.into(),
-            created_at: chrono::Utc::now(),
-            expires_at: chrono::Utc::now(),
-            decided_at: None,
             rationale: None,
-            agent_run: None,
-            parked: false,
-            announced: false,
-            decided_by: None,
-        };
-        h.deps.turn_control.approvals().register(&key, Owner::new(alice, ALICE), view, "{}".into(), HOUR).expect("the slot is free")
-    };
-    let live = register(1);
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            required_resources: None,
+            channel_code_hash: Some(kubeclaw_coordinator::turn::approval::code_hash(code)),
+            owner_subject: None,
+        },
+    )
+    .await
+    .expect("insert a live approval");
+    code
+}
+
+/// Only failed PARKED lookups count. Nine of them, then a match of a live main-turn approval of the same conversation, a parked
+/// hit answered with the UI hint and another live match: none of these count, so the tenth parked lookup (the right code) still decides.
+/// (Counting live matches or UI hints would make the tenth call the tenth recorded failure and block it.)
+#[tokio::test]
+async fn registry_matches_and_ui_hints_are_not_counted_by_the_limiter() {
+    let h = world("pn_limit9", run_ok(vec![text("REPORT")]), default_mode(), HOUR).await;
+    let (_, code) = announced(&h).await;
+    let wrong = if code.starts_with('A') { "BBBBBB" } else { "AAAAAA" };
+    let alice = principal_of(&h.pool, ALICE).await;
+    let register = |n: u128, live_code: &'static str| live_row(&h.pool, alice, n, live_code);
+    let live = register(1, "CCCCCC").await;
     for i in 0..9 {
         assert_eq!(say(&h, ALICE, CONV, &format!("/deny {wrong}")).await, failure(), "parked miss {i}");
     }
-    // A registry match (the live main-turn code wins and never reaches the parked path).
-    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {}", live.code)).await, "Approved.");
+    // A live match (the live code wins and never reaches the parked path).
+    assert_eq!(say(&h, ALICE, CONV, &format!("/approve {live}")).await, "Approved.");
     // A parked hit answered with the UI hint (default mode): a found code is not a failure.
     assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, IN_UI);
-    let again = register(2);
-    assert_eq!(say(&h, ALICE, CONV, &format!("/deny {}", again.code)).await, "Denied.");
+    let again = register(2, "DDDDDD").await;
+    assert_eq!(say(&h, ALICE, CONV, &format!("/deny {again}")).await, "Denied.");
     assert_eq!(say(&h, ALICE, CONV, &format!("/approve {code}")).await, IN_UI);
     // Nine recorded failures: the tenth lookup is not blocked and decides.
     assert_eq!(say(&h, ALICE, CONV, &format!("/deny {code}")).await, "Denied.", "nine failures do not lock");
-    drop((live, again));
 }
 
 #[tokio::test]

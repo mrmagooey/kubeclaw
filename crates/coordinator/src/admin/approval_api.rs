@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_store::approval_request::{self, ApprovalRow, DecideOutcome, Decider, ParkedApproval, ParkedDecision};
+use kubeclaw_store::approval_request::{self, ApprovalRow, Check, DecideOutcome, Decider, LiveOutcome, ParkedApproval, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::access::{Access, AdminRoutes, Authed};
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::turn::approval::{
-    ApprovalEvent, ApprovalState, ApprovalView, DecideError, Decision, IdCheck, Recorded, Resolution, Surface,
+    ApprovalEvent, ApprovalState, ApprovalView, Decision, Resolution, Surface,
 };
 
 /// How long a decision waits for the gate's acknowledgement before answering 202.
@@ -201,65 +201,29 @@ pub(crate) fn pending_page(
     Page::from_probe(views, limit, |v| ts_id_key(v.created_at, v.id))
 }
 
-/// Turns the registry's answer to a decision, and the gate's acknowledgement, into the status and the approval object to
-/// answer with. `owner` limits whose stored row may reveal a state when the registry no longer holds the entry (the caller's
-/// own for the user API, any for admin); otherwise the answer is `404`.
-pub(crate) async fn await_decision(
-    state: &AdminState,
-    id: Uuid,
-    owner: Option<Uuid>,
-    decided: Result<(), DecideError>,
-    acked: tokio::sync::oneshot::Receiver<Recorded>,
-) -> Result<(StatusCode, ApprovalView), AdminError> {
-    match decided {
-        Ok(()) => {}
-        Err(DecideError::ArgumentsMismatch) => {
-            return Err(AdminError::conflict(
-                "arguments_mismatch",
-                "arguments_sha256 does not match the approval's arguments",
-            )
-            .with_field("arguments_sha256"))
+/// The answer for an id no decision applies to (no live row, and no parked one this decider may decide): the stored row's state for the
+/// caller who owns it (`owner`; any caller for an admin, `None`), else `404`. A `pending` row past its deadline reads as `expired`.
+pub(crate) async fn undecided(state: &AdminState, id: Uuid, owner: Option<Uuid>) -> AdminError {
+    let row = match approval_request::get(&state.pool, id).await {
+        Ok(row) => row,
+        Err(e) => return internal(e),
+    };
+    match row {
+        Some(row) if owner.is_none_or(|o| row.principal == o) => {
+            let mut s = ApprovalView::from(&row).state;
+            // Still `pending` past its deadline: the gate takes it as expired.
+            if s == ApprovalState::Pending && row.expires_at <= chrono::Utc::now() {
+                s = ApprovalState::Expired;
+            }
+            not_pending(s)
         }
-        Err(DecideError::NotPending(s)) => return Err(not_pending(s)),
-        Err(DecideError::NotFound) => {
-            // The registry no longer holds it (the gate took it at the deadline, or it never was published). The stored row
-            // says what became of it (a decision still being written reads `pending`); anything else is indistinguishable
-            // from a missing id.
-            let row = approval_request::get(&state.pool, id).await.map_err(internal)?;
-            return Err(match row {
-                Some(row) if owner.is_none_or(|o| row.principal == o) => {
-                    let mut s = row_view(state, &row).await.state;
-                    // Still `pending` past its deadline: the gate already took it as expired.
-                    if s == ApprovalState::Pending && row.expires_at <= chrono::Utc::now() {
-                        s = ApprovalState::Expired;
-                    }
-                    not_pending(s)
-                }
-                _ => not_found(),
-            });
-        }
+        _ => not_found(),
     }
-    match tokio::time::timeout(state.approval_ack_wait, acked).await {
-        Ok(Ok(Recorded::Resolved(view))) => Ok((StatusCode::OK, view)),
-        Ok(Ok(Recorded::NotPending(s))) => Err(not_pending(s)),
-        // The acknowledgement sender was dropped unanswered: the turn was cancelled or the row task panicked. Either way the
-        // call will not run.
-        Ok(Err(_)) => Err(not_pending(ApprovalState::Cancelled)),
-        Err(_) => {
-            // No acknowledgement yet: the decision is delivered and being recorded. Report the stored object as it is.
-            let row = approval_request::get(&state.pool, id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(not_found)?;
-            let view = ApprovalView::from(&row);
-            let status = if view.state == ApprovalState::Pending {
-                StatusCode::ACCEPTED
-            } else {
-                StatusCode::OK
-            };
-            Ok((status, view))
-        }
-    }
+}
+
+/// The error of a decision that changed nothing, from the row's state as `decide_live` read it.
+pub(crate) fn not_pending_as(state: &str) -> AdminError {
+    not_pending(ApprovalState::parse(state).unwrap_or(ApprovalState::Cancelled))
 }
 
 #[derive(Deserialize)]
@@ -367,16 +331,16 @@ async fn decision_route(
     let id = parse_id(&id)?;
     let decision = parse_decision(&body.decision)?;
     let decider = Decider::Owner(principal.0);
-    let (status, view) = decide_and_await(&state, id, principal, decision, &body.arguments_sha256, decider, Surface::Api).await?;
+    let (status, view) = decide_and_answer(&state, id, principal, decision, &body.arguments_sha256, decider, Surface::Api).await?;
     Ok((status, Json(to_json(&view))).into_response())
 }
 
-/// The shared tail of the owner's and the delegate's decision routes: hands the decision to the registry (`IdCheck::Api` as the stored
-/// `owner`: published, owned, digest), falls back to the parked path when the registry does not know the id (P8; `decider` and `surface`
-/// say who decided), and awaits the gate's acknowledgement. The first thing it does is `decide_by_id` (no await before it), so a check
-/// made just before calling it is the last thing before the in-memory hand-off.
+/// The shared tail of the owner's and the delegate's decision routes: ONE conditional write of the approval row (`decide_live`, `Check::Api`
+/// as the stored `owner`: owned, unexpired, digest), which any replica may run; the owner's gate learns of it from the row. A decision
+/// answers `200` with the committed object, never before it committed, and a database error is a `500` that leaves the approval pending.
+/// A row the live write does not know falls back to the parked path (P8; `decider` and `surface` say who decided).
 #[allow(clippy::result_large_err)]
-pub(crate) async fn decide_and_await(
+pub(crate) async fn decide_and_answer(
     state: &AdminState,
     id: Uuid,
     owner: PrincipalId,
@@ -385,22 +349,25 @@ pub(crate) async fn decide_and_await(
     decider: Decider,
     surface: Surface,
 ) -> Result<(StatusCode, ApprovalView), AdminError> {
-    let (ack, acked) = tokio::sync::oneshot::channel();
-    let decided = state.turns.approvals().decide_by_id(
-        id,
-        IdCheck::Api { principal: owner, arguments_sha256: digest },
-        decision,
-        false,
-        surface.clone(),
-        Some(ack),
-    );
-    // P8: the registry did not know the id; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
-    if matches!(decided, Err(DecideError::NotFound)) {
-        if let Some(view) = decide_parked_route(state, id, decision, decider, digest, surface).await? {
-            return Ok((StatusCode::OK, view));
+    let fields = crate::turn::approval_decide::Fields::of(decision, &surface, "");
+    let live = fields.live(id, decider, Check::Api { principal: owner.0 }, Some(digest));
+    match approval_request::decide_live(&state.pool, &live).await.map_err(internal)? {
+        LiveOutcome::Decided(row) => {
+            crate::turn::approval_wait::decided_here(&state.turns, &state.pool, &row);
+            Ok((StatusCode::OK, ApprovalView::from(&*row)))
         }
+        LiveOutcome::Mismatch => Err(AdminError::conflict(
+            "arguments_mismatch",
+            "arguments_sha256 does not match the approval's arguments",
+        )
+        .with_field("arguments_sha256")),
+        LiveOutcome::NotPending { state } => Err(not_pending_as(&state)),
+        // P8: not a live row; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
+        LiveOutcome::NotFound => match decide_parked_route(state, id, decision, decider, digest, surface).await? {
+            Some(view) => Ok((StatusCode::OK, view)),
+            None => Err(undecided(state, id, Some(owner.0)).await),
+        },
     }
-    await_decision(state, id, Some(owner.0), decided, acked).await
 }
 
 /// What a stream's snapshot already showed: the pending approvals in it and the journal position it reflects. Shared by the owner and the

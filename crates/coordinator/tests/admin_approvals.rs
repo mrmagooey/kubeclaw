@@ -7,10 +7,8 @@ mod common;
 use common::approvals_world::*;
 use common::{done, insert_user, result_text};
 use kubeclaw_coordinator::llm::StreamEvent;
-use kubeclaw_coordinator::turn::approval_row::set_test_resolve_delay;
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
 use serde_json::{json, Value};
-use std::time::Duration;
 use uuid::Uuid;
 
 async fn deny_as(w: &W, bearer: &str, id: impl std::fmt::Display) -> (u16, Value) {
@@ -183,18 +181,16 @@ async fn deny_on_resolved_is_409_not_pending() {
 }
 
 #[tokio::test]
-async fn a_slow_acknowledgement_answers_202_and_the_deny_still_lands() {
-    let w = world_with(vec![batch("c1"), done()], Duration::from_secs(60), |s| s.with_approval_ack_wait(Duration::from_millis(300)))
-        .await;
+async fn an_admin_deny_answers_200_with_the_committed_row_and_never_202() {
+    let w = world(vec![batch("c1"), done()]).await;
     let denier = admin_with(&w, "denier", "admin").await;
     let (r, id, _sha) = start(&w, "c1").await;
-    set_test_resolve_delay(Some((id, Duration::from_millis(2000))));
     let (status, v) = deny_as(&w, &denier, id).await;
-    set_test_resolve_delay(None);
-    assert_eq!(status, 202, "{v}");
-    assert_eq!((v["status"].as_str(), v["user"]["username"].as_str()), (Some("pending"), Some("alice")));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["status"].as_str(), v["user"]["username"].as_str()), (Some("denied"), Some("alice")));
+    assert_eq!(rows(&w.pool).await, vec![("denied".to_string(), Some("admin".to_string()))]);
     finish(&w, r).await;
-    assert_eq!(settled_rows(&w.pool).await, vec![("denied".to_string(), Some("admin".to_string()))]);
+    assert_eq!(sends(&w), 0);
 }
 
 #[tokio::test]

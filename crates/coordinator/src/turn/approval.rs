@@ -12,7 +12,7 @@ use rand::RngCore;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::broadcast;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use kubeclaw_store::agent_run::RunAttachment;
 use kubeclaw_store::approval_request::ApprovalRow;
 use kubeclaw_store::PrincipalId;
 
-use crate::turn::control::{Owner, SlotKey};
+use crate::turn::control::SlotKey;
 use crate::turn::tools::ToolSource;
 
 /// 31 characters: digits and capitals without the confusable `0 1 I L O`.
@@ -712,40 +712,6 @@ impl Surface {
     }
 }
 
-/// What the gate reports back to a decider that asked for an acknowledgement.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum Recorded {
-    Resolved(ApprovalView),
-    NotPending(ApprovalState),
-}
-
-/// What wakes a waiting gate. `operator` is true only for an admin deny.
-#[derive(Debug)]
-pub struct DecisionMsg {
-    pub decision: Decision,
-    pub operator: bool,
-    pub surface: Surface,
-    pub ack: Option<oneshot::Sender<Recorded>>,
-}
-
-/// How a decider proves it may decide approval `id` (spec 4.2).
-pub enum IdCheck<'a> {
-    /// A channel control: owner, slot and digest must match. Works before the entry is published.
-    Channel { owner: &'a Owner, slot: &'a SlotKey, arguments_sha256: &'a str },
-    /// The user API: the entry must be published and owned by `principal`, and the digest must match.
-    Api { principal: PrincipalId, arguments_sha256: &'a str },
-    /// An admin: any published entry.
-    Admin,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum DecideError {
-    NotFound,
-    NotPending(ApprovalState),
-    ArgumentsMismatch,
-}
-
 #[derive(Debug, Clone)]
 pub enum ApprovalEvent {
     Created(ApprovalView),
@@ -757,14 +723,12 @@ const EVENT_CAPACITY: usize = 256;
 struct Entry {
     id: Uuid,
     code: String,
-    owner: Owner,
     deadline: Instant,
     view: ApprovalView,
     canonical_args: String,
     /// O3: the `invoke` resources the call needs; `None` records nothing (not decidable by a delegate). Never serialized.
     required: Option<Vec<String>>,
     published: bool,
-    tx: Option<oneshot::Sender<DecisionMsg>>,
 }
 
 impl Entry {
@@ -832,10 +796,6 @@ impl Drop for Guard<'_> {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 /// Returned by `register` when the slot already has a pending entry (a bug in the caller; it fails the call closed).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Collision;
@@ -844,7 +804,6 @@ pub struct Collision;
 /// the instant the registry itself expires the entry at (the gate waits until exactly it).
 pub struct Registered<'a> {
     pub code: String,
-    pub rx: oneshot::Receiver<DecisionMsg>,
     pub guard: Guard<'a>,
     pub expires_at: DateTime<Utc>,
     pub deadline: Instant,
@@ -869,32 +828,29 @@ impl ApprovalRegistry {
     pub fn register(
         &self,
         key: &SlotKey,
-        owner: Owner,
         view: ApprovalView,
         canonical_args: String,
         timeout: Duration,
     ) -> Result<Registered<'_>, Collision> {
-        self.register_with(key, owner, view, canonical_args, None, timeout)
+        self.register_with(key, view, canonical_args, None, timeout)
     }
 
     /// [`Self::register`] with the call's required resources (O3).
     pub fn register_with(
         &self,
         key: &SlotKey,
-        owner: Owner,
         mut view: ApprovalView,
         canonical_args: String,
         required: Option<Vec<String>>,
         timeout: Duration,
     ) -> Result<Registered<'_>, Collision> {
         let mut inner = self.lock();
-        // An entry past its deadline is vacant: replace it (its sender drops, so the old receiver sees a closed channel).
+        // An entry past its deadline is vacant: replace it.
         if inner.slots.get(key).is_some_and(|e| Instant::now() < e.deadline) {
             return Err(Collision);
         }
         inner.remove_slot(key);
         let code = generate_code();
-        let (tx, rx) = oneshot::channel();
         let expires_at = Utc::now() + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::zero());
         view.expires_at = expires_at;
         let id = view.id;
@@ -905,116 +861,19 @@ impl ApprovalRegistry {
             Entry {
                 id,
                 code: code.clone(),
-                owner,
                 deadline,
                 view,
                 canonical_args,
                 required,
                 published: false,
-                tx: Some(tx),
             },
         );
         Ok(Registered {
             code: code.clone(),
-            rx,
             guard: Guard { registry: self, id, code },
             expires_at,
             deadline,
         })
-    }
-
-    /// The text path. No entry, expired, wrong owner and wrong code are indistinguishable (`NoMatch`) and leave a live
-    /// entry untouched. Works on unpublished entries.
-    pub fn decide(
-        &self,
-        key: &SlotKey,
-        owner: &Owner,
-        code: &str,
-        decision: Decision,
-    ) -> Result<(), NoMatch> {
-        let mut inner = self.lock();
-        let Some(e) = inner.slots.get(key) else {
-            return Err(NoMatch);
-        };
-        if Instant::now() >= e.deadline {
-            inner.remove_slot(key);
-            return Err(NoMatch);
-        }
-        let code_ok = ct_eq(e.code.as_bytes(), code.to_ascii_uppercase().as_bytes());
-        if e.owner != *owner || !code_ok {
-            return Err(NoMatch);
-        }
-        // A gone receiver (the turn's wait was dropped) means the call will never run: not a success.
-        let msg = DecisionMsg { decision, operator: false, surface: Surface::Channel, ack: None };
-        match inner.remove_slot(key).and_then(|mut e| e.tx.take()) {
-            Some(tx) => tx.send(msg).map_err(|_| NoMatch),
-            None => Err(NoMatch),
-        }
-    }
-
-    /// Decides approval `id` as `check` allows (spec 4.2). A `Channel` check maps every failure, expiry included, to
-    /// `NotFound`; the others report an expired entry as `NotPending(Expired)`.
-    pub fn decide_by_id(
-        &self,
-        id: Uuid,
-        check: IdCheck<'_>,
-        decision: Decision,
-        operator: bool,
-        surface: Surface,
-        ack: Option<oneshot::Sender<Recorded>>,
-    ) -> Result<(), DecideError> {
-        let mut inner = self.lock();
-        let Some(e) = inner.entry(id) else {
-            return Err(DecideError::NotFound);
-        };
-        let expired = Instant::now() >= e.deadline;
-        let digest_ok = |given: &str| ct_eq(e.view.arguments_sha256.as_bytes(), given.as_bytes());
-        let channel = matches!(check, IdCheck::Channel { .. });
-        let verdict = match &check {
-            IdCheck::Channel { owner, slot, arguments_sha256 } => {
-                let slot_ok = inner.by_id.get(&id) == Some(*slot);
-                if expired || e.owner != **owner || !slot_ok || !digest_ok(arguments_sha256) {
-                    Err(DecideError::NotFound)
-                } else {
-                    Ok(())
-                }
-            }
-            IdCheck::Api { principal, arguments_sha256 } => {
-                if !e.published || e.view.principal != *principal {
-                    Err(DecideError::NotFound)
-                } else if expired {
-                    Err(DecideError::NotPending(ApprovalState::Expired))
-                } else if !digest_ok(arguments_sha256) {
-                    Err(DecideError::ArgumentsMismatch)
-                } else {
-                    Ok(())
-                }
-            }
-            IdCheck::Admin => {
-                if !e.published {
-                    Err(DecideError::NotFound)
-                } else if expired {
-                    Err(DecideError::NotPending(ApprovalState::Expired))
-                } else {
-                    Ok(())
-                }
-            }
-        };
-        if let Err(err) = verdict {
-            // An expired entry is removed whichever way it is refused; every other refusal leaves it pending.
-            if expired {
-                inner.remove_id(id);
-            }
-            return Err(err);
-        }
-        let msg = DecisionMsg { decision, operator, surface, ack };
-        // A gone receiver means the turn was cancelled between the lookup and now.
-        let sent = inner.remove_id(id).and_then(|mut e| e.tx.take()).is_some_and(|tx| tx.send(msg).is_ok());
-        match sent {
-            true => Ok(()),
-            false if channel => Err(DecideError::NotFound),
-            false => Err(DecideError::NotPending(ApprovalState::Cancelled)),
-        }
     }
 
     /// Makes the entry visible to the API, admin and list surfaces.
@@ -1027,12 +886,8 @@ impl ApprovalRegistry {
         }
     }
 
-    /// The gate's call at the deadline: true when this call removed the entry (else a decision is in flight or the entry is gone).
-    pub fn take_expired(&self, id: Uuid) -> bool {
-        self.lock().remove_id(id).is_some()
-    }
-
-    /// The gate's own removal on a failure path: true when it removed the entry.
+    /// Removes the entry: true when THIS call removed it. Whoever removes an entry announces its resolution, so it is announced once:
+    /// the gate that read the decision, or a decider of this process that committed it first.
     pub fn take(&self, id: Uuid) -> bool {
         self.lock().remove_id(id).is_some()
     }
@@ -1093,6 +948,19 @@ impl ApprovalRegistry {
 
     pub fn pending(&self, key: &SlotKey) -> bool {
         self.lock().slots.contains_key(key)
+    }
+
+    /// Whether the entry of `key` is registered but not yet published, which is until the owner's row exists (a decision before that
+    /// finds no row). A prompt reaches the user first, so a test that answers the prompt at once waits on this.
+    #[doc(hidden)]
+    pub fn unpublished(&self, key: &SlotKey) -> bool {
+        self.lock().slots.get(key).is_some_and(|e| !e.published)
+    }
+
+    /// [`Self::unpublished`] for an approval id.
+    #[doc(hidden)]
+    pub fn unpublished_id(&self, id: Uuid) -> bool {
+        self.lock().entry(id).is_some_and(|e| !e.published)
     }
 }
 
@@ -1224,10 +1092,9 @@ impl TurnApprovals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::turn::control::{Owner, SlotKey};
+    use crate::turn::control::SlotKey;
     use kubeclaw_store::PrincipalId;
     use std::time::Duration;
-
 
     fn view(id: u128, principal: u128) -> ApprovalView {
         ApprovalView {
@@ -1254,26 +1121,20 @@ mod tests {
         }
     }
 
-    /// The old tuple shape; the entry belongs to the owner's principal and gets a fresh id.
-    #[allow(clippy::type_complexity)]
+    /// A registered entry of principal `principal` with a fresh id: `(code, guard, expires_at)`.
     fn reg<'a>(
         r: &'a ApprovalRegistry,
         key: &SlotKey,
-        owner: Owner,
-        _tool: &str,
+        principal: u128,
         timeout: Duration,
-    ) -> Result<(String, oneshot::Receiver<DecisionMsg>, Guard<'a>, DateTime<Utc>), Collision> {
-        let principal = owner.principal().0.as_u128();
+    ) -> Result<(String, Guard<'a>, DateTime<Utc>), Collision> {
         let id = Uuid::new_v4().as_u128();
-        let g = r.register(key, owner, view(id, principal), "{}".into(), timeout)?;
-        Ok((g.code, g.rx, g.guard, g.expires_at))
+        let g = r.register(key, view(id, principal), "{}".into(), timeout)?;
+        Ok((g.code, g.guard, g.expires_at))
     }
 
     fn key() -> SlotKey {
         SlotKey::new("chan", "conv")
-    }
-    fn owner(p: u128) -> Owner {
-        Owner::new(PrincipalId(uuid::Uuid::from_u128(p)), "native")
     }
 
     #[test]
@@ -1645,189 +1506,79 @@ mod tests {
         assert!(canonical_args(&multi).len() > DEFAULT_APPROVAL_MAX_ARGS_BYTES);
     }
 
-    #[tokio::test]
-    async fn decide_matches_case_insensitively_and_is_single_use() {
-        let r = ApprovalRegistry::new();
-        let (code, rx, _g, _exp) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(
-            r.decide(&key(), &owner(1), &code.to_lowercase(), Decision::Approve),
-            Ok(())
-        );
-        assert_eq!(rx.await.map(|m| m.decision), Ok(Decision::Approve));
-        assert_eq!(
-            r.decide(&key(), &owner(1), &code, Decision::Approve),
-            Err(NoMatch)
-        );
-    }
 
-    #[tokio::test]
-    async fn decide_with_a_dropped_receiver_is_no_match_and_clears_the_entry() {
-        let r = ApprovalRegistry::new();
-        let (code, rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
-            .unwrap();
-        drop(rx);
-        assert!(r.pending(&key()));
-        assert_eq!(
-            r.decide(&key(), &owner(1), &code, Decision::Approve),
-            Err(NoMatch)
-        );
-        assert!(!r.pending(&key()));
-    }
 
-    #[tokio::test]
-    async fn wrong_owner_and_wrong_code_leave_the_entry_pending() {
-        let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(
-            r.decide(&key(), &owner(2), &code, Decision::Deny),
-            Err(NoMatch)
-        );
-        assert_eq!(
-            r.decide(&key(), &owner(1), "ZZZZZZ", Decision::Deny),
-            Err(NoMatch)
-        );
-        assert_eq!(
-            r.decide(
-                &SlotKey::new("chan", "other"),
-                &owner(1),
-                &code,
-                Decision::Deny
-            ),
-            Err(NoMatch)
-        );
-        assert!(r.pending(&key()));
-        assert_eq!(r.decide(&key(), &owner(1), &code, Decision::Deny), Ok(()));
-    }
 
-    #[tokio::test]
-    async fn anonymous_owners_are_split_by_native_identity() {
-        let anon = PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL);
-        let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = reg(&r, 
-                &key(),
-                Owner::new(anon, "alice"),
-                "t",
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        assert_eq!(
-            r.decide(&key(), &Owner::new(anon, "bob"), &code, Decision::Approve),
-            Err(NoMatch)
-        );
-        assert_eq!(
-            r.decide(&key(), &Owner::new(anon, "alice"), &code, Decision::Approve),
-            Ok(())
-        );
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn an_expired_entry_is_no_match() {
-        let r = ApprovalRegistry::new();
-        let (code, _rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
-            .unwrap();
-        tokio::time::advance(Duration::from_secs(11)).await;
-        assert_eq!(
-            r.decide(&key(), &owner(1), &code, Decision::Approve),
-            Err(NoMatch)
-        );
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn decide_and_take_expired_race_has_exactly_one_winner() {
-        let r = ApprovalRegistry::new();
-        let register = |id: u128| {
-            r.register(&key(), owner(1), view(id, 1), "{}".into(), Duration::from_secs(10)).unwrap()
-        };
-        let sha = arguments_sha256("{}");
-        let decide = |id: u128| {
-            r.decide_by_id(
-                Uuid::from_u128(id),
-                IdCheck::Api { principal: PrincipalId(Uuid::from_u128(1)), arguments_sha256: &sha },
-                Decision::Approve,
-                false,
-                Surface::Api,
-                None,
-            )
-        };
 
-        // A decision taken just before the deadline wins: the gate's `take_expired` finds the entry gone and `rx` holds it.
-        let reg = register(1);
-        r.publish(Uuid::from_u128(1));
-        tokio::time::advance(Duration::from_secs(10) - Duration::from_millis(1)).await;
-        assert_eq!(decide(1), Ok(()));
-        tokio::time::advance(Duration::from_millis(1)).await;
-        assert!(!r.take_expired(Uuid::from_u128(1)));
-        let m = reg.rx.await.expect("the decision is in the receiver");
-        assert_eq!(m.decision, Decision::Approve);
 
-        // `take_expired` at the deadline wins: a later decider sees an expired approval, never a pending one.
-        let reg = register(2);
-        r.publish(Uuid::from_u128(2));
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(r.take_expired(Uuid::from_u128(2)));
-        assert_eq!(decide(2), Err(DecideError::NotFound), "the entry is gone");
-        drop(reg);
 
-        // A decider that finds the entry past its deadline removes it and reports `Expired`; the gate's receiver closes
-        // without a message, which the gate treats as an expiry.
-        let reg = register(3);
-        r.publish(Uuid::from_u128(3));
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(decide(3), Err(DecideError::NotPending(ApprovalState::Expired)));
-        assert!(!r.take_expired(Uuid::from_u128(3)));
-        assert!(reg.rx.await.is_err(), "rx closed without a message");
-    }
 
     #[tokio::test]
     async fn guard_drop_removes_the_entry_and_one_entry_per_key() {
         let r = ApprovalRegistry::new();
-        let (code, rx, g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
-            .unwrap();
-        assert!(reg(&r, &key(), owner(1), "t2", Duration::from_secs(60))
-            .is_err());
+        let (_code, g, _e) = reg(&r, &key(), 1, Duration::from_secs(60)).unwrap();
+        assert!(reg(&r, &key(), 1, Duration::from_secs(60)).is_err());
         drop(g);
         assert!(!r.pending(&key()));
-        assert_eq!(
-            r.decide(&key(), &owner(1), &code, Decision::Approve),
-            Err(NoMatch)
-        );
-        assert!(rx.await.is_err(), "the removed entry's sender is dropped");
-        assert!(reg(&r, &key(), owner(1), "t2", Duration::from_secs(60))
-            .is_ok());
+        assert!(reg(&r, &key(), 1, Duration::from_secs(60)).is_ok());
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_entry_is_vacant_for_register() {
         let r = ApprovalRegistry::new();
-        let (old, old_rx, _g, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
-            .unwrap();
+        let (old, _g, _e) = reg(&r, &key(), 1, Duration::from_secs(10)).unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
-        let (new, _rx, _g2, _e2) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
-            .unwrap();
-        assert!(
-            old_rx.await.is_err(),
-            "the overwritten entry's sender is dropped"
-        );
-        assert_eq!(
-            r.decide(&key(), &owner(1), &old, Decision::Approve),
-            Err(NoMatch)
-        );
-        assert_eq!(r.decide(&key(), &owner(1), &new, Decision::Approve), Ok(()));
+        let (new, _g2, _e2) = reg(&r, &key(), 1, Duration::from_secs(10)).unwrap();
+        assert!(r.pending(&key()));
+        assert_ne!(old, new, "the replacement carries its own code");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_stale_guard_does_not_remove_the_replacement_entry() {
         let r = ApprovalRegistry::new();
-        let (_a, _arx, guard_a, _e) = reg(&r, &key(), owner(1), "t", Duration::from_secs(10))
-            .unwrap();
+        let (_a, guard_a, _e) = reg(&r, &key(), 1, Duration::from_secs(10)).unwrap();
         tokio::time::advance(Duration::from_secs(11)).await;
-        let (b, _brx, _guard_b, _e2) = reg(&r, &key(), owner(1), "t", Duration::from_secs(60))
-            .unwrap();
+        let (_b, _guard_b, _e2) = reg(&r, &key(), 1, Duration::from_secs(60)).unwrap();
         drop(guard_a);
         assert!(r.pending(&key()));
-        assert_eq!(r.decide(&key(), &owner(1), &b, Decision::Approve), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn unpublished_entries_are_invisible_to_the_api_admin_and_lists_until_published() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let _g = reg_id(&r, 7, 1, "{}", 60, false);
+        assert!(r.get(id).is_none());
+        assert!(r.registered(id), "registered whether or not published");
+        assert!(r.pending_for(PrincipalId(Uuid::from_u128(1))).is_empty());
+        assert!(r.pending_all().is_empty());
+        r.publish(id);
+        assert_eq!(r.get(id).map(|(v, c)| (v.id, c)), Some((id, "{}".to_string())));
+        assert_eq!(r.pending_for(PrincipalId(Uuid::from_u128(1))).len(), 1);
+        assert_eq!(r.pending_all().len(), 1);
+        assert!(r.pending_for(PrincipalId(Uuid::from_u128(2))).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_entry_past_its_deadline_is_invisible_but_stays_registered_until_removed() {
+        let r = ApprovalRegistry::new();
+        let id = Uuid::from_u128(7);
+        let _g = reg_id(&r, 7, 1, "{}", 10, true);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(r.get(id).is_none());
+        assert!(r.pending_all().is_empty());
+        assert!(r.registered(id), "the owner's gate removes it");
+    }
+
+    #[tokio::test]
+    async fn take_removes_once_so_exactly_one_caller_announces() {
+        let r = ApprovalRegistry::new();
+        let _g = reg_id(&r, 7, 1, "{}", 60, true);
+        assert!(r.take(Uuid::from_u128(7)));
+        assert!(!r.take(Uuid::from_u128(7)), "the second caller does not announce");
+        assert!(!r.registered(Uuid::from_u128(7)));
     }
 
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
@@ -1906,7 +1657,7 @@ mod tests {
     fn reg_id<'a>(r: &'a ApprovalRegistry, id: u128, who: u128, canon: &str, secs: u64, published: bool) -> Registered<'a> {
         let mut v = view(id, who);
         v.arguments_sha256 = arguments_sha256(canon);
-        let g = r.register(&key(), owner(who), v, canon.into(), Duration::from_secs(secs)).unwrap();
+        let g = r.register(&key(), v, canon.into(), Duration::from_secs(secs)).unwrap();
         if published {
             r.publish(Uuid::from_u128(id));
         }
@@ -1920,142 +1671,11 @@ mod tests {
         assert_eq!(arguments_sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
-    #[tokio::test]
-    async fn unpublished_entries_are_invisible_to_api_admin_and_lists_but_decidable_by_channel_check() {
-        let r = ApprovalRegistry::new();
-        let id = Uuid::from_u128(7);
-        let g = reg_id(&r, 7, 1, "{}", 60, false);
-        let sha = arguments_sha256("{}");
-        assert!(r.get(id).is_none());
-        assert!(r.pending_for(PrincipalId(Uuid::from_u128(1))).is_empty());
-        assert!(r.pending_all().is_empty());
-        let api = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(1)), arguments_sha256: &sha };
-        assert_eq!(r.decide_by_id(id, api, Decision::Approve, false, Surface::Api, None), Err(DecideError::NotFound));
-        assert_eq!(
-            r.decide_by_id(id, IdCheck::Admin, Decision::Deny, true, Surface::Admin(PrincipalId(Uuid::from_u128(9))), None),
-            Err(DecideError::NotFound)
-        );
-        let (o, k) = (owner(1), key());
-        let ch = IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha };
-        assert_eq!(r.decide_by_id(id, ch, Decision::Approve, false, Surface::Channel, None), Ok(()));
-        let msg = g.rx.await.unwrap();
-        assert_eq!((msg.decision, msg.operator, msg.surface), (Decision::Approve, false, Surface::Channel));
-        // published: visible and listed, newest first
-        let _a = reg_id(&r, 8, 1, "{}", 60, true);
-        assert_eq!(r.get(Uuid::from_u128(8)).map(|(v, c)| (v.id, c)), Some((Uuid::from_u128(8), "{}".to_string())));
-        assert_eq!(r.pending_for(PrincipalId(Uuid::from_u128(1))).len(), 1);
-        assert_eq!(r.pending_all().len(), 1);
-        assert!(r.pending_for(PrincipalId(Uuid::from_u128(2))).is_empty());
-    }
 
-    #[tokio::test]
-    async fn api_check_mismatched_digest_is_arguments_mismatch_and_leaves_the_entry() {
-        let r = ApprovalRegistry::new();
-        let id = Uuid::from_u128(7);
-        let g = reg_id(&r, 7, 1, "{}", 60, true);
-        let p = PrincipalId(Uuid::from_u128(1));
-        let wrong = arguments_sha256("{\"x\":1}");
-        let bad = IdCheck::Api { principal: p, arguments_sha256: &wrong };
-        assert_eq!(r.decide_by_id(id, bad, Decision::Approve, false, Surface::Api, None), Err(DecideError::ArgumentsMismatch));
-        assert!(r.get(id).is_some(), "the entry stays pending");
-        let right = arguments_sha256("{}");
-        let ok = IdCheck::Api { principal: p, arguments_sha256: &right };
-        assert_eq!(r.decide_by_id(id, ok, Decision::Deny, false, Surface::Api, None), Ok(()));
-        let msg = g.rx.await.unwrap();
-        assert_eq!((msg.decision, msg.surface), (Decision::Deny, Surface::Api));
-        assert_eq!(
-            r.decide_by_id(id, IdCheck::Api { principal: p, arguments_sha256: &right }, Decision::Deny, false, Surface::Api, None),
-            Err(DecideError::NotFound),
-            "single use"
-        );
-    }
 
-    #[tokio::test]
-    async fn api_check_foreign_principal_is_not_found() {
-        let r = ApprovalRegistry::new();
-        let id = Uuid::from_u128(7);
-        let _g = reg_id(&r, 7, 1, "{}", 60, true);
-        let wrong_digest = arguments_sha256("other");
-        // The principal check precedes the digest check, so a foreigner learns nothing about the digest either.
-        for sha in [arguments_sha256("{}"), wrong_digest] {
-            let c = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(2)), arguments_sha256: &sha };
-            assert_eq!(r.decide_by_id(id, c, Decision::Approve, false, Surface::Api, None), Err(DecideError::NotFound));
-        }
-        assert!(r.get(id).is_some());
-        let missing = IdCheck::Api { principal: PrincipalId(Uuid::from_u128(2)), arguments_sha256: "" };
-        assert_eq!(
-            r.decide_by_id(Uuid::from_u128(99), missing, Decision::Approve, false, Surface::Api, None),
-            Err(DecideError::NotFound)
-        );
-    }
 
-    #[tokio::test]
-    async fn channel_check_requires_owner_slot_and_digest() {
-        let r = ApprovalRegistry::new();
-        let id = Uuid::from_u128(7);
-        let _g = reg_id(&r, 7, 1, "{}", 60, false);
-        let sha = arguments_sha256("{}");
-        let other_sha = arguments_sha256("x");
-        let (o1, o2, k, other_k) = (owner(1), owner(2), key(), SlotKey::new("chan", "elsewhere"));
-        let cases = [
-            IdCheck::Channel { owner: &o2, slot: &k, arguments_sha256: &sha },
-            IdCheck::Channel { owner: &o1, slot: &other_k, arguments_sha256: &sha },
-            IdCheck::Channel { owner: &o1, slot: &k, arguments_sha256: &other_sha },
-        ];
-        for c in cases {
-            assert_eq!(r.decide_by_id(id, c, Decision::Approve, false, Surface::Channel, None), Err(DecideError::NotFound));
-        }
-        assert!(r.pending(&key()), "every mismatch leaves the entry pending");
-        let ok = IdCheck::Channel { owner: &o1, slot: &k, arguments_sha256: &sha };
-        assert_eq!(r.decide_by_id(id, ok, Decision::Approve, false, Surface::Channel, None), Ok(()));
-    }
 
-    #[tokio::test(start_paused = true)]
-    async fn take_rejects_past_the_deadline() {
-        let r = ApprovalRegistry::new();
-        let sha = arguments_sha256("{}");
-        let p = PrincipalId(Uuid::from_u128(1));
-        let (o, k) = (owner(1), key());
-        let _a = reg_id(&r, 7, 1, "{}", 10, true);
-        tokio::time::advance(Duration::from_secs(11)).await;
-        let api = IdCheck::Api { principal: p, arguments_sha256: &sha };
-        assert_eq!(
-            r.decide_by_id(Uuid::from_u128(7), api, Decision::Approve, false, Surface::Api, None),
-            Err(DecideError::NotPending(ApprovalState::Expired))
-        );
-        assert!(!r.pending(&k), "the expired entry was removed");
-        // by code
-        let g = reg_id(&r, 8, 1, "{}", 10, true);
-        tokio::time::advance(Duration::from_secs(11)).await;
-        assert_eq!(r.decide(&k, &o, &g.code, Decision::Approve), Err(NoMatch));
-        // admin sees expiry as not pending; the channel check cannot tell it from a missing entry
-        let g = reg_id(&r, 9, 1, "{}", 10, true);
-        tokio::time::advance(Duration::from_secs(11)).await;
-        assert_eq!(
-            r.decide_by_id(Uuid::from_u128(9), IdCheck::Admin, Decision::Deny, true, Surface::Admin(p), None),
-            Err(DecideError::NotPending(ApprovalState::Expired))
-        );
-        drop(g);
-        let _g = reg_id(&r, 10, 1, "{}", 10, false);
-        tokio::time::advance(Duration::from_secs(11)).await;
-        let ch = IdCheck::Channel { owner: &o, slot: &k, arguments_sha256: &sha };
-        assert_eq!(
-            r.decide_by_id(Uuid::from_u128(10), ch, Decision::Approve, false, Surface::Channel, None),
-            Err(DecideError::NotFound)
-        );
-        assert!(!r.pending(&k));
-    }
 
-    #[tokio::test]
-    async fn take_expired_after_a_decision_returns_false() {
-        let r = ApprovalRegistry::new();
-        let g = reg_id(&r, 7, 1, "{}", 60, true);
-        assert_eq!(r.decide(&key(), &owner(1), &g.code, Decision::Approve), Ok(()));
-        assert!(!r.take_expired(Uuid::from_u128(7)));
-        let _g2 = reg_id(&r, 8, 1, "{}", 60, true);
-        assert!(r.take_expired(Uuid::from_u128(8)));
-        assert!(!r.take(Uuid::from_u128(8)));
-    }
 
     #[tokio::test]
     async fn the_guard_removes_by_id_only_while_it_is_the_same_entry() {

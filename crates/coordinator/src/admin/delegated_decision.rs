@@ -11,7 +11,7 @@
 //! the tool grant only matters for what can still be decided. Nothing is written before the grant check: the load only reads, and a
 //! stale stored row is closed (as the owner route closes it) only after the grant on its owner was found.
 //!
-//! The decision runs through the owner's own machinery: the registry's `decide_by_id` with the owner as the principal (`IdCheck::Api`:
+//! The decision runs through the owner's own machinery: the row's conditional write with the owner as the principal (`Check::Api`:
 //! published, owned, digest), then for a parked request `decide_parked_route` with `Decider::Delegate` (the store re-checks the grant
 //! inside its UPDATE). Only the surface differs: `Surface::Delegate` records `via` `delegate:<uuid>`, the resolution `delegate`, the
 //! delegate and the grant on the row, with the audit principal still the owner.
@@ -30,7 +30,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::approval_api::{
-    decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
+    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
@@ -210,14 +210,14 @@ pub(crate) async fn decision_route(
         grant_id: grant.id,
     };
     pause_for_test(id).await;
-    // The LAST statement before the in-memory hand-off (`decide_and_await` starts with `decide_by_id`, no await before it).
+    // The LAST statement before the in-memory hand-off (`decide_and_answer` starts with the row's conditional write, no await before it).
     if !access_grant::decider_grant_holds(&state.pool, grant.id, caller.0, owner.0)
         .await
         .map_err(internal)?
     {
         return Err(not_found());
     }
-    let result = decide_and_await(
+    let result = decide_and_answer(
         &state,
         id,
         owner,

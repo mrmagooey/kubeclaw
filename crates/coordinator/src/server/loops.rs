@@ -31,6 +31,9 @@ fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
     if let Some(slots) = wiring.turn_control.db_slots() {
         slots.start(shutdown.clone());
     }
+    if let Some(waits) = wiring.turn_control.installed_approval_waits() {
+        waits.start(shutdown.clone());
+    }
 }
 
 /// Both modes (HA R6): applies admin cancels that any replica flagged on this replica's turn rows. A notify or the bus poll wakes it.

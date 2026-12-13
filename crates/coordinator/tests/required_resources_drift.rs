@@ -22,7 +22,7 @@ use common::{
 };
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::approval::{Decision, IdCheck, Surface};
+use kubeclaw_coordinator::turn::approval::{Decision, Surface};
 use kubeclaw_coordinator::turn::control::{ManagedVolumes, TurnControl};
 use kubeclaw_coordinator::turn::required::required_resources;
 use kubeclaw_coordinator::turn::sandbox::SANDBOX_EXEC_TOOL;
@@ -33,6 +33,7 @@ use kubeclaw_coordinator::{
 use kubeclaw_policy::{
     AuthzRequest, Decision as Verdict, PermissionSet, PolicyEngine, SqlPolicyEngine, Verb,
 };
+use kubeclaw_store::approval_request::{Check, Decider, LiveOutcome};
 use kubeclaw_store::sandbox::SandboxManifest;
 use kubeclaw_store::volume::{self as vol, VolumeClass, VolumeDecl};
 use kubeclaw_store::PrincipalId;
@@ -253,19 +254,19 @@ async fn gated(w: &W) -> (Asked, Asked, BTreeSet<String>) {
     let recorded = approvals
         .required_of(view.id)
         .expect("the gate recorded no resources");
-    approvals
-        .decide_by_id(
-            view.id,
-            IdCheck::Api {
-                principal: w.alice,
-                arguments_sha256: &view.arguments_sha256,
-            },
-            Decision::Approve,
-            false,
-            Surface::Api,
-            None,
-        )
-        .expect("approve");
+    let decided = common::decide_row(
+        &w.deps,
+        view.id,
+        Decider::Owner(w.alice.0),
+        Check::Api {
+            principal: w.alice.0,
+        },
+        &view.arguments_sha256,
+        Decision::Approve,
+        Surface::Api,
+    )
+    .await;
+    assert!(matches!(decided, LiveOutcome::Decided(_)), "{decided:?}");
     finish(h).await;
     (baseline, w.rec.take(), recorded.into_iter().collect())
 }
