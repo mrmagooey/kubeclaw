@@ -76,7 +76,7 @@ fn tool_grant_required() -> AdminError {
 }
 
 /// An approval as the route found it: the view, and whether it can still be decided at all (`pending` AND either held by the
-/// registry or parked; a `pending` row that is neither lost its gate and is read as no longer pending). `row` is the stored row when
+/// registry, or stored `pending` and unexpired: its owner may be another replica; a `pending` row past its deadline is read as no longer pending). `row` is the stored row when
 /// the registry does not hold the approval: its view is the plain stored one until [`settle`] runs.
 struct Loaded {
     view: ApprovalView,
@@ -100,7 +100,9 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
         .map_err(internal)?;
     Ok(row.map(|row| {
         let view = ApprovalView::from(&row);
-        let decidable = view.state == ApprovalState::Pending && view.parked;
+        // Any pending, unexpired row: the owner may be another replica (the decision is the row's conditional write).
+        let decidable = view.state == ApprovalState::Pending
+            && (view.parked || view.expires_at > chrono::Utc::now());
         Loaded {
             view,
             decidable,

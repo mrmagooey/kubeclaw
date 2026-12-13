@@ -155,3 +155,103 @@ async fn row_view_reads_only() {
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 409);
     let _ = r;
 }
+
+/// Holds the approval row: the next writers of it queue behind this transaction.
+async fn hold_row(w: &W, id: uuid::Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM approval_request WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+#[tokio::test]
+async fn a_database_error_while_deciding_leaves_the_approval_pending() {
+    let (w, b) = wired().await;
+    let (r, id, sha) = start(&w, "c1").await;
+    // Only approval audit rows fail: the decision and its audit row are one transaction, so the decision fails with it.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_approval_rows() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'no approval rows'; END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER refuse_approval_rows BEFORE INSERT ON authz_audit FOR EACH ROW \
+         WHEN (NEW.resource LIKE 'approval:%') EXECUTE FUNCTION refuse_approval_rows();",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (status, v) = b.decide(id, "approve", &sha).await;
+    assert_eq!(status, 500, "{v}");
+    let state: String = sqlx::query_scalar("SELECT state FROM approval_request WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending", "the failed decision changed nothing");
+    assert!(
+        w.deps.turn_control.approvals().get(id).is_some(),
+        "A's gate is still waiting"
+    );
+    assert!(
+        events_of(&w.pool, id)
+            .await
+            .iter()
+            .all(|(k, _)| k != "resolved"),
+        "and nothing was announced"
+    );
+    // The fault clears: the same decision now commits and the turn finishes.
+    sqlx::raw_sql("DROP TRIGGER refuse_approval_rows ON authz_audit")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(b.decide(id, "approve", &sha).await.0, 200);
+    tokio::time::timeout(Duration::from_secs(10), finish(&w, r))
+        .await
+        .expect("A's gate never learned of it");
+}
+
+#[tokio::test]
+async fn an_approve_and_a_deny_racing_on_b_and_c_have_one_winner() {
+    let (w, b) = wired().await;
+    let c = peer(&w).await;
+    let admin = admin_with(&w, "op", "admin").await;
+    let (r, id, sha) = start(&w, "c1").await;
+    // Both deciders queue behind a held row lock (seen in `pg_locks`), then are released together.
+    let tx = hold_row(&w, id).await;
+    let release = async {
+        wait_blocked(&w.pool, 2).await;
+        tx.rollback().await.unwrap();
+    };
+    let ((approve, deny), ()) = tokio::join!(
+        async { tokio::join!(b.decide(id, "approve", &sha), c.admin_deny(&admin, id)) },
+        release
+    );
+    let (won, lost, state) = if approve.0 == 200 {
+        (&approve, &deny, "approved")
+    } else {
+        (&deny, &approve, "denied")
+    };
+    assert_eq!(
+        (won.0, won.1["status"].as_str()),
+        (200, Some(state)),
+        "{won:?}"
+    );
+    assert_eq!(
+        (lost.0, lost.1["code"].as_str(), lost.1["status"].as_str()),
+        (409, Some("not_pending"), Some(state)),
+        "the loser names the winner's state: {lost:?}"
+    );
+    assert_eq!(audit(&w.pool).await.len(), 1, "one audit row");
+    assert_eq!(
+        events_of(&w.pool, id)
+            .await
+            .iter()
+            .filter(|(k, _)| k == "resolved")
+            .count(),
+        1,
+        "one event"
+    );
+    tokio::time::timeout(Duration::from_secs(10), finish(&w, r))
+        .await
+        .expect("A's gate never learned of it");
+}

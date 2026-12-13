@@ -1373,7 +1373,10 @@ async fn the_recovery_pass_closes_a_pending_row_stale_past_its_expiry_and_leaves
     recover_pass(&p.recovery(900)).await.unwrap();
     assert_eq!(
         approval_state(&pool, stale.id).await,
-        ("cancelled".to_string(), Some("coordinator_restart".to_string()))
+        (
+            "cancelled".to_string(),
+            Some("coordinator_restart".to_string())
+        )
     );
     assert_eq!(
         approval_state(&pool, fresh.id).await.0,

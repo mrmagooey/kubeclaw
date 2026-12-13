@@ -978,7 +978,8 @@ async fn an_expired_parked_request_answers_as_the_owner_route_does() {
 }
 
 #[tokio::test]
-async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() {
+async fn a_pending_row_held_by_no_registry_is_decided_on_its_stored_record_and_one_past_its_deadline_is_not_pending(
+) {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
     // No tool grant at all, and a sandbox source (whose resource needs the arguments, which a gone gate no longer has).
@@ -1005,10 +1006,24 @@ async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() 
     )
     .await
     .unwrap();
+    // The owner may be another replica, so the row is decidable; nothing was recorded of what it needs, so a delegate fails closed.
+    let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required")),
+        "{body}"
+    );
+    sqlx::query(
+        "UPDATE approval_request SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&d.w.pool)
+    .await
+    .unwrap();
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
     assert_eq!(
         (status, body["code"].as_str(), body["status"].as_str()),
-        (409, Some("not_pending"), Some("pending")),
+        (409, Some("not_pending"), Some("expired")),
         "{body}"
     );
     // A user with no grant still gets the missing id's 404.
@@ -1347,4 +1362,66 @@ async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_ow
     assert_eq!(stored(&d, id).await.0, "pending");
     assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
     assert_eq!(stored(&d, id).await.0, "approved");
+}
+
+#[tokio::test]
+async fn a_delegate_decision_on_b_needs_a_live_grant_and_a_revoked_grant_changes_nothing() {
+    let (d, g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    // B: a second process on the same database with an empty registry; bob logs in there.
+    let b = common::spawn_admin_server_tuned(
+        d.w.pool.clone(),
+        std::sync::Arc::new(Default::default()),
+        |s| s,
+    )
+    .await;
+    let token = common::http_login(b, "bob", PASSWORD).await;
+    let on_b = |sha: String| {
+        let token = token.clone();
+        async move {
+            let r = reqwest::Client::new()
+                .post(format!("http://{b}/v1/delegated/approvals/{id}/decision"))
+                .bearer_auth(token)
+                .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let missing = {
+        let r = reqwest::Client::new()
+            .post(format!(
+                "http://{b}/v1/delegated/approvals/{}/decision",
+                Uuid::new_v4()
+            ))
+            .bearer_auth(&token)
+            .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+            .send()
+            .await
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    };
+    dh::revoke(&d.w.pool, g, "alice").await;
+    assert_eq!(
+        on_b(sha.clone()).await,
+        missing,
+        "a revoked grant is the answer for an unknown id"
+    );
+    assert_eq!(stored(&d, id).await.0, "pending", "nothing changed");
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (status, body) = on_b(sha.clone()).await;
+    assert_eq!(
+        (status, body["status"].as_str()),
+        (200, Some("approved")),
+        "{body}"
+    );
+    finish(&d.w, run).await;
+    assert_eq!(sends(&d.w), 1);
 }
