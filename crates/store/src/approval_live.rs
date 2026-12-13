@@ -149,10 +149,12 @@ type ClassifyRow = (String, bool, bool, bool, bool, bool);
 /// audit row too) and the refusal is classified read-only. A deadlock or serialization failure is retried once; a failed commit (the
 /// event lock's 2 s timeout, 55P03) is an error and the row stays pending (fail closed).
 pub async fn decide_live(pool: &PgPool, d: &LiveDecision<'_>) -> anyhow::Result<LiveOutcome> {
-    debug_assert!(
-        d.digest.is_some() || matches!(d.check, Check::Code { .. }),
-        "a live decision binds to the digest the decider saw; only a code decision may omit it"
-    );
+    // A caller bug, refused in release builds too: a decision without the digest the decider saw would approve whatever is stored.
+    if d.digest.is_none() && !matches!(d.check, Check::Code { .. }) {
+        anyhow::bail!(
+            "a live decision binds to the digest the decider saw; only a code decision may omit it"
+        );
+    }
     crate::approval_request::retry_once(|| decide_live_once(pool, d)).await
 }
 

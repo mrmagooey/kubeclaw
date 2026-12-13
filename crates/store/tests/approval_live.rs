@@ -974,8 +974,7 @@ async fn a_turn_id_that_is_not_a_uuid_has_no_owner_and_cannot_fail_the_lookup() 
 }
 
 #[tokio::test]
-#[should_panic(expected = "binds to the digest")]
-async fn an_api_decision_without_a_digest_is_a_caller_bug() {
+async fn an_api_decision_without_a_digest_is_refused_in_every_build() {
     let w = world().await;
     let a = req(w.alice);
     insert(&w, &a).await;
@@ -986,12 +985,13 @@ async fn an_api_decision_without_a_digest_is_a_caller_bug() {
         Check::Api { principal: w.alice },
         None,
     );
-    let _ = ar::decide_live(&w.pool, &dec).await;
+    let err = ar::decide_live(&w.pool, &dec).await.expect_err("refused");
+    assert!(err.to_string().contains("binds to the digest"), "{err}");
+    assert_eq!(rows_state(&w, a.id).await, "pending");
 }
 
 #[tokio::test]
-#[should_panic(expected = "binds to the digest")]
-async fn an_admin_decision_without_a_digest_is_a_caller_bug() {
+async fn an_admin_decision_without_a_digest_is_refused_in_every_build() {
     let w = world().await;
     let a = req(w.alice);
     insert(&w, &a).await;
@@ -1002,12 +1002,13 @@ async fn an_admin_decision_without_a_digest_is_a_caller_bug() {
         Check::Admin,
         None,
     );
-    let _ = ar::decide_live(&w.pool, &dec).await;
+    let err = ar::decide_live(&w.pool, &dec).await.expect_err("refused");
+    assert!(err.to_string().contains("binds to the digest"), "{err}");
+    assert_eq!(rows_state(&w, a.id).await, "pending");
 }
 
 #[tokio::test]
-#[should_panic(expected = "binds to the digest")]
-async fn a_channel_decision_without_a_digest_is_a_caller_bug() {
+async fn a_channel_decision_without_a_digest_is_refused_in_every_build() {
     let w = world().await;
     let a = req(w.alice);
     insert(&w, &a).await;
@@ -1023,5 +1024,15 @@ async fn a_channel_decision_without_a_digest_is_a_caller_bug() {
         check,
         None,
     );
-    let _ = ar::decide_live(&w.pool, &dec).await;
+    let err = ar::decide_live(&w.pool, &dec).await.expect_err("refused");
+    assert!(err.to_string().contains("binds to the digest"), "{err}");
+    assert_eq!(rows_state(&w, a.id).await, "pending");
+}
+
+async fn rows_state(w: &World, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT state FROM approval_request WHERE id = $1")
+        .bind(id)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
 }
