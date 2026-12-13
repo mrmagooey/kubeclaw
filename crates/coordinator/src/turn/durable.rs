@@ -232,14 +232,23 @@ pub async fn end_row(deps: &super::TurnDeps, turn_id: &str, reason: EndReason) {
 }
 
 /// T11: inserts a follow-up's row (`running`: its slot and lease are already held). Best-effort: a database error is logged and the
-/// follow-up runs without a durable record, exactly as it ran before the table existed.
-pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
+/// follow-up runs without a durable record, exactly as it ran before the table existed. The outcome is returned for a caller that
+/// acts on a lost slot (HA R7: the slot index is the backstop of the admission lock); a caller that does not may ignore it.
+pub async fn insert_followup_row(
+    pool: &PgPool,
+    row: NewTurn,
+) -> Result<store::InsertRunning, sqlx::Error> {
     let id = row.id;
     let inserted = async {
         let mut conn = pool.acquire().await?;
         store::insert_running(&mut conn, &row).await
     }
     .await;
+    log_followup_insert(id, &inserted);
+    inserted
+}
+
+fn log_followup_insert(id: Uuid, inserted: &Result<store::InsertRunning, sqlx::Error>) {
     match inserted {
         Ok(store::InsertRunning::Inserted) => {}
         Ok(store::InsertRunning::SlotBusy) => {
@@ -247,6 +256,61 @@ pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
         }
         Err(e) => {
             tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+        }
+    }
+}
+
+/// The admission lock a follow-up delivery holds in active mode (HA R7, HA-D9): taken without waiting, in a transaction that also
+/// carries the follow-up's row insert, so a peer cannot take the slot between the check and the insert.
+pub enum FollowupLock {
+    /// Single mode: no lock, the process's in-memory slot is the whole story.
+    NotNeeded,
+    /// The lock is busy, or a `running` or `queued` row holds the key: defer, nothing consumed.
+    Busy,
+    /// The lock is held by this transaction (released at its commit or drop).
+    Held(sqlx::Transaction<'static, sqlx::Postgres>),
+}
+
+/// Takes the admission lock of a follow-up's conversation in active mode and checks the key is free. A database error is the caller's
+/// to treat as a deferral.
+pub async fn lock_followup_slot(
+    deps: &super::TurnDeps,
+    instance: &str,
+    conversation_ref: &str,
+) -> Result<FollowupLock, sqlx::Error> {
+    if !deps.background.singletons().is_active() {
+        return Ok(FollowupLock::NotNeeded);
+    }
+    let mut tx = deps.pool.begin().await?;
+    if !kubeclaw_store::turn_slot::try_lock_admission(&mut tx, instance, conversation_ref).await? {
+        return Ok(FollowupLock::Busy);
+    }
+    if kubeclaw_store::turn_slot::occupied(&mut *tx, instance, conversation_ref).await? {
+        return Ok(FollowupLock::Busy);
+    }
+    Ok(FollowupLock::Held(tx))
+}
+
+/// Records a follow-up's row under the lock of [`lock_followup_slot`]; `true` when the slot was lost to the unique index (the caller
+/// drops its guard and defers). Any other failure is logged and the follow-up runs without a record, as without the lock.
+pub async fn record_followup_row(deps: &super::TurnDeps, lock: FollowupLock, row: NewTurn) -> bool {
+    let id = row.id;
+    match lock {
+        FollowupLock::Held(mut tx) => {
+            let inserted = store::insert_running(&mut tx, &row).await;
+            let committed = match inserted {
+                Ok(store::InsertRunning::Inserted) => {
+                    tx.commit().await.map(|()| store::InsertRunning::Inserted)
+                }
+                other => other,
+            };
+            log_followup_insert(id, &committed);
+            matches!(committed, Ok(store::InsertRunning::SlotBusy))
+        }
+        // Single mode (no lock): a conflict is logged and the follow-up runs as it always did.
+        _ => {
+            let _ = insert_followup_row(&deps.pool, row).await;
+            false
         }
     }
 }

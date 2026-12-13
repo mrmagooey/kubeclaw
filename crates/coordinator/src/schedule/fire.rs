@@ -227,14 +227,12 @@ async fn start_turn(
     // undelivered the moment this turn starts producing one, not once it finishes.
     kubeclaw_store::schedule::set_pending_delivery_tx(&mut tx, row.id, true).await?;
     let inserted = kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
-    // Until the fire takes the admission lock (HA R7 Task 5) a busy slot is an error that rolls the whole fire back, as the unique
-    // violation was before `insert_running` classified it.
+    // The unique index is the backstop of the admission lock (HA R7): a lost slot drops the transaction, which rolls back the advance,
+    // `last_turn_id` and the pending flag, and the schedule stays due. (The quota unit is consumed already; only a row the lock does
+    // not cover reaches this.) The slot guard drops with the return.
     if inserted != kubeclaw_store::turn::InsertRunning::Inserted {
-        return Err(sqlx::Error::Protocol(format!(
-            "the conversation slot of schedule {} is busy",
-            row.id.0
-        ))
-        .into());
+        super::claim::note_busy(deps, row);
+        return Ok(Prepared::Done(FireOutcome::Deferred));
     }
     tx.commit().await?;
 

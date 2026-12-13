@@ -680,6 +680,15 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     ) else {
         return defer(deps, &row).await;
     };
+    // Active mode (HA R7): the admission lock and a free key, before anything is audited or leased; held to the row insert below.
+    let lock = match crate::turn::durable::lock_followup_slot(deps, &row.channel_instance, &row.conversation_ref).await {
+        Ok(crate::turn::durable::FollowupLock::Busy) => return defer(deps, &row).await,
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(task = %row.id.0, error = ?e, "the conversation slot lock failed; deferring");
+            return defer(deps, &row).await;
+        }
+    };
     // 6. Authorization re-check at delivery (audited by `authorize` itself): the capability resource under the
     //    channel ceiling. A deny releases the slot and refuses the row.
     //    A subagent run is authorized twice (spec Q21, subagents Task 6): `agent:<profile>` AND the tool that started it.
@@ -714,20 +723,21 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     }
     // T11: the follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
     if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
-        crate::turn::durable::insert_followup_row(
-            &deps.pool,
-            crate::turn::durable::running_row(
-                deps.background.instance_id(),
-                kubeclaw_store::turn::TurnKind::TaskResult,
-                id,
-                &row.channel_instance,
-                &row.conversation_ref,
-                row.principal.0,
-                conversation,
-                row.id.0.to_string(),
-            ),
-        )
-        .await;
+        let followup = crate::turn::durable::running_row(
+            deps.background.instance_id(),
+            kubeclaw_store::turn::TurnKind::TaskResult,
+            id,
+            &row.channel_instance,
+            &row.conversation_ref,
+            row.principal.0,
+            conversation,
+            row.id.0.to_string(),
+        );
+        // The unique index is the backstop of the lock: a lost slot defers like a busy one (the lease it took is replaced by the backoff).
+        if crate::turn::durable::record_followup_row(deps, lock, followup).await {
+            drop(slot);
+            return defer(deps, &row).await;
+        }
     }
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
@@ -952,6 +962,15 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
     ) else {
         return defer_group_attempt(deps, &group).await;
     };
+    // Active mode (HA R7): the admission lock and a free key, before any member is audited or the group leased; held to the row insert.
+    let lock = match crate::turn::durable::lock_followup_slot(deps, &group.channel_instance_id, &group.conversation_ref).await {
+        Ok(crate::turn::durable::FollowupLock::Busy) => return defer_group_attempt(deps, &group).await,
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(group = %group.id, error = ?e, "the conversation slot lock failed; deferring the group");
+            return defer_group_attempt(deps, &group).await;
+        }
+    };
     // 7. Authorization per member (audited by `authorize` itself): a deny ends THAT member refused and omits it.
     let mut authorized = Vec::with_capacity(included.len());
     for row in included {
@@ -992,20 +1011,21 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
     }
     // T11: the group follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
     if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
-        crate::turn::durable::insert_followup_row(
-            &deps.pool,
-            crate::turn::durable::running_row(
-                deps.background.instance_id(),
-                kubeclaw_store::turn::TurnKind::TaskGroupResult,
-                id,
-                &group.channel_instance_id,
-                &group.conversation_ref,
-                principal.0,
-                group.conversation_id,
-                group.id.to_string(),
-            ),
-        )
-        .await;
+        let followup = crate::turn::durable::running_row(
+            deps.background.instance_id(),
+            kubeclaw_store::turn::TurnKind::TaskGroupResult,
+            id,
+            &group.channel_instance_id,
+            &group.conversation_ref,
+            principal.0,
+            group.conversation_id,
+            group.id.to_string(),
+        );
+        // The unique index is the backstop of the lock: a lost slot defers the group like a busy one.
+        if crate::turn::durable::record_followup_row(deps, lock, followup).await {
+            drop(slot);
+            return defer_group_attempt(deps, &group).await;
+        }
     }
     // 9. Run.
     let header = group_header(group.id, authorized.len(), group.size, &cancelled);
