@@ -1355,3 +1355,29 @@ async fn the_recovery_counters_and_the_unfinished_gauge_are_exposed() {
         "{text}"
     );
 }
+
+/// R8 single-mode change 4: nothing reads a stale `pending` row closed any more (`row_view` never writes); the periodic recovery pass
+/// closes it through `cancel_pending_for_dead_owners`' stale clause, with no dead owner at all.
+#[tokio::test]
+async fn the_recovery_pass_closes_a_pending_row_stale_past_its_expiry_and_leaves_a_fresh_one() {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stale").await;
+    let user = insert_active_user(&pool).await;
+    let mut stale = approval(user, "no-turn-1", "chan-stale", "conv-s");
+    stale.expires_at = chrono::Utc::now() - chrono::Duration::seconds(31);
+    let mut fresh = approval(user, "no-turn-2", "chan-stale", "conv-s");
+    fresh.expires_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    ar::insert(&pool, &stale).await.unwrap();
+    ar::insert(&pool, &fresh).await.unwrap();
+    let p = process(&pool, vec![]);
+    recover_pass(&p.recovery(900)).await.unwrap();
+    assert_eq!(
+        approval_state(&pool, stale.id).await,
+        ("cancelled".to_string(), Some("coordinator_restart".to_string()))
+    );
+    assert_eq!(
+        approval_state(&pool, fresh.id).await.0,
+        "pending",
+        "within the stale window the owner's own expiry still decides"
+    );
+}

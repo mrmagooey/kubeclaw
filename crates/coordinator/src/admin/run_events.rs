@@ -321,7 +321,7 @@ impl RunFeed {
         if row.principal != self.principal.0 {
             return None;
         }
-        let mut object = to_json(&row_view(&self.state, &row).await);
+        let mut object = to_json(&row_view(&row));
         redact(&mut object);
         Some(self.frame("approval.resolved", &object))
     }

@@ -483,7 +483,7 @@ async fn anonymous_approvals_never_appear() {
 }
 
 #[tokio::test]
-async fn stale_pending_row_is_reported_cancelled_record_failed() {
+async fn stale_pending_row_is_reported_as_stored_and_a_read_never_closes_it() {
     let w = world(vec![]).await;
     let id = Uuid::new_v4();
     ar::insert(
@@ -517,14 +517,14 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
     let (_, pending) = get(&w, "/v1/approvals?status=pending").await;
     assert!(pending["items"].as_array().unwrap().is_empty(), "nothing live is pending");
     let (_, all) = get(&w, "/v1/approvals").await;
-    assert_eq!((all["items"][0]["status"].as_str(), all["items"][0]["resolution"].as_str()), (Some("cancelled"), Some("record_failed")));
+    assert_eq!(all["items"][0]["status"].as_str(), Some("pending"), "as stored");
     let (status, one) = get(&w, &format!("/v1/approvals/{id}")).await;
-    assert_eq!((status, one["status"].as_str(), one["resolution"].as_str()), (200, Some("cancelled"), Some("record_failed")));
+    assert_eq!((status, one["status"].as_str()), (200, Some("pending")));
     assert!(one.get("arguments").is_none());
     let (status, v) = decide(&w, id, "approve", &"0".repeat(64)).await;
-    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("cancelled")));
-    // The read closed the stored row itself.
-    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
+    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("expired")));
+    // No read closed the stored row: the recovery pass does (`cancel_pending_for_dead_owners`).
+    assert_eq!(rows(&w.pool).await, vec![("pending".to_string(), None)]);
 }
 
 #[tokio::test]

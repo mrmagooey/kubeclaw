@@ -1225,14 +1225,14 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
         "pending",
         "nothing was written for a caller without a grant"
     );
-    // Twin: the delegate holding the grant is told the settled state, and the stale row is closed then.
+    // Twin: the delegate holding the grant is told the settled state; the answer writes nothing (the recovery pass closes the row).
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
     assert_eq!(
         (status, body["code"].as_str()),
         (409, Some("not_pending")),
         "{body}"
     );
-    assert_eq!(stored(&d, id).await.0, "cancelled");
+    assert_eq!(stored(&d, id).await.0, "pending");
 }
 
 // ---- O3: every grant the call needed ----

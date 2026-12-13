@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::approval_api::{not_pending_as, check_status, decide_parked_route, internal, merged, not_found, pending_page, row_view, to_json, undecided};
+use super::approval_api::{not_pending_as, check_status, decide_parked_route, internal, not_found, pending_rows_page, row_view, to_json, undecided};
 use super::error::AdminError;
 use super::userref::UserRefs;
 use super::strict::{NoBody, AdminPath, NoParams, StrictPage, StrictQuery, strict_page};
@@ -68,14 +68,8 @@ pub async fn list_approvals_route(
         None => None,
     };
     if q.status.as_deref() == Some("pending") {
-        let mut views = state.turns.approvals().pending_all();
-        if let Some(o) = owner {
-            views.retain(|v| v.principal == o);
-        }
-        // P8: the stored parked requests too (an operator may deny them); never their arguments.
-        let parked = approval_request::list_parked_pending_any(&state.pool, owner.map(|o| o.0)).await.map_err(internal)?;
-        let views = merged(views, parked.iter().map(|p| ApprovalView::from(&p.row)).collect());
-        let page = pending_page(views, after, page.limit);
+        let owners = owner.map(|o| [o.0]);
+        let page = pending_rows_page(&state, owners.as_ref().map(|o| &o[..]), after, page.limit).await?;
         let users = users_of(&state, &page.items).await?;
         return Ok(Json(page.map(|v| admin_json(&v, &users))));
     }
@@ -86,7 +80,7 @@ pub async fn list_approvals_route(
     let users = UserRefs::load(&state.pool, page.items.iter().map(|r| r.principal).collect()).await?;
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(admin_json(&row_view(&state, r).await, &users));
+        items.push(admin_json(&row_view(r), &users));
     }
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
@@ -104,7 +98,7 @@ pub async fn get_approval_route(
     }
     let row = approval_request::get(&state.pool, id).await.map_err(internal)?.ok_or_else(not_found)?;
     let users = UserRefs::load(&state.pool, vec![row.principal]).await?;
-    Ok(Json(admin_json(&row_view(&state, &row).await, &users)))
+    Ok(Json(admin_json(&row_view(&row), &users)))
 }
 
 /// `POST /admin/approvals/:id/deny`: refuses a pending approval as an operator. `200` with the recorded object, `202` when

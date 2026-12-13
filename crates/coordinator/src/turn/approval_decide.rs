@@ -7,7 +7,7 @@ use kubeclaw_store::approval_request::{
 };
 use uuid::Uuid;
 
-use super::approval::{code_hash, Decision, Surface};
+use super::approval::{Decision, Surface};
 use super::approval_wait::decided_here;
 use super::control::{Owner, TurnControl};
 
@@ -93,9 +93,32 @@ pub async fn decide_control(
     settle(&deps.turn_control, &deps.pool, &live).await
 }
 
-/// `/approve CODE` or `/deny CODE` for a LIVE request: found by the stored code hash among this owner's pending requests of exactly this
-/// instance and conversation, then decided with the stored digest (the code names the request). False for every other case, including a
-/// parked match (its own path decides it) and a database error: the caller answers the one failure text.
+/// `/approve CODE` or `/deny CODE` for a LIVE request the caller's lookup found (`id`, by the stored code hash `hash`): decided by
+/// its stored code hash, so the code names the request and the digest is the stored one. False for every failure (a lost race, an
+/// expiry, a database error): the caller answers the one failure text. Nothing here logs the code.
+pub async fn decide_found_live(
+    deps: &super::TurnDeps,
+    instance: &str,
+    conversation_ref: &str,
+    owner: &Owner,
+    (id, hash): (uuid::Uuid, &str),
+    decision: Decision,
+) -> bool {
+    let (principal, subject) = owner.parts();
+    let fields = Fields::of(decision, &Surface::Channel, instance);
+    let check = Check::Code {
+        instance,
+        conversation_ref,
+        principal: principal.0,
+        subject,
+        code_hash: hash,
+    };
+    let live = fields.live(id, Decider::Owner(principal.0), check, None);
+    settle(&deps.turn_control, &deps.pool, &live).await
+}
+
+/// Test seam: [`decide_found_live`] for the LIVE request `code` names (the lookup of `/approve CODE`, without the limiter or the
+/// parked path). False for every other case.
 pub async fn decide_live_code(
     deps: &super::TurnDeps,
     instance: &str,
@@ -105,8 +128,8 @@ pub async fn decide_live_code(
     decision: Decision,
 ) -> bool {
     let (principal, subject) = owner.parts();
-    let hash = code_hash(&code.to_ascii_uppercase());
-    let found = match approval_request::find_pending_by_code(
+    let hash = super::approval::code_hash(&code.to_ascii_uppercase());
+    match approval_request::find_pending_by_code(
         &deps.pool,
         &hash,
         instance,
@@ -116,23 +139,19 @@ pub async fn decide_live_code(
     )
     .await
     {
-        Ok(Some(m)) if !m.parked => m,
-        Ok(_) => return false,
-        Err(error) => {
-            tracing::warn!(?error, instance_id = %instance, "looking up a live approval by code failed");
-            return false;
+        Ok(Some(m)) if !m.parked => {
+            decide_found_live(
+                deps,
+                instance,
+                conversation_ref,
+                owner,
+                (m.id, &hash),
+                decision,
+            )
+            .await
         }
-    };
-    let fields = Fields::of(decision, &Surface::Channel, instance);
-    let check = Check::Code {
-        instance,
-        conversation_ref,
-        principal: principal.0,
-        subject,
-        code_hash: &hash,
-    };
-    let live = fields.live(found.id, Decider::Owner(principal.0), check, None);
-    settle(&deps.turn_control, &deps.pool, &live).await
+        _ => false,
+    }
 }
 
 /// Runs the decision; on a commit wakes and announces here. Nothing about the code or the digest is logged.

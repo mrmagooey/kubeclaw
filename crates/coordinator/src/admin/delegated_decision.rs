@@ -109,11 +109,10 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
     }))
 }
 
-/// The view after the grant check: for a stored row, `row_view` (which closes a stale non-parked pending row, as the owner route
-/// does). A parked row and a registry entry are never changed by it, so `decidable` stays as loaded.
-async fn settle(state: &AdminState, mut loaded: Loaded) -> Loaded {
+/// The view after the grant check: for a stored row, `row_view` (the row as stored; it never writes). `decidable` stays as loaded.
+fn settle(mut loaded: Loaded) -> Loaded {
     if let Some(row) = &loaded.row {
-        loaded.view = row_view(state, row).await;
+        loaded.view = row_view(row);
     }
     loaded
 }
@@ -189,7 +188,7 @@ pub(crate) async fn decision_route(
     let who = Delegate::new(state.policy.as_ref(), caller);
     let loaded = load(&state, id).await?.ok_or_else(not_found)?;
     let grant = authorize(&state, &who, &loaded).await?;
-    let loaded = settle(&state, loaded).await;
+    let loaded = settle(loaded);
     let decision = parse_decision(&body.decision)?;
     let view = &loaded.view;
     if !loaded.decidable {

@@ -34,7 +34,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_store::access_grant::{self, GrantRow, Scope};
-use kubeclaw_store::approval_request::{self, ParkedApproval};
+use kubeclaw_store::approval_request;
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,7 +42,8 @@ use uuid::Uuid;
 
 use super::access::AdminRoutes;
 use super::approval_api::{
-    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view, Reflected,
+    all_pending_views, arguments_value, internal, not_found, parse_id, pending_rows_page, row_view,
+    Reflected,
 };
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
@@ -261,26 +262,6 @@ fn check_status(status: Option<&str>) -> Result<(), AdminError> {
     }
 }
 
-/// The pending approvals of `principals`: registry entries and stored parked rows, as the owner list reads them.
-async fn pending_views(
-    state: &AdminState,
-    principals: &[Uuid],
-) -> Result<Vec<ApprovalView>, AdminError> {
-    let set: HashSet<Uuid> = principals.iter().copied().collect();
-    let mut live = state.turns.approvals().pending_all();
-    live.retain(|v| set.contains(&v.principal.0));
-    let parked = approval_request::list_parked_pending_for(&state.pool, principals)
-        .await
-        .map_err(internal)?;
-    Ok(merged(
-        live,
-        parked
-            .iter()
-            .map(|p: &ParkedApproval| ApprovalView::from(&p.row))
-            .collect(),
-    ))
-}
-
 /// `GET /v1/delegated/approvals[?user=&status=&limit=&cursor=]`: newest first, of one visible target or of all of them.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
@@ -305,8 +286,7 @@ async fn list_route(
     let who = Delegate::new(state.policy.as_ref(), caller);
     let grants = active_grants(&state, caller).await?;
     if q.status.as_deref() == Some("pending") {
-        let views = pending_views(&state, &principals).await?;
-        let page = pending_page(views, after, page.limit);
+        let page = pending_rows_page(&state, Some(&principals), after, page.limit).await?;
         let required = required_for(&state, &page.items.iter().collect::<Vec<_>>()).await;
         let mut items = Vec::with_capacity(page.items.len());
         for v in &page.items {
@@ -339,7 +319,7 @@ async fn list_route(
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
     let mut views = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        views.push(row_view(&state, r).await);
+        views.push(row_view(r));
     }
     let required = required_for(&state, &views.iter().collect::<Vec<_>>()).await;
     let mut items = Vec::with_capacity(views.len());
@@ -391,7 +371,7 @@ async fn get_route(
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let grant = visible_owner(&state, caller, row.principal).await?;
-        (grant, row_view(&state, &row).await)
+        (grant, row_view(&row))
     };
     let target = Target::from_grant(&grant);
     delegation::audit_read(
@@ -545,7 +525,7 @@ impl Feed {
         let pending = if principals.is_empty() {
             Vec::new()
         } else {
-            pending_views(&self.state, &principals).await?
+            all_pending_views(&self.state, Some(&principals)).await?
         };
         let labels = delegation::labels(visible);
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);

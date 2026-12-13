@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_store::approval_request::{self, ApprovalRow, Check, DecideOutcome, Decider, LiveOutcome, ParkedApproval, ParkedDecision};
+use kubeclaw_store::approval_request::{self, ApprovalRow, Check, DecideOutcome, Decider, LiveOutcome, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,11 +31,6 @@ use crate::turn::approval::{
 
 /// How long a decision waits for the gate's acknowledgement before answering 202.
 pub const ACK_WAIT: Duration = Duration::from_secs(5);
-/// A stored `pending` row with no registry entry is stale only once its `expires_at` is this far past ([`approval_request::STALE_PENDING_AFTER`],
-/// which recovery also uses). The gate resolves an approval within seconds of its deadline (and a decision's row write follows its
-/// entry's removal within moments), so no replica can still be about to resolve a row that old.
-const STALE_AFTER_EXPIRY: Duration = approval_request::STALE_PENDING_AFTER;
-
 /// Session or approvals key; own approvals only (the handlers enforce both).
 const APPROVALS: Access = Access::Authenticated {
     handler_enforced: Some("session or approvals key; own approvals only"),
@@ -99,18 +94,37 @@ pub(crate) fn arguments_value(canonical: String) -> Value {
     serde_json::from_str(&canonical).unwrap_or(Value::String(canonical))
 }
 
-/// P8: the caller's stored pending parked requests (unexpired), as approval objects, beside the registry's.
-pub(crate) async fn parked_views(state: &AdminState, principal: PrincipalId) -> Result<Vec<ApprovalView>, AdminError> {
-    let rows = approval_request::list_parked_pending(&state.pool, principal.0).await.map_err(internal)?;
-    Ok(rows.iter().map(|p: &ParkedApproval| ApprovalView::from(&p.row)).collect())
+/// One keyset page of PENDING, unexpired approvals (live and parked) read from the stored rows, newest first: the same rows on every
+/// replica. `owners` limits them to those principals (`None` is every owner; the caller has already authorised the set).
+pub(crate) async fn pending_rows_page(
+    state: &AdminState,
+    owners: Option<&[Uuid]>,
+    after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+    limit: i64,
+) -> Result<Page<ApprovalView>, AdminError> {
+    let rows = approval_request::pending_page_in(&state.pool, owners, after, limit + 1).await.map_err(internal)?;
+    let page = Page::from_probe(rows, limit, |r| ts_id_key(r.created_at, r.id));
+    Ok(page.map(|r| ApprovalView::from(&r)))
 }
 
-/// Registry entries and parked rows as one list (a request is in one of them; the id guard is belt and braces), newest first.
-pub(crate) fn merged(mut registry: Vec<ApprovalView>, parked: Vec<ApprovalView>) -> Vec<ApprovalView> {
-    let seen: HashSet<Uuid> = registry.iter().map(|v| v.id).collect();
-    registry.extend(parked.into_iter().filter(|v| !seen.contains(&v.id)));
-    registry
+/// Every pending, unexpired approval of `owners` (a stream's snapshot), read in pages of [`SNAPSHOT_PAGE`], newest first.
+pub(crate) async fn all_pending_views(state: &AdminState, owners: Option<&[Uuid]>) -> Result<Vec<ApprovalView>, AdminError> {
+    let mut out: Vec<ApprovalView> = Vec::new();
+    let mut after = None;
+    loop {
+        let rows = approval_request::pending_page_in(&state.pool, owners, after, SNAPSHOT_PAGE).await.map_err(internal)?;
+        let last = rows.last().map(|r| (r.created_at, r.id));
+        let full = rows.len() as i64 == SNAPSHOT_PAGE;
+        out.extend(rows.iter().map(ApprovalView::from));
+        match last {
+            Some(l) if full => after = Some(l),
+            _ => return Ok(out),
+        }
+    }
 }
+
+/// The page size of [`all_pending_views`].
+const SNAPSHOT_PAGE: i64 = 200;
 
 /// P8: decides a PARKED request after the registry did not know the id: ONE `decide_parked` transaction (request, audit and run), then SSE
 /// `Resolved` and the run-approvals metric, both from the stored row. `Ok(None)` when no such decidable request exists for this decider
@@ -153,22 +167,10 @@ pub(crate) async fn decide_parked_route(
     }
 }
 
-/// The stored row as an approval object. A `pending` row that is neither registered nor within `STALE_AFTER_EXPIRY` of its
-/// deadline is stale (the write that would have moved it failed): it is closed with one conditional update and reads as
-/// `cancelled` / `record_failed`. Any other row reads exactly as stored. A PARKED row is never stale-closed (P8): it has no registry
-/// entry by design and is resolved only by its decision, the expiry sweep or its task's end.
-pub(crate) async fn row_view(state: &AdminState, row: &ApprovalRow) -> ApprovalView {
-    let mut view = ApprovalView::from(row);
-    let stale_since = chrono::Utc::now() - chrono::Duration::from_std(STALE_AFTER_EXPIRY).unwrap_or_default();
-    if view.state == ApprovalState::Pending && !row.parked && row.expires_at < stale_since && !state.turns.approvals().registered(row.id) {
-        if let Err(e) = approval_request::resolve_stale(&state.pool, row.id, STALE_AFTER_EXPIRY).await {
-            tracing::warn!(approval_id = %row.id, error = %e, "closing a stale approval row failed");
-        }
-        view.state = ApprovalState::Cancelled;
-        view.resolution = Some(Resolution::RecordFailed);
-        view.decided_at = Some(chrono::Utc::now());
-    }
-    view
+/// The stored row as an approval object, exactly as stored. It never writes: a `pending` row left behind past its deadline is closed by
+/// the recovery pass (`cancel_pending_for_dead_owners`, its stale clause), not by a read.
+pub(crate) fn row_view(row: &ApprovalRow) -> ApprovalView {
+    ApprovalView::from(row)
 }
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
@@ -183,22 +185,6 @@ pub(crate) fn check_status(status: Option<&str>) -> Result<(), AdminError> {
         .with_field("status")),
         _ => Ok(()),
     }
-}
-
-/// One keyset page of registry entries, newest first. The registry holds the live entries; a stored `pending` row without
-/// one is not live.
-pub(crate) fn pending_page(
-    mut views: Vec<ApprovalView>,
-    after: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
-    limit: i64,
-) -> Page<ApprovalView> {
-    let key = |v: &ApprovalView| (v.created_at.timestamp_micros(), v.id);
-    views.sort_by_key(|v| std::cmp::Reverse(key(v)));
-    if let Some((ts, id)) = after {
-        let after = (ts.timestamp_micros(), id);
-        views.retain(|v| key(v) < after);
-    }
-    Page::from_probe(views, limit, |v| ts_id_key(v.created_at, v.id))
 }
 
 /// The answer for an id no decision applies to (no live row, and no parked one this decider may decide): the stored row's state for the
@@ -246,8 +232,7 @@ async fn list_route(
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     if q.status.as_deref() == Some("pending") {
-        let views = merged(state.turns.approvals().pending_for(principal), parked_views(&state, principal).await?);
-        let page = pending_page(views, after, page.limit);
+        let page = pending_rows_page(&state, Some(&[principal.0]), after, page.limit).await?;
         return Ok(Json(page.map(|v| to_json(&v))));
     }
     let rows = approval_request::list_page(&state.pool, Some(principal.0), q.status.as_deref(), after, page.limit + 1)
@@ -256,7 +241,7 @@ async fn list_route(
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(to_json(&row_view(&state, r).await));
+        items.push(to_json(&row_view(r)));
     }
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
@@ -273,7 +258,7 @@ pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id:
     }
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
         Some(row) if row.principal == principal.0 => {
-            let mut v = to_json(&row_view(state, &row).await);
+            let mut v = to_json(&row_view(&row));
             // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
                 if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
@@ -407,7 +392,7 @@ impl OwnerFeed {
     /// so every event at or below it is reflected in the snapshot.
     async fn snapshot(&mut self) -> Result<Event, AdminError> {
         let head = self.state.turns.approvals().journal().head();
-        let views = merged(self.state.turns.approvals().pending_for(self.principal), parked_views(&self.state, self.principal).await?);
+        let views = all_pending_views(&self.state, Some(&[self.principal.0])).await?;
         self.shown.in_snapshot = views.iter().map(|v| v.id).collect();
         self.shown.high_water = head;
         let items: Vec<Value> = views.iter().map(to_json).collect();
