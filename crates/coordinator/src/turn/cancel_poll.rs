@@ -268,6 +268,7 @@ mod tests {
                 &bus,
                 Duration::from_secs(3600),
             ),
+            Uuid::new_v4(),
         ));
         let (_running, _g) = running(&w, "k1", OWN, true).await;
         // A second message of the key: its row is `queued` and its turn waits in the control's queue.

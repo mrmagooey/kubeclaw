@@ -349,9 +349,9 @@ async fn classify(pool: &PgPool, f: &Fence) -> Result<Promote, sqlx::Error> {
 
 /// Takes over a `queued` row for `me` ([`crate::turn::take_over`] plus `admitted_by = me`, bumping `execution`, so the former holder's
 /// [`promote`] is `Fenced`), only while the row still carries `seen`'s owner and execution (the pair the caller read). `false` when the
-/// row is not `queued`, or another replica claimed or took it since the read. The caller must hold the row lock from its read
-/// (`FOR UPDATE SKIP LOCKED`, as [`crate::turn::claim_recoverable_excluding`] takes it) in the same transaction: the predicates make
-/// the write a compare-and-set even when a claim committed between the caller's snapshot and this statement.
+/// row is not `queued`, or another replica claimed or took it since the read. The caller holds the row lock of its read
+/// (`FOR UPDATE SKIP LOCKED`, as [`crate::turn::claim_recoverable_excluding`] takes it) in the same transaction, so nobody else can
+/// change the row in between; the predicates keep the write a compare-and-set for a caller that read without the lock.
 pub async fn claim_queued(
     conn: &mut PgConnection,
     seen: &Fence,

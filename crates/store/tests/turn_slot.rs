@@ -526,6 +526,35 @@ async fn claim_takes_unowned_queued_rows_dead_admitters_and_stale_heads_only_whe
 }
 
 #[tokio::test]
+async fn a_stale_head_one_replica_claimed_is_not_claimable_again_by_another() {
+    let w = world().await;
+    let live = OTHER;
+    let third = Uuid::from_u128(3);
+    raw_row(&w, "k-stale", "ended", live, Some(live), Some(6.0)).await;
+    let head = raw_row(&w, "k-stale", "queued", live, Some(live), None).await;
+    let scope_of = |me| ClaimScope {
+        me,
+        dead_owners: &[],
+        hold_resumable: false,
+        claimable_queued: true,
+    };
+    // The first replica claims the stale head and commits.
+    let mut tx = w.pool.begin().await.unwrap();
+    let rows = claim_recoverable_excluding(&mut tx, &scope_of(ME), 10, &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![head]);
+    assert!(claim_queued(&mut tx, &Fence::of(&rows[0]), ME, LEASE)
+        .await
+        .unwrap());
+    tx.commit().await.unwrap();
+    // A third replica's pass, after that commit, must not take it back (the chain-following churn).
+    assert!(claimed(&w, &scope_of(third)).await.is_empty());
+    let stored = turn::get(&w.pool, head).await.unwrap().unwrap();
+    assert_eq!((stored.owner_instance, stored.admitted_by), (ME, Some(ME)));
+}
+
+#[tokio::test]
 async fn insert_running_maps_only_the_slot_index_violation_to_slot_busy() {
     let w = world().await;
     let first = new_turn(w.user, "room", ME);

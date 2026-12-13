@@ -58,7 +58,7 @@ async fn world(poll: Duration) -> World {
     bus.spawn(url.clone(), shutdown.clone());
     until("the bus connects", || async { bus.connected() }).await;
     let slots = DbSlots::new(pool.clone(), &bus, poll, shutdown);
-    let control = Arc::new(TurnControl::default().with_db_slots(slots.clone()));
+    let control = Arc::new(TurnControl::default().with_db_slots(slots.clone(), Uuid::new_v4()));
     World {
         url,
         pool,

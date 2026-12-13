@@ -272,9 +272,7 @@ impl Node {
         until("the bus connects", || async { bus.connected() }).await;
         let slots = active.then(|| DbSlots::new(w.pool.clone(), &bus, poll, shutdown));
         let control = Arc::new(match &slots {
-            Some(s) => TurnControl::default()
-                .with_db_slots(s.clone())
-                .with_instance_id(id),
+            Some(s) => TurnControl::default().with_db_slots(s.clone(), id),
             None => TurnControl::default(),
         });
         let registry = Arc::new(ConnectionRegistry::new());

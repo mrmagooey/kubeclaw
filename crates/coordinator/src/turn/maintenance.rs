@@ -27,14 +27,15 @@ impl HeldRow {
         match store::end_if_owned(&self.pool, self.id, self.owner, EndReason::Completed).await {
             Ok(_) => {}
             Err(e) => {
-                tracing::warn!(error = ?e, turn_id = %self.id, "ending the maintenance row failed; recovery will settle it")
+                tracing::warn!(error = ?e, turn_id = %self.id, "ending the maintenance row failed; the orphan sweep will end it")
             }
         }
     }
 }
 
 /// A held conversation slot of a maintenance holder: the in-memory guard and, in active mode, the row. Ending the row comes before the
-/// release of the in-memory slot, so a queued message promoted by the end finds the slot free on this replica too.
+/// release of the in-memory slot: a queued message the end promotes enters through `enter_granted`, which queues behind the held guard
+/// and takes the in-memory slot the moment the guard drops, so the two halves never disagree about who holds the key.
 pub struct MaintenanceSlot {
     guard: Option<SlotGuard>,
     row: Option<HeldRow>,

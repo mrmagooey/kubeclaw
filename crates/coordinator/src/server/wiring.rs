@@ -342,9 +342,10 @@ fn with_db_slots(
 ) -> crate::turn::control::TurnControl {
     match replica {
         Some(r) if r.mode() == crate::config::CoordinatorMode::Active => {
-            control
-                .with_db_slots(crate::turn::db_slots::DbSlots::unstarted(pool.clone(), bus, config.signal_poll))
-                .with_instance_id(r.id())
+            control.with_db_slots(
+                crate::turn::db_slots::DbSlots::unstarted(pool.clone(), bus, config.signal_poll),
+                r.id(),
+            )
         }
         _ => control,
     }

@@ -693,7 +693,7 @@ pub struct ClaimScope<'a> {
     pub dead_owners: &'a [Uuid],
     pub hold_resumable: bool,
     /// Also take `queued` rows of live replicas that are claimable: `admitted_by IS NULL`, or the head of its key when the slot has
-    /// been free for [`STALE_HEAD`] without a promotion (never own rows).
+    /// been free for [`STALE_HEAD`] without a promotion and nobody has claimed the row yet (`execution = 0`; never own rows).
     pub claimable_queued: bool,
 }
 
@@ -702,8 +702,12 @@ pub const STALE_HEAD: Duration = Duration::from_secs(5);
 
 /// The extra predicate of a claim with `claimable_queued` (a queued row of a live owner): nobody holds its waiter, or it is the head
 /// of its key, no row of the key runs and no row of the key ended within [`STALE_HEAD`] ($8 seconds; read through the
-/// `turn_ended_retention` index, whose leading column is `ended_at`).
-const CLAIMABLE_QUEUED: &str = "admitted_by IS NULL OR ( \
+/// `turn_ended_retention` index, whose leading column is `ended_at`). The stale-head branch also needs `execution = 0`: every claim
+/// bumps `execution` (and records the claimant as owner and admitter), so a row a replica has just claimed is not claimable again by
+/// a third one while its claimant's waiter is still starting (`FOR UPDATE SKIP LOCKED` follows the update chain, so without it the
+/// claimants would take the row from each other every pass). A claimant that dies or freezes is covered by the dead-owner and lapsed
+/// lease branches of the claim.
+const CLAIMABLE_QUEUED: &str = "admitted_by IS NULL OR ( execution = 0 AND \
     queue_seq = (SELECT min(q.queue_seq) FROM turn q WHERE q.channel_instance_id = turn.channel_instance_id \
                  AND q.conversation_ref = turn.conversation_ref AND q.state = 'queued') \
     AND NOT EXISTS (SELECT 1 FROM turn r WHERE r.channel_instance_id = turn.channel_instance_id \
