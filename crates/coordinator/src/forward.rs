@@ -292,6 +292,7 @@ impl Forwarder {
         let mut sending = std::pin::pin!(self.send(peer, port, req));
         let mut tick =
             tokio::time::interval_at(Instant::now() + self.watch_every, self.watch_every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
