@@ -217,7 +217,7 @@ fn a_decision_on_the_other_pod_wakes_the_owners_gate_before_its_poll() -> Result
         || "(no pending approval on pod 1)".to_string(),
     )?;
     let owner = psql_scalar(&format!(
-        "SELECT owner_instance FROM approval_request WHERE id = '{id}'"
+        "SELECT t.owner_instance FROM approval_request a JOIN turn t ON t.id = a.turn_id::uuid WHERE a.id = '{id}'"
     ))?;
     ensure!(
         owner.trim() == pod0_instance,
@@ -242,13 +242,16 @@ fn a_decision_on_the_other_pod_wakes_the_owners_gate_before_its_poll() -> Result
         "decision body: {body}"
     );
 
-    wait_until(
+    // A finished tool Job is deleted, so every new Job seen is remembered for the exactly-once check below.
+    let mut seen_jobs: Vec<String> = Vec::new();
+    let first_job = wait_until(
         "the tool's Job after the decision",
         WAKE_WITHIN,
         Duration::from_millis(100),
         || Ok(job_names()?.into_iter().find(|j| !jobs_before.contains(j))),
         || "(no new Job: the owner's gate did not wake before its poll)".to_string(),
     )?;
+    seen_jobs.push(first_job);
     let woke_after = decided_at.elapsed();
 
     // The poll cannot explain the wake: the gate began waiting at creation, the decision came within seconds, and its next poll
@@ -266,13 +269,14 @@ fn a_decision_on_the_other_pod_wakes_the_owners_gate_before_its_poll() -> Result
         out.contains("url"),
         "the approved tool's output (httpbin /get echoes `url`) is missing: {out:?}"
     );
-    let new_jobs: Vec<_> = job_names()?
-        .into_iter()
-        .filter(|j| !jobs_before.contains(j))
-        .collect();
+    for job in job_names()? {
+        if !jobs_before.contains(&job) && !seen_jobs.contains(&job) {
+            seen_jobs.push(job);
+        }
+    }
     ensure!(
-        new_jobs.len() == 1,
-        "the tool must have run exactly once, new Jobs: {new_jobs:?}"
+        seen_jobs.len() == 1,
+        "the tool must have run exactly once, new Jobs: {seen_jobs:?}"
     );
     let end = psql_scalar(&format!(
         "SELECT state || ' ' || coalesce(end_reason, '-') FROM turn WHERE channel_instance_id = '{CHANNEL}' AND conversation_ref = '{conv}' AND kind <> 'maintenance'"
