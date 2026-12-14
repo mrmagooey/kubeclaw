@@ -319,9 +319,10 @@ async fn list_route(
     .await
     .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
+    let now = chrono::Utc::now();
     let mut views = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        views.push(row_view(r));
+        views.push(row_view(r, now));
     }
     let required = required_for(&state, &views.iter().collect::<Vec<_>>()).await;
     let mut items = Vec::with_capacity(views.len());
@@ -373,7 +374,7 @@ async fn get_route(
             .map_err(internal)?
             .ok_or_else(not_found)?;
         let grant = visible_owner(&state, caller, row.principal).await?;
-        (grant, row_view(&row))
+        (grant, row_view(&row, chrono::Utc::now()))
     };
     let target = Target::from_grant(&grant);
     delegation::audit_read(

@@ -169,10 +169,15 @@ pub(crate) async fn decide_parked_route(
     }
 }
 
-/// The stored row as an approval object, exactly as stored. It never writes: a `pending` row left behind past its deadline is closed by
-/// the recovery pass (`cancel_pending_for_dead_owners`, its stale clause), not by a read.
-pub(crate) fn row_view(row: &ApprovalRow) -> ApprovalView {
-    ApprovalView::from(row)
+/// The stored row as an approval object. It never writes: a `pending` row past its deadline (`expires_at <= now`) reads as `expired`,
+/// the answer every decision route gives for it, and the recovery pass (`cancel_pending_for_dead_owners`, its stale clause) closes the
+/// row itself later.
+pub(crate) fn row_view(row: &ApprovalRow, now: chrono::DateTime<chrono::Utc>) -> ApprovalView {
+    let mut view = ApprovalView::from(row);
+    if view.state == ApprovalState::Pending && row.expires_at <= now {
+        view.state = ApprovalState::Expired;
+    }
+    view
 }
 
 const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
@@ -241,9 +246,10 @@ async fn list_route(
         .await
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
+    let now = chrono::Utc::now();
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(to_json(&row_view(r)));
+        items.push(to_json(&row_view(r, now)));
     }
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
@@ -260,7 +266,7 @@ pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id:
     }
     match approval_request::get(&state.pool, id).await.map_err(internal)? {
         Some(row) if row.principal == principal.0 => {
-            let mut v = to_json(&row_view(&row));
+            let mut v = to_json(&row_view(&row, chrono::Utc::now()));
             // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
                 if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
@@ -495,4 +501,61 @@ pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
             vec![("approval.created", r("Approval")), ("approval.resolved", r("Approval"))],
         )
         .errors(&["approvals_key_required", "too_many_streams"])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    fn row(state: &str, expires_in: Duration) -> ApprovalRow {
+        let now = Utc::now();
+        ApprovalRow {
+            id: Uuid::new_v4(),
+            principal: Uuid::new_v4(),
+            username: Some("alice".into()),
+            turn_id: "t".into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "c".into(),
+            tool: "mail__send".into(),
+            source: json!({"kind": "registry"}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "0".repeat(64),
+            state: state.into(),
+            resolution: None,
+            created_at: now,
+            expires_at: now + expires_in,
+            decided_at: None,
+            rationale: None,
+            agent_run_id: None,
+            agent_profile: None,
+            agent_mode: None,
+            agent_api_key_id: None,
+            agent_api_key_name: None,
+            parked: false,
+            announced: false,
+            decided_by_delegate: None,
+            decided_by_username: None,
+            decided_by_integration: None,
+            required_resources: None,
+        }
+    }
+
+    #[test]
+    fn a_pending_row_past_its_deadline_reads_as_expired_without_a_write() {
+        let now = Utc::now();
+        let late = row("pending", Duration::seconds(-1));
+        assert_eq!(row_view(&late, now).state, ApprovalState::Expired);
+        let at_deadline = row("pending", Duration::zero());
+        assert_eq!(row_view(&at_deadline, at_deadline.expires_at).state, ApprovalState::Expired, "expires_at <= now is expired");
+        assert_eq!(row_view(&row("pending", Duration::minutes(5)), now).state, ApprovalState::Pending);
+    }
+
+    #[test]
+    fn a_decided_row_keeps_its_stored_state_whatever_its_deadline() {
+        let now = Utc::now();
+        assert_eq!(row_view(&row("approved", Duration::seconds(-60)), now).state, ApprovalState::Approved);
+        assert_eq!(row_view(&row("cancelled", Duration::seconds(-60)), now).state, ApprovalState::Cancelled);
+    }
 }

@@ -16,6 +16,7 @@ use axum::http::HeaderMap;
 
 use super::sse::{self, LastNumeric, Recv, ReplayErr, Sequenced, Source, Start};
 use crate::signal_bus::{ApprovalTopic, SignalBus, Subscription, Wake};
+use crate::supervise::{FailureEpisode, Transition};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
 
 /// Events read per query.
@@ -53,6 +54,8 @@ pub struct TableSource {
     after: i64,
     principals: Principals,
     batch: VecDeque<TableItem>,
+    /// One warn when reads start failing and one info when they recover, not one warn per poll while the database is down.
+    episode: FailureEpisode,
 }
 
 impl TableSource {
@@ -72,6 +75,7 @@ impl TableSource {
             after,
             principals,
             batch: VecDeque::new(),
+            episode: FailureEpisode::default(),
         }
     }
 
@@ -87,13 +91,19 @@ impl TableSource {
             if let Some(item) = self.batch.pop_front() {
                 return item;
             }
-            match self.fill().await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    ?error,
+            let filled = self.fill().await;
+            match self.episode.observe(filled.is_err()) {
+                Transition::Failed => tracing::warn!(
+                    error = ?filled.as_ref().err(),
                     "reading the approval event table failed; retrying at the next wake"
                 ),
+                Transition::Recovered => {
+                    tracing::info!("reading the approval event table recovered")
+                }
+                Transition::Unchanged => {}
+            }
+            if matches!(filled, Ok(true)) {
+                continue;
             }
             self.sub.wait(self.poll).await;
         }

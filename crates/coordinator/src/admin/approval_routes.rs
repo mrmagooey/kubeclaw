@@ -78,9 +78,10 @@ pub async fn list_approvals_route(
         .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
     let users = UserRefs::load(&state.pool, page.items.iter().map(|r| r.principal).collect()).await?;
+    let now = chrono::Utc::now();
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(admin_json(&row_view(r), &users));
+        items.push(admin_json(&row_view(r, now), &users));
     }
     Ok(Json(Page { items, next_cursor: page.next_cursor }))
 }
@@ -98,11 +99,11 @@ pub async fn get_approval_route(
     }
     let row = approval_request::get(&state.pool, id).await.map_err(internal)?.ok_or_else(not_found)?;
     let users = UserRefs::load(&state.pool, vec![row.principal]).await?;
-    Ok(Json(admin_json(&row_view(&row), &users)))
+    Ok(Json(admin_json(&row_view(&row, chrono::Utc::now()), &users)))
 }
 
-/// `POST /admin/approvals/:id/deny`: refuses a pending approval as an operator. `200` with the recorded object, `202` when
-/// the gate has not acknowledged within the ack wait, `409 not_pending`, `404`.
+/// `POST /admin/approvals/:id/deny`: refuses a pending approval as an operator. `200` with the committed object (never before the
+/// decision committed), `409 not_pending`, `404`.
 pub async fn deny_approval_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
@@ -112,7 +113,6 @@ pub async fn deny_approval_route(
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
     let result = operator_deny(&state, id, principal).await;
     let outcome = match &result {
-        Ok((StatusCode::ACCEPTED, _)) => "accepted",
         Ok(_) => "denied",
         Err(_) => "refused",
     };

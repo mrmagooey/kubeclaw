@@ -320,7 +320,7 @@ impl RunFeed {
         if row.principal != self.principal.0 {
             return None;
         }
-        let mut object = to_json(&row_view(&row));
+        let mut object = to_json(&row_view(&row, chrono::Utc::now()));
         redact(&mut object);
         Some(self.frame("approval.resolved", &object))
     }

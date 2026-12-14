@@ -114,7 +114,7 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
 /// The view after the grant check: for a stored row, `row_view` (the row as stored; it never writes). `decidable` stays as loaded.
 fn settle(mut loaded: Loaded) -> Loaded {
     if let Some(row) = &loaded.row {
-        loaded.view = row_view(row);
+        loaded.view = row_view(row, chrono::Utc::now());
     }
     loaded
 }
