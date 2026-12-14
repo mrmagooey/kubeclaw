@@ -42,7 +42,7 @@ pub struct SessionPresence {
     pool: PgPool,
     me: Uuid,
     sessions: Mutex<HashMap<SessionId, (Uuid, String)>>,
-    /// Held across a register (row insert and map insert) and across the watch's row checks, so a row that exists but is not yet in
+    /// Held across a register (row insert and map insert) and across the watch's ghost-row snapshot and delete, so a row that exists but is not yet in
     /// the map is never taken for a ghost.
     settle: tokio::sync::Mutex<()>,
 }
@@ -85,18 +85,13 @@ impl SessionPresence {
         Ok(row)
     }
 
-    /// Blocks registrations while held: the watch takes it for the whole of a row check.
+    /// Blocks registrations while held: the watch takes it around its ghost-row snapshot and delete.
     pub(crate) async fn settled(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.settle.lock().await
     }
 
     pub(crate) fn me(&self) -> Uuid {
         self.me
-    }
-
-    /// The pool this presence writes through.
-    pub(crate) fn pool(&self) -> &PgPool {
-        &self.pool
     }
 
     /// The row uuids of every session this replica holds.

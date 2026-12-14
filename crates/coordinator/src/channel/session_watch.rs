@@ -65,7 +65,6 @@ impl SessionWatch {
     /// One pass; returns how many local sessions were closed because their own row is gone.
     pub async fn pass(&self) -> usize {
         let mut closed = 0;
-        let _settled = self.presence.settled().await;
         self.remove_ghosts().await;
         for s in self.presence.locals() {
             match channel_session::exists(&self.pool, s.row).await {
@@ -88,10 +87,10 @@ impl SessionWatch {
 
     /// Deletes this replica's rows that no local session stands for (an unregister whose delete failed), so no ghost stays current.
     async fn remove_ghosts(&self) {
+        // The snapshot and the delete stay under the lock: a register that inserted its row but is not in the map yet is never a ghost.
+        let _settled = self.presence.settled().await;
         let live = self.presence.live_rows();
-        match channel_session::delete_own_except(self.presence.pool(), self.presence.me(), &live)
-            .await
-        {
+        match channel_session::delete_own_except(&self.pool, self.presence.me(), &live).await {
             Ok(gone) if !gone.is_empty() => {
                 tracing::warn!(
                     rows = gone.len(),

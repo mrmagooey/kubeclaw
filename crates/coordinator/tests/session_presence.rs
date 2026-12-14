@@ -330,8 +330,12 @@ async fn single_mode_still_prunes_instance_rows() {
 
 #[tokio::test]
 async fn a_row_left_behind_by_a_failed_unregister_is_removed_by_the_next_pass() {
-    let w = world(2, POLL).await;
+    // A very long poll: only signals wake the watches, and B's bus drops them once B is current, so the test's own pass is the first to heal.
+    let w = world(2, Duration::from_secs(3600)).await;
     let (ra, rb) = (&w.replicas[0], &w.replicas[1]);
+    // B's bus drops every notify and its first (connect) resync is past, so B's watch loop cannot run before the test's own pass.
+    until("B's bus to connect", || async { rb.bus.connected() }).await;
+    rb.bus.drop_notifications(true);
     let a = ra.attach("c1", acks()).await;
     let b = rb.attach("c1", acks()).await;
     until("B to be current", || async {
