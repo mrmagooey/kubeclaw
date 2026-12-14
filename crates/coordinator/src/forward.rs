@@ -132,13 +132,6 @@ pub enum SendError {
     OwnerGone,
 }
 
-impl SendError {
-    /// Whether the caller drops the cache entry and re-looks-up once (everything but a broken connection after connect).
-    pub fn retryable(self) -> bool {
-        matches!(self, SendError::Connect | SendError::OwnerGone)
-    }
-}
-
 struct Cached {
     at: Instant,
     peer: PeerAddr,
@@ -279,14 +272,16 @@ impl Forwarder {
             })?;
         Ok(PeerResponse {
             status: resp.status(),
-            headers: resp.headers().clone(),
+            headers: passthrough_headers(resp.headers()),
             body: Body::from_stream(resp.bytes_stream()),
         })
     }
 
     /// [`Forwarder::send`] with the liveness watch: every `watch_every` until the response head arrives, the owner of `key` is
     /// looked up again; if it is no longer `peer` the attempt is dropped (the connection closes) and `OwnerGone` returned.
-    /// A lookup error does not abort. Once the head has arrived the body streams with no watch and no total timeout.
+    /// The aborted instance is `peer.instance`. The send keeps being polled while a lookup runs, and a head that is ready
+    /// when the lookup says "gone" wins. A lookup error does not abort. Once the head has arrived the body streams with no
+    /// watch and no total timeout. Not retry-safe on `OwnerGone`: the request may have been delivered ([`Forwarder::forward`]).
     pub async fn send_watched(
         &self,
         key: &OwnerKey,
@@ -294,15 +289,24 @@ impl Forwarder {
         port: Port,
         req: PeerRequest,
     ) -> Result<PeerResponse, SendError> {
-        let sending = self.send(peer, port, req);
-        tokio::pin!(sending);
+        let mut sending = std::pin::pin!(self.send(peer, port, req));
         let mut tick =
             tokio::time::interval_at(Instant::now() + self.watch_every, self.watch_every);
         loop {
             tokio::select! {
+                biased;
                 answered = &mut sending => return answered,
                 _ = tick.tick() => {
-                    if !self.still_owner(key, peer).await {
+                    let mut check = std::pin::pin!(self.still_owner(key, peer));
+                    let alive = tokio::select! {
+                        biased;
+                        answered = &mut sending => return answered,
+                        alive = &mut check => alive,
+                    };
+                    if !alive {
+                        if let std::task::Poll::Ready(answered) = futures::poll!(sending.as_mut()) {
+                            return answered;
+                        }
                         return Err(SendError::OwnerGone);
                     }
                 }
@@ -313,9 +317,115 @@ impl Forwarder {
     async fn still_owner(&self, key: &OwnerKey, peer: &PeerAddr) -> bool {
         match self.source.lookup(key).await {
             Ok(found) => found.is_some_and(|p| p.instance == peer.instance),
-            Err(_) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, turn_id = %key.turn_id, "owner liveness lookup failed; still waiting");
+                true
+            }
         }
     }
+
+    /// The whole forwarding sequence (HA-D11 rule 0) for a call whose request body is already buffered.
+    ///
+    /// 1. resolve (cached); `Here` and `Gone` answer at once;
+    /// 2. send with the liveness watch;
+    /// 3. a 421 or a connect failure happened before delivery: drop the cache entry, look up afresh and retry once on any peer;
+    /// 4. `OwnerGone` may follow delivery: after a fresh lookup, retry only on a DIFFERENT instance than the aborted one; the same
+    ///    instance answers `Unavailable` without resending;
+    /// 5. a second failure answers `Unavailable`, or `TurnEnded` when a fresh lookup finds no live owner;
+    /// 6. `Io` (a reset mid-call, possibly applied) answers `Unavailable`, never `TurnEnded`, and never retries.
+    ///
+    /// An `Err` is a failed first lookup (not "no owner").
+    pub async fn forward(
+        &self,
+        key: &OwnerKey,
+        port: Port,
+        req: PeerRequest,
+    ) -> anyhow::Result<ForwardOutcome> {
+        let first = match self.resolve(key, false).await? {
+            Owner::Here => return Ok(ForwardOutcome::Here { changed: false }),
+            Owner::Gone => return Ok(ForwardOutcome::TurnEnded),
+            Owner::Peer(p) => p,
+        };
+        let failure = match self.attempt(key, &first, port, req.clone()).await {
+            Ok(response) => {
+                return Ok(ForwardOutcome::Response {
+                    response,
+                    retried: false,
+                })
+            }
+            Err(f) => f,
+        };
+        if failure == Failure::Io {
+            self.forget(&key.turn_id);
+            return Ok(ForwardOutcome::Unavailable);
+        }
+        self.forget(&key.turn_id);
+        let second = match self.resolve(key, true).await {
+            Ok(Owner::Peer(p)) => p,
+            Ok(Owner::Here) => return Ok(ForwardOutcome::Here { changed: true }),
+            Ok(Owner::Gone) => return Ok(ForwardOutcome::TurnEnded),
+            Err(_) => return Ok(ForwardOutcome::Unavailable),
+        };
+        if failure == Failure::Aborted && second.instance == first.instance {
+            return Ok(ForwardOutcome::Unavailable);
+        }
+        match self.attempt(key, &second, port, req).await {
+            Ok(response) => Ok(ForwardOutcome::Response {
+                response,
+                retried: true,
+            }),
+            Err(Failure::Io) => {
+                self.forget(&key.turn_id);
+                Ok(ForwardOutcome::Unavailable)
+            }
+            Err(_) => {
+                self.forget(&key.turn_id);
+                Ok(match self.resolve(key, true).await {
+                    Ok(Owner::Gone) => ForwardOutcome::TurnEnded,
+                    _ => ForwardOutcome::Unavailable,
+                })
+            }
+        }
+    }
+
+    async fn attempt(
+        &self,
+        key: &OwnerKey,
+        peer: &PeerAddr,
+        port: Port,
+        req: PeerRequest,
+    ) -> Result<PeerResponse, Failure> {
+        match self.send_watched(key, peer, port, req).await {
+            Ok(r) if r.status == StatusCode::MISDIRECTED_REQUEST => Err(Failure::NotDelivered),
+            Ok(r) => Ok(r),
+            Err(SendError::Connect) => Err(Failure::NotDelivered),
+            Err(SendError::OwnerGone) => Err(Failure::Aborted),
+            Err(SendError::Io) => Err(Failure::Io),
+        }
+    }
+}
+
+/// Why one attempt failed: before delivery (421, connect), aborted by the watch (maybe delivered), or broken mid-call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    NotDelivered,
+    Aborted,
+    Io,
+}
+
+/// What [`Forwarder::forward`] decided; the caller renders it.
+pub enum ForwardOutcome {
+    /// A peer answered (head only; the body streams). `retried`: it took the one retry.
+    Response {
+        response: PeerResponse,
+        retried: bool,
+    },
+    /// This replica owns the turn: serve locally. `changed`: a fresh lookup after a failure named it.
+    Here { changed: bool },
+    /// No live owner: answer `turn_ended`.
+    TurnEnded,
+    /// The owner could not be reached, or may have applied the call: answer 503 `owner_unavailable`.
+    Unavailable,
 }
 
 fn peer_url(peer: &PeerAddr, port: Port, path_and_query: &str) -> String {

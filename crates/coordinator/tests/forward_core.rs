@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::any;
 use axum::Router;
 use kubeclaw_coordinator::forward::{
-    Forwarder, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners, Port, SendError,
-    FORWARD_HEADER,
+    ForwardOutcome, Forwarder, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners, Port,
+    SendError, FORWARD_HEADER,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -256,11 +256,6 @@ async fn the_watch_abandons_a_call_whose_owner_stopped_being_alive() {
         .expect("the watch ends the wait")
         .unwrap();
     assert_eq!(e, Some(SendError::OwnerGone));
-    assert!(
-        SendError::OwnerGone.retryable()
-            && SendError::Connect.retryable()
-            && !SendError::Io.retryable()
-    );
 }
 
 #[tokio::test]
@@ -414,4 +409,242 @@ async fn pg_owners_sees_an_owner_stop_being_alive_and_the_watch_reacts() {
         f.resolve(&key, true).await.unwrap(),
         kubeclaw_coordinator::forward::Owner::Gone
     );
+}
+
+/// An owner source that answers from a script (the last answer repeats) and counts its lookups.
+struct Script(Mutex<std::collections::VecDeque<Option<PeerAddr>>>);
+
+#[async_trait]
+impl OwnerSource for Script {
+    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+        let mut q = self.0.lock().unwrap();
+        Ok(if q.len() > 1 {
+            q.pop_front().unwrap()
+        } else {
+            q.front().cloned().unwrap()
+        })
+    }
+}
+
+fn script(answers: Vec<Option<PeerAddr>>) -> Arc<Script> {
+    Arc::new(Script(Mutex::new(answers.into())))
+}
+
+/// A peer that counts the connections it accepts, reads each request head and never answers.
+async fn counting_silent_peer() -> (u16, Arc<std::sync::atomic::AtomicUsize>, Arc<Notify>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first = Arc::new(Notify::new());
+    let (c, n) = (count.clone(), first.clone());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            c.fetch_add(1, Ordering::SeqCst);
+            held.push(s);
+            n.notify_one();
+        }
+    });
+    (port, count, first)
+}
+
+#[tokio::test]
+async fn a_lapsed_heartbeat_that_comes_back_never_replays_to_the_same_instance() {
+    let (port, accepted_count, _first) = counting_silent_peer().await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    // resolve: the owner; the watch: gone; the fresh lookup: the same owner again.
+    let source = script(vec![Some(owner.clone()), None, Some(owner.clone())]);
+    let f = forwarder(source, Duration::from_secs(2), Duration::from_millis(20));
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        f.forward(&key(), Port::Gateway, request(HeaderMap::new())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(out, ForwardOutcome::Unavailable));
+    assert_eq!(
+        accepted_count.load(Ordering::SeqCst),
+        1,
+        "the request reached the peer once"
+    );
+}
+
+#[tokio::test]
+async fn a_different_instance_after_owner_gone_gets_exactly_one_retry() {
+    let (old_port, old_count, _first) = counting_silent_peer().await;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let new_port = serve(Router::new().route(
+        "/v1/messages",
+        any(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                "new owner"
+            }
+        }),
+    ))
+    .await;
+    let old = addr(Uuid::new_v4(), "127.0.0.1", old_port);
+    let new = addr(Uuid::new_v4(), "127.0.0.1", new_port);
+    let source = script(vec![Some(old), None, Some(new)]);
+    let f = forwarder(source, Duration::from_secs(2), Duration::from_millis(20));
+    let out = f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap();
+    match out {
+        ForwardOutcome::Response { response, retried } => {
+            assert!(retried);
+            assert_eq!(response.status, StatusCode::OK);
+        }
+        _ => panic!("expected the new owner's answer"),
+    }
+    assert_eq!(
+        (
+            old_count.load(Ordering::SeqCst),
+            hits.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_reset_mid_call_is_unavailable_with_no_retry() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut s, _)) = l.accept().await {
+            c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            drop(s); // closed after the request was read: it may have been applied
+        }
+    });
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let f = forwarder(
+        script(vec![Some(owner)]),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let out = f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap();
+    assert!(matches!(out, ForwardOutcome::Unavailable));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_421_is_retried_once_after_a_fresh_lookup() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let port = serve(Router::new().route(
+        "/v1/messages",
+        any(move || {
+            let h = h.clone();
+            async move {
+                if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                    StatusCode::MISDIRECTED_REQUEST
+                } else {
+                    StatusCode::OK
+                }
+            }
+        }),
+    ))
+    .await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let f = forwarder(
+        script(vec![Some(owner)]),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    match f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap()
+    {
+        ForwardOutcome::Response { response, retried } => {
+            assert!(retried && response.status == StatusCode::OK)
+        }
+        _ => panic!("expected a retried answer"),
+    }
+}
+
+/// Answers `None` ("gone") only after the test releases it, and says when the watch's lookup began.
+struct Gated {
+    owner: PeerAddr,
+    started: Notify,
+    release: Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl OwnerSource for Gated {
+    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Ok(Some(self.owner.clone()));
+        }
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn a_head_that_arrives_during_the_watch_lookup_is_returned_not_replayed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (go, written) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (g, w) = (go.clone(), written.clone());
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+        g.notified().await;
+        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        s.flush().await.unwrap();
+        w.notify_one();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let source = Arc::new(Gated {
+        owner: owner.clone(),
+        started: Notify::new(),
+        release: Notify::new(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let f = forwarder(
+        source.clone(),
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    );
+    let call = {
+        let (f, owner) = (f.clone(), owner.clone());
+        tokio::spawn(async move {
+            f.send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), source.started.notified())
+        .await
+        .unwrap();
+    go.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), written.notified())
+        .await
+        .unwrap();
+    source.release.notify_one(); // the lookup now says gone, with the head already sitting in the socket
+    let r = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+    let head = r.unwrap_or_else(|e| panic!("the ready head must win, got {e:?}"));
+    assert_eq!(head.status, StatusCode::OK);
 }
