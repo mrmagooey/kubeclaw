@@ -11,11 +11,16 @@ use std::time::Duration;
 use chrono::Utc;
 use common::{completed_task, grant_role, insert_user, task_world, test_deps};
 use kubeclaw_coordinator::channel::sink::RegistryOutboundSink;
+use kubeclaw_coordinator::config::{BackgroundConfig, CoordinatorMode};
 use kubeclaw_coordinator::hook_notice::run_hook_notice_pass;
+use kubeclaw_coordinator::leader::LeaderGate;
 use kubeclaw_coordinator::schedule::{fire_due_schedules_and_wait, FireOutcome};
 use kubeclaw_coordinator::secrets::notice::run_notice_pass;
+use kubeclaw_coordinator::singletons::Singletons;
+use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
 use kubeclaw_coordinator::task::task_tick_and_wait;
+use kubeclaw_coordinator::turn::dead_owner::NoProbe;
 use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
 use kubeclaw_coordinator::ConnectionRegistry;
 use kubeclaw_proto::channel::Features;
@@ -25,10 +30,29 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const LONG: Duration = Duration::from_secs(600);
+/// A fire that was going to block (on a lock it must not take) is a failure after this long.
+const HANG: Duration = Duration::from_secs(10);
 
 fn deps_for(pool: &PgPool, sink: Arc<dyn OutboundSink>) -> Arc<TurnDeps> {
     Arc::new(TurnDeps {
         outbound: sink,
+        ..test_deps(pool.clone())
+    })
+}
+
+/// [`deps_for`] in active mode: a fire first claims its schedule row (HA-D7), which the single-mode deps never do.
+fn active_deps_for(pool: &PgPool, sink: Arc<dyn OutboundSink>) -> Arc<TurnDeps> {
+    Arc::new(TurnDeps {
+        outbound: sink,
+        background: Arc::new(
+            BackgroundJobs::new(BackgroundConfig::default())
+                .with_instance_id(Uuid::new_v4())
+                .with_singletons(Singletons::new(
+                    LeaderGate::always(),
+                    CoordinatorMode::Active,
+                    Arc::new(NoProbe),
+                )),
+        ),
         ..test_deps(pool.clone())
     })
 }
@@ -135,7 +159,33 @@ async fn a_replica_that_may_not_fire_consumes_no_quota_and_takes_no_claim() {
     };
     let (row_before, bucket_before) = (xmin(&w.pool, id).await, bucket(w.pool.clone()).await);
 
-    assert!(fire(&deps_for(&w.pool, a.sink.clone())).await.is_empty());
+    // The test holds the conversation's admission lock in an open transaction. A replica that did claim the row would find the lock busy
+    // and answer `Deferred`; the one that may not fire answers nothing at all, and without waiting.
+    let mut held = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(kubeclaw_store::turn_slot::admission_key("c1", REF))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let da = active_deps_for(&w.pool, a.sink.clone());
+    let from_a = tokio::time::timeout(HANG, fire(&da))
+        .await
+        .expect("A's fire did not block");
+    assert!(
+        from_a.is_empty(),
+        "A neither claimed nor deferred: {from_a:?}"
+    );
+    // Control: the replica that holds the session does reach the claim, and meets the held lock.
+    let db = active_deps_for(&w.pool, b.sink.clone());
+    let from_b = tokio::time::timeout(HANG, fire(&db))
+        .await
+        .expect("B's fire did not block");
+    assert_eq!(
+        from_b,
+        vec![(id, FireOutcome::Deferred)],
+        "the same call on the session holder claims and finds the lock busy"
+    );
+    held.rollback().await.unwrap();
 
     assert_eq!(xmin(&w.pool, id).await, row_before, "no claim");
     assert_eq!(bucket(w.pool.clone()).await, bucket_before, "no quota");
@@ -156,7 +206,7 @@ async fn a_replica_that_may_not_fire_consumes_no_quota_and_takes_no_claim() {
 async fn a_schedule_of_an_instance_with_no_session_anywhere_waits_ten_seconds_then_fires_on_any_replica(
 ) {
     let w = halted(2).await;
-    let (young, _p1) = (due_schedule(&w.pool, "c1", 9).await.1, ());
+    let young = due_schedule(&w.pool, "c1", 5).await.1;
     let old = due_schedule(&w.pool, "c2", 11).await.1;
     let before = xmin(&w.pool, young).await;
     let da = deps_for(&w.pool, w.replicas[0].sink.clone());
@@ -168,11 +218,11 @@ async fn a_schedule_of_an_instance_with_no_session_anywhere_waits_ten_seconds_th
     );
     assert!(
         !results.iter().any(|(i, _)| *i == young),
-        "due 9 s: it waits"
+        "due 5 s: it waits"
     );
     assert_eq!(xmin(&w.pool, young).await, before);
 
-    // The 9 s schedule crosses the 10 s mark on the database clock: the other replica takes it.
+    // The 5 s schedule crosses the 10 s mark on the database clock: the other replica takes it.
     sqlx::query("UPDATE schedule SET next_fire_at = now() - interval '11 seconds' WHERE id = $1")
         .bind(young.0)
         .execute(&w.pool)

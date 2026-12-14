@@ -74,12 +74,15 @@ impl Adapter {
         self.tx.send(ack_msg(turn)).await.unwrap();
     }
 
-    /// Whether the coordinator ended this session's stream.
+    /// Whether the COORDINATOR ended this session's stream (a revoke, a superseded or pruned session): the reader saw the stream finish or fail.
+    /// It stays `false` after the adapter's own [`Self::close`], which aborts the reader before it can record anything; to wait for that
+    /// hang-up, poll the `channel_session` rows instead.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// The adapter drops its stream (a restart, a network loss): the reader goes away and the stream with it. The recorded frames stay.
+    /// The ADAPTER drops its stream (a restart, a network loss): the reader goes away and the stream with it. The recorded frames stay.
+    /// This is not [`Self::is_closed`], which only reports a close by the coordinator and never turns `true` because of this call.
     pub fn close(&self) {
         self.reader.abort();
         if let Some(h) = self.hangup.lock().unwrap().take() {

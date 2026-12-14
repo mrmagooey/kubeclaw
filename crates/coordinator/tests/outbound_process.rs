@@ -48,7 +48,8 @@ fn active(url: &str, stub: &LlmStub) -> Coordinator {
     )
 }
 
-/// Two ready replicas on one database and one channel instance; every test attaches its own adapters.
+/// Two ready replicas on one database and one channel instance; every test attaches its own adapters. [`rig`] creates the conversation
+/// [`CONV`] first; [`rig_bare`] leaves it out (the first message of a brand-new conversation).
 struct Rig {
     pool: PgPool,
     stub: LlmStub,
@@ -76,14 +77,19 @@ impl Drop for Rig {
 }
 
 async fn rig(stub: LlmStub) -> Rig {
+    let r = rig_bare(stub).await;
+    // The conversation exists before the first message, except in the one test that starts without it.
+    kubeclaw_store::conversation::load_or_create_conversation(&r.pool, CHAN, CONV)
+        .await
+        .unwrap();
+    r
+}
+
+/// [`rig`] without any conversation row.
+async fn rig_bare(stub: LlmStub) -> Rig {
     let (url, g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let user = insert_instance_and_user(&pool, CHAN).await;
-    // The conversation exists before the first message: the Start of a conversation that does not exist yet is conversation-less and
-    // goes live to the owner's own session (plan decision 17), which is not the path under test here.
-    kubeclaw_store::conversation::load_or_create_conversation(&pool, CHAN, CONV)
-        .await
-        .unwrap();
     let (mut a, mut b) = (active(&url, &stub), active(&url, &stub));
     a.wait_ready(START);
     b.wait_ready(START);
@@ -213,6 +219,31 @@ async fn drop_session(r: &Rig, a: &Adapter, remaining: i64) {
     wait_sessions(&r.pool, remaining).await;
 }
 
+/// The whole of one turn on the adapter that got it: the Start first, the End last, at least one streamed chunk between and nothing else of
+/// the turn, each of Start and End once.
+fn assert_whole_turn(got: &[(String, String)], turn: &str, ctx: &str) {
+    assert!(
+        got.len() >= 3,
+        "Start, a chunk and End at least: {got:?}\n{ctx}"
+    );
+    assert_eq!(
+        got.first(),
+        Some(&("start".to_string(), turn.to_string())),
+        "{got:?}\n{ctx}"
+    );
+    assert_eq!(
+        got.last(),
+        Some(&("end".to_string(), turn.to_string())),
+        "{got:?}\n{ctx}"
+    );
+    assert!(
+        got[1..got.len() - 1]
+            .iter()
+            .all(|(k, t)| k == "chunk" && t == turn),
+        "{got:?}\n{ctx}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_adapter_moved_to_b_mid_turn_gets_the_end_once() {
     let _s = SERIAL.lock().await;
@@ -240,7 +271,7 @@ async fn an_adapter_moved_to_b_mid_turn_gets_the_end_once() {
     assert_eq!(
         pairs(&old),
         labels(&[("start", &turn)]),
-        "A's old adapter got nothing after the move\n{ctx}"
+        "the adapter that dropped holds nothing after its Start: no frame was sent to it once it left\n{ctx}"
     );
     assert!(ends_of(&old).is_empty(), "{ctx}");
     assert_eq!(end_rows(&r.pool).await.len(), 1, "{ctx}");
@@ -322,25 +353,9 @@ async fn a_turn_is_answered_on_the_session_its_inbound_arrived_on_with_its_chunk
         .await
         .unwrap();
     assert_eq!(owner, r.a_id, "A owns the turn\n{ctx}");
-    // The session the message arrived on (older, on the owner) gets the whole turn: its Start, the streamed text and the End. The newer
+    // The session the message arrived on (older, on the owner) gets the whole turn: its Start, at least one chunk and the End. The newer
     // session of the other replica, which the table calls current, gets nothing.
-    let got = pairs(&on_a);
-    assert_eq!(
-        got.first(),
-        Some(&("start".to_string(), turn.clone())),
-        "{got:?}\n{ctx}"
-    );
-    assert_eq!(
-        got.last(),
-        Some(&("end".to_string(), turn.clone())),
-        "{got:?}\n{ctx}"
-    );
-    assert!(
-        got[1..got.len() - 1]
-            .iter()
-            .all(|(k, t)| k == "chunk" && *t == turn),
-        "{got:?}\n{ctx}"
-    );
+    assert_whole_turn(&pairs(&on_a), &turn, &ctx);
     assert!(pairs(&on_b).is_empty(), "{:?}\n{ctx}", pairs(&on_b));
 }
 
@@ -405,6 +420,35 @@ async fn two_adapters_of_one_instance_on_two_replicas_each_is_answered_for_its_o
     assert!(!older.is_closed(), "{ctx}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_message_of_a_brand_new_conversation_streams_to_the_adapter_it_arrived_on_once() {
+    let _s = SERIAL.lock().await;
+    // No conversation row exists: the Start is written with the turn row alone (fix wave A3) and must still reach the origin adapter.
+    let r = rig_bare(LlmStub::gated().await).await;
+    let on_a = connect_with(&r.a.grpc, CHAN, streaming(), false).await;
+    let on_b = connect_with(&r.b.grpc, CHAN, streaming(), false).await;
+    wait_sessions(&r.pool, 2).await;
+    send_inbound(&on_a, "conv-new", "k-1").await;
+    r.stub.wait_calls(1).await;
+    let turn = nth_turn(&r.pool, 1).await;
+    wait_frame(&on_a, "start", &turn).await;
+    r.stub.release(1);
+    turn_ended(&r.pool, &turn).await;
+    wait_frame(&on_a, "end", &turn).await;
+    let once = |a: &Adapter| {
+        let got = pairs(a);
+        let count = |kind: &str| got.iter().filter(|(k, _)| k == kind).count();
+        (count("start"), count("end"))
+    };
+    assert_eq!(once(&on_a), (1, 1), "{:?}", pairs(&on_a));
+    tokio::time::sleep(SETTLE).await;
+    let ctx = r.logs();
+    assert_eq!(once(&on_a), (1, 1), "exactly once after the settle\n{ctx}");
+    assert_whole_turn(&pairs(&on_a), &turn, &ctx);
+    assert!(pairs(&on_b).is_empty(), "{:?}\n{ctx}", pairs(&on_b));
+    assert_eq!(end_rows(&r.pool).await.len(), 1, "{ctx}");
+}
+
 async fn seed_admin(pool: &PgPool) {
     let salt = SaltString::generate(&mut OsRng);
     let hash = Argon2::default()
@@ -449,14 +493,14 @@ async fn rotate_through_a_severs_the_adapter_on_b_within_the_poll() {
         .unwrap();
     assert!(resp.status().is_success(), "{}", resp.status());
     let rotated = Instant::now();
-    // B hears the revocation by signal or by its 500 ms poll; the deadline is far shorter than the 2 s production poll plus slack.
+    // B hears the revocation by signal or by its 500 ms poll, so a few seconds is generous for the replica that did not rotate.
     until("B's adapter is severed", || async {
         on_b.is_closed().then_some(())
     })
     .await;
     let took = rotated.elapsed();
     assert!(
-        took < Duration::from_secs(10),
+        took < Duration::from_secs(5),
         "severed after {took:?}\n{}",
         r.logs()
     );
@@ -465,7 +509,6 @@ async fn rotate_through_a_severs_the_adapter_on_b_within_the_poll() {
     })
     .await;
     wait_sessions(&r.pool, 0).await;
-    let _ = CRED;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -520,26 +563,36 @@ async fn a_schedule_is_fired_by_the_replica_holding_the_adapter() {
     r.stub.release(8);
     let on_b = connect(&r.b.grpc, CHAN).await;
     wait_sessions(&r.pool, 1).await;
-    seed_due_schedule(&r.pool, CHAN, r.user, "conv-s", "ping").await;
-    let turn = nth_turn(&r.pool, 1).await;
-    turn_ended(&r.pool, &turn).await;
-    wait_frame(&on_b, "end", &turn).await;
+    // Six due schedules: without the rule each would be fired by whichever replica ticks first, so all six landing on B by chance is
+    // improbable (the negative control of the rule).
+    const SCHEDULES: usize = 6;
+    for i in 0..SCHEDULES {
+        seed_due_schedule(&r.pool, CHAN, r.user, &format!("conv-s{i}"), "ping").await;
+    }
+    nth_turn(&r.pool, SCHEDULES).await;
+    let turns = turn_ids(&r.pool).await;
+    for turn in &turns {
+        turn_ended(&r.pool, turn).await;
+        wait_frame(&on_b, "end", turn).await;
+    }
     tokio::time::sleep(SETTLE).await;
     let ctx = r.logs();
-    let (owner,): (Uuid,) = sqlx::query_as("SELECT owner_instance FROM turn WHERE id = $1::uuid")
-        .bind(&turn)
-        .fetch_one(&r.pool)
-        .await
-        .unwrap();
+    let owners: Vec<Uuid> =
+        sqlx::query_scalar("SELECT owner_instance FROM turn WHERE kind <> 'maintenance'")
+            .fetch_all(&r.pool)
+            .await
+            .unwrap();
     assert_eq!(
-        owner, r.b_id,
-        "the replica holding the adapter fired it\n{ctx}"
+        owners,
+        vec![r.b_id; SCHEDULES],
+        "the replica holding the adapter fired all of them\n{ctx}"
     );
-    assert_eq!(turn_ids(&r.pool).await, vec![turn.clone()], "{ctx}");
+    assert_eq!(turn_ids(&r.pool).await, turns, "each fired once\n{ctx}");
     assert_eq!(
-        pairs(&on_b),
-        labels(&[("start", &turn), ("end", &turn)]),
-        "{ctx}"
+        on_b.frames_of("start").len() + on_b.frames_of("end").len(),
+        2 * SCHEDULES,
+        "{:?}\n{ctx}",
+        pairs(&on_b)
     );
 }
 
@@ -549,12 +602,24 @@ async fn a_schedule_with_no_adapter_fires_after_ten_seconds() {
     let r = rig(LlmStub::gated().await).await;
     r.stub.release(8);
     let id = seed_due_schedule(&r.pool, CHAN, r.user, "conv-s", "ping").await;
-    // Eleven seconds overdue: past the grace a replica without a session waits before it fires on its own.
-    sqlx::query("UPDATE schedule SET next_fire_at = now() - interval '11 seconds' WHERE id = $1")
+    let overdue = |secs: i32| {
+        sqlx::query(
+            "UPDATE schedule SET next_fire_at = now() - make_interval(secs => $2) WHERE id = $1",
+        )
         .bind(id)
+        .bind(secs)
         .execute(&r.pool)
-        .await
-        .unwrap();
+    };
+    // Three seconds overdue, and still under ten after the settle window: no replica may fire it yet.
+    overdue(3).await.unwrap();
+    tokio::time::sleep(SETTLE).await;
+    assert!(
+        turn_ids(&r.pool).await.is_empty(),
+        "a schedule due for under ten seconds waits for an adapter\n{}",
+        r.logs()
+    );
+    // Eleven seconds overdue: past the grace a replica without a session waits before it fires on its own.
+    overdue(11).await.unwrap();
     let turn = nth_turn(&r.pool, 1).await;
     turn_ended(&r.pool, &turn).await;
     tokio::time::sleep(SETTLE).await;

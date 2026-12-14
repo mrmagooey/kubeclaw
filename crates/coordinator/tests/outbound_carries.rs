@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use kubeclaw_coordinator::channel::outbox::handle_ack;
 use kubeclaw_coordinator::channel::registry::RouteOutcome;
+use kubeclaw_coordinator::turn::control::SlotKey;
 use kubeclaw_coordinator::turn::durable::{inbound_row, InboundTurnPayload};
 use kubeclaw_coordinator::turn::recovery::{recover_pass, Recovery};
 use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink, TurnDeps};
@@ -112,6 +113,74 @@ async fn a_resumed_turns_end_is_stored_for_an_acks_instance_with_no_session() {
         end_rows(&w.pool, "c1").await,
         vec![("t1".to_string(), "pending".to_string())],
         "the End is stored for the next attach"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_body_buffers_its_end_on_an_empty_registry_and_the_next_attach_receives_it() {
+    use kubeclaw_coordinator::turn::durable::Phase1Gate;
+    use kubeclaw_coordinator::turn::recovery::recover_startup;
+    use kubeclaw_store::turn::{ResumePatch, ResumePhase};
+    // The whole path: recovery takes the dead owner's row over, `run_resumed` runs `resume_body`, whose `bind_resumed` is the call site
+    // under test. The registry is empty (no adapter attached since "process start"), so the End must be buffered, not dropped.
+    let w = world(1, LONG).await;
+    let (registry, sink) = fresh_single_sink(&w.pool);
+    let turn = seed_running(&w.pool, "conv-r", false).await;
+    let stored = kubeclaw_store::turn::get(&w.pool, turn)
+        .await
+        .unwrap()
+        .expect("the seeded row");
+    let conversation =
+        kubeclaw_store::conversation::ConversationId(stored.conversation_id.unwrap());
+    let input = kubeclaw_store::conversation::append_message(
+        &w.pool,
+        conversation,
+        "user",
+        &serde_json::json!([{"type": "text", "text": "do the thing"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let patch = ResumePatch {
+        phase: Some(ResumePhase::Input),
+        input_last_id: Some(input),
+        user_message_id: Some(input),
+        direct: Some(false),
+        conversation_kind: Some(0),
+        native_identity: Some("alice-native".into()),
+        ..Default::default()
+    };
+    let fence = kubeclaw_store::fence::Fence::fresh(turn, stored.owner_instance);
+    assert!(turn_store::merge_resume(&w.pool, &fence, &patch)
+        .await
+        .unwrap());
+    let deps = Arc::new(TurnDeps {
+        outbound: sink.clone(),
+        ..common::test_deps(w.pool.clone())
+    });
+    let control = deps.turn_control.clone();
+    let rec = Recovery::new(deps, sink.clone(), Duration::from_secs(900))
+        .with_resume(3, Duration::from_secs(3600));
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    // The resumed turn holds its conversation slot until `run_resumed` returns, which is after its End was routed: once the key is idle
+    // the End has been buffered or dropped, so the attach below decides it without any timing.
+    control.wait_idle(&SlotKey::new("c1", "conv-r")).await;
+    let stored = kubeclaw_store::turn::get(&w.pool, turn)
+        .await
+        .unwrap()
+        .expect("the row");
+    assert_eq!(
+        stored.resume_count, 1,
+        "recovery resumed the row: {stored:?}"
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    registry.attach("c1".into(), Features::default(), tx, HASH.into());
+    assert_eq!(
+        ends(&mut rx),
+        vec![format!("end:{turn}")],
+        "the resumed End was buffered, not dropped: the next attach receives it"
     );
 }
 
@@ -310,7 +379,7 @@ async fn a_second_end_after_the_ack_is_deduped_by_the_tombstone() {
 }
 
 #[tokio::test]
-async fn the_gate_cancel_audit_is_written_once_when_two_replicas_end_the_same_flagged_row() {
+async fn a_second_replicas_recovery_of_an_already_ended_flagged_row_adds_no_end_and_no_audit() {
     let w = world(2, LONG).await;
     let turn = seed_running(&w.pool, "conv-a", true).await;
     recover_pass(&recovery_of(&w, &w.replicas[0]))

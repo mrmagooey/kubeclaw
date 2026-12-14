@@ -60,8 +60,8 @@ pub struct Attached {
     pub rx: mpsc::Receiver<Result<CoordinatorMsg, Status>>,
 }
 
-/// Instances c1 and c2 store [`HASH`]; a live watch severs sessions that attach with any other hash.
 /// `n` replicas over one fresh database with channel instances `c1` and `c2`; every watch runs with `poll`.
+/// Both instances store [`HASH`]; a live watch severs sessions that attach with any other hash.
 pub async fn world(n: usize, poll: Duration) -> World {
     let (url, guard) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
