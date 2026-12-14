@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use crate::Backlog;
+use crate::coordinator_instance::ALIVE_SQL;
 use crate::signal::{notify, Channel};
 use sqlx::{PgConnection, PgExecutor, PgPool};
 
@@ -339,11 +340,10 @@ pub async fn enqueue_frame(
         .bind(format!("channel_outbound:{}", f.instance))
         .execute(&mut *conn)
         .await?;
-    let (exists, session_ok, id): (bool, bool, Option<i64>) = sqlx::query_as(
+    let (exists, session_ok, id): (bool, bool, Option<i64>) = sqlx::query_as(&format!(
         "WITH c AS (SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $3 FOR SHARE), \
               s AS (SELECT (NOT $6 OR EXISTS (SELECT 1 FROM channel_session cs JOIN coordinator_instance ci ON ci.id = cs.instance \
-                                              WHERE cs.channel_instance_id = $1 AND ci.stopped_at IS NULL \
-                                                AND ci.last_seen_at > now() - interval '15 seconds')) AS ok), \
+                                              WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL})) AS ok), \
               ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame, kind, seq, redeliver) \
                       SELECT $1, $2, $3, $4, $5, \
                              CASE WHEN $7 THEN COALESCE((SELECT max(o.seq) FROM channel_outbound o \
@@ -351,8 +351,8 @@ pub async fn enqueue_frame(
                              $8 \
                       FROM c, s WHERE s.ok \
                       ON CONFLICT (channel_instance_id, turn_id, kind, seq) DO NOTHING RETURNING id) \
-         SELECT EXISTS (SELECT 1 FROM c), (SELECT ok FROM s), (SELECT id FROM ins)",
-    )
+         SELECT EXISTS (SELECT 1 FROM c), (SELECT ok FROM s), (SELECT id FROM ins)"
+    ))
     .bind(f.instance)
     .bind(f.turn_id)
     .bind(f.conversation_ref)

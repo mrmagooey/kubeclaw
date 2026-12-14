@@ -37,6 +37,7 @@ pub const LOOP_NAMES: &[&str] = &[
     "task_event_worker",
     "readiness_checker",
     "outbox_sampler",
+    "replica_prune",
     "retention",
     "signal_bus",
     "turn_cancel_poll",
@@ -46,7 +47,7 @@ pub const LOOP_NAMES: &[&str] = &[
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
 /// `singleton_lock` (the singleton lock hook, on in production), `instance_heartbeat`, `instance_lock`, `leader_lock` and `leader_try` (the replica loops, which
-/// exist only when a `Replica` does), `registry_sync` (active mode only).
+/// exist only when a `Replica` does), `registry_sync` and `channel_session_watch` (active mode only).
 pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "parked_notice",
     "activity_sweeper",
@@ -56,6 +57,7 @@ pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "instance_heartbeat",
     "leader_try",
     "registry_sync",
+    "channel_session_watch",
 ];
 
 /// How a loop behaves when several coordinators run active/active (HA-D7), pinned by [`LOOP_CLASSES`].
@@ -82,6 +84,7 @@ pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("background_heartbeat", LoopClass::Cas),
     ("capability_prober", LoopClass::Leader),
     ("channel_outbox", LoopClass::SkipLocked),
+    ("channel_session_watch", LoopClass::PerReplica),
     ("hook_notice", LoopClass::SkipLocked),
     ("inbound_pruner", LoopClass::Idempotent),
     ("instance_heartbeat", LoopClass::Idempotent),
@@ -95,6 +98,7 @@ pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("parked_notice", LoopClass::SkipLocked),
     ("readiness_checker", LoopClass::PerReplica),
     ("registry_sync", LoopClass::PerReplica),
+    ("replica_prune", LoopClass::Leader),
     ("retention", LoopClass::Idempotent),
     ("scheduler", LoopClass::Cas),
     ("service_notice", LoopClass::SkipLocked),
@@ -586,6 +590,16 @@ mod tests {
         assert_eq!(sorted.len(), classed.len(), "a loop is classified twice");
         assert_eq!(classed, named);
         let leaders: Vec<&str> = LOOP_CLASSES.iter().filter(|(_, c)| *c == LoopClass::Leader).map(|(n, _)| *n).collect();
-        assert_eq!(leaders, ["admin_state_prune", "capability_prober", "service_reaper"]);
+        assert_eq!(leaders, ["admin_state_prune", "capability_prober", "replica_prune", "service_reaper"]);
+    }
+
+    #[test]
+    fn loop_classes_pin_the_session_loops() {
+        let class = |n: &str| LOOP_CLASSES.iter().find(|(x, _)| *x == n).map(|(_, c)| *c);
+        assert_eq!(class("channel_session_watch"), Some(LoopClass::PerReplica));
+        assert_eq!(class("replica_prune"), Some(LoopClass::Leader));
+        assert!(CONDITIONAL_LOOP_NAMES.contains(&"channel_session_watch"));
+        // The prune also runs in single mode (`LeaderGate::always`), so it is started unconditionally.
+        assert!(LOOP_NAMES.contains(&"replica_prune"));
     }
 }

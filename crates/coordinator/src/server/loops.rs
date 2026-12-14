@@ -23,6 +23,22 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
     crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
 }
 
+/// Active mode only (HA R9): the session presence of this replica (one `channel_session` row per attached adapter session) and the watch
+/// that keeps it in step with the table. Single mode builds neither and attaches sessions exactly as before.
+fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
+    let singletons = wiring.deps.background.singletons();
+    if !singletons.is_active() {
+        return;
+    }
+    let me = wiring.deps.background.instance_id();
+    let presence = crate::channel::presence::SessionPresence::new(wiring.pool.clone(), me);
+    wiring.registry.set_presence(presence.clone());
+    let watch = crate::channel::session_watch::SessionWatch::new(
+        wiring.pool.clone(), me, wiring.registry.clone(), presence, wiring.signal_bus.clone(), wiring.config.signal_poll, shutdown.clone(),
+    );
+    watch.spawn();
+}
+
 /// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups
 /// (each polls), so it never ends the process.
 fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
@@ -95,7 +111,9 @@ pub fn spawn_background_loops(
     spawn_registry_sync(wiring, shutdown);
     spawn_signal_bus(wiring, shutdown);
     spawn_turn_cancel_poll(wiring, shutdown);
+    spawn_session_presence(wiring, shutdown);
     crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
+    crate::replica_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).

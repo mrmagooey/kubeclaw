@@ -178,6 +178,8 @@ pub struct ConnectionRegistry {
     acks_flags: Mutex<HashMap<String, bool>>,
     on_acks_session: Mutex<Option<AcksSessionHook>>,
     next_session: std::sync::atomic::AtomicU64,
+    /// Active mode only (HA R9): the replica's session presence; never set in single mode.
+    presence: std::sync::OnceLock<Arc<super::presence::SessionPresence>>,
 }
 
 impl Default for ConnectionRegistry {
@@ -194,7 +196,52 @@ impl ConnectionRegistry {
             acks_flags: Mutex::new(HashMap::new()),
             on_acks_session: Mutex::new(None),
             next_session: std::sync::atomic::AtomicU64::new(1),
+            presence: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Installs the session presence (active mode, once at wiring); a second call is ignored.
+    pub fn set_presence(&self, presence: Arc<super::presence::SessionPresence>) {
+        let _ = self.presence.set(presence);
+    }
+
+    /// The session presence, `None` in single mode.
+    pub fn presence(&self) -> Option<&Arc<super::presence::SessionPresence>> {
+        self.presence.get()
+    }
+
+    /// Ends one local session whose own presence row is gone (and only that one): cancels its token, removes it, and when it was the
+    /// routing target promotes the newest survivor, draining as a revoke does. `true` iff the session was tracked.
+    pub fn close_session(&self, instance_id: &str, session: SessionId, reason: &str) -> bool {
+        let mut instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get_mut(instance_id) else {
+            return false;
+        };
+        if !self.cancel_sessions(instance_id, state, |s| s.id == session) {
+            return false;
+        }
+        tracing::info!(instance_id, reason, "closing a live channel session");
+        true
+    }
+
+    /// The local routing target's id, `None` when no session is attached.
+    pub fn current_session_id(&self, instance_id: &str) -> Option<SessionId> {
+        let instances = self.instances.lock().unwrap();
+        let state = instances.get(instance_id)?;
+        let cur = state.cancel.as_ref()?;
+        state.sessions.iter().find(|s| Arc::ptr_eq(&s.token, cur)).map(|s| s.id)
+    }
+
+    /// Every live session of the instance, oldest first.
+    pub fn session_ids(&self, instance_id: &str) -> Vec<SessionId> {
+        let instances = self.instances.lock().unwrap();
+        instances.get(instance_id).map(|s| s.sessions.iter().map(|x| x.id).collect()).unwrap_or_default()
+    }
+
+    /// The features one live session declared.
+    pub fn session_features(&self, instance_id: &str, session: SessionId) -> Option<Features> {
+        let instances = self.instances.lock().unwrap();
+        instances.get(instance_id)?.sessions.iter().find(|s| s.id == session).map(|s| s.features)
     }
 
     /// Registers the observer `attach` calls on every successful
@@ -692,9 +739,9 @@ impl ConnectionRegistry {
         // session (rolling-update overlap, or a second connection with the
         // same credential) is still running and must not survive a delete or
         // a rotation that invalidated its credential.
-        let revoked = self.cancel_sessions(instance_id, state, |hash| match new_hash {
+        let revoked = self.cancel_sessions(instance_id, state, |s| match new_hash {
             None => true, // delete: always end whatever is live
-            Some(h) => hash != h,
+            Some(h) => s.hash != h,
         });
         if !revoked {
             return false;
@@ -731,7 +778,7 @@ impl ConnectionRegistry {
         };
         // Cancels every session that proved exactly `hash` (and only those:
         // never a newer session holding a different, current hash).
-        if !self.cancel_sessions(instance_id, state, |h| h == hash) {
+        if !self.cancel_sessions(instance_id, state, |s| s.hash == hash) {
             return false;
         }
         tracing::info!(instance_id, reason, "revoking live channel session");
@@ -753,12 +800,12 @@ impl ConnectionRegistry {
         &self,
         instance_id: &str,
         state: &mut InstanceState,
-        should_cancel: impl Fn(&str) -> bool,
+        should_cancel: impl Fn(&LiveSession) -> bool,
     ) -> bool {
         let mut any = false;
         let mut current_cancelled = false;
         state.sessions.retain(|s| {
-            if !should_cancel(&s.hash) {
+            if !should_cancel(s) {
                 return true;
             }
             s.token.cancel();

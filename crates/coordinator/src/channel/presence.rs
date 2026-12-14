@@ -1,0 +1,195 @@
+//! Coordinator-side session presence (HA R9, docs/specs/2026-12-11-v2-coordinator-ha.md HA-D15): which replica holds which adapter
+//! session. An active-mode replica writes one `channel_session` row per attached session and removes it when the session ends. The
+//! CURRENT session of an instance is the alive row with the highest `attach_seq` (controller ruling: nothing is ever closed because a
+//! newer session exists); this module only maps between the table's session uuids and this process's [`SessionId`]s.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use kubeclaw_proto::channel::{CoordinatorMsg, Features};
+use kubeclaw_proto::prost::Message;
+use kubeclaw_store::channel_session::{self, NewSession};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tonic::Status;
+use uuid::Uuid;
+
+use super::registry::{ConnectionRegistry, SessionId};
+
+/// The `features` jsonb of a session row (plan decision 12): two booleans for SQL and operators, everything else in `proto_hex`.
+pub fn features_json(f: &Features) -> Value {
+    json!({"acks": f.acks, "approvals": f.approvals, "proto_hex": hex::encode(f.encode_to_vec())})
+}
+
+/// The inverse of [`features_json`]; `None` when `proto_hex` is missing or does not decode.
+pub fn features_of(v: &Value) -> Option<Features> {
+    let bytes = hex::decode(v.get("proto_hex")?.as_str()?).ok()?;
+    Features::decode(bytes.as_slice()).ok()
+}
+
+/// One local session and the row that stands for it.
+#[derive(Debug, Clone)]
+pub struct LocalSession {
+    pub local: SessionId,
+    pub row: Uuid,
+    pub instance_id: String,
+}
+
+/// This replica's sessions in the table.
+pub struct SessionPresence {
+    pool: PgPool,
+    me: Uuid,
+    sessions: Mutex<HashMap<SessionId, (Uuid, String)>>,
+}
+
+impl SessionPresence {
+    pub fn new(pool: PgPool, me: Uuid) -> Arc<Self> {
+        Arc::new(SessionPresence {
+            pool,
+            me,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Inserts the row (and notifies `kc_session`) and remembers `local <-> row`.
+    pub async fn register(
+        &self,
+        instance_id: &str,
+        local: SessionId,
+        features: &Features,
+        hash: &str,
+    ) -> anyhow::Result<Uuid> {
+        let row = Uuid::new_v4();
+        channel_session::register(
+            &self.pool,
+            &NewSession {
+                session_id: row,
+                channel_instance_id: instance_id,
+                instance: self.me,
+                features: features_json(features),
+                credential_hash: hash,
+            },
+        )
+        .await?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(local, (row, instance_id.to_string()));
+        Ok(row)
+    }
+
+    /// Forgets `local` at once and deletes its row on a spawned task (a drop guard is synchronous); an error is logged.
+    pub fn unregister(&self, local: SessionId) {
+        let Some(row) = self.forget(local) else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = self.pool.clone();
+        rt.spawn(async move {
+            if let Err(e) = channel_session::unregister(&pool, row).await {
+                tracing::warn!(error = ?e, session = %row, "removing a channel session row failed; the prune removes it");
+            }
+        });
+    }
+
+    /// Drops the local mapping; returns the row uuid.
+    pub(crate) fn forget(&self, local: SessionId) -> Option<Uuid> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .remove(&local)
+            .map(|(row, _)| row)
+    }
+
+    pub fn uuid_of(&self, local: SessionId) -> Option<Uuid> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&local)
+            .map(|(row, _)| *row)
+    }
+
+    /// Every session this replica holds in the table.
+    pub fn locals(&self) -> Vec<LocalSession> {
+        let map = self.sessions.lock().unwrap();
+        map.iter()
+            .map(|(local, (row, instance_id))| LocalSession {
+                local: *local,
+                row: *row,
+                instance_id: instance_id.clone(),
+            })
+            .collect()
+    }
+
+    /// The instance's current local session: the table's current row when its replica is `me` and the session is still attached here.
+    /// An error is the caller's to handle (a watcher keeps what it knew).
+    pub async fn try_current_local(
+        &self,
+        registry: &ConnectionRegistry,
+        instance_id: &str,
+    ) -> anyhow::Result<Option<SessionId>> {
+        let Some(row) = channel_session::current(&self.pool, instance_id).await? else {
+            return Ok(None);
+        };
+        if row.instance != self.me {
+            return Ok(None);
+        }
+        let local = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, (uuid, _))| *uuid == row.session_id)
+            .map(|(local, _)| *local);
+        Ok(local.filter(|l| registry.session_ids(instance_id).contains(l)))
+    }
+
+    /// [`try_current_local`](Self::try_current_local) with an error logged and read as "none".
+    pub async fn current_local(
+        &self,
+        registry: &ConnectionRegistry,
+        instance_id: &str,
+    ) -> Option<SessionId> {
+        match self.try_current_local(registry, instance_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id, "reading the current channel session failed");
+                None
+            }
+        }
+    }
+}
+
+/// Attaches the session to the registry and, in active mode, records it in the table (after the attach, before the caller's credential
+/// re-check, so a revoke that finds the row sees it). A failed registration detaches the session, answers the adapter
+/// `unavailable` (it retries) and returns `None`: no unregistered session stays live. Single mode has no presence and attaches plainly.
+pub async fn attach_registered(
+    registry: &Arc<ConnectionRegistry>,
+    tx: &mpsc::Sender<Result<CoordinatorMsg, Status>>,
+    instance_id: &str,
+    features: Features,
+    hash: &str,
+) -> Option<(Arc<CancellationToken>, SessionId)> {
+    let (token, local) = registry.attach_session(
+        instance_id.to_string(),
+        features,
+        tx.clone(),
+        hash.to_string(),
+    );
+    let Some(presence) = registry.presence() else {
+        return Some((token, local));
+    };
+    if let Err(e) = presence.register(instance_id, local, &features, hash).await {
+        tracing::error!(error = ?e, instance_id, "recording the channel session failed; refusing it");
+        registry.disconnect(instance_id, &token);
+        let _ = tx
+            .send(Err(Status::unavailable("session registration failed")))
+            .await;
+        return None;
+    }
+    Some((token, local))
+}

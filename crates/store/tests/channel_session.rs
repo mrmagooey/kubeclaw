@@ -242,3 +242,25 @@ async fn prune_old_keeps_a_replica_row_that_still_has_sessions() {
         .unwrap();
     assert_eq!(left, vec![with]);
 }
+
+#[tokio::test]
+async fn unregister_notifies_kc_session_with_the_removed_seq_and_instance_only_when_a_row_went() {
+    let (pool, _g) = world().await;
+    let r = replica(&pool).await;
+    let (s, seq) = attach(&pool, "c1", r).await;
+    let mut l = PgListener::connect_with(&pool).await.unwrap();
+    l.listen("kc_session").await.unwrap();
+    assert!(unregister(&pool, s).await.unwrap());
+    let n = tokio::time::timeout(Duration::from_secs(10), l.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n.payload(), format!("{seq}:c1"));
+    assert!(!unregister(&pool, s).await.unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), l.recv())
+            .await
+            .is_err(),
+        "a second unregister of a missing row notifies nothing"
+    );
+}

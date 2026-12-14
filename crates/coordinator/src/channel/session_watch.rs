@@ -1,0 +1,140 @@
+//! Keeps this replica's view of its channel sessions in step with the table (HA R9). Per local session it checks that the session's own
+//! row still exists (a replica that was frozen and pruned closes its own sessions: `presence_row_gone`), and per instance it recomputes
+//! whether a local session is the current one, announcing every change on [`SessionWatch::subscribe_current`]. It NEVER closes a
+//! session because a newer one exists (controller ruling): an older session stays attached and the table's highest alive `attach_seq`
+//! decides where routing goes.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_store::channel_session;
+use sqlx::PgPool;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use super::presence::SessionPresence;
+use super::registry::{ConnectionRegistry, SessionId};
+use crate::signal_bus::{SessionTopic, SignalBus};
+use crate::supervise::PassResult;
+
+/// Why a session is closed when its own row is gone.
+pub const ROW_GONE: &str = "presence_row_gone";
+
+pub struct SessionWatch {
+    pool: PgPool,
+    registry: Arc<ConnectionRegistry>,
+    presence: Arc<SessionPresence>,
+    bus: Arc<SignalBus>,
+    poll: Duration,
+    shutdown: Shutdown,
+    /// The local current session each instance had at the last pass.
+    last: Mutex<HashMap<String, Option<SessionId>>>,
+    changed: broadcast::Sender<String>,
+}
+
+impl SessionWatch {
+    pub fn new(
+        pool: PgPool,
+        _me: Uuid,
+        registry: Arc<ConnectionRegistry>,
+        presence: Arc<SessionPresence>,
+        bus: Arc<SignalBus>,
+        poll: Duration,
+        shutdown: Shutdown,
+    ) -> Arc<Self> {
+        Arc::new(SessionWatch {
+            pool,
+            registry,
+            presence,
+            bus,
+            poll,
+            shutdown,
+            last: Mutex::new(HashMap::new()),
+            changed: broadcast::channel(256).0,
+        })
+    }
+
+    /// The outbox drain hook (Task 4 subscribes): one message, the instance id, whenever whether-or-which local session is the
+    /// instance's current one changed. A lagging receiver must treat `Lagged` as "recheck everything".
+    pub fn subscribe_current(&self) -> broadcast::Receiver<String> {
+        self.changed.subscribe()
+    }
+
+    /// One pass; returns how many local sessions were closed because their own row is gone.
+    pub async fn pass(&self) -> usize {
+        let mut closed = 0;
+        for s in self.presence.locals() {
+            match channel_session::exists(&self.pool, s.row).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self
+                        .registry
+                        .close_session(&s.instance_id, s.local, ROW_GONE)
+                    {
+                        closed += 1;
+                    }
+                    self.presence.forget(s.local);
+                }
+                Err(e) => tracing::warn!(error = ?e, "reading a channel session row failed"),
+            }
+        }
+        self.recompute().await;
+        closed
+    }
+
+    async fn recompute(&self) {
+        let mut instances: HashSet<String> = self
+            .presence
+            .locals()
+            .into_iter()
+            .map(|s| s.instance_id)
+            .collect();
+        instances.extend(self.last.lock().unwrap().keys().cloned());
+        for instance_id in instances {
+            match self
+                .presence
+                .try_current_local(&self.registry, &instance_id)
+                .await
+            {
+                Ok(now) => self.note(&instance_id, now),
+                Err(e) => {
+                    tracing::warn!(error = ?e, instance_id, "recomputing the current session failed")
+                }
+            }
+        }
+    }
+
+    fn note(&self, instance_id: &str, now: Option<SessionId>) {
+        let mut last = self.last.lock().unwrap();
+        let before = last.insert(instance_id.to_string(), now);
+        if now.is_none() && self.registry.session_ids(instance_id).is_empty() {
+            last.remove(instance_id);
+        }
+        if before != Some(now) {
+            // No receiver is not an error.
+            let _ = self.changed.send(instance_id.to_string());
+        }
+    }
+
+    /// Starts the supervised `channel_session_watch` loop: a pass on every `kc_session` signal, resync and poll, until shutdown.
+    pub fn spawn(self: &Arc<Self>) {
+        let this = self.clone();
+        let mut sub = self.bus.subscribe::<SessionTopic>();
+        crate::supervise::spawn_loop("channel_session_watch", move |handle| async move {
+            let mut stop = Box::pin(this.shutdown.clone().wait());
+            loop {
+                this.pass().await;
+                handle.pass(PassResult::Ok);
+                tokio::select! {
+                    _ = &mut stop => {
+                        handle.finish();
+                        return;
+                    }
+                    _ = sub.wait(this.poll) => {}
+                }
+            }
+        });
+    }
+}

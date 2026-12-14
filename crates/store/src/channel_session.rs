@@ -58,13 +58,22 @@ pub async fn register(pool: &PgPool, s: &NewSession<'_>) -> anyhow::Result<i64> 
     Ok(seq)
 }
 
-/// Removes the session row; `true` iff it existed.
+/// Removes the session row and notifies `kc_session` (`"<attach_seq>:<channel_instance_id>"`, as `register` does) so peers recompute
+/// the current session at once; `true` iff it existed.
 pub async fn unregister(pool: &PgPool, session_id: Uuid) -> anyhow::Result<bool> {
-    let res = sqlx::query("DELETE FROM channel_session WHERE session_id = $1")
-        .bind(session_id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected() == 1)
+    let mut tx = pool.begin().await?;
+    let gone: Option<(i64, String)> = sqlx::query_as(
+        "DELETE FROM channel_session WHERE session_id = $1 RETURNING attach_seq, channel_instance_id",
+    )
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let existed = gone.is_some();
+    if let Some((seq, instance_id)) = gone {
+        notify(&mut tx, Channel::Session, &format!("{seq}:{instance_id}")).await?;
+    }
+    tx.commit().await?;
+    Ok(existed)
 }
 
 /// Whether the session's row still exists (a replica whose row is gone closes its own stream).
