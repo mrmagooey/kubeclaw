@@ -39,6 +39,8 @@ pub const DRAIN_BATCH: i64 = 64;
 
 /// Due rows one resend pass reads.
 const RESEND_BATCH: i64 = 1000;
+/// How long a due schedule of an instance with no session anywhere waits before any replica fires it (HA-D17).
+pub const NO_SESSION_FIRE_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a frame is stored and delivered in order, or sent live to one session and dropped otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +352,30 @@ impl ActiveOutbound {
     fn end_was_sent(&self, turn_id: &str) {
         self.streams.end_sent(turn_id);
         self.registry.fire_redelivered(turn_id);
+    }
+
+    /// Whether the instance's current session is on this replica (HA-D17); an error reads as no.
+    pub async fn session_here(&self, instance: &str) -> bool {
+        self.presence
+            .current_local(&self.registry, instance)
+            .await
+            .is_some()
+    }
+
+    /// The schedule firing rule (HA-D17), decided on the database clock in one statement; an error reads as "may not fire".
+    pub async fn may_fire_schedule(&self, instance: &str, due_since: DateTime<Utc>) -> bool {
+        let secs = NO_SESSION_FIRE_DELAY.as_secs() as i64;
+        match kubeclaw_store::channel_session::may_fire(
+            &self.pool, instance, self.me, due_since, secs,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, "reading the firing rule failed");
+                false
+            }
+        }
     }
 
     /// The declared features of the instance's current session wherever it is: this replica's own session (authoritative) when the table's

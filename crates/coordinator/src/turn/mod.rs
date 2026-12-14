@@ -181,6 +181,27 @@ pub trait OutboundSink: Send + Sync {
         let _ = instance_id;
         true
     }
+    /// Whether the CURRENT session of `instance_id` is on this replica (HA-D17). Unsolicited work that would spend an LLM call (task
+    /// follow-ups, the notice loops) asks this instead of [`Self::has_session`]. The default is `has_session`; an active sink reads the table.
+    async fn session_here(&self, instance_id: &str) -> bool {
+        self.has_session(instance_id)
+    }
+    /// The `instances` whose current session is here, in order (the notice loops' per-instance selection).
+    async fn filter_session_here(&self, instances: Vec<String>) -> Vec<String> {
+        let mut here = Vec::with_capacity(instances.len());
+        for i in instances {
+            if self.session_here(&i).await {
+                here.push(i);
+            }
+        }
+        here
+    }
+    /// Whether this replica may fire a schedule of `instance_id` that has been due since `due_since` (HA-D17): the current session is
+    /// here, or none exists and the due time is at least `NO_SESSION_FIRE_DELAY` old on the database clock. The default is `true`.
+    async fn may_fire_schedule(&self, instance_id: &str, due_since: chrono::DateTime<chrono::Utc>) -> bool {
+        let _ = (instance_id, due_since);
+        true
+    }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
     /// A typing indicator for `turn_id` (S4, D27/D28): `true` = running, `false` = ended. Live-only and gated by the adapter's

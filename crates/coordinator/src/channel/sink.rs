@@ -400,6 +400,20 @@ impl OutboundSink for RegistryOutboundSink {
         self.registry.has_session(instance_id)
     }
 
+    async fn session_here(&self, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active.session_here(instance_id).await,
+            None => self.registry.has_session(instance_id),
+        }
+    }
+
+    async fn may_fire_schedule(&self, instance_id: &str, due_since: chrono::DateTime<chrono::Utc>) -> bool {
+        match self.active.get() {
+            Some(active) => active.may_fire_schedule(instance_id, due_since).await,
+            None => true,
+        }
+    }
+
     fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
         self.registry
             .features_for(instance_id, self.target_of(turn_id))
