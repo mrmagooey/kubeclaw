@@ -160,6 +160,47 @@ impl Drop for ActiveReplicas {
     }
 }
 
+const POLL_VAR: &str = "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS";
+
+/// Restarts the `n` coordinator pods with the signal poll set to `value` (`Some(ms)`) or unset (`None`).
+fn restart_with_signal_poll(n: u32, value: Option<u64>) -> Result<Vec<String>> {
+    scale(0)?;
+    wait_no_pods()?;
+    let arg = match value {
+        Some(ms) => format!("{POLL_VAR}={ms}"),
+        None => format!("{POLL_VAR}-"),
+    };
+    k(&["set", "env", "deployment/coordinator", &arg])?;
+    scale(n)?;
+    wait_ready(n as usize)
+}
+
+/// Keeps the coordinators' signal poll at a high value (a test proves a notification, not the poll, woke a waiter); dropping it
+/// unsets the variable and restarts the same number of pods. Declare it AFTER the `ActiveReplicas` guard so it drops first.
+pub struct SignalPoll {
+    pub pods: Vec<String>,
+    n: u32,
+}
+
+/// Restarts the `n` coordinator pods (already active) with `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS=<ms>` (hidden test hook, 500..=10000).
+pub fn set_signal_poll(n: u32, ms: u64) -> Result<SignalPoll> {
+    // The guard exists before the change, so a failure at any step still unsets the variable.
+    let mut guard = SignalPoll {
+        pods: Vec::new(),
+        n,
+    };
+    guard.pods = restart_with_signal_poll(n, Some(ms))?;
+    Ok(guard)
+}
+
+impl Drop for SignalPoll {
+    fn drop(&mut self) {
+        if let Err(e) = restart_with_signal_poll(self.n, None) {
+            eprintln!("replicas cleanup: unsetting {POLL_VAR} failed: {e:#}");
+        }
+    }
+}
+
 /// The newest live `coordinator_instance.id` of a pod (by `pod_name`), if any.
 pub fn instance_of_pod(pod: &str) -> Result<Option<String>> {
     check_name(pod)?;

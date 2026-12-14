@@ -365,6 +365,11 @@ async fn approve_code_on_b_decides_a_pending_row_owned_by_a() {
         (*r.adapter_b.end_errors.lock().unwrap() == ["no_pending_approval"]).then_some(())
     })
     .await;
+    assert_eq!(
+        *r.adapter_b.end_error_messages.lock().unwrap(),
+        ["No pending approval matches that code."],
+        "the failure text is the one NO_PENDING_APPROVAL_MESSAGE"
+    );
     assert_eq!(r.row(id).await, ("approved".into(), Some("channel".into())));
     assert_eq!(r.audits().await, 1);
     assert_eq!(

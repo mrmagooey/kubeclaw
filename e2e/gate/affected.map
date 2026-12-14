@@ -343,3 +343,17 @@ crates/coordinator/src/turn/maintenance.rs replica_conversation_slots
 crates/coordinator/src/turn/recovery.rs replica_conversation_slots
 crates/coordinator/src/schedule/claim.rs replica_conversation_slots
 crates/coordinator/src/task/delivery.rs replica_conversation_slots
+crates/store/src/approval_request.rs replica_approvals
+crates/store/src/approval_event.rs replica_approvals
+crates/store/src/approval_notice.rs replica_approvals
+crates/store/src/code_attempt.rs replica_approvals
+crates/coordinator/src/turn/approval.rs replica_approvals
+crates/coordinator/src/turn/approval_row.rs replica_approvals
+crates/coordinator/src/turn/approval_wait.rs replica_approvals
+crates/coordinator/src/turn/mod.rs replica_approvals
+crates/coordinator/src/server/wiring.rs replica_approvals
+crates/coordinator/src/server/loops.rs replica_approvals
+crates/coordinator/src/admin/approval_api.rs replica_approvals
+crates/coordinator/src/admin/approval_routes.rs replica_approvals
+crates/coordinator/src/admin/approval_stream.rs replica_approvals
+crates/coordinator/src/signal_bus.rs replica_approvals

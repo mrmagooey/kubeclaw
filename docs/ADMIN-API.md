@@ -822,7 +822,7 @@ Login session only; scope `approvals_read`; no query parameters (any is `400 unk
 
 ### POST /v1/delegated/approvals/:id/decision
 
-Login session only; scope `approvals_decide`. Body as the owner's route: `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}` (an unknown field is `400 unknown_field`), the digest taken from the object of a delegate with `can_decide` (the decision is bound to the arguments exactly as an owner's: `409 arguments_mismatch`). Foreground and parked approvals both. Checks, in this order: `403 session_required` (before any input check: an API key that also sends an unknown parameter is `403`, not `400`); the strict input (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`, `missing_field`, `invalid_body`); the approval is loaded by id; the caller needs an active grant with `approvals_decide` on the approval's STORED owner, and an unknown id, no grant, a grant without the scope, an expired or revoked grant, a delegate turned integration user and the caller being the owner all answer the one `404 not_found` of a missing id; the caller's own effective grants must cover `invoke` on every resource the owner's call needed, as the gate recorded them on the approval (tool, capability tool or sandbox; agent profile; every credential; every volume class; an approval without the record is never delegate-decidable; see [GET /v1/delegated/approvals](#get-v1delegatedapprovals)) or the answer is `403 tool_grant_required`, for approve and deny alike (the approval is read-only to that delegate); `400 invalid_decision`; an approval that is no longer pending (also a `pending` row whose gate is gone and that is not parked, and a parked request past its deadline: `status` `expired`) is `409 not_pending` with `{"status": ...}`; the argument-delivery audit row of the (delegate, approval) pair is written before deciding (once per pair), and a decision whose row cannot be written is `500` and decides nothing; the first decider wins, the owner and the delegate included. `200` is the recorded object (as the list's, `can_decide` `false`, `resolution` `delegate`, `decided_by`), `202` as on the owner route when the gate has not acknowledged within the ack wait. **Residual windows.** A parked decision re-reads the grant inside its own UPDATE (atomic with the write). A foreground decision re-checks the grant with one query as the last step before the in-memory hand-off to the gate; a revoke landing after that check and before the hand-off (less than one database round trip) is not seen. The delegate's own tool grant is a policy lookup and is not atomic with the write on either path.
+Login session only; scope `approvals_decide`. Body as the owner's route: `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}` (an unknown field is `400 unknown_field`), the digest taken from the object of a delegate with `can_decide` (the decision is bound to the arguments exactly as an owner's: `409 arguments_mismatch`). Foreground and parked approvals both. Checks, in this order: `403 session_required` (before any input check: an API key that also sends an unknown parameter is `403`, not `400`); the strict input (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`, `missing_field`, `invalid_body`); the approval is loaded by id; the caller needs an active grant with `approvals_decide` on the approval's STORED owner, and an unknown id, no grant, a grant without the scope, an expired or revoked grant, a delegate turned integration user and the caller being the owner all answer the one `404 not_found` of a missing id; the caller's own effective grants must cover `invoke` on every resource the owner's call needed, as the gate recorded them on the approval (tool, capability tool or sandbox; agent profile; every credential; every volume class; an approval without the record is never delegate-decidable; see [GET /v1/delegated/approvals](#get-v1delegatedapprovals)) or the answer is `403 tool_grant_required`, for approve and deny alike (the approval is read-only to that delegate); `400 invalid_decision`; an approval that is no longer pending (also a `pending` row whose gate is gone and that is not parked, and a parked request past its deadline: `status` `expired`) is `409 not_pending` with `{"status": ...}`; the argument-delivery audit row of the (delegate, approval) pair is written before deciding (once per pair), and a decision whose row cannot be written is `500` and decides nothing; the first decider wins, the owner and the delegate included. `200` is the recorded object (as the list's, `can_decide` `false`, `resolution` `delegate`, `decided_by`), **Residual windows.** A parked decision re-reads the grant inside its own UPDATE (atomic with the write). A foreground decision re-checks the grant inside its own UPDATE as well. The delegate's own tool grant is a policy lookup and is not atomic with the write on either path.
 
 The decision is recorded as a delegate's: `authz_audit` row on `approval:<tool>` with the OWNER as principal and `via` `delegate:<delegate uuid>`; `approval_request.resolution` `delegate` with the delegate and the grant id stored on the row; the turn or run then proceeds exactly as after an owner decision. The owner's `ApprovalResolved` frame carries `resolution` `delegate`, a parked request's resolved notice says only `... was approved (by an approver).` (no name: it may sit in a shared conversation; the owner reads `decided_by` on the approval object), and the model is told only `The user's designated approver declined this tool call.` for a deny (audit reason `delegate_denied` for a foreground deny); it is never given a name. An operator's `POST /admin/approvals/:id/deny` is unchanged and still the only thing an operator who is not a delegate can do.
 
@@ -1619,8 +1619,7 @@ generically. Each `reasons[].kind` is `requires_approval` (the tool's registry f
 ### GET /v1/approvals
 
 Owner. The caller's approvals, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every
-list does). Filter with `status` (`pending`, `approved`, `denied`, `expired`, `cancelled`; anything else is `400 invalid_status`). `status=pending` reads the live
-approvals the coordinator is holding; any other status reads the stored rows (kept 30 days, pruned hourly). Items never
+list does). Filter with `status` (`pending`, `approved`, `denied`, `expired`, `cancelled`; anything else is `400 invalid_status`). Every status reads the stored rows (kept 30 days, pruned hourly); a pending row past its `expires_at` is not listed as pending. Items never
 include `arguments`.
 
 ### GET /v1/approvals/:id
@@ -1634,17 +1633,13 @@ an id that belongs to someone else are the same `404 not_found`.
 Owner. Body `{"decision": "approve" | "deny", "arguments_sha256": "<64 lowercase hex>"}`. The digest binds the decision
 to the arguments the user saw; fetch it with the object. Answers:
 
-- `200` the recorded approval object, when the outcome is recorded within 5 seconds.
-- `202` the still-pending object, when no outcome is recorded within 5 seconds. The decision is not lost: read the
-  approval again or watch the event stream. This 5 second ack wait is separate from, and shorter than, the 30 second
-  whole-request timeout every admin route has.
+- `200` the recorded approval object. The decision is one atomic update of the approval's stored row, together with its audit row; the answer comes as soon as it is committed, and the waiting turn learns of it afterwards. There is no `202` answer (the schema still declares it for compatibility; the server does not produce it). A database error while deciding is `500` and the approval stays pending.
 - `409 not_pending` with `{"status": ...}`: the approval has expired or resolved, a decision on it is already in progress
   (`status` `pending`), or its turn was cancelled (`status` `cancelled`).
 - `409 arguments_mismatch`: the digest does not match; the approval stays pending.
 - `404 not_found`; `400 invalid_decision` for a decision other than `approve` or `deny`, `400 invalid_body` for an unparseable body.
 
-A stored `pending` row with no live approval whose `expires_at` is more than 30 seconds in the past is reported, and
-closed, as `cancelled` / `record_failed`.
+A `pending` row whose waiting turn is gone reads as stored (`pending`) until the coordinator's recovery closes it; a decision on it is refused as `409 not_pending` once its `expires_at` has passed.
 
 ### GET /v1/approval-events
 
@@ -1773,8 +1768,7 @@ Read on `admin:approvals`. One approval view, or `404 not_found`. `kubeclaw-admi
 
 Admin on `admin:approvals`. Declines a pending approval. The model sees `An operator declined this tool call.` (failure
 code `approval_declined`) and a repeat of the same call in the turn is refused the same way; the audit row has reason
-`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (or `202` if no outcome is recorded
-within 5 seconds), `409 not_pending` with `status`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
+`operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (never `202`), `409 not_pending` with `status`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
 
 ## Agent runs API
 

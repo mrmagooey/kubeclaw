@@ -42,6 +42,8 @@ pub struct Adapter {
     pub ends: Arc<Mutex<Vec<String>>>,
     /// The error code of every `OutboundEnd` that carried one.
     pub end_errors: Arc<Mutex<Vec<String>>>,
+    /// The error message of every `OutboundEnd` that carried one, in the same order as `end_errors`.
+    pub end_error_messages: Arc<Mutex<Vec<String>>>,
 }
 
 pub async fn connect(grpc: &str, instance: &str) -> Adapter {
@@ -80,10 +82,13 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
     let sink = ends.clone();
     let errors = Arc::new(Mutex::new(Vec::new()));
     let err_sink = errors.clone();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let msg_sink = messages.clone();
     tokio::spawn(async move {
         while let Ok(Some(m)) = stream.message().await {
             if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
                 if let Some(err) = e.error {
+                    msg_sink.lock().unwrap().push(err.message);
                     err_sink.lock().unwrap().push(err.code);
                 }
                 sink.lock().unwrap().push(e.turn_id);
@@ -94,6 +99,7 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
         tx,
         ends,
         end_errors: errors,
+        end_error_messages: messages,
     }
 }
 
