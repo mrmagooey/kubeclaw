@@ -155,6 +155,14 @@ impl SessionPresence {
             .collect()
     }
 
+    /// This replica's sessions of `instance_id` in the table.
+    pub fn locals_of(&self, instance_id: &str) -> Vec<LocalSession> {
+        self.locals()
+            .into_iter()
+            .filter(|s| s.instance_id == instance_id)
+            .collect()
+    }
+
     /// The instance's current local session: the table's current row when its replica is `me` and the session is still attached here.
     /// An error is the caller's to handle (a watcher keeps what it knew).
     pub async fn try_current_local(

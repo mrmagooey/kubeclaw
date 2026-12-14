@@ -271,7 +271,7 @@ async fn expire_and_prune(pool: &PgPool, registry: &ConnectionRegistry) {
     match kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await {
         Ok(expired) => {
             crate::outbox_metrics::note_gave_up("channel_outbound", expired.len() as u64);
-            for (instance, turn) in expired {
+            for (instance, turn, _kind) in expired {
                 tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
                 registry.forget_stored_sends(&instance, &turn);
             }

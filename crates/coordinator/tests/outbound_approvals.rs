@@ -609,17 +609,18 @@ async fn the_owner_stores_the_resolved_frame_once_and_it_reaches_b() {
 }
 
 #[tokio::test]
-async fn the_flag_comes_from_the_current_session_not_a_pinned_older_one() {
+async fn the_flag_comes_from_the_session_the_turn_arrived_on_while_it_is_alive_else_the_current_one(
+) {
     let w = world(1, LONG).await;
     let r = &w.replicas[0];
-    let s1 = r.attach("c1", approvals()).await;
+    let mut s1 = r.attach("c1", approvals()).await;
     r.sink.bind_turn("t", "c1");
     r.sink.pin_turn("t", s1.local);
     assert!(r.sink.approvals_enabled_for("t").await, "S1 is current");
     let mut s2 = r.attach("c1", streaming()).await;
     assert!(
-        !r.sink.approvals_enabled_for("t").await,
-        "S2 is current and declares none, whatever the pin says"
+        r.sink.approvals_enabled_for("t").await,
+        "the turn arrived on S1, which declares approvals, whichever session is current"
     );
     assert_eq!(
         r.sink
@@ -627,7 +628,18 @@ async fn the_flag_comes_from_the_current_session_not_a_pinned_older_one() {
             .await,
         RouteOutcome::Delivered
     );
-    assert_eq!(s2.received(), vec!["start:f1", "end:f1"]);
+    assert_eq!(
+        s1.received(),
+        vec!["start:f1", "end:f1"],
+        "on the session it arrived on"
+    );
+    assert!(s2.received().is_empty());
+    // S1 ends (the local mapping is forgotten at once): the turn's frames go to the current session S2, which declares none.
+    r.presence.unregister(s1.local);
+    assert!(
+        !r.sink.approvals_enabled_for("t").await,
+        "S2 is current and declares none"
+    );
 }
 
 #[tokio::test]

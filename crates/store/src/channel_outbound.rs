@@ -5,9 +5,11 @@
 
 use chrono::{DateTime, Utc};
 use crate::Backlog;
+use crate::channel_session::effective_sql;
 use crate::coordinator_instance::ALIVE_SQL;
 use crate::signal::{notify, Channel};
 use sqlx::{PgConnection, PgExecutor, PgPool};
+use uuid::Uuid;
 
 /// Column caps for a recorded failure. The coordinator sanitises first; these are a defensive floor.
 pub const MAX_FAILURE_CODE_CHARS: usize = 64;
@@ -182,15 +184,16 @@ pub async fn expire_instance(db: impl PgExecutor<'_>, instance: &str) -> anyhow:
     Ok(res.rows_affected())
 }
 
-/// Expires pending rows enqueued more than `age` ago; returns `(instance, turn_id)` of each for logging.
+/// Expires pending rows of every kind enqueued more than `age` ago; returns `(instance, turn_id, kind)` of each for logging and counting
+/// (an expired Start or approval frame is not an expired End).
 pub async fn expire_older_than(
     db: impl PgExecutor<'_>,
     age: chrono::Duration,
-) -> anyhow::Result<Vec<(String, String)>> {
+) -> anyhow::Result<Vec<(String, String, String)>> {
     Ok(sqlx::query_as(
         "UPDATE channel_outbound SET state = 'expired', end_frame = NULL, done_at = now() \
          WHERE state = 'pending' AND enqueued_at < now() - ($1::bigint * interval '1 second') \
-         RETURNING channel_instance_id, turn_id",
+         RETURNING channel_instance_id, turn_id, kind",
     )
     .bind(age.num_seconds())
     .fetch_all(db)
@@ -250,23 +253,36 @@ pub async fn due_resends_for(
     .await?)
 }
 
+/// One sent-and-unacked End due for a resend, with the session it is to be resent on.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ResendRow {
+    pub id: i64,
+    pub channel_instance_id: String,
+    pub turn_id: String,
+    pub end_frame: Vec<u8>,
+    /// The row's effective target session ([`crate::channel_session::effective_sql`]).
+    pub target: Uuid,
+}
+
 /// The resend pass of an active replica: `redeliver` End rows that WERE sent (`sent_at IS NOT NULL`), are still pending (unacked) and
-/// are due at `now`, for `instances` only, ordered by instance then `id`. A never-sent row is the drain's, never this pass's, so the
-/// two can not send one row twice; the drain's `mark_sent` pushes `next_resend_at` out, which keeps a just-sent row off this list.
-pub async fn due_sent_resends_for(
+/// are due at `now`, whose effective target session is one of `sessions` (the sessions this replica holds), ordered by instance then
+/// `id`. A never-sent row is the drain's, never this pass's, so the two can not send one row twice; the drain's `mark_sent` pushes
+/// `next_resend_at` out, which keeps a just-sent row off this list.
+pub async fn due_sent_resends_to(
     db: impl PgExecutor<'_>,
-    instances: &[String],
+    sessions: &[Uuid],
     now: DateTime<Utc>,
     limit: i64,
-) -> anyhow::Result<Vec<OutboundRow>> {
+) -> anyhow::Result<Vec<ResendRow>> {
+    let target = effective_sql("cs.session_id", "o.channel_instance_id", "o.origin_session");
     Ok(sqlx::query_as(&format!(
-        "SELECT {ROW_COLS} FROM channel_outbound \
-         WHERE state = 'pending' AND kind = 'end' AND redeliver AND sent_at IS NOT NULL AND next_resend_at <= $1 \
-               AND channel_instance_id = ANY($2) \
-         ORDER BY channel_instance_id, id LIMIT $3"
+        "SELECT r.id, r.channel_instance_id, r.turn_id, r.end_frame, r.target FROM ( \
+             SELECT o.id, o.channel_instance_id, o.turn_id, o.end_frame, {target} AS target FROM channel_outbound o \
+             WHERE o.state = 'pending' AND o.kind = 'end' AND o.redeliver AND o.sent_at IS NOT NULL AND o.next_resend_at <= $1) r \
+         WHERE r.target = ANY($2) ORDER BY r.channel_instance_id, r.id LIMIT $3"
     ))
     .bind(now)
-    .bind(instances)
+    .bind(sessions)
     .bind(limit)
     .fetch_all(db)
     .await?)
@@ -284,6 +300,33 @@ pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
     .fetch_one(pool)
     .await?;
     Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: Some(gave_up) })
+}
+
+/// The pending frames of one non-`end` kind that were never sent (the backlog gauges only see `end` rows).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingKind {
+    pub kind: String,
+    pub waiting: i64,
+    pub oldest_age_secs: Option<f64>,
+}
+
+/// Count and oldest age of the pending, never-sent frames per kind other than `end` (starts, approval requests and resolutions,
+/// redactions): kinds with no waiting row are absent. One statement.
+pub async fn waiting_frames(pool: &PgPool) -> anyhow::Result<Vec<WaitingKind>> {
+    let rows: Vec<(String, i64, Option<f64>)> = sqlx::query_as(
+        "SELECT kind, count(*), EXTRACT(EPOCH FROM now() - min(enqueued_at))::float8 FROM channel_outbound \
+         WHERE state = 'pending' AND sent_at IS NULL AND kind <> 'end' GROUP BY kind ORDER BY kind",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, waiting, oldest_age_secs)| WaitingKind {
+            kind,
+            waiting,
+            oldest_age_secs,
+        })
+        .collect())
 }
 
 /// The most unsent `redeliver = false` rows an instance may have waiting; an insert past it expires the oldest.
@@ -339,9 +382,13 @@ pub struct NewFrame<'a> {
     pub redeliver: bool,
     /// Store nothing unless a session of an alive replica exists (decided in the insert statement).
     pub require_session: bool,
-    /// Store nothing unless the instance's CURRENT alive session (highest `attach_seq`) declared `approvals` (a stored feature, decision
-    /// 12); the answer is `NoSession`. Decided in the same statement as the insert, so no later switch of the current session can slip in.
+    /// Store nothing unless the frame's EFFECTIVE target session (the origin session while alive, else the highest `attach_seq`) declared
+    /// `approvals` (a stored feature, decision 12); the answer is `NoSession`. Decided in the same statement as the insert, so no later
+    /// switch of the target can slip in.
     pub require_approvals: bool,
+    /// The `channel_session.session_id` the frame's turn arrived on (migration 0118), `None` for unsolicited work and for an unpinned turn.
+    /// The frame is delivered on that session while its replica is alive, else on the instance's current session.
+    pub origin_session: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +404,11 @@ pub enum Enqueued {
 /// checks the conversation (and the session when `require_session`) and inserts in ONE statement. A non-`redeliver` insert expires the
 /// oldest unsent non-`redeliver` rows past [`MAX_WAITING_PER_INSTANCE`]. Notifies `kc_outbox` with the instance id (delivered on commit).
 /// The caller owns the transaction.
+///
+/// A Start or End needs no conversation row when a non-`maintenance` `turn` row with the frame's turn id exists: the first message of a
+/// brand-new conversation sends its Start before the conversation row is created. The turn row is read `FOR SHARE` in the same
+/// statement (only when the conversation row is missing), so an erase that deletes the turn serialises with the insert; with neither row
+/// the answer stays `NoConversation`.
 pub async fn enqueue_frame(
     conn: &mut PgConnection,
     f: &NewFrame<'_>,
@@ -365,22 +417,26 @@ pub async fn enqueue_frame(
         .bind(format!("channel_outbound:{}", f.instance))
         .execute(&mut *conn)
         .await?;
-    let (exists, session_ok, id): (bool, bool, Option<i64>) = sqlx::query_as(&format!(
+    let approvals = effective_sql(
+        "cs.features->>'approvals' = 'true'",
+        "$1",
+        "$10::uuid",
+    );
+    let (exists, turn_ok, session_ok, id): (bool, bool, bool, Option<i64>) = sqlx::query_as(&format!(
         "WITH c AS (SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $3 FOR SHARE), \
+              t AS (SELECT 1 FROM turn WHERE id = $11::uuid AND kind <> 'maintenance' AND $5 IN ('start', 'end') \
+                    AND NOT EXISTS (SELECT 1 FROM c) FOR SHARE), \
               s AS (SELECT (NOT $6 OR EXISTS (SELECT 1 FROM channel_session cs JOIN coordinator_instance ci ON ci.id = cs.instance \
                                               WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL})) \
-                          AND (NOT $9 OR COALESCE((SELECT cs.features->>'approvals' = 'true' FROM channel_session cs \
-                                                   JOIN coordinator_instance ci ON ci.id = cs.instance \
-                                                   WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL} \
-                                                   ORDER BY cs.attach_seq DESC LIMIT 1), false)) AS ok), \
-              ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame, kind, seq, redeliver) \
+                          AND (NOT $9 OR COALESCE({approvals}, false)) AS ok), \
+              ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame, kind, seq, redeliver, origin_session) \
                       SELECT $1, $2, $3, $4, $5, \
                              CASE WHEN $7 THEN COALESCE((SELECT max(o.seq) FROM channel_outbound o \
                                   WHERE o.channel_instance_id = $1 AND o.turn_id = $2 AND o.kind = $5), 0) + 1 ELSE 0 END, \
-                             $8 \
-                      FROM s WHERE s.ok AND ($5 = 'redact' OR EXISTS (SELECT 1 FROM c)) \
+                             $8, $10::uuid \
+                      FROM s WHERE s.ok AND ($5 = 'redact' OR EXISTS (SELECT 1 FROM c) OR EXISTS (SELECT 1 FROM t)) \
                       ON CONFLICT (channel_instance_id, turn_id, kind, seq) DO NOTHING RETURNING id) \
-         SELECT EXISTS (SELECT 1 FROM c), (SELECT ok FROM s), (SELECT id FROM ins)"
+         SELECT EXISTS (SELECT 1 FROM c), EXISTS (SELECT 1 FROM t), (SELECT ok FROM s), (SELECT id FROM ins)"
     ))
     .bind(f.instance)
     .bind(f.turn_id)
@@ -391,10 +447,12 @@ pub async fn enqueue_frame(
     .bind(f.kind.numbered())
     .bind(f.redeliver)
     .bind(f.require_approvals)
+    .bind(f.origin_session)
+    .bind(Uuid::parse_str(f.turn_id).ok())
     .fetch_one(&mut *conn)
     .await?;
     // A redact needs no conversation row (the `/secret` of a conversation's first message is redacted before the row exists).
-    if !exists && f.kind != FrameKind::Redact {
+    if !exists && !turn_ok && f.kind != FrameKind::Redact {
         return Ok(Enqueued::NoConversation);
     }
     if !session_ok {
@@ -434,20 +492,50 @@ pub struct FrameRow {
     pub frame: Vec<u8>,
     pub redeliver: bool,
     pub attempts: i32,
+    /// The row's effective target session (migration 0118): its origin session while that row exists and its replica is alive, else the
+    /// instance's current session; `None` when no alive session exists.
+    pub target: Option<Uuid>,
 }
 
-/// The instance's pending rows that were never sent, in `id` order. Includes the never-sent `redeliver` End rows (they are sent by the
-/// drain, which records the send with [`mark_sent`] and keeps them pending until the adapter acks), not only the non-`redeliver` ones.
+/// The instance's pending rows that were never sent, in `id` order, each with its effective target session. Includes the never-sent
+/// `redeliver` End rows (they are sent by the drain, which records the send with [`mark_sent`] and keeps them pending until the adapter
+/// acks), not only the non-`redeliver` ones. Rows of every target are returned; the drain uses [`unsent_for_sessions`].
 pub async fn unsent_for_instance(
     db: impl PgExecutor<'_>,
     instance: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<FrameRow>> {
-    let rows: Vec<RawFrameRow> = sqlx::query_as(
-        "SELECT id, turn_id, conversation_ref, kind, end_frame AS frame, redeliver, attempts FROM channel_outbound \
-         WHERE channel_instance_id = $1 AND state = 'pending' AND sent_at IS NULL ORDER BY id LIMIT $2",
-    )
+    unsent(db, instance, None, limit).await
+}
+
+/// [`unsent_for_instance`] restricted to the rows whose effective target session is one of `sessions` (the drain of a replica passes the
+/// sessions it holds and has not stopped at). The restriction and the limit apply in the statement, so rows for other targets never
+/// fill the batch.
+pub async fn unsent_for_sessions(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    sessions: &[Uuid],
+    limit: i64,
+) -> anyhow::Result<Vec<FrameRow>> {
+    unsent(db, instance, Some(sessions), limit).await
+}
+
+async fn unsent(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    sessions: Option<&[Uuid]>,
+    limit: i64,
+) -> anyhow::Result<Vec<FrameRow>> {
+    let target = effective_sql("cs.session_id", "o.channel_instance_id", "o.origin_session");
+    let rows: Vec<RawFrameRow> = sqlx::query_as(&format!(
+        "SELECT r.id, r.turn_id, r.conversation_ref, r.kind, r.frame, r.redeliver, r.attempts, r.target FROM ( \
+             SELECT o.id, o.turn_id, o.conversation_ref, o.kind, o.end_frame AS frame, o.redeliver, o.attempts, {target} AS target \
+             FROM channel_outbound o \
+             WHERE o.channel_instance_id = $1 AND o.state = 'pending' AND o.sent_at IS NULL) r \
+         WHERE $2::uuid[] IS NULL OR r.target = ANY($2) ORDER BY r.id LIMIT $3"
+    ))
     .bind(instance)
+    .bind(sessions)
     .bind(limit)
     .fetch_all(db)
     .await?;
@@ -464,6 +552,7 @@ pub async fn unsent_for_instance(
                 frame: r.frame,
                 redeliver: r.redeliver,
                 attempts: r.attempts,
+                target: r.target,
             })
         })
         .collect()
@@ -478,6 +567,7 @@ struct RawFrameRow {
     frame: Vec<u8>,
     redeliver: bool,
     attempts: i32,
+    target: Option<Uuid>,
 }
 
 /// Claims an unsent pending row before its send: state `sent`, frame nulled, `claimed_by = me`. Returns the frame to exactly one

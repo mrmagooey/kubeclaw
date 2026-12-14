@@ -1,9 +1,11 @@
 //! The outbox as the delivery path of active mode (HA R9, docs/specs/2026-12-11-v2-coordinator-ha.md HA-D16). Every must-deliver frame
-//! (Start, End, ApprovalRequest, ApprovalResolved, Redact) is a `channel_outbound` row; the replica that holds the instance's CURRENT
-//! session sends the rows in `id` order and stops at the first it cannot send. Best-effort frames (chunk, thinking, presence, tool
-//! activity) never become rows: they go live to the owner's own session, and only after that session took the turn's Start.
+//! (Start, End, ApprovalRequest, ApprovalResolved, Redact) is a `channel_outbound` row with an effective TARGET session: the session the
+//! turn arrived on (`origin_session`) while its replica is alive, else the instance's CURRENT session (the alive one with the highest
+//! `attach_seq`). The replica that holds a row's target sends it, on that session, in `id` order per target, and stops at the first row of
+//! a target it cannot send (a row for another target never blocks it). Best-effort frames (chunk, thinking, presence, tool activity)
+//! never become rows: they go live to the owner's own session, and only after that session took the turn's Start.
 //!
-//! Delivery guarantees (plan decisions 2 and 3): a row is sent while a slot of the session's channel is held (`reserve_current`), so a
+//! Delivery guarantees (plan decisions 2 and 3): a row is sent while a slot of the target session's channel is held (`reserve_session`), so a
 //! full channel leaves it untouched. A `redeliver` End (an `acks` instance) on a session that declared `acks` is sent, then recorded
 //! with `mark_sent`, and stays pending until the adapter acks it (at-least-once). Every other row is claimed (`claim`, a CAS) after the
 //! slot is held and before the send (at-most-once: a crash after the claim loses the frame). Single mode never builds an
@@ -22,14 +24,14 @@ use kubeclaw_proto::channel::{
     CoordinatorMsg, Features, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
 };
 use kubeclaw_proto::prost::Message;
-use kubeclaw_store::channel_outbound::{self, Enqueued, FrameKind, FrameRow, NewFrame};
+use kubeclaw_store::channel_outbound::{self, Enqueued, FrameKind, FrameRow, NewFrame, ResendRow};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::signal_bus::{OutboxTopic, SignalBus, Wake};
 use crate::supervise::PassResult;
 
-use super::presence::SessionPresence;
+use super::presence::{LocalSession, SessionPresence};
 use super::registry::{ConnectionRegistry, RouteOutcome, SessionId};
 use super::session_watch::SessionWatch;
 use super::sink::{apply_features, EndParts, RegistryOutboundSink, StoreEndError};
@@ -74,8 +76,10 @@ pub struct Outgoing<'a> {
     pub frame: &'a [u8],
     /// Store nothing unless a session of an alive replica exists (the text prompt and `approval_request`, plan decision 6).
     pub require_session: bool,
-    /// Store nothing unless the instance's current session declared `approvals` (the structured approval request).
+    /// Store nothing unless the frame's effective target session declared `approvals` (the structured approval request).
     pub require_approvals: bool,
+    /// The `channel_session` row of the session the frame's turn arrived on ([`ActiveOutbound::origin_of`]); `None` for unsolicited work.
+    pub origin: Option<Uuid>,
 }
 
 /// What one drain did.
@@ -282,8 +286,9 @@ impl ActiveOutbound {
         })
     }
 
-    /// Stores one frame in its own transaction (`redeliver` is set for an `End` of an instance whose adapter declared `acks`). The row is
-    /// durable when this returns `Stored`; a `kc_outbox` notify went out with the commit. Nothing is sent here: call [`Self::drain`].
+    /// Stores one unsolicited frame (no origin session: it goes to the instance's current session) in its own transaction (`redeliver` is
+    /// set for an `End` of an instance whose adapter declared `acks`). The row is durable when this returns `Stored`; a `kc_outbox` notify
+    /// went out with the commit. Nothing is sent here: call [`Self::drain`].
     pub async fn enqueue(
         &self,
         instance: &str,
@@ -301,6 +306,7 @@ impl ActiveOutbound {
             frame: &frame,
             require_session,
             require_approvals: false,
+            origin: None,
         };
         self.enqueue_in_own_tx(&out).await
     }
@@ -341,9 +347,16 @@ impl ActiveOutbound {
                 redeliver,
                 require_session: out.require_session,
                 require_approvals: out.require_approvals,
+                origin_session: out.origin,
             },
         )
         .await
+    }
+
+    /// The table row of the local session a turn is pinned to (the session its inbound arrived on): the frame's `origin_session`. `None`
+    /// for an unpinned turn or a session this replica has no row for.
+    pub fn origin_of(&self, pin: Option<SessionId>) -> Option<Uuid> {
+        pin.and_then(|s| self.presence.uuid_of(s))
     }
 
     /// An End row was sent here: the sink waiting on it learns that, and the schedule that produced the turn clears its `pending_delivery`
@@ -378,13 +391,21 @@ impl ActiveOutbound {
         }
     }
 
-    /// The declared features of the instance's current session wherever it is: this replica's own session (authoritative) when the table's
-    /// current row is local, else the row's stored features (plan decision 12). `None` with no current session or on an error.
+    /// The declared features of the instance's current session wherever it is ([`Self::target_features`] with no origin).
     pub async fn current_features(&self, instance: &str) -> Option<Features> {
-        let row = match kubeclaw_store::channel_session::current(&self.pool, instance).await {
+        self.target_features(instance, None).await
+    }
+
+    /// The declared features of the effective target session of a frame whose origin session row is `origin`: the origin session while its
+    /// replica is alive, else the instance's current session. This replica's own session is authoritative when the target is local, else
+    /// the row's stored features (plan decision 12). `None` with no alive session or on an error.
+    pub async fn target_features(&self, instance: &str, origin: Option<Uuid>) -> Option<Features> {
+        let row = match kubeclaw_store::channel_session::effective(&self.pool, instance, origin)
+            .await
+        {
             Ok(row) => row?,
             Err(e) => {
-                tracing::warn!(error = ?e, instance_id = instance, "reading the current channel session failed");
+                tracing::warn!(error = ?e, instance_id = instance, "reading the target channel session failed");
                 return None;
             }
         };
@@ -414,34 +435,13 @@ impl ActiveOutbound {
             .clone()
     }
 
-    /// Every instance whose current session is held by this replica, with that session.
-    pub async fn current_here(&self) -> Vec<(String, SessionId)> {
-        let instances: BTreeSet<String> = self
-            .presence
-            .locals()
-            .into_iter()
-            .map(|s| s.instance_id)
-            .collect();
-        let mut here = Vec::new();
-        for instance in instances {
-            if let Some(session) = self.presence.current_local(&self.registry, &instance).await {
-                here.push((instance, session));
-            }
-        }
-        here
-    }
-
-    /// Sends the instance's unsent rows, in `id` order, when the instance's current session is local; returns at once otherwise. Stops at the
-    /// first row it cannot send (a full or gone channel), never skipping ahead: a newer Start is not sent while an older row waits. An error
-    /// is logged and ends the drain (the next signal or poll retries).
+    /// Sends the instance's unsent rows whose effective target session is one of this replica's sessions, each on its target, in `id`
+    /// order per target; returns at once when this replica holds no session of the instance. Stops at the first row of a target it cannot
+    /// send (a full or gone channel), never skipping ahead on that target: a newer Start is not sent while an older row of its target
+    /// waits. A row for another target never blocks this one. An error is logged and ends the drain (the next signal or poll retries).
     pub async fn drain(&self, instance: &str) -> DrainReport {
         // Cheap: no local session of the instance, nothing to send (and no query).
-        if !self
-            .presence
-            .locals()
-            .iter()
-            .any(|s| s.instance_id == instance)
-        {
+        if self.presence.locals_of(instance).is_empty() {
             return DrainReport::default();
         }
         let lock = self.drain_lock(instance);
@@ -452,10 +452,8 @@ impl ActiveOutbound {
     /// The body of [`Self::drain`]; the caller holds the instance's drain lock.
     async fn drain_locked(&self, instance: &str) -> DrainReport {
         let mut report = DrainReport::default();
-        let Some(local) = self.presence.current_local(&self.registry, instance).await else {
-            return report;
-        };
-        if let Err(e) = self.drain_rows(instance, local, &mut report).await {
+        let locals = self.presence.locals_of(instance);
+        if let Err(e) = self.drain_rows(instance, locals, &mut report).await {
             tracing::warn!(error = ?e, instance_id = instance, "draining the channel outbox failed");
         }
         report
@@ -477,35 +475,56 @@ impl ActiveOutbound {
         self.drain_locked(instance).await
     }
 
-    /// [`Self::drain`] of every instance whose current session is here; returns the number of rows sent.
+    /// [`Self::drain`] of every instance this replica holds a session of; returns the number of rows sent.
     pub async fn drain_here(&self) -> usize {
+        let instances: BTreeSet<String> = self
+            .presence
+            .locals()
+            .into_iter()
+            .map(|s| s.instance_id)
+            .collect();
         let mut sent = 0;
-        for (instance, _) in self.current_here().await {
+        for instance in instances {
             sent += self.drain(&instance).await.sent;
         }
         sent
     }
 
+    /// Reads the unsent rows of `locals` (this replica's sessions of the instance) and sends them. A target that could not take a row is
+    /// left out of the next read, so rows behind it wait while the other targets go on.
     async fn drain_rows(
         &self,
         instance: &str,
-        local: SessionId,
+        mut open: Vec<LocalSession>,
         report: &mut DrainReport,
     ) -> anyhow::Result<()> {
-        loop {
+        while !open.is_empty() {
+            let targets: Vec<Uuid> = open.iter().map(|l| l.row).collect();
             let rows =
-                channel_outbound::unsent_for_instance(&self.pool, instance, DRAIN_BATCH).await?;
-            let batch = rows.len();
-            for (i, row) in rows.into_iter().enumerate() {
+                channel_outbound::unsent_for_sessions(&self.pool, instance, &targets, DRAIN_BATCH)
+                    .await?;
+            let batch = rows.len() as i64;
+            let mut stopped: HashSet<Uuid> = HashSet::new();
+            for row in rows {
+                let Some(target) = row.target else { continue };
+                if stopped.contains(&target) {
+                    report.waiting += 1;
+                    continue;
+                }
+                let Some(local) = open.iter().find(|l| l.row == target).map(|l| l.local) else {
+                    continue;
+                };
                 if let Step::Stop = self.send_row(instance, local, row, report).await? {
-                    report.waiting = batch - i;
-                    return Ok(());
+                    report.waiting += 1;
+                    stopped.insert(target);
                 }
             }
-            if (batch as i64) < DRAIN_BATCH {
+            open.retain(|l| !stopped.contains(&l.row));
+            if batch < DRAIN_BATCH {
                 return Ok(());
             }
         }
+        Ok(())
     }
 
     /// One row: the slot first, then claim (or, for an `acks` End, send and mark), so a full channel leaves the row untouched.
@@ -516,13 +535,10 @@ impl ActiveOutbound {
         row: FrameRow,
         report: &mut DrainReport,
     ) -> anyhow::Result<Step> {
-        let Some(slot) = self.registry.reserve_current(instance) else {
+        // The row's own target session, not the registry's routing pointer (the most recent local attach), which can differ from the table.
+        let Some(slot) = self.registry.reserve_session(instance, local) else {
             return Ok(Step::Stop);
         };
-        // The registry's routing target and the table's current session must be the same one (an attach that has not registered yet is not).
-        if slot.session != local {
-            return Ok(Step::Stop);
-        }
         let msg = match build_msg(&row, &slot.features) {
             Built::Send(msg) => msg,
             Built::Drop(why) => {
@@ -557,44 +573,49 @@ impl ActiveOutbound {
         Ok(Step::Next)
     }
 
-    /// Resends the `acks` Ends that were sent and not acked and are due at `now`, for the instances whose current session is here and
-    /// declared `acks` (the unsent rows are the drain's: the two never send one row). Returns how many were resent.
+    /// Resends the `acks` Ends that were sent and not acked and are due at `now`, on their effective target session when this replica holds
+    /// it and it declared `acks` (the unsent rows are the drain's: the two never send one row). Returns how many were resent.
     pub async fn resend_due(&self, now: DateTime<Utc>) -> anyhow::Result<usize> {
-        let here: HashMap<String, SessionId> = self.current_here().await.into_iter().collect();
-        if here.is_empty() {
+        let locals = self.presence.locals();
+        if locals.is_empty() {
             return Ok(0);
         }
-        let names: Vec<String> = here.keys().cloned().collect();
+        let targets: Vec<Uuid> = locals.iter().map(|l| l.row).collect();
         let rows =
-            channel_outbound::due_sent_resends_for(&self.pool, &names, now, RESEND_BATCH).await?;
+            channel_outbound::due_sent_resends_to(&self.pool, &targets, now, RESEND_BATCH).await?;
         let (mut resent, mut skip) = (0, HashSet::new());
         for row in rows {
-            let instance = row.channel_instance_id.as_str();
-            if skip.contains(instance) {
+            let Some(local) = locals.iter().find(|l| l.row == row.target) else {
+                continue;
+            };
+            if skip.contains(&row.target) {
                 continue;
             }
-            match self.resend_one(instance, here[instance], &row).await? {
+            match self
+                .resend_one(&local.instance_id, local.local, &row)
+                .await?
+            {
                 Some(true) => resent += 1,
                 Some(false) => {}
                 None => {
-                    skip.insert(instance.to_string());
+                    skip.insert(row.target);
                 }
             }
         }
         Ok(resent)
     }
 
-    /// `Some(true)` sent, `Some(false)` the row was dealt with without a send, `None` the instance cannot take a resend now.
+    /// `Some(true)` sent, `Some(false)` the row was dealt with without a send, `None` the target cannot take a resend now.
     async fn resend_one(
         &self,
         instance: &str,
         local: SessionId,
-        row: &channel_outbound::OutboundRow,
+        row: &ResendRow,
     ) -> anyhow::Result<Option<bool>> {
-        let Some(slot) = self.registry.reserve_current(instance) else {
+        let Some(slot) = self.registry.reserve_session(instance, local) else {
             return Ok(None);
         };
-        if slot.session != local || !slot.features.acks {
+        if !slot.features.acks {
             return Ok(None);
         }
         let Ok(end) = OutboundEnd::decode(row.end_frame.as_slice()) else {
@@ -616,10 +637,10 @@ impl ActiveOutbound {
 }
 
 impl ActiveOutbound {
-    /// Starts the supervised `channel_outbox_drain` loop. It drains every instance whose current session is here at the start (the watch's
-    /// change feed has no replay), then on every wake: a `kc_outbox` signal drains that instance when its current session is local; a poll
-    /// or resync drains them all; a change of the local current session (an attach, a promotion, a peer going silent) drains that instance,
-    /// and a lagged feed drains them all.
+    /// Starts the supervised `channel_outbox_drain` loop. It drains every instance this replica holds a session of at the start (the
+    /// watch's change feed has no replay), then on every wake: a `kc_outbox` signal drains that instance when a session of it is local; a
+    /// poll or resync drains them all; a change of the instance's local current session or of its set of alive sessions (an attach, a
+    /// promotion, a session ending, a peer going silent) drains that instance, and a lagged feed drains them all.
     pub fn spawn_drain(
         self: &Arc<Self>,
         watch: Arc<SessionWatch>,
@@ -697,17 +718,17 @@ impl RegistryOutboundSink {
         let frame = start.encode_to_vec();
         // Registered BEFORE the row exists, so whichever drain of this replica sends it (this call's, the loop's) finds the turn.
         active.streams.begin(turn_id);
-        match active
-            .enqueue(
-                &instance,
-                turn_id,
-                conversation_ref,
-                FrameKind::Start,
-                frame,
-                false,
-            )
-            .await
-        {
+        let out = Outgoing {
+            instance: &instance,
+            turn_id,
+            conversation_ref,
+            kind: FrameKind::Start,
+            frame: &frame,
+            require_session: false,
+            require_approvals: false,
+            origin: active.origin_of(target),
+        };
+        match active.enqueue_in_own_tx(&out).await {
             Ok(Enqueued::Stored { .. }) => {
                 active.drain(&instance).await;
             }
@@ -756,6 +777,7 @@ impl RegistryOutboundSink {
             frame: &frame,
             require_session: false,
             require_approvals: false,
+            origin: active.origin_of(parts.target),
         };
         active.streams.watch_end(turn_id);
         let stored = match staged {
@@ -825,8 +847,21 @@ impl RegistryOutboundSink {
 }
 
 impl RegistryOutboundSink {
-    /// Active `approvals_enabled_for` (plan decision 8, controller ruling over the pin): the declared `approvals` of the instance's CURRENT
-    /// session wherever it is, the session the drain sends to. An unbound turn or no current session fails closed.
+    /// The declared features of the session `turn_id`'s frames are sent to, wherever it is (the effective target: the session the turn arrived
+    /// on while its replica is alive, else the instance's current session).
+    pub(super) async fn turn_features_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        turn_id: &str,
+        instance: &str,
+    ) -> Option<Features> {
+        let origin = active.origin_of(self.target_of(turn_id));
+        active.target_features(instance, origin).await
+    }
+
+    /// Active `approvals_enabled_for`: the declared `approvals` of the effective target session of the turn's frames, wherever it is: the
+    /// session the turn arrived on while its replica is alive, else the instance's current session (fix wave A of R9: the drain sends a
+    /// turn's frames to its origin session). An unbound turn or no alive session fails closed.
     pub(super) async fn approvals_enabled_active(
         &self,
         active: &Arc<ActiveOutbound>,
@@ -835,8 +870,7 @@ impl RegistryOutboundSink {
         let Some(instance) = self.instance_for(turn_id) else {
             return false;
         };
-        active
-            .current_features(&instance)
+        self.turn_features_active(active, turn_id, &instance)
             .await
             .is_some_and(|f| f.approvals)
     }
@@ -863,8 +897,9 @@ impl RegistryOutboundSink {
             kind: FrameKind::ApprovalRequest,
             frame: &frame,
             require_session: true,
-            // Decided in the insert statement: a current session without the feature stores nothing, so the gate withdraws.
+            // Decided in the insert statement: a target session without the feature stores nothing, so the gate withdraws.
             require_approvals: true,
+            origin: active.origin_of(self.target_of(running_turn_id)),
         };
         let stored = active.enqueue_in_own_tx(&out).await;
         let outcome = must_deliver_outcome(&stored);
@@ -886,17 +921,18 @@ impl RegistryOutboundSink {
         running_turn_id: &str,
         msg: ApprovalResolved,
     ) {
-        let stored = active
-            .enqueue(
-                instance,
-                running_turn_id,
-                &msg.conversation_ref,
-                FrameKind::ApprovalResolved,
-                msg.encode_to_vec(),
-                false,
-            )
-            .await;
-        match stored {
+        let frame = msg.encode_to_vec();
+        let out = Outgoing {
+            instance,
+            turn_id: running_turn_id,
+            conversation_ref: &msg.conversation_ref,
+            kind: FrameKind::ApprovalResolved,
+            frame: &frame,
+            require_session: false,
+            require_approvals: false,
+            origin: active.origin_of(self.target_of(running_turn_id)),
+        };
+        match active.enqueue_in_own_tx(&out).await {
             Ok(Enqueued::Stored { .. }) => {
                 active.drain(instance).await;
             }
@@ -907,30 +943,34 @@ impl RegistryOutboundSink {
         }
     }
 
-    /// Active `send_redact`: stored (no session required), keyed by the message it redacts; the drain applies the `redaction` feature of
-    /// the session that sends it. Redaction never gates storage, so only the row's fate is reported.
+    /// Active `send_redact`: stored (no session required), keyed by the message it redacts and addressed to `origin`, the session the
+    /// message arrived on; the drain applies the `redaction` feature of the session that sends it. Redaction never gates storage, so only
+    /// the row's fate is reported.
     pub(super) async fn redact_active(
         &self,
         active: &Arc<ActiveOutbound>,
         instance: &str,
         conversation_ref: &str,
         native_message_id: &str,
+        origin: Option<Uuid>,
     ) -> RouteOutcome {
         let frame = Redact {
             conversation_ref: conversation_ref.to_string(),
             native_message_id: native_message_id.to_string(),
         };
         let key = format!("redact:{native_message_id}");
-        let stored = active
-            .enqueue(
-                instance,
-                &key,
-                conversation_ref,
-                FrameKind::Redact,
-                frame.encode_to_vec(),
-                false,
-            )
-            .await;
+        let bytes = frame.encode_to_vec();
+        let out = Outgoing {
+            instance,
+            turn_id: &key,
+            conversation_ref,
+            kind: FrameKind::Redact,
+            frame: &bytes,
+            require_session: false,
+            require_approvals: false,
+            origin,
+        };
+        let stored = active.enqueue_in_own_tx(&out).await;
         if let Ok(Enqueued::Stored { .. }) = stored {
             active.drain(instance).await;
         }
@@ -950,9 +990,17 @@ impl RegistryOutboundSink {
         fresh_turn_id: &str,
         conversation_ref: &str,
         text: &str,
+        origin: Option<Uuid>,
     ) -> RouteOutcome {
         let outcome = match self
-            .store_ephemeral_pair(active, instance, fresh_turn_id, conversation_ref, text)
+            .store_ephemeral_pair(
+                active,
+                instance,
+                fresh_turn_id,
+                conversation_ref,
+                text,
+                origin,
+            )
             .await
         {
             Ok(stored) => must_deliver_outcome(&Ok(stored)),
@@ -975,6 +1023,7 @@ impl RegistryOutboundSink {
         fresh_turn_id: &str,
         conversation_ref: &str,
         text: &str,
+        origin: Option<Uuid>,
     ) -> anyhow::Result<Enqueued> {
         let start = OutboundStart {
             turn_id: fresh_turn_id.to_string(),
@@ -998,6 +1047,7 @@ impl RegistryOutboundSink {
             frame,
             require_session: true,
             require_approvals: false,
+            origin,
         };
         let mut tx = active.pool.begin().await?;
         let first = active

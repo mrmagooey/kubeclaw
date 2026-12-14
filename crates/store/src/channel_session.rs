@@ -34,6 +34,17 @@ pub struct SessionRow {
 const ALIVE_SESSIONS: &str =
     "channel_session cs JOIN coordinator_instance ci ON ci.id = cs.instance";
 
+/// A scalar subquery of the EFFECTIVE target session of a frame of channel instance `instance` whose origin session is `origin` (SQL
+/// expressions, either may be a placeholder): the origin session when its row exists and its replica is alive, else the alive session
+/// with the highest `attach_seq`; `select` is what to read from the chosen row (`cs.session_id`, `cs.features`...). NULL with no alive
+/// session. One definition for the enqueue's feature test and for the drain's read, so they cannot disagree.
+pub(crate) fn effective_sql(select: &str, instance: &str, origin: &str) -> String {
+    format!(
+        "(SELECT {select} FROM {ALIVE_SESSIONS} WHERE cs.channel_instance_id = {instance} AND {ALIVE_SQL} \
+         ORDER BY (cs.session_id IS NOT DISTINCT FROM {origin}) DESC, cs.attach_seq DESC LIMIT 1)"
+    )
+}
+
 /// Inserts the session and notifies `kc_session` (`"<attach_seq>:<channel_instance_id>"`) in one transaction; returns the `attach_seq`.
 pub async fn register(pool: &PgPool, s: &NewSession<'_>) -> anyhow::Result<i64> {
     let mut tx = pool.begin().await?;
@@ -118,6 +129,34 @@ pub async fn current(pool: &PgPool, instance_id: &str) -> anyhow::Result<Option<
     ))
     .bind(instance_id)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// The effective target session of a frame whose origin session is `origin` ([`effective_sql`]): the origin session when it is alive,
+/// else the instance's current session. `None` with no alive session.
+pub async fn effective(
+    pool: &PgPool,
+    instance_id: &str,
+    origin: Option<Uuid>,
+) -> anyhow::Result<Option<SessionRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT cs.session_id, cs.channel_instance_id, cs.instance, cs.attach_seq, cs.features, cs.credential_hash, cs.attached_at \
+         FROM {ALIVE_SESSIONS} WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL} \
+         ORDER BY (cs.session_id IS NOT DISTINCT FROM $2::uuid) DESC, cs.attach_seq DESC LIMIT 1"
+    ))
+    .bind(instance_id)
+    .bind(origin)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The `session_id`s of the instance's sessions whose replica is alive, in `attach_seq` order.
+pub async fn alive_ids(pool: &PgPool, instance_id: &str) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT cs.session_id FROM {ALIVE_SESSIONS} WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL} ORDER BY cs.attach_seq"
+    ))
+    .bind(instance_id)
+    .fetch_all(pool)
     .await?)
 }
 

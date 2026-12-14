@@ -279,6 +279,24 @@ impl ConnectionRegistry {
         let state = instances.get(instance_id)?;
         let cur = state.cancel.as_ref()?;
         let s = state.sessions.iter().find(|s| Arc::ptr_eq(&s.token, cur))?;
+        Self::reserve_live(s)
+    }
+
+    /// [`Self::reserve_current`] for one named live session of the instance, whichever one routing would pick: the outbox drain sends a
+    /// stored frame on the session the table says it belongs to (its origin session, else the table's current one), and this process's
+    /// routing pointer (the most recent local attach) can differ from that. `None` when the session is not attached, its channel is full
+    /// or closed, or its token is cancelled.
+    pub fn reserve_session(&self, instance_id: &str, session: SessionId) -> Option<Reserved> {
+        let instances = self.instances.lock().unwrap();
+        let s = instances
+            .get(instance_id)?
+            .sessions
+            .iter()
+            .find(|s| s.id == session)?;
+        Self::reserve_live(s)
+    }
+
+    fn reserve_live(s: &LiveSession) -> Option<Reserved> {
         if s.token.is_cancelled() {
             return None;
         }

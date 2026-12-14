@@ -286,12 +286,12 @@ impl RegistryOutboundSink {
             .unwrap_or(false)
     }
 
-    /// [`Self::redaction_declared_for_turn`] for the caller that can wait: in active mode the declared `redaction` of the instance's current
-    /// session (the one the drain sends to), wherever it is.
+    /// [`Self::redaction_declared_for_turn`] for the caller that can wait: in active mode the declared `redaction` of the session the turn's
+    /// frames are sent to (the session it arrived on while alive, else the instance's current session), wherever it is.
     pub async fn redaction_declared_for_turn_for(&self, turn_id: &str, instance_id: &str) -> bool {
         match self.active.get() {
-            Some(active) => active
-                .current_features(instance_id)
+            Some(active) => self
+                .turn_features_active(active, turn_id, instance_id)
                 .await
                 .is_some_and(|f| f.redaction),
             None => self.redaction_declared_for_turn(turn_id, instance_id),
@@ -339,7 +339,8 @@ impl RegistryOutboundSink {
         native_message_id: &str,
     ) -> RouteOutcome {
         if let Some(active) = self.active.get() {
-            return self.redact_active(active, instance_id, conversation_ref, native_message_id).await;
+            let origin = active.origin_of(self.target_of(turn_id));
+            return self.redact_active(active, instance_id, conversation_ref, native_message_id, origin).await;
         }
         if !self.redaction_declared_for_turn(turn_id, instance_id) {
             return RouteOutcome::Dropped;
@@ -433,8 +434,8 @@ impl OutboundSink for RegistryOutboundSink {
 
     async fn presence_enabled_for(&self, turn_id: &str) -> bool {
         match (self.active.get(), self.instance_for(turn_id)) {
-            (Some(active), Some(instance)) => active
-                .current_features(&instance)
+            (Some(active), Some(instance)) => self
+                .turn_features_active(active, turn_id, &instance)
                 .await
                 .is_some_and(|f| f.presence),
             _ => self.presence_enabled(turn_id),
@@ -443,15 +444,18 @@ impl OutboundSink for RegistryOutboundSink {
 
     async fn declared_features_for(&self, turn_id: &str) -> Option<Features> {
         match self.active.get() {
-            Some(active) => active.current_features(&self.instance_for(turn_id)?).await,
+            Some(active) => {
+                let instance = self.instance_for(turn_id)?;
+                self.turn_features_active(active, turn_id, &instance).await
+            }
             None => self.declared_features(turn_id),
         }
     }
 
     async fn accepts_attachments_for(&self, turn_id: &str, instance_id: &str) -> bool {
         match self.active.get() {
-            Some(active) => active
-                .current_features(instance_id)
+            Some(active) => self
+                .turn_features_active(active, turn_id, instance_id)
                 .await
                 .is_some_and(|f| f.attachments),
             None => self.accepts_attachments(turn_id, instance_id),
@@ -633,7 +637,8 @@ impl OutboundSink for RegistryOutboundSink {
             return RouteOutcome::UnknownInstance;
         };
         if let Some(active) = self.active.get() {
-            return self.ephemeral_reply_active(active, &instance_id, fresh_turn_id, conversation_ref, text).await;
+            let origin = active.origin_of(self.target_of(running_turn_id));
+            return self.ephemeral_reply_active(active, &instance_id, fresh_turn_id, conversation_ref, text, origin).await;
         }
         // Cheap early out (no state to set up when nobody is attached); correctness does not rely on it, the Start below
         // is unbuffered.

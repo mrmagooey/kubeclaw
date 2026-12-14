@@ -1,6 +1,6 @@
 //! Keeps this replica's view of its channel sessions in step with the table (HA R9). Per local session it checks that the session's own
 //! row still exists (a replica that was frozen and pruned closes its own sessions: `presence_row_gone`), and per instance it recomputes
-//! whether a local session is the current one, announcing every change on [`SessionWatch::subscribe_current`]. It NEVER closes a
+//! whether a local session is the current one and which sessions are alive, announcing every change on [`SessionWatch::subscribe_current`]. It NEVER closes a
 //! session because a newer one exists (controller ruling): an older session stays attached and the table's highest alive `attach_seq`
 //! decides where routing goes.
 
@@ -14,6 +14,7 @@ use kubeclaw_store::{channel_session, registry as store_registry};
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::presence::SessionPresence;
 use super::registry::{ConnectionRegistry, SessionId};
@@ -30,8 +31,8 @@ pub struct SessionWatch {
     bus: Arc<SignalBus>,
     poll: Duration,
     shutdown: Shutdown,
-    /// The local current session each instance had at the last pass.
-    last: Mutex<HashMap<String, Option<SessionId>>>,
+    /// The local current session each instance had at the last pass, and the sessions that were alive.
+    last: Mutex<HashMap<String, (Option<SessionId>, Vec<Uuid>)>>,
     changed: broadcast::Sender<String>,
     /// Test hook: ends the loop (see [`Self::halt_for_test`]).
     halt: CancellationToken,
@@ -62,7 +63,8 @@ impl SessionWatch {
     }
 
     /// The outbox drain hook (Task 4 subscribes): one message, the instance id, whenever whether-or-which local session is the
-    /// instance's current one changed. It is a broadcast with NO replay: a subscriber must do a full scan of its instances when it
+    /// instance's current one changed, or the set of its alive sessions did (a frame addressed to a session that ended is then sent on the
+    /// current one, which may not have changed). It is a broadcast with NO replay: a subscriber must do a full scan of its instances when it
     /// starts and again on `Lagged`. A change that comes only from liveness (a peer replica going silent) has no notify behind it and
     /// arrives with the next poll.
     pub fn subscribe_current(&self) -> broadcast::Receiver<String> {
@@ -174,12 +176,16 @@ impl SessionWatch {
             .collect();
         instances.extend(self.last.lock().unwrap().keys().cloned());
         for instance_id in instances {
-            match self
-                .presence
-                .try_current_local(&self.registry, &instance_id)
-                .await
-            {
-                Ok(now) => self.note(&instance_id, now),
+            let read = async {
+                let now = self
+                    .presence
+                    .try_current_local(&self.registry, &instance_id)
+                    .await?;
+                let alive = channel_session::alive_ids(&self.pool, &instance_id).await?;
+                anyhow::Ok((now, alive))
+            };
+            match read.await {
+                Ok((now, alive)) => self.note(&instance_id, now, alive),
                 Err(e) => {
                     tracing::warn!(error = ?e, instance_id, "recomputing the current session failed")
                 }
@@ -187,13 +193,14 @@ impl SessionWatch {
         }
     }
 
-    fn note(&self, instance_id: &str, now: Option<SessionId>) {
+    fn note(&self, instance_id: &str, now: Option<SessionId>, alive: Vec<Uuid>) {
         let mut last = self.last.lock().unwrap();
-        let before = last.insert(instance_id.to_string(), now);
+        let state = (now, alive);
+        let before = last.insert(instance_id.to_string(), state.clone());
         if now.is_none() && self.registry.session_ids(instance_id).is_empty() {
             last.remove(instance_id);
         }
-        if before != Some(now) {
+        if before != Some(state) {
             // No receiver is not an error.
             let _ = self.changed.send(instance_id.to_string());
         }
