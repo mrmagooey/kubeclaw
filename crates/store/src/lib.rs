@@ -18,6 +18,8 @@ pub mod admin_session;
 pub mod agent_profile;
 pub mod agent_run;
 pub mod api_key;
+pub mod approval_event;
+pub mod approval_live;
 pub mod approval_notice;
 pub mod approval_request;
 pub mod attachment;

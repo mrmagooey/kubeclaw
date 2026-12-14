@@ -502,7 +502,7 @@ async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<
     if !rows.is_empty() {
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         cancelled = sqlx::query_scalar(
-            "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
+            "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
              WHERE parked AND state = 'pending' AND agent_run_id = ANY($1) RETURNING id",
         )
         .bind(&ids)

@@ -4476,7 +4476,7 @@ kubeclaw-admin approval deny <approval-id>                          # POST /admi
 
 `list` and `get` need `read` on `admin:approvals` and print JSON (a list is an array); the call's arguments are never shown. An unknown `--user` is `not found`.
 `deny` needs `admin`: the model is told that an operator declined the call; it prints the recorded approval object as JSON. It answers 404 for an unknown id,
-202 with the approval still shown as pending when the waiting turn has not acknowledged the decision within the acknowledgement wait (read it again with `get`), and 409 `not_pending` when the
+200 with the recorded object once the decision is committed (there is no 202), and 409 `not_pending` when the
 approval was already decided, expired or cancelled,
 and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 

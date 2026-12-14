@@ -1,4 +1,5 @@
 mod admit;
+pub mod approval_cmd;
 pub mod auth;
 pub mod delete;
 mod device;
@@ -1531,26 +1532,8 @@ fn approval_owner(verified: &Verified, inbound: &Inbound) -> Owner {
 
 /// The shared admission of `/approve` text and APPROVE/DENY controls: a replayed key gets `duplicate_delivery`, a dedupe-store
 /// failure `identity_unavailable`, and otherwise `decide` produces the reply.
-async fn approval_reply(
-    deps: &TurnDeps,
-    instance_id: &str,
-    idem: &Option<String>,
-    decide: impl FnOnce() -> Reply<'static>,
-) -> Reply<'static> {
-    match record_seen(deps, instance_id, idem).await {
-        Seen::Duplicate => Reply::Error {
-            code: DUPLICATE_DELIVERY_CODE,
-            message: DUPLICATE_DELIVERY_MESSAGE,
-        },
-        Seen::Failed => Reply::Error {
-            code: IDENTITY_UNAVAILABLE_CODE,
-            message: IDENTITY_UNAVAILABLE_MESSAGE,
-        },
-        Seen::Proceed => decide(),
-    }
-}
-
-/// [`approval_reply`] for a decision that awaits (the parked fallback): the same dedupe record, written once, before `decide` is polled.
+///
+/// The dedupe record, written once, before `decide` (which awaits the row) is polled.
 ///
 /// The idempotency record is written BEFORE the registry or parked work runs. A transient database error on the parked path therefore
 /// burns the key: an adapter retry of the same delivery is answered `duplicate_delivery` and the user has to retype the command.
@@ -1573,107 +1556,17 @@ async fn approval_reply_async(
     }
 }
 
-/// What `/approve` answers for a parked request whose notice did not show the full arguments (A5): the owner is told where to approve.
-const APPROVE_IN_UI_TEXT: &str = "Approve this request in the approval UI.";
-
-/// A5, A12: the parked fallback of `/approve CODE` and `/deny CODE` when the registry did not know the code. The request must be pending,
-/// unexpired, of exactly this instance and conversation and owned by exactly this (verified) principal; native identity is ignored, as a
-/// background run has none. `/deny` always decides; `/approve` only when the notice showed the full arguments (`channel_approve`), and it
-/// decides with the STORED digest of exactly the arguments that were shown. One transaction with the API (`decide_parked`); a lost race or any
-/// other failure is the one failure text. Failed lookups are counted per (instance, conversation, principal); a blocked key is answered
-/// without a lookup. Nothing here logs the code.
-async fn parked_decision_reply(
-    deps: &TurnDeps,
-    instance_id: &str,
-    conversation_ref: &str,
-    owner: &Owner,
-    code: &str,
-    decision: crate::turn::approval::Decision,
-) -> Reply<'static> {
-    use crate::turn::approval::{Decision, Surface};
-    use kubeclaw_store::approval_request::{self, DecideOutcome, Decider, ParkedDecision};
-    let failure = || Reply::Error { code: NO_PENDING_APPROVAL_CODE, message: NO_PENDING_APPROVAL_MESSAGE };
-    let principal = owner.principal();
-    // Defensive: an unresolved (anonymous) principal owns no parked request; never look one up or count it.
-    if principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL {
-        return failure();
-    }
-    let limiter = crate::turn::approval::CodeLimiter::new(deps.pool.clone());
-    if limiter.blocked(instance_id, conversation_ref, principal.0, None).await {
-        return failure();
-    }
-    let hash = crate::turn::approval::code_hash(code);
-    let found = match kubeclaw_store::approval_notice::find_parked_by_code(&deps.pool, &hash, instance_id, conversation_ref, principal.0).await {
-        Ok(f) => f,
-        Err(error) => {
-            tracing::warn!(?error, instance_id = %instance_id, "looking up a parked approval by code failed");
-            return failure();
-        }
-    };
-    let Some(found) = found else {
-        limiter.record_failure(instance_id, conversation_ref, principal.0, None).await;
-        return failure();
-    };
-    if decision == Decision::Approve && !found.channel_approve {
-        return Reply::Ack(APPROVE_IN_UI_TEXT);
-    }
-    let (parked_decision, outcome) = match decision {
-        Decision::Approve => (ParkedDecision::Approve, "approved"),
-        Decision::Deny => (ParkedDecision::Deny, "denied"),
-    };
-    let surface = Surface::Channel;
-    let via = surface.via(instance_id);
-    match approval_request::decide_parked(&deps.pool, found.id, parked_decision, Decider::Owner(principal.0), &found.arguments_sha256, surface.resolution().as_str(), &via).await {
-        Ok(DecideOutcome::Decided { .. }) => {
-            // SSE `Resolved` and the run-approvals metric, from the stored row (the same helper the API route uses).
-            crate::turn::approval_row::announce_parked_resolution_or(&deps.pool, &deps.turn_control, found.id, outcome, None).await;
-            decision_reply::<()>(Ok(()), decision)
-        }
-        Ok(_) => failure(),
-        Err(error) => {
-            tracing::warn!(?error, "deciding a parked approval from the channel failed");
-            failure()
-        }
-    }
-}
-
 /// Success is `Approved.` / `Denied.`; every failure is the one `no_pending_approval` reply, so a mismatch is never an oracle.
-fn decision_reply<E>(decided: Result<(), E>, decision: crate::turn::approval::Decision) -> Reply<'static> {
+fn decision_reply(decided: bool, decision: crate::turn::approval::Decision) -> Reply<'static> {
     use crate::turn::approval::Decision;
     match (decided, decision) {
-        (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
-        (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
-        (Err(_), _) => Reply::Error {
+        (true, Decision::Approve) => Reply::Ack(APPROVED_ACK),
+        (true, Decision::Deny) => Reply::Ack(DENIED_ACK),
+        (false, _) => Reply::Error {
             code: NO_PENDING_APPROVAL_CODE,
             message: NO_PENDING_APPROVAL_MESSAGE,
         },
     }
-}
-
-/// Decides a structured control. A malformed id or an empty digest can never match, so they are refused here as a mismatch.
-fn decide_control(
-    approvals: &crate::turn::approval::ApprovalRegistry,
-    slot: &SlotKey,
-    owner: &Owner,
-    approval_id: &str,
-    arguments_sha256: &str,
-    decision: crate::turn::approval::Decision,
-) -> Result<(), crate::turn::approval::NoMatch> {
-    use crate::turn::approval::{IdCheck, NoMatch, Surface};
-    let id = uuid::Uuid::parse_str(approval_id).map_err(|_| NoMatch)?;
-    if arguments_sha256.is_empty() {
-        return Err(NoMatch);
-    }
-    approvals
-        .decide_by_id(
-            id,
-            IdCheck::Channel { owner, slot, arguments_sha256 },
-            decision,
-            false,
-            Surface::Channel,
-            None,
-        )
-        .map_err(|_| NoMatch)
 }
 
 /// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
@@ -1975,46 +1868,15 @@ async fn handle_inbound_body(
             return;
         }
         Admit::Approval { command, owner, idem } => {
-            use crate::turn::approval::{Command, NoMatch};
-            // Does not wait on the running turn (the sequence gate orders admission only); writes nothing to history.
-            let reply = approval_reply_async(&deps, &instance_id, &idem, async {
-                match command {
-                    Command::Usage => Reply::Error {
-                        code: APPROVAL_USAGE_CODE,
-                        message: APPROVAL_USAGE_MESSAGE,
-                    },
-                    Command::Decide { decision, code } => {
-                        let key = SlotKey::new(&instance_id, &conversation_ref);
-                        let decided = match &code {
-                            Some(code) => deps.turn_control.approvals().decide(&key, &owner, code, decision),
-                            None => Err(NoMatch),
-                        };
-                        // A5: the registry first (a live main-turn code always wins); on no match, a parked request by its code.
-                        match (decided, code) {
-                            (Err(NoMatch), Some(code)) => parked_decision_reply(&deps, &instance_id, &conversation_ref, &owner, &code, decision).await,
-                            (decided, _) => decision_reply(decided, decision),
-                        }
-                    }
-                }
-            })
-            .await;
+            let at = (instance_id.as_str(), conversation_ref.as_str());
+            let reply = approval_cmd::command_reply(&deps, at, &idem, &owner, command).await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }
         Admit::ApprovalControl { approval_id, arguments_sha256, decision, owner, idem } => {
-            let reply = approval_reply(&deps, &instance_id, &idem, || {
-                let key = SlotKey::new(&instance_id, &conversation_ref);
-                let decided = decide_control(
-                    deps.turn_control.approvals(),
-                    &key,
-                    &owner,
-                    &approval_id,
-                    &arguments_sha256,
-                    decision,
-                );
-                decision_reply(decided, decision)
-            })
-            .await;
+            let at = (instance_id.as_str(), conversation_ref.as_str());
+            let control = (approval_id.as_str(), arguments_sha256.as_str(), decision);
+            let reply = approval_cmd::control_reply(&deps, at, &idem, &owner, control).await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }

@@ -377,6 +377,8 @@ async fn seed_turn_and_approval(pool: &PgPool, owner: Uuid) -> (Uuid, Uuid) {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

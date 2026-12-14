@@ -188,6 +188,71 @@ async fn decider_world(script: Vec<Vec<StreamEvent>>) -> (D, Uuid) {
 
 // ---- foreground ----
 
+/// R8 fix wave I1: the `created` event fires when the row commits, so a reader that follows it asks while the prompt is still being
+/// delivered. The entry is published before delivery: the owner's `GET` carries the arguments and the delegate's projection is
+/// decidable at that point (before: both came back without, until delivery finished).
+#[tokio::test]
+async fn the_arguments_and_can_decide_are_served_while_the_prompt_is_still_being_delivered() {
+    use kubeclaw_coordinator::turn::approval_row::set_test_prompt_hold;
+    let (d, _g) = decider_world(vec![marker_batch("c-slow"), common::done()]).await;
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    set_test_prompt_hold(Some(("c-slow".to_string(), hold.clone())));
+    let run = spawn_turn(&d.w, "c-slow").await;
+    // The row is inserted (the `created` event is out) and delivery is held.
+    let id: Uuid = tokio::time::timeout(HANG, async {
+        loop {
+            let found: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM approval_request WHERE conversation_ref = 'c-slow'",
+            )
+            .fetch_optional(&d.w.pool)
+            .await
+            .unwrap();
+            if let Some(id) = found {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the row was never inserted");
+    tokio::time::timeout(HANG, async {
+        while d.w.deps.turn_control.approvals().get(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the entry was not published before the prompt was delivered");
+    assert!(
+        d.w.sink.requests.lock().unwrap().is_empty(),
+        "the prompt has not been delivered yet"
+    );
+
+    let (status, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(
+        own["arguments"],
+        json!({"to": MARKER, "body": "b"}),
+        "{own}"
+    );
+    let (status, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["can_decide"], json!(true), "{one}");
+    assert_eq!(
+        one["arguments"],
+        json!({"to": MARKER, "body": "b"}),
+        "{one}"
+    );
+
+    // Release the delivery and finish the turn as an owner's deny.
+    hold.add_permits(1);
+    set_test_prompt_hold(None);
+    let sha = own["arguments_sha256"].as_str().unwrap().to_string();
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
 #[tokio::test]
 async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approves_a_foreground_call(
 ) {
@@ -978,7 +1043,8 @@ async fn an_expired_parked_request_answers_as_the_owner_route_does() {
 }
 
 #[tokio::test]
-async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() {
+async fn a_pending_row_held_by_no_registry_is_decided_on_its_stored_record_and_one_past_its_deadline_is_not_pending(
+) {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
     // No tool grant at all, and a sandbox source (whose resource needs the arguments, which a gone gate no longer has).
@@ -999,14 +1065,30 @@ async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() 
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
+    .await
+    .unwrap();
+    // The owner may be another replica, so the row is decidable; nothing was recorded of what it needs, so a delegate fails closed.
+    let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required")),
+        "{body}"
+    );
+    sqlx::query(
+        "UPDATE approval_request SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&d.w.pool)
     .await
     .unwrap();
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
     assert_eq!(
         (status, body["code"].as_str(), body["status"].as_str()),
-        (409, Some("not_pending"), Some("pending")),
+        (409, Some("not_pending"), Some("expired")),
         "{body}"
     );
     // A user with no grant still gets the missing id's 404.
@@ -1201,6 +1283,8 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -1221,14 +1305,14 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
         "pending",
         "nothing was written for a caller without a grant"
     );
-    // Twin: the delegate holding the grant is told the settled state, and the stale row is closed then.
+    // Twin: the delegate holding the grant is told the settled state; the answer writes nothing (the recovery pass closes the row).
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
     assert_eq!(
         (status, body["code"].as_str()),
         (409, Some("not_pending")),
         "{body}"
     );
-    assert_eq!(stored(&d, id).await.0, "cancelled");
+    assert_eq!(stored(&d, id).await.0, "pending");
 }
 
 // ---- O3: every grant the call needed ----
@@ -1343,4 +1427,66 @@ async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_ow
     assert_eq!(stored(&d, id).await.0, "pending");
     assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
     assert_eq!(stored(&d, id).await.0, "approved");
+}
+
+#[tokio::test]
+async fn a_delegate_decision_on_b_needs_a_live_grant_and_a_revoked_grant_changes_nothing() {
+    let (d, g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    // B: a second process on the same database with an empty registry; bob logs in there.
+    let b = common::spawn_admin_server_tuned(
+        d.w.pool.clone(),
+        std::sync::Arc::new(Default::default()),
+        |s| s,
+    )
+    .await;
+    let token = common::http_login(b, "bob", PASSWORD).await;
+    let on_b = |sha: String| {
+        let token = token.clone();
+        async move {
+            let r = reqwest::Client::new()
+                .post(format!("http://{b}/v1/delegated/approvals/{id}/decision"))
+                .bearer_auth(token)
+                .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let missing = {
+        let r = reqwest::Client::new()
+            .post(format!(
+                "http://{b}/v1/delegated/approvals/{}/decision",
+                Uuid::new_v4()
+            ))
+            .bearer_auth(&token)
+            .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+            .send()
+            .await
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    };
+    dh::revoke(&d.w.pool, g, "alice").await;
+    assert_eq!(
+        on_b(sha.clone()).await,
+        missing,
+        "a revoked grant is the answer for an unknown id"
+    );
+    assert_eq!(stored(&d, id).await.0, "pending", "nothing changed");
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (status, body) = on_b(sha.clone()).await;
+    assert_eq!(
+        (status, body["status"].as_str()),
+        (200, Some("approved")),
+        "{body}"
+    );
+    finish(&d.w, run).await;
+    assert_eq!(sends(&d.w), 1);
 }

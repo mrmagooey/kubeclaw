@@ -334,6 +334,8 @@ fn approval(user: Uuid, turn_id: &str, instance: &str, conv_ref: &str) -> NewApp
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 
@@ -462,6 +464,63 @@ async fn a_dead_owners_running_turn_is_interrupted_healed_and_its_end_is_stored_
     assert_eq!(stored[0].0, cut.turn.to_string());
     assert_restarted_end(&stored[0].1, cut.turn, INTERRUPTED_MESSAGE);
     assert_eq!(stored[0].1.conversation_ref, "conv-a");
+}
+
+/// `(kind, state)` of every event of approval `id`, oldest first.
+async fn approval_events(pool: &PgPool, id: Uuid) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT kind, payload->>'state' FROM approval_event WHERE approval_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_flagged_turn_ended_by_the_recovery_gate_cancels_its_pending_approval_and_writes_the_event(
+) {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-flag").await;
+    let cut = seed_cut_turn(&pool, "chan-flag").await;
+    // An admin cancel flagged the dead owner's running turn: the recovery gate ends it `cancelled`.
+    sqlx::query("UPDATE turn SET cancel_requested_at = now() WHERE id = $1")
+        .bind(cut.turn)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p = process(&pool, vec![]);
+    recover_pass(&p.recovery(900)).await.unwrap();
+    let r = row(&pool, cut.turn).await;
+    assert_eq!(
+        (r.state, r.end_reason),
+        (TurnState::Ended, Some(EndReason::Cancelled)),
+        "{r:?}"
+    );
+    assert_eq!(
+        approval_state(&pool, cut.approval).await,
+        (
+            "cancelled".to_string(),
+            Some("coordinator_restart".to_string())
+        )
+    );
+    assert_eq!(
+        approval_events(&pool, cut.approval).await,
+        vec![
+            ("created".to_string(), Some("pending".to_string())),
+            ("resolved".to_string(), Some("cancelled".to_string()))
+        ],
+        "the cancel wrote its event"
+    );
+    assert_eq!(
+        approval_state(&pool, cut.other_approval).await.0,
+        "pending",
+        "another turn's approval is untouched"
+    );
+    assert_eq!(
+        approval_events(&pool, cut.other_approval).await,
+        vec![("created".to_string(), Some("pending".to_string()))]
+    );
 }
 
 #[tokio::test]
@@ -1294,5 +1353,34 @@ async fn the_recovery_counters_and_the_unfinished_gauge_are_exposed() {
         text.lines()
             .any(|l| l.starts_with("kubeclaw_turn_rows_unfinished ")),
         "{text}"
+    );
+}
+
+/// R8 single-mode change 4: nothing reads a stale `pending` row closed any more (`row_view` never writes); the periodic recovery pass
+/// closes it through `cancel_pending_for_dead_owners`' stale clause, with no dead owner at all.
+#[tokio::test]
+async fn the_recovery_pass_closes_a_pending_row_stale_past_its_expiry_and_leaves_a_fresh_one() {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stale").await;
+    let user = insert_active_user(&pool).await;
+    let mut stale = approval(user, "no-turn-1", "chan-stale", "conv-s");
+    stale.expires_at = chrono::Utc::now() - chrono::Duration::seconds(31);
+    let mut fresh = approval(user, "no-turn-2", "chan-stale", "conv-s");
+    fresh.expires_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+    ar::insert(&pool, &stale).await.unwrap();
+    ar::insert(&pool, &fresh).await.unwrap();
+    let p = process(&pool, vec![]);
+    recover_pass(&p.recovery(900)).await.unwrap();
+    assert_eq!(
+        approval_state(&pool, stale.id).await,
+        (
+            "cancelled".to_string(),
+            Some("coordinator_restart".to_string())
+        )
+    );
+    assert_eq!(
+        approval_state(&pool, fresh.id).await.0,
+        "pending",
+        "within the stale window the owner's own expiry still decides"
     );
 }

@@ -11,7 +11,7 @@
 //! the tool grant only matters for what can still be decided. Nothing is written before the grant check: the load only reads, and a
 //! stale stored row is closed (as the owner route closes it) only after the grant on its owner was found.
 //!
-//! The decision runs through the owner's own machinery: the registry's `decide_by_id` with the owner as the principal (`IdCheck::Api`:
+//! The decision runs through the owner's own machinery: the row's conditional write with the owner as the principal (`Check::Api`:
 //! published, owned, digest), then for a parked request `decide_parked_route` with `Decider::Delegate` (the store re-checks the grant
 //! inside its UPDATE). Only the surface differs: `Surface::Delegate` records `via` `delegate:<uuid>`, the resolution `delegate`, the
 //! delegate and the grant on the row, with the audit principal still the owner.
@@ -30,7 +30,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::approval_api::{
-    decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
+    decide_and_answer, internal, not_found, not_pending, parse_decision, parse_id, row_view,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictQuery};
@@ -76,7 +76,7 @@ fn tool_grant_required() -> AdminError {
 }
 
 /// An approval as the route found it: the view, and whether it can still be decided at all (`pending` AND either held by the
-/// registry or parked; a `pending` row that is neither lost its gate and is read as no longer pending). `row` is the stored row when
+/// registry, or stored `pending` and unexpired: its owner may be another replica; a `pending` row past its deadline is read as no longer pending). `row` is the stored row when
 /// the registry does not hold the approval: its view is the plain stored one until [`settle`] runs.
 struct Loaded {
     view: ApprovalView,
@@ -100,7 +100,9 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
         .map_err(internal)?;
     Ok(row.map(|row| {
         let view = ApprovalView::from(&row);
-        let decidable = view.state == ApprovalState::Pending && view.parked;
+        // Any pending, unexpired row: the owner may be another replica (the decision is the row's conditional write).
+        let decidable = view.state == ApprovalState::Pending
+            && (view.parked || view.expires_at > chrono::Utc::now());
         Loaded {
             view,
             decidable,
@@ -109,11 +111,10 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
     }))
 }
 
-/// The view after the grant check: for a stored row, `row_view` (which closes a stale non-parked pending row, as the owner route
-/// does). A parked row and a registry entry are never changed by it, so `decidable` stays as loaded.
-async fn settle(state: &AdminState, mut loaded: Loaded) -> Loaded {
+/// The view after the grant check: for a stored row, `row_view` (the row as stored; it never writes). `decidable` stays as loaded.
+fn settle(mut loaded: Loaded) -> Loaded {
     if let Some(row) = &loaded.row {
-        loaded.view = row_view(state, row).await;
+        loaded.view = row_view(row, chrono::Utc::now());
     }
     loaded
 }
@@ -177,7 +178,7 @@ pub(crate) struct DecisionBody {
 }
 
 /// `POST /v1/delegated/approvals/:id/decision`: `{decision: approve|deny, arguments_sha256}` as on the owner route. `200` with the
-/// recorded approval (the delegated object), `202` when the gate has not acknowledged within the ack wait.
+/// recorded approval (the delegated object); `202` is no longer produced.
 pub(crate) async fn decision_route(
     State(state): State<Arc<AdminState>>,
     Session(caller): Session,
@@ -189,7 +190,7 @@ pub(crate) async fn decision_route(
     let who = Delegate::new(state.policy.as_ref(), caller);
     let loaded = load(&state, id).await?.ok_or_else(not_found)?;
     let grant = authorize(&state, &who, &loaded).await?;
-    let loaded = settle(&state, loaded).await;
+    let loaded = settle(loaded);
     let decision = parse_decision(&body.decision)?;
     let view = &loaded.view;
     if !loaded.decidable {
@@ -210,14 +211,14 @@ pub(crate) async fn decision_route(
         grant_id: grant.id,
     };
     pause_for_test(id).await;
-    // The LAST statement before the in-memory hand-off (`decide_and_await` starts with `decide_by_id`, no await before it).
+    // The LAST statement before the in-memory hand-off (`decide_and_answer` starts with the row's conditional write, no await before it).
     if !access_grant::decider_grant_holds(&state.pool, grant.id, caller.0, owner.0)
         .await
         .map_err(internal)?
     {
         return Err(not_found());
     }
-    let result = decide_and_await(
+    let result = decide_and_answer(
         &state,
         id,
         owner,

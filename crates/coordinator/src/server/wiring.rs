@@ -309,7 +309,10 @@ async fn build_control_parts(
         .await
         .context("loading tool output rules")?;
     let turn_control = Arc::new(with_db_slots(
-        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()).with_stt(stt),
+        crate::turn::control::TurnControl::from_config(config)
+            .with_output_rules(output_rules.clone())
+            .with_stt(stt)
+            .with_approval_waits(crate::turn::approval_wait::ApprovalWaits::unstarted(pool.clone(), bus, config.signal_poll)),
         pool,
         config,
         replica,
@@ -814,6 +817,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
                 thinking_budget_tokens: thinking_budget,
             },
         )
+        .with_signal_bus(signal_bus.clone(), config.signal_poll)
         .with_agent_run_api_enabled(config.agent_run_api)
         .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)

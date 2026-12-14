@@ -50,7 +50,7 @@ fn admin_api_documents_both_approval_groups() {
             "`409 not_pending`",
             "`409 arguments_mismatch`",
             "`429 too_many_streams`",
-            "within 5 seconds",
+            "There is no `202` answer",
             "30 second whole-request timeout",
             "`: keepalive` comment every 15 seconds",
             "64 streams per coordinator process and 4 per principal",

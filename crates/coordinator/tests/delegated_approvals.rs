@@ -344,6 +344,8 @@ async fn the_state_filter_and_the_paging_follow_the_owner_route() {
             rationale: Some("because".into()),
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         };
         kubeclaw_store::approval_request::insert(&d.w.pool, &a)
             .await
@@ -447,6 +449,8 @@ async fn publish(d: &D, owner: &str) -> String {
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     kubeclaw_store::approval_request::insert(&d.w.pool, &a)
         .await

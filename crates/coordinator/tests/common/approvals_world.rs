@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{grant_both, insert_channel, insert_user, rich_deps, turn_ctx};
+use kubeclaw_broker::shutdown::{Shutdown, Trigger};
 use kubeclaw_coordinator::admin::AdminState;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
+use kubeclaw_coordinator::signal_bus::SignalBus;
 use kubeclaw_coordinator::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES;
+use kubeclaw_coordinator::turn::approval_wait::ApprovalWaits;
 use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
 use kubeclaw_coordinator::{
@@ -73,7 +76,23 @@ impl OutboundSink for Sink {
     async fn send_approval_resolved(&self, _running: &str, _msg: ApprovalResolved) {}
 }
 
+/// How the owner's control is wired: the poll of its approval waiters and whether it listens on the database's `kc_approval` channel
+/// through a signal bus (as the process does) or runs on its poll alone (every notification dropped).
+#[derive(Clone, Copy)]
+pub struct Wiring {
+    pub poll: Duration,
+    pub bus: bool,
+}
+
+/// What [`world_wired`] built next to the world; dropping it stops the bus.
+pub struct Wired {
+    pub waits: Arc<ApprovalWaits>,
+    pub bus: Option<Arc<SignalBus>>,
+    _trigger: Trigger,
+}
+
 pub struct W {
+    pub wired: Option<Wired>,
     pub pool: PgPool,
     pub _g: kubeclaw_test_support::Guard,
     pub alice: PrincipalId,
@@ -151,6 +170,21 @@ pub async fn world_with(
     timeout: Duration,
     tune: impl FnOnce(AdminState) -> AdminState,
 ) -> W {
+    build(script, timeout, tune, None).await
+}
+
+/// [`world_with`] whose control is wired like a process's: its approval waiters have `wiring.poll` and, with `wiring.bus`, a signal bus
+/// on the database's LISTEN connection.
+pub async fn world_wired(script: Vec<Vec<StreamEvent>>, timeout: Duration, wiring: Wiring) -> W {
+    build(script, timeout, |s| s, Some(wiring)).await
+}
+
+async fn build(
+    script: Vec<Vec<StreamEvent>>,
+    timeout: Duration,
+    tune: impl FnOnce(AdminState) -> AdminState,
+    wiring: Option<Wiring>,
+) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     seed_password(&pool, alice).await;
@@ -184,15 +218,45 @@ pub async fn world_with(
     let sink = Arc::new(Sink::default());
     let llm = Arc::new(FakeLlm::scripted(script));
     let mut d = rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone());
-    let turns = Arc::new(
-        TurnControl::default()
-            .with_approval_timeout(timeout)
-            .with_approval_max_args_bytes(DEFAULT_APPROVAL_MAX_ARGS_BYTES),
-    );
+    let mut control = TurnControl::default()
+        .with_approval_timeout(timeout)
+        .with_approval_max_args_bytes(DEFAULT_APPROVAL_MAX_ARGS_BYTES);
+    let wired = match wiring {
+        Some(wiring) => {
+            let (trigger, shutdown) = Shutdown::channel();
+            let bus = wiring.bus.then(|| {
+                let bus = SignalBus::new();
+                bus.spawn(g.url().to_string(), shutdown.clone());
+                bus
+            });
+            if let Some(bus) = &bus {
+                tokio::time::timeout(HANG, async {
+                    while !bus.connected() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the bus connects");
+            }
+            let waits = match &bus {
+                Some(bus) => ApprovalWaits::new(pool.clone(), bus, wiring.poll, shutdown),
+                None => ApprovalWaits::poll_only(pool.clone(), wiring.poll),
+            };
+            control = control.with_approval_waits(waits.clone());
+            Some(Wired {
+                waits,
+                bus,
+                _trigger: trigger,
+            })
+        }
+        None => None,
+    };
+    let turns = Arc::new(control);
     d.turn_control = turns.clone();
     let addr = super::spawn_admin_server_tuned(pool.clone(), turns, tune).await;
     let token = super::http_login(addr, "alice", PASSWORD).await;
     W {
+        wired,
         pool,
         _g: g,
         alice,
@@ -394,4 +458,91 @@ pub async fn admin_with(w: &W, name: &str, verb: &str) -> String {
         .await;
     }
     super::http_login(w.addr, name, PASSWORD).await
+}
+
+/// A second coordinator process on `w`'s database: its own `TurnControl` (its registry holds nothing of `w`'s turns), its own admin
+/// listener, and a session of alice. A decision made through it reaches `w`'s gate only through the database.
+#[derive(Clone)]
+pub struct Peer {
+    pub turns: Arc<TurnControl>,
+    pub addr: std::net::SocketAddr,
+    pub token: String,
+    pub http: reqwest::Client,
+}
+
+pub async fn peer(w: &W) -> Peer {
+    let turns = Arc::new(TurnControl::default());
+    let addr = super::spawn_admin_server_tuned(w.pool.clone(), turns.clone(), |s| s).await;
+    let token = super::http_login(addr, "alice", PASSWORD).await;
+    Peer {
+        turns,
+        addr,
+        token,
+        http: reqwest::Client::new(),
+    }
+}
+
+impl Peer {
+    /// `POST /v1/approvals/:id/decision` as alice.
+    pub async fn decide(
+        &self,
+        id: impl std::fmt::Display,
+        decision: &str,
+        sha: &str,
+    ) -> (u16, Value) {
+        self.post(
+            &self.token,
+            &format!("/v1/approvals/{id}/decision"),
+            json!({"decision": decision, "arguments_sha256": sha}),
+        )
+        .await
+    }
+
+    /// `POST /admin/approvals/:id/deny` with `bearer`.
+    pub async fn admin_deny(&self, bearer: &str, id: impl std::fmt::Display) -> (u16, Value) {
+        self.post(bearer, &format!("/admin/approvals/{id}/deny"), Value::Null)
+            .await
+    }
+
+    async fn post(&self, bearer: &str, path: &str, body: Value) -> (u16, Value) {
+        let mut req = self
+            .http
+            .post(format!("http://{}{path}", self.addr))
+            .bearer_auth(bearer);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+/// The count of backends waiting on a lock (a decider or a gate blocked on a held row).
+pub async fn blocked(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE NOT granted")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Polls until `n` backends are blocked on a lock.
+pub async fn wait_blocked(pool: &PgPool, n: i64) {
+    tokio::time::timeout(HANG, async {
+        while blocked(pool).await < n {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{n} backends never blocked on the held row"));
+}
+
+/// `(kind, state)` of every event of approval `id`, oldest first.
+pub async fn events_of(pool: &PgPool, id: Uuid) -> Vec<(String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT kind, payload->>'state' FROM approval_event WHERE approval_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }

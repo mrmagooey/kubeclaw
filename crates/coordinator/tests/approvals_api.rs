@@ -11,7 +11,6 @@ use common::approvals_world::*;
 use common::{done, grant_role, insert_user, result_text};
 use kubeclaw_coordinator::llm::StreamEvent;
 use kubeclaw_coordinator::turn::approval::canonical_args;
-use kubeclaw_coordinator::turn::approval_row::{set_test_resolve_delay, set_test_resolve_panic};
 use kubeclaw_coordinator::turn::control::{Canceller, Owner};
 use kubeclaw_store::approval_request::{self as ar, NewApproval};
 use serde_json::{json, Value};
@@ -178,6 +177,8 @@ async fn a_pending_row_past_its_deadline_without_a_registry_entry_reads_expired(
             rationale: None,
             expires_at: chrono::Utc::now() - chrono::Duration::seconds(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -198,32 +199,19 @@ async fn cancelled_turn_answers_409_not_pending_cancelled() {
     let (status, v) = decide(&w, id, "approve", &sha).await;
     assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("cancelled")));
     assert_eq!(sends(&w), 0);
-
-    // The decision is delivered, then the row task dies before it answers: the dropped acknowledgement is a cancel.
-    let w = world(vec![batch("c1"), done()]).await;
-    let (r, id, sha) = start(&w, "c1").await;
-    set_test_resolve_panic(Some(id));
-    let (status, v) = decide(&w, id, "approve", &sha).await;
-    set_test_resolve_panic(None);
-    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("cancelled")));
-    finish(&w, r).await;
-    assert_eq!(sends(&w), 0, "an approval that did not commit never runs the tool");
-    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
 }
 
 #[tokio::test]
-async fn slow_ack_returns_202_pending() {
-    let w = world_with(vec![batch("c1"), done()], Duration::from_secs(60), |s| s.with_approval_ack_wait(Duration::from_millis(300))).await;
+async fn a_decision_answers_200_with_the_committed_row_and_never_202() {
+    let w = world(vec![batch("c1"), done()]).await;
     let (r, id, sha) = start(&w, "c1").await;
-    set_test_resolve_delay(Some((id, Duration::from_millis(2000))));
     let (status, v) = decide(&w, id, "approve", &sha).await;
-    set_test_resolve_delay(None);
-    assert_eq!(status, 202, "{v}");
-    assert_eq!((v["id"].as_str(), v["status"].as_str()), (Some(id.to_string().as_str()), Some("pending")));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((v["id"].as_str(), v["status"].as_str()), (Some(id.to_string().as_str()), Some("approved")));
     assert!(v.get("arguments").is_none());
-    // The decision still lands.
+    // The row said so before the answer: nothing is "being recorded".
+    assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
     finish(&w, r).await;
-    assert_eq!(settled_rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
     assert_eq!(sends(&w), 1);
 }
 
@@ -479,6 +467,8 @@ async fn anonymous_approvals_never_appear() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -493,7 +483,7 @@ async fn anonymous_approvals_never_appear() {
 }
 
 #[tokio::test]
-async fn stale_pending_row_is_reported_cancelled_record_failed() {
+async fn stale_pending_row_reads_expired_and_a_read_never_closes_it() {
     let w = world(vec![]).await;
     let id = Uuid::new_v4();
     ar::insert(
@@ -512,6 +502,8 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -525,14 +517,14 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
     let (_, pending) = get(&w, "/v1/approvals?status=pending").await;
     assert!(pending["items"].as_array().unwrap().is_empty(), "nothing live is pending");
     let (_, all) = get(&w, "/v1/approvals").await;
-    assert_eq!((all["items"][0]["status"].as_str(), all["items"][0]["resolution"].as_str()), (Some("cancelled"), Some("record_failed")));
+    assert_eq!(all["items"][0]["status"].as_str(), Some("expired"), "a pending row past its deadline reads expired");
     let (status, one) = get(&w, &format!("/v1/approvals/{id}")).await;
-    assert_eq!((status, one["status"].as_str(), one["resolution"].as_str()), (200, Some("cancelled"), Some("record_failed")));
+    assert_eq!((status, one["status"].as_str()), (200, Some("expired")));
     assert!(one.get("arguments").is_none());
     let (status, v) = decide(&w, id, "approve", &"0".repeat(64)).await;
-    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("cancelled")));
-    // The read closed the stored row itself.
-    assert_eq!(settled_rows(&w.pool).await, vec![("cancelled".to_string(), Some("record_failed".to_string()))]);
+    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("expired")));
+    // No read closed the stored row: the recovery pass does (`cancel_pending_for_dead_owners`).
+    assert_eq!(rows(&w.pool).await, vec![("pending".to_string(), None)]);
 }
 
 #[tokio::test]
@@ -557,6 +549,8 @@ async fn list_pages_newest_first_with_a_cursor() {
                 rationale: None,
                 expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
                 required_resources: None,
+                channel_code_hash: None,
+                owner_subject: None,
             },
         )
         .await
@@ -578,31 +572,16 @@ async fn list_pages_newest_first_with_a_cursor() {
 async fn a_just_decided_approval_is_never_reported_stale() {
     let w = world(vec![batch("c1"), done()]).await;
     let (r, id, sha) = start(&w, "c1").await;
-    // The decision removes the registry entry, but the row write is held back.
-    set_test_resolve_delay(Some((id, Duration::from_millis(1500))));
-    let (res, _ack) = {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let res = w.deps.turn_control.approvals().decide_by_id(
-            id,
-            kubeclaw_coordinator::turn::approval::IdCheck::Api { principal: w.alice, arguments_sha256: &sha },
-            kubeclaw_coordinator::turn::approval::Decision::Approve,
-            false,
-            kubeclaw_coordinator::turn::approval::Surface::Api,
-            Some(tx),
-        );
-        (res, rx)
-    };
-    assert_eq!(res, Ok(()));
-    assert!(!w.deps.turn_control.approvals().registered(id));
-    assert_eq!(rows(&w.pool).await, vec![("pending".to_string(), None)]);
-    let (status, one) = get(&w, &format!("/v1/approvals/{id}")).await;
-    assert_eq!((status, one["status"].as_str()), (200, Some("pending")));
-    let (_, all) = get(&w, "/v1/approvals").await;
-    assert_eq!(all["items"][0]["status"], "pending");
     let (status, v) = decide(&w, id, "approve", &sha).await;
-    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("pending")));
+    assert_eq!((status, v["status"].as_str()), (200, Some("approved")));
+    // The decided row reads as stored, on the very next reads: never stale, never cancelled.
+    let (status, one) = get(&w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!((status, one["status"].as_str()), (200, Some("approved")));
+    let (_, all) = get(&w, "/v1/approvals").await;
+    assert_eq!(all["items"][0]["status"], "approved");
+    let (status, v) = decide(&w, id, "approve", &sha).await;
+    assert_eq!((status, v["code"].as_str(), v["status"].as_str()), (409, Some("not_pending"), Some("approved")));
     finish(&w, r).await;
-    set_test_resolve_delay(None);
     assert_eq!(settled_rows(&w.pool).await, vec![("approved".to_string(), Some("api".to_string()))]);
 }
 

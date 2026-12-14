@@ -42,6 +42,8 @@ pub struct Adapter {
     pub ends: Arc<Mutex<Vec<String>>>,
     /// The error code of every `OutboundEnd` that carried one.
     pub end_errors: Arc<Mutex<Vec<String>>>,
+    /// The error message of every `OutboundEnd` that carried one, in the same order as `end_errors`.
+    pub end_error_messages: Arc<Mutex<Vec<String>>>,
 }
 
 pub async fn connect(grpc: &str, instance: &str) -> Adapter {
@@ -80,10 +82,13 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
     let sink = ends.clone();
     let errors = Arc::new(Mutex::new(Vec::new()));
     let err_sink = errors.clone();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let msg_sink = messages.clone();
     tokio::spawn(async move {
         while let Ok(Some(m)) = stream.message().await {
             if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
                 if let Some(err) = e.error {
+                    msg_sink.lock().unwrap().push(err.message);
                     err_sink.lock().unwrap().push(err.code);
                 }
                 sink.lock().unwrap().push(e.turn_id);
@@ -94,6 +99,7 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
         tx,
         ends,
         end_errors: errors,
+        end_error_messages: messages,
     }
 }
 
@@ -134,11 +140,16 @@ pub async fn insert_instance_and_user(pool: &PgPool, id: &str) -> Uuid {
 }
 
 pub async fn send_inbound(a: &Adapter, conv: &str, key: &str) {
+    send_text(a, conv, key, "hello").await
+}
+
+/// [`send_inbound`] with a chosen message text (a chat command such as `/approve CODE`).
+pub async fn send_text(a: &Adapter, conv: &str, key: &str, text: &str) {
     a.tx.send(ChannelMsg {
         payload: Some(channel_msg::Payload::Inbound(Inbound {
             conversation_ref: conv.into(),
             native_identity: "alice-native".into(),
-            text: "hello".into(),
+            text: text.into(),
             idempotency_key: key.into(),
             ..Default::default()
         })),
@@ -205,3 +216,54 @@ pub async fn seed_due_schedule(
         .unwrap();
     id.0
 }
+
+/// A `pending` live approval row of `principal` for the conversation [`SEEDED_CHAN`]/[`SEEDED_CONV`], with the channel code hash of
+/// `code` (uppercase), as the owner's gate leaves it while it waits, but registered nowhere: no gate waits on it, so only the row, its
+/// events and its deciders are under test. `turn` may be a real turn (its `owner_instance` must then be `owner_instance`) or a bare id
+/// of no turn row. The digest of its arguments is [`SEEDED_DIGEST`]. Returns the approval id.
+pub async fn seed_pending_approval(
+    pool: &PgPool,
+    turn: Uuid,
+    owner_instance: Uuid,
+    principal: Uuid,
+    code: &str,
+) -> Uuid {
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_instance FROM turn WHERE id = $1")
+        .bind(turn)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+    if let Some(o) = owner {
+        assert_eq!(
+            o, owner_instance,
+            "the seeded turn belongs to another replica"
+        );
+    }
+    let new = kubeclaw_store::approval_request::NewApproval {
+        id: Uuid::new_v4(),
+        principal,
+        turn_id: turn.to_string(),
+        channel_instance: SEEDED_CHAN.into(),
+        conversation_ref: SEEDED_CONV.into(),
+        tool: "mail__send".into(),
+        source: serde_json::json!({"kind": "capability", "capability": "mail"}),
+        reasons: serde_json::json!([]),
+        rewritten_by: None,
+        arguments_sha256: SEEDED_DIGEST.into(),
+        rationale: None,
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+        required_resources: None,
+        channel_code_hash: Some(kubeclaw_coordinator::turn::approval::code_hash(code)),
+        owner_subject: None,
+    };
+    kubeclaw_store::approval_request::insert(pool, &new)
+        .await
+        .unwrap();
+    new.id
+}
+
+/// The channel instance and conversation of [`seed_pending_approval`]'s rows (the process tests' own).
+pub const SEEDED_CHAN: &str = "chan-t";
+pub const SEEDED_CONV: &str = "conv-1";
+/// The arguments digest of a seeded approval.
+pub const SEEDED_DIGEST: &str = "abababababababababababababababababababababababababababababababab";

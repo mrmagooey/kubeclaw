@@ -1813,10 +1813,11 @@ pub enum EraseBy {
 }
 
 /// The conversation erase's overwrite of `approval_request.conversation_ref` with the `erased:<uuid>` placeholder the tasks and schedules get,
-/// for the rows no longer pending (a pending one is a live request its owner may still decide). The ref names the person on a direct channel
+/// for the rows no longer pending (a pending one is a live request its owner may still decide, and a decision needs its `owner_subject`,
+/// so that stays on pending rows; the same statement clears the anonymous owner's channel-native id on the others). The ref names the person on a direct channel
 /// and the rows live until the 30-day approval prune. Runs after the rationale scrub, which is keyed by the real ref.
 async fn scrub_approval_refs(tx: &mut sqlx::PgConnection, instance: &str, conversation_ref: &str, placeholder: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE approval_request SET conversation_ref = $3 WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
+    sqlx::query("UPDATE approval_request SET conversation_ref = $3, owner_subject = NULL WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
         .bind(instance)
         .bind(conversation_ref)
         .bind(placeholder)
@@ -2090,7 +2091,7 @@ async fn erase_attempt(
         .await
         .context("erase: lock runs")?;
     let cancelled_approvals: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          FROM agent_run r \
          WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
          RETURNING a.id, r.profile, r.mode",

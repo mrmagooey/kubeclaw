@@ -298,8 +298,8 @@ async fn prompt(w: &W, n: usize) -> (String, String) {
     .unwrap_or_else(|_| panic!("prompt {n} never arrived"))
 }
 
-fn decide(w: &W, conv: &str, code: &str, d: Decision) {
-    w.deps.turn_control.approvals().decide(&SlotKey::new(CHAN, conv), &Owner::new(w.alice, NATIVE), code, d).expect("decide");
+async fn decide(w: &W, conv: &str, code: &str, d: Decision) {
+    common::decide_code(&w.deps, &SlotKey::new(CHAN, conv), &Owner::new(w.alice, NATIVE), code, d).await.expect("decide");
 }
 
 async fn finish(r: Running) {
@@ -532,7 +532,7 @@ async fn approval_always_prompts_with_the_resolved_argv_and_runs_after_approve_w
     assert!(text.contains("\"stdin\":\"{\\\"a\\\":1}\"") && text.contains("\"cwd\":\"/work\"") && text.contains("\"timeout_seconds\":60"), "{text}");
     assert!(text.contains("\"settings\":{\"approval\":\"always\",\"commands\":{\"allow\":[\"/bin/cat\",\"/usr/bin/jq\"],\"mode\":\"allowlist\"},\"credentials\":[],\"image\":") && text.contains("\"network\":\"none\""), "{text}");
     assert!(text.contains("\"limits\":{\"cpu\":\"1\",\"memory\":\"512Mi\",\"output_max_bytes\":262144,\"timeout_seconds\":60,\"work_mib\":256}") && text.contains("\"run_as\":null"), "{text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
 
     let fed = w.jobs.fed_for("sandbox-gate_a");
@@ -575,11 +575,11 @@ async fn a_denied_call_does_not_suppress_the_next_prompt_but_the_same_call_is_no
     let r = spawn_turn(&w, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("\"one\""), "{text}");
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     // The other argv is asked again: the key is per call, not per tool.
     let (code, text) = prompt(&w, 2).await;
     assert!(text.contains("\"two\""), "{text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(prompts(&w), 2, "the repeat of the denied call raised no third prompt");
     let fed = w.jobs.fed_for("sandbox-key_a");
@@ -698,7 +698,7 @@ async fn the_metric_counts_each_call_once_by_outcome() {
     let unknown_before = exec_total("unknown", "refused");
     let r = spawn_turn(&w, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
     assert_eq!(exec_total("met_ok", "ok"), 1);
     assert_eq!(exec_total("met_nz", "nonzero"), 1);

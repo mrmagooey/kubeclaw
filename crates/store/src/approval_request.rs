@@ -12,11 +12,19 @@ use uuid::Uuid;
 /// Rows removed per `DELETE` in `prune_resolved_older_than`, so a large backlog is a series of short transactions.
 const PRUNE_BATCH_SIZE: i64 = 5000;
 
-const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
+pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
      (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, dd.integration AS decided_by_integration, a.required_resources";
+
+/// The `FROM` and joins every [`COLUMNS`] select shares.
+pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
+
+pub use crate::approval_live::{
+    decide_live, find_pending_by_code, get_many, owner_of_approval, pending_page, pending_page_in, state_of, Check,
+    LiveDecision, LiveOutcome, Settled,
+};
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -36,6 +44,11 @@ pub struct NewApproval {
     pub expires_at: DateTime<Utc>,
     /// The `invoke` resources the call needs (O3, migration 0106); `None` records nothing and makes the request not decidable by a delegate.
     pub required_resources: Option<Vec<String>>,
+    /// SHA-256 hex of the channel `/approve` code of a live request, stored while it is pending (cleared on every path out of `pending`);
+    /// `None` for a request with no channel code.
+    pub channel_code_hash: Option<String>,
+    /// The anonymous owner's channel-native subject (migration 0116); `None` for a linked owner. NULL never matches an anonymous decider.
+    pub owner_subject: Option<String>,
 }
 
 /// A stored approval. `username` is the principal's current username (`None` once the user is gone).
@@ -134,8 +147,9 @@ pub async fn insert_in(
 async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Option<Uuid>, parked: bool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
-         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources, \
+         channel_code_hash, owner_subject) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(a.id)
     .bind(a.principal)
@@ -152,12 +166,14 @@ async fn insert_row(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id
     .bind(agent_run_id)
     .bind(parked)
     .bind(&a.required_resources)
+    .bind(&a.channel_code_hash)
+    .bind(&a.owner_subject)
     .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, \
+const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, owner_subject = NULL, \
                            decided_by_delegate = $4, decided_grant_id = $5 WHERE id = $1 AND state = 'pending'";
 
 /// Writes the audit row and moves the approval out of `pending` in one transaction. Returns `false` (nothing
@@ -234,7 +250,7 @@ pub async fn resolve_row_by(pool: &PgPool, id: Uuid, state: &str, resolution: &s
 /// One conditional update; returns whether this call closed it.
 pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> anyhow::Result<bool> {
     let r = sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'record_failed', decided_at = now() \
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'record_failed', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          WHERE id = $1 AND state = 'pending' AND NOT parked AND expires_at < now() - $2",
     )
     .bind(id)
@@ -324,7 +340,7 @@ pub async fn cancel_pending_for_dead_owners(
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
     let n = sqlx::query(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          WHERE a.state = 'pending' AND NOT a.parked AND ( \
            EXISTS (SELECT 1 FROM turn t WHERE t.state <> 'ended' AND t.id::text = a.turn_id AND t.owner_instance = ANY($1)) \
            OR EXISTS (SELECT 1 FROM agent_run r WHERE r.id = a.agent_run_id AND r.owner_instance = ANY($1)) \
@@ -343,7 +359,7 @@ pub async fn cancel_pending_for_dead_owners(
 /// restart recovery of a turn another process owned (docs/specs/2026-11-30-v2-durable-turns.md T7). Returns how many were cancelled.
 pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &str) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE approval_request SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          WHERE turn_id = $1 AND state = 'pending' AND NOT parked",
     )
     .bind(turn_id)
@@ -366,7 +382,7 @@ pub async fn cancel_pending_for_turn_fenced(
 }
 
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
-/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Returns the number removed.
+/// `inbound::prune_inbound_seen`. Pending rows are never deleted. Also prunes the event log, but the returned count is request rows only.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
     let mut total: u64 = 0;
     loop {
@@ -385,6 +401,8 @@ pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::
             break;
         }
     }
+    // The event log (migration 0116) ages out with the rows it describes.
+    crate::approval_event::prune_older_than(pool, age).await?;
     Ok(total)
 }
 
@@ -519,7 +537,7 @@ async fn decide_parked_once(
     // changes on a row, so the head cannot differ from the locked row.
     crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), via, rationale.as_deref(), Some(run)).await?;
     let moved: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
-        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, \
+        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, owner_subject = NULL, \
                 decided_by_delegate = $8, decided_grant_id = $9 \
          WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 AND agent_run_id = $7 \
            AND (($5::uuid IS NOT NULL AND principal = $5) OR $6::bool OR ($8::uuid IS NOT NULL AND {})) \
@@ -717,7 +735,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
         if !due {
             return Ok(None);
         }
-        sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now(), channel_code_hash = NULL WHERE id = $1")
+        sqlx::query("UPDATE approval_request SET state = 'expired', resolution = 'timeout', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -737,7 +755,7 @@ async fn resolve_one_parked(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<&'
         crate::approval_notice::settle_resolved(&mut tx, &[id], Some(crate::approval_notice::Surface::Expiry)).await?;
         "expired"
     } else {
-        sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL WHERE id = $1")
+        sqlx::query("UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;

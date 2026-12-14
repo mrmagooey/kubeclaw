@@ -455,6 +455,9 @@ pub struct TurnControl {
     stt: Option<Arc<super::stt::Stt>>,
     /// The database slot waiter; `Some` in active mode only (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9).
     db_slots: Option<Arc<super::db_slots::DbSlots>>,
+    /// The owner's approval waiters (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D12): installed by the wiring in both modes, else
+    /// built poll-only on first use (a control made without the wiring, as tests do).
+    approval_waits: std::sync::OnceLock<Arc<super::approval_wait::ApprovalWaits>>,
     /// This replica's instance id, set together with the slot waiter by `with_db_slots` (active mode): the owner of the maintenance rows
     /// it writes (R7).
     instance_id: Option<uuid::Uuid>,
@@ -587,6 +590,7 @@ impl TurnControl {
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
             db_slots: None,
+            approval_waits: std::sync::OnceLock::new(),
             instance_id: None,
         }
     }
@@ -694,6 +698,25 @@ impl TurnControl {
         self.db_slots = Some(slots);
         self.instance_id = Some(instance_id);
         self
+    }
+
+    /// Installs the approval waiters (the wiring, both modes).
+    pub fn with_approval_waits(self, waits: Arc<super::approval_wait::ApprovalWaits>) -> Self {
+        let _ = self.approval_waits.set(waits);
+        self
+    }
+
+    /// The approval waiters the wiring installed, if any (the bus loop starts their dispatcher).
+    pub fn installed_approval_waits(&self) -> Option<&Arc<super::approval_wait::ApprovalWaits>> {
+        self.approval_waits.get()
+    }
+
+    /// The approval waiters: the installed set, else a poll-only set over `pool` (built once; every gate and decider of this control
+    /// shares it, so a decision committed here wakes the gate here at once).
+    pub fn approval_waits(&self, pool: &sqlx::PgPool) -> Arc<super::approval_wait::ApprovalWaits> {
+        self.approval_waits
+            .get_or_init(|| super::approval_wait::ApprovalWaits::local(pool.clone()))
+            .clone()
     }
 
     /// The replica's instance id when the control runs in active mode (`None` in single mode).

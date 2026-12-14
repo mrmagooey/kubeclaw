@@ -105,6 +105,8 @@ fn request(w: &World, id: Uuid) -> NewParkedApproval {
         rationale: None,
         expires_at: Utc::now() + Dur::minutes(30),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 
@@ -349,6 +351,8 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
             rationale: None,
             expires_at: Utc::now() + Dur::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

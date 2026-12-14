@@ -470,6 +470,8 @@ async fn pending_approval(
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await

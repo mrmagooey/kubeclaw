@@ -189,7 +189,7 @@ async fn erase_principal_rows_once(
         .fetch_all(&mut *tx)
         .await?;
     c.cancelled_approvals = sqlx::query_as(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          FROM agent_run r \
          WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
          RETURNING a.id, r.profile, r.mode",
@@ -329,6 +329,7 @@ async fn erase_principal_rows_once(
 async fn scrub_decisions_and_rationale(tx: &mut sqlx::PgConnection, user: uuid::Uuid, c: &mut PrincipalEraseCounts) -> Result<(), sqlx::Error> {
     c.delegate_decisions_cleared = clear_delegate_decisions(tx, user).await?;
     c.rationale_scrubbed = scrub_rationale(tx, user).await?;
+    scrub_owner_subjects(tx, user).await?;
     c.egress_rows_removed = crate::egress::erase_principal(tx, user).await?;
     Ok(())
 }
@@ -341,6 +342,17 @@ async fn clear_delegate_decisions(tx: &mut sqlx::PgConnection, user: uuid::Uuid)
         .execute(&mut *tx)
         .await?
         .rows_affected())
+}
+
+/// The anonymous owner's channel-native id (`approval_request.owner_subject`, a phone number for Signal) on the principal's rows that left
+/// `pending`. A pending row keeps it: a decision needs it (the erase leaves live pending requests to their owner, as it does for the
+/// conversation's).
+async fn scrub_owner_subjects(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE approval_request SET owner_subject = NULL WHERE principal = $1 AND owner_subject IS NOT NULL AND state <> 'pending'")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 /// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the model's free-text rationale can paraphrase the user; the audit facts stay.

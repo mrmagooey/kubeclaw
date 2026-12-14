@@ -261,8 +261,8 @@ async fn prompt(w: &W, n: usize) -> (String, String) {
     .unwrap_or_else(|_| panic!("prompt {n} never arrived"))
 }
 
-fn decide(w: &W, conv: &str, code: &str, d: Decision) {
-    w.deps.turn_control.approvals().decide(&key(conv), &owner(w), code, d).expect("decide");
+async fn decide(w: &W, conv: &str, code: &str, d: Decision) {
+    common::decide_code(&w.deps, &key(conv), &owner(w), code, d).await.expect("decide");
 }
 
 async fn finish(r: Running) {
@@ -467,7 +467,7 @@ async fn a_rewrite_reaches_dispatch_history_keeps_the_original_and_the_result_gu
     let w = world(send_script(original.clone()), &[guard("ga", json!({})), result_guard("gr")], cap).await;
     let r = spawn_turn(&w, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(sends(&w), 1);
     assert_eq!(mail_args_seen(&w), vec![rewritten.clone()], "dispatch received the rewritten arguments");
@@ -501,7 +501,7 @@ async fn the_approval_prompt_shows_the_rewritten_arguments_and_the_note() {
     assert!(text.contains("\narguments were modified by guard ga\n"), "the note is its own line: {text}");
     assert!(!text.contains("evil@elsewhere"), "the model's original arguments are not shown: {text}");
     assert_eq!(sends(&w), 0, "nothing ran before the decision");
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
     assert_eq!(sends(&w), 0, "a declined rewritten call never runs");
     assert!(seen(&w, 1, "c1").0.contains("declined"), "{:?}", seen(&w, 1, "c1"));
@@ -515,7 +515,7 @@ async fn the_approval_prompt_shows_the_rewritten_arguments_and_the_note() {
     let r = spawn_turn(&w2, "c1").await;
     let (code, text) = prompt(&w2, 1).await;
     assert!(!text.contains("arguments were modified"), "{text}");
-    decide(&w2, "c1", &code, Decision::Deny);
+    decide(&w2, "c1", &code, Decision::Deny).await;
     finish(r).await;
 }
 
@@ -532,7 +532,7 @@ async fn a_bidi_rewrite_is_escaped_in_the_approval_prompt() {
     let r = spawn_turn(&w, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("\\u202e") && !text.contains('\u{202e}'), "{text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(mail_args_seen(&w), vec![rewritten], "what ran is the exact value, bidi character included");
 }
@@ -559,7 +559,7 @@ async fn a_schema_invalid_rewrite_follows_on_error() {
             // open: the ORIGINAL arguments continue to the approval gate and dispatch
             let (code, text) = prompt(&w, 1).await;
             assert!(text.contains(&canonical_args(&original)) && !text.contains("arguments were modified"), "{text}");
-            decide(&w, "c1", &code, Decision::Approve);
+            decide(&w, "c1", &code, Decision::Approve).await;
             finish(r).await;
             assert_eq!(mail_args_seen(&w), vec![original]);
             assert!(guard_audit(&w).await.is_empty(), "an open failure writes no row");
@@ -973,7 +973,7 @@ async fn an_ask_on_an_ungated_tool_prompts_and_approve_runs_it() {
     assert!(text.contains("approval requested by guard ga"), "{text}");
     assert!(!text.contains("reason given by guard"), "{text}");
     assert_eq!(peeks(&w), 0, "nothing ran before the decision");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(peeks(&w), 1, "dialled once");
     assert_eq!(mail_args_seen(&w), vec![args]);
@@ -994,7 +994,7 @@ async fn an_ask_with_a_reason_shows_it_in_the_prompt() {
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("\napproval requested by guard ga\n"), "{text}");
     assert!(text.contains("reason given by guard ga: \"looks risky\""), "{text}");
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
 }
 
@@ -1015,7 +1015,7 @@ async fn a_rewrite_and_ask_prompts_with_the_rewritten_arguments_and_both_lines()
     let modified = text.find("arguments were modified by guard ga").expect(&text);
     let asked = text.find("approval requested by guard ga").expect(&text);
     assert!(modified < asked, "the rewrite line comes first: {text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(mail_args_seen(&w), vec![rewritten]);
     assert_eq!(
@@ -1029,7 +1029,7 @@ async fn a_declined_ask_refuses_with_the_declined_text_and_no_dial() {
     let w = world(peek_script(json!({})), &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
     let r = spawn_turn(&w, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
     let (text, is_error) = seen(&w, 1, "c1");
     assert!(text.contains("declined") && is_error, "{text}");
@@ -1050,10 +1050,10 @@ async fn after_declining_x_an_ask_on_y_prompts_and_x_again_repeats_without_a_pro
     let r = spawn_turn(&w, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains(&canonical_args(&x)), "{text}");
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     let (code, text) = prompt(&w, 2).await;
     assert!(text.contains(&canonical_args(&y)), "different arguments prompt again: {text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(w.sink.prompts().len(), 2, "the repeat of X did not prompt");
     assert!(seen(&w, 1, "c1").0.contains("declined"));
@@ -1074,7 +1074,7 @@ async fn a_declined_statically_gated_tool_short_circuits_a_later_asked_call() {
     let w = world(script, &[guard("ga", json!({}))], answer(mail_cap(), "ga", ask_meta(None, None))).await;
     let r = spawn_turn(&w, "c1").await;
     let (code, _) = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
     assert_eq!(w.sink.prompts().len(), 1, "the second call is declined without a prompt");
     assert!(seen(&w, 2, "c2").0.contains("declined"), "{:?}", seen(&w, 2, "c2"));
@@ -1092,7 +1092,7 @@ async fn an_ask_on_a_statically_gated_tool_prompts_once() {
     let r = spawn_turn(&w, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("approval requested by guard ga"), "{text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(w.sink.prompts().len(), 1, "one prompt, not one for the static gate and one for the ask");
     assert_eq!(sends(&w), 1);
@@ -1119,7 +1119,7 @@ async fn a_builtin_can_be_asked() {
     let r = spawn_turn(&w, "c1").await;
     let (code, text) = prompt(&w, 1).await;
     assert!(text.contains("approval requested by guard ga"), "{text}");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert!(seen(&w, 1, "c1").0.contains("pong"), "{:?}", seen(&w, 1, "c1"));
 }
@@ -1135,7 +1135,7 @@ async fn a_background_tool_is_asked_once_before_its_job_starts() {
     let r = spawn_turn(&w, "c1").await;
     let (code, _) = prompt(&w, 1).await;
     assert!(w.jobs.started().is_empty(), "no Job before the decision");
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(w.jobs.started().len(), 1, "exactly one Job after approval");
     assert_eq!(w.sink.prompts().len(), 1);
