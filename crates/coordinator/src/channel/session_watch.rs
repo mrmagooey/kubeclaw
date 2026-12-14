@@ -12,7 +12,6 @@ use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_store::channel_session;
 use sqlx::PgPool;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 
 use super::presence::SessionPresence;
 use super::registry::{ConnectionRegistry, SessionId};
@@ -37,7 +36,6 @@ pub struct SessionWatch {
 impl SessionWatch {
     pub fn new(
         pool: PgPool,
-        _me: Uuid,
         registry: Arc<ConnectionRegistry>,
         presence: Arc<SessionPresence>,
         bus: Arc<SignalBus>,
@@ -57,7 +55,9 @@ impl SessionWatch {
     }
 
     /// The outbox drain hook (Task 4 subscribes): one message, the instance id, whenever whether-or-which local session is the
-    /// instance's current one changed. A lagging receiver must treat `Lagged` as "recheck everything".
+    /// instance's current one changed. It is a broadcast with NO replay: a subscriber must do a full scan of its instances when it
+    /// starts and again on `Lagged`. A change that comes only from liveness (a peer replica going silent) has no notify behind it and
+    /// arrives with the next poll.
     pub fn subscribe_current(&self) -> broadcast::Receiver<String> {
         self.changed.subscribe()
     }
@@ -65,6 +65,8 @@ impl SessionWatch {
     /// One pass; returns how many local sessions were closed because their own row is gone.
     pub async fn pass(&self) -> usize {
         let mut closed = 0;
+        let _settled = self.presence.settled().await;
+        self.remove_ghosts().await;
         for s in self.presence.locals() {
             match channel_session::exists(&self.pool, s.row).await {
                 Ok(true) => {}
@@ -82,6 +84,23 @@ impl SessionWatch {
         }
         self.recompute().await;
         closed
+    }
+
+    /// Deletes this replica's rows that no local session stands for (an unregister whose delete failed), so no ghost stays current.
+    async fn remove_ghosts(&self) {
+        let live = self.presence.live_rows();
+        match channel_session::delete_own_except(self.presence.pool(), self.presence.me(), &live)
+            .await
+        {
+            Ok(gone) if !gone.is_empty() => {
+                tracing::warn!(
+                    rows = gone.len(),
+                    "removed channel session rows that no local session holds"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = ?e, "removing orphaned channel session rows failed"),
+        }
     }
 
     async fn recompute(&self) {

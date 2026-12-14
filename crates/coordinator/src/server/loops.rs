@@ -34,7 +34,12 @@ fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
     let presence = crate::channel::presence::SessionPresence::new(wiring.pool.clone(), me);
     wiring.registry.set_presence(presence.clone());
     let watch = crate::channel::session_watch::SessionWatch::new(
-        wiring.pool.clone(), me, wiring.registry.clone(), presence, wiring.signal_bus.clone(), wiring.config.signal_poll, shutdown.clone(),
+        wiring.pool.clone(),
+        wiring.registry.clone(),
+        presence,
+        wiring.signal_bus.clone(),
+        wiring.config.signal_poll,
+        shutdown.clone(),
     );
     watch.spawn();
 }

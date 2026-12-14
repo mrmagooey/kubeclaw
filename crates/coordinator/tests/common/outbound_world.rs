@@ -93,7 +93,6 @@ async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) 
     bus.spawn(url.to_string(), shutdown.clone());
     let watch = SessionWatch::new(
         pool.clone(),
-        id,
         registry.clone(),
         presence.clone(),
         bus.clone(),

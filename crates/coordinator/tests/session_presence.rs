@@ -327,3 +327,38 @@ async fn single_mode_still_prunes_instance_rows() {
     assert_eq!(replica_rows(&w.pool, old).await, 0);
     assert_eq!(replica_rows(&w.pool, young).await, 1);
 }
+
+#[tokio::test]
+async fn a_row_left_behind_by_a_failed_unregister_is_removed_by_the_next_pass() {
+    let w = world(2, POLL).await;
+    let (ra, rb) = (&w.replicas[0], &w.replicas[1]);
+    let a = ra.attach("c1", acks()).await;
+    let b = rb.attach("c1", acks()).await;
+    until("B to be current", || async {
+        rb.presence.current_local(&rb.registry, "c1").await == Some(b.local)
+    })
+    .await;
+    // B's session ended but its delete never landed: forget the mapping, keep the row (a failed or never-run spawned delete).
+    let ghost = rb.presence.uuid_of(b.local).unwrap();
+    rb.presence.forget_for_test(b.local);
+    assert!(exists(&w.pool, ghost).await.unwrap());
+    assert_eq!(
+        current(&w.pool, "c1").await.unwrap().unwrap().session_id,
+        ghost
+    );
+    rb.watch.pass().await;
+    assert!(
+        !exists(&w.pool, ghost).await.unwrap(),
+        "the pass removed the ghost row"
+    );
+    until("A to be current again", || async {
+        ra.presence.current_local(&ra.registry, "c1").await == Some(a.local)
+    })
+    .await;
+    assert!(
+        exists(&w.pool, ra.presence.uuid_of(a.local).unwrap())
+            .await
+            .unwrap(),
+        "live rows are kept"
+    );
+}

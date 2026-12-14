@@ -42,6 +42,9 @@ pub struct SessionPresence {
     pool: PgPool,
     me: Uuid,
     sessions: Mutex<HashMap<SessionId, (Uuid, String)>>,
+    /// Held across a register (row insert and map insert) and across the watch's row checks, so a row that exists but is not yet in
+    /// the map is never taken for a ghost.
+    settle: tokio::sync::Mutex<()>,
 }
 
 impl SessionPresence {
@@ -50,6 +53,7 @@ impl SessionPresence {
             pool,
             me,
             sessions: Mutex::new(HashMap::new()),
+            settle: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -62,6 +66,7 @@ impl SessionPresence {
         hash: &str,
     ) -> anyhow::Result<Uuid> {
         let row = Uuid::new_v4();
+        let _settled = self.settle.lock().await;
         channel_session::register(
             &self.pool,
             &NewSession {
@@ -80,6 +85,30 @@ impl SessionPresence {
         Ok(row)
     }
 
+    /// Blocks registrations while held: the watch takes it for the whole of a row check.
+    pub(crate) async fn settled(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.settle.lock().await
+    }
+
+    pub(crate) fn me(&self) -> Uuid {
+        self.me
+    }
+
+    /// The pool this presence writes through.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The row uuids of every session this replica holds.
+    pub(crate) fn live_rows(&self) -> Vec<Uuid> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(row, _)| *row)
+            .collect()
+    }
+
     /// Forgets `local` at once and deletes its row on a spawned task (a drop guard is synchronous); an error is logged.
     pub fn unregister(&self, local: SessionId) {
         let Some(row) = self.forget(local) else {
@@ -91,9 +120,15 @@ impl SessionPresence {
         let pool = self.pool.clone();
         rt.spawn(async move {
             if let Err(e) = channel_session::unregister(&pool, row).await {
-                tracing::warn!(error = ?e, session = %row, "removing a channel session row failed; the prune removes it");
+                tracing::warn!(error = ?e, session = %row, "removing a channel session row failed; the session watch removes the ghost row on its next pass");
             }
         });
+    }
+
+    /// Drops the local mapping without touching the row (the state a failed unregister delete leaves).
+    #[doc(hidden)]
+    pub fn forget_for_test(&self, local: SessionId) {
+        self.forget(local);
     }
 
     /// Drops the local mapping; returns the row uuid.
@@ -185,6 +220,7 @@ pub async fn attach_registered(
     };
     if let Err(e) = presence.register(instance_id, local, &features, hash).await {
         tracing::error!(error = ?e, instance_id, "recording the channel session failed; refusing it");
+        // Frames the attach drained to `tx` before this refusal are lost (active mode only; the outbox rows of R9 supersede the buffer).
         registry.disconnect(instance_id, &token);
         let _ = tx
             .send(Err(Status::unavailable("session registration failed")))

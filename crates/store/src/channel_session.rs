@@ -76,6 +76,29 @@ pub async fn unregister(pool: &PgPool, session_id: Uuid) -> anyhow::Result<bool>
     Ok(existed)
 }
 
+/// Deletes this replica's own rows whose `session_id` is not in `live` (rows whose delete at session end failed), notifying `kc_session`
+/// (`"<attach_seq>:<channel_instance_id>"`) for each in the same transaction; returns what was deleted as `(attach_seq, instance_id)`.
+pub async fn delete_own_except(
+    pool: &PgPool,
+    instance: Uuid,
+    live: &[Uuid],
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let mut tx = pool.begin().await?;
+    let gone: Vec<(i64, String)> = sqlx::query_as(
+        "DELETE FROM channel_session WHERE instance = $1 AND NOT (session_id = ANY($2)) \
+         RETURNING attach_seq, channel_instance_id",
+    )
+    .bind(instance)
+    .bind(live)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (seq, instance_id) in &gone {
+        notify(&mut tx, Channel::Session, &format!("{seq}:{instance_id}")).await?;
+    }
+    tx.commit().await?;
+    Ok(gone)
+}
+
 /// Whether the session's row still exists (a replica whose row is gone closes its own stream).
 pub async fn exists(pool: &PgPool, session_id: Uuid) -> anyhow::Result<bool> {
     Ok(

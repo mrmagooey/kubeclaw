@@ -229,19 +229,31 @@ impl ConnectionRegistry {
         let instances = self.instances.lock().unwrap();
         let state = instances.get(instance_id)?;
         let cur = state.cancel.as_ref()?;
-        state.sessions.iter().find(|s| Arc::ptr_eq(&s.token, cur)).map(|s| s.id)
+        state
+            .sessions
+            .iter()
+            .find(|s| Arc::ptr_eq(&s.token, cur))
+            .map(|s| s.id)
     }
 
     /// Every live session of the instance, oldest first.
     pub fn session_ids(&self, instance_id: &str) -> Vec<SessionId> {
         let instances = self.instances.lock().unwrap();
-        instances.get(instance_id).map(|s| s.sessions.iter().map(|x| x.id).collect()).unwrap_or_default()
+        instances
+            .get(instance_id)
+            .map(|s| s.sessions.iter().map(|x| x.id).collect())
+            .unwrap_or_default()
     }
 
     /// The features one live session declared.
     pub fn session_features(&self, instance_id: &str, session: SessionId) -> Option<Features> {
         let instances = self.instances.lock().unwrap();
-        instances.get(instance_id)?.sessions.iter().find(|s| s.id == session).map(|s| s.features)
+        instances
+            .get(instance_id)?
+            .sessions
+            .iter()
+            .find(|s| s.id == session)
+            .map(|s| s.features)
     }
 
     /// Registers the observer `attach` calls on every successful

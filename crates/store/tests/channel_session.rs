@@ -2,8 +2,8 @@
 
 use chrono::{Duration as Dur, Utc};
 use kubeclaw_store::channel_session::{
-    any_alive, current, current_here, exists, may_fire, newer_alive_elsewhere, prune_dead,
-    register, unregister, NewSession,
+    any_alive, current, current_here, delete_own_except, exists, may_fire, newer_alive_elsewhere,
+    prune_dead, register, unregister, NewSession,
 };
 use kubeclaw_store::coordinator_instance::{prune_old, register as register_replica, NewInstance};
 use kubeclaw_test_support::fixtures::insert_channel;
@@ -263,4 +263,34 @@ async fn unregister_notifies_kc_session_with_the_removed_seq_and_instance_only_w
             .is_err(),
         "a second unregister of a missing row notifies nothing"
     );
+}
+
+#[tokio::test]
+async fn delete_own_except_removes_only_my_rows_outside_the_live_set_and_notifies() {
+    let (pool, _g) = world().await;
+    let (me, peer) = (replica(&pool).await, replica(&pool).await);
+    let (live, _) = attach(&pool, "c1", me).await;
+    let (ghost, ghost_seq) = attach(&pool, "c2", me).await;
+    let (foreign, _) = attach(&pool, "c1", peer).await;
+    let mut l = PgListener::connect_with(&pool).await.unwrap();
+    l.listen("kc_session").await.unwrap();
+    let gone = delete_own_except(&pool, me, &[live]).await.unwrap();
+    assert_eq!(gone, vec![(ghost_seq, "c2".to_string())]);
+    assert!(!exists(&pool, ghost).await.unwrap());
+    assert!(exists(&pool, live).await.unwrap() && exists(&pool, foreign).await.unwrap());
+    let n = tokio::time::timeout(Duration::from_secs(10), l.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n.payload(), format!("{ghost_seq}:c2"));
+    assert!(delete_own_except(&pool, me, &[live])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        delete_own_except(&pool, me, &[]).await.unwrap().len(),
+        1,
+        "an empty live set removes all of mine"
+    );
+    assert!(exists(&pool, foreign).await.unwrap());
 }
