@@ -24,6 +24,9 @@ use crate::supervise::PassResult;
 /// Why a session is closed when its own row is gone.
 pub const ROW_GONE: &str = "presence_row_gone";
 
+/// What a pass saw of one instance: its local current session and the ids of its alive sessions.
+type Seen = (Option<SessionId>, Vec<Uuid>);
+
 pub struct SessionWatch {
     pool: PgPool,
     registry: Arc<ConnectionRegistry>,
@@ -32,7 +35,7 @@ pub struct SessionWatch {
     poll: Duration,
     shutdown: Shutdown,
     /// The local current session each instance had at the last pass, and the sessions that were alive.
-    last: Mutex<HashMap<String, (Option<SessionId>, Vec<Uuid>)>>,
+    last: Mutex<HashMap<String, Seen>>,
     changed: broadcast::Sender<String>,
     /// Test hook: ends the loop (see [`Self::halt_for_test`]).
     halt: CancellationToken,
