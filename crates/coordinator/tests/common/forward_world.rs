@@ -285,6 +285,20 @@ impl World {
         pool_cap: Option<usize>,
         forward: bool,
     ) -> Replica {
+        self.replica_tuned(id, live, source, pool_cap, forward, |s| s)
+            .await
+    }
+
+    /// [`Self::replica_as`] whose gateway state `tune` adjusts before it is shared (capabilities, cancel broadcast, output rules).
+    pub async fn replica_tuned(
+        &self,
+        id: Uuid,
+        live: Arc<LiveTurns>,
+        source: Option<Arc<dyn OwnerSource>>,
+        pool_cap: Option<usize>,
+        forward: bool,
+        tune: impl FnOnce(GatewayState) -> GatewayState,
+    ) -> Replica {
         let mut state = GatewayState::try_new(
             self.pool.clone(),
             Arc::new(SqlPolicyEngine::new(self.pool.clone())),
@@ -299,6 +313,7 @@ impl World {
                 kubeclaw_coordinator::gateway::permits::PoolConfig::uniform(n),
             );
         }
+        let state = tune(state);
         let source = source.unwrap_or_else(|| Arc::new(PgOwners(self.pool.clone())));
         let lookups = Counting::new(source);
         let state = Arc::new(state);
