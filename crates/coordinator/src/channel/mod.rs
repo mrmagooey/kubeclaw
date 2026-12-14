@@ -1974,7 +1974,7 @@ async fn handle_inbound_body(
                 }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
-            let declared = sink.redaction_declared_for_turn(&turn_id, &instance_id);
+            let declared = sink.redaction_declared_for_turn_for(&turn_id, &instance_id).await;
             if let Some(native_id) = attempt.native_message_id() {
                 let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id).await;
             }

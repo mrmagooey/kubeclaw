@@ -152,6 +152,7 @@ async fn delete_notifies_kc_revoke_and_cascades_sessions_and_outbound_rows() {
             frame: b"x",
             redeliver: false,
             require_session: false,
+            require_approvals: false,
         },
     )
     .await

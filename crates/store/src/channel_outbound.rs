@@ -339,6 +339,9 @@ pub struct NewFrame<'a> {
     pub redeliver: bool,
     /// Store nothing unless a session of an alive replica exists (decided in the insert statement).
     pub require_session: bool,
+    /// Store nothing unless the instance's CURRENT alive session (highest `attach_seq`) declared `approvals` (a stored feature, decision
+    /// 12); the answer is `NoSession`. Decided in the same statement as the insert, so no later switch of the current session can slip in.
+    pub require_approvals: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +368,11 @@ pub async fn enqueue_frame(
     let (exists, session_ok, id): (bool, bool, Option<i64>) = sqlx::query_as(&format!(
         "WITH c AS (SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $3 FOR SHARE), \
               s AS (SELECT (NOT $6 OR EXISTS (SELECT 1 FROM channel_session cs JOIN coordinator_instance ci ON ci.id = cs.instance \
-                                              WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL})) AS ok), \
+                                              WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL})) \
+                          AND (NOT $9 OR COALESCE((SELECT cs.features->>'approvals' = 'true' FROM channel_session cs \
+                                                   JOIN coordinator_instance ci ON ci.id = cs.instance \
+                                                   WHERE cs.channel_instance_id = $1 AND {ALIVE_SQL} \
+                                                   ORDER BY cs.attach_seq DESC LIMIT 1), false)) AS ok), \
               ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame, kind, seq, redeliver) \
                       SELECT $1, $2, $3, $4, $5, \
                              CASE WHEN $7 THEN COALESCE((SELECT max(o.seq) FROM channel_outbound o \
@@ -383,6 +390,7 @@ pub async fn enqueue_frame(
     .bind(f.require_session)
     .bind(f.kind.numbered())
     .bind(f.redeliver)
+    .bind(f.require_approvals)
     .fetch_one(&mut *conn)
     .await?;
     if !exists {

@@ -72,6 +72,8 @@ pub struct Outgoing<'a> {
     pub frame: &'a [u8],
     /// Store nothing unless a session of an alive replica exists (the text prompt and `approval_request`, plan decision 6).
     pub require_session: bool,
+    /// Store nothing unless the instance's current session declared `approvals` (the structured approval request).
+    pub require_approvals: bool,
 }
 
 /// What one drain did.
@@ -296,6 +298,7 @@ impl ActiveOutbound {
             kind,
             frame: &frame,
             require_session,
+            require_approvals: false,
         };
         self.enqueue_in_own_tx(&out).await
     }
@@ -335,6 +338,7 @@ impl ActiveOutbound {
                 frame: out.frame,
                 redeliver,
                 require_session: out.require_session,
+                require_approvals: out.require_approvals,
             },
         )
         .await
@@ -725,6 +729,7 @@ impl RegistryOutboundSink {
             kind: FrameKind::End,
             frame: &frame,
             require_session: false,
+            require_approvals: false,
         };
         active.streams.watch_end(turn_id);
         let stored = match staged {
@@ -794,8 +799,8 @@ impl RegistryOutboundSink {
 }
 
 impl RegistryOutboundSink {
-    /// Active `approvals_enabled_for` (plan decision 8): the turn's pinned session when it is local and live, else the declared features of
-    /// the instance's current session wherever it is. An unbound turn or no current session fails closed.
+    /// Active `approvals_enabled_for` (plan decision 8, controller ruling over the pin): the declared `approvals` of the instance's CURRENT
+    /// session wherever it is, the session the drain sends to. An unbound turn or no current session fails closed.
     pub(super) async fn approvals_enabled_active(
         &self,
         active: &Arc<ActiveOutbound>,
@@ -804,16 +809,10 @@ impl RegistryOutboundSink {
         let Some(instance) = self.instance_for(turn_id) else {
             return false;
         };
-        let pinned = self
-            .target_of(turn_id)
-            .and_then(|s| self.registry.session_features(&instance, s));
-        match pinned {
-            Some(features) => features.approvals,
-            None => active
-                .current_features(&instance)
-                .await
-                .is_some_and(|f| f.approvals),
-        }
+        active
+            .current_features(&instance)
+            .await
+            .is_some_and(|f| f.approvals)
     }
 
     /// Active `send_approval_request`: stored only while a session of an alive replica exists, then drained. `Delivered` means the row is
@@ -830,16 +829,18 @@ impl RegistryOutboundSink {
             .as_ref()
             .map(|a| a.conversation_ref.clone())
             .unwrap_or_default();
-        let stored = active
-            .enqueue(
-                instance,
-                running_turn_id,
-                &conversation_ref,
-                FrameKind::ApprovalRequest,
-                msg.encode_to_vec(),
-                true,
-            )
-            .await;
+        let frame = msg.encode_to_vec();
+        let out = Outgoing {
+            instance,
+            turn_id: running_turn_id,
+            conversation_ref: &conversation_ref,
+            kind: FrameKind::ApprovalRequest,
+            frame: &frame,
+            require_session: true,
+            // Decided in the insert statement: a current session without the feature stores nothing, so the gate withdraws.
+            require_approvals: true,
+        };
+        let stored = active.enqueue_in_own_tx(&out).await;
         let outcome = must_deliver_outcome(&stored);
         if let Err(e) = &stored {
             tracing::warn!(error = ?e, instance_id = instance, turn_id = running_turn_id, "storing an approval request failed");
@@ -970,6 +971,7 @@ impl RegistryOutboundSink {
             kind,
             frame,
             require_session: true,
+            require_approvals: false,
         };
         let mut tx = active.pool.begin().await?;
         let first = active

@@ -70,6 +70,7 @@ fn frame<'a>(turn: &'a str, kind: FrameKind, redeliver: bool, require: bool) -> 
         frame: turn.as_bytes(),
         redeliver,
         require_session: require,
+        require_approvals: false,
     }
 }
 
@@ -221,6 +222,31 @@ async fn require_session_stores_nothing_when_no_session_is_alive() {
     );
     // Without the requirement a waiting row is stored.
     id_of(put(&pool, &frame("t2", FrameKind::End, true, false)).await);
+}
+
+#[tokio::test]
+async fn require_approvals_follows_the_feature_of_the_current_session_only() {
+    let (pool, _g) = world().await;
+    let mut f = frame("t1", FrameKind::ApprovalRequest, false, true);
+    f.require_approvals = true;
+    assert_eq!(put(&pool, &f).await, Enqueued::NoSession, "no session");
+    attach(&pool).await;
+    assert_eq!(
+        put(&pool, &f).await,
+        Enqueued::NoSession,
+        "a session without the feature"
+    );
+    sqlx::query("UPDATE channel_session SET features = '{\"approvals\": true}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    id_of(put(&pool, &f).await);
+    // A newer session without the feature is the current one: an older session's feature does not count.
+    attach(&pool).await;
+    let mut g = frame("t2", FrameKind::ApprovalRequest, false, true);
+    g.require_approvals = true;
+    assert_eq!(put(&pool, &g).await, Enqueued::NoSession);
+    assert_eq!(count(&pool, "true").await, 1);
 }
 
 /// Drains the notifications sent so far (a sentinel is delivered after every earlier one).

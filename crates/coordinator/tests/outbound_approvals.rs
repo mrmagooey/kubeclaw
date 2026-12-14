@@ -17,6 +17,7 @@ use kubeclaw_coordinator::channel::sink::RegistryOutboundSink;
 use kubeclaw_coordinator::turn::{OutboundRich, OutboundSink};
 use kubeclaw_proto::channel::{Approval, ApprovalRequest, ApprovalResolved, Features};
 use kubeclaw_proto::prost::Message;
+use kubeclaw_store::channel_outbound::FrameKind;
 use outbound_world::{replica, until, world, Replica, HASH, REF};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -187,22 +188,43 @@ async fn the_structured_prompt_and_the_resolved_frame_arrive_in_id_order_on_b() 
 }
 
 #[tokio::test]
-async fn an_approval_request_to_a_session_that_lost_its_approvals_feature_is_claimed_and_dropped() {
+// Backstop only: the enqueue itself refuses a current session without approvals (`the_enqueue_refuses_...`); this pins the drain's own
+// drop for a row stored before the current session changed.
+async fn the_drain_claims_and_drops_an_approval_request_stored_for_a_session_without_approvals() {
     let w = world(1, LONG).await;
     let r = &w.replicas[0];
     let mut s = r.attach("c1", streaming()).await;
-    r.sink.bind_turn("t", "c1");
-    // The gate read the feature a moment ago; the session now in charge declares none.
-    assert_eq!(
-        r.sink.send_approval_request("t", "f1", request(REF)).await,
-        RouteOutcome::Delivered
-    );
+    r.active
+        .enqueue(
+            "c1",
+            "t",
+            REF,
+            FrameKind::ApprovalRequest,
+            request(REF).encode_to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.active.drain("c1").await.sent, 0);
     assert!(s.received().is_empty());
     let state = rows(&w.pool, "c1").await;
     assert_eq!(
         (state[0].1.as_str(), state[0].2.as_str(), state[0].3),
         ("approval_request", "sent", Some(r.id))
     );
+}
+
+#[tokio::test]
+async fn the_enqueue_refuses_an_approval_request_for_a_current_session_without_approvals() {
+    let w = world(1, LONG).await;
+    let r = &w.replicas[0];
+    let _s = r.attach("c1", streaming()).await;
+    r.sink.bind_turn("t", "c1");
+    assert_eq!(
+        r.sink.send_approval_request("t", "f1", request(REF)).await,
+        RouteOutcome::Dropped
+    );
+    assert!(rows(&w.pool, "c1").await.is_empty());
 }
 
 #[tokio::test]
@@ -254,6 +276,8 @@ async fn single_mode_approval_frames_stay_live_only_and_dropped_without_a_sessio
         .await;
     sink.bind_turn("t", "c1");
     sink.bind_turn("u", "c2");
+    let gone = r.attach("c2", approvals()).await;
+    assert!(r.registry.close_session("c2", gone.local, "test"));
     assert!(sink.approvals_enabled_for("t").await);
     assert_eq!(
         sink.send_approval_request("t", "f1", request(REF)).await,
@@ -276,10 +300,9 @@ async fn single_mode_approval_frames_stay_live_only_and_dropped_without_a_sessio
         ]
     );
     // No session on c2: nothing is delivered and nothing is stored.
-    assert!(!sink.approvals_enabled_for("u").await);
-    assert_ne!(
+    assert_eq!(
         sink.send_approval_request("u", "f3", request(REF)).await,
-        RouteOutcome::Delivered
+        RouteOutcome::Dropped
     );
     assert_eq!(
         sink.send_ephemeral_reply("u", "f4", REF, "text").await,
@@ -327,7 +350,15 @@ async fn approvals_enabled_for_defaults_to_the_sync_answer() {
 // ---- the gate (`prompt_and_wait`) on the real active sink ----
 
 /// Delivers the approval frames through a real active sink of replica 0 and everything else as a no-op (the gate is what is under test).
-struct Gate(Arc<RegistryOutboundSink>);
+struct Gate {
+    /// Answers the feature check, the text prompt and the resolution.
+    check: Arc<RegistryOutboundSink>,
+    /// Sends the structured request (another sink only when a test breaks that one step).
+    send: Arc<RegistryOutboundSink>,
+    /// A replica that attaches a session without approvals right after the feature check passed (the forced race).
+    switch: Mutex<Option<Arc<Replica>>>,
+    held: tokio::sync::Mutex<Vec<outbound_world::Attached>>,
+}
 
 #[async_trait::async_trait]
 impl OutboundSink for Gate {
@@ -348,8 +379,17 @@ impl OutboundSink for Gate {
         Ok(RouteOutcome::Delivered)
     }
     async fn approvals_enabled_for(&self, turn: &str) -> bool {
-        self.0.bind_turn(turn, aw::CHAN);
-        self.0.approvals_enabled_for(turn).await
+        self.check.bind_turn(turn, aw::CHAN);
+        let enabled = self.check.approvals_enabled_for(turn).await;
+        let switch = self.switch.lock().unwrap().take();
+        if let Some(r) = switch {
+            // The current session changes between the check and the enqueue.
+            self.held
+                .lock()
+                .await
+                .push(r.attach(aw::CHAN, streaming()).await);
+        }
+        enabled
     }
     async fn send_ephemeral_reply(
         &self,
@@ -358,8 +398,8 @@ impl OutboundSink for Gate {
         conversation_ref: &str,
         text: &str,
     ) -> RouteOutcome {
-        self.0.bind_turn(running, aw::CHAN);
-        self.0
+        self.check.bind_turn(running, aw::CHAN);
+        self.check
             .send_ephemeral_reply(running, fresh, conversation_ref, text)
             .await
     }
@@ -369,12 +409,12 @@ impl OutboundSink for Gate {
         fresh: &str,
         msg: ApprovalRequest,
     ) -> RouteOutcome {
-        self.0.bind_turn(running, aw::CHAN);
-        self.0.send_approval_request(running, fresh, msg).await
+        self.send.bind_turn(running, aw::CHAN);
+        self.send.send_approval_request(running, fresh, msg).await
     }
     async fn send_approval_resolved(&self, running: &str, msg: ApprovalResolved) {
-        self.0.bind_turn(running, aw::CHAN);
-        self.0.send_approval_resolved(running, msg).await
+        self.check.bind_turn(running, aw::CHAN);
+        self.check.send_approval_resolved(running, msg).await
     }
 }
 
@@ -385,9 +425,34 @@ struct Kept {
     trigger: Option<Trigger>,
 }
 
-/// A hook that builds `n` replicas on the approvals world's database (instance `chan-1`) and delivers through replica 0's sink; with
-/// `closed`, that sink's outbox sits on a pool that is already closed.
-fn hook(n: usize, closed: bool, kept: Arc<Mutex<Kept>>) -> OutboundHook {
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Open,
+    /// The whole outbox sits on a closed pool.
+    Closed,
+    /// The feature check reads the live database; the request's enqueue hits a closed pool.
+    ClosedAtEnqueue,
+    /// Replica 1 attaches a session without approvals right after the check passed.
+    SwitchAfterCheck,
+}
+
+/// A sink of replica 0's registry whose outbox sits on an already closed pool.
+async fn dead_sink(url: &str, first: &Replica) -> Arc<RegistryOutboundSink> {
+    let dead = PgPool::connect_lazy(url).unwrap();
+    dead.close().await;
+    let sink = Arc::new(RegistryOutboundSink::new(first.registry.clone()));
+    sink.set_active(ActiveOutbound::new(
+        dead,
+        first.id,
+        first.registry.clone(),
+        first.presence.clone(),
+    ));
+    sink
+}
+
+/// A hook that builds `n` replicas on the approvals world's database (instance `chan-1`, every watch halted) and delivers through
+/// replica 0's sink, broken as `mode` says.
+fn hook(n: usize, mode: Mode, kept: Arc<Mutex<Kept>>) -> OutboundHook {
     Box::new(move |pool, url| {
         Box::pin(async move {
             sqlx::query("UPDATE channel_instance SET credential_ref = $1")
@@ -398,37 +463,39 @@ fn hook(n: usize, closed: bool, kept: Arc<Mutex<Kept>>) -> OutboundHook {
             let (trigger, shutdown) = Shutdown::channel();
             let mut replicas = Vec::new();
             for _ in 0..n {
-                replicas.push(Arc::new(replica(&pool, &url, LONG, &shutdown).await));
+                let r = Arc::new(replica(&pool, &url, LONG, &shutdown).await);
+                r.watch.halt_for_test().await;
+                replicas.push(r);
             }
             let first = &replicas[0];
-            let sink = if closed {
-                let dead = PgPool::connect_lazy(&url).unwrap();
-                dead.close().await;
-                let sink = Arc::new(RegistryOutboundSink::new(first.registry.clone()));
-                sink.set_active(ActiveOutbound::new(
-                    dead,
-                    first.id,
-                    first.registry.clone(),
-                    first.presence.clone(),
-                ));
-                sink
-            } else {
-                first.sink.clone()
+            let (check, send) = match mode {
+                Mode::Closed => {
+                    let d = dead_sink(&url, first).await;
+                    (d.clone(), d)
+                }
+                Mode::ClosedAtEnqueue => (first.sink.clone(), dead_sink(&url, first).await),
+                _ => (first.sink.clone(), first.sink.clone()),
             };
+            let switch = (mode == Mode::SwitchAfterCheck).then(|| replicas[1].clone());
             let mut k = kept.lock().unwrap();
             k.replicas = replicas;
             k.trigger = Some(trigger);
-            Arc::new(Gate(sink)) as Arc<dyn OutboundSink>
+            Arc::new(Gate {
+                check,
+                send,
+                switch: Mutex::new(switch),
+                held: Default::default(),
+            }) as Arc<dyn OutboundSink>
         })
     })
 }
 
-async fn gate_world(n: usize, closed: bool) -> (aw::W, Arc<Mutex<Kept>>) {
+async fn gate_world(n: usize, mode: Mode) -> (aw::W, Arc<Mutex<Kept>>) {
     let kept = Arc::new(Mutex::new(Kept::default()));
     let w = aw::world_outbound(
         vec![aw::batch("c1"), common::done()],
         Duration::from_secs(60),
-        hook(n, closed, kept.clone()),
+        hook(n, mode, kept.clone()),
     )
     .await;
     (w, kept)
@@ -436,7 +503,7 @@ async fn gate_world(n: usize, closed: bool) -> (aw::W, Arc<Mutex<Kept>>) {
 
 #[tokio::test]
 async fn the_gate_withdraws_the_approval_when_the_outbox_cannot_enqueue_the_prompt() {
-    let (w, kept) = gate_world(1, true).await;
+    let (w, kept) = gate_world(1, Mode::Closed).await;
     let r = aw::spawn_turn(&w, "c1").await;
     aw::finish(&w, r).await;
     assert_eq!(
@@ -458,7 +525,7 @@ async fn the_gate_withdraws_the_approval_when_the_outbox_cannot_enqueue_the_prom
 
 #[tokio::test]
 async fn the_gate_withdraws_when_no_session_is_alive_anywhere() {
-    let (w, kept) = gate_world(2, false).await;
+    let (w, kept) = gate_world(2, Mode::Open).await;
     let r = aw::spawn_turn(&w, "c1").await;
     aw::finish(&w, r).await;
     assert_eq!(
@@ -492,12 +559,12 @@ async fn stored_request(pool: &PgPool) -> ApprovalRequest {
 #[tokio::test]
 async fn a_prompt_enqueued_for_a_session_on_another_replica_answers_delivered_and_the_approval_stays_pending(
 ) {
-    let (w, kept) = gate_world(2, false).await;
+    let (w, kept) = gate_world(2, Mode::Open).await;
     let b = kept.lock().unwrap().replicas[1].clone();
     let mut sb = b.attach(aw::CHAN, approvals()).await;
     let r = aw::spawn_turn(&w, "c1").await;
     let req = stored_request(&w.pool).await;
-    let id = Uuid::parse_str(&req.approval.unwrap().id).unwrap();
+    drop(req);
     // Delivered at the enqueue: the gate keeps waiting on the row, which is still pending; nothing reached B before its drain.
     assert_eq!(aw::rows(&w.pool).await, vec![("pending".to_string(), None)]);
     assert!(sb.received().is_empty());
@@ -506,13 +573,14 @@ async fn a_prompt_enqueued_for_a_session_on_another_replica_answers_delivered_an
     assert_eq!(aw::rows(&w.pool).await, vec![("pending".to_string(), None)]);
     r.handle.abort();
     let _ = r.handle.await;
-    let _ = id;
     drop(kept);
 }
 
 #[tokio::test]
-async fn send_approval_resolved_is_sent_once_by_the_owner_and_not_by_the_decider_on_b() {
-    let (w, kept) = gate_world(2, false).await;
+// Proves: the owner's gate stores the resolved frame once and it reaches B's session. That the decider never sends rests on
+// `conclude_prompt` being the only caller of `send_approval_resolved` (the approvals API has no outbound sink).
+async fn the_owner_stores_the_resolved_frame_once_and_it_reaches_b() {
+    let (w, kept) = gate_world(2, Mode::Open).await;
     let b = kept.lock().unwrap().replicas[1].clone();
     let mut sb = b.attach(aw::CHAN, approvals()).await;
     let r = aw::spawn_turn(&w, "c1").await;
@@ -537,5 +605,82 @@ async fn send_approval_resolved_is_sent_once_by_the_owner_and_not_by_the_decider
     assert_eq!(resolved, 1, "the owner's gate sends the resolution once");
     b.active.drain(aw::CHAN).await;
     assert_eq!(sb.received(), vec!["approval_request", "approval_resolved"]);
+    drop(kept);
+}
+
+#[tokio::test]
+async fn the_flag_comes_from_the_current_session_not_a_pinned_older_one() {
+    let w = world(1, LONG).await;
+    let r = &w.replicas[0];
+    let s1 = r.attach("c1", approvals()).await;
+    r.sink.bind_turn("t", "c1");
+    r.sink.pin_turn("t", s1.local);
+    assert!(r.sink.approvals_enabled_for("t").await, "S1 is current");
+    let mut s2 = r.attach("c1", streaming()).await;
+    assert!(
+        !r.sink.approvals_enabled_for("t").await,
+        "S2 is current and declares none, whatever the pin says"
+    );
+    assert_eq!(
+        r.sink
+            .send_ephemeral_reply("t", "f1", REF, "approve?")
+            .await,
+        RouteOutcome::Delivered
+    );
+    assert_eq!(s2.received(), vec!["start:f1", "end:f1"]);
+}
+
+#[tokio::test]
+async fn the_gate_sends_the_text_prompt_to_the_current_session_without_approvals() {
+    let (w, kept) = gate_world(1, Mode::Open).await;
+    let r0 = kept.lock().unwrap().replicas[0].clone();
+    let _s1 = r0.attach(aw::CHAN, approvals()).await;
+    let mut s2 = r0.attach(aw::CHAN, streaming()).await;
+    let r = aw::spawn_turn(&w, "c1").await;
+    until("the text prompt rows", || async {
+        kinds(&w.pool, aw::CHAN).await.len() == 2
+    })
+    .await;
+    assert_eq!(kinds(&w.pool, aw::CHAN).await, vec!["start", "end"]);
+    assert_eq!(s2.received().len(), 2);
+    r.handle.abort();
+    let _ = r.handle.await;
+    drop(kept);
+}
+
+#[tokio::test]
+async fn a_current_session_switched_after_the_flag_check_makes_the_enqueue_answer_no_session_and_the_gate_withdraws(
+) {
+    let (w, kept) = gate_world(2, Mode::SwitchAfterCheck).await;
+    let b = kept.lock().unwrap().replicas[1].clone();
+    let mut sb = b.attach(aw::CHAN, approvals()).await;
+    let r = aw::spawn_turn(&w, "c1").await;
+    aw::finish(&w, r).await;
+    assert_eq!(
+        aw::rows(&w.pool).await,
+        vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]
+    );
+    assert_eq!(
+        kinds(&w.pool, aw::CHAN).await,
+        Vec::<String>::new(),
+        "nothing was stored"
+    );
+    assert_eq!(b.active.drain(aw::CHAN).await.sent, 0);
+    assert!(sb.received().is_empty());
+    drop(kept);
+}
+
+#[tokio::test]
+async fn an_enqueue_error_on_the_structured_path_withdraws_the_approval() {
+    let (w, kept) = gate_world(1, Mode::ClosedAtEnqueue).await;
+    let r0 = kept.lock().unwrap().replicas[0].clone();
+    let _s = r0.attach(aw::CHAN, approvals()).await;
+    let r = aw::spawn_turn(&w, "c1").await;
+    aw::finish(&w, r).await;
+    assert_eq!(
+        aw::rows(&w.pool).await,
+        vec![("cancelled".to_string(), Some("turn_cancelled".to_string()))]
+    );
+    assert_eq!(kinds(&w.pool, aw::CHAN).await, Vec::<String>::new());
     drop(kept);
 }

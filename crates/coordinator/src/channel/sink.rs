@@ -278,6 +278,18 @@ impl RegistryOutboundSink {
             .unwrap_or(false)
     }
 
+    /// [`Self::redaction_declared_for_turn`] for the caller that can wait: in active mode the declared `redaction` of the instance's current
+    /// session (the one the drain sends to), wherever it is.
+    pub async fn redaction_declared_for_turn_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active
+                .current_features(instance_id)
+                .await
+                .is_some_and(|f| f.redaction),
+            None => self.redaction_declared_for_turn(turn_id, instance_id),
+        }
+    }
+
     /// The Start frame of `turn_id` (recording its conversation), its instance and pinned session; `None` = never bound.
     pub(super) fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
         let instance_id = self.instance_for(turn_id)?;
