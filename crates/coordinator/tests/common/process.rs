@@ -1,13 +1,15 @@
 //! Shared helpers for process-level coordinator tests: the adapter side of a gRPC session, channel/user seeding, polling, and the
 //! one-turn row summary. Moved out of `fencing_process.rs` (HA R3, Task 5).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
 use kubeclaw_proto::channel::{
-    channel_msg, coordinator_msg, ChannelMsg, CoordinatorMsg, Features, Inbound, Register,
+    channel_msg, coordinator_msg, Ack, ChannelMsg, CoordinatorMsg, Features, Inbound, Register,
 };
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -36,17 +38,107 @@ where
     }
 }
 
-/// The adapter side of one gRPC session: the sender, and every `OutboundEnd` turn id the coordinator sent on it.
+/// The adapter side of one gRPC session: the sender, and every frame the coordinator sent on it.
 pub struct Adapter {
     pub tx: mpsc::Sender<ChannelMsg>,
+    /// The turn id of every `OutboundEnd` the coordinator sent on it.
     pub ends: Arc<Mutex<Vec<String>>>,
     /// The error code of every `OutboundEnd` that carried one.
     pub end_errors: Arc<Mutex<Vec<String>>>,
     /// The error message of every `OutboundEnd` that carried one, in the same order as `end_errors`.
     pub end_error_messages: Arc<Mutex<Vec<String>>>,
+    /// Every frame in arrival order as `(kind, turn id)`: kinds `start`, `chunk`, `end`, `presence`, `redact`, `approval_request`,
+    /// `approval_resolved`, `tool_activity`, `thinking`, `other`. The turn id is empty for a frame that has none.
+    pub frames: Arc<Mutex<Vec<(String, String)>>>,
+    /// Set when the coordinator ended the stream (or it failed).
+    pub closed: Arc<AtomicBool>,
+    reader: tokio::task::JoinHandle<()>,
+    /// Ends the request half of the stream (the coordinator then sees the adapter go away).
+    hangup: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
+impl Adapter {
+    /// The turn ids of the frames of `kind`, in arrival order.
+    pub fn frames_of(&self, kind: &str) -> Vec<String> {
+        self.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k == kind)
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+
+    /// Acknowledges the End of `turn` (an `acks` adapter's answer).
+    pub async fn ack(&self, turn: &str) {
+        self.tx.send(ack_msg(turn)).await.unwrap();
+    }
+
+    /// Whether the coordinator ended this session's stream.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// The adapter drops its stream (a restart, a network loss): the reader goes away and the stream with it. The recorded frames stay.
+    pub fn close(&self) {
+        self.reader.abort();
+        if let Some(h) = self.hangup.lock().unwrap().take() {
+            let _ = h.send(());
+        }
+    }
+}
+
+fn ack_msg(turn: &str) -> ChannelMsg {
+    ChannelMsg {
+        payload: Some(channel_msg::Payload::Ack(Ack {
+            turn_id: turn.to_string(),
+            ..Default::default()
+        })),
+    }
+}
+
+/// The `(kind, turn id)` label of a frame.
+fn label(p: &coordinator_msg::Payload) -> (&'static str, String) {
+    use coordinator_msg::Payload as P;
+    match p {
+        P::OutboundStart(f) => ("start", f.turn_id.clone()),
+        P::OutboundChunk(f) => ("chunk", f.turn_id.clone()),
+        P::OutboundEnd(f) => ("end", f.turn_id.clone()),
+        P::Presence(_) => ("presence", String::new()),
+        P::Redact(_) => ("redact", String::new()),
+        P::ApprovalRequest(f) => (
+            "approval_request",
+            f.approval
+                .as_ref()
+                .map(|a| a.id.clone())
+                .unwrap_or_default(),
+        ),
+        P::ApprovalResolved(f) => ("approval_resolved", f.approval_id.clone()),
+        P::ToolActivityEvent(_) => ("tool_activity", String::new()),
+        P::ThinkingDelta(_) => ("thinking", String::new()),
+        P::Registered(_) => ("other", String::new()),
+    }
+}
+
+/// A plain adapter: no optional feature, acknowledges nothing.
 pub async fn connect(grpc: &str, instance: &str) -> Adapter {
+    let features = Features {
+        max_message_bytes: 65_536,
+        ..Default::default()
+    };
+    connect_with(grpc, instance, features, false).await
+}
+
+/// An adapter declaring `features` (`acks`, `approvals`, `streaming`, ...). With `auto_ack` it acknowledges every End at once.
+pub async fn connect_with(
+    grpc: &str,
+    instance: &str,
+    mut features: Features,
+    auto_ack: bool,
+) -> Adapter {
+    if features.max_message_bytes == 0 {
+        features.max_message_bytes = 65_536;
+    }
     let mut client = ChannelServiceClient::connect(format!("http://{grpc}"))
         .await
         .unwrap();
@@ -56,15 +148,13 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
             instance_id: instance.to_string(),
             channel_type: format!("{instance}-type"),
             version: "0.0.0".to_string(),
-            features: Some(Features {
-                max_message_bytes: 65_536,
-                ..Default::default()
-            }),
+            features: Some(features),
         })),
     })
     .await
     .unwrap();
-    let mut req = Request::new(ReceiverStream::new(rx));
+    let (hangup, hung_up) = tokio::sync::oneshot::channel::<()>();
+    let mut req = Request::new(ReceiverStream::new(rx).take_until(hung_up));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(CRED).unwrap());
     let mut stream: tonic::Streaming<CoordinatorMsg> =
@@ -84,22 +174,38 @@ pub async fn connect(grpc: &str, instance: &str) -> Adapter {
     let err_sink = errors.clone();
     let messages = Arc::new(Mutex::new(Vec::new()));
     let msg_sink = messages.clone();
-    tokio::spawn(async move {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let frame_sink = frames.clone();
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_flag = closed.clone();
+    let ack_tx = tx.clone();
+    let reader = tokio::spawn(async move {
         while let Ok(Some(m)) = stream.message().await {
-            if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
+            let Some(payload) = m.payload else { continue };
+            let (kind, turn) = label(&payload);
+            frame_sink.lock().unwrap().push((kind.to_string(), turn));
+            if let coordinator_msg::Payload::OutboundEnd(e) = payload {
                 if let Some(err) = e.error {
                     msg_sink.lock().unwrap().push(err.message);
                     err_sink.lock().unwrap().push(err.code);
                 }
-                sink.lock().unwrap().push(e.turn_id);
+                sink.lock().unwrap().push(e.turn_id.clone());
+                if auto_ack {
+                    let _ = ack_tx.send(ack_msg(&e.turn_id)).await;
+                }
             }
         }
+        closed_flag.store(true, Ordering::SeqCst);
     });
     Adapter {
         tx,
         ends,
         end_errors: errors,
         end_error_messages: messages,
+        frames,
+        closed,
+        reader,
+        hangup: Mutex::new(Some(hangup)),
     }
 }
 
