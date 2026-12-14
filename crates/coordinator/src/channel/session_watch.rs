@@ -5,6 +5,7 @@
 //! decides where routing goes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_store::{channel_session, registry as store_registry};
 use sqlx::PgPool;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::presence::SessionPresence;
 use super::registry::{ConnectionRegistry, SessionId};
@@ -31,6 +33,9 @@ pub struct SessionWatch {
     /// The local current session each instance had at the last pass.
     last: Mutex<HashMap<String, Option<SessionId>>>,
     changed: broadcast::Sender<String>,
+    /// Test hook: ends the loop (see [`Self::halt_for_test`]).
+    halt: CancellationToken,
+    stopped: AtomicBool,
 }
 
 impl SessionWatch {
@@ -51,6 +56,8 @@ impl SessionWatch {
             shutdown,
             last: Mutex::new(HashMap::new()),
             changed: broadcast::channel(256).0,
+            halt: CancellationToken::new(),
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -60,6 +67,16 @@ impl SessionWatch {
     /// arrives with the next poll.
     pub fn subscribe_current(&self) -> broadcast::Receiver<String> {
         self.changed.subscribe()
+    }
+
+    /// Stops this watch's loop and returns once it has left (an in-flight pass finished), so a test can then change the table
+    /// without a background pass racing it and run passes itself. Never used in production.
+    #[doc(hidden)]
+    pub async fn halt_for_test(&self) {
+        self.halt.cancel();
+        while !self.stopped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// One pass; returns how many local sessions were closed because their own row is gone.
@@ -90,6 +107,10 @@ impl SessionWatch {
     /// with a local session. A missing row ends them all (`instance_deleted`); a different stored hash ends those that proved another
     /// one (`credential_rotated`; the hash-keyed revoke leaves a session that already proved the new hash alone). Returns how many
     /// instances had a session revoked. A failed read changes nothing and is retried by the next wake or poll.
+    ///
+    /// The read and the revoke are not one atomic step: a session that attaches between them with the new credential is spared by the
+    /// hash-keyed revoke, and one that attached with the old credential after the read is caught by the next pass or its own
+    /// post-attach re-check.
     pub async fn revoke_pass(&self) -> usize {
         let instances: Vec<String> = self
             .presence
@@ -190,6 +211,12 @@ impl SessionWatch {
                 handle.pass(PassResult::Ok);
                 tokio::select! {
                     _ = &mut stop => {
+                        this.stopped.store(true, Ordering::SeqCst);
+                        handle.finish();
+                        return;
+                    }
+                    _ = this.halt.cancelled() => {
+                        this.stopped.store(true, Ordering::SeqCst);
                         handle.finish();
                         return;
                     }

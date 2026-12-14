@@ -128,19 +128,18 @@ async fn a_lost_revoke_notify_is_covered_by_the_poll() {
 
 #[tokio::test]
 async fn a_session_that_reconnected_with_the_new_credential_is_not_severed() {
-    let w = world(1, POLL).await;
+    let w = world(1, Duration::from_secs(3600)).await;
     let r = &w.replicas[0];
     set_credential(&w.pool, H1).await;
     let old = r.attach_as("c1", Features::default(), H1).await;
-    let new = r.attach_as("c1", Features::default(), H2).await;
+    // The real order: the rotation commits, then the adapter reconnects with the new credential. The loop is stopped so only the
+    // explicit passes below run.
+    r.watch.halt_for_test().await;
     set_credential(&w.pool, H2).await;
-    // The running watch loop races a direct call, so assert on the sessions, not on who severed them.
-    r.watch.revoke_pass().await;
-    assert!(cancelled_within(&old, 2 * POLL).await);
-    assert!(
-        !cancelled_within(&new, 2 * POLL).await,
-        "it already proved the new hash"
-    );
+    let new = r.attach_as("c1", Features::default(), H2).await;
+    assert_eq!(r.watch.revoke_pass().await, 1);
+    assert!(old.token.is_cancelled());
+    assert!(!new.token.is_cancelled(), "it already proved the new hash");
     assert_eq!(r.watch.revoke_pass().await, 0, "nothing left to sever");
 }
 
@@ -329,11 +328,14 @@ async fn consumed(pool: &PgPool) -> (i64, i64, i64) {
 
 /// A session attached with the real credential `cred`, linked user `alice`.
 async fn session(mode: Mode) -> (World, Tx, Rx) {
-    let w = world(1, POLL).await;
+    // The active leg's watch is stopped once the session is attached: the table is then changed without a notify, and no background
+    // pass (the attach wake, a resync or a poll) can sever the session before the inbound reaches the admission re-check.
+    let w = world(1, Duration::from_secs(3600)).await;
     set_credential(&w.pool, &hash_credential("cred")).await;
     link_identity(&w.pool, "alice").await;
     let addr = serve(&w, mode).await;
     let (tx, rx) = connect(addr).await;
+    w.replicas[0].watch.halt_for_test().await;
     (w, tx, rx)
 }
 
@@ -392,10 +394,6 @@ async fn database_error_refuses(mode: Mode) {
         SESSION_REVOKED_CODE,
         "{mode:?}"
     );
-    sqlx::query("ALTER TABLE channel_instance RENAME COLUMN credential_ref_gone TO credential_ref")
-        .execute(&w.pool)
-        .await
-        .unwrap();
     assert_eq!(
         consumed(&w.pool).await,
         before,
@@ -410,7 +408,7 @@ async fn a_database_error_at_the_recheck_refuses_the_inbound() {
 }
 
 /// An identity nobody linked is refused by the identity step; with a stale hash the re-check answers first, so it comes before
-/// identity, quota and hooks (every later step).
+/// identity, quota and hooks (every later step; the quota and hook steps themselves are not observed).
 async fn recheck_comes_first(mode: Mode) {
     let (w, tx, mut rx) = session(mode).await;
     let unlinked = run(&tx, &mut rx, inbound("stranger", "k1")).await;
@@ -429,7 +427,7 @@ async fn recheck_comes_first(mode: Mode) {
 }
 
 #[tokio::test]
-async fn the_recheck_runs_before_quota_and_hooks() {
+async fn the_recheck_runs_before_identity_and_every_later_step() {
     recheck_comes_first(Mode::Single).await;
     recheck_comes_first(Mode::Active).await;
 }

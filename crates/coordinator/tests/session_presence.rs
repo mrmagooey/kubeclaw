@@ -330,18 +330,16 @@ async fn single_mode_still_prunes_instance_rows() {
 
 #[tokio::test]
 async fn a_row_left_behind_by_a_failed_unregister_is_removed_by_the_next_pass() {
-    // A very long poll: only signals wake the watches, and B's bus drops them once B is current, so the test's own pass is the first to heal.
     let w = world(2, Duration::from_secs(3600)).await;
     let (ra, rb) = (&w.replicas[0], &w.replicas[1]);
-    // B's bus drops every notify and its first (connect) resync is past, so B's watch loop cannot run before the test's own pass.
-    until("B's bus to connect", || async { rb.bus.connected() }).await;
-    rb.bus.drop_notifications(true);
     let a = ra.attach("c1", acks()).await;
     let b = rb.attach("c1", acks()).await;
     until("B to be current", || async {
         rb.presence.current_local(&rb.registry, "c1").await == Some(b.local)
     })
     .await;
+    // B's loop is stopped (an in-flight pass finished), so no initial, resync or signal pass can run between the ghost and the test's pass.
+    rb.watch.halt_for_test().await;
     // B's session ended but its delete never landed: forget the mapping, keep the row (a failed or never-run spawned delete).
     let ghost = rb.presence.uuid_of(b.local).unwrap();
     rb.presence.forget_for_test(b.local);
