@@ -42,7 +42,11 @@ impl Principals {
 /// One yielded event: the table id as `seq`.
 pub type TableItem = Arc<Sequenced<ApprovalEvent>>;
 
+/// The principals a source loads rows for, shared with the stream that owns it (which updates it as its candidates change).
+pub type Wanted = Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>;
+
 pub struct TableSource {
+    wanted: Option<Wanted>,
     pool: PgPool,
     sub: Subscription<ApprovalTopic>,
     poll: Duration,
@@ -61,6 +65,7 @@ impl TableSource {
         principals: Principals,
     ) -> Self {
         TableSource {
+            wanted: None,
             pool,
             sub: bus.subscribe::<ApprovalTopic>(),
             poll,
@@ -68,6 +73,12 @@ impl TableSource {
             principals,
             batch: VecDeque::new(),
         }
+    }
+
+    /// Loads rows only for events of the principals in `wanted` (the others are passed over unread).
+    pub fn wanting(mut self, wanted: Wanted) -> Self {
+        self.wanted = Some(wanted);
+        self
     }
 
     /// The next event, waiting on a signal or the poll while there is none. Every wake just reads again.
@@ -91,14 +102,23 @@ impl TableSource {
     /// Reads the next batch into the buffer; `false` when there was nothing new.
     async fn fill(&mut self) -> anyhow::Result<bool> {
         let filter = self.principals.filter();
-        let events =
+        let all =
             approval_event::read_after(&self.pool, self.after, filter.as_deref(), BATCH).await?;
-        let Some(last) = events.last() else {
+        let events = &all;
+        let Some(last) = all.last() else {
             return Ok(false);
         };
+        let events: Vec<&EventRow> = events
+            .iter()
+            .filter(|e| self.is_wanted(e.principal))
+            .collect();
         let ids: Vec<Uuid> = events.iter().map(|e| e.approval_id).collect();
-        let rows = approval_request::get_many(&self.pool, &ids).await?;
-        for ev in &events {
+        let rows = if ids.is_empty() {
+            Vec::new()
+        } else {
+            approval_request::get_many(&self.pool, &ids).await?
+        };
+        for ev in events {
             // A row that is gone (erased, pruned) is skipped; `after` still moves past it.
             if let Some(row) = rows.iter().find(|r| r.id == ev.approval_id) {
                 self.batch.push_back(render(ev, ApprovalView::from(row)));
@@ -106,6 +126,16 @@ impl TableSource {
         }
         self.after = last.id;
         Ok(true)
+    }
+}
+
+impl TableSource {
+    fn is_wanted(&self, principal: Uuid) -> bool {
+        self.wanted.as_ref().is_none_or(|w| {
+            w.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&principal)
+        })
     }
 }
 

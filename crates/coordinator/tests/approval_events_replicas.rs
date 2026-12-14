@@ -325,8 +325,9 @@ async fn an_id_older_than_the_pruned_events_resets_with_expired_then_snapshots()
 }
 
 #[tokio::test]
-async fn the_snapshot_id_is_the_head_read_before_the_rows_and_a_created_event_between_is_not_repeated(
-) {
+// Unforced part: an event created between the head read and the row read cannot be injected (no hook between the two reads); that case rests
+// on `Reflected::snapshot_shows`. The forced lock test below covers the head being read under the event lock.
+async fn the_snapshot_id_is_the_head_and_events_at_or_below_it_are_not_repeated() {
     let r = rig(Duration::from_millis(100)).await;
     let (x, y) = (
         pending(&r.pool, "alice").await,

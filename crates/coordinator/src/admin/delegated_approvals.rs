@@ -397,12 +397,19 @@ struct Feed {
     headers: HeaderMap,
     caller: PrincipalId,
     candidates: Candidates,
+    /// The owners of `candidates`, shared with the table source so it loads no rows for anyone else.
+    wanted: approval_stream::Wanted,
     shown: Reflected,
 }
 
 type Item = Arc<Sequenced<ApprovalEvent>>;
 
 impl Feed {
+    /// Publishes the current candidate owners to the table source.
+    fn sync_wanted(&self) {
+        *self.wanted.lock().unwrap_or_else(|e| e.into_inner()) = self.candidates.owners();
+    }
+
     /// The owner and event name of `ev`, when it is worth a grant check at all (a candidate owner; a `created` the snapshot already showed
     /// is not).
     fn worth_checking<'e>(
@@ -433,6 +440,7 @@ impl Feed {
             .flatten();
         let Some(grant) = grant else {
             self.candidates.labels.remove(&owner);
+            self.sync_wanted();
             return None;
         };
         let who = Delegate::new(self.state.policy.as_ref(), self.caller);
@@ -487,6 +495,7 @@ impl Feed {
             .map_err(internal)?;
         let items = self.items(&visible).await?;
         self.candidates = Candidates::of(&all);
+        self.sync_wanted();
         self.shown.high_water = head as u64;
         Ok(sse::snapshot(
             &sse::numeric_event_id(head),
@@ -555,6 +564,7 @@ impl sse::Feed<Item> for Feed {
             Ok(frame) => vec![frame],
             Err(_) => {
                 self.candidates = Candidates::default();
+                self.sync_wanted();
                 self.shown.in_snapshot.clear();
                 let head = approval_event::head(&self.state.pool)
                     .await
@@ -577,6 +587,7 @@ impl sse::Feed<Item> for Feed {
             Err(e) if matches!(e.status.as_u16(), 401 | 403) => return None,
             Err(_) => {
                 self.candidates = Candidates::default();
+                self.sync_wanted();
                 return Some(Out::default());
             }
         }
@@ -584,6 +595,7 @@ impl sse::Feed<Item> for Feed {
             Ok(targets) => Candidates::of(&targets),
             Err(_) => Candidates::default(),
         };
+        self.sync_wanted();
         Some(Out::default())
     }
 }
@@ -615,6 +627,7 @@ async fn events_route(
         headers: headers.clone(),
         caller,
         candidates: Candidates::of(&all),
+        wanted: Default::default(),
         shown: Reflected::default(),
     };
     // `start` reads the event head BEFORE any snapshot below reads its rows.
@@ -643,6 +656,8 @@ async fn events_route(
             feed.shown.high_water,
         ),
     };
+    feed.sync_wanted();
+    let wanted = feed.wanted.clone();
     // Every owner, not only today's grantors: a grant created while the stream is open starts delivering at the next keepalive.
     let source = TableSource::open(
         state.pool.clone(),
@@ -650,7 +665,8 @@ async fn events_route(
         state.signal_poll,
         after as i64,
         Principals::Any,
-    );
+    )
+    .wanting(wanted);
     Ok(Sse::new(sse::drive(
         source,
         feed,
