@@ -523,12 +523,12 @@ async fn a_foreign_principal_gets_404_a_wrong_digest_409_and_nothing_changes() {
     assert_eq!(run_status(&w.pool).await, "waiting");
     assert!(approval_audits(&w.pool).await.is_empty());
     assert_eq!(["approved", "denied", "expired", "cancelled"].map(|o| outcome(&w.profile, o)), [0; 4]);
-    // A pending parked row is never stale-closed by a read, whatever its expiry says.
+    // A pending parked row is never closed by a read, whatever its expiry says; the views render it `expired` past its deadline.
     sqlx::query("UPDATE approval_request SET expires_at = now() - interval '10 minutes'").execute(&w.pool).await.unwrap();
     let (_, all) = api(&w.a, &w.a.alice, "GET", "/v1/approvals", None).await;
-    assert_eq!(all["items"][0]["status"], "pending", "{all}");
+    assert_eq!(all["items"][0]["status"], "expired", "{all}");
     let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
-    assert_eq!(one["status"], "pending");
+    assert_eq!(one["status"], "expired");
     assert!(one.get("arguments").is_none(), "no arguments once it is past its expiry");
     assert_eq!(requests(&w.pool).await[0].1, "pending", "the read closed nothing");
 }
