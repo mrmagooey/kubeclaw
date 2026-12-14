@@ -175,12 +175,32 @@ async fn a_resumed_body_buffers_its_end_on_an_empty_registry_and_the_next_attach
         stored.resume_count, 1,
         "recovery resumed the row: {stored:?}"
     );
+    // The body ran past `bind_resumed` and completed: a refused body would also buffer an End (the coded `coordinator_restarted` one, through
+    // `end_recovered`), which would make the buffering check below pass for the wrong reason.
+    assert_eq!(
+        stored.end_reason,
+        Some(kubeclaw_store::turn::EndReason::Completed),
+        "the resumed body completed, it was not refused: {stored:?}"
+    );
     let (tx, mut rx) = mpsc::channel(16);
     registry.attach("c1".into(), Features::default(), tx, HASH.into());
+    let mut received = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let Some(Payload::OutboundEnd(m)) = frame.expect("no stream error").payload {
+            received.push(m);
+        }
+    }
     assert_eq!(
-        ends(&mut rx),
-        vec![format!("end:{turn}")],
-        "the resumed End was buffered, not dropped: the next attach receives it"
+        received.len(),
+        1,
+        "the resumed End was buffered, not dropped: the next attach receives it once"
+    );
+    let end = &received[0];
+    assert_eq!(end.turn_id, turn.to_string());
+    assert!(end.error.is_none(), "a normal End, not a refusal: {end:?}");
+    assert_eq!(
+        end.text, "the fare is unchanged",
+        "the model's reply of the resumed body"
     );
 }
 

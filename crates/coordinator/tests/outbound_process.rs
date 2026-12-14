@@ -563,13 +563,36 @@ async fn a_schedule_is_fired_by_the_replica_holding_the_adapter() {
     r.stub.release(8);
     let on_b = connect(&r.b.grpc, CHAN).await;
     wait_sessions(&r.pool, 1).await;
-    // Six due schedules: without the rule each would be fired by whichever replica ticks first, so all six landing on B by chance is
-    // improbable (the negative control of the rule).
-    const SCHEDULES: usize = 6;
-    for i in 0..SCHEDULES {
+    // Freeze B right after one of its heartbeats, so its session stays alive for the whole window (alive = a heartbeat within 15 s). A,
+    // which holds no session, then ticks at least once while the schedules are due; without the rule it would fire them.
+    let seen = |pool: PgPool, id: Uuid| async move {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT last_seen_at FROM coordinator_instance WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = seen(r.pool.clone(), r.b_id).await;
+    until("a fresh heartbeat of B", || async {
+        (seen(r.pool.clone(), r.b_id).await > before).then_some(())
+    })
+    .await;
+    r.b.sigstop();
+    for i in 0..2 {
         seed_due_schedule(&r.pool, CHAN, r.user, &format!("conv-s{i}"), "ping").await;
     }
-    nth_turn(&r.pool, SCHEDULES).await;
+    // Longer than one full schedule poll (5 s) and shorter than the 15 s a silent B stays alive.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(
+        turn_ids(&r.pool).await.is_empty(),
+        "A holds no session and must not fire while B's session is alive\n{}",
+        r.logs()
+    );
+    // B thaws and fires both.
+    r.b.sigcont();
+    nth_turn(&r.pool, 2).await;
     let turns = turn_ids(&r.pool).await;
     for turn in &turns {
         turn_ended(&r.pool, turn).await;
@@ -584,13 +607,13 @@ async fn a_schedule_is_fired_by_the_replica_holding_the_adapter() {
             .unwrap();
     assert_eq!(
         owners,
-        vec![r.b_id; SCHEDULES],
-        "the replica holding the adapter fired all of them\n{ctx}"
+        vec![r.b_id; 2],
+        "the replica holding the adapter fired both\n{ctx}"
     );
     assert_eq!(turn_ids(&r.pool).await, turns, "each fired once\n{ctx}");
     assert_eq!(
         on_b.frames_of("start").len() + on_b.frames_of("end").len(),
-        2 * SCHEDULES,
+        4,
         "{:?}\n{ctx}",
         pairs(&on_b)
     );
@@ -610,9 +633,10 @@ async fn a_schedule_with_no_adapter_fires_after_ten_seconds() {
         .bind(secs)
         .execute(&r.pool)
     };
-    // Three seconds overdue, and still under ten after the settle window: no replica may fire it yet.
-    overdue(3).await.unwrap();
-    tokio::time::sleep(SETTLE).await;
+    // Two seconds overdue, and still under ten after a window longer than one schedule poll (5 s), so both replicas ticked at least once
+    // while it was due: neither may fire it yet.
+    overdue(2).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(6000)).await;
     assert!(
         turn_ids(&r.pool).await.is_empty(),
         "a schedule due for under ten seconds waits for an adapter\n{}",
