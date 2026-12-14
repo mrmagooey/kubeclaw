@@ -160,9 +160,14 @@ impl StreamStates {
         self.turns.lock().unwrap().remove(turn_id);
     }
 
-    /// The sink starts waiting for the End of `turn_id` to be sent by this replica.
-    fn watch_end(&self, turn_id: &str) {
+    /// The sink starts waiting for the End of `turn_id` to be sent by this replica. The returned guard stops the watch when it is
+    /// finished or dropped, so a turn that is aborted mid-send cannot leak the entry.
+    fn watch_end<'a>(&'a self, turn_id: &'a str) -> EndWatch<'a> {
         self.ends.lock().unwrap().insert(turn_id.to_string(), false);
+        EndWatch {
+            streams: self,
+            turn_id,
+        }
     }
 
     fn end_sent(&self, turn_id: &str) {
@@ -174,6 +179,25 @@ impl StreamStates {
     /// Stops watching; whether some drain of this replica sent the End meanwhile.
     fn unwatch_end(&self, turn_id: &str) -> bool {
         self.ends.lock().unwrap().remove(turn_id).unwrap_or(false)
+    }
+}
+
+/// The watch of one turn's End row ([`StreamStates::watch_end`]): ends with [`EndWatch::finish`], or on drop when the turn is aborted.
+struct EndWatch<'a> {
+    streams: &'a StreamStates,
+    turn_id: &'a str,
+}
+
+impl EndWatch<'_> {
+    /// Stops watching; whether some drain of this replica sent the End meanwhile.
+    fn finish(self) -> bool {
+        self.streams.unwatch_end(self.turn_id)
+    }
+}
+
+impl Drop for EndWatch<'_> {
+    fn drop(&mut self) {
+        self.streams.unwatch_end(self.turn_id);
     }
 }
 
@@ -411,6 +435,8 @@ impl ActiveOutbound {
     /// replica is alive, else the instance's current session. This replica's own session is authoritative when the target is local, else
     /// the row's stored features (plan decision 12). `None` with no alive session or on an error.
     pub async fn target_features(&self, instance: &str, origin: Option<Uuid>) -> Option<Features> {
+        // The table query comes before the local fast path, also when the target is local: only the table says which session is effective
+        // (the origin while alive, else the highest `attach_seq`). The local registry then only supplies that session's features.
         let row = match kubeclaw_store::channel_session::effective(&self.pool, instance, origin)
             .await
         {
@@ -790,7 +816,7 @@ impl RegistryOutboundSink {
             require_approvals: false,
             origin: active.origin_of(parts.target),
         };
-        active.streams.watch_end(turn_id);
+        let watch = active.streams.watch_end(turn_id);
         let stored = match staged {
             Some((fence, reason)) => self.enqueue_staged_end(active, &out, fence, reason).await,
             None => active
@@ -802,7 +828,7 @@ impl RegistryOutboundSink {
             active.drain(instance).await;
         }
         // Whichever drain of this replica sent the End (this one, or the loop's that got there first) counts.
-        let sent_here = active.streams.unwatch_end(turn_id);
+        let sent_here = watch.finish();
         match stored {
             Ok(Enqueued::Stored { .. }) => {
                 if sent_here {
@@ -1124,9 +1150,22 @@ mod tests {
         assert_eq!(streams.target("t"), StreamTarget::Route(Some(SessionId(4))));
         streams.release("t");
         assert_eq!(streams.target("t"), StreamTarget::Drop);
-        streams.watch_end("t");
+        let watch = streams.watch_end("t");
         streams.end_sent("t");
-        assert!(streams.unwatch_end("t"));
+        assert!(watch.finish());
         assert!(!streams.unwatch_end("t"));
+    }
+
+    #[test]
+    fn an_end_watch_that_is_dropped_leaves_no_entry() {
+        let streams = StreamStates::default();
+        {
+            let _aborted = streams.watch_end("t");
+            assert_eq!(streams.ends.lock().unwrap().len(), 1);
+        }
+        assert!(streams.ends.lock().unwrap().is_empty(), "no leaked entry");
+        let finished = streams.watch_end("u");
+        assert!(!finished.finish(), "no End was sent meanwhile");
+        assert!(streams.ends.lock().unwrap().is_empty());
     }
 }

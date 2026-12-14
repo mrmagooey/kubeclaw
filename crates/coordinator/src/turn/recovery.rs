@@ -57,6 +57,7 @@ use super::metrics::{note_recovered, note_resume};
 use super::resume::ResumedTurn;
 use super::resume_decide::{decide, DbFacts, Outcome, ResumeCfg};
 use super::TurnDeps;
+use crate::channel::registry::RouteOutcome;
 use crate::channel::sink::RegistryOutboundSink;
 use crate::channel::Dequeued;
 
@@ -1195,9 +1196,7 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
             None
         };
         // An End that already existed (plan decision 11: the first End of a turn wins) means the cancel was audited with it.
-        if s.reason == EndReason::Cancelled
-            && ended != Some(crate::channel::registry::RouteOutcome::Deduped)
-        {
+        if s.reason == EndReason::Cancelled && ended != Some(RouteOutcome::Deduped) {
             audit_gate_cancel(rec, &s.row).await;
         }
     }
@@ -1335,10 +1334,9 @@ pub async fn settle_scheduled_pending(
     sink: &RegistryOutboundSink,
     turn_id: &str,
     instance_id: &str,
-    outcome: crate::channel::registry::RouteOutcome,
+    outcome: RouteOutcome,
     fence: Option<&Fence>,
 ) {
-    use crate::channel::registry::RouteOutcome;
     if let Some(f) = fence {
         if matches!(
             kubeclaw_store::fence::state(&deps.pool, f).await,
@@ -1359,15 +1357,15 @@ pub async fn settle_scheduled_pending(
 }
 
 /// Sends the coded End of an ended row, records that the End path took it and returns the route outcome (`Deduped`: an End of the turn
-/// already existed). A scheduled turn's pending delivery is cleared when its End
-/// was delivered or cannot be redelivered (a non-acks instance buffers in memory only), so a lost End never wedges the schedule.
+/// already existed). A scheduled turn's pending delivery is cleared when its End was delivered or cannot be redelivered (a non-acks
+/// instance buffers in memory only), so a lost End never wedges the schedule.
 async fn send_end(
     deps: &TurnDeps,
     sink: &RegistryOutboundSink,
     row: &TurnRow,
     reason: EndReason,
     lease_lost: bool,
-) -> crate::channel::registry::RouteOutcome {
+) -> RouteOutcome {
     let turn_id = row.id.to_string();
     let outcome = sink
         .end_recovered(
@@ -1377,7 +1375,6 @@ async fn send_end(
             end_error(reason, lease_lost),
         )
         .await;
-    use crate::channel::registry::RouteOutcome;
     // Defence in depth: a `turn` row references `channel_instance` (ON DELETE CASCADE), so a claimed row's instance exists; this only
     // covers an instance deleted between the claim and the End, and then the row is simply left for retention.
     if outcome == RouteOutcome::UnknownInstance {

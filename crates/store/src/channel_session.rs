@@ -38,6 +38,12 @@ const ALIVE_SESSIONS: &str =
 /// expressions, either may be a placeholder): the origin session when its row exists and its replica is alive, else the alive session
 /// with the highest `attach_seq`; `select` is what to read from the chosen row (`cs.session_id`, `cs.features`...). NULL with no alive
 /// session. One definition for the enqueue's feature test and for the drain's read, so they cannot disagree.
+///
+/// Liveness is read per statement, so the answer can change between two statements. Two windows follow, both accepted: an `acks` End
+/// whose first send is unacknowledged is resent on whatever session is effective at the resend, so while the origin flaps (alive, dead,
+/// alive) the same End may be sent on two sessions (at-least-once; the adapter dedupes by turn id); and a turn's Start and End may land
+/// on different sessions when its origin goes dead (or comes back) between the two enqueues, the End then falling back to the current
+/// session (the ruled fallback: a dead origin must not strand the End).
 pub(crate) fn effective_sql(select: &str, instance: &str, origin: &str) -> String {
     format!(
         "(SELECT {select} FROM {ALIVE_SESSIONS} WHERE cs.channel_instance_id = {instance} AND {ALIVE_SQL} \

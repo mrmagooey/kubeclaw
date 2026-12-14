@@ -409,6 +409,10 @@ pub enum Enqueued {
 /// brand-new conversation sends its Start before the conversation row is created. The turn row is read `FOR SHARE` in the same
 /// statement (only when the conversation row is missing), so an erase that deletes the turn serialises with the insert; with neither row
 /// the answer stays `NoConversation`.
+///
+/// `require_approvals` is tested inside the insert statement against the sessions committed before that statement's snapshot, so it is
+/// race-free only against those: a session that attaches or ends while the statement runs is not seen. The drain's claim-and-drop of a
+/// frame whose effective target lacks the feature at send time is the backstop.
 pub async fn enqueue_frame(
     conn: &mut PgConnection,
     f: &NewFrame<'_>,

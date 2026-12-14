@@ -24,6 +24,9 @@ use crate::supervise::PassResult;
 /// Why a session is closed when its own row is gone.
 pub const ROW_GONE: &str = "presence_row_gone";
 
+/// How long [`SessionWatch::halt_for_test`] waits for the loop to leave before it panics.
+const HALT_WAIT: Duration = Duration::from_secs(30);
+
 /// What a pass saw of one instance: its local current session and the ids of its alive sessions.
 type Seen = (Option<SessionId>, Vec<Uuid>);
 
@@ -79,9 +82,19 @@ impl SessionWatch {
     #[doc(hidden)]
     pub async fn halt_for_test(&self) {
         self.halt.cancel();
-        while !self.stopped.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let left = async {
+            while !self.stopped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(HALT_WAIT, left)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "halt_for_test: the session watch did not leave its loop within {HALT_WAIT:?} \
+                 (a pass is stuck, or `spawn` was never called on this watch)"
+                )
+            });
     }
 
     /// One pass; returns how many local sessions were closed because their own row is gone.
@@ -215,17 +228,19 @@ impl SessionWatch {
         let mut sub = self.bus.subscribe::<SessionTopic>();
         let mut revoke_sub = self.bus.subscribe::<RevokeTopic>();
         crate::supervise::spawn_loop("channel_session_watch", move |handle| async move {
-            let mut stop = Box::pin(this.shutdown.clone().wait());
+            // Process shutdown and the test halt end the loop the same way.
+            let (shutdown, halt) = (this.shutdown.clone(), this.halt.clone());
+            let mut stop = Box::pin(async move {
+                tokio::select! {
+                    _ = shutdown.wait() => {}
+                    _ = halt.cancelled() => {}
+                }
+            });
             loop {
                 this.pass().await;
                 handle.pass(PassResult::Ok);
                 tokio::select! {
                     _ = &mut stop => {
-                        this.stopped.store(true, Ordering::SeqCst);
-                        handle.finish();
-                        return;
-                    }
-                    _ = this.halt.cancelled() => {
                         this.stopped.store(true, Ordering::SeqCst);
                         handle.finish();
                         return;
