@@ -1032,7 +1032,7 @@ async fn an_ack_deletes_the_row_prunes_the_sent_mark_and_stops_resends() {
     let w = world().await;
     let (mut rx, _id) = stored_and_sent(&w, "t1").await;
     assert_eq!(w.registry.stored_sent_len("chan-a"), 1);
-    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"), false)
         .await
         .unwrap());
     assert_eq!(row_count(&w.pool, "chan-a").await, 0);
@@ -1055,29 +1055,29 @@ async fn an_ack_deletes_the_row_prunes_the_sent_mark_and_stops_resends() {
 async fn an_unknown_or_repeated_ack_is_a_no_op() {
     let w = world().await;
     let (_rx, _id) = stored_and_sent(&w, "t1").await;
-    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("nope"))
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("nope"), false)
         .await
         .unwrap());
     assert_eq!(row_count(&w.pool, "chan-a").await, 1);
-    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+    assert!(handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"), false)
         .await
         .unwrap());
-    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"))
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t1"), false)
         .await
         .unwrap());
     // A repeated error ack for a turn that already failed audits nothing more.
     finish_turn(&w.sink, "chan-a", "t2", REF, "reply").await;
     assert!(
-        handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"))
+        handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"), false)
             .await
             .unwrap()
     );
     assert!(
-        !handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"))
+        !handle_ack(&w.pool, &w.registry, "chan-a", err_ack("t2", "x", "m"), false)
             .await
             .unwrap()
     );
-    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t2"))
+    assert!(!handle_ack(&w.pool, &w.registry, "chan-a", ok_ack("t2"), false)
         .await
         .unwrap());
     assert_eq!(audit_rows(&w.pool).await.len(), 1);
@@ -1091,7 +1091,8 @@ async fn an_ack_error_fails_the_row_audits_once_with_the_code_only_and_stops_res
         &w.pool,
         &w.registry,
         "chan-a",
-        err_ack("t1", "recipient_gone", "user \u{7}said SECRET-DETAIL")
+        err_ack("t1", "recipient_gone", "user \u{7}said SECRET-DETAIL"),
+        false
     )
     .await
     .unwrap());
@@ -1140,6 +1141,7 @@ async fn an_invalid_code_becomes_invalid_and_a_long_message_is_cut_to_512_chars(
         &w.registry,
         "chan-a",
         err_ack("t1", "Bad Code!\n", &long),
+        false,
     )
     .await
     .unwrap();
@@ -1160,12 +1162,12 @@ async fn an_ack_never_touches_another_instances_rows() {
     let (_rx, _id) = stored_and_sent(&w, "t1").await;
     // chan-plain's session names chan-a's turn: scoped by the session's own instance, so nothing happens.
     assert!(
-        !handle_ack(&w.pool, &w.registry, "chan-plain", ok_ack("t1"))
+        !handle_ack(&w.pool, &w.registry, "chan-plain", ok_ack("t1"), false)
             .await
             .unwrap()
     );
     assert!(
-        !handle_ack(&w.pool, &w.registry, "chan-plain", err_ack("t1", "x", "m"))
+        !handle_ack(&w.pool, &w.registry, "chan-plain", err_ack("t1", "x", "m"), false)
             .await
             .unwrap()
     );

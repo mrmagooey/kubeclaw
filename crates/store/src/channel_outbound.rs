@@ -250,6 +250,28 @@ pub async fn due_resends_for(
     .await?)
 }
 
+/// The resend pass of an active replica: `redeliver` End rows that WERE sent (`sent_at IS NOT NULL`), are still pending (unacked) and
+/// are due at `now`, for `instances` only, ordered by instance then `id`. A never-sent row is the drain's, never this pass's, so the
+/// two can not send one row twice; the drain's `mark_sent` pushes `next_resend_at` out, which keeps a just-sent row off this list.
+pub async fn due_sent_resends_for(
+    db: impl PgExecutor<'_>,
+    instances: &[String],
+    now: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<OutboundRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {ROW_COLS} FROM channel_outbound \
+         WHERE state = 'pending' AND kind = 'end' AND redeliver AND sent_at IS NOT NULL AND next_resend_at <= $1 \
+               AND channel_instance_id = ANY($2) \
+         ORDER BY channel_instance_id, id LIMIT $3"
+    ))
+    .bind(now)
+    .bind(instances)
+    .bind(limit)
+    .fetch_all(db)
+    .await?)
+}
+
 /// Backlog gauges' read: pending = `state = 'pending'` (awaiting the adapter's ack; the ack deletes the row), oldest age from
 /// `enqueued_at`, and gave_up = the retained `failed`/`expired` rows (pruned by `prune_done_older_than`, so bounded). One
 /// statement; the pending subset is served by `channel_outbound_pending_idx`, the rest by `channel_outbound_done_idx`.
@@ -405,7 +427,8 @@ pub struct FrameRow {
     pub attempts: i32,
 }
 
-/// The instance's pending rows that were never sent, in `id` order.
+/// The instance's pending rows that were never sent, in `id` order. Includes the never-sent `redeliver` End rows (they are sent by the
+/// drain, which records the send with [`mark_sent`] and keeps them pending until the adapter acks), not only the non-`redeliver` ones.
 pub async fn unsent_for_instance(
     db: impl PgExecutor<'_>,
     instance: &str,

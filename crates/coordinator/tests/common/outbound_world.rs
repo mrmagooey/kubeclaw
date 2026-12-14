@@ -6,12 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::shutdown::{Shutdown, Trigger};
+use kubeclaw_coordinator::channel::outbound_route::ActiveOutbound;
 use kubeclaw_coordinator::channel::presence::{attach_registered, SessionPresence};
 use kubeclaw_coordinator::channel::registry::SessionId;
 use kubeclaw_coordinator::channel::session_watch::SessionWatch;
+use kubeclaw_coordinator::channel::sink::RegistryOutboundSink;
 use kubeclaw_coordinator::signal_bus::SignalBus;
 use kubeclaw_coordinator::ConnectionRegistry;
+use kubeclaw_proto::channel::coordinator_msg::Payload;
 use kubeclaw_proto::channel::{CoordinatorMsg, Features};
+use kubeclaw_store::conversation::load_or_create_conversation;
 use kubeclaw_store::coordinator_instance::{register as register_replica, NewInstance};
 use kubeclaw_test_support::fixtures::insert_channel;
 use sqlx::PgPool;
@@ -25,12 +29,19 @@ pub const WITHIN: Duration = Duration::from_secs(20);
 /// The credential hash every fixture session proves and every fixture instance stores, so the revoke re-check leaves them alone.
 pub const HASH: &str = "abababababababababababababababababababababababababababababababab";
 
+/// The conversation every fixture instance has.
+pub const REF: &str = "room-1";
+
 pub struct Replica {
     pub id: Uuid,
     pub registry: Arc<ConnectionRegistry>,
     pub presence: Arc<SessionPresence>,
     pub watch: Arc<SessionWatch>,
     pub bus: Arc<SignalBus>,
+    /// The outbox delivery path of this replica (its drain is called by the test, or started with `spawn_drain`).
+    pub active: Arc<ActiveOutbound>,
+    /// The owner sink of this replica's turns, in active mode.
+    pub sink: Arc<RegistryOutboundSink>,
 }
 
 pub struct World {
@@ -56,6 +67,11 @@ pub async fn world(n: usize, poll: Duration) -> World {
     let pool = PgPool::connect(&url).await.unwrap();
     insert_channel(&pool, "c1", "none").await;
     insert_channel(&pool, "c2", "none").await;
+    for instance in ["c1", "c2"] {
+        load_or_create_conversation(&pool, instance, REF)
+            .await
+            .unwrap();
+    }
     sqlx::query("UPDATE channel_instance SET credential_ref = $1")
         .bind(HASH)
         .execute(&pool)
@@ -109,12 +125,18 @@ async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) 
         shutdown.clone(),
     );
     watch.spawn();
+    let active = ActiveOutbound::new(pool.clone(), id, registry.clone(), presence.clone());
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    sink.set_pool(pool.clone());
+    sink.set_active(active.clone());
     Replica {
         id,
         registry,
         presence,
         watch,
         bus,
+        active,
+        sink,
     }
 }
 
@@ -126,7 +148,19 @@ impl Replica {
 
     /// [`Self::attach`] for a session that proved the credential hash `hash`.
     pub async fn attach_as(&self, instance: &str, features: Features, hash: &str) -> Attached {
-        let (tx, rx) = mpsc::channel(16);
+        self.attach_sized(instance, features, hash, 16).await
+    }
+
+    /// [`Self::attach_as`] with a session channel of `capacity` frames (a small one fills up when the test does not read it).
+    pub async fn attach_sized(
+        &self,
+        instance: &str,
+        features: Features,
+        hash: &str,
+        capacity: usize,
+    ) -> Attached {
+        let (tx, rx) = mpsc::channel(capacity);
+        self.registry.set_instance_acks(instance, features.acks);
         let (token, local) = attach_registered(&self.registry, &tx, instance, features, hash)
             .await
             .expect("the attach registers");
@@ -153,4 +187,40 @@ pub async fn until<F: std::future::Future<Output = bool>>(what: &str, mut f: imp
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+impl World {
+    /// Sets the cached `acks` flag of `instance` on every replica (production refreshes it from the table).
+    pub fn set_acks(&self, instance: &str, acks: bool) {
+        for r in &self.replicas {
+            r.registry.set_instance_acks(instance, acks);
+        }
+    }
+}
+
+impl Attached {
+    /// What the adapter received since the last call, in order, as `kind:turn` labels.
+    pub fn received(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(frame) = self.rx.try_recv() {
+            out.push(label(&frame.expect("no stream error")));
+        }
+        out
+    }
+}
+
+/// `start:t1`, `end:t1`, `chunk:t1`, `approval_request`, ...
+pub fn label(msg: &CoordinatorMsg) -> String {
+    match msg.payload.as_ref().expect("a payload") {
+        Payload::OutboundStart(m) => format!("start:{}", m.turn_id),
+        Payload::OutboundEnd(m) => format!("end:{}", m.turn_id),
+        Payload::OutboundChunk(m) => format!("chunk:{}", m.turn_id),
+        Payload::Presence(m) => format!("presence:{}", m.turn_id),
+        Payload::Redact(_) => "redact".into(),
+        Payload::Registered(_) => "registered".into(),
+        Payload::ApprovalRequest(_) => "approval_request".into(),
+        Payload::ApprovalResolved(_) => "approval_resolved".into(),
+        Payload::ToolActivityEvent(_) => "tool_activity".into(),
+        Payload::ThinkingDelta(_) => "thinking".into(),
+    }
 }

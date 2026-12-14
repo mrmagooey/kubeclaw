@@ -36,12 +36,33 @@ fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
     let watch = crate::channel::session_watch::SessionWatch::new(
         wiring.pool.clone(),
         wiring.registry.clone(),
-        presence,
+        presence.clone(),
         wiring.signal_bus.clone(),
         wiring.config.signal_poll,
         shutdown.clone(),
     );
     watch.spawn();
+    spawn_outbound(wiring, me, presence, watch, shutdown);
+}
+
+/// Active mode only (HA R9): the outbox becomes the delivery path of every must-deliver frame. The sink enqueues, the drain loop sends the rows
+/// of the instances whose current session is on this replica, and the resend worker resends the unacked Ends of those instances.
+fn spawn_outbound(
+    wiring: &Wiring,
+    me: uuid::Uuid,
+    presence: Arc<crate::channel::presence::SessionPresence>,
+    watch: Arc<crate::channel::session_watch::SessionWatch>,
+    shutdown: &Shutdown,
+) {
+    let active = crate::channel::outbound_route::ActiveOutbound::new(wiring.pool.clone(), me, wiring.registry.clone(), presence);
+    wiring.sink.set_active(active.clone());
+    active.spawn_drain(watch, &wiring.signal_bus, wiring.config.signal_poll, shutdown.clone());
+    crate::channel::outbox::spawn_active_worker(
+        wiring.pool.clone(),
+        active,
+        wiring.registry.clone(),
+        crate::channel::outbox::WORKER_TICK,
+    );
 }
 
 /// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups

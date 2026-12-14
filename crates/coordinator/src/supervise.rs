@@ -47,7 +47,7 @@ pub const LOOP_NAMES: &[&str] = &[
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
 /// `singleton_lock` (the singleton lock hook, on in production), `instance_heartbeat`, `instance_lock`, `leader_lock` and `leader_try` (the replica loops, which
-/// exist only when a `Replica` does), `registry_sync` and `channel_session_watch` (active mode only).
+/// exist only when a `Replica` does), `registry_sync`, `channel_session_watch` and `channel_outbox_drain` (active mode only).
 pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "parked_notice",
     "activity_sweeper",
@@ -58,6 +58,7 @@ pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
     "leader_try",
     "registry_sync",
     "channel_session_watch",
+    "channel_outbox_drain",
 ];
 
 /// How a loop behaves when several coordinators run active/active (HA-D7), pinned by [`LOOP_CLASSES`].
@@ -84,6 +85,7 @@ pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
     ("background_heartbeat", LoopClass::Cas),
     ("capability_prober", LoopClass::Leader),
     ("channel_outbox", LoopClass::SkipLocked),
+    ("channel_outbox_drain", LoopClass::Cas),
     ("channel_session_watch", LoopClass::PerReplica),
     ("hook_notice", LoopClass::SkipLocked),
     ("inbound_pruner", LoopClass::Idempotent),

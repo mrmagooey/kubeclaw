@@ -8,6 +8,7 @@ pub mod gate;
 pub mod history;
 mod inbound_prep;
 mod inflight;
+pub mod outbound_route;
 pub mod outbox;
 pub mod output;
 pub mod presence;
@@ -929,7 +930,7 @@ async fn handle_connection_body(
                                     tokio::spawn(async move {
                                         let _permit = permit;
                                         if let Err(e) =
-                                            outbox::handle_ack(&pool, &registry, &instance_id, ack)
+                                            outbox::handle_ack(&pool, &registry, &instance_id, ack, registry.presence().is_some())
                                                 .await
                                         {
                                             tracing::warn!(error = %e, instance_id = %instance_id, "recording a channel ack failed");

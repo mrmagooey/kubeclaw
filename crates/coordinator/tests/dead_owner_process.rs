@@ -350,7 +350,13 @@ async fn a_frozen_owner_is_recovered_when_its_heartbeat_ages_before_the_lease_la
     .await;
     assert_eq!(b.metric(COMPLETED), Some(1.0), "{}", logs(&a, &b));
     assert_eq!(a.metric(COMPLETED).unwrap_or(0.0), 0.0, "{}", logs(&a, &b));
-    assert!(adapter_a.ends.lock().unwrap().is_empty());
+    // The adapter is attached to A, and an End is delivered by the replica holding the instance's current session: B's End of the
+    // resumed turn is stored and reaches it once A is alive again, exactly once, and the fenced A sent none of its own.
+    until("B's End reaches the adapter attached to A", || async {
+        (!adapter_a.ends.lock().unwrap().is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(*adapter_a.ends.lock().unwrap(), vec![turn.to_string()]);
     let (_, s, r, o, x, n) = the_turn(&pool).await.unwrap();
     assert_eq!(
         (s.as_str(), r.as_deref(), o, x, n),

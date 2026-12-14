@@ -19,6 +19,7 @@ use kubeclaw_proto::prost::Message;
 use kubeclaw_store::channel_outbound::EnqueueOutcome;
 use sqlx::PgPool;
 
+use super::outbound_route::{ActiveOutbound, StreamTarget};
 use super::registry::{ConnectionRegistry, RouteOutcome, SessionId};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
 
@@ -54,7 +55,7 @@ impl StartMeta {
 }
 
 pub struct RegistryOutboundSink {
-    registry: Arc<ConnectionRegistry>,
+    pub(super) registry: Arc<ConnectionRegistry>,
     turn_instances: Mutex<HashMap<String, String>>,
     /// Per-turn Start correlation fields, set by the Inbound path before its Start. A turn with none
     /// recorded (a scheduled or background one) starts UNSOLICITED.
@@ -73,22 +74,24 @@ pub struct RegistryOutboundSink {
     /// Row ends staged by `stage_end` for `acks` instances: `finish` writes the fenced `end` and the stored End in ONE transaction.
     staged_ends: Mutex<HashMap<String, (kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>>,
     /// Turns whose staged end or admission was refused as fenced (read once by `take_end_fenced`).
-    fenced_ends: Mutex<HashSet<String>>,
+    pub(super) fenced_ends: Mutex<HashSet<String>>,
+    /// Active mode only (HA R9): every must-deliver frame goes through the outbox. Unset (single mode, tests) = today's paths, taken first.
+    active: std::sync::OnceLock<Arc<ActiveOutbound>>,
 }
 
 /// Why `store_end` stored nothing.
-enum StoreEndError {
+pub(super) enum StoreEndError {
     /// The staged fence is stale: another owner or execution holds the row.
     Fenced,
     Other(anyhow::Error),
 }
 
 /// What `take_end_parts` releases about a turn at its terminal message.
-struct EndParts {
-    instance_id: String,
-    conversation_ref: String,
+pub(super) struct EndParts {
+    pub(super) instance_id: String,
+    pub(super) conversation_ref: String,
     consumed_secret: bool,
-    target: Option<SessionId>,
+    pub(super) target: Option<SessionId>,
 }
 
 impl RegistryOutboundSink {
@@ -98,6 +101,7 @@ impl RegistryOutboundSink {
             live: std::sync::OnceLock::new(),
             staged_ends: Mutex::new(HashMap::new()),
             fenced_ends: Mutex::new(HashSet::new()),
+            active: std::sync::OnceLock::new(),
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
@@ -110,6 +114,11 @@ impl RegistryOutboundSink {
     /// Gives the sink the pool it stores `acks` instances' ends in. The first call wins; later ones are ignored.
     pub fn set_pool(&self, pool: PgPool) {
         let _ = self.pool.set(pool);
+    }
+
+    /// Switches the sink to the outbox delivery path (active mode, once at wiring); the first call wins.
+    pub fn set_active(&self, active: Arc<ActiveOutbound>) {
+        let _ = self.active.set(active);
     }
 
     /// Gives the sink the live-turn set whose owner admission gates a live turn's stored End (W32). The first call wins.
@@ -140,20 +149,7 @@ impl RegistryOutboundSink {
                 .await
                 .map_err(StoreEndError::Other);
         };
-        let mut tx = pool.begin().await.map_err(|e| StoreEndError::Other(e.into()))?;
-        match kubeclaw_store::turn::end(&mut *tx, &fence, reason).await {
-            Ok(_) => {}
-            Err(kubeclaw_store::fence::FenceError::Fenced) => return Err(StoreEndError::Fenced),
-            // A timeout is only fenced when the row says so; the transaction is dropped (rolled back) either way.
-            Err(e @ kubeclaw_store::fence::FenceError::TimedOut(_)) => {
-                drop(tx);
-                return Err(match kubeclaw_store::fence::settle_timeout(pool, &fence, e).await {
-                    kubeclaw_store::fence::FenceError::Db(e) => StoreEndError::Other(e.into()),
-                    _ => StoreEndError::Fenced,
-                });
-            }
-            Err(kubeclaw_store::fence::FenceError::Db(e)) => return Err(StoreEndError::Other(e.into())),
-        }
+        let mut tx = self.fenced_end_tx(pool, &fence, reason).await?;
         let outcome = kubeclaw_store::channel_outbound::enqueue(&mut *tx, instance_id, turn_id, conversation_ref, frame)
             .await
             .map_err(StoreEndError::Other)?;
@@ -162,6 +158,29 @@ impl RegistryOutboundSink {
         }
         // Not stored (no conversation): the transaction rolls back on drop and the row ends through the turn's own fallback.
         Ok(outcome)
+    }
+
+    /// Opens a transaction holding the turn row's fenced `end`: the caller stores the End in it and commits, or drops it (a rollback).
+    pub(super) async fn fenced_end_tx(
+        &self,
+        pool: &PgPool,
+        fence: &kubeclaw_store::fence::Fence,
+        reason: kubeclaw_store::turn::EndReason,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StoreEndError> {
+        let mut tx = pool.begin().await.map_err(|e| StoreEndError::Other(e.into()))?;
+        match kubeclaw_store::turn::end(&mut *tx, fence, reason).await {
+            Ok(_) => Ok(tx),
+            Err(kubeclaw_store::fence::FenceError::Fenced) => Err(StoreEndError::Fenced),
+            // A timeout is only fenced when the row says so; the transaction is dropped (rolled back) either way.
+            Err(e @ kubeclaw_store::fence::FenceError::TimedOut(_)) => {
+                drop(tx);
+                Err(match kubeclaw_store::fence::settle_timeout(pool, fence, e).await {
+                    kubeclaw_store::fence::FenceError::Db(e) => StoreEndError::Other(e.into()),
+                    _ => StoreEndError::Fenced,
+                })
+            }
+            Err(kubeclaw_store::fence::FenceError::Db(e)) => Err(StoreEndError::Other(e.into())),
+        }
     }
 
     /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
@@ -228,10 +247,22 @@ impl RegistryOutboundSink {
         self.turn_sessions.lock().unwrap().remove(turn_id);
         self.staged_ends.lock().unwrap().remove(turn_id);
         self.fenced_ends.lock().unwrap().remove(turn_id);
+        if let Some(active) = self.active.get() {
+            active.streams.release(turn_id);
+        }
     }
 
     fn target_of(&self, turn_id: &str) -> Option<SessionId> {
         self.turn_sessions.lock().unwrap().get(turn_id).copied()
+    }
+
+    /// Where a best-effort frame of `turn_id` goes. Single mode: the turn's pin. Active mode: only the local session that took the turn's
+    /// Start (plan decision 5); until then, and when another replica took it, nothing streams.
+    fn stream_target(&self, turn_id: &str) -> StreamTarget {
+        match self.active.get() {
+            Some(active) => active.streams.target(turn_id),
+            None => StreamTarget::Route(self.target_of(turn_id)),
+        }
     }
 
     /// Did the session this turn is pinned to (else the instance's current features) declare `Features.redaction`?
@@ -243,7 +274,7 @@ impl RegistryOutboundSink {
     }
 
     /// The Start frame of `turn_id` (recording its conversation), its instance and pinned session; `None` = never bound.
-    fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
+    pub(super) fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
         let instance_id = self.instance_for(turn_id)?;
         self.turn_conversations
             .lock()
@@ -348,6 +379,10 @@ impl OutboundSink for RegistryOutboundSink {
     }
 
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
+        if let Some(active) = self.active.get() {
+            self.start_active(active, turn_id, conversation_ref).await;
+            return Ok(());
+        }
         if let Some((instance_id, start, target)) = self.shape_start(turn_id, conversation_ref) {
             self.registry.route_start_to(&instance_id, start, target);
         }
@@ -366,7 +401,9 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return Ok(());
         };
-        let target = self.target_of(turn_id);
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return Ok(());
+        };
         if !self
             .registry
             .features_for(&instance_id, target)
@@ -402,14 +439,20 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return;
         };
-        self.registry.route_tool_activity_to(&instance_id, event, level, self.target_of(turn_id));
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return;
+        };
+        self.registry.route_tool_activity_to(&instance_id, event, level, target);
     }
 
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return;
         };
-        self.registry.route_thinking_to(&instance_id, frame, self.target_of(turn_id));
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return;
+        };
+        self.registry.route_thinking_to(&instance_id, frame, target);
     }
 
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
@@ -428,7 +471,9 @@ impl OutboundSink for RegistryOutboundSink {
             // `ConnectionRegistry` recorded what every channel negotiated
             // and then no code ever asked. That is exactly how this stayed
             // dead through M2a while looking implemented.
-            let target = self.target_of(turn_id);
+            let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+                return Ok(());
+            };
             let streams = self
                 .registry
                 .features_for(&instance_id, target)
@@ -674,6 +719,9 @@ impl RegistryOutboundSink {
                 .unwrap_or_default()
         };
         let end = Self::shape_end(turn_id, text, error, rich, &parts);
+        if let Some(active) = self.active.get() {
+            return self.finish_active(active, turn_id, &parts, end, staged).await;
+        }
         let store_in = self
             .pool
             .get()
@@ -712,28 +760,36 @@ impl RegistryOutboundSink {
                 }
                 outcome
             }
-            Ok(EnqueueOutcome::NoConversation) => {
-                // Not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never
-                // created, or an erased one): live to the originating session if any, else dropped.
-                let end = apply_features(end, &pinned_features());
-                let outcome = self
-                    .registry
-                    .route_end_unbuffered_to(instance_id, end, parts.target);
-                if outcome == RouteOutcome::Dropped {
-                    tracing::debug!(
-                        instance_id,
-                        turn_id,
-                        "end of a conversation with no stored state dropped: no live session"
-                    );
-                }
-                outcome
-            }
+            Ok(EnqueueOutcome::NoConversation) => self.route_unstored_end(instance_id, turn_id, end, parts.target),
             Err(e) => {
                 tracing::warn!(error = %e, instance_id, turn_id, "storing a channel end failed; using the in-memory path");
-                let end = apply_features(end, &pinned_features());
-                self.registry.route_end_to(instance_id, end, parts.target)
+                self.route_end_in_memory(instance_id, end, parts.target)
             }
         }
+    }
+
+    /// An End that is not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never created, or an
+    /// erased one): live to the originating session if any, else dropped.
+    pub(super) fn route_unstored_end(&self, instance_id: &str, turn_id: &str, end: OutboundEnd, target: Option<SessionId>) -> RouteOutcome {
+        let features = self.registry.features_for(instance_id, target).unwrap_or_default();
+        let outcome = self
+            .registry
+            .route_end_unbuffered_to(instance_id, apply_features(end, &features), target);
+        if outcome == RouteOutcome::Dropped {
+            tracing::debug!(
+                instance_id,
+                turn_id,
+                "end of a conversation with no stored state dropped: no live session"
+            );
+        }
+        outcome
+    }
+
+    /// The in-memory path of an End whose store failed: delivered live or buffered for the next attach.
+    pub(super) fn route_end_in_memory(&self, instance_id: &str, end: OutboundEnd, target: Option<SessionId>) -> RouteOutcome {
+        let features = self.registry.features_for(instance_id, target).unwrap_or_default();
+        self.registry
+            .route_end_to(instance_id, apply_features(end, &features), target)
     }
 }
 

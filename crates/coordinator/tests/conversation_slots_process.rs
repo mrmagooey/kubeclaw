@@ -348,11 +348,11 @@ async fn two_inbounds_on_two_replicas_for_one_conversation_serialise() {
     assert_eq!(r.stub.max_in_flight(), 1, "{}", r.logs());
     let rows = slot_rows(&r.pool, CONV).await;
     assert_serial_completion(&rows, &[first, second], &r.logs());
-    // Each End went to the session of the replica that admitted the turn.
-    wait_ends(&r.adapter_a, 1).await;
-    wait_ends(&r.adapter_b, 1).await;
-    assert_eq!(ends_of(&r.adapter_a), ids(&[first]), "{}", r.logs());
-    assert_eq!(ends_of(&r.adapter_b), ids(&[second]), "{}", r.logs());
+    // Active mode routes every End to the instance's current session (the highest attach_seq: B's, which attached last), whichever
+    // replica admitted the turn; the older session on A stays attached and receives nothing.
+    wait_ends(&r.adapter_b, 2).await;
+    assert_eq!(ends_of(&r.adapter_b), ids(&[first, second]), "{}", r.logs());
+    assert!(ends_of(&r.adapter_a).is_empty(), "{}", r.logs());
     assert_eq!(r.stub.calls(), 2, "{}", r.logs());
 }
 
@@ -400,23 +400,11 @@ async fn queue_order_is_the_same_whichever_replica_admitted() {
         "{}",
         r.logs()
     );
-    // The End frames arrive in turn order on each session (one per turn, to the replica that admitted it).
-    until("every End frame arrived", || async {
-        ((ends_of(&r.adapter_a).len() + ends_of(&r.adapter_b).len()) == 5).then_some(())
-    })
-    .await;
-    assert_eq!(
-        ends_of(&r.adapter_a),
-        ids(&[sent[0], sent[1], sent[3]]),
-        "{}",
-        r.logs()
-    );
-    assert_eq!(
-        ends_of(&r.adapter_b),
-        ids(&[sent[2], sent[4]]),
-        "{}",
-        r.logs()
-    );
+    // The End frames arrive in turn order, one per turn, on the instance's current session (B's, the later attach), whichever replica
+    // admitted the turn.
+    wait_ends(&r.adapter_b, 5).await;
+    assert_eq!(ends_of(&r.adapter_b), ids(&sent), "{}", r.logs());
+    assert!(ends_of(&r.adapter_a).is_empty(), "{}", r.logs());
 }
 
 /// A holds a running turn and two queued rows (all admitted through A); returns `(running, queued1, queued2)`.
@@ -691,25 +679,19 @@ async fn delete_conversation_on_b_ends_a_turn_running_on_a() {
         0,
         "{ctx}"
     );
-    // Every turn gets exactly one End with the cancel code, on the session of the replica that admitted it (the head and the first
-    // queued row on A, the second queued row on B; the order of the two on A is a race between the head's cleanup and the waiter).
-    until("the End frames", || async {
-        (ends_of(&r.adapter_a).len() >= 2 && !ends_of(&r.adapter_b).is_empty()).then_some(())
-    })
-    .await;
-    let mut on_a = ends_of(&r.adapter_a);
-    on_a.sort();
-    let mut want_a = ids(&[head, queued]);
-    want_a.sort();
-    assert_eq!(on_a, want_a, "{ctx}");
-    assert_eq!(ends_of(&r.adapter_b), ids(&[queued_b]), "{ctx}");
-    for a in [&r.adapter_a, &r.adapter_b] {
-        for code in a.end_errors.lock().unwrap().iter() {
-            assert_eq!(code, "turn_cancelled", "{ctx}");
-        }
+    // Every turn gets exactly one End with the cancel code, all on the instance's current session (B's, the later attach), whichever
+    // replica admitted the turn; their order is a race between the head's cleanup and the waiters.
+    wait_ends(&r.adapter_b, 3).await;
+    let mut on_b = ends_of(&r.adapter_b);
+    on_b.sort();
+    let mut want = ids(&[head, queued, queued_b]);
+    want.sort();
+    assert_eq!(on_b, want, "{ctx}");
+    assert!(ends_of(&r.adapter_a).is_empty(), "{ctx}");
+    for code in r.adapter_b.end_errors.lock().unwrap().iter() {
+        assert_eq!(code, "turn_cancelled", "{ctx}");
     }
-    assert_eq!(r.adapter_a.end_errors.lock().unwrap().len(), 2, "{ctx}");
-    assert_eq!(r.adapter_b.end_errors.lock().unwrap().len(), 1, "{ctx}");
+    assert_eq!(r.adapter_b.end_errors.lock().unwrap().len(), 3, "{ctx}");
     assert_eq!(r.stub.calls(), 1, "{ctx}");
 
     // The key is free again: a new message through B is admitted and completes as a fresh turn of a fresh conversation.

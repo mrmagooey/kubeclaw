@@ -75,6 +75,13 @@ pub enum StoredSend {
     UnknownInstance,
 }
 
+/// One reserved slot in a session's channel ([`ConnectionRegistry::reserve_current`]): the session, the features it declared and the permit.
+pub struct Reserved {
+    pub session: SessionId,
+    pub features: Features,
+    pub permit: mpsc::OwnedPermit<Reply>,
+}
+
 /// Identifies one live `Session` stream of an instance, so a reply can be pinned to the session its message came from (#54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -254,6 +261,25 @@ impl ConnectionRegistry {
             .iter()
             .find(|s| s.id == session)
             .map(|s| s.features)
+    }
+
+    /// Reserves one slot in the routing target's channel without blocking (HA R9 outbox drain): the permit sends one frame to exactly
+    /// that session, so a caller can claim a row between the reservation and the send. `None` when no session is attached, the target's
+    /// channel is full or closed, or its token is cancelled.
+    pub fn reserve_current(&self, instance_id: &str) -> Option<Reserved> {
+        let instances = self.instances.lock().unwrap();
+        let state = instances.get(instance_id)?;
+        let cur = state.cancel.as_ref()?;
+        let s = state.sessions.iter().find(|s| Arc::ptr_eq(&s.token, cur))?;
+        if s.token.is_cancelled() {
+            return None;
+        }
+        let permit = s.sender.clone().try_reserve_owned().ok()?;
+        Some(Reserved {
+            session: s.id,
+            features: s.features,
+            permit,
+        })
     }
 
     /// Registers the observer `attach` calls on every successful
