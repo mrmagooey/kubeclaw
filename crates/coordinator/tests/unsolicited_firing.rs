@@ -237,7 +237,13 @@ async fn task_deliveries_fire_on_the_session_holder_only_and_defer_without_a_ses
         vec![(row.id, DeliveryOutcome::Deferred)]
     );
     assert_eq!(attempts(w.pool.clone()).await, 1);
-    // A session on B: A still defers, B starts the follow-up.
+    // A session on B: A still defers, B starts the follow-up. The session proves the instance's stored credential (it registers only
+    // after the credential re-check).
+    sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
+        .bind(outbound_world::HASH)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let _s = b.attach("chan-1", Features::default()).await;
     make_due().await;
     assert_eq!(

@@ -202,9 +202,44 @@ impl SessionPresence {
     }
 }
 
-/// Attaches the session to the registry and, in active mode, records it in the table (after the attach, before the caller's credential
-/// re-check, so a revoke that finds the row sees it). A failed registration detaches the session, answers the adapter
-/// `unavailable` (it retries) and returns `None`: no unregistered session stays live. Single mode has no presence and attaches plainly.
+/// Why [`SessionPresence::register_checked`] wrote no row.
+pub enum NotRegistered {
+    /// The credential the session proved is stale or deleted (the reason names which).
+    Credential(&'static str),
+    /// The row insert failed.
+    Store(anyhow::Error),
+}
+
+impl SessionPresence {
+    /// [`Self::register`] after the post-attach credential re-check passed (the check a Session handler runs once it is attached,
+    /// `auth::verified_hash_still_current`): a session that is about to self-revoke (rotated or deleted credential, or a failed read, which
+    /// fails closed) never gets a row, so no drained frame can reach it. A revoke that lands after the check finds the session by its
+    /// hash (`revoke_pass` also covers it).
+    pub async fn register_checked(
+        &self,
+        instance_id: &str,
+        local: SessionId,
+        features: &Features,
+        hash: &str,
+    ) -> Result<Uuid, NotRegistered> {
+        match super::auth::verified_hash_still_current(&self.pool, instance_id, hash).await {
+            Ok(true) => {}
+            Ok(false) => return Err(NotRegistered::Credential("stale_on_attach")),
+            Err(e) => {
+                tracing::error!(error = ?e, instance_id, "post-attach credential re-check failed; failing closed");
+                return Err(NotRegistered::Credential("recheck_query_failed"));
+            }
+        }
+        self.register(instance_id, local, features, hash)
+            .await
+            .map_err(NotRegistered::Store)
+    }
+}
+
+/// Attaches the session to the registry and, in active mode, records it in the table AFTER the credential re-check (so a session that
+/// will self-revoke never has a row the drain could send to). A refused credential revokes the session, answers the adapter
+/// `unauthenticated` and returns `None`; a failed registration detaches the session, answers `unavailable` (it retries) and returns
+/// `None`: no unregistered session stays live. Single mode has no presence and attaches plainly.
 pub async fn attach_registered(
     registry: &Arc<ConnectionRegistry>,
     tx: &mpsc::Sender<Result<CoordinatorMsg, Status>>,
@@ -221,14 +256,34 @@ pub async fn attach_registered(
     let Some(presence) = registry.presence() else {
         return Some((token, local));
     };
-    if let Err(e) = presence.register(instance_id, local, &features, hash).await {
-        tracing::error!(error = ?e, instance_id, "recording the channel session failed; refusing it");
-        // Frames the attach drained to `tx` before this refusal are lost (active mode only; the outbox rows of R9 supersede the buffer).
-        registry.disconnect(instance_id, &token);
-        let _ = tx
-            .send(Err(Status::unavailable("session registration failed")))
-            .await;
-        return None;
+    match presence
+        .register_checked(instance_id, local, &features, hash)
+        .await
+    {
+        Ok(_) => Some((token, local)),
+        Err(NotRegistered::Credential(why)) => {
+            tracing::warn!(
+                instance_id,
+                why,
+                "not registering a Session whose credential is stale or unreadable"
+            );
+            registry.revoke_self(instance_id, hash, why);
+            registry.disconnect(instance_id, &token);
+            let _ = tx
+                .send(Err(Status::unauthenticated(
+                    "credential did not match this channel instance",
+                )))
+                .await;
+            None
+        }
+        Err(NotRegistered::Store(e)) => {
+            tracing::error!(error = ?e, instance_id, "recording the channel session failed; refusing it");
+            // Frames the attach drained to `tx` before this refusal are lost (active mode only; the outbox rows of R9 supersede the buffer).
+            registry.disconnect(instance_id, &token);
+            let _ = tx
+                .send(Err(Status::unavailable("session registration failed")))
+                .await;
+            None
+        }
     }
-    Some((token, local))
 }

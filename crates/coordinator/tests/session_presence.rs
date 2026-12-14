@@ -14,7 +14,7 @@ use kubeclaw_coordinator::supervise;
 use kubeclaw_proto::channel::{Features, ReplyMode, ThinkingLevel, ToolActivityLevel};
 use kubeclaw_store::channel_session::{current, exists, register, NewSession};
 use kubeclaw_store::coordinator_instance::prune_old;
-use outbound_world::{make_dead, until, world};
+use outbound_world::{make_dead, until, world, HASH};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -87,20 +87,21 @@ fn features_round_trip_covers_every_field() {
 #[tokio::test]
 async fn a_failed_register_refuses_the_session_and_leaves_no_attached_session() {
     let w = world(1, POLL).await;
-    let r = &w.replicas[0];
-    // A fresh registry whose presence runs over a closed pool: the insert fails.
+    // A fresh registry whose presence names a replica that has no row: the credential re-check passes and the insert fails (a foreign key).
     let registry = std::sync::Arc::new(kubeclaw_coordinator::ConnectionRegistry::new());
-    let closed = sqlx::PgPool::connect(&w.url).await.unwrap();
-    closed.close().await;
-    registry
-        .set_presence(kubeclaw_coordinator::channel::presence::SessionPresence::new(closed, r.id));
+    registry.set_presence(
+        kubeclaw_coordinator::channel::presence::SessionPresence::new(
+            w.pool.clone(),
+            uuid::Uuid::new_v4(),
+        ),
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let out = kubeclaw_coordinator::channel::presence::attach_registered(
         &registry,
         &tx,
         "c1",
         acks(),
-        "h",
+        HASH,
     )
     .await;
     assert!(out.is_none());

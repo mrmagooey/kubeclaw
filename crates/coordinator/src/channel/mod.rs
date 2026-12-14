@@ -3007,6 +3007,13 @@ mod session_guard_tests {
     async fn a_dropped_session_unregisters_its_row() {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-1", "none").await;
+        // The session proves this credential, which it must still match when it registers.
+        let hash = "ab".repeat(32);
+        sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
         let me = uuid::Uuid::new_v4();
         kubeclaw_store::coordinator_instance::register(
             &pool,
@@ -3030,7 +3037,7 @@ mod session_guard_tests {
         registry.set_presence(presence.clone());
         let (tx, _rx) = mpsc::channel(4);
         let (token, local) =
-            presence::attach_registered(&registry, &tx, "chan-1", Features::default(), "h")
+            presence::attach_registered(&registry, &tx, "chan-1", Features::default(), &hash)
                 .await
                 .unwrap();
         let row = presence.uuid_of(local).unwrap();
