@@ -1318,7 +1318,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     // moment the prompt arrives finds it.
     let feature = deps.outbound.approvals_enabled(subject.turn_id);
     let row = foreground_row(subject, &view, expires_at, required, &code, &owner);
-    let approval_row::RowTask { inserted, resolve } =
+    let approval_row::RowTask { inserted, resolve, proceeded } =
         approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));
     // A closed channel (the task died during the insert) is an insert failure too.
     if !matches!(inserted.await, Ok(Ok(()))) {
@@ -1328,7 +1328,12 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         return GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT));
     }
 
+    // Publish before the prompt goes out: the `created` event fires when the row commits, and a reader that follows it (the arguments,
+    // `required` and `can_decide` of `GET /v1/approvals/:id`) finds them only on a published entry.
+    registry.publish(id);
+
     // Step 2: deliver the structured frame to a session that declared the feature, else the text prompt.
+    approval_row::prompt_hold(subject.conversation_ref).await;
     let prompt = approval::render_prompt_in_run(name, canon, &code, expires_at, timeout.as_secs(), rewritten_by, rationale, asked, run.map(|g| g.profile), origin);
     let fresh = uuid::Uuid::new_v4().to_string();
     let outcome = if feature {
@@ -1345,7 +1350,9 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         registry.take(id);
         // The row exists already (a decision must find it the moment the user sees the prompt) and nobody saw the prompt: withdraw THIS
         // row (by id, so a sibling of the turn is untouched) as `cancelled` / `turn_cancelled`, with no audit row and nothing announced.
-        // If that write fails, dropping `resolve` lets the row task close it the same way.
+        // If that write fails, dropping `resolve` lets the row task close it the same way. If the row was decided meanwhile (the entry was
+        // published, so an owner could approve before this failure), the row task's drop finds it so and, for `approved`, records
+        // `approved_not_run`: the tool does not run.
         if let Err(e) = kubeclaw_store::approval_request::resolve_row(&deps.pool, id, "cancelled", "turn_cancelled").await {
             tracing::warn!(approval_id = %id, error = ?e, "withdrawing the row of an undelivered prompt failed; the row task closes it");
         }
@@ -1356,9 +1363,8 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         t.shown.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    // Step 4: publish, then announce.
-    registry.publish(id);
-    // A decision that landed before publication already took the entry; announcing it would follow its `Resolved`.
+    // Step 4: announce (the entry was published before the prompt).
+    // A decision that landed before this point already took the entry; announcing it would follow its `Resolved`.
     if registry.registered(id) {
         registry.emit(approval::ApprovalEvent::Created(view.clone()));
     }
@@ -1379,6 +1385,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     match refusal {
         None => {
             tracing::info!(turn_id = %subject.turn_id, tool = %name, reason = "approved", "tool approval granted");
+            proceeded.store(true, std::sync::atomic::Ordering::SeqCst);
             GateOutcome::Proceed
         }
         Some(r) => refuse_resolved(r),

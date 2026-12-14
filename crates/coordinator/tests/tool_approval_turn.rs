@@ -486,6 +486,35 @@ async fn cancel_while_pending() {
     assert!(approval_audit(&w.pool).await.is_empty(), "a cancel writes no approval row");
 }
 
+/// R8 fix wave I3: the row is decided `approved` (by any replica) and the turn is cancelled before its gate read the decision (the gate
+/// polls its row, so the cancel wins). The tool does not run; the row stays `approved`; the audit log says `approved_not_run`, once.
+#[tokio::test]
+async fn an_approval_the_gate_never_read_is_recorded_as_approved_not_run_and_the_tool_does_not_run() {
+    let w = world(vec![batch(vec![call("c1", "mail__send", send_args())]), done()]).await;
+    let r = spawn_turn(&w, TurnKind::Inbound, "c1").await;
+    let _ = prompt(&w, 1).await;
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM approval_request").fetch_one(&w.pool).await.unwrap();
+    assert!(kubeclaw_store::approval_request::resolve_row(&w.pool, id, "approved", "channel").await.unwrap());
+    let report = w.deps.turn_control.cancel_for_owner(&key("c1"), &owner(&w), Canceller::Principal(w.alice));
+    assert!(report.running);
+    finish(&w, r).await;
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let a = approval_audit(&w.pool).await;
+            if !a.is_empty() {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no approved_not_run audit row");
+    assert_eq!(reasons(&got), vec!["approved_not_run"]);
+    assert_eq!(got[0].2, "deny", "the call did not run");
+    assert_eq!(rows(&w.pool).await, vec![("approved".to_string(), Some("channel".to_string()))], "the row records the decision");
+    assert_eq!(sends(&w), 0, "the tool did not run");
+}
+
 #[tokio::test]
 async fn scheduled_and_task_result_turns_auto_deny() {
     for kind in [TurnKind::Scheduled, TurnKind::TaskResult] {

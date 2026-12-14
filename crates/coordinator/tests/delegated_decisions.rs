@@ -188,6 +188,62 @@ async fn decider_world(script: Vec<Vec<StreamEvent>>) -> (D, Uuid) {
 
 // ---- foreground ----
 
+/// R8 fix wave I1: the `created` event fires when the row commits, so a reader that follows it asks while the prompt is still being
+/// delivered. The entry is published before delivery: the owner's `GET` carries the arguments and the delegate's projection is
+/// decidable at that point (before: both came back without, until delivery finished).
+#[tokio::test]
+async fn the_arguments_and_can_decide_are_served_while_the_prompt_is_still_being_delivered() {
+    use kubeclaw_coordinator::turn::approval_row::set_test_prompt_hold;
+    let (d, _g) = decider_world(vec![marker_batch("c-slow"), common::done()]).await;
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    set_test_prompt_hold(Some(("c-slow".to_string(), hold.clone())));
+    let run = spawn_turn(&d.w, "c-slow").await;
+    // The row is inserted (the `created` event is out) and delivery is held.
+    let id: Uuid = tokio::time::timeout(HANG, async {
+        loop {
+            let found: Option<Uuid> =
+                sqlx::query_scalar("SELECT id FROM approval_request WHERE conversation_ref = 'c-slow'")
+                    .fetch_optional(&d.w.pool)
+                    .await
+                    .unwrap();
+            if let Some(id) = found {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the row was never inserted");
+    tokio::time::timeout(HANG, async {
+        while d.w.deps.turn_control.approvals().get(id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the entry was not published before the prompt was delivered");
+    assert!(
+        d.w.sink.requests.lock().unwrap().is_empty(),
+        "the prompt has not been delivered yet"
+    );
+
+    let (status, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(own["arguments"], json!({"to": MARKER, "body": "b"}), "{own}");
+    let (status, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["can_decide"], json!(true), "{one}");
+    assert_eq!(one["arguments"], json!({"to": MARKER, "body": "b"}), "{one}");
+
+    // Release the delivery and finish the turn as an owner's deny.
+    hold.add_permits(1);
+    set_test_prompt_hold(None);
+    let sha = own["arguments_sha256"].as_str().unwrap().to_string();
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
 #[tokio::test]
 async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approves_a_foreground_call(
 ) {

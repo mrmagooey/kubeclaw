@@ -232,6 +232,76 @@ async fn a_cancel_after_a_decision_made_elsewhere_changes_nothing_and_announces_
     assert_eq!((got.state.as_str(), got.resolution.as_deref()), ("approved", Some("api")));
 }
 
+/// The approval audit rows of this fixture's tool, `(reason, verdict, via, turn_id)`, once `n` exist (the row task writes after the
+/// drop, so the read polls with a deadline).
+async fn approval_audit_after_drop(pool: &PgPool, n: usize) -> Vec<(String, String, Option<String>, Option<String>)> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got: Vec<(String, String, Option<String>, Option<String>)> =
+                sqlx::query_as("SELECT reason, verdict, via, turn_id FROM authz_audit WHERE resource = $1 ORDER BY id")
+                    .bind(format!("approval:{TOOL}"))
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            if got.len() >= n {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the audit row never arrived")
+}
+
+/// R8 fix wave I3: an `approved` row whose gate is dropped before it read the decision (the turn ended) never runs its tool. The row stays
+/// `approved` (it records the decision); one `warn` and one `approved_not_run` audit row say what happened.
+#[tokio::test]
+async fn a_drop_that_finds_the_row_approved_records_approved_not_run_and_leaves_the_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let f = fixture();
+    let tc = Arc::new(TurnControl::default());
+    let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+    t.inserted.await.unwrap().unwrap();
+    assert!(ar::resolve_row(&pool, f.view.id, "approved", "api").await.unwrap());
+    drop(t.resolve);
+    let got = approval_audit_after_drop(&pool, 1).await;
+    assert_eq!(got, vec![("approved_not_run".to_string(), "deny".to_string(), Some("channel:chan-1".to_string()), Some("turn-1".to_string()))]);
+    let after = row(&pool, f.view.id).await;
+    assert_eq!((after.state.as_str(), after.resolution.as_deref()), ("approved", Some("api")), "the row is not changed");
+    // Nothing else is written afterwards.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(audit_rows(&pool).await.len(), 1, "exactly one approved_not_run row");
+}
+
+/// The gate that READ `approved` and let the call run marks it; its later drop of the row task records nothing.
+#[tokio::test]
+async fn a_gate_that_proceeded_records_nothing_when_it_drops_the_row_task() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let f = fixture();
+    let tc = Arc::new(TurnControl::default());
+    let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+    t.inserted.await.unwrap().unwrap();
+    assert!(ar::resolve_row(&pool, f.view.id, "approved", "api").await.unwrap());
+    t.proceeded.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(t.resolve);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(audit_rows(&pool).await.is_empty());
+}
+
+/// A row decided any other way needs no note: the call did not run, as recorded.
+#[tokio::test]
+async fn a_drop_that_finds_the_row_denied_records_nothing() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let f = fixture();
+    let tc = Arc::new(TurnControl::default());
+    let t = spawn_row_task(pool.clone(), f.new, f.view.clone(), TOOL.into(), tc);
+    t.inserted.await.unwrap().unwrap();
+    assert!(ar::resolve_row(&pool, f.view.id, "denied", "api").await.unwrap());
+    drop(t.resolve);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(audit_rows(&pool).await.is_empty());
+}
+
 /// HA R3: nothing sweeps every pending row at startup any more. `cancel_pending_for_dead_owners` (run by recovery; the per-owner
 /// attribution is covered by `turn_resume_recovery.rs` and the store's `dead_owner_claim.rs`) cancels a row that names no owner only once
 /// it is stale.

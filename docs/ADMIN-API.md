@@ -1639,7 +1639,9 @@ to the arguments the user saw; fetch it with the object. Answers:
 - `409 arguments_mismatch`: the digest does not match; the approval stays pending.
 - `404 not_found`; `400 invalid_decision` for a decision other than `approve` or `deny`, `400 invalid_body` for an unparseable body.
 
-A `pending` row whose waiting turn is gone reads as stored (`pending`) until the coordinator's recovery closes it; a decision on it is refused as `409 not_pending` once its `expires_at` has passed.
+A `pending` row whose waiting turn is gone reads as `pending` until its `expires_at` has passed, then as `expired` (a read never writes), until the coordinator's recovery closes it; a decision on it is refused as `409 not_pending` once its `expires_at` has passed.
+
+An `approved` approval records the decision. If the turn ends before the call runs (it is cancelled, or the prompt could not be delivered), the approval stays `approved`, the audit log records an `authz_audit` row with reason `approved_not_run` on the same `approval:<tool>` resource, and the call does not run.
 
 ### GET /v1/approval-events
 

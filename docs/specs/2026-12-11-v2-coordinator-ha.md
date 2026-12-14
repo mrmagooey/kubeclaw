@@ -205,7 +205,7 @@ Every decision below carries the decision-log row it implements. Schema names ar
 - **Approval writes of a turn are fenced** (HA-D2): a creation by a stale owner is refused.
 - **Chat code.** `/approve CODE` today first asks the in-memory registry and falls back to a parked-row lookup by `channel_code_hash` (`channel/mod.rs:1604`, `crates/store/migrations/0080_approval_notice.sql:25`). Live rows do not store the code hash (section 10), so live approvals created on another replica cannot be found. R8 populates `channel_code_hash` on live approval rows (with the arguments digest) and the chat path resolves live rows by the same lookup (`find_parked_by_code` generalised to live rows of the principal), with the same failure texts and no oracle.
 - **Code limiter.** The failed-code limiter (`turn/approval.rs:344`) moves to Postgres with the login limiter (HA-D19).
-- **Failure.** Decision on replica B for a turn on replica A: B commits the CAS and notifies; A's waiter wakes within 2 s. A dies before it learns: recovery of the turn (HA-D5) cancels still-pending rows; decided rows are read by the resumed turn.
+- **Failure.** Decision on replica B for a turn on replica A: B commits the CAS and notifies; A's waiter wakes within 2 s. A dies before it learns: recovery of the turn (HA-D5) cancels still-pending rows. As built, no code reads a decided row on resume: the resumed turn asks again, and the earlier decided row stays as recorded. An `approved` row whose call never ran (the turn ended first) gets an `approved_not_run` audit row from the dropped gate; the row itself is not changed.
 
 ### HA-D13. Ordered approval events (row 11)
 

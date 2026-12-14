@@ -3,6 +3,7 @@
 //! is dropped while it waits for the insert result.
 
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Mutex;
@@ -81,6 +82,9 @@ const APPROVAL_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 pub struct RowTask {
     pub inserted: oneshot::Receiver<anyhow::Result<()>>,
     pub resolve: oneshot::Sender<RowExpiry>,
+    /// Set by the gate just before it lets the approved call run. A drop that finds the row `approved` without it means the call never ran
+    /// ([`note_approved_not_run`]).
+    pub proceeded: Arc<AtomicBool>,
 }
 
 /// The one write the owner's task makes besides the insert and the cancel: the deadline's `expired` / `timeout`, with its audit row in
@@ -114,6 +118,31 @@ static TEST_RESOLVE_DELAY: Mutex<Option<(uuid::Uuid, Duration)>> = Mutex::new(No
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn set_test_resolve_delay(hook: Option<(uuid::Uuid, Duration)>) {
     *TEST_RESOLVE_DELAY.lock().unwrap() = hook;
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_PROMPT_HOLD: Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>> = Mutex::new(None);
+
+/// Test hook: holds the delivery of the approval prompt of this conversation (the row inserted and the entry published already) until
+/// the semaphore is given a permit (`None` clears it). Keyed by conversation so concurrent tests in one process are unaffected.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_prompt_hold(hook: Option<(String, Arc<tokio::sync::Semaphore>)>) {
+    *TEST_PROMPT_HOLD.lock().unwrap() = hook;
+}
+
+/// Waits for the test hook's permit when it names `conversation_ref` (nothing outside tests).
+pub(super) async fn prompt_hold(conversation_ref: &str) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let gate = TEST_PROMPT_HOLD.lock().unwrap().as_ref().filter(|(c, _)| c == conversation_ref).map(|(_, g)| g.clone());
+        if let Some(g) = gate {
+            if let Ok(permit) = g.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = conversation_ref;
 }
 
 fn current_insert_delay() -> Option<Duration> {
@@ -155,6 +184,8 @@ pub fn spawn_row_task_for_turn(
     let (inserted_tx, inserted) = oneshot::channel();
     let (resolve, resolve_rx) = oneshot::channel::<RowExpiry>();
     let delay = current_insert_delay();
+    let proceeded = Arc::new(AtomicBool::new(false));
+    let task_proceeded = proceeded.clone();
     tokio::spawn(async move {
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
@@ -182,7 +213,7 @@ pub fn spawn_row_task_for_turn(
         let body = AssertUnwindSafe(async {
             match resolve_rx.await {
                 Ok(r) => write_expiry(&pool, &view, &qualified_tool, r, fence.as_ref()).await,
-                Err(_) => cancel_row(&pool, view.clone(), "turn_cancelled", Resolution::TurnCancelled, &turn_control).await,
+                Err(_) => cancel_row(&pool, view.clone(), &qualified_tool, &task_proceeded, &turn_control).await,
             }
         })
         .catch_unwind()
@@ -194,10 +225,10 @@ pub fn spawn_row_task_for_turn(
                 "PANIC in the approval row task -- closing the row"
             );
             // The panic dropped any `done` sender, which the gate reads as not committed.
-            cancel_row(&pool, view, "turn_cancelled", Resolution::TurnCancelled, &turn_control).await;
+            cancel_row(&pool, view, &qualified_tool, &task_proceeded, &turn_control).await;
         }
     });
-    RowTask { inserted, resolve }
+    RowTask { inserted, resolve, proceeded }
 }
 
 /// The deadline's write with its fallback; the gate learns whether this transaction committed `expired`. The task does not announce:
@@ -265,22 +296,61 @@ fn is_connection_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Closes the row as `cancelled` with `reason` (no audit row) and announces it, but ONLY when this write changed the row: the turn was
-/// cancelled or the task panicked, and a decision made elsewhere in the meantime stands unannounced here (its decider or the gate that
-/// read it announces it). A failed write announces nothing: the stream recovers from the table.
-async fn cancel_row(pool: &PgPool, mut view: ApprovalView, reason: &str, resolution: Resolution, turn_control: &TurnControl) {
-    match approval_request::resolve_row(pool, view.id, "cancelled", reason).await {
+/// Closes the row as `cancelled` / `turn_cancelled` (no audit row) and announces it, but ONLY when this write changed the row: the turn
+/// was cancelled or the task panicked, and a decision made elsewhere in the meantime stands unannounced here (its decider or the gate
+/// that read it announces it). A failed write announces nothing: the stream recovers from the table.
+///
+/// A row found `approved` while the gate did not proceed is an approval whose call never ran: [`note_approved_not_run`].
+async fn cancel_row(pool: &PgPool, mut view: ApprovalView, qualified_tool: &str, proceeded: &AtomicBool, turn_control: &TurnControl) {
+    match approval_request::resolve_row(pool, view.id, "cancelled", "turn_cancelled").await {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => {
+            if !proceeded.load(std::sync::atomic::Ordering::SeqCst) {
+                note_approved_not_run(pool, &view, qualified_tool).await;
+            }
+            return;
+        }
         Err(e) => {
             tracing::error!(approval_id = %view.id, error = %e, "cancelling the approval row failed");
             return;
         }
     }
     view.state = ApprovalState::Cancelled;
-    view.resolution = Some(resolution);
+    view.resolution = Some(Resolution::TurnCancelled);
     view.decided_at = Some(Utc::now());
     turn_control.approvals().emit(ApprovalEvent::Resolved(view));
+}
+
+/// The drop's write lost to a decision: when that decision is `approved` the tool never runs (the turn ended or the prompt was never
+/// delivered), yet the row, the stream and the `approved` audit row all say approved. The row is NOT changed (it records the decision);
+/// one `warn` and one `authz_audit` row with reason `approved_not_run` say what happened. Any other state (denied, expired, cancelled
+/// elsewhere) needs no note: the call did not run, as recorded.
+pub(super) async fn note_approved_not_run(pool: &PgPool, view: &ApprovalView, qualified_tool: &str) {
+    match approval_request::state_of(pool, view.id).await {
+        Ok(Some(settled)) if settled.state == "approved" => {}
+        Ok(_) => return,
+        Err(e) => {
+            tracing::error!(approval_id = %view.id, error = %e, "reading the approval row to check for an approved-not-run decision failed");
+            return;
+        }
+    }
+    tracing::warn!(approval_id = %view.id, turn_id = %view.turn_id, tool = %qualified_tool, "an approved tool call did not run: its turn ended before it did");
+    let via = super::approval::Surface::Channel.via(&view.channel_instance);
+    let agent_run = view.agent_run.as_ref().map(|a| a.id);
+    if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
+        pool,
+        view.principal.0,
+        qualified_tool,
+        "approved_not_run",
+        Some(&view.turn_id),
+        &via,
+        view.rationale.as_deref(),
+        agent_run,
+    )
+    .await
+    {
+        tracing::error!(approval_id = %view.id, error = ?e, "recording an approved-not-run approval failed");
+    }
 }
 
 /// Hourly prune of resolved rows for the life of the process; same never-die loop shape as `channel::run_inbound_pruner`.
