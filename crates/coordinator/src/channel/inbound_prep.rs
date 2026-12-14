@@ -1,10 +1,32 @@
 use super::*;
 
-/// The ONLY production entry to `prepare`: runs PREPARE, then wipes the live Inbound if it was a consumed `/secret` command.
-pub(super) async fn prepare_admit(deps: &TurnDeps, instance_id: &str, inbound: &mut Inbound) -> Admit {
+/// The ONLY production entry to `prepare`: re-checks the credential that admitted the session (before quota, hooks or any write,
+/// in both coordinator modes; fail closed), runs PREPARE, then wipes the live Inbound if it was a consumed `/secret` command.
+pub(super) async fn prepare_admit(deps: &TurnDeps, instance_id: &str, verified_hash: &str, inbound: &mut Inbound) -> Admit {
+    if let Some(refusal) = credential_refusal(deps, instance_id, verified_hash).await {
+        return refusal;
+    }
     let admit = prepare(deps, instance_id, inbound).await;
     scrub_if_secret(&admit, inbound);
     admit
+}
+
+/// `Some(refusal)` unless the session's verified hash is still the stored one. A database error is logged apart from "rotated".
+async fn credential_refusal(deps: &TurnDeps, instance_id: &str, verified_hash: &str) -> Option<Admit> {
+    let recheck = auth::verified_hash_still_current(&deps.pool, instance_id, verified_hash).await;
+    match recheck {
+        Ok(true) => return None,
+        Ok(false) => tracing::warn!(
+            instance_id = %instance_id,
+            "refusing an inbound: the channel credential that admitted its session is no longer current"
+        ),
+        Err(e) => tracing::error!(
+            error = %e,
+            instance_id = %instance_id,
+            "credential re-check at admission failed; failing closed"
+        ),
+    }
+    Some(Admit::refuse(SESSION_REVOKED_CODE, SESSION_REVOKED_MESSAGE))
 }
 
 fn unsupported_control(instance_id: &str, raw: i32) -> Admit {
@@ -287,6 +309,17 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    /// The hash every test session "proved"; `set_credential` stores it so the admission re-check passes.
+    const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+    async fn set_credential(pool: &sqlx::PgPool) {
+        sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan'")
+            .bind(HASH)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     struct NullSink;
     #[async_trait::async_trait]
     impl OutboundSink for NullSink {
@@ -362,6 +395,7 @@ mod tests {
     async fn prepare_admit_wipes_the_live_inbound_for_a_secret_and_leaves_a_message_alone() {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         insert_channel(&pool, "chan", "none").await;
+        set_credential(&pool).await;
         let alice = insert_user(&pool, "alice", None, "active").await;
         sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
             .bind(alice)
@@ -371,7 +405,7 @@ mod tests {
         let d = deps(&pool);
 
         let mut secret = inbound("/secret acme sk-live-9");
-        let admit = prepare_admit(&d, "chan", &mut secret).await;
+        let admit = prepare_admit(&d, "chan", HASH, &mut secret).await;
         assert!(
             matches!(admit, Admit::Secret(_)),
             "control: it was intercepted"
@@ -379,7 +413,7 @@ mod tests {
         assert!(secret.text.is_empty(), "the live text was wiped");
 
         let mut ordinary = inbound("hello there");
-        let admit = prepare_admit(&d, "chan", &mut ordinary).await;
+        let admit = prepare_admit(&d, "chan", HASH, &mut ordinary).await;
         assert!(!matches!(admit, Admit::Secret(_)));
         assert_eq!(
             ordinary.text, "hello there",
@@ -392,6 +426,7 @@ mod tests {
     async fn a_non_owners_secret_is_refused_not_intercepted_and_the_owners_is() {
         let (pool, _g) = kubeclaw_test_support::fresh_db().await;
         insert_channel(&pool, "chan", "none").await;
+        set_credential(&pool).await;
         let alice = insert_user(&pool, "alice", None, "active").await;
         let bob = insert_user(&pool, "bob", None, "active").await;
         sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:chan', 'alice-native', $1)")
@@ -406,7 +441,7 @@ mod tests {
             .unwrap();
         let d = deps(&pool);
         let mut theirs = inbound("/secret acme sk-live-9");
-        match prepare_admit(&d, "chan", &mut theirs).await {
+        match prepare_admit(&d, "chan", HASH, &mut theirs).await {
             Admit::Refuse { code, .. } => assert_eq!(code, super::CONVERSATION_NOT_OWNED_CODE),
             _ => panic!("a non-owner's /secret must be refused before interception"),
         }
@@ -417,7 +452,7 @@ mod tests {
             .unwrap();
         let mut mine = inbound("/secret acme sk-live-9");
         assert!(
-            matches!(prepare_admit(&d, "chan", &mut mine).await, Admit::Secret(_)),
+            matches!(prepare_admit(&d, "chan", HASH, &mut mine).await, Admit::Secret(_)),
             "control: the owner's /secret is intercepted"
         );
     }

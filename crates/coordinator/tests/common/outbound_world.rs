@@ -22,6 +22,9 @@ use uuid::Uuid;
 
 pub const WITHIN: Duration = Duration::from_secs(20);
 
+/// The credential hash every fixture session proves and every fixture instance stores, so the revoke re-check leaves them alone.
+pub const HASH: &str = "abababababababababababababababababababababababababababababababab";
+
 pub struct Replica {
     pub id: Uuid,
     pub registry: Arc<ConnectionRegistry>,
@@ -52,6 +55,11 @@ pub async fn world(n: usize, poll: Duration) -> World {
     let pool = PgPool::connect(&url).await.unwrap();
     insert_channel(&pool, "c1", "none").await;
     insert_channel(&pool, "c2", "none").await;
+    sqlx::query("UPDATE channel_instance SET credential_ref = $1")
+        .bind(HASH)
+        .execute(&pool)
+        .await
+        .unwrap();
     let (trigger, shutdown) = Shutdown::channel();
     let mut replicas = Vec::new();
     for _ in 0..n {
@@ -112,8 +120,13 @@ async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) 
 impl Replica {
     /// Attaches a session of `instance` through the same helper the Session handler uses.
     pub async fn attach(&self, instance: &str, features: Features) -> Attached {
+        self.attach_as(instance, features, HASH).await
+    }
+
+    /// [`Self::attach`] for a session that proved the credential hash `hash`.
+    pub async fn attach_as(&self, instance: &str, features: Features, hash: &str) -> Attached {
         let (tx, rx) = mpsc::channel(16);
-        let (token, local) = attach_registered(&self.registry, &tx, instance, features, "h")
+        let (token, local) = attach_registered(&self.registry, &tx, instance, features, hash)
             .await
             .expect("the attach registers");
         Attached { token, local, rx }

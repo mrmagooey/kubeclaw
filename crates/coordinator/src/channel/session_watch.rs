@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kubeclaw_broker::shutdown::Shutdown;
-use kubeclaw_store::channel_session;
+use kubeclaw_store::{channel_session, registry as store_registry};
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 
 use super::presence::SessionPresence;
 use super::registry::{ConnectionRegistry, SessionId};
-use crate::signal_bus::{SessionTopic, SignalBus};
+use crate::signal_bus::{RevokeTopic, SessionTopic, SignalBus};
 use crate::supervise::PassResult;
 
 /// Why a session is closed when its own row is gone.
@@ -82,7 +82,49 @@ impl SessionWatch {
             }
         }
         self.recompute().await;
+        self.revoke_pass().await;
         closed
+    }
+
+    /// Severs the local sessions whose credential changed on another replica (HA R9): one read of the stored hashes of every instance
+    /// with a local session. A missing row ends them all (`instance_deleted`); a different stored hash ends those that proved another
+    /// one (`credential_rotated`; the hash-keyed revoke leaves a session that already proved the new hash alone). Returns how many
+    /// instances had a session revoked. A failed read changes nothing and is retried by the next wake or poll.
+    pub async fn revoke_pass(&self) -> usize {
+        let instances: Vec<String> = self
+            .presence
+            .locals()
+            .into_iter()
+            .map(|s| s.instance_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if instances.is_empty() {
+            return 0;
+        }
+        let states = match store_registry::credential_states(&self.pool, &instances).await {
+            Ok(states) => states,
+            Err(e) => {
+                tracing::warn!(error = ?e, "reading channel credentials for the revoke re-check failed");
+                return 0;
+            }
+        };
+        let mut revoked = 0;
+        for id in &instances {
+            let stored = states.iter().find(|(i, _, _)| i == id);
+            let done = match stored {
+                None => self.registry.revoke(id, None, "instance_deleted"),
+                Some((_, Some(hash), _)) => {
+                    self.registry
+                        .revoke(id, Some(hash.as_str()), "credential_rotated")
+                }
+                Some((_, None, _)) => self.registry.revoke(id, None, "credential_rotated"),
+            };
+            if done {
+                revoked += 1;
+            }
+        }
+        revoked
     }
 
     /// Deletes this replica's rows that no local session stands for (an unregister whose delete failed), so no ghost stays current.
@@ -136,10 +178,11 @@ impl SessionWatch {
         }
     }
 
-    /// Starts the supervised `channel_session_watch` loop: a pass on every `kc_session` signal, resync and poll, until shutdown.
+    /// Starts the supervised `channel_session_watch` loop: a pass on every `kc_session` or `kc_revoke` signal, resync and poll, until shutdown.
     pub fn spawn(self: &Arc<Self>) {
         let this = self.clone();
         let mut sub = self.bus.subscribe::<SessionTopic>();
+        let mut revoke_sub = self.bus.subscribe::<RevokeTopic>();
         crate::supervise::spawn_loop("channel_session_watch", move |handle| async move {
             let mut stop = Box::pin(this.shutdown.clone().wait());
             loop {
@@ -151,6 +194,7 @@ impl SessionWatch {
                         return;
                     }
                     _ = sub.wait(this.poll) => {}
+                    _ = revoke_sub.wait(this.poll) => {}
                 }
             }
         });

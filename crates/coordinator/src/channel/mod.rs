@@ -1782,7 +1782,7 @@ async fn handle_inbound_body(
     // verifier or database call must not block every later message of the session forever.
     let admit = match tokio::time::timeout(
         deps.turn_control.prepare_timeout(),
-        inbound_prep::prepare_admit(&deps, &instance_id, &mut inbound),
+        inbound_prep::prepare_admit(&deps, &instance_id, &verified_hash, &mut inbound),
     )
     .await
     {
