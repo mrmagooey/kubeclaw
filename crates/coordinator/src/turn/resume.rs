@@ -24,7 +24,6 @@ use kubeclaw_store::turn::{ResumePhase, ResumeRecord, TurnRow};
 
 use super::control::SlotGuard;
 use super::resume_decide::Outcome;
-use super::OutboundSink as _;
 use super::TurnDeps;
 use crate::channel::sink::RegistryOutboundSink;
 
@@ -466,7 +465,7 @@ async fn resume_body(
         .await
         .map_err(Stop::Refused)?;
     let turn_id = ctx.turn_id.0.clone();
-    sink.bind_turn(&turn_id, &row.channel_instance_id);
+    sink.bind_resumed(&turn_id, &row.channel_instance_id);
     if row.kind == Stored::Inbound {
         // The raw idempotency key is not stored (only its scoped hash), so the key field stays empty; the native id is restored.
         sink.set_start_meta(

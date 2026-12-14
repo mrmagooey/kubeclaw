@@ -244,6 +244,14 @@ impl RegistryOutboundSink {
         self.finish(turn_id, "", Some(error), OutboundRich::default()).await
     }
 
+    /// Binds a RESUMED turn (turn resume T3) to its instance. A resumed turn runs in a process that may not have seen the adapter attach
+    /// yet, so the instance is made known to the registry first (as [`Self::end_recovered`] does); without it the turn's End finds no
+    /// instance entry (`UnknownInstance`) and is dropped instead of buffered or stored for the next attach (HA R7 carry a).
+    pub fn bind_resumed(&self, turn_id: &str, instance_id: &str) {
+        self.registry.ensure_instance(instance_id);
+        self.bind_turn(turn_id, instance_id);
+    }
+
     /// Drops a turn's recorded Start fields; for turns that ended without a terminal message through the sink.
     pub fn forget_turn(&self, turn_id: &str) {
         self.start_meta.lock().unwrap().remove(turn_id);

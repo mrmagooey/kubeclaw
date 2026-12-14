@@ -1178,8 +1178,9 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
             }
             // A row whose End had already gone out: settled, nothing sent, not an interruption.
             EndReason::Completed => {}
-            // The resume gate's cancel: audited like a live cancel, and in no recovery counter (it was neither cut nor expired).
-            EndReason::Cancelled => audit_gate_cancel(rec, &s.row).await,
+            // The resume gate's cancel is audited below, after its End (only a newly stored End is audited), and counted nowhere (it was
+            // neither cut nor expired).
+            EndReason::Cancelled => {}
             _ => {
                 counts.expired += 1;
                 note_recovered("expired", 1);
@@ -1188,8 +1189,16 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
         if let Some(outcome) = s.label {
             note_resume(s.row.kind.as_str(), outcome.as_str());
         }
-        if s.send {
-            send_end(&rec.deps, &rec.sink, &s.row, s.reason, s.lease_lost).await;
+        let ended = if s.send {
+            Some(send_end(&rec.deps, &rec.sink, &s.row, s.reason, s.lease_lost).await)
+        } else {
+            None
+        };
+        // An End that already existed (plan decision 11: the first End of a turn wins) means the cancel was audited with it.
+        if s.reason == EndReason::Cancelled
+            && ended != Some(crate::channel::registry::RouteOutcome::Deduped)
+        {
+            audit_gate_cancel(rec, &s.row).await;
         }
     }
 }
@@ -1349,7 +1358,8 @@ pub async fn settle_scheduled_pending(
     }
 }
 
-/// Sends the coded End of an ended row and records that the End path took it. A scheduled turn's pending delivery is cleared when its End
+/// Sends the coded End of an ended row, records that the End path took it and returns the route outcome (`Deduped`: an End of the turn
+/// already existed). A scheduled turn's pending delivery is cleared when its End
 /// was delivered or cannot be redelivered (a non-acks instance buffers in memory only), so a lost End never wedges the schedule.
 async fn send_end(
     deps: &TurnDeps,
@@ -1357,7 +1367,7 @@ async fn send_end(
     row: &TurnRow,
     reason: EndReason,
     lease_lost: bool,
-) {
+) -> crate::channel::registry::RouteOutcome {
     let turn_id = row.id.to_string();
     let outcome = sink
         .end_recovered(
@@ -1372,7 +1382,7 @@ async fn send_end(
     // covers an instance deleted between the claim and the End, and then the row is simply left for retention.
     if outcome == RouteOutcome::UnknownInstance {
         tracing::warn!(turn_id = %turn_id, instance_id = %row.channel_instance_id, "recovery: the End of a recovered turn found no instance; leaving end_routed_at unset");
-        return;
+        return outcome;
     }
     if row.kind == TurnKind::Scheduled
         && matches!(reason, EndReason::Interrupted | EndReason::Cancelled)
@@ -1382,7 +1392,7 @@ async fn send_end(
             sink,
             &turn_id,
             &row.channel_instance_id,
-            outcome,
+            outcome.clone(),
             Some(&taken_fence(deps.background.instance_id(), row)),
         )
         .await;
@@ -1394,6 +1404,7 @@ async fn send_end(
     if let Err(e) = recorded {
         tracing::warn!(error = %e, turn_id = %turn_id, "recovery: recording end_routed_at failed");
     }
+    outcome
 }
 
 /// Whether a tick runs the full pass: `since_last_full` has reached [`FULL_PASS_EVERY`], with half a tick of tolerance (the interval
