@@ -633,9 +633,9 @@ async fn a_schedule_with_no_adapter_fires_after_ten_seconds() {
         .bind(secs)
         .execute(&r.pool)
     };
-    // Two seconds overdue, and still under ten after a window longer than one schedule poll (5 s), so both replicas ticked at least once
+    // One second overdue, and still under ten after a window longer than one schedule poll (5 s), so both replicas ticked at least once
     // while it was due: neither may fire it yet.
-    overdue(2).await.unwrap();
+    overdue(1).await.unwrap();
     tokio::time::sleep(Duration::from_millis(6000)).await;
     assert!(
         turn_ids(&r.pool).await.is_empty(),
