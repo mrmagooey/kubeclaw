@@ -177,7 +177,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .query("status", status, "Only approvals in this status.")
             .ok(200, page(r("AdminApproval"))),
         doc("GET", "/admin/approvals/:id", "One approval (never with arguments).", "approvals").ok(200, r("AdminApproval")),
-        doc("POST", "/admin/approvals/:id/deny", "Refuse a pending approval as an operator (200 recorded, 202 when the gate has not acknowledged yet).", "approvals")
+        doc("POST", "/admin/approvals/:id/deny", "Refuse a pending approval as an operator (200 with the recorded approval; 202 is declared but no longer produced).", "approvals")
             .ok(200, r("AdminApproval"))
             .ok(202, r("AdminApproval"))
             .errors(&["not_pending", "arguments_mismatch"]),

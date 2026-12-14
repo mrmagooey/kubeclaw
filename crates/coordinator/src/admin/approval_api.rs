@@ -31,7 +31,7 @@ use crate::turn::approval::{
     ApprovalEvent, ApprovalState, ApprovalView, Decision, Resolution, Surface,
 };
 
-/// How long a decision waits for the gate's acknowledgement before answering 202.
+/// Retained admin-state setting; decisions no longer wait for the gate (they answer 200 once the row commits).
 pub const ACK_WAIT: Duration = Duration::from_secs(5);
 /// Session or approvals key; own approvals only (the handlers enforce both).
 const APPROVALS: Access = Access::Authenticated {

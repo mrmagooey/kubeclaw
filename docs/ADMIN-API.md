@@ -1641,7 +1641,7 @@ to the arguments the user saw; fetch it with the object. Answers:
 
 A `pending` row whose waiting turn is gone reads as `pending` until its `expires_at` has passed, then as `expired` (a read never writes), until the coordinator's recovery closes it; a decision on it is refused as `409 not_pending` once its `expires_at` has passed.
 
-An `approved` approval records the decision. If the turn ends before the call runs (it is cancelled, or the prompt could not be delivered), the approval stays `approved`, the audit log records an `authz_audit` row with reason `approved_not_run` on the same `approval:<tool>` resource, and the call does not run.
+An `approved` approval records the decision. If the turn ends before the call is released to run (it is cancelled, or the prompt could not be delivered), the approval stays `approved`, the audit log records an `authz_audit` row with reason `approved_not_run` on the same `approval:<tool>` resource, and the call does not run.
 
 ### GET /v1/approval-events
 

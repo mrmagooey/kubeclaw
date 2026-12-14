@@ -13716,7 +13716,7 @@
             "bearer": []
           }
         ],
-        "summary": "Refuse a pending approval as an operator (200 recorded, 202 when the gate has not acknowledged yet).",
+        "summary": "Refuse a pending approval as an operator (200 with the recorded approval; 202 is declared but no longer produced).",
         "tags": [
           "approvals"
         ],

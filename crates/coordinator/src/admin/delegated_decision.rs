@@ -178,7 +178,7 @@ pub(crate) struct DecisionBody {
 }
 
 /// `POST /v1/delegated/approvals/:id/decision`: `{decision: approve|deny, arguments_sha256}` as on the owner route. `200` with the
-/// recorded approval (the delegated object), `202` when the gate has not acknowledged within the ack wait.
+/// recorded approval (the delegated object); `202` is no longer produced.
 pub(crate) async fn decision_route(
     State(state): State<Arc<AdminState>>,
     Session(caller): Session,
