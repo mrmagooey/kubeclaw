@@ -119,7 +119,7 @@ fn ends_of(adapter: &ChannelHttpProcess, turn: &str) -> Result<Vec<serde_json::V
 }
 
 #[test]
-fn an_adapter_on_the_non_owner_replica_gets_start_and_end() -> Result<()> {
+fn an_adapter_on_the_non_owner_replica_gets_the_end_when_the_origin_session_dies() -> Result<()> {
     ensure_control_plane()?;
     if wait_for_deployment("capability-echo", Duration::from_secs(120)) != RolloutOutcome::Ready {
         bail!("HARNESS_BROKEN: deployment/capability-echo never became Ready");
