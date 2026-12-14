@@ -67,12 +67,13 @@ impl RouteKind {
         }
     }
 
-    /// The permit pool the route takes.
-    pub(crate) fn pool(self) -> Pool {
+    /// The permit pool the route takes; agent runs have their own permits (`agent_run_permits`), not a pool.
+    pub(crate) fn pool(self) -> Option<Pool> {
         match self {
-            RouteKind::Messages | RouteKind::Embeddings | RouteKind::Chat => Pool::Llm,
-            RouteKind::Mcp => Pool::Mcp,
-            RouteKind::AgentRuns | RouteKind::Attachments => Pool::Other,
+            RouteKind::Messages | RouteKind::Embeddings | RouteKind::Chat => Some(Pool::Llm),
+            RouteKind::Mcp => Some(Pool::Mcp),
+            RouteKind::Attachments => Some(Pool::Other),
+            RouteKind::AgentRuns => None,
         }
     }
 
@@ -119,6 +120,7 @@ pub(crate) fn result_label(outcome: &ForwardOutcome) -> Option<&'static str> {
     match outcome {
         ForwardOutcome::Response { retried: true, .. } => Some("retried_ok"),
         ForwardOutcome::Response { .. } => Some("ok"),
+        ForwardOutcome::Here { changed: true } => Some("owner_changed"),
         ForwardOutcome::Here { .. } => None,
         ForwardOutcome::TurnEnded => Some("no_owner"),
         ForwardOutcome::Unavailable => Some("unreachable"),
@@ -201,7 +203,7 @@ async fn forward_call(state: &Arc<GatewayState>, call: Call, req: Request, next:
         },
         None => bytes::Bytes::new(),
     };
-    let permit = match state.take_route(call.route.pool(), &call.claims) {
+    let permit = match take_permits(state, &call) {
         Ok(p) => p,
         Err(r) => return r.render(shape),
     };
@@ -249,13 +251,28 @@ async fn forward_call(state: &Arc<GatewayState>, call: Call, req: Request, next:
     }
 }
 
+/// What a forwarded call holds until its stream ends.
+type Held = Box<dyn std::any::Any + Send>;
+
+/// The permits the route's own handler takes: a pool permit, or for agent runs the run-request total and the per-capability cap.
+fn take_permits(state: &GatewayState, call: &Call) -> Result<Held, Reason> {
+    match call.route.pool() {
+        Some(pool) => Ok(Box::new(state.take_route(pool, &call.claims)?)),
+        None => {
+            let total = state.agent_run_permits.take_total()?;
+            let cap = state.agent_run_permits.take_capability(&call.claims.via)?;
+            Ok(Box::new((total, cap)))
+        }
+    }
+}
+
 /// The owner's answer, streamed, with the route permit held until the stream ends or is dropped (a disconnecting client drops it,
 /// which closes the upstream request).
 fn relay(
     status: axum::http::StatusCode,
     headers: axum::http::HeaderMap,
     body: Body,
-    permit: super::permits::RoutePermit,
+    permit: Held,
 ) -> Response {
     let held =
         futures::stream::unfold((body.into_data_stream(), permit), |(mut s, p)| async move {
@@ -303,9 +320,9 @@ mod tests {
         assert_eq!(RouteKind::Chat.shape(), ErrorShape::OpenAi);
         assert_eq!(RouteKind::Embeddings.shape(), ErrorShape::OpenAi);
         assert_eq!(RouteKind::Messages.shape(), ErrorShape::Anthropic);
-        assert_eq!(RouteKind::Mcp.pool(), Pool::Mcp);
-        assert_eq!(RouteKind::Chat.pool(), Pool::Llm);
-        assert_eq!(RouteKind::AgentRuns.pool(), Pool::Other);
+        assert_eq!(RouteKind::Mcp.pool(), Some(Pool::Mcp));
+        assert_eq!(RouteKind::Chat.pool(), Some(Pool::Llm));
+        assert_eq!(RouteKind::AgentRuns.pool(), None);
         assert_eq!(RouteKind::Messages.body_cap(), Some(4 * 1024 * 1024));
         assert_eq!(RouteKind::AgentRuns.body_cap(), Some(64 * 1024));
         assert_eq!(RouteKind::Attachments.body_cap(), None);
@@ -337,7 +354,11 @@ mod tests {
             result_label(&ForwardOutcome::Unavailable),
             Some("unreachable")
         );
-        assert_eq!(result_label(&ForwardOutcome::Here { changed: true }), None);
+        assert_eq!(
+            result_label(&ForwardOutcome::Here { changed: true }),
+            Some("owner_changed")
+        );
+        assert_eq!(result_label(&ForwardOutcome::Here { changed: false }), None);
         let r = |retried| ForwardOutcome::Response {
             response: crate::forward::PeerResponse {
                 status: axum::http::StatusCode::OK,

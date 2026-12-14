@@ -597,7 +597,11 @@ fn wire_gateway(
 
 /// Active mode only (HA R10): the gateway forwards a call for a turn another replica owns. Single mode builds nothing, so the gateway's
 /// forward step never runs. The peer connect timeout is read here (a bad value fails startup, in single mode too: `config::parse_peer_connect`).
-fn wire_forwarder(gateway_state: &crate::gateway::GatewayState, pool: &sqlx::PgPool, replica: Option<&Replica>) -> anyhow::Result<()> {
+fn wire_forwarder(
+    gateway_state: &crate::gateway::GatewayState,
+    pool: &sqlx::PgPool,
+    replica: Option<&Replica>,
+) -> anyhow::Result<()> {
     let raw = std::env::var_os(crate::forward::PEER_CONNECT_VAR);
     let connect = crate::config::parse_peer_connect(raw.as_deref())?;
     if let Some(r) = replica.filter(|r| r.mode() == crate::config::CoordinatorMode::Active) {

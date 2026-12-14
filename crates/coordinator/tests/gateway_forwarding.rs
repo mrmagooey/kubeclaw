@@ -144,7 +144,7 @@ async fn a_bad_token_causes_no_lookup_and_no_connect() {
 }
 
 #[tokio::test]
-async fn an_expired_or_wrong_mode_token_causes_no_lookup() {
+async fn an_expired_wrong_mode_or_tampered_token_causes_no_lookup() {
     let _s = SERIAL.lock().await;
     let w = World::new().await;
     let b = w.replica().await;
@@ -173,6 +173,28 @@ async fn an_expired_or_wrong_mode_token_causes_no_lookup() {
     service.epoch = Some(0);
     let r = messages(b.addr, &w.mint(&service), &[]).await;
     assert_ne!(r.status, 200);
+    // An expired token: minted with a zero lifetime, then the clock moves past its second.
+    let expired = w
+        .ring
+        .mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: w.user.to_string(),
+                via: "capability:rag".into(),
+                mode: kubeclaw_broker::DelegationMode::Turn,
+                turn_id: Some(turn.clone()),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(messages(b.addr, &expired, &[]).await.status, 401);
     // A token whose signature was altered is no token.
     let mut tampered = w.mint_turn_token(&turn, None);
     tampered.push('x');
@@ -600,9 +622,11 @@ async fn a_relookup_naming_the_forwarder_serves_locally_and_drops_the_forwarders
     // A pool of one per route pool: the local handler can only get its permit when the forwarder's was dropped.
     let b = w.replica_as(id, live, Some(source), Some(1), true).await;
     w.turn_row(b.id, &turn).await;
+    let changed = forwarded("owner_changed");
     let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(b.live.nested_calls(&turn), Some(1), "served by B itself");
+    assert_eq!(forwarded("owner_changed") - changed, 1.0);
 }
 
 #[tokio::test]
@@ -664,6 +688,42 @@ async fn an_agent_run_token_resolves_through_the_run_row() {
     assert_eq!(seen[0].0, "/v1/agent-runs");
     assert!(seen[0].1.get(FORWARD_HEADER).is_some());
     assert_eq!(seen[0].2, br#"{"x":1}"#);
+}
+
+#[tokio::test]
+async fn a_forwarded_agent_run_leaves_the_other_pool_unchanged() {
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let b = w.replica().await;
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ar, re) = (arrived.clone(), release.clone());
+    let peer = Router::new().fallback(any(move || {
+        let (ar, re) = (ar.clone(), re.clone());
+        async move {
+            ar.notify_one();
+            re.acquire().await.unwrap().forget();
+            "done"
+        }
+    }));
+    let owner = w.stub_peer(peer).await;
+    let run = running_run(&w, owner).await;
+    let token = w.mint_turn_token(&new_turn_id(), Some(run));
+    let base = in_flight("other");
+    let addr = b.addr;
+    let call = tokio::spawn(async move {
+        post_json(addr, "/v1/agent-runs", &token, &[], &serde_json::json!({})).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("the owner was reached");
+    assert_eq!(
+        in_flight("other"),
+        base,
+        "agent runs do not take an Other permit"
+    );
+    release.add_permits(1);
+    assert_eq!(call.await.unwrap().status, 200);
 }
 
 #[tokio::test]
@@ -873,6 +933,41 @@ async fn single_mode_builds_no_forwarder_and_the_gateway_has_no_forward_layer() 
     ]
     .map(forwarded);
     assert_eq!(before, after);
+    // A fenced turn in single mode still answers turn_ended (not 421), the audit row as before.
+    let turn = new_turn_id();
+    let _live = w
+        .deps
+        .live_turns
+        .register(&turn, kubeclaw_store::PrincipalId(user), 0, 4)
+        .unwrap();
+    w.deps.live_turns.fence_turn(&turn);
+    let fenced_token = ring
+        .mint_delegation(
+            &kubeclaw_broker::DelegationClaims {
+                agent_run: None,
+                guard_hops: None,
+                sub: user.to_string(),
+                via: "capability:rag".into(),
+                mode: kubeclaw_broker::DelegationMode::Turn,
+                turn_id: Some(turn),
+                channel_instance: Some("chan".into()),
+                conversation_ref: Some("conv".into()),
+                depth: 1,
+                epoch: None,
+                task_id: None,
+            },
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    for headers in [&[][..], &[(FORWARD_HEADER, "x")][..]] {
+        let r = post_json(addr, "/v1/messages", &fenced_token, headers, &body).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (401, "turn_ended"),
+            "{}",
+            r.text
+        );
+    }
     // A guarded call is not special in single mode either: the layer never runs, the handler answers.
     let r = post_json(
         addr,
