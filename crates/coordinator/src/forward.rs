@@ -331,7 +331,7 @@ impl Forwarder {
     /// 3. a 421 or a connect failure happened before delivery: drop the cache entry, look up afresh and retry once on any peer;
     /// 4. `OwnerGone` may follow delivery: after a fresh lookup, retry only on a DIFFERENT instance than the aborted one; the same
     ///    instance answers `Unavailable` without resending;
-    /// 5. a second failure answers `Unavailable`, or `TurnEnded` when a fresh lookup finds no live owner;
+    /// 5. a second 421 answers `TurnEnded`; any other second failure answers `Unavailable`, or `TurnEnded` when a fresh lookup finds no live owner;
     /// 6. `Io` (a reset mid-call, possibly applied) answers `Unavailable`, never `TurnEnded`, and never retries.
     ///
     /// An `Err` is a failed first lookup (not "no owner").
@@ -378,6 +378,11 @@ impl Forwarder {
                 self.forget(&key.turn_id);
                 Ok(ForwardOutcome::Unavailable)
             }
+            // A second 421: the turn is not where the fresh lookup said (HA-D11).
+            Err(Failure::Misdirected) => {
+                self.forget(&key.turn_id);
+                Ok(ForwardOutcome::TurnEnded)
+            }
             Err(_) => {
                 self.forget(&key.turn_id);
                 Ok(match self.resolve(key, true).await {
@@ -396,7 +401,7 @@ impl Forwarder {
         req: PeerRequest,
     ) -> Result<PeerResponse, Failure> {
         match self.send_watched(key, peer, port, req).await {
-            Ok(r) if r.status == StatusCode::MISDIRECTED_REQUEST => Err(Failure::NotDelivered),
+            Ok(r) if r.status == StatusCode::MISDIRECTED_REQUEST => Err(Failure::Misdirected),
             Ok(r) => Ok(r),
             Err(SendError::Connect) => Err(Failure::NotDelivered),
             Err(SendError::OwnerGone) => Err(Failure::Aborted),
@@ -408,6 +413,9 @@ impl Forwarder {
 /// Why one attempt failed: before delivery (421, connect), aborted by the watch (maybe delivered), or broken mid-call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
+    /// A 421 (before delivery).
+    Misdirected,
+    /// A connect failure (before delivery).
     NotDelivered,
     Aborted,
     Io,

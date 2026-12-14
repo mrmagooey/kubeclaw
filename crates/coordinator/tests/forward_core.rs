@@ -648,3 +648,32 @@ async fn a_head_that_arrives_during_the_watch_lookup_is_returned_not_replayed() 
     let head = r.unwrap_or_else(|e| panic!("the ready head must win, got {e:?}"));
     assert_eq!(head.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_second_421_after_the_retry_is_turn_ended_after_exactly_two_requests() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let port = serve(Router::new().route(
+        "/v1/messages",
+        any(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                StatusCode::MISDIRECTED_REQUEST
+            }
+        }),
+    ))
+    .await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let f = forwarder(
+        script(vec![Some(owner)]),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    let out = f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap();
+    assert!(matches!(out, ForwardOutcome::TurnEnded));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
