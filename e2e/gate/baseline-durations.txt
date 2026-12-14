@@ -175,3 +175,4 @@
 40.00 replica_signal_bus 1
 40.00 replica_conversation_slots 1
 61.00 replica_approvals 1
+70.00 replica_outbound 1

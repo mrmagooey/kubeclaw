@@ -1296,12 +1296,12 @@ Read. The instance, or `404`.
 
 ### DELETE /admin/channel-instances/:id
 
-Admin. `204` (repeatable); `409 in_use` while a schedule still targets it (cancel the schedules first). A live session of the instance is ended.
+Admin. `204` (repeatable); `409 in_use` while a schedule still targets it (cancel the schedules first). A live session of the instance is ended. A message sent on a session of the deleted instance is refused with the coded End `session_revoked`.
 
 ### POST /admin/channel-instances/:id/credential
 
 Admin. No body. Rotates the credential: the response carries the new one-time `credential`; the old one stops working
-at once, including for an adapter that is connected (it is disconnected and must reconnect).
+at once, including for an adapter that is connected (it is disconnected and must reconnect). A message sent on a session that still carries the old credential is refused with the coded End `session_revoked` and consumes nothing.
 
 `kubeclaw-api` has no adapter and its credential is never shown: rotating it is `409 reserved_channel`.
 

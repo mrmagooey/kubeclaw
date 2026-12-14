@@ -357,3 +357,13 @@ crates/coordinator/src/admin/approval_api.rs replica_approvals
 crates/coordinator/src/admin/approval_routes.rs replica_approvals
 crates/coordinator/src/admin/approval_stream.rs replica_approvals
 crates/coordinator/src/signal_bus.rs replica_approvals
+crates/coordinator/src/channel/presence.rs replica_outbound
+crates/coordinator/src/channel/session_watch.rs replica_outbound
+crates/coordinator/src/channel/outbound_route.rs replica_outbound
+crates/coordinator/src/channel/outbox.rs replica_outbound
+crates/coordinator/src/channel/sink.rs replica_outbound
+crates/coordinator/src/channel/registry.rs replica_outbound
+crates/coordinator/src/replica_prune.rs replica_outbound
+crates/coordinator/src/schedule/* replica_outbound
+crates/store/src/channel_session.rs replica_outbound
+crates/store/src/channel_outbound.rs replica_outbound
