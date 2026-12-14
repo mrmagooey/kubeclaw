@@ -74,6 +74,17 @@ static LISTINGS: CounterVec = CounterVec::new(
     &["result"],
 );
 
+static FORWARDED: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_forwarded_total",
+    "Gateway calls this coordinator forwarded to the replica that owns the caller's turn, by result: ok, retried_ok (answered after one re-lookup and retry), owner_changed (the retry found this replica the owner), no_owner (no live owner, answered turn_ended) or unreachable (the owner could not be reached after a re-lookup, answered 503).",
+    &["result"],
+);
+static NOT_OWNER: CounterVec = CounterVec::new(
+    "kubeclaw_gateway_not_owner_total",
+    "Forwarded gateway calls this coordinator refused with 421 not_owner because it does not own the turn, by reason: not_live (the turn is not live here) or fenced (the turn was fenced here).",
+    &["reason"],
+);
+
 static AUDIT_SUPPRESSED: CounterVec = CounterVec::new(
     "kubeclaw_gateway_audit_suppressed_total",
     "Gateway refusal audit rows not written because the same (code, via, principal, resource) already wrote one inside the 60 s window, by the refusal's code; invalid_token, principal_disabled, token_revoked, wrong_kind, outside_run_scope, outside_key_scope and invalid_workload_token are never suppressed. Codes are a closed set of Reason codes and /mcp tool exit codes.",
@@ -157,6 +168,16 @@ pub fn record_tool_call(capability: &str, outcome: &str, elapsed: Duration) {
 /// Records one LLM stream cut after its response started; `outcome` is `turn_ended` or `task_ended`.
 pub fn record_stream_cut(route: &str, outcome: &str) {
     STREAM_CUTS.inc(&[route, outcome]);
+}
+
+/// Counts one forwarded gateway call; `result` is `ok`, `retried_ok`, `owner_changed`, `no_owner` or `unreachable`.
+pub fn record_forwarded(result: &'static str) {
+    FORWARDED.inc(&[result]);
+}
+
+/// Counts one 421 `not_owner`; `reason` is `not_live` or `fenced`.
+pub fn record_not_owner(reason: &'static str) {
+    NOT_OWNER.inc(&[reason]);
 }
 
 /// Counts one suppressed refusal audit row; `reason` is the refusal's code.
@@ -285,6 +306,18 @@ pub fn render(out: &mut String) {
     for result in ["stored", "folded", "invalid"] {
         EGRESS_EVENTS.with(&[result]);
     }
+    for result in [
+        "ok",
+        "retried_ok",
+        "owner_changed",
+        "no_owner",
+        "unreachable",
+    ] {
+        FORWARDED.with(&[result]);
+    }
+    for reason in ["not_live", "fenced"] {
+        NOT_OWNER.with(&[reason]);
+    }
     REQUESTS.render(out);
     REQUEST_SECONDS.render(out);
     IN_FLIGHT.render(out);
@@ -297,6 +330,9 @@ pub fn render(out: &mut String) {
     EGRESS_EVENTS.render(out);
     EGRESS_DROPPED.render(out);
     EGRESS_REGISTRATION_FAILURES.render(out);
+    FORWARDED.render(out);
+    NOT_OWNER.render(out);
+    crate::forward::render(out);
 }
 
 #[cfg(test)]
@@ -342,6 +378,44 @@ mod tests {
             !text.contains("pool=\"all\""),
             "the C2 pool `all` is retired: {text}"
         );
+    }
+
+    #[test]
+    fn forwarded_and_not_owner_series_exist_with_help_and_type_lines() {
+        let text = rendered();
+        for name in [
+            "kubeclaw_gateway_forwarded_total",
+            "kubeclaw_gateway_not_owner_total",
+            "kubeclaw_admin_forwarded_total",
+        ] {
+            assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
+            assert!(
+                text.contains(&format!("# TYPE {name} counter\n")),
+                "{name}: {text}"
+            );
+        }
+        for result in [
+            "ok",
+            "retried_ok",
+            "owner_changed",
+            "no_owner",
+            "unreachable",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "kubeclaw_gateway_forwarded_total{{result=\"{result}\"}} "
+                )),
+                "{result}"
+            );
+        }
+        for reason in ["not_live", "fenced"] {
+            assert!(
+                text.contains(&format!(
+                    "kubeclaw_gateway_not_owner_total{{reason=\"{reason}\"}} "
+                )),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod db_metrics;
 pub mod delegation;
 pub mod egress;
 pub mod fake_sync;
+pub mod forward;
 pub mod gateway;
 pub mod hook_notice;
 pub mod parked_notice;
