@@ -1856,11 +1856,14 @@ pub async fn rotate_channel_instance_credential(
 
     let credential = generate_credential();
     let hashed = hash_credential(&credential);
-    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
-        .bind(id)
-        .bind(&hashed)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE channel_instance SET credential_ref = $2, credential_generation = credential_generation + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&hashed)
+    .execute(&mut *tx)
+    .await?;
+    crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
     crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(Some(credential))
@@ -1930,9 +1933,24 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
         .execute(&mut *tx)
         .await?;
 
+    // The cascade removed the instance's sessions and outbound rows; replicas drop their streams on the signal.
+    crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
     crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// `(id, credential_ref, credential_generation)` of each of `instances` that exists, in one query, ordered by id.
+pub async fn credential_states(
+    pool: &PgPool,
+    instances: &[String],
+) -> anyhow::Result<Vec<(String, Option<String>, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, credential_ref, credential_generation FROM channel_instance WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(instances)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// `set_acks` that also returns the value the column held before the write (`None`: no such instance), read and

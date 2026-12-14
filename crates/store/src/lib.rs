@@ -29,6 +29,7 @@ pub mod authz_grants;
 pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;
+pub mod channel_session;
 pub mod code_attempt;
 pub mod conversation;
 pub mod coordinator_instance;

@@ -1,10 +1,12 @@
+//! The instance's outbox (migration 0117 widened it to every frame kind; the acks functions below serve `end` rows only).
 //! #155: the durable queue of `OutboundEnd` frames for channel instances whose adapter declared `Features.acks`
 //! (migration 0049). The coordinator stores an end here before sending it and the adapter's `Ack` removes it. Every ack/fail
 //! is scoped to the instance of the session that sent it and is a no-op unless the row is still `pending`.
 
 use chrono::{DateTime, Utc};
 use crate::Backlog;
-use sqlx::{PgExecutor, PgPool};
+use crate::signal::{notify, Channel};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 /// Column caps for a recorded failure. The coordinator sanitises first; these are a defensive floor.
 pub const MAX_FAILURE_CODE_CHARS: usize = 64;
@@ -51,7 +53,7 @@ pub async fn enqueue(
         "WITH c AS (SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $3 FOR SHARE), \
               ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame) \
                       SELECT $1, $2, $3, $4 FROM c \
-                      ON CONFLICT (channel_instance_id, turn_id) DO NOTHING RETURNING 1) \
+                      ON CONFLICT (channel_instance_id, turn_id, kind, seq) DO NOTHING RETURNING 1) \
          SELECT EXISTS (SELECT 1 FROM c)",
     )
     .bind(instance)
@@ -75,7 +77,7 @@ pub async fn exists_for_turn(
     turn_id: &str,
 ) -> anyhow::Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2)",
+        "SELECT EXISTS (SELECT 1 FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2 AND kind = 'end')",
     )
     .bind(instance)
     .bind(turn_id)
@@ -91,7 +93,7 @@ pub async fn pending_for_instance(
 ) -> anyhow::Result<Vec<OutboundRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {ROW_COLS} FROM channel_outbound \
-         WHERE channel_instance_id = $1 AND state = 'pending' ORDER BY id LIMIT $2"
+         WHERE channel_instance_id = $1 AND state = 'pending' AND kind = 'end' AND redeliver ORDER BY id LIMIT $2"
     ))
     .bind(instance)
     .bind(limit)
@@ -103,9 +105,9 @@ pub async fn pending_for_instance(
 /// send). `true` iff the row was pending.
 pub async fn mark_sent(db: impl PgExecutor<'_>, id: i64) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "UPDATE channel_outbound SET attempts = attempts + 1, \
+        "UPDATE channel_outbound SET attempts = attempts + 1, sent_at = COALESCE(sent_at, now()), \
              next_resend_at = now() + LEAST(30 * (1 << LEAST(attempts, 7)), 3600) * interval '1 second' \
-         WHERE id = $1 AND state = 'pending'",
+         WHERE id = $1 AND state = 'pending' AND kind = 'end'",
     )
     .bind(id)
     .execute(db)
@@ -121,9 +123,9 @@ pub async fn mark_sent_by_turn(
     turn_id: &str,
 ) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "UPDATE channel_outbound SET attempts = attempts + 1, \
+        "UPDATE channel_outbound SET attempts = attempts + 1, sent_at = COALESCE(sent_at, now()), \
              next_resend_at = now() + LEAST(30 * (1 << LEAST(attempts, 7)), 3600) * interval '1 second' \
-         WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending'",
+         WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending' AND kind = 'end'",
     )
     .bind(instance)
     .bind(turn_id)
@@ -135,7 +137,7 @@ pub async fn mark_sent_by_turn(
 /// The adapter rendered the end: delete the row (no reply text is kept). `true` iff THIS instance's pending row existed.
 pub async fn ack(db: impl PgExecutor<'_>, instance: &str, turn_id: &str) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "DELETE FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending'",
+        "DELETE FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending' AND kind = 'end'",
     )
     .bind(instance)
     .bind(turn_id)
@@ -156,7 +158,7 @@ pub async fn fail(
     let res = sqlx::query(
         "UPDATE channel_outbound SET state = 'failed', end_frame = NULL, done_at = now(), \
              failure_code = $3, failure_message = $4 \
-         WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending'",
+         WHERE channel_instance_id = $1 AND turn_id = $2 AND state = 'pending' AND kind = 'end'",
     )
     .bind(instance)
     .bind(turn_id)
@@ -171,7 +173,7 @@ pub async fn fail(
 pub async fn expire_instance(db: impl PgExecutor<'_>, instance: &str) -> anyhow::Result<u64> {
     let res = sqlx::query(
         "UPDATE channel_outbound SET state = 'expired', end_frame = NULL, done_at = now() \
-         WHERE channel_instance_id = $1 AND state = 'pending'",
+         WHERE channel_instance_id = $1 AND state = 'pending' AND kind = 'end'",
     )
     .bind(instance)
     .execute(db)
@@ -218,7 +220,8 @@ pub async fn due_resends(
 ) -> anyhow::Result<Vec<OutboundRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {ROW_COLS} FROM channel_outbound \
-         WHERE state = 'pending' AND next_resend_at <= $1 ORDER BY channel_instance_id, id LIMIT $2"
+         WHERE state = 'pending' AND kind = 'end' AND redeliver AND next_resend_at <= $1 \
+         ORDER BY channel_instance_id, id LIMIT $2"
     ))
     .bind(now)
     .bind(limit)
@@ -236,7 +239,7 @@ pub async fn due_resends_for(
 ) -> anyhow::Result<Vec<OutboundRow>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {ROW_COLS} FROM channel_outbound \
-         WHERE state = 'pending' AND next_resend_at <= $1 AND channel_instance_id = ANY($2) \
+         WHERE state = 'pending' AND kind = 'end' AND redeliver AND next_resend_at <= $1 AND channel_instance_id = ANY($2) \
          ORDER BY channel_instance_id, id LIMIT $3"
     ))
     .bind(now)
@@ -251,11 +254,229 @@ pub async fn due_resends_for(
 /// statement; the pending subset is served by `channel_outbound_pending_idx`, the rest by `channel_outbound_done_idx`.
 pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
     let (pending, oldest, gave_up): (i64, Option<f64>, i64) = sqlx::query_as(
-        "SELECT p.n, p.oldest, (SELECT count(*) FROM channel_outbound WHERE state <> 'pending') \
+        "SELECT p.n, p.oldest, (SELECT count(*) FROM channel_outbound WHERE state IN ('failed', 'expired') AND kind = 'end') \
          FROM (SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(enqueued_at))::float8 AS oldest \
-               FROM channel_outbound WHERE state = 'pending') p",
+               FROM channel_outbound WHERE state = 'pending' AND kind = 'end') p",
     )
     .fetch_one(pool)
     .await?;
     Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: Some(gave_up) })
+}
+
+/// The most unsent `redeliver = false` rows an instance may have waiting; an insert past it expires the oldest.
+pub const MAX_WAITING_PER_INSTANCE: i64 = 256;
+
+/// The kind of an outbox row (migration 0117). Only `End` rows are `redeliver` (at-least-once, kept until acked).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    Start,
+    End,
+    ApprovalRequest,
+    ApprovalResolved,
+    Redact,
+}
+
+impl FrameKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameKind::Start => "start",
+            FrameKind::End => "end",
+            FrameKind::ApprovalRequest => "approval_request",
+            FrameKind::ApprovalResolved => "approval_resolved",
+            FrameKind::Redact => "redact",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<FrameKind> {
+        [
+            FrameKind::Start,
+            FrameKind::End,
+            FrameKind::ApprovalRequest,
+            FrameKind::ApprovalResolved,
+            FrameKind::Redact,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
+    }
+
+    /// The approval kinds repeat within a turn, so they take `max(seq) + 1`; the others are `seq 0` and idempotent.
+    fn numbered(self) -> bool {
+        matches!(self, FrameKind::ApprovalRequest | FrameKind::ApprovalResolved)
+    }
+}
+
+/// A frame to store. `frame` is the proto-encoded frame of `kind`.
+#[derive(Debug, Clone)]
+pub struct NewFrame<'a> {
+    pub instance: &'a str,
+    pub turn_id: &'a str,
+    pub kind: FrameKind,
+    pub conversation_ref: &'a str,
+    pub frame: &'a [u8],
+    pub redeliver: bool,
+    /// Store nothing unless a session of an alive replica exists (decided in the insert statement).
+    pub require_session: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    Stored { id: i64 },
+    /// A row for `(instance, turn_id, kind, 0)` already exists (also after its ack: the tombstone stays).
+    Existing,
+    NoConversation,
+    NoSession,
+}
+
+/// Stores a frame in the instance's one ordered outbox. Takes the per-instance advisory lock first, so row ids equal commit order, then
+/// checks the conversation (and the session when `require_session`) and inserts in ONE statement. A non-`redeliver` insert expires the
+/// oldest unsent non-`redeliver` rows past [`MAX_WAITING_PER_INSTANCE`]. Notifies `kc_outbox` with the instance id (delivered on commit).
+/// The caller owns the transaction.
+pub async fn enqueue_frame(
+    conn: &mut PgConnection,
+    f: &NewFrame<'_>,
+) -> anyhow::Result<Enqueued> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("channel_outbound:{}", f.instance))
+        .execute(&mut *conn)
+        .await?;
+    let (exists, session_ok, id): (bool, bool, Option<i64>) = sqlx::query_as(
+        "WITH c AS (SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $3 FOR SHARE), \
+              s AS (SELECT (NOT $6 OR EXISTS (SELECT 1 FROM channel_session cs JOIN coordinator_instance ci ON ci.id = cs.instance \
+                                              WHERE cs.channel_instance_id = $1 AND ci.stopped_at IS NULL \
+                                                AND ci.last_seen_at > now() - interval '15 seconds')) AS ok), \
+              ins AS (INSERT INTO channel_outbound (channel_instance_id, turn_id, conversation_ref, end_frame, kind, seq, redeliver) \
+                      SELECT $1, $2, $3, $4, $5, \
+                             CASE WHEN $7 THEN COALESCE((SELECT max(o.seq) FROM channel_outbound o \
+                                  WHERE o.channel_instance_id = $1 AND o.turn_id = $2 AND o.kind = $5), 0) + 1 ELSE 0 END, \
+                             $8 \
+                      FROM c, s WHERE s.ok \
+                      ON CONFLICT (channel_instance_id, turn_id, kind, seq) DO NOTHING RETURNING id) \
+         SELECT EXISTS (SELECT 1 FROM c), (SELECT ok FROM s), (SELECT id FROM ins)",
+    )
+    .bind(f.instance)
+    .bind(f.turn_id)
+    .bind(f.conversation_ref)
+    .bind(f.frame)
+    .bind(f.kind.as_str())
+    .bind(f.require_session)
+    .bind(f.kind.numbered())
+    .bind(f.redeliver)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        return Ok(Enqueued::NoConversation);
+    }
+    if !session_ok {
+        return Ok(Enqueued::NoSession);
+    }
+    let Some(id) = id else {
+        return Ok(Enqueued::Existing);
+    };
+    if !f.redeliver {
+        expire_waiting_overflow(&mut *conn, f.instance).await?;
+    }
+    notify(conn, Channel::Outbox, f.instance).await?;
+    Ok(Enqueued::Stored { id })
+}
+
+/// Expires the oldest unsent non-`redeliver` rows beyond [`MAX_WAITING_PER_INSTANCE`].
+async fn expire_waiting_overflow(conn: &mut PgConnection, instance: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE channel_outbound SET state = 'expired', end_frame = NULL, done_at = now() WHERE id IN ( \
+             SELECT id FROM channel_outbound WHERE channel_instance_id = $1 AND state = 'pending' AND sent_at IS NULL AND NOT redeliver \
+             ORDER BY id DESC OFFSET $2)",
+    )
+    .bind(instance)
+    .bind(MAX_WAITING_PER_INSTANCE)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// An unsent row for the drain.
+#[derive(Debug, Clone)]
+pub struct FrameRow {
+    pub id: i64,
+    pub turn_id: String,
+    pub conversation_ref: String,
+    pub kind: FrameKind,
+    pub frame: Vec<u8>,
+    pub redeliver: bool,
+    pub attempts: i32,
+}
+
+/// The instance's pending rows that were never sent, in `id` order.
+pub async fn unsent_for_instance(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    limit: i64,
+) -> anyhow::Result<Vec<FrameRow>> {
+    let rows: Vec<RawFrameRow> = sqlx::query_as(
+        "SELECT id, turn_id, conversation_ref, kind, end_frame AS frame, redeliver, attempts FROM channel_outbound \
+         WHERE channel_instance_id = $1 AND state = 'pending' AND sent_at IS NULL ORDER BY id LIMIT $2",
+    )
+    .bind(instance)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            let kind = FrameKind::parse(&r.kind).ok_or_else(|| {
+                anyhow::anyhow!("channel_outbound row {} has unknown kind {}", r.id, r.kind)
+            })?;
+            Ok(FrameRow {
+                id: r.id,
+                turn_id: r.turn_id,
+                conversation_ref: r.conversation_ref,
+                kind,
+                frame: r.frame,
+                redeliver: r.redeliver,
+                attempts: r.attempts,
+            })
+        })
+        .collect()
+}
+
+#[derive(sqlx::FromRow)]
+struct RawFrameRow {
+    id: i64,
+    turn_id: String,
+    conversation_ref: String,
+    kind: String,
+    frame: Vec<u8>,
+    redeliver: bool,
+    attempts: i32,
+}
+
+/// Claims an unsent pending row before its send: state `sent`, frame nulled, `claimed_by = me`. Returns the frame to exactly one
+/// caller; `None` when the row is gone, sent or claimed. A crash after the claim loses the frame (at-most-once).
+pub async fn claim(db: impl PgExecutor<'_>, id: i64, me: uuid::Uuid) -> anyhow::Result<Option<Vec<u8>>> {
+    let frame: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "WITH old AS (SELECT id, end_frame FROM channel_outbound WHERE id = $1 AND state = 'pending' AND sent_at IS NULL FOR UPDATE) \
+         UPDATE channel_outbound o SET state = 'sent', sent_at = now(), done_at = now(), claimed_by = $2, end_frame = NULL \
+         FROM old WHERE o.id = old.id RETURNING old.end_frame",
+    )
+    .bind(id)
+    .bind(me)
+    .fetch_optional(db)
+    .await?;
+    Ok(frame.flatten())
+}
+
+/// The adapter acked the End: keep a tombstone (state `sent`, frame nulled) so the unique key still dedupes a second End. `true` iff
+/// THIS instance's pending End row existed.
+pub async fn ack_keep(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    turn_id: &str,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE channel_outbound SET state = 'sent', sent_at = COALESCE(sent_at, now()), done_at = now(), end_frame = NULL \
+         WHERE channel_instance_id = $1 AND turn_id = $2 AND kind = 'end' AND state = 'pending'",
+    )
+    .bind(instance)
+    .bind(turn_id)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected() == 1)
 }
