@@ -75,6 +75,13 @@ pub enum StoredSend {
     UnknownInstance,
 }
 
+/// One reserved slot in a session's channel ([`ConnectionRegistry::reserve_current`]): the session, the features it declared and the permit.
+pub struct Reserved {
+    pub session: SessionId,
+    pub features: Features,
+    pub permit: mpsc::OwnedPermit<Reply>,
+}
+
 /// Identifies one live `Session` stream of an instance, so a reply can be pinned to the session its message came from (#54).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -178,6 +185,8 @@ pub struct ConnectionRegistry {
     acks_flags: Mutex<HashMap<String, bool>>,
     on_acks_session: Mutex<Option<AcksSessionHook>>,
     next_session: std::sync::atomic::AtomicU64,
+    /// Active mode only (HA R9): the replica's session presence; never set in single mode.
+    presence: std::sync::OnceLock<Arc<super::presence::SessionPresence>>,
 }
 
 impl Default for ConnectionRegistry {
@@ -194,7 +203,109 @@ impl ConnectionRegistry {
             acks_flags: Mutex::new(HashMap::new()),
             on_acks_session: Mutex::new(None),
             next_session: std::sync::atomic::AtomicU64::new(1),
+            presence: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Installs the session presence (active mode, once at wiring); a second call is ignored.
+    pub fn set_presence(&self, presence: Arc<super::presence::SessionPresence>) {
+        let _ = self.presence.set(presence);
+    }
+
+    /// The session presence, `None` in single mode.
+    pub fn presence(&self) -> Option<&Arc<super::presence::SessionPresence>> {
+        self.presence.get()
+    }
+
+    /// Ends one local session whose own presence row is gone (and only that one): cancels its token, removes it, and when it was the
+    /// routing target promotes the newest survivor, draining as a revoke does. `true` iff the session was tracked.
+    pub fn close_session(&self, instance_id: &str, session: SessionId, reason: &str) -> bool {
+        let mut instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get_mut(instance_id) else {
+            return false;
+        };
+        if !self.cancel_sessions(instance_id, state, |s| s.id == session) {
+            return false;
+        }
+        tracing::info!(instance_id, reason, "closing a live channel session");
+        true
+    }
+
+    /// The local routing target's id, `None` when no session is attached.
+    pub fn current_session_id(&self, instance_id: &str) -> Option<SessionId> {
+        let instances = self.instances.lock().unwrap();
+        let state = instances.get(instance_id)?;
+        let cur = state.cancel.as_ref()?;
+        state
+            .sessions
+            .iter()
+            .find(|s| Arc::ptr_eq(&s.token, cur))
+            .map(|s| s.id)
+    }
+
+    /// Every live session of the instance, oldest first.
+    pub fn session_ids(&self, instance_id: &str) -> Vec<SessionId> {
+        let instances = self.instances.lock().unwrap();
+        instances
+            .get(instance_id)
+            .map(|s| s.sessions.iter().map(|x| x.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// The features one live session declared.
+    pub fn session_features(&self, instance_id: &str, session: SessionId) -> Option<Features> {
+        let instances = self.instances.lock().unwrap();
+        instances
+            .get(instance_id)?
+            .sessions
+            .iter()
+            .find(|s| s.id == session)
+            .map(|s| s.features)
+    }
+
+    /// Fires the `on_redelivered` hook for `turn_id` (clears the schedule's `pending_delivery` that names it). The outbox drain calls it for
+    /// an End row it sent, as the in-memory buffer did for a redelivered End.
+    pub fn fire_redelivered(&self, turn_id: &str) {
+        if let Some(hook) = self.on_redelivered.lock().unwrap().as_ref() {
+            hook(turn_id);
+        }
+    }
+
+    /// Reserves one slot in the routing target's channel without blocking (HA R9 outbox drain): the permit sends one frame to exactly
+    /// that session, so a caller can claim a row between the reservation and the send. `None` when no session is attached, the target's
+    /// channel is full or closed, or its token is cancelled.
+    pub fn reserve_current(&self, instance_id: &str) -> Option<Reserved> {
+        let instances = self.instances.lock().unwrap();
+        let state = instances.get(instance_id)?;
+        let cur = state.cancel.as_ref()?;
+        let s = state.sessions.iter().find(|s| Arc::ptr_eq(&s.token, cur))?;
+        Self::reserve_live(s)
+    }
+
+    /// [`Self::reserve_current`] for one named live session of the instance, whichever one routing would pick: the outbox drain sends a
+    /// stored frame on the session the table says it belongs to (its origin session, else the table's current one), and this process's
+    /// routing pointer (the most recent local attach) can differ from that. `None` when the session is not attached, its channel is full
+    /// or closed, or its token is cancelled.
+    pub fn reserve_session(&self, instance_id: &str, session: SessionId) -> Option<Reserved> {
+        let instances = self.instances.lock().unwrap();
+        let s = instances
+            .get(instance_id)?
+            .sessions
+            .iter()
+            .find(|s| s.id == session)?;
+        Self::reserve_live(s)
+    }
+
+    fn reserve_live(s: &LiveSession) -> Option<Reserved> {
+        if s.token.is_cancelled() {
+            return None;
+        }
+        let permit = s.sender.clone().try_reserve_owned().ok()?;
+        Some(Reserved {
+            session: s.id,
+            features: s.features,
+            permit,
+        })
     }
 
     /// Registers the observer `attach` calls on every successful
@@ -692,9 +803,9 @@ impl ConnectionRegistry {
         // session (rolling-update overlap, or a second connection with the
         // same credential) is still running and must not survive a delete or
         // a rotation that invalidated its credential.
-        let revoked = self.cancel_sessions(instance_id, state, |hash| match new_hash {
+        let revoked = self.cancel_sessions(instance_id, state, |s| match new_hash {
             None => true, // delete: always end whatever is live
-            Some(h) => hash != h,
+            Some(h) => s.hash != h,
         });
         if !revoked {
             return false;
@@ -731,7 +842,7 @@ impl ConnectionRegistry {
         };
         // Cancels every session that proved exactly `hash` (and only those:
         // never a newer session holding a different, current hash).
-        if !self.cancel_sessions(instance_id, state, |h| h == hash) {
+        if !self.cancel_sessions(instance_id, state, |s| s.hash == hash) {
             return false;
         }
         tracing::info!(instance_id, reason, "revoking live channel session");
@@ -753,12 +864,12 @@ impl ConnectionRegistry {
         &self,
         instance_id: &str,
         state: &mut InstanceState,
-        should_cancel: impl Fn(&str) -> bool,
+        should_cancel: impl Fn(&LiveSession) -> bool,
     ) -> bool {
         let mut any = false;
         let mut current_cancelled = false;
         state.sessions.retain(|s| {
-            if !should_cancel(&s.hash) {
+            if !should_cancel(s) {
                 return true;
             }
             s.token.cancel();

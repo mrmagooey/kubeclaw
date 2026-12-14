@@ -8,9 +8,12 @@ pub mod gate;
 pub mod history;
 mod inbound_prep;
 mod inflight;
+pub mod outbound_route;
 pub mod outbox;
 pub mod output;
+pub mod presence;
 pub mod registry;
+pub mod session_watch;
 pub mod sink;
 
 use std::panic::AssertUnwindSafe;
@@ -473,11 +476,15 @@ struct SessionGuard {
     registry: Arc<ConnectionRegistry>,
     instance_id: String,
     token: Arc<tokio_util::sync::CancellationToken>,
+    local: registry::SessionId,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.registry.disconnect(&self.instance_id, &self.token);
+        if let Some(presence) = self.registry.presence() {
+            presence.unregister(self.local);
+        }
     }
 }
 
@@ -726,12 +733,11 @@ async fn handle_connection_body(
             // A peer that already hung up is not an error here: it still attaches, then its
             // session ends on the next read, exactly as before `Registered` existed.
             let _ = tx.send(Ok(registered)).await;
-            let (token, session_id) = registry.attach_session(
-                register.instance_id.clone(),
-                features,
-                tx.clone(),
-                verified_hash.clone(),
-            );
+            let Some((token, session_id)) =
+                presence::attach_registered(&registry, &tx, &register.instance_id, features, &verified_hash).await
+            else {
+                return;
+            };
             (register.instance_id, token, verified_hash, session_id)
         }
         _ => {
@@ -751,6 +757,7 @@ async fn handle_connection_body(
         registry: registry.clone(),
         instance_id: instance_id.clone(),
         token: cancel.clone(),
+        local: session_id,
     };
 
     // W2 fix round 2 (review follow-up): closes the ordering gap where
@@ -923,7 +930,7 @@ async fn handle_connection_body(
                                     tokio::spawn(async move {
                                         let _permit = permit;
                                         if let Err(e) =
-                                            outbox::handle_ack(&pool, &registry, &instance_id, ack)
+                                            outbox::handle_ack(&pool, &registry, &instance_id, ack, registry.presence().is_some())
                                                 .await
                                         {
                                             tracing::warn!(error = %e, instance_id = %instance_id, "recording a channel ack failed");
@@ -1776,7 +1783,7 @@ async fn handle_inbound_body(
     // verifier or database call must not block every later message of the session forever.
     let admit = match tokio::time::timeout(
         deps.turn_control.prepare_timeout(),
-        inbound_prep::prepare_admit(&deps, &instance_id, &mut inbound),
+        inbound_prep::prepare_admit(&deps, &instance_id, &verified_hash, &mut inbound),
     )
     .await
     {
@@ -1967,9 +1974,9 @@ async fn handle_inbound_body(
                 }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
-            let declared = sink.redaction_declared_for_turn(&turn_id, &instance_id);
+            let declared = sink.redaction_declared_for_turn_for(&turn_id, &instance_id).await;
             if let Some(native_id) = attempt.native_message_id() {
-                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id);
+                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id).await;
             }
             let reply = crate::secrets::chat::handle_attempt(
                 secret_chat.as_deref(),
@@ -2967,11 +2974,13 @@ mod session_guard_tests {
         let (tx, _rx) = mpsc::channel(4);
         let r2 = registry.clone();
         let result = AssertUnwindSafe(async move {
-            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let (token, local) =
+                r2.attach_session("chan-1".to_string(), Features::default(), tx, "h".into());
             let _guard = SessionGuard {
                 registry: r2.clone(),
                 instance_id: "chan-1".to_string(),
                 token,
+                local,
             };
             assert_eq!(r2.live_session_count("chan-1"), 1);
             panic!("boom after attach");
@@ -2993,6 +3002,61 @@ mod session_guard_tests {
         assert_eq!(outcome, RouteOutcome::Buffered);
     }
 
+    /// Dropping the guard of a registered session removes its `channel_session` row (HA R9).
+    #[tokio::test]
+    async fn a_dropped_session_unregisters_its_row() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-1", "none").await;
+        // The session proves this credential, which it must still match when it registers.
+        let hash = "ab".repeat(32);
+        sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let me = uuid::Uuid::new_v4();
+        kubeclaw_store::coordinator_instance::register(
+            &pool,
+            &kubeclaw_store::coordinator_instance::NewInstance {
+                id: me,
+                pod_name: "p".into(),
+                pod_ip: "10.0.0.7".into(),
+                gateway_port: 1,
+                admin_port: 2,
+                grpc_port: 3,
+                tls: false,
+                binary_version: "0.1.0".into(),
+                schema_version: 117,
+                mode: "active".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let presence = presence::SessionPresence::new(pool.clone(), me);
+        registry.set_presence(presence.clone());
+        let (tx, _rx) = mpsc::channel(4);
+        let (token, local) =
+            presence::attach_registered(&registry, &tx, "chan-1", Features::default(), &hash)
+                .await
+                .unwrap();
+        let row = presence.uuid_of(local).unwrap();
+        assert!(kubeclaw_store::channel_session::exists(&pool, row).await.unwrap());
+        drop(SessionGuard {
+            registry: registry.clone(),
+            instance_id: "chan-1".to_string(),
+            token,
+            local,
+        });
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kubeclaw_store::channel_session::exists(&pool, row).await.unwrap() {
+            assert!(tokio::time::Instant::now() < end, "the row was not removed");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(registry.live_session_count("chan-1"), 0);
+        assert!(presence.uuid_of(local).is_none());
+    }
+
     /// The session future being dropped mid-await (aborted task) also cleans up.
     #[tokio::test]
     async fn dropping_the_session_future_disconnects_the_session() {
@@ -3000,11 +3064,13 @@ mod session_guard_tests {
         let (tx, _rx) = mpsc::channel(4);
         let r2 = registry.clone();
         let handle = tokio::spawn(async move {
-            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let (token, local) =
+                r2.attach_session("chan-1".to_string(), Features::default(), tx, "h".into());
             let _guard = SessionGuard {
                 registry: r2.clone(),
                 instance_id: "chan-1".to_string(),
                 token,
+                local,
             };
             std::future::pending::<()>().await;
         });

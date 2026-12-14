@@ -174,6 +174,38 @@ async fn the_heartbeat_loop_refreshes_last_seen_on_its_own_tick() {
     }
 }
 
+/// The instance-row prune moved to the leader's `replica_prune` loop; the heartbeat only beats (HA R9).
+#[tokio::test]
+async fn the_heartbeat_loop_never_deletes_instance_rows() {
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db().await;
+    let r = replica(&pool, &url, CoordinatorMode::Single).await;
+    let old = Uuid::new_v4();
+    sqlx::query("INSERT INTO coordinator_instance (id, pod_name, pod_ip, gateway_port, admin_port, grpc_port, tls, binary_version, schema_version, mode, started_at, last_seen_at, stopped_at) SELECT $1, pod_name, pod_ip, gateway_port, admin_port, grpc_port, tls, binary_version, schema_version, mode, now() - interval '9 days', now() - interval '9 days', now() - interval '8 days' FROM coordinator_instance WHERE id = $2")
+        .bind(old)
+        .bind(r.id())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (trigger, shutdown) = Shutdown::channel();
+    let (loss, _rx) = recorder();
+    let handles = r.spawn_loops_with(pool.clone(), shutdown, loss, fast());
+    // Ten beats at 100 ms.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM coordinator_instance WHERE id = $1)")
+            .bind(old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(kept, "the heartbeat loop must not prune instance rows");
+    trigger.fire();
+    r.stop(&pool).await;
+    for h in handles {
+        h.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn stop_sets_stopped_at_then_releases_the_lock_and_the_lock_is_released_last() {
     let _s = SERIAL.lock().await;

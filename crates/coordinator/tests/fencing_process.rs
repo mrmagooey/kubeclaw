@@ -147,10 +147,23 @@ async fn a_replica_thawed_after_takeover_is_fenced_and_the_peers_turn_completes_
         "A completed nothing\n{}",
         a.log()
     );
-    assert!(
-        adapter.ends.lock().unwrap().is_empty(),
-        "A's adapter got an End: {:?}",
-        adapter.ends.lock().unwrap()
+    // The adapter is attached to A, and an End is delivered by the replica holding the instance's current session: B's End of the
+    // resumed turn is stored and reaches it once A is alive again, exactly once, and the fenced A sent none of its own.
+    until("B's End reaches the adapter attached to A", || async {
+        (!adapter.ends.lock().unwrap().is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(
+        *adapter.ends.lock().unwrap(),
+        vec![turn.to_string()],
+        "exactly B's End reached the adapter"
+    );
+    // A negative check, so it needs a window: nothing more arrives (the drain would have sent a duplicate within a poll or two).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        *adapter.ends.lock().unwrap(),
+        vec![turn.to_string()],
+        "still exactly one End"
     );
     assert_eq!(
         b.metric(COMPLETED),

@@ -634,7 +634,7 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     // 3. A live adapter session? After a coordinator restart the 5 s tick routinely beats the adapters re-attaching; a
     //    follow-up started now would spend an LLM call and an `llm_turn` token on a reply nobody receives and the
     //    row would end `delivered`. Defer (counted, with backoff) BEFORE the quota peek, the slot and the lease.
-    if !deps.outbound.has_session(&row.channel_instance) {
+    if !deps.outbound.session_here(&row.channel_instance).await {
         return defer(deps, &row).await;
     }
     // 4. Quota peek (R8): never send a Start for a turn that cannot pay. A failed read defers.
@@ -928,7 +928,7 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         return Ok(GroupAttempt::Done(DeliveryOutcome::Undeliverable("channel_gone")));
     }
     // 5. A live adapter session, then the llm_turn quota peek (one turn for the whole group).
-    if !deps.outbound.has_session(&group.channel_instance_id) {
+    if !deps.outbound.session_here(&group.channel_instance_id).await {
         return defer_group_attempt(deps, &group).await;
     }
     match quota::would_allow(&deps.pool, &principal, Some(&group.channel_instance_id), QuotaKind::LlmTurn).await {

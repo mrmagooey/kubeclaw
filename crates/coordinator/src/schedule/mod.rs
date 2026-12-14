@@ -337,6 +337,10 @@ async fn fire_due_inner(
     let mut turns = Vec::new();
     for row in due {
         let id = row.id;
+        // HA-D17: a replica that may not fire takes no claim, no quota and no admission lock; the schedule stays due.
+        if !deps.outbound.may_fire_schedule(&row.channel_instance, row.next_fire_at).await {
+            continue;
+        }
         // Task 10 fix (kept): one bad row must never stop the rest of the batch, and every
         // failure is logged with its `schedule_id`.
         match prepare_fire(deps, &row, now).await {

@@ -23,6 +23,46 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
     crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
 }
 
+/// Active mode only (HA R9): the session presence of this replica (one `channel_session` row per attached adapter session) and the watch
+/// that keeps it in step with the table. Single mode builds neither and attaches sessions exactly as before.
+fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
+    let singletons = wiring.deps.background.singletons();
+    if !singletons.is_active() {
+        return;
+    }
+    let me = wiring.deps.background.instance_id();
+    // Installed by `build_components` when there is a replica; installed here otherwise (idempotent).
+    let active = crate::channel::outbound_route::install_active(&wiring.pool, &wiring.registry, &wiring.sink, me);
+    let presence = active.presence().clone();
+    let watch = crate::channel::session_watch::SessionWatch::new(
+        wiring.pool.clone(),
+        wiring.registry.clone(),
+        presence.clone(),
+        wiring.signal_bus.clone(),
+        wiring.config.signal_poll,
+        shutdown.clone(),
+    );
+    watch.spawn();
+    spawn_outbound(wiring, active, watch, shutdown);
+}
+
+/// Active mode only (HA R9): the outbox becomes the delivery path of every must-deliver frame. The sink enqueues, the drain loop sends the rows
+/// of the instances whose current session is on this replica, and the resend worker resends the unacked Ends of those instances.
+fn spawn_outbound(
+    wiring: &Wiring,
+    active: Arc<crate::channel::outbound_route::ActiveOutbound>,
+    watch: Arc<crate::channel::session_watch::SessionWatch>,
+    shutdown: &Shutdown,
+) {
+    active.spawn_drain(watch, &wiring.signal_bus, wiring.config.signal_poll, shutdown.clone());
+    crate::channel::outbox::spawn_active_worker(
+        wiring.pool.clone(),
+        active,
+        wiring.registry.clone(),
+        crate::channel::outbox::WORKER_TICK,
+    );
+}
+
 /// Both modes (HA R6): the dedicated LISTEN connection and its supervised loop. A dead connection only costs consumers their wakeups
 /// (each polls), so it never ends the process.
 fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
@@ -95,7 +135,9 @@ pub fn spawn_background_loops(
     spawn_registry_sync(wiring, shutdown);
     spawn_signal_bus(wiring, shutdown);
     spawn_turn_cancel_poll(wiring, shutdown);
+    spawn_session_presence(wiring, shutdown);
     crate::admin_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
+    crate::replica_prune::spawn(pool.clone(), deps.background.singletons().gate().clone(), shutdown.clone());
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).

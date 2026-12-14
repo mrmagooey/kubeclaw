@@ -33,6 +33,7 @@ pub mod principal_erase;
 pub mod self_erase;
 pub mod quota;
 pub mod replica;
+pub mod replica_prune;
 pub mod outbox_metrics;
 pub mod retention;
 pub mod readiness;

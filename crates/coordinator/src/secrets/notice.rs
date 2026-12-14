@@ -49,11 +49,9 @@ fn origin(svc: &ServiceRow) -> Option<(&str, &str)> {
 /// Every drop (too old by the DATABASE clock, service gone, no origin, channel gone, owner disabled) removes the row. Notices for an
 /// adapter with no live session are not even selected, so they cannot crowd healthy adapters out of the batch.
 pub async fn run_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
-    let live: Vec<String> = service_notice::origin_instances(pool)
-        .await?
-        .into_iter()
-        .filter(|i| outbound.has_session(i))
-        .collect();
+    let live = outbound
+        .filter_session_here(service_notice::origin_instances(pool).await?)
+        .await;
     let mut sent = 0;
     for n in service_notice::due_live(pool, &live, NOTICE_MAX_AGE.num_seconds(), BATCH).await? {
         if n.age_secs > NOTICE_MAX_AGE.num_seconds() {
@@ -74,7 +72,7 @@ pub async fn run_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyh
             service_notice::claim(pool, n.service_id).await?;
             continue;
         }
-        if !outbound.has_session(instance) {
+        if !outbound.session_here(instance).await {
             continue; // went offline since the selection: retried on a later pass
         }
         let turn_id = uuid::Uuid::new_v4().to_string();

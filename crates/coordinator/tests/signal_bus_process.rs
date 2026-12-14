@@ -368,6 +368,15 @@ async fn audit_rows(pool: &PgPool, turn: Uuid, admin: Uuid) -> i64 {
     .unwrap()
 }
 
+/// The turn's cancel audit row, which the owner writes AFTER it has sent the End (and the End is now a database write plus a drain), so
+/// it can trail the row's `ended` state by a few milliseconds.
+async fn audited_once(pool: &PgPool, turn: Uuid, admin: Uuid) {
+    until("the cancel audit row", || async {
+        (audit_rows(pool, turn, admin).await == 1).then_some(())
+    })
+    .await;
+}
+
 async fn ended_cancelled(pool: &PgPool, turn: Uuid) {
     until("the turn ends cancelled", || async {
         let (state, reason, _, _) = the_row(pool, turn).await;
@@ -395,6 +404,7 @@ async fn a_cancel_through_b_ends_a_turn_running_on_a() {
     let ctx = logs(&r.a, &r.b);
     assert!(flagged, "{ctx}");
     assert_eq!(by, Some(r.admin), "{ctx}");
+    audited_once(&r.pool, turn, r.admin).await;
     assert_eq!(audit_rows(&r.pool, turn, r.admin).await, 1, "{ctx}");
 }
 
@@ -450,6 +460,7 @@ async fn a_frozen_listener_costs_latency_not_correctness() {
         thawed.elapsed(),
         logs(&r.a, &r.b)
     );
+    audited_once(&r.pool, turn, r.admin).await;
     assert_eq!(
         audit_rows(&r.pool, turn, r.admin).await,
         1,

@@ -26,10 +26,6 @@ use crate::singleton::{open_session, LockKind, LockLossAction, LoopTiming, Singl
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 /// Bound of one heartbeat (and of every other row write here).
 pub const HEARTBEAT_BOUND: Duration = Duration::from_secs(5);
-/// Every this many ticks one heartbeat also prunes old rows (720 x 5 s = 1 hour).
-pub const PRUNE_EVERY_TICKS: u64 = 720;
-/// Rows stopped or silent for longer than this are pruned (7 days, spec HA-D15).
-pub const PRUNE_AFTER_HOURS: i64 = 168;
 
 /// A startup refusal that ends the process with `code` (the binary's `main` maps it; every other startup error exits 1). Carried as an
 /// `anyhow` source under a context that says why.
@@ -420,17 +416,8 @@ async fn beat(pool: &PgPool, id: Uuid) -> bool {
     }
 }
 
-async fn prune(pool: &PgPool) {
-    match tokio::time::timeout(HEARTBEAT_BOUND, store::prune_old(pool, PRUNE_AFTER_HOURS)).await {
-        Ok(Ok(n)) if n > 0 => tracing::info!(deleted = n, "pruned old coordinator instance rows"),
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(error = %e, "pruning old coordinator instance rows failed"),
-        Err(_) => tracing::warn!("pruning old coordinator instance rows timed out"),
-    }
-}
-
-/// Heartbeats every `every`; a failure (or a false return) logs once per episode and never ends the loop. Every
-/// [`PRUNE_EVERY_TICKS`]th tick also prunes. Ends when `shutdown` (the replica's own stop signal, not the process one) fires.
+/// Heartbeats every `every`; a failure (or a false return) logs once per episode and never ends the loop. It deletes nothing (the
+/// leader's `replica_prune` loop prunes old rows). Ends when `shutdown` (the replica's own stop signal, not the process one) fires.
 async fn heartbeat_loop(
     h: crate::supervise::LoopHandle,
     pool: PgPool,
@@ -438,7 +425,7 @@ async fn heartbeat_loop(
     every: Duration,
     shutdown: Shutdown,
 ) {
-    let (mut ticks, mut failing) = (0u64, false);
+    let mut failing = false;
     loop {
         if shutdown.is_triggered() {
             h.finish();
@@ -456,12 +443,6 @@ async fn heartbeat_loop(
                 failing = true;
             }
             h.pass(crate::supervise::PassResult::Failed);
-        }
-        ticks += 1;
-        if ticks % PRUNE_EVERY_TICKS == 0 {
-            // Detached (and bounded inside): a slow prune never delays the next heartbeat.
-            let p = pool.clone();
-            tokio::spawn(async move { prune(&p).await });
         }
         // `wait` resolving is a stop (the signal fired, or its trigger is gone): end rather than spin.
         tokio::select! {

@@ -181,6 +181,34 @@ pub trait OutboundSink: Send + Sync {
         let _ = instance_id;
         true
     }
+    /// Whether the CURRENT session of `instance_id` is on this replica (HA-D17). Unsolicited work that would spend an LLM call (task
+    /// follow-ups, the notice loops) asks this instead of [`Self::has_session`]. The default is `has_session`; an active sink reads the table.
+    async fn session_here(&self, instance_id: &str) -> bool {
+        self.has_session(instance_id)
+    }
+    /// The `instances` whose current session is here, in order (the notice loops' per-instance selection).
+    async fn filter_session_here(&self, instances: Vec<String>) -> Vec<String> {
+        let mut here = Vec::with_capacity(instances.len());
+        for i in instances {
+            if self.session_here(&i).await {
+                here.push(i);
+            }
+        }
+        here
+    }
+    /// Whether this replica may fire a schedule of `instance_id` that has been due since `due_since` (HA-D17): the current session is
+    /// here, or none exists and the due time is at least `NO_SESSION_FIRE_DELAY` old on the database clock. The default is `true`.
+    async fn may_fire_schedule(&self, instance_id: &str, due_since: chrono::DateTime<chrono::Utc>) -> bool {
+        let _ = (instance_id, due_since);
+        true
+    }
+    /// Whether the End of `turn_id` is stored in a durable row that outlives this process (the active-mode outbox row of an End that was
+    /// `Buffered` because no session of this replica took it yet). Such an End needs no resume of its turn: it is delivered from the
+    /// row. The default is `false`: an in-memory buffered End (single mode) dies with the process.
+    async fn end_is_stored(&self, instance_id: &str, turn_id: &str) -> bool {
+        let _ = (instance_id, turn_id);
+        false
+    }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
     /// A typing indicator for `turn_id` (S4, D27/D28): `true` = running, `false` = ended. Live-only and gated by the adapter's
@@ -231,6 +259,19 @@ pub trait OutboundSink: Send + Sync {
     fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
         let _ = (turn_id, instance_id);
         true
+    }
+    /// [`Self::accepts_attachments`] where the adapter's session may be on another replica (active mode reads the instance's current
+    /// session row). Default: the synchronous answer.
+    async fn accepts_attachments_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        self.accepts_attachments(turn_id, instance_id)
+    }
+    /// [`Self::declared_features`], with the same active-mode reading.
+    async fn declared_features_for(&self, turn_id: &str) -> Option<kubeclaw_proto::channel::Features> {
+        self.declared_features(turn_id)
+    }
+    /// [`Self::presence_enabled`], with the same active-mode reading.
+    async fn presence_enabled_for(&self, turn_id: &str) -> bool {
+        self.presence_enabled(turn_id)
     }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
@@ -301,6 +342,11 @@ pub trait OutboundSink: Send + Sync {
     fn approvals_enabled(&self, running_turn_id: &str) -> bool {
         let _ = running_turn_id;
         false
+    }
+    /// [`Self::approvals_enabled`] for the gate, which may have to ask the database (active mode: the current session of the instance can be
+    /// held by another replica). The default is the synchronous answer, so test sinks need no change.
+    async fn approvals_enabled_for(&self, running_turn_id: &str) -> bool {
+        self.approvals_enabled(running_turn_id)
     }
     /// One `ApprovalRequest` frame (spec 4.4), live only, pinned to the session `running_turn_id` arrived on. Only `Delivered`
     /// means it reached a session; the default fails closed (`Dropped`). `fresh_turn_id` is the id the text prompt would have used.
@@ -1316,7 +1362,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     // Step 3 (before the prompt): the row task inserts the pending row and owns it from here. Dropping this future closes its channel,
     // which resolves the row `cancelled` / `turn_cancelled`. The row exists before anyone can see the code, so a decision made the
     // moment the prompt arrives finds it.
-    let feature = deps.outbound.approvals_enabled(subject.turn_id);
+    let feature = deps.outbound.approvals_enabled_for(subject.turn_id).await;
     let row = foreground_row(subject, &view, expires_at, required, &code, &owner);
     let approval_row::RowTask { inserted, resolve, proceeded } =
         approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));
@@ -5174,9 +5220,13 @@ fn failed_row_left_running(reason: kubeclaw_store::turn::EndReason, error: &Endi
 
 /// Spec 3 (runtime safety): whether the End just buffered by a draining process is left for the next process's resume: reads the row
 /// once (`resume_count`, `created_at`) and applies [`control::drain_end_left_for_resend`]. A failed or missing read says no (today's
-/// behaviour). Called only for a `Buffered` End.
+/// behaviour). A `Buffered` End that is a stored outbox row (active mode) is never left: it is durable. Called only for a `Buffered` End.
 async fn drain_end_left(deps: &TurnDeps, ctx: &TurnContext) -> bool {
     if !deps.turn_control.is_shut_down() {
+        return false;
+    }
+    // A stored End is durable (active mode): the next process or another replica sends it from the row, so the turn ends as usual.
+    if deps.outbound.end_is_stored(&ctx.channel_instance, &ctx.turn_id.0).await {
         return false;
     }
     let policy = deps.turn_control.restart_policy();

@@ -348,7 +348,7 @@ async fn two_inbounds_on_two_replicas_for_one_conversation_serialise() {
     assert_eq!(r.stub.max_in_flight(), 1, "{}", r.logs());
     let rows = slot_rows(&r.pool, CONV).await;
     assert_serial_completion(&rows, &[first, second], &r.logs());
-    // Each End went to the session of the replica that admitted the turn.
+    // Each End goes to the session its message arrived on: the first through A's adapter, the second through B's.
     wait_ends(&r.adapter_a, 1).await;
     wait_ends(&r.adapter_b, 1).await;
     assert_eq!(ends_of(&r.adapter_a), ids(&[first]), "{}", r.logs());
@@ -400,11 +400,10 @@ async fn queue_order_is_the_same_whichever_replica_admitted() {
         "{}",
         r.logs()
     );
-    // The End frames arrive in turn order on each session (one per turn, to the replica that admitted it).
-    until("every End frame arrived", || async {
-        ((ends_of(&r.adapter_a).len() + ends_of(&r.adapter_b).len()) == 5).then_some(())
-    })
-    .await;
+    // The End frames arrive in turn order, one per turn, each on the session its message arrived on: the head and the third and fifth
+    // messages through A's adapter, the second and fourth through B's.
+    wait_ends(&r.adapter_a, 3).await;
+    wait_ends(&r.adapter_b, 2).await;
     assert_eq!(
         ends_of(&r.adapter_a),
         ids(&[sent[0], sent[1], sent[3]]),
@@ -691,20 +690,18 @@ async fn delete_conversation_on_b_ends_a_turn_running_on_a() {
         0,
         "{ctx}"
     );
-    // Every turn gets exactly one End with the cancel code, on the session of the replica that admitted it (the head and the first
-    // queued row on A, the second queued row on B; the order of the two on A is a race between the head's cleanup and the waiter).
-    until("the End frames", || async {
-        (ends_of(&r.adapter_a).len() >= 2 && !ends_of(&r.adapter_b).is_empty()).then_some(())
-    })
-    .await;
+    // Every turn gets exactly one End with the cancel code, each on the session its message arrived on (the head and the first queued
+    // message through A's adapter, the other through B's); their order is a race between the head's cleanup and the waiters.
+    wait_ends(&r.adapter_a, 2).await;
+    wait_ends(&r.adapter_b, 1).await;
     let mut on_a = ends_of(&r.adapter_a);
     on_a.sort();
     let mut want_a = ids(&[head, queued]);
     want_a.sort();
     assert_eq!(on_a, want_a, "{ctx}");
     assert_eq!(ends_of(&r.adapter_b), ids(&[queued_b]), "{ctx}");
-    for a in [&r.adapter_a, &r.adapter_b] {
-        for code in a.end_errors.lock().unwrap().iter() {
+    for adapter in [&r.adapter_a, &r.adapter_b] {
+        for code in adapter.end_errors.lock().unwrap().iter() {
             assert_eq!(code, "turn_cancelled", "{ctx}");
         }
     }

@@ -114,7 +114,7 @@ struct RegistryParts {
     policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
 }
 
-async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
+async fn build_registry_parts(pool: PgPool, active: bool) -> anyhow::Result<RegistryParts> {
     let registry = Arc::new(ConnectionRegistry::new());
 
     // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
@@ -149,14 +149,18 @@ async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
     // #155: the cached per-instance `acks` flags, so the end path never queries the database to decide whether to
     // store an end. Loaded before anything can send one.
     registry.load_acks_flags(kubeclaw_store::registry::load_acks_flags(&pool).await?);
-    crate::channel::outbox::wire(&registry, pool.clone());
-    // #155: the resend worker (a sweep at once, then every tick) resends unacknowledged stored channel ends, expires old ones
-    // and prunes finished rows.
-    let _channel_outbox_worker = crate::channel::outbox::spawn_worker(
-        pool.clone(),
-        registry.clone(),
-        crate::channel::outbox::WORKER_TICK,
-    );
+    // Active mode (HA R9) delivers through the outbox drain instead: its attach/promote redelivery and its resend worker are started with the
+    // session presence (`spawn_session_presence`), because they need it.
+    if !active {
+        crate::channel::outbox::wire(&registry, pool.clone());
+        // #155: the resend worker (a sweep at once, then every tick) resends unacknowledged stored channel ends, expires old ones
+        // and prunes finished rows.
+        let _channel_outbox_worker = crate::channel::outbox::spawn_worker(
+            pool.clone(),
+            registry.clone(),
+            crate::channel::outbox::WORKER_TICK,
+        );
+    }
 
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     sink.set_pool(pool.clone());
@@ -164,6 +168,20 @@ async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
     Ok(RegistryParts { registry, sink, policy })
+}
+
+/// Active mode: the sink takes the outbox path from the start, before recovery, a listener or a schedule can produce a frame (a frame sent
+/// before `set_active` would take the in-memory path).
+fn install_active_outbound(
+    pool: &PgPool,
+    registry: &Arc<ConnectionRegistry>,
+    sink: &RegistryOutboundSink,
+    config: &CoordinatorConfig,
+    replica: Option<&Replica>,
+) {
+    if let (true, Some(r)) = (config.mode == crate::config::CoordinatorMode::Active, replica) {
+        crate::channel::outbound_route::install_active(pool, registry, sink, r.id());
+    }
 }
 
 /// The channel and admin credential verifiers (sub-phase: verifiers).
@@ -709,7 +727,8 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
     // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
     ensure_agent_run_api_channel(&config, &pool).await?;
 
-    let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
+    let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone(), config.mode == crate::config::CoordinatorMode::Active).await?;
+    install_active_outbound(&pool, &registry, &sink, &config, replica);
 
     // Created before the turn control: the database slot waiter subscribes to it (R7).
     let signal_bus = crate::signal_bus::SignalBus::new();

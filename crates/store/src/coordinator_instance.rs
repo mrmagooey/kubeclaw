@@ -163,10 +163,11 @@ pub async fn list_alive_peers(pool: &PgPool) -> Result<Vec<PeerView>, sqlx::Erro
     .await
 }
 
-/// Deletes rows whose `COALESCE(stopped_at, last_seen_at)` is older than `older_than_hours`. Idempotent; safe on every replica.
+/// Deletes rows whose `COALESCE(stopped_at, last_seen_at)` is older than `older_than_hours` and that no `channel_session` row references. Idempotent; safe on every replica.
 pub async fn prune_old(pool: &PgPool, older_than_hours: i64) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(
-        "DELETE FROM coordinator_instance WHERE COALESCE(stopped_at, last_seen_at) < now() - make_interval(hours => $1::int)",
+        "DELETE FROM coordinator_instance WHERE COALESCE(stopped_at, last_seen_at) < now() - make_interval(hours => $1::int) \
+         AND NOT EXISTS (SELECT 1 FROM channel_session s WHERE s.instance = coordinator_instance.id)",
     )
     .bind(older_than_hours)
     .execute(pool)

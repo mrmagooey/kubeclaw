@@ -12,11 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use futures::FutureExt;
 use kubeclaw_proto::channel::{Ack, OutboundEnd};
 use kubeclaw_proto::prost::Message;
 use sqlx::PgPool;
 
+use super::outbound_route::ActiveOutbound;
 use super::registry::{ConnectionRegistry, SessionId, StoredSend};
 
 /// How many pending rows one redelivery pass loads. Rows past it wait for the resend worker.
@@ -117,15 +119,18 @@ pub fn sanitise_message(message: &str) -> String {
 /// session never reaches here and so causes no database call). Scoped to `instance_id`, never to anything in the frame.
 /// Without `error` the row is deleted; with `error` it becomes `failed` and ONE audit row is written, in the same
 /// transaction, carrying the instance, turn and sanitised code only (the message stays in the table). An unknown,
-/// repeated or already-finished turn is a no-op without audit.
+/// repeated or already-finished turn is a no-op without audit. `keep_tombstone` (active mode) keeps the acked row as a tombstone so a
+/// second End of the turn still dedupes; single mode deletes it.
 pub async fn handle_ack(
     pool: &PgPool,
     registry: &ConnectionRegistry,
     instance_id: &str,
     ack: Ack,
+    keep_tombstone: bool,
 ) -> anyhow::Result<bool> {
     let turn_id = ack.turn_id;
     let changed = match ack.error {
+        None if keep_tombstone => kubeclaw_store::channel_outbound::ack_keep(pool, instance_id, &turn_id).await?,
         None => kubeclaw_store::channel_outbound::ack(pool, instance_id, &turn_id).await?,
         Some(err) => {
             let code = sanitise_code(&err.code);
@@ -240,13 +245,42 @@ pub async fn sweep(
     registry: &ConnectionRegistry,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ResendReport> {
+    expire_and_prune(pool, registry).await;
+    let report = resend_pass(pool, registry, now).await?;
+    Ok(report)
+}
+
+/// The active replica's worker pass: the same expiry and prune, then a resend of the Ends that were sent and not acked and are due at `now`,
+/// for the instances whose current session is on this replica only (`ActiveOutbound::resend_due`). Never-sent rows are the drain's.
+pub async fn sweep_active(
+    pool: &PgPool,
+    active: &ActiveOutbound,
+    registry: &ConnectionRegistry,
+    now: DateTime<Utc>,
+) -> anyhow::Result<ResendReport> {
+    expire_and_prune(pool, registry).await;
+    Ok(ResendReport {
+        resent: active.resend_due(now).await?,
+    })
+}
+
+/// Expires pending rows older than `EXPIRE_AFTER` and prunes finished ones; a failure is logged and never stops the resend that follows.
+async fn expire_and_prune(pool: &PgPool, registry: &ConnectionRegistry) {
     // Expire first, so an expired row is never resent. A failure here or in the prune must not starve resends: log and
     // carry on to the resend pass.
     match kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await {
         Ok(expired) => {
-            crate::outbox_metrics::note_gave_up("channel_outbound", expired.len() as u64);
-            for (instance, turn) in expired {
-                tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
+            // Every kind expires, but only End rows count in the `channel_outbound` series (its gauges see Ends only); a Start,
+            // approval or redact frame that expired unsent counts in its own series and is logged as what it was.
+            let ends = expired.iter().filter(|(_, _, kind)| kind == "end").count();
+            crate::outbox_metrics::note_gave_up("channel_outbound", ends as u64);
+            crate::outbox_metrics::note_gave_up("channel_frame", (expired.len() - ends) as u64);
+            for (instance, turn, kind) in expired {
+                if kind == "end" {
+                    tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
+                } else {
+                    tracing::warn!(instance_id = %instance, turn_id = %turn, kind = %kind, "a stored channel frame expired unsent");
+                }
                 registry.forget_stored_sends(&instance, &turn);
             }
         }
@@ -256,8 +290,6 @@ pub async fn sweep(
     {
         tracing::warn!(error = %e, "pruning finished stored channel ends failed; continuing");
     }
-    let report = resend_pass(pool, registry, now).await?;
-    Ok(report)
 }
 
 /// Spawns the worker: a sweep at once (startup), then one every `every`. A failed or panicking pass is logged and the loop
@@ -267,15 +299,35 @@ pub fn spawn_worker(
     registry: Arc<ConnectionRegistry>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_sweeper(every, move |now| {
+        let (pool, registry) = (pool.clone(), registry.clone());
+        async move { sweep(&pool, &registry, now).await }.boxed()
+    })
+}
+
+/// [`spawn_worker`] for an active replica: the same loop (`channel_outbox`) with [`sweep_active`] as its pass.
+pub fn spawn_active_worker(
+    pool: PgPool,
+    active: Arc<ActiveOutbound>,
+    registry: Arc<ConnectionRegistry>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    spawn_sweeper(every, move |now| {
+        let (pool, active, registry) = (pool.clone(), active.clone(), registry.clone());
+        async move { sweep_active(&pool, &active, &registry, now).await }.boxed()
+    })
+}
+
+fn spawn_sweeper(
+    every: Duration,
+    pass: impl Fn(DateTime<Utc>) -> BoxFuture<'static, anyhow::Result<ResendReport>> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
     crate::supervise::spawn_loop("channel_outbox", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            match AssertUnwindSafe(sweep(&pool, &registry, Utc::now()))
-                .catch_unwind()
-                .await
-            {
+            match AssertUnwindSafe(pass(Utc::now())).catch_unwind().await {
                 Ok(Ok(report)) => {
                     handle.pass(PassResult::Ok);
                     if report.resent > 0 {

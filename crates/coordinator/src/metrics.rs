@@ -99,6 +99,8 @@ mod tests {
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
             ("kubeclaw_outbox_gave_up", "gauge"),
             ("kubeclaw_outbox_gave_up_total", "counter"),
+            ("kubeclaw_channel_frames_waiting", "gauge"),
+            ("kubeclaw_channel_frames_oldest_age_seconds", "gauge"),
             ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turns_recovered_total", "counter"),
