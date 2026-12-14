@@ -201,11 +201,12 @@ async fn the_arguments_and_can_decide_are_served_while_the_prompt_is_still_being
     // The row is inserted (the `created` event is out) and delivery is held.
     let id: Uuid = tokio::time::timeout(HANG, async {
         loop {
-            let found: Option<Uuid> =
-                sqlx::query_scalar("SELECT id FROM approval_request WHERE conversation_ref = 'c-slow'")
-                    .fetch_optional(&d.w.pool)
-                    .await
-                    .unwrap();
+            let found: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM approval_request WHERE conversation_ref = 'c-slow'",
+            )
+            .fetch_optional(&d.w.pool)
+            .await
+            .unwrap();
             if let Some(id) = found {
                 return id;
             }
@@ -228,13 +229,21 @@ async fn the_arguments_and_can_decide_are_served_while_the_prompt_is_still_being
 
     let (status, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
     assert_eq!(status, 200, "{own}");
-    assert_eq!(own["arguments"], json!({"to": MARKER, "body": "b"}), "{own}");
+    assert_eq!(
+        own["arguments"],
+        json!({"to": MARKER, "body": "b"}),
+        "{own}"
+    );
     let (status, one) = d
         .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
         .await;
     assert_eq!(status, 200, "{one}");
     assert_eq!(one["can_decide"], json!(true), "{one}");
-    assert_eq!(one["arguments"], json!({"to": MARKER, "body": "b"}), "{one}");
+    assert_eq!(
+        one["arguments"],
+        json!({"to": MARKER, "body": "b"}),
+        "{one}"
+    );
 
     // Release the delivery and finish the turn as an owner's deny.
     hold.add_permits(1);
