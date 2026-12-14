@@ -93,12 +93,16 @@ pub async fn head(pool: &PgPool) -> anyhow::Result<i64> {
 /// pruned after it; a resume from before the prune must not pass the bounds check, so the low bound counts only events of the last `age`
 /// (the ones the pruner never removes).
 pub async fn bounds(pool: &PgPool, age: Duration) -> anyhow::Result<Option<(i64, i64)>> {
-    let (lo, hi): (Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT min(id) FILTER (WHERE created_at >= now() - $1), max(id) FROM approval_event",
-    )
-    .bind(age)
-    .fetch_one(pool)
-    .await?;
+    // Two statements: one aggregate with a FILTER scans the whole table, while `max(id)` alone is a descent of the primary key and
+    // the `WHERE` on `created_at` lets the planner use `approval_event_created_idx` (migration 0116) for the low bound.
+    let lo: Option<i64> =
+        sqlx::query_scalar("SELECT min(id) FROM approval_event WHERE created_at >= now() - $1")
+            .bind(age)
+            .fetch_one(pool)
+            .await?;
+    let hi: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM approval_event")
+        .fetch_one(pool)
+        .await?;
     Ok(lo.zip(hi))
 }
 

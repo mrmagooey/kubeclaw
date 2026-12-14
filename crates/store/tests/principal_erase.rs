@@ -506,9 +506,9 @@ async fn principal_erase_scrubs_rationale_on_audit_and_approval_rows_and_is_idem
         .unwrap();
         sqlx::query(
             "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
-                 state, expires_at, decided_at, rationale) \
-             VALUES (gen_random_uuid(), $1, 'turn-a', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), $2), \
-                    (gen_random_uuid(), $1, 'turn-b', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'denied', now() + interval '1 hour', now(), NULL)",
+                 state, expires_at, decided_at, rationale, owner_subject) \
+             VALUES (gen_random_uuid(), $1, 'turn-a', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), $2, 'phone'), \
+                    (gen_random_uuid(), $1, 'turn-b', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'denied', now() + interval '1 hour', now(), NULL, 'phone')",
         )
         .bind(who)
         .bind(format!("request about the {tag}"))
@@ -533,6 +533,15 @@ async fn principal_erase_scrubs_rationale_on_audit_and_approval_rows_and_is_idem
     assert_eq!(c.rationale_scrubbed, 3, "two audit rows and one approval row had a rationale");
     assert_eq!(with_rationale(victim).await, (0, 0));
     assert_eq!(with_rationale(bystander).await, (2, 1), "a bystander's rows keep theirs");
+    let subjects = |who: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM approval_request WHERE principal = $1 AND owner_subject IS NOT NULL")
+                .bind(who).fetch_one(&pool).await.unwrap()
+        }
+    };
+    assert_eq!(subjects(victim).await, 0, "the channel-native owner id of the decided rows is cleared");
+    assert_eq!(subjects(bystander).await, 2, "a bystander's rows keep theirs");
     // The facts stay.
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource IN ('tool:t', 'approval:t')")
         .bind(victim).fetch_one(&pool).await.unwrap();

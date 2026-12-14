@@ -286,6 +286,48 @@ async fn resolve_stale_only_closes_old_pending_rows() {
     assert!(!ar::resolve_stale(&pool, old.id, age).await.unwrap(), "already resolved");
 }
 
+/// Every path out of `pending` clears the channel code hash (a stale code finds nothing) and the anonymous owner's channel-native
+/// subject (a phone number is not kept on a closed row).
+#[tokio::test]
+async fn every_path_out_of_pending_clears_the_code_hash_and_the_owner_subject() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let u = user(&pool, "alice").await;
+    let mut ids = Vec::new();
+    for turn in ["t-stale", "t-dead", "t-turn", "t-resolved"] {
+        let mut a = new_approval(u, "mail__send");
+        a.turn_id = turn.into();
+        a.channel_code_hash = Some(format!("hash-{turn}"));
+        a.owner_subject = Some(format!("+4915-{turn}"));
+        ar::insert(&pool, &a).await.unwrap();
+        ids.push(a.id);
+    }
+    let left = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>, Option<String>)>("SELECT state, channel_code_hash, owner_subject FROM approval_request WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(left(ids[0]).await.1.as_deref(), Some("hash-t-stale"), "the hash is stored while pending");
+
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1").bind(ids[0]).execute(&pool).await.unwrap();
+    assert!(ar::resolve_stale(&pool, ids[0], std::time::Duration::from_secs(30)).await.unwrap());
+    assert_eq!(left(ids[0]).await, ("cancelled".to_string(), None, None), "resolve_stale");
+
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1").bind(ids[1]).execute(&pool).await.unwrap();
+    assert_eq!(ar::cancel_pending_for_dead_owners(&pool, &[], ar::STALE_PENDING_AFTER).await.unwrap(), 1);
+    assert_eq!(left(ids[1]).await, ("cancelled".to_string(), None, None), "cancel_pending_for_dead_owners");
+
+    assert_eq!(ar::cancel_pending_for_turn(&pool, "t-turn").await.unwrap(), 1);
+    assert_eq!(left(ids[2]).await, ("cancelled".to_string(), None, None), "cancel_pending_for_turn");
+
+    assert!(ar::resolve_row(&pool, ids[3], "approved", "channel").await.unwrap());
+    assert_eq!(left(ids[3]).await, ("approved".to_string(), None, None), "resolve_row");
+}
+
 /// Migration 0071: the rationale is stored on the row, read back by `get` and `list_page`, and written to the decision
 /// audit row in the resolution transaction; absent stays NULL.
 #[tokio::test]

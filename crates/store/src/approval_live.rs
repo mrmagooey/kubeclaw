@@ -206,7 +206,7 @@ async fn cas(conn: &mut PgConnection, d: &LiveDecision<'_>) -> anyhow::Result<bo
     let (decider, check) = predicates();
     let (cp, ci, cc, cs, ch) = check_binds(&d.check);
     let sql = format!(
-        "UPDATE approval_request a SET state = $12, resolution = $13, decided_at = now(), channel_code_hash = NULL, \
+        "UPDATE approval_request a SET state = $12, resolution = $13, decided_at = now(), channel_code_hash = NULL, owner_subject = NULL, \
                 decided_by_delegate = $5, decided_grant_id = $6 \
          WHERE a.id = $1 AND a.state = 'pending' AND NOT a.parked AND a.expires_at > now() \
            AND ($2::text IS NULL OR a.arguments_sha256 = $2) AND {decider} AND {check} \
