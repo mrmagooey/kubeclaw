@@ -300,7 +300,8 @@ async fn an_acks_adapter_moved_to_b_mid_turn_gets_the_end_until_it_acks_and_no_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_start_and_end_of_a_turn_owned_by_a_reach_the_adapter_on_b_in_order_with_no_chunks() {
+async fn a_turn_is_answered_on_the_session_its_inbound_arrived_on_with_its_chunks_and_the_newer_session_gets_nothing(
+) {
     let _s = SERIAL.lock().await;
     let r = rig(LlmStub::gated().await).await;
     let on_a = connect_with(&r.a.grpc, CHAN, streaming(), false).await;
@@ -309,10 +310,10 @@ async fn a_start_and_end_of_a_turn_owned_by_a_reach_the_adapter_on_b_in_order_wi
     send_inbound(&on_a, CONV, "k-1").await;
     r.stub.wait_calls(1).await;
     let turn = nth_turn(&r.pool, 1).await;
-    wait_frame(&on_b, "start", &turn).await;
+    wait_frame(&on_a, "start", &turn).await;
     r.stub.release(1);
     turn_ended(&r.pool, &turn).await;
-    wait_frame(&on_b, "end", &turn).await;
+    wait_frame(&on_a, "end", &turn).await;
     tokio::time::sleep(SETTLE).await;
     let ctx = r.logs();
     let (owner,): (Uuid,) = sqlx::query_as("SELECT owner_instance FROM turn WHERE id = $1::uuid")
@@ -321,18 +322,30 @@ async fn a_start_and_end_of_a_turn_owned_by_a_reach_the_adapter_on_b_in_order_wi
         .await
         .unwrap();
     assert_eq!(owner, r.a_id, "A owns the turn\n{ctx}");
-    // Streaming is declared, and the stub streamed a text delta, yet the session of another replica gets no chunk: only the owner's
-    // own session streams.
+    // The session the message arrived on (older, on the owner) gets the whole turn: its Start, the streamed text and the End. The newer
+    // session of the other replica, which the table calls current, gets nothing.
+    let got = pairs(&on_a);
     assert_eq!(
-        pairs(&on_b),
-        labels(&[("start", &turn), ("end", &turn)]),
-        "{ctx}"
+        got.first(),
+        Some(&("start".to_string(), turn.clone())),
+        "{got:?}\n{ctx}"
     );
-    assert!(pairs(&on_a).is_empty(), "{:?}\n{ctx}", pairs(&on_a));
+    assert_eq!(
+        got.last(),
+        Some(&("end".to_string(), turn.clone())),
+        "{got:?}\n{ctx}"
+    );
+    assert!(
+        got[1..got.len() - 1]
+            .iter()
+            .all(|(k, t)| k == "chunk" && *t == turn),
+        "{got:?}\n{ctx}"
+    );
+    assert!(pairs(&on_b).is_empty(), "{:?}\n{ctx}", pairs(&on_b));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_adapters_of_one_instance_on_two_replicas_route_to_the_newer_and_the_older_stays_attached_unserved(
+async fn two_adapters_of_one_instance_on_two_replicas_each_is_answered_for_its_own_messages_and_neither_is_closed(
 ) {
     let _s = SERIAL.lock().await;
     let r = rig(LlmStub::gated().await).await;
@@ -344,37 +357,49 @@ async fn two_adapters_of_one_instance_on_two_replicas_route_to_the_newer_and_the
     let first = nth_turn(&r.pool, 1).await;
     r.stub.release(1);
     turn_ended(&r.pool, &first).await;
-    wait_frame(&newer, "end", &first).await;
-    tokio::time::sleep(SETTLE).await;
-    let ctx = r.logs();
-    assert_eq!(
-        pairs(&newer),
-        labels(&[("start", &first), ("end", &first)]),
-        "{ctx}"
-    );
-    // The older session is neither served nor closed: no supersede close, on any replica.
-    assert!(pairs(&older).is_empty(), "{ctx}");
-    assert!(!older.is_closed() && !newer.is_closed(), "{ctx}");
-    assert_eq!(session_rows(&r.pool).await, 2, "{ctx}");
-
-    // The newer one goes away: routing moves back to the older, which was attached all along.
-    drop_session(&r, &newer, 1).await;
-    send_inbound(&older, CONV, "k-2").await;
-    r.stub.wait_calls(2).await;
-    let second = nth_turn(&r.pool, 2).await;
-    r.stub.release(1);
-    turn_ended(&r.pool, &second).await;
-    wait_frame(&older, "end", &second).await;
+    wait_frame(&older, "end", &first).await;
     tokio::time::sleep(SETTLE).await;
     let ctx = r.logs();
     assert_eq!(
         pairs(&older),
+        labels(&[("start", &first), ("end", &first)]),
+        "{ctx}"
+    );
+    // The newer session (the table's current one) is not given the older one's turn, and nothing is closed: no supersede close.
+    assert!(pairs(&newer).is_empty(), "{ctx}");
+    assert!(!older.is_closed() && !newer.is_closed(), "{ctx}");
+    assert_eq!(session_rows(&r.pool).await, 2, "{ctx}");
+
+    // A message that arrives on the newer session is answered on it.
+    send_inbound(&newer, CONV, "k-2").await;
+    r.stub.wait_calls(2).await;
+    let second = nth_turn(&r.pool, 2).await;
+    r.stub.release(1);
+    turn_ended(&r.pool, &second).await;
+    wait_frame(&newer, "end", &second).await;
+    tokio::time::sleep(SETTLE).await;
+    let ctx = r.logs();
+    assert_eq!(
+        pairs(&newer),
         labels(&[("start", &second), ("end", &second)]),
         "{ctx}"
     );
+    assert_eq!(ends_of(&older), vec![first.clone()], "{ctx}");
+
+    // The newer one goes away: the older, which was attached all along, goes on serving its own messages.
+    drop_session(&r, &newer, 1).await;
+    send_inbound(&older, CONV, "k-3").await;
+    r.stub.wait_calls(3).await;
+    let third = nth_turn(&r.pool, 3).await;
+    r.stub.release(1);
+    turn_ended(&r.pool, &third).await;
+    wait_frame(&older, "end", &third).await;
+    tokio::time::sleep(SETTLE).await;
+    let ctx = r.logs();
+    assert_eq!(ends_of(&older), vec![first, third], "{ctx}");
     assert_eq!(
         ends_of(&newer),
-        vec![first],
+        vec![second],
         "the closed session got nothing more\n{ctx}"
     );
     assert!(!older.is_closed(), "{ctx}");

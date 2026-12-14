@@ -654,7 +654,15 @@ async fn the_gate_sends_the_text_prompt_to_the_current_session_without_approvals
     })
     .await;
     assert_eq!(kinds(&w.pool, aw::CHAN).await, vec!["start", "end"]);
-    assert_eq!(s2.received().len(), 2);
+    // The rows appear before the drain has sent them: wait for the frames, never read once.
+    let mut got = 0;
+    until("both frames at S2", || {
+        got += s2.received().len();
+        let done = got >= 2;
+        async move { done }
+    })
+    .await;
+    assert_eq!(got, 2);
     r.handle.abort();
     let _ = r.handle.await;
     drop(kept);
