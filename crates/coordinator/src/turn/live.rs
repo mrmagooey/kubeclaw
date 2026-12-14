@@ -201,6 +201,20 @@ impl LiveTurns {
         }
     }
 
+    /// Why a registered turn is not admitted for its log line: `"fenced"` (its stop token fired) or `"stale_lease"` (the lease clock is
+    /// stale); `None` when the turn is absent or fine.
+    pub fn fenced_or_stale(&self, turn_id: &str) -> Option<&'static str> {
+        let turns = self.lock();
+        let c = turns.get(turn_id)?;
+        if c.stop.token.is_cancelled() {
+            Some("fenced")
+        } else if !self.clock.is_fresh() {
+            Some("stale_lease")
+        } else {
+            None
+        }
+    }
+
     /// The live turns that are not finishing, with their epochs: what a renewal tick judges.
     pub fn snapshot(&self) -> Vec<(String, i32)> {
         self.lock()

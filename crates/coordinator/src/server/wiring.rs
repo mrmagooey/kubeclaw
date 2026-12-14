@@ -595,6 +595,18 @@ fn wire_gateway(
     Ok(())
 }
 
+/// Active mode only (HA R10): the gateway forwards a call for a turn another replica owns. Single mode builds nothing, so the gateway's
+/// forward step never runs. The peer connect timeout is read here (a bad value fails startup, in single mode too: `config::parse_peer_connect`).
+fn wire_forwarder(gateway_state: &crate::gateway::GatewayState, pool: &sqlx::PgPool, replica: Option<&Replica>) -> anyhow::Result<()> {
+    let raw = std::env::var_os(crate::forward::PEER_CONNECT_VAR);
+    let connect = crate::config::parse_peer_connect(raw.as_deref())?;
+    if let Some(r) = replica.filter(|r| r.mode() == crate::config::CoordinatorMode::Active) {
+        let source = Arc::new(crate::forward::PgOwners(pool.clone()));
+        gateway_state.set_forwarder(crate::forward::Forwarder::new(source, r.id(), connect));
+    }
+    Ok(())
+}
+
 /// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
 /// equals the row id), a fresh one otherwise.
 fn background_jobs(
@@ -813,6 +825,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_cancel_broadcast(deps.background.singletons().is_active()),
     );
     wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
+    wire_forwarder(&gateway_state, &pool, replica)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.

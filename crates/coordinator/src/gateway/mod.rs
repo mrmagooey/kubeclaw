@@ -14,6 +14,7 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+mod forward_step;
 pub(crate) mod inflight;
 pub mod listing;
 pub mod mcp;
@@ -537,6 +538,9 @@ pub struct GatewayState {
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
+    /// Active mode only (HA R10): the forwarder the forward step sends a call for a turn another replica owns through. Never set in
+    /// single mode, where the forward step passes every request on.
+    forwarder: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
@@ -548,6 +552,16 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
+    /// Sets the forwarder once (active mode); a second call is ignored.
+    pub fn set_forwarder(&self, forwarder: Arc<crate::forward::Forwarder>) {
+        let _ = self.forwarder.set(forwarder);
+    }
+
+    /// The forwarder; `None` in single mode.
+    pub fn forwarder(&self) -> Option<&Arc<crate::forward::Forwarder>> {
+        self.forwarder.get()
+    }
+
     /// Sets the activity hub once; a second call is ignored.
     pub fn set_activity(&self, hub: Arc<crate::activity::ActivityHub>) {
         let _ = self.activity.set(hub);
@@ -672,6 +686,7 @@ impl GatewayState {
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
+            forwarder: std::sync::OnceLock::new(),
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
@@ -1557,6 +1572,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), forward_step::layer))
         .layer(axum::middleware::from_fn(metrics::middleware))
         .with_state(state)
 }
