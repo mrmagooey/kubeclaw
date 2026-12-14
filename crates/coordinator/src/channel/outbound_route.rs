@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, ApprovalRequest, ApprovalResolved,
-    CoordinatorMsg, Features, OutboundEnd, OutboundStart, Redact,
+    CoordinatorMsg, Features, OutboundEnd, OutboundOrigin, OutboundStart, Redact,
 };
 use kubeclaw_proto::prost::Message;
 use kubeclaw_store::channel_outbound::{self, Enqueued, FrameKind, FrameRow, NewFrame};
@@ -315,6 +315,16 @@ impl ActiveOutbound {
         out: &Outgoing<'_>,
     ) -> anyhow::Result<Enqueued> {
         let redeliver = out.kind == FrameKind::End && self.registry.instance_acks(out.instance);
+        self.enqueue_with(conn, out, redeliver).await
+    }
+
+    /// [`Self::enqueue_in`] with `redeliver` chosen by the caller (the End of an ephemeral reply is never resent).
+    async fn enqueue_with(
+        &self,
+        conn: &mut PgConnection,
+        out: &Outgoing<'_>,
+        redeliver: bool,
+    ) -> anyhow::Result<Enqueued> {
         channel_outbound::enqueue_frame(
             conn,
             &NewFrame {
@@ -780,6 +790,201 @@ impl RegistryOutboundSink {
                 .map_err(|e| StoreEndError::Other(e.into()))?;
         }
         Ok(stored)
+    }
+}
+
+impl RegistryOutboundSink {
+    /// Active `approvals_enabled_for` (plan decision 8): the turn's pinned session when it is local and live, else the declared features of
+    /// the instance's current session wherever it is. An unbound turn or no current session fails closed.
+    pub(super) async fn approvals_enabled_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        turn_id: &str,
+    ) -> bool {
+        let Some(instance) = self.instance_for(turn_id) else {
+            return false;
+        };
+        let pinned = self
+            .target_of(turn_id)
+            .and_then(|s| self.registry.session_features(&instance, s));
+        match pinned {
+            Some(features) => features.approvals,
+            None => active
+                .current_features(&instance)
+                .await
+                .is_some_and(|f| f.approvals),
+        }
+    }
+
+    /// Active `send_approval_request`: stored only while a session of an alive replica exists, then drained. `Delivered` means the row is
+    /// stored (plan decision 7), whoever sends it; every other answer is `Dropped` or `Deduped` and the gate withdraws the approval.
+    pub(super) async fn approval_request_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        instance: &str,
+        running_turn_id: &str,
+        msg: ApprovalRequest,
+    ) -> RouteOutcome {
+        let conversation_ref = msg
+            .approval
+            .as_ref()
+            .map(|a| a.conversation_ref.clone())
+            .unwrap_or_default();
+        let stored = active
+            .enqueue(
+                instance,
+                running_turn_id,
+                &conversation_ref,
+                FrameKind::ApprovalRequest,
+                msg.encode_to_vec(),
+                true,
+            )
+            .await;
+        let outcome = must_deliver_outcome(&stored);
+        if let Err(e) = &stored {
+            tracing::warn!(error = ?e, instance_id = instance, turn_id = running_turn_id, "storing an approval request failed");
+        }
+        if outcome == RouteOutcome::Delivered {
+            active.drain(instance).await;
+        }
+        outcome
+    }
+
+    /// Active `send_approval_resolved` (owner only, plan decision 9): stored whether or not a session is alive; the drain drops it for a
+    /// session that declared no approvals. The caller ignores the result.
+    pub(super) async fn approval_resolved_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        instance: &str,
+        running_turn_id: &str,
+        msg: ApprovalResolved,
+    ) {
+        let stored = active
+            .enqueue(
+                instance,
+                running_turn_id,
+                &msg.conversation_ref,
+                FrameKind::ApprovalResolved,
+                msg.encode_to_vec(),
+                false,
+            )
+            .await;
+        match stored {
+            Ok(Enqueued::Stored { .. }) => {
+                active.drain(instance).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, turn_id = running_turn_id, "storing an approval resolution failed")
+            }
+        }
+    }
+
+    /// Active `send_redact`: stored (no session required), keyed by the message it redacts; the drain applies the `redaction` feature of
+    /// the session that sends it. Redaction never gates storage, so only the row's fate is reported.
+    pub(super) async fn redact_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        instance: &str,
+        conversation_ref: &str,
+        native_message_id: &str,
+    ) -> RouteOutcome {
+        let frame = Redact {
+            conversation_ref: conversation_ref.to_string(),
+            native_message_id: native_message_id.to_string(),
+        };
+        let key = format!("redact:{native_message_id}");
+        let stored = active
+            .enqueue(
+                instance,
+                &key,
+                conversation_ref,
+                FrameKind::Redact,
+                frame.encode_to_vec(),
+                false,
+            )
+            .await;
+        if let Ok(Enqueued::Stored { .. }) = stored {
+            active.drain(instance).await;
+        }
+        if let Err(e) = &stored {
+            tracing::warn!(error = ?e, instance_id = instance, "storing a redact failed");
+        }
+        must_deliver_outcome(&stored)
+    }
+
+    /// Active `send_ephemeral_reply`: the Start and the End of `fresh_turn_id` are two rows of one transaction (neither `redeliver`), stored
+    /// only while a session of an alive replica exists. `Delivered` only when both are stored (plan decision 7); a pair that fails to store
+    /// leaves nothing behind.
+    pub(super) async fn ephemeral_reply_active(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        instance: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> RouteOutcome {
+        let outcome = match self
+            .store_ephemeral_pair(active, instance, fresh_turn_id, conversation_ref, text)
+            .await
+        {
+            Ok(stored) => must_deliver_outcome(&Ok(stored)),
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, turn_id = fresh_turn_id, "storing an ephemeral reply failed");
+                RouteOutcome::Dropped
+            }
+        };
+        if outcome == RouteOutcome::Delivered {
+            active.drain(instance).await;
+        }
+        outcome
+    }
+
+    /// The pair in one transaction: the End's answer when both stored (committed), else the first answer that was not `Stored` (rolled back).
+    async fn store_ephemeral_pair(
+        &self,
+        active: &Arc<ActiveOutbound>,
+        instance: &str,
+        fresh_turn_id: &str,
+        conversation_ref: &str,
+        text: &str,
+    ) -> anyhow::Result<Enqueued> {
+        let start = OutboundStart {
+            turn_id: fresh_turn_id.to_string(),
+            conversation_ref: conversation_ref.to_string(),
+            origin: OutboundOrigin::OriginReply as i32,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let end = OutboundEnd {
+            turn_id: fresh_turn_id.to_string(),
+            text: text.to_string(),
+            conversation_ref: conversation_ref.to_string(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let row = |kind, frame| Outgoing {
+            instance,
+            turn_id: fresh_turn_id,
+            conversation_ref,
+            kind,
+            frame,
+            require_session: true,
+        };
+        let mut tx = active.pool.begin().await?;
+        let first = active
+            .enqueue_with(&mut tx, &row(FrameKind::Start, &start), false)
+            .await?;
+        if !matches!(first, Enqueued::Stored { .. }) {
+            return Ok(first);
+        }
+        let second = active
+            .enqueue_with(&mut tx, &row(FrameKind::End, &end), false)
+            .await?;
+        if matches!(second, Enqueued::Stored { .. }) {
+            tx.commit().await?;
+        }
+        Ok(second)
     }
 }
 

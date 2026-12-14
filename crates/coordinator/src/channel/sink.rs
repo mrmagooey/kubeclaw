@@ -257,7 +257,7 @@ impl RegistryOutboundSink {
         }
     }
 
-    fn target_of(&self, turn_id: &str) -> Option<SessionId> {
+    pub(super) fn target_of(&self, turn_id: &str) -> Option<SessionId> {
         self.turn_sessions.lock().unwrap().get(turn_id).copied()
     }
 
@@ -304,20 +304,23 @@ impl RegistryOutboundSink {
         Some((instance_id, start, self.target_of(turn_id)))
     }
 
-    fn instance_for(&self, turn_id: &str) -> Option<String> {
+    pub(super) fn instance_for(&self, turn_id: &str) -> Option<String> {
         self.turn_instances.lock().unwrap().get(turn_id).cloned()
     }
 
     /// Best-effort `Redact` of the message a `/secret` command arrived in, to the turn's pinned session. Declared-only (an
     /// adapter that did not declare the feature never receives the frame). The caller ignores the outcome: redaction never
     /// gates storage.
-    pub fn send_redact(
+    pub async fn send_redact(
         &self,
         turn_id: &str,
         instance_id: &str,
         conversation_ref: &str,
         native_message_id: &str,
     ) -> RouteOutcome {
+        if let Some(active) = self.active.get() {
+            return self.redact_active(active, instance_id, conversation_ref, native_message_id).await;
+        }
         if !self.redaction_declared_for_turn(turn_id, instance_id) {
             return RouteOutcome::Dropped;
         }
@@ -595,6 +598,9 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
+        if let Some(active) = self.active.get() {
+            return self.ephemeral_reply_active(active, &instance_id, fresh_turn_id, conversation_ref, text).await;
+        }
         // Cheap early out (no state to set up when nobody is attached); correctness does not rely on it, the Start below
         // is unbuffered.
         if !self.registry.has_session(&instance_id) {
@@ -639,6 +645,13 @@ impl OutboundSink for RegistryOutboundSink {
         })
     }
 
+    async fn approvals_enabled_for(&self, running_turn_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => self.approvals_enabled_active(active, running_turn_id).await,
+            None => self.approvals_enabled(running_turn_id),
+        }
+    }
+
     /// Spec 4.4: one `ApprovalRequest` frame, live only, pinned to the session the running turn arrived on. A frame has no
     /// turn binding to set up or release, so `fresh_turn_id` is unused.
     async fn send_approval_request(
@@ -651,6 +664,9 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
+        if let Some(active) = self.active.get() {
+            return self.approval_request_active(active, &instance_id, running_turn_id, msg).await;
+        }
         self.registry
             .route_approval_request_to(&instance_id, msg, self.target_of(running_turn_id))
     }
@@ -659,6 +675,10 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return;
         };
+        if let Some(active) = self.active.get() {
+            self.approval_resolved_active(active, &instance_id, running_turn_id, msg).await;
+            return;
+        }
         self.registry
             .route_approval_resolved_to(&instance_id, msg, self.target_of(running_turn_id));
     }
@@ -1510,7 +1530,7 @@ mod tests {
         assert!(!sink.redaction_declared_for_turn("t", "no"));
         assert!(!sink.redaction_declared_for_turn("t", "never-registered"));
         assert_eq!(
-            sink.send_redact("t", "yes", "conv", "evt-1"),
+            sink.send_redact("t", "yes", "conv", "evt-1").await,
             RouteOutcome::Delivered
         );
         assert!(matches!(
@@ -1518,7 +1538,7 @@ mod tests {
             Some(CoordinatorPayload::Redact(r)) if r.native_message_id == "evt-1" && r.conversation_ref == "conv"
         ));
         assert_eq!(
-            sink.send_redact("t", "no", "conv", "evt-2"),
+            sink.send_redact("t", "no", "conv", "evt-2").await,
             RouteOutcome::Dropped
         );
         assert!(rx_no.try_recv().is_err());
@@ -1680,7 +1700,7 @@ mod tests {
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("t", "chan");
         sink.pin_turn("t", a);
-        sink.send_redact("t", "chan", "conv", "native-1");
+        sink.send_redact("t", "chan", "conv", "native-1").await;
         assert!(matches!(
             rx_a.try_recv().unwrap().unwrap().payload,
             Some(CoordinatorPayload::Redact(_))

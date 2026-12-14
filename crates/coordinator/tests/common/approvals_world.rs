@@ -170,13 +170,31 @@ pub async fn world_with(
     timeout: Duration,
     tune: impl FnOnce(AdminState) -> AdminState,
 ) -> W {
-    build(script, timeout, tune, None).await
+    build(script, timeout, tune, None, None).await
+}
+
+/// Makes the turn's outbound sink from the world's database (its pool and url), in place of the recording [`Sink`] (which `W::sink` then
+/// still names but nothing calls).
+pub type OutboundHook = Box<
+    dyn FnOnce(
+        PgPool,
+        String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<dyn OutboundSink>>>>,
+>;
+
+/// [`world`] whose turns deliver through the sink `hook` builds.
+pub async fn world_outbound(
+    script: Vec<Vec<StreamEvent>>,
+    timeout: Duration,
+    hook: OutboundHook,
+) -> W {
+    build(script, timeout, |s| s, None, Some(hook)).await
 }
 
 /// [`world_with`] whose control is wired like a process's: its approval waiters have `wiring.poll` and, with `wiring.bus`, a signal bus
 /// on the database's LISTEN connection.
 pub async fn world_wired(script: Vec<Vec<StreamEvent>>, timeout: Duration, wiring: Wiring) -> W {
-    build(script, timeout, |s| s, Some(wiring)).await
+    build(script, timeout, |s| s, Some(wiring), None).await
 }
 
 async fn build(
@@ -184,6 +202,7 @@ async fn build(
     timeout: Duration,
     tune: impl FnOnce(AdminState) -> AdminState,
     wiring: Option<Wiring>,
+    hook: Option<OutboundHook>,
 ) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
@@ -217,7 +236,11 @@ async fn build(
     let cap = Arc::new(FakeCapability::new(vec![send], results));
     let sink = Arc::new(Sink::default());
     let llm = Arc::new(FakeLlm::scripted(script));
-    let mut d = rich_deps(pool.clone(), llm.clone(), cap.clone(), sink.clone());
+    let outbound: Arc<dyn OutboundSink> = match hook {
+        Some(hook) => hook(pool.clone(), g.url().to_string()).await,
+        None => sink.clone(),
+    };
+    let mut d = rich_deps(pool.clone(), llm.clone(), cap.clone(), outbound);
     let mut control = TurnControl::default()
         .with_approval_timeout(timeout)
         .with_approval_max_args_bytes(DEFAULT_APPROVAL_MAX_ARGS_BYTES);

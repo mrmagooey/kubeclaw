@@ -315,6 +315,11 @@ pub trait OutboundSink: Send + Sync {
         let _ = running_turn_id;
         false
     }
+    /// [`Self::approvals_enabled`] for the gate, which may have to ask the database (active mode: the current session of the instance can be
+    /// held by another replica). The default is the synchronous answer, so test sinks need no change.
+    async fn approvals_enabled_for(&self, running_turn_id: &str) -> bool {
+        self.approvals_enabled(running_turn_id)
+    }
     /// One `ApprovalRequest` frame (spec 4.4), live only, pinned to the session `running_turn_id` arrived on. Only `Delivered`
     /// means it reached a session; the default fails closed (`Dropped`). `fresh_turn_id` is the id the text prompt would have used.
     async fn send_approval_request(
@@ -1329,7 +1334,7 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
     // Step 3 (before the prompt): the row task inserts the pending row and owns it from here. Dropping this future closes its channel,
     // which resolves the row `cancelled` / `turn_cancelled`. The row exists before anyone can see the code, so a decision made the
     // moment the prompt arrives finds it.
-    let feature = deps.outbound.approvals_enabled(subject.turn_id);
+    let feature = deps.outbound.approvals_enabled_for(subject.turn_id).await;
     let row = foreground_row(subject, &view, expires_at, required, &code, &owner);
     let approval_row::RowTask { inserted, resolve, proceeded } =
         approval_row::spawn_row_task_for_turn(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone(), durable::fence_of(deps, subject.turn_id));

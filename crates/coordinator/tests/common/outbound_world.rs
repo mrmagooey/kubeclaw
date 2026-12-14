@@ -92,7 +92,7 @@ pub async fn world(n: usize, poll: Duration) -> World {
     }
 }
 
-async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) -> Replica {
+pub async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) -> Replica {
     let id = Uuid::new_v4();
     register_replica(
         pool,

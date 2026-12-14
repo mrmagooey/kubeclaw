@@ -1976,7 +1976,7 @@ async fn handle_inbound_body(
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
             let declared = sink.redaction_declared_for_turn(&turn_id, &instance_id);
             if let Some(native_id) = attempt.native_message_id() {
-                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id);
+                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id).await;
             }
             let reply = crate::secrets::chat::handle_attempt(
                 secret_chat.as_deref(),
