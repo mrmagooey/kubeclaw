@@ -225,6 +225,25 @@ async fn require_session_stores_nothing_when_no_session_is_alive() {
 }
 
 #[tokio::test]
+async fn a_redact_is_stored_for_a_conversation_without_a_row_and_every_other_kind_is_not() {
+    let (pool, _g) = world().await;
+    let mut f = frame("redact:n1", FrameKind::Redact, false, false);
+    f.conversation_ref = "brand-new";
+    id_of(put(&pool, &f).await);
+    for kind in [
+        FrameKind::Start,
+        FrameKind::End,
+        FrameKind::ApprovalRequest,
+        FrameKind::ApprovalResolved,
+    ] {
+        let mut g = frame("t1", kind, false, false);
+        g.conversation_ref = "brand-new";
+        assert_eq!(put(&pool, &g).await, Enqueued::NoConversation, "{kind:?}");
+    }
+    assert_eq!(count(&pool, "true").await, 1);
+}
+
+#[tokio::test]
 async fn require_approvals_follows_the_feature_of_the_current_session_only() {
     let (pool, _g) = world().await;
     let mut f = frame("t1", FrameKind::ApprovalRequest, false, true);

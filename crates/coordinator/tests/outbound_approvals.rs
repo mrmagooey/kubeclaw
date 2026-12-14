@@ -684,3 +684,36 @@ async fn an_enqueue_error_on_the_structured_path_withdraws_the_approval() {
     assert_eq!(kinds(&w.pool, aw::CHAN).await, Vec::<String>::new());
     drop(kept);
 }
+
+#[tokio::test]
+async fn a_secret_as_the_first_message_of_a_new_conversation_has_its_redact_delivered() {
+    let w = world(1, LONG).await;
+    let r = &w.replicas[0];
+    let mut s = r
+        .attach(
+            "c1",
+            Features {
+                redaction: true,
+                ..Features::default()
+            },
+        )
+        .await;
+    r.sink.bind_turn("t", "c1");
+    // The conversation row is created only when a turn is admitted, after the `/secret` branch has redacted.
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM conversation WHERE conversation_ref = 'first-message'"
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+            == 0
+    );
+    assert_eq!(
+        r.sink
+            .send_redact("t", "c1", "first-message", "native-1")
+            .await,
+        RouteOutcome::Delivered
+    );
+    assert_eq!(s.received(), vec!["redact"]);
+}

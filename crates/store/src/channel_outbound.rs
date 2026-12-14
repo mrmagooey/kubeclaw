@@ -378,7 +378,7 @@ pub async fn enqueue_frame(
                              CASE WHEN $7 THEN COALESCE((SELECT max(o.seq) FROM channel_outbound o \
                                   WHERE o.channel_instance_id = $1 AND o.turn_id = $2 AND o.kind = $5), 0) + 1 ELSE 0 END, \
                              $8 \
-                      FROM c, s WHERE s.ok \
+                      FROM s WHERE s.ok AND ($5 = 'redact' OR EXISTS (SELECT 1 FROM c)) \
                       ON CONFLICT (channel_instance_id, turn_id, kind, seq) DO NOTHING RETURNING id) \
          SELECT EXISTS (SELECT 1 FROM c), (SELECT ok FROM s), (SELECT id FROM ins)"
     ))
@@ -393,7 +393,8 @@ pub async fn enqueue_frame(
     .bind(f.require_approvals)
     .fetch_one(&mut *conn)
     .await?;
-    if !exists {
+    // A redact needs no conversation row (the `/secret` of a conversation's first message is redacted before the row exists).
+    if !exists && f.kind != FrameKind::Redact {
         return Ok(Enqueued::NoConversation);
     }
     if !session_ok {
