@@ -116,6 +116,11 @@ impl RegistryOutboundSink {
         let _ = self.pool.set(pool);
     }
 
+    /// The outbox path, in active mode.
+    pub fn active(&self) -> Option<&Arc<ActiveOutbound>> {
+        self.active.get()
+    }
+
     /// Switches the sink to the outbox delivery path (active mode, once at wiring); the first call wins.
     pub fn set_active(&self, active: Arc<ActiveOutbound>) {
         let _ = self.active.set(active);
@@ -387,6 +392,33 @@ impl OutboundSink for RegistryOutboundSink {
             self.registry.route_start_to(&instance_id, start, target);
         }
         Ok(())
+    }
+
+    async fn presence_enabled_for(&self, turn_id: &str) -> bool {
+        match (self.active.get(), self.instance_for(turn_id)) {
+            (Some(active), Some(instance)) => active
+                .current_features(&instance)
+                .await
+                .is_some_and(|f| f.presence),
+            _ => self.presence_enabled(turn_id),
+        }
+    }
+
+    async fn declared_features_for(&self, turn_id: &str) -> Option<Features> {
+        match self.active.get() {
+            Some(active) => active.current_features(&self.instance_for(turn_id)?).await,
+            None => self.declared_features(turn_id),
+        }
+    }
+
+    async fn accepts_attachments_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active
+                .current_features(instance_id)
+                .await
+                .is_some_and(|f| f.attachments),
+            None => self.accepts_attachments(turn_id, instance_id),
+        }
     }
 
     fn presence_enabled(&self, turn_id: &str) -> bool {

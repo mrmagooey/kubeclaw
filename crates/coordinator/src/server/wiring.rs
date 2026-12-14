@@ -170,6 +170,20 @@ async fn build_registry_parts(pool: PgPool, active: bool) -> anyhow::Result<Regi
     Ok(RegistryParts { registry, sink, policy })
 }
 
+/// Active mode: the sink takes the outbox path from the start, before recovery, a listener or a schedule can produce a frame (a frame sent
+/// before `set_active` would take the in-memory path).
+fn install_active_outbound(
+    pool: &PgPool,
+    registry: &Arc<ConnectionRegistry>,
+    sink: &RegistryOutboundSink,
+    config: &CoordinatorConfig,
+    replica: Option<&Replica>,
+) {
+    if let (true, Some(r)) = (config.mode == crate::config::CoordinatorMode::Active, replica) {
+        crate::channel::outbound_route::install_active(pool, registry, sink, r.id());
+    }
+}
+
 /// The channel and admin credential verifiers (sub-phase: verifiers).
 struct VerifierSet {
     oidc: Option<Arc<crate::OidcVerifier>>,
@@ -714,6 +728,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
     ensure_agent_run_api_channel(&config, &pool).await?;
 
     let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone(), config.mode == crate::config::CoordinatorMode::Active).await?;
+    install_active_outbound(&pool, &registry, &sink, &config, replica);
 
     // Created before the turn control: the database slot waiter subscribes to it (R7).
     let signal_bus = crate::signal_bus::SignalBus::new();

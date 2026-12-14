@@ -103,7 +103,8 @@ pub(super) async fn resolve(
         kubeclaw_store::channel_instance_output(&deps.pool, &ctx.channel_instance).await?;
     let declared = deps
         .outbound
-        .declared_features(&ctx.turn_id.0)
+        .declared_features_for(&ctx.turn_id.0)
+        .await
         .unwrap_or_default();
     let first = effective_output(
         &settings,

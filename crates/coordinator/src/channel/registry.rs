@@ -263,6 +263,14 @@ impl ConnectionRegistry {
             .map(|s| s.features)
     }
 
+    /// Fires the `on_redelivered` hook for `turn_id` (clears the schedule's `pending_delivery` that names it). The outbox drain calls it for
+    /// an End row it sent, as the in-memory buffer did for a redelivered End.
+    pub fn fire_redelivered(&self, turn_id: &str) {
+        if let Some(hook) = self.on_redelivered.lock().unwrap().as_ref() {
+            hook(turn_id);
+        }
+    }
+
     /// Reserves one slot in the routing target's channel without blocking (HA R9 outbox drain): the permit sends one frame to exactly
     /// that session, so a caller can claim a row between the reservation and the send. `None` when no session is attached, the target's
     /// channel is full or closed, or its token is cancelled.

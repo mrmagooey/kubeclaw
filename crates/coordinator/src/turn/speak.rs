@@ -39,7 +39,7 @@ impl SpeakBuiltin {
     }
 
     /// Steps 1-4: the refusals that precede any spend. Returns the text to speak.
-    fn check_request(
+    async fn check_request(
         &self,
         ctx: &TurnContext,
         rich: &rich::TurnRichState,
@@ -54,7 +54,8 @@ impl SpeakBuiltin {
         }
         if !self
             .outbound
-            .accepts_attachments(&ctx.turn_id.0, &ctx.channel_instance)
+            .accepts_attachments_for(&ctx.turn_id.0, &ctx.channel_instance)
+            .await
         {
             user_bail!("this channel cannot deliver audio");
         }
@@ -132,7 +133,7 @@ impl BuiltinTool for SpeakBuiltin {
         _meta: CallMeta,
         media: &mut MediaCtx<'_>,
     ) -> anyhow::Result<Value> {
-        let text = self.check_request(ctx, media.rich, &arguments)?;
+        let text = self.check_request(ctx, media.rich, &arguments).await?;
         self.synthesize(&text).await
     }
 }

@@ -721,3 +721,135 @@ async fn approval_and_redact_rows_are_dropped_for_a_session_without_the_feature_
         vec!["approval_request", "redact", "approval_resolved"]
     );
 }
+
+#[tokio::test]
+async fn a_start_and_an_end_sent_by_the_loops_drain_first_still_stream_and_answer_delivered() {
+    let w = quiet(1).await;
+    let r = &w.replicas[0];
+    let mut a = r.attach("c1", streaming()).await;
+    let sink = r.sink.clone();
+    // The loop's drain is in flight (it holds the instance's drain lock) when the sink enqueues; it sends the Start before the sink's own
+    // drain gets the lock, so the sink's own drain reports nothing.
+    let held = r.active.hold_drain_for_test("c1").await;
+    let turn = {
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            sink.bind_turn("t1", "c1");
+            sink.send_start("t1", REF).await.unwrap();
+        })
+    };
+    until("the Start row", || async {
+        rows(&w.pool, "c1").await.len() == 1
+    })
+    .await;
+    assert_eq!(
+        r.active.drain_while_held_for_test("c1", &held).await.sent,
+        1
+    );
+    drop(held);
+    turn.await.unwrap();
+    sink.send_chunk("t1", "hello").await.unwrap();
+    assert_eq!(a.received(), vec!["start:t1", "chunk:t1"]);
+    // The same for the End.
+    let held = r.active.hold_drain_for_test("c1").await;
+    let finish = {
+        let sink = sink.clone();
+        tokio::spawn(async move {
+            sink.send_end("t1", "done", None, OutboundRich::default())
+                .await
+                .unwrap()
+        })
+    };
+    until("the End row", || async {
+        rows(&w.pool, "c1").await.len() == 2
+    })
+    .await;
+    assert_eq!(
+        r.active.drain_while_held_for_test("c1", &held).await.sent,
+        1
+    );
+    drop(held);
+    assert_eq!(finish.await.unwrap(), RouteOutcome::Delivered);
+    assert_eq!(a.received(), vec!["end:t1"]);
+}
+
+#[tokio::test]
+async fn an_end_sent_on_another_replica_clears_the_schedules_pending_delivery() {
+    let w = quiet(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let user =
+        kubeclaw_test_support::fixtures::insert_user(&w.pool, "sched-user", None, "active").await;
+    let id = kubeclaw_test_support::fixtures::insert_schedule(
+        &w.pool,
+        user,
+        "c1",
+        REF,
+        "p",
+        kubeclaw_store::schedule::Trigger::Cron("0 0 9 * * *".into()),
+    )
+    .await;
+    sqlx::query("UPDATE schedule SET last_turn_id = 't1', pending_delivery = true WHERE id = $1")
+        .bind(id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut sb = b.attach("c1", streaming()).await;
+    begin(a, "t1", "c1").await;
+    assert_eq!(end(a, "t1").await, RouteOutcome::Buffered);
+    let pending = || async {
+        sqlx::query_scalar::<_, bool>("SELECT pending_delivery FROM schedule WHERE id = $1")
+            .bind(id.0)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    assert!(
+        pending().await,
+        "the End is stored, not delivered: the schedule still waits"
+    );
+    assert_eq!(b.active.drain("c1").await.sent, 2);
+    until("pending_delivery to clear", || async { !pending().await }).await;
+    assert_eq!(sb.received(), vec!["start:t1", "end:t1"]);
+}
+
+#[tokio::test]
+async fn an_owner_whose_adapter_is_on_another_replica_sees_that_adapters_features() {
+    use kubeclaw_proto::channel::Features;
+    let w = quiet(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let _s = b
+        .attach(
+            "c1",
+            Features {
+                attachments: true,
+                presence: true,
+                ..Features::default()
+            },
+        )
+        .await;
+    bind(a, "t1", "c1");
+    // No local session on A at all: the answers come from the table's current row.
+    assert!(a.sink.accepts_attachments_for("t1", "c1").await);
+    assert!(a.sink.presence_enabled_for("t1").await);
+    let declared = a
+        .sink
+        .declared_features_for("t1")
+        .await
+        .expect("B's features");
+    assert!(declared.attachments && declared.presence);
+    // A plain adapter that attaches later is the current one, and the answers follow it.
+    let _plain = b.attach("c1", Features::default()).await;
+    assert!(!a.sink.accepts_attachments_for("t1", "c1").await);
+    assert!(!a.sink.presence_enabled_for("t1").await);
+    // Its own local session is read directly.
+    let _own = a
+        .attach(
+            "c1",
+            Features {
+                attachments: true,
+                ..Features::default()
+            },
+        )
+        .await;
+    assert!(a.sink.accepts_attachments_for("t1", "c1").await);
+}

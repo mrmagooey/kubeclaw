@@ -13,6 +13,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::broadcast;
+
 use chrono::{DateTime, Utc};
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_proto::channel::{
@@ -88,10 +90,11 @@ pub struct DrainReport {
 /// Where a turn's best-effort frames go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
+    /// The turn's Start row is written (or about to be) and no drain of this replica has sent it yet: nothing streams. Whichever drain of
+    /// this replica sends the Start (the sink's own, the loop's, a poll's) turns it into `Own`.
+    Pending,
     /// This replica sent the turn's Start on this local session.
     Own(SessionId),
-    /// The Start was stored but not sent here (another replica holds the session, or none does): nothing streams.
-    Off,
 }
 
 /// What the sink does with a best-effort frame of a turn.
@@ -103,48 +106,66 @@ pub enum StreamTarget {
     Drop,
 }
 
-/// The per-turn streaming state of the owner's sink (plan decision 5): `Unknown` (no entry) until the Start row was drained, then
-/// [`StreamState`]. The End releases it.
+/// The per-turn streaming state of the owner's sink (plan decision 5), shared by every drain path of the replica: no entry until the sink
+/// registers the turn, [`StreamState::Pending`] from then until a drain of this replica sends the Start on a local session, then `Own`.
+/// A Start sent by another replica never turns it `Own`. The End releases it. `ends` watches the End rows the sink is waiting on, so the
+/// sink learns that SOME drain of this replica sent its End (the caller's own drain may have found the row already gone).
 #[derive(Default)]
-pub struct StreamStates(Mutex<HashMap<String, StreamState>>);
+pub struct StreamStates {
+    turns: Mutex<HashMap<String, StreamState>>,
+    ends: Mutex<HashMap<String, bool>>,
+}
 
 impl StreamStates {
-    fn set(&self, turn_id: &str, state: StreamState) {
-        self.0.lock().unwrap().insert(turn_id.to_string(), state);
-    }
-
-    /// Records the outcome of a drain that followed the turn's Start enqueue: `Own` when that drain sent the Start here, else `Off`.
-    pub fn record(&self, turn_id: &str, report: &DrainReport) {
-        let state = report
-            .started
-            .iter()
-            .find(|(t, _)| t == turn_id)
-            .map_or(StreamState::Off, |(_, s)| StreamState::Own(*s));
-        self.set(turn_id, state);
-    }
-
-    /// Marks the turn `Off` unless it already has a state (a repeated Start never turns streaming off).
-    pub fn off_unless_known(&self, turn_id: &str) {
-        self.0
+    /// Registers the turn before its Start is enqueued; an existing state (a repeated Start) is kept.
+    pub fn begin(&self, turn_id: &str) {
+        self.turns
             .lock()
             .unwrap()
             .entry(turn_id.to_string())
-            .or_insert(StreamState::Off);
+            .or_insert(StreamState::Pending);
     }
 
+    /// A drain of this replica sent the Start of `turn_id` on `session`: a registered turn streams from now on.
+    fn started(&self, turn_id: &str, session: SessionId) {
+        if let Some(state) = self.turns.lock().unwrap().get_mut(turn_id) {
+            *state = StreamState::Own(session);
+        }
+    }
+
+    /// A conversation-less Start was delivered live on `session`.
     pub fn own(&self, turn_id: &str, session: SessionId) {
-        self.set(turn_id, StreamState::Own(session));
+        self.turns
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), StreamState::Own(session));
     }
 
     pub fn target(&self, turn_id: &str) -> StreamTarget {
-        match self.0.lock().unwrap().get(turn_id) {
+        match self.turns.lock().unwrap().get(turn_id) {
             Some(StreamState::Own(s)) => StreamTarget::Route(Some(*s)),
             _ => StreamTarget::Drop,
         }
     }
 
     pub fn release(&self, turn_id: &str) {
-        self.0.lock().unwrap().remove(turn_id);
+        self.turns.lock().unwrap().remove(turn_id);
+    }
+
+    /// The sink starts waiting for the End of `turn_id` to be sent by this replica.
+    fn watch_end(&self, turn_id: &str) {
+        self.ends.lock().unwrap().insert(turn_id.to_string(), false);
+    }
+
+    fn end_sent(&self, turn_id: &str) {
+        if let Some(sent) = self.ends.lock().unwrap().get_mut(turn_id) {
+            *sent = true;
+        }
+    }
+
+    /// Stops watching; whether some drain of this replica sent the End meanwhile.
+    fn unwatch_end(&self, turn_id: &str) -> bool {
+        self.ends.lock().unwrap().remove(turn_id).unwrap_or(false)
     }
 }
 
@@ -156,6 +177,30 @@ pub fn must_deliver_outcome(stored: &anyhow::Result<Enqueued>) -> RouteOutcome {
         Ok(Enqueued::Existing) => RouteOutcome::Deduped,
         Ok(Enqueued::NoConversation) | Ok(Enqueued::NoSession) | Err(_) => RouteOutcome::Dropped,
     }
+}
+
+/// Makes the sink an active-mode sink: the replica's session presence (the registry's, or a new one), the outbox path and the sink switch.
+/// Idempotent. Called from wiring before any turn, recovery or listener can produce a frame.
+pub fn install_active(
+    pool: &PgPool,
+    registry: &Arc<ConnectionRegistry>,
+    sink: &RegistryOutboundSink,
+    me: Uuid,
+) -> Arc<ActiveOutbound> {
+    if let Some(active) = sink.active() {
+        return active.clone();
+    }
+    let presence = match registry.presence() {
+        Some(p) => p.clone(),
+        None => {
+            let p = SessionPresence::new(pool.clone(), me);
+            registry.set_presence(p.clone());
+            p
+        }
+    };
+    let active = ActiveOutbound::new(pool.clone(), me, registry.clone(), presence);
+    sink.set_active(active.clone());
+    active
 }
 
 enum Step {
@@ -285,6 +330,41 @@ impl ActiveOutbound {
         .await
     }
 
+    /// An End row was sent here: the sink waiting on it learns that, and the schedule that produced the turn clears its `pending_delivery`
+    /// (the registry's `on_redelivered` hook, which the in-memory buffer fired on a redelivered End; keyed by turn id, so it works for an
+    /// End sent on a replica other than the one that ran the turn).
+    fn end_was_sent(&self, turn_id: &str) {
+        self.streams.end_sent(turn_id);
+        self.registry.fire_redelivered(turn_id);
+    }
+
+    /// The declared features of the instance's current session wherever it is: this replica's own session (authoritative) when the table's
+    /// current row is local, else the row's stored features (plan decision 12). `None` with no current session or on an error.
+    pub async fn current_features(&self, instance: &str) -> Option<Features> {
+        let row = match kubeclaw_store::channel_session::current(&self.pool, instance).await {
+            Ok(row) => row?,
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, "reading the current channel session failed");
+                return None;
+            }
+        };
+        if row.instance == self.me {
+            let local = self
+                .presence
+                .locals()
+                .into_iter()
+                .find(|s| s.row == row.session_id);
+            if let Some(f) = local.and_then(|s| self.registry.session_features(instance, s.local)) {
+                return Some(f);
+            }
+        }
+        super::presence::features_of(&row.features)
+    }
+
+    pub fn presence(&self) -> &Arc<SessionPresence> {
+        &self.presence
+    }
+
     fn drain_lock(&self, instance: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.drains
             .lock()
@@ -315,8 +395,22 @@ impl ActiveOutbound {
     /// first row it cannot send (a full or gone channel), never skipping ahead: a newer Start is not sent while an older row waits. An error
     /// is logged and ends the drain (the next signal or poll retries).
     pub async fn drain(&self, instance: &str) -> DrainReport {
+        // Cheap: no local session of the instance, nothing to send (and no query).
+        if !self
+            .presence
+            .locals()
+            .iter()
+            .any(|s| s.instance_id == instance)
+        {
+            return DrainReport::default();
+        }
         let lock = self.drain_lock(instance);
         let _one_at_a_time = lock.lock().await;
+        self.drain_locked(instance).await
+    }
+
+    /// The body of [`Self::drain`]; the caller holds the instance's drain lock.
+    async fn drain_locked(&self, instance: &str) -> DrainReport {
         let mut report = DrainReport::default();
         let Some(local) = self.presence.current_local(&self.registry, instance).await else {
             return report;
@@ -325,6 +419,22 @@ impl ActiveOutbound {
             tracing::warn!(error = ?e, instance_id = instance, "draining the channel outbox failed");
         }
         report
+    }
+
+    /// Holds the instance's drain lock, as a drain in flight does (a forced race in a test).
+    #[doc(hidden)]
+    pub async fn hold_drain_for_test(&self, instance: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.drain_lock(instance).lock_owned().await
+    }
+
+    /// A drain that runs while the test holds the lock (the loop's drain winning the race against the sink's own).
+    #[doc(hidden)]
+    pub async fn drain_while_held_for_test(
+        &self,
+        instance: &str,
+        _held: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> DrainReport {
+        self.drain_locked(instance).await
     }
 
     /// [`Self::drain`] of every instance whose current session is here; returns the number of rows sent.
@@ -396,8 +506,13 @@ impl ActiveOutbound {
         }
         report.sent += 1;
         report.sent_ids.push(row.id);
-        if row.kind == FrameKind::Start {
-            report.started.push((row.turn_id, slot.session));
+        match row.kind {
+            FrameKind::Start => {
+                self.streams.started(&row.turn_id, slot.session);
+                report.started.push((row.turn_id, slot.session));
+            }
+            FrameKind::End => self.end_was_sent(&row.turn_id),
+            _ => {}
         }
         Ok(Step::Next)
     }
@@ -455,6 +570,7 @@ impl ActiveOutbound {
             payload: Some(CoordinatorPayload::OutboundEnd(end)),
         }));
         channel_outbound::mark_sent(&self.pool, row.id).await?;
+        self.registry.fire_redelivered(&row.turn_id);
         Ok(Some(true))
     }
 }
@@ -473,7 +589,7 @@ impl ActiveOutbound {
     ) {
         let this = self.clone();
         let mut sub = bus.subscribe::<OutboxTopic>();
-        let mut changed = watch.subscribe_current();
+        let mut changed = Some(watch.subscribe_current());
         crate::supervise::spawn_loop("channel_outbox_drain", move |handle| async move {
             // Held for the life of the loop: its change feed never closes under the receiver.
             let _watch = watch;
@@ -486,11 +602,17 @@ impl ActiveOutbound {
                         handle.finish();
                         return;
                     }
-                    moved = changed.recv() => match moved {
+                    moved = next_change(&mut changed) => match moved {
                         Ok(instance) => {
                             this.drain(&instance).await;
                         }
-                        Err(_) => {
+                        // The feed has no replay: a lagged receiver scans everything.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            this.drain_here().await;
+                        }
+                        // The feed is gone for good: stop listening on it (the signal and the poll still drain), never spin on it.
+                        Err(broadcast::error::RecvError::Closed) => {
+                            changed = None;
                             this.drain_here().await;
                         }
                     },
@@ -509,6 +631,16 @@ impl ActiveOutbound {
     }
 }
 
+/// The next change of the local current session, or never once the feed is closed.
+async fn next_change(
+    rx: &mut Option<broadcast::Receiver<String>>,
+) -> Result<String, broadcast::error::RecvError> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl RegistryOutboundSink {
     /// The Start of a turn in active mode: stored, then drained at once; the turn streams on the session that took it, if this replica sent
     /// it. A conversation-less Start stays live (plan decision 17). No error reaches the turn: a Start that is not delivered only turns
@@ -523,6 +655,8 @@ impl RegistryOutboundSink {
             return;
         };
         let frame = start.encode_to_vec();
+        // Registered BEFORE the row exists, so whichever drain of this replica sends it (this call's, the loop's) finds the turn.
+        active.streams.begin(turn_id);
         match active
             .enqueue(
                 &instance,
@@ -534,9 +668,9 @@ impl RegistryOutboundSink {
             )
             .await
         {
-            Ok(Enqueued::Stored { .. }) => active
-                .streams
-                .record(turn_id, &active.drain(&instance).await),
+            Ok(Enqueued::Stored { .. }) => {
+                active.drain(&instance).await;
+            }
             Ok(Enqueued::NoConversation) => {
                 if self
                     .registry
@@ -548,16 +682,11 @@ impl RegistryOutboundSink {
                     {
                         active.streams.own(turn_id, session);
                     }
-                } else {
-                    active.streams.off_unless_known(turn_id);
                 }
             }
-            Ok(Enqueued::Existing) | Ok(Enqueued::NoSession) => {
-                active.streams.off_unless_known(turn_id)
-            }
+            Ok(Enqueued::Existing) | Ok(Enqueued::NoSession) => {}
             Err(e) => {
                 tracing::warn!(error = ?e, instance_id = %instance, turn_id, "storing a channel start failed; the turn does not stream");
-                active.streams.off_unless_known(turn_id);
             }
         }
     }
@@ -587,6 +716,7 @@ impl RegistryOutboundSink {
             frame: &frame,
             require_session: false,
         };
+        active.streams.watch_end(turn_id);
         let stored = match staged {
             Some((fence, reason)) => self.enqueue_staged_end(active, &out, fence, reason).await,
             None => active
@@ -594,9 +724,14 @@ impl RegistryOutboundSink {
                 .await
                 .map_err(StoreEndError::Other),
         };
+        if matches!(stored, Ok(Enqueued::Stored { .. })) {
+            active.drain(instance).await;
+        }
+        // Whichever drain of this replica sent the End (this one, or the loop's that got there first) counts.
+        let sent_here = active.streams.unwatch_end(turn_id);
         match stored {
-            Ok(Enqueued::Stored { id }) => {
-                if active.drain(instance).await.sent_ids.contains(&id) {
+            Ok(Enqueued::Stored { .. }) => {
+                if sent_here {
                     RouteOutcome::Delivered
                 } else {
                     RouteOutcome::Buffered
@@ -618,6 +753,8 @@ impl RegistryOutboundSink {
             }
             Err(StoreEndError::Other(e)) => {
                 tracing::warn!(error = ?e, instance_id = instance, turn_id, "storing a channel end failed; using the in-memory path");
+                // No row is known to exist, but one may (the error can follow the commit): the drain then sends it too, so the adapter can
+                // see this End twice, live now and from the row. That is the at-least-once of a failed store.
                 self.route_end_in_memory(instance, end, parts.target)
             }
         }
@@ -679,20 +816,23 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_state_is_unknown_until_a_report_and_off_when_the_start_was_not_sent_here() {
+    fn the_stream_state_is_pending_until_a_drain_of_this_replica_sends_the_start() {
         let streams = StreamStates::default();
         assert_eq!(streams.target("t"), StreamTarget::Drop);
-        streams.record("t", &DrainReport::default());
+        // A Start of a turn nobody registered (another replica's turn) never creates a state.
+        streams.started("t", SessionId(1));
         assert_eq!(streams.target("t"), StreamTarget::Drop);
-        let report = DrainReport {
-            started: vec![("t".into(), SessionId(4))],
-            ..Default::default()
-        };
-        streams.record("t", &report);
+        streams.begin("t");
+        assert_eq!(streams.target("t"), StreamTarget::Drop);
+        streams.started("t", SessionId(4));
         assert_eq!(streams.target("t"), StreamTarget::Route(Some(SessionId(4))));
-        streams.off_unless_known("t");
+        streams.begin("t");
         assert_eq!(streams.target("t"), StreamTarget::Route(Some(SessionId(4))));
         streams.release("t");
         assert_eq!(streams.target("t"), StreamTarget::Drop);
+        streams.watch_end("t");
+        streams.end_sent("t");
+        assert!(streams.unwatch_end("t"));
+        assert!(!streams.unwatch_end("t"));
     }
 }

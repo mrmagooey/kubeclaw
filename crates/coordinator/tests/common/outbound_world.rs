@@ -125,6 +125,16 @@ async fn replica(pool: &PgPool, url: &str, poll: Duration, shutdown: &Shutdown) 
         shutdown.clone(),
     );
     watch.spawn();
+    // The wiring's redelivery hook: a sent End clears the schedule's `pending_delivery` that names its turn.
+    let hook_pool = pool.clone();
+    registry.set_on_redelivered(Arc::new(move |turn_id: &str| {
+        let (pool, turn_id) = (hook_pool.clone(), turn_id.to_string());
+        tokio::spawn(async move {
+            let _ =
+                kubeclaw_store::schedule::clear_pending_delivery_by_last_turn_id(&pool, &turn_id)
+                    .await;
+        });
+    }));
     let active = ActiveOutbound::new(pool.clone(), id, registry.clone(), presence.clone());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     sink.set_pool(pool.clone());

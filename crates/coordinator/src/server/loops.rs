@@ -31,8 +31,9 @@ fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
         return;
     }
     let me = wiring.deps.background.instance_id();
-    let presence = crate::channel::presence::SessionPresence::new(wiring.pool.clone(), me);
-    wiring.registry.set_presence(presence.clone());
+    // Installed by `build_components` when there is a replica; installed here otherwise (idempotent).
+    let active = crate::channel::outbound_route::install_active(&wiring.pool, &wiring.registry, &wiring.sink, me);
+    let presence = active.presence().clone();
     let watch = crate::channel::session_watch::SessionWatch::new(
         wiring.pool.clone(),
         wiring.registry.clone(),
@@ -42,20 +43,17 @@ fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
         shutdown.clone(),
     );
     watch.spawn();
-    spawn_outbound(wiring, me, presence, watch, shutdown);
+    spawn_outbound(wiring, active, watch, shutdown);
 }
 
 /// Active mode only (HA R9): the outbox becomes the delivery path of every must-deliver frame. The sink enqueues, the drain loop sends the rows
 /// of the instances whose current session is on this replica, and the resend worker resends the unacked Ends of those instances.
 fn spawn_outbound(
     wiring: &Wiring,
-    me: uuid::Uuid,
-    presence: Arc<crate::channel::presence::SessionPresence>,
+    active: Arc<crate::channel::outbound_route::ActiveOutbound>,
     watch: Arc<crate::channel::session_watch::SessionWatch>,
     shutdown: &Shutdown,
 ) {
-    let active = crate::channel::outbound_route::ActiveOutbound::new(wiring.pool.clone(), me, wiring.registry.clone(), presence);
-    wiring.sink.set_active(active.clone());
     active.spawn_drain(watch, &wiring.signal_bus, wiring.config.signal_poll, shutdown.clone());
     crate::channel::outbox::spawn_active_worker(
         wiring.pool.clone(),

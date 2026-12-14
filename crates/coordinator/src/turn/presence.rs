@@ -24,7 +24,7 @@ impl PresenceGuard {
         turn_id: &str,
         conversation_ref: &str,
     ) -> Option<PresenceGuard> {
-        if !sink.presence_enabled(turn_id) {
+        if !sink.presence_enabled_for(turn_id).await {
             return None;
         }
         let _ = sink.send_start(turn_id, conversation_ref).await;

@@ -232,6 +232,19 @@ pub trait OutboundSink: Send + Sync {
         let _ = (turn_id, instance_id);
         true
     }
+    /// [`Self::accepts_attachments`] where the adapter's session may be on another replica (active mode reads the instance's current
+    /// session row). Default: the synchronous answer.
+    async fn accepts_attachments_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        self.accepts_attachments(turn_id, instance_id)
+    }
+    /// [`Self::declared_features`], with the same active-mode reading.
+    async fn declared_features_for(&self, turn_id: &str) -> Option<kubeclaw_proto::channel::Features> {
+        self.declared_features(turn_id)
+    }
+    /// [`Self::presence_enabled`], with the same active-mode reading.
+    async fn presence_enabled_for(&self, turn_id: &str) -> bool {
+        self.presence_enabled(turn_id)
+    }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
         let _ = turn_id;

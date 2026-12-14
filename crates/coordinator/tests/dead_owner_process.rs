@@ -357,6 +357,13 @@ async fn a_frozen_owner_is_recovered_when_its_heartbeat_ages_before_the_lease_la
     })
     .await;
     assert_eq!(*adapter_a.ends.lock().unwrap(), vec![turn.to_string()]);
+    // A negative check, so it needs a window: nothing more arrives (the drain would have sent a duplicate within a poll or two).
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(
+        *adapter_a.ends.lock().unwrap(),
+        vec![turn.to_string()],
+        "still exactly one End"
+    );
     let (_, s, r, o, x, n) = the_turn(&pool).await.unwrap();
     assert_eq!(
         (s.as_str(), r.as_deref(), o, x, n),
