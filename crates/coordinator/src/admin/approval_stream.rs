@@ -12,8 +12,10 @@ use kubeclaw_store::approval_request;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::sse::{Recv, ReplayErr, Sequenced, Source};
-use crate::signal_bus::{ApprovalTopic, SignalBus, Subscription};
+use axum::http::HeaderMap;
+
+use super::sse::{self, LastNumeric, Recv, ReplayErr, Sequenced, Source, Start};
+use crate::signal_bus::{ApprovalTopic, SignalBus, Subscription, Wake};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView, Resolution};
 
 /// Events read per query.
@@ -134,15 +136,21 @@ impl Source for TableSource {
     }
 }
 
-/// The newest id and the held range. The head is read FIRST (it takes the event lock), so a caller that reads its row snapshot after this
-/// sees every event up to the head, and every later event has a higher id.
+/// How long the pruner keeps resolved approvals and their events: the replay depth of the streams.
+fn retention() -> Duration {
+    Duration::from_secs(crate::turn::approval_row::APPROVAL_RETENTION_DAYS * 86400)
+}
+
+/// The newest id and the held range (events within retention). The head is read FIRST (it takes the event lock), so a caller that reads
+/// its row snapshot after this sees every event up to the head, and every later event has a higher id.
 pub async fn head_and_bounds(pool: &PgPool) -> anyhow::Result<(i64, Option<(i64, i64)>)> {
     let head = approval_event::head(pool).await?;
-    Ok((head, approval_event::bounds(pool).await?))
+    Ok((head, approval_event::bounds(pool, retention()).await?))
 }
 
 /// Whether the events after `after` can be replayed: the id must not be ahead of the head, and the first event needed (`after + 1`) must
-/// not have been pruned. A gap in the held ids reads as too old, which only costs the client a snapshot.
+/// not be older than the oldest event held within retention. Interior gaps in the held ids are tolerated (ids are never reused, and a
+/// pruned id is one nobody can still need once the id is below the low bound), so only `after + 1 < oldest` is too old.
 pub fn check_replay(after: i64, head: i64, bounds: Option<(i64, i64)>) -> Result<(), ReplayErr> {
     if after > head {
         return Err(ReplayErr::Future);
@@ -153,6 +161,47 @@ pub fn check_replay(after: i64, head: i64, bounds: Option<(i64, i64)>) -> Result
     match bounds {
         Some((lo, _)) if after + 1 >= lo => Ok(()),
         _ => Err(ReplayErr::TooOld),
+    }
+}
+
+/// How an approval stream starts from `Last-Event-ID`. Reads the head and the bounds (head first) only when the header carries a table id;
+/// a fresh stream reads its own head before its snapshot.
+pub async fn start(pool: &PgPool, headers: &HeaderMap) -> anyhow::Result<Start<()>> {
+    let held = match sse::last_numeric_id(headers) {
+        LastNumeric::At(_) => Some(head_and_bounds(pool).await?),
+        _ => None,
+    };
+    Ok(sse::decide_numeric(headers, |after| {
+        let (head, bounds) = held.unwrap_or((0, None));
+        check_replay(after, head, bounds)
+    }))
+}
+
+/// A run stream's wake source: any approval signal, or a resync, yields `()`; the poll of the stream itself is the driver's own timer.
+pub struct ApprovalWake {
+    sub: Subscription<ApprovalTopic>,
+    poll: Duration,
+}
+
+impl ApprovalWake {
+    pub fn open(bus: &SignalBus, poll: Duration) -> Self {
+        ApprovalWake {
+            sub: bus.subscribe::<ApprovalTopic>(),
+            poll,
+        }
+    }
+}
+
+#[async_trait]
+impl Source for ApprovalWake {
+    type Item = ();
+
+    async fn recv(&mut self) -> Recv<()> {
+        loop {
+            if !matches!(self.sub.wait(self.poll).await, Wake::Poll) {
+                return Recv::Item(());
+            }
+        }
     }
 }
 
@@ -174,6 +223,20 @@ mod tests {
         assert_eq!(check_replay(1, 9, Some((3, 9))), Err(ReplayErr::TooOld));
         assert_eq!(check_replay(0, 9, Some((1, 9))), Ok(()));
         assert_eq!(check_replay(10, 9, Some((3, 9))), Err(ReplayErr::Future));
+        assert_eq!(check_replay(2, 9, Some((4, 9))), Err(ReplayErr::TooOld));
+        assert_eq!(
+            check_replay(3, 9, Some((4, 9))),
+            Ok(()),
+            "after + 1 is the oldest held"
+        );
+    }
+
+    #[test]
+    fn interior_gaps_in_the_held_ids_are_tolerated() {
+        // Ids 4..9 are held but 6 and 7 are not (never used or pruned with a resolved row): a resume at 5 or 6 still replays.
+        assert_eq!(check_replay(5, 9, Some((4, 9))), Ok(()));
+        assert_eq!(check_replay(6, 9, Some((4, 9))), Ok(()));
+        assert_eq!(check_replay(4, 9, Some((4, 9))), Ok(()));
     }
 
     #[test]

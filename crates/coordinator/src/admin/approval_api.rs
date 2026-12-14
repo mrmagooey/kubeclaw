@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kubeclaw_store::approval_event;
 use kubeclaw_store::approval_request::{self, ApprovalRow, Check, DecideOutcome, Decider, LiveOutcome, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
@@ -20,6 +21,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::error::AdminError;
+use super::approval_stream::{self, Principals, TableSource};
 use super::sse::{self, Feed, Out, Sequenced, Start, Timing};
 use super::strict::{AdminPath, NoParams, StrictJson, StrictPage, StrictQuery, strict_page};
 use super::pagination::{parse_ts_id, ts_id_key, Page};
@@ -355,17 +357,17 @@ pub(crate) async fn decide_and_answer(
     }
 }
 
-/// What a stream's snapshot already showed: the pending approvals in it and the journal position it reflects. Shared by the owner and the
+/// What a stream's snapshot already showed: the pending approvals in it and the event id it reflects. Shared by the owner and the
 /// delegated approval feeds.
 #[derive(Default)]
 pub(crate) struct Reflected {
     pub(crate) in_snapshot: HashSet<Uuid>,
-    /// Events at or below this seq were replayed or are reflected in the snapshot.
+    /// Events at or below this id were replayed or are reflected in the snapshot.
     pub(crate) high_water: u64,
 }
 
 impl Reflected {
-    /// A `created` event of an approval the snapshot lists (it was created between the subscription and the read).
+    /// A `created` event of an approval the snapshot lists (it was created between the head read and the row read).
     pub(crate) fn snapshot_shows(&self, ev: &Sequenced<ApprovalEvent>) -> bool {
         matches!(&ev.item, ApprovalEvent::Created(v) if self.in_snapshot.contains(&v.id))
     }
@@ -376,27 +378,26 @@ impl Reflected {
     }
 }
 
-/// The state of one owner stream: who reads, what the snapshot showed, and the journal position it reflects.
+/// The state of one owner stream: who reads, and what the snapshot showed.
 struct OwnerFeed {
     state: Arc<AdminState>,
     headers: HeaderMap,
     principal: PrincipalId,
-    epoch: String,
     shown: Reflected,
 }
 
 type Item = Arc<Sequenced<ApprovalEvent>>;
 
 impl OwnerFeed {
-    /// The `snapshot` frame: the registry's entries plus the stored parked rows, read now. The id is the journal head read BEFORE the read,
-    /// so every event at or below it is reflected in the snapshot.
+    /// The `snapshot` frame: the stored pending rows, read now. The id is the event head read BEFORE the rows, so every event at or below it
+    /// is reflected in the snapshot and every later event has a higher id.
     async fn snapshot(&mut self) -> Result<Event, AdminError> {
-        let head = self.state.turns.approvals().journal().head();
+        let head = approval_event::head(&self.state.pool).await.map_err(internal)?;
         let views = all_pending_views(&self.state, Some(&[self.principal.0])).await?;
         self.shown.in_snapshot = views.iter().map(|v| v.id).collect();
-        self.shown.high_water = head;
+        self.shown.high_water = head as u64;
         let items: Vec<Value> = views.iter().map(to_json).collect();
-        Ok(sse::snapshot(&sse::event_id(&self.epoch, head), &json!({ "items": items })))
+        Ok(sse::snapshot(&sse::numeric_event_id(head), &json!({ "items": items })))
     }
 
     fn frame(&self, ev: &Sequenced<ApprovalEvent>) -> Option<Event> {
@@ -404,7 +405,7 @@ impl OwnerFeed {
             ApprovalEvent::Created(v) => ("approval.created", v),
             ApprovalEvent::Resolved(v) => ("approval.resolved", v),
         };
-        (v.principal == self.principal).then(|| sse::data(&sse::event_id(&self.epoch, ev.seq), name, &to_json(v)))
+        (v.principal == self.principal).then(|| sse::data(&sse::numeric_event_id(ev.seq as i64), name, &to_json(v)))
     }
 }
 
@@ -417,6 +418,7 @@ impl Feed<Item> for OwnerFeed {
         Out::frames(self.frame(&ev).into_iter().collect())
     }
 
+    /// The table source is read by id and never lags; a snapshot would still be a correct answer.
     async fn on_lag(&mut self) -> Out {
         sse::lagged(self.snapshot().await.into_iter().collect())
     }
@@ -430,8 +432,8 @@ impl Feed<Item> for OwnerFeed {
 }
 
 /// `GET /v1/approval-events`: a snapshot of the caller's pending approvals (or, with a usable `Last-Event-ID`, the approval events missed),
-/// then `approval.created` and `approval.resolved`, none carrying arguments. The ids are the process's approval journal: `<epoch>-<seq>`,
-/// replay bounded by the journal's ring (`sse::JOURNAL_CAP` events).
+/// then `approval.created` and `approval.resolved`, none carrying arguments. The ids are the decimal ids of the `approval_event` table, the
+/// same on every replica; replay is bounded by the retention of the table, not by a process.
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -440,20 +442,24 @@ async fn events_route(
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
     let permit = state.approval_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("approval"))?;
-    // Subscribe before reading anything, so nothing emitted in between is missed.
-    let (rx, head) = state.turns.approvals().journal().subscribe();
-    let epoch = state.turns.approvals().journal().epoch().to_string();
-    let mut feed = OwnerFeed { state: state.clone(), headers: headers.clone(), principal, epoch: epoch.clone(), shown: Reflected { in_snapshot: HashSet::new(), high_water: head } };
-    let start = sse::decide(&headers, &epoch, |after| state.turns.approvals().journal().replay_after(after));
-    let first = match start {
-        Start::Replay(events, after) => {
-            feed.shown.high_water = events.last().map_or(after, |e| e.seq);
-            events.iter().filter_map(|e| feed.frame(e)).collect()
+    let mut feed = OwnerFeed { state: state.clone(), headers: headers.clone(), principal, shown: Reflected::default() };
+    // `start` reads the head BEFORE the snapshot below reads its rows.
+    let (first, after) = match approval_stream::start(&state.pool, &headers).await.map_err(internal)? {
+        Start::Replay((), after) => {
+            feed.shown.high_water = after;
+            (Vec::new(), after as i64)
         }
-        Start::Reset(reason) => vec![sse::reset(reason), feed.snapshot().await?],
-        Start::Fresh => vec![feed.snapshot().await?],
+        Start::Reset(reason) => {
+            let snapshot = feed.snapshot().await?;
+            (vec![sse::reset(reason), snapshot], feed.shown.high_water as i64)
+        }
+        Start::Fresh => {
+            let snapshot = feed.snapshot().await?;
+            (vec![snapshot], feed.shown.high_water as i64)
+        }
     };
-    Ok(Sse::new(sse::drive(rx, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
+    let source = TableSource::open(state.pool.clone(), &state.signal_bus, state.signal_poll, after, Principals::One(principal.0));
+    Ok(Sse::new(sse::drive(source, feed, first, permit, Timing::keepalive(state.approval_keepalive))).into_response())
 }
 
 /// The declarations of these routes (the approvals of the caller's own user).

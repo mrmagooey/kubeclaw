@@ -817,6 +817,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
                 thinking_budget_tokens: thinking_budget,
             },
         )
+        .with_signal_bus(signal_bus.clone(), config.signal_poll)
         .with_agent_run_api_enabled(config.agent_run_api)
         .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)

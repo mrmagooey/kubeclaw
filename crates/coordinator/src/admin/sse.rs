@@ -14,7 +14,7 @@
 //!
 //! [`drive`] is the one loop; a stream supplies a [`Feed`] (what its frames are) and a [`Source`] (what wakes it).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -183,13 +183,11 @@ pub fn decide<R>(
 }
 
 /// The `id:` of an approval stream's data frame: the decimal id of the `approval_event` row (HA-D13).
-#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
 pub fn numeric_event_id(id: i64) -> String {
     id.to_string()
 }
 
 /// The request's `Last-Event-ID` on a stream whose ids are table ids.
-#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
 #[derive(Debug, PartialEq, Eq)]
 pub enum LastNumeric {
     Absent,
@@ -201,7 +199,6 @@ pub enum LastNumeric {
 }
 
 /// Parses `^[0-9]{1,18}$` (so the value always fits an `i64`).
-#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
 pub fn last_numeric_id(headers: &HeaderMap) -> LastNumeric {
     let Some(raw) = headers.get("last-event-id") else {
         return LastNumeric::Absent;
@@ -220,7 +217,6 @@ pub fn last_numeric_id(headers: &HeaderMap) -> LastNumeric {
 
 /// Like [`decide`] for table ids: an old-format id is `restart`, junk is `unknown_id`, and `bounds` (the store's check of an id against
 /// what it holds) maps to `expired` or `unknown_id`.
-#[allow(dead_code)] // Used by the approval stream routes (HA R8 Task 6).
 pub fn decide_numeric<R>(
     headers: &HeaderMap,
     bounds: impl FnOnce(i64) -> Result<R, ReplayErr>,
@@ -238,105 +234,13 @@ pub fn decide_numeric<R>(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// The journal
+// Sequenced items
 
-/// One journaled item with its seq.
+/// One event with its id (for the approval streams, the `approval_event` table id).
 #[derive(Debug)]
 pub struct Sequenced<T> {
     pub seq: u64,
     pub item: T,
-}
-
-struct JournalInner<T> {
-    seq: u64,
-    held: VecDeque<Arc<Sequenced<T>>>,
-}
-
-/// A bounded ring of the last events of a stream source, numbered from 1 within one process (`epoch`), and the broadcast of them.
-/// Publishing, and subscribing together with reading the head, take one lock, so a subscriber's first event is exactly `head + 1`.
-pub struct Journal<T> {
-    epoch: String,
-    cap: usize,
-    inner: Mutex<JournalInner<T>>,
-    tx: broadcast::Sender<Arc<Sequenced<T>>>,
-}
-
-/// Events a journal holds for replay.
-pub const JOURNAL_CAP: usize = 1024;
-/// Events the broadcast holds for a slow consumer before it lags.
-pub const BROADCAST_CAP: usize = 256;
-
-impl<T> Default for Journal<T> {
-    fn default() -> Self {
-        Self::with_caps(JOURNAL_CAP, BROADCAST_CAP)
-    }
-}
-
-impl<T> Journal<T> {
-    pub fn with_caps(held: usize, broadcast: usize) -> Self {
-        Journal {
-            epoch: format!("{:016x}", rand::random::<u64>()),
-            cap: held.max(1),
-            inner: Mutex::new(JournalInner {
-                seq: 0,
-                held: VecDeque::new(),
-            }),
-            tx: broadcast::channel(broadcast.max(1)).0,
-        }
-    }
-
-    pub fn epoch(&self) -> &str {
-        &self.epoch
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, JournalInner<T>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Numbers `item`, keeps it for replay and broadcasts it (no subscriber is not an error). Returns its seq.
-    pub fn publish(&self, item: T) -> u64 {
-        let mut inner = self.lock();
-        inner.seq += 1;
-        let entry = Arc::new(Sequenced {
-            seq: inner.seq,
-            item,
-        });
-        if inner.held.len() >= self.cap {
-            inner.held.pop_front();
-        }
-        inner.held.push_back(entry.clone());
-        let _ = self.tx.send(entry);
-        inner.seq
-    }
-
-    /// The seq of the newest event (0: none yet).
-    pub fn head(&self) -> u64 {
-        self.lock().seq
-    }
-
-    /// A receiver and the head it starts after: every event with a seq above the head arrives on it.
-    pub fn subscribe(&self) -> (broadcast::Receiver<Arc<Sequenced<T>>>, u64) {
-        let inner = self.lock();
-        (self.tx.subscribe(), inner.seq)
-    }
-
-    /// The held events with a seq above `after`, oldest first.
-    pub fn replay_after(&self, after: u64) -> Result<Vec<Arc<Sequenced<T>>>, ReplayErr> {
-        let inner = self.lock();
-        if after > inner.seq {
-            return Err(ReplayErr::Future);
-        }
-        let first_held = inner.seq + 1 - inner.held.len() as u64;
-        if after + 1 < first_held {
-            return Err(ReplayErr::TooOld);
-        }
-        Ok(inner
-            .held
-            .iter()
-            .filter(|e| e.seq > after)
-            .cloned()
-            .collect())
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -717,56 +621,6 @@ mod tests {
             decide_numeric(&headers(Some("5")), future),
             Start::Reset(ResetReason::UnknownId)
         ));
-    }
-
-    #[test]
-    fn a_journal_numbers_events_from_one_and_replays_after_an_id() {
-        let j = Journal::<&str>::default();
-        assert_eq!(j.head(), 0);
-        assert_eq!(
-            j.replay_after(0).unwrap().len(),
-            0,
-            "nothing held, nothing missed"
-        );
-        assert_eq!([j.publish("a"), j.publish("b"), j.publish("c")], [1, 2, 3]);
-        let after1: Vec<_> = j
-            .replay_after(1)
-            .unwrap()
-            .iter()
-            .map(|e| (e.seq, e.item))
-            .collect();
-        assert_eq!(after1, [(2, "b"), (3, "c")]);
-        assert!(
-            j.replay_after(3).unwrap().is_empty(),
-            "the newest id misses nothing"
-        );
-        assert_eq!(j.replay_after(4).unwrap_err(), ReplayErr::Future);
-    }
-
-    #[test]
-    fn a_journal_forgets_the_oldest_and_says_so() {
-        let j = Journal::<u32>::with_caps(3, 8);
-        for n in 0..5 {
-            j.publish(n);
-        }
-        // Held: seq 3, 4, 5.
-        assert_eq!(
-            j.replay_after(2).unwrap().len(),
-            3,
-            "after 2 is exactly what is held"
-        );
-        assert_eq!(j.replay_after(1).unwrap_err(), ReplayErr::TooOld);
-        assert_eq!(j.replay_after(0).unwrap_err(), ReplayErr::TooOld);
-    }
-
-    #[tokio::test]
-    async fn a_subscriber_starts_exactly_after_the_head() {
-        let j = Journal::<u32>::default();
-        j.publish(1);
-        let (mut rx, head) = j.subscribe();
-        assert_eq!(head, 1);
-        j.publish(2);
-        assert_eq!(rx.recv().await.unwrap().seq, 2);
     }
 
     #[test]

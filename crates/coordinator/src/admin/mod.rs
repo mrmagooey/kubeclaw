@@ -191,6 +191,9 @@ impl SessionStore {
 /// cluster, nothing is spawned or looked up there, so the value only feeds the `workload.namespace` refusal).
 pub const DEFAULT_KUBECLAW_NAMESPACE: &str = "kubeclaw";
 
+/// The stream poll of a state built without the wiring's bus (tests): short, since such a state has no connection to wake it.
+const DEFAULT_SIGNAL_POLL: Duration = Duration::from_millis(100);
+
 pub struct AdminState {
     pub authenticator: Arc<dyn Authenticator>,
     pub policy: Arc<dyn PolicyEngine>,
@@ -288,6 +291,12 @@ pub struct AdminState {
     pub approval_keepalive: Duration,
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
     pub approval_ack_wait: Duration,
+    /// The bus the approval and run event streams wake on. A bus without a connection (polls alone) until the wiring sets the real one.
+    pub signal_bus: Arc<crate::signal_bus::SignalBus>,
+    /// The poll of a stream that has its wake from `signal_bus` (`KUBECLAW_COORDINATOR_SIGNAL_POLL_MS`).
+    pub signal_poll: Duration,
+    /// This process's token for run stream ids (`run-<epoch>-<n>`); approval stream ids are table ids and carry none.
+    pub run_epoch: String,
     /// What an agent profile PUT is checked against: the coordinator model, the allowed models (`KUBECLAW_GATEWAY_ALLOWED_MODELS` plus the routed models) and
     /// `KUBECLAW_MAX_OUTPUT_TOKENS`. A required argument of `new`: there is no default to forget.
     pub agent_limits: AgentLimits,
@@ -355,6 +364,9 @@ impl AdminState {
             member_source: Arc::new(crate::activity::access::NoMembers),
             approval_keepalive: sse::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
+            signal_bus: crate::signal_bus::SignalBus::new(),
+            signal_poll: DEFAULT_SIGNAL_POLL,
+            run_epoch: format!("{:016x}", rand::random::<u64>()),
             agent_limits,
             agent_run_api_enabled: false,
             agent_run_api: None,
@@ -407,6 +419,13 @@ impl AdminState {
     /// Test-only: replaces the run event stream caps (production: 64 per process, 4 per principal).
     pub fn with_run_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
         self.run_streams = sse::Streams::with_caps(global, per_principal);
+        self
+    }
+
+    /// The bus and poll the approval and run event streams wake on (the wiring's; a fresh state has a bus with no connection).
+    pub fn with_signal_bus(mut self, bus: Arc<crate::signal_bus::SignalBus>, poll: Duration) -> Self {
+        self.signal_bus = bus;
+        self.signal_poll = poll;
         self
     }
 

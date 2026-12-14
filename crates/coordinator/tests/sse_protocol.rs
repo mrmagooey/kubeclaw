@@ -15,7 +15,6 @@ use common::delegated_http::{self as dh, Frame, Sse};
 use common::runs_world::{insert_run, set_status, RunKind};
 use common::{http_login, insert_user};
 use kubeclaw_coordinator::activity::ActivityTurn;
-use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalView};
 use kubeclaw_store::access_grant::Scope;
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -41,6 +40,8 @@ const ALL: [S; 6] = [
     AgentRun,
     ToolCall,
 ];
+/// The streams fed by a broadcast, which lag when their consumer falls behind (the approval streams read the table and never do).
+const LAGGING: [S; 2] = [OwnerActivity, DelegatedActivity];
 /// The streams that hold events for replay (the run streams keep nothing: every `Last-Event-ID` is a reset).
 const RESUMABLE: [S; 4] = [
     OwnerApprovals,
@@ -137,14 +138,8 @@ impl Ctx {
         }
     }
 
-    fn approval_event(&self, row: &kubeclaw_store::approval_request::ApprovalRow) {
-        self.aw
-            .w
-            .deps
-            .turn_control
-            .approvals()
-            .emit(ApprovalEvent::Created(ApprovalView::from(row)));
-    }
+    /// Nothing to emit: an approval stream reads the `approval_event` table, and inserting the row wrote its `created` event.
+    fn approval_event(&self, _row: &kubeclaw_store::approval_request::ApprovalRow) {}
 
     async fn approval_row(&self) -> kubeclaw_store::approval_request::ApprovalRow {
         self.approval_row_of("alice").await
@@ -233,9 +228,9 @@ impl Ctx {
                 }
             }
             _ => {
-                let row = self.approval_row().await;
+                // Each inserted row writes a `created` event.
                 for _ in 0..600 {
-                    self.approval_event(&row);
+                    self.approval_row().await;
                 }
             }
         }
@@ -246,16 +241,17 @@ fn seq_of(f: &Frame) -> u64 {
     let id =
         f.id.as_deref()
             .unwrap_or_else(|| panic!("{} has no id", f.name));
+    // The approval streams' ids are the decimal ids of the event table; the others are `<epoch>-<seq>`.
     id.rsplit_once('-')
-        .and_then(|(_, s)| s.parse().ok())
-        .unwrap_or_else(|| panic!("{} id {id} is not <epoch>-<seq>", f.name))
+        .map_or(id, |(_, s)| s)
+        .parse()
+        .unwrap_or_else(|_| panic!("{} id {id} is not <epoch>-<seq> or a decimal", f.name))
 }
 
 fn epoch_of(f: &Frame) -> String {
-    f.id.as_deref()
-        .and_then(|i| i.rsplit_once('-'))
-        .map(|(e, _)| e.to_string())
-        .expect("an id")
+    let id = f.id.as_deref().expect("an id");
+    id.rsplit_once('-')
+        .map_or_else(String::new, |(e, _)| e.to_string())
 }
 
 /// The frame must be a data frame of `name`: an id, an object body.
@@ -291,7 +287,7 @@ async fn a_fresh_stream_starts_with_a_snapshot_and_every_data_frame_has_an_incre
             assert_eq!(
                 epoch_of(&f),
                 epoch_of(&snap),
-                "{s:?}: one epoch per stream source"
+                "{s:?}: one epoch per stream source (none on the table streams)"
             );
         }
     }
@@ -405,6 +401,10 @@ async fn an_id_the_server_cannot_honour_is_a_reset_then_a_snapshot_and_the_strea
                 "expired"
             },
         ));
+        if matches!(s, OwnerApprovals | DelegatedApprovals) {
+            // A table id ahead of the head.
+            cases.push(("999999999".to_string(), "unknown_id"));
+        }
         if !RESUMABLE.contains(&s) {
             cases.push((format!("{epoch}-1"), "expired"));
         }
@@ -422,8 +422,15 @@ async fn a_forced_lag_is_a_reset_then_a_snapshot_never_a_close() {
         let mut sse = c.open(s).await;
         assert_eq!(sse.next().await.name, "snapshot");
         c.flood(s).await;
-        if RESUMABLE.contains(&s) {
+        if LAGGING.contains(&s) {
             assert_reset_then_snapshot(&c, s, &mut sse, "lagged").await;
+        } else if matches!(s, OwnerApprovals | DelegatedApprovals) {
+            // Served from the table: the 600 created events of the flood arrive in order, then the next one; never a reset.
+            for _ in 0..600 {
+                assert_eq!(sse.next().await.name, "approval.created", "{s:?}");
+            }
+            c.emit(s).await;
+            assert_eq!(sse.next().await.name, "approval.created", "{s:?}");
         } else {
             // A run stream listens to the process-wide approvals journal, so a lag may be nothing of its run's: it looks at its run
             // again instead of telling the client to reset. The event after the flood is the next frame (a reset would come first).
@@ -735,6 +742,7 @@ async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapsho
         (DelegatedApprovals, "delegated:approvals"),
         (DelegatedActivity, "delegated:activity"),
     ] {
+        let lagging = LAGGING.contains(&s);
         let before = audit_rows(&c, resource).await;
         let mut sse = c.open(s).await;
         let snap = sse.next().await;
@@ -744,10 +752,12 @@ async fn each_open_of_a_delegated_stream_writes_one_read_row_and_a_reset_snapsho
             "{s:?}: one row at open"
         );
         // A lag, its reset and snapshot, and an event: no row.
-        c.flood(s).await;
-        let reset = sse.next().await;
-        assert_eq!(reset.data["reason"], "lagged");
-        assert_eq!(sse.next().await.name, "snapshot");
+        if lagging {
+            c.flood(s).await;
+            let reset = sse.next().await;
+            assert_eq!(reset.data["reason"], "lagged");
+            assert_eq!(sse.next().await.name, "snapshot");
+        }
         c.emit(s).await;
         assert_eq!(sse.next().await.name, Ctx::event(s));
         assert_eq!(
@@ -773,7 +783,7 @@ async fn an_owners_replay_never_contains_another_users_events() {
     let c = ctx().await;
     let mut first = c.open(OwnerApprovals).await;
     let snap = first.next().await;
-    let resume = format!("{}-{}", epoch_of(&snap), seq_of(&snap));
+    let resume = snap.id.clone().expect("the snapshot id");
     let mut mine = Vec::new();
     for owner in ["alice", "bob", "alice", "bob", "alice"] {
         let row = c.approval_row_of(owner).await;

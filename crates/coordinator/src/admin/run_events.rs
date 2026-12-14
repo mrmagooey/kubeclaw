@@ -22,8 +22,7 @@
 //! A key without the `approvals` flag never decides: the decision routes are not touched here (D17 of the structured-approvals spec).
 //!
 //! How a run is observed: a run's status exists only in the database (no in-process notification path exists for it; the long-poll re-reads
-//! the row too), so the stream task re-reads the row every [`POLL`], and at once when the approvals journal announces an approval of this
-//! run. It reports observed states, not every transition: a run that parks and resumes within one interval shows neither.
+//! the row too), so the stream task re-reads the row every [`POLL`], and at once when an approval signal arrives on the bus (any replica's decision). It reports observed states, not every transition: a run that parks and resumes within one interval shows neither.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,13 +42,13 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::agent_run_api::{self as runs, Kind};
 use super::approval_api::{owner_object, row_view, to_json};
+use super::approval_stream::ApprovalWake;
 use super::error::AdminError;
-use super::sse::{self, Feed, Out, Sequenced, Timing};
+use super::sse::{self, Feed, Out, Timing};
 use super::strict::{AdminPath, NoParams, StrictQuery};
 use super::{authenticated_principal_with_kind, AdminState, Credential};
-use crate::turn::approval::ApprovalEvent;
 
-/// Run stream ids are `run-<journal epoch>-<n>`: a distinct namespace, so an id of a run stream is no position on `/v1/approval-events`.
+/// Run stream ids are `run-<process epoch>-<n>`: a distinct namespace, so an id of a run stream is no position on `/v1/approval-events`.
 const EPOCH_PREFIX: &str = "run-";
 
 /// How often a run event stream re-reads its run.
@@ -401,21 +400,14 @@ impl RunFeed {
     }
 }
 
-type Item = Arc<Sequenced<ApprovalEvent>>;
-
 #[async_trait]
-impl Feed<Item> for RunFeed {
-    /// An approval event of this run: look at the row now instead of waiting for the next poll.
-    async fn on_item(&mut self, ev: Item) -> Out {
-        let (ApprovalEvent::Created(v) | ApprovalEvent::Resolved(v)) = &ev.item;
-        if v.agent_run.as_ref().is_some_and(|r| r.id == self.run_id) {
-            return self.observe().await;
-        }
-        Out::default()
+impl Feed<()> for RunFeed {
+    /// An approval signal (any replica's decision, or a resync): look at the row now instead of waiting for the next poll.
+    async fn on_item(&mut self, _wake: ()) -> Out {
+        self.observe().await
     }
 
-    /// The stream subscribes to the process-wide approvals journal, so a lag may be nothing of this run's: look at the row now (it is the
-    /// state that matters, and a run stream keeps no history to replay) instead of a client-visible `reset`.
+    /// The wake source never lags; look at the row now (it is the state that matters, and a run stream keeps no history to replay).
     async fn on_lag(&mut self) -> Out {
         self.observe().await
     }
@@ -457,16 +449,13 @@ async fn events(
     let principal = runs::caller(state, authed)?;
     let run_id = runs::parse_id(id, kind)?;
     // Subscribe before reading the run, so an approval announced in between is not missed (it would only be seen at the next poll).
-    let (rx, _) = state.turns.approvals().journal().subscribe();
+    let wake = ApprovalWake::open(&state.signal_bus, state.signal_poll);
     runs::load(state, run_id, principal, kind).await?;
     let permit = state
         .run_streams
         .acquire(principal)
         .ok_or_else(|| sse::too_many_streams("run"))?;
-    let epoch = format!(
-        "{EPOCH_PREFIX}{}",
-        state.turns.approvals().journal().epoch()
-    );
+    let epoch = format!("{EPOCH_PREFIX}{}", state.run_epoch);
     let mut feed = RunFeed {
         state: state.clone(),
         headers: headers.clone(),
@@ -500,7 +489,7 @@ async fn events(
         drop(permit);
         return Ok(Sse::new(futures::stream::iter(frames)).into_response());
     }
-    Ok(Sse::new(sse::drive(rx, feed, first, permit, timing)).into_response())
+    Ok(Sse::new(sse::drive(wake, feed, first, permit, timing)).into_response())
 }
 
 /// The declarations of the run-approval and run-event routes of both kinds.

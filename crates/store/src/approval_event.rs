@@ -87,12 +87,18 @@ pub async fn head(pool: &PgPool) -> anyhow::Result<i64> {
     Ok(id)
 }
 
-/// The oldest and newest held ids (`None` on an empty table).
-pub async fn bounds(pool: &PgPool) -> anyhow::Result<Option<(i64, i64)>> {
-    let (lo, hi): (Option<i64>, Option<i64>) =
-        sqlx::query_as("SELECT min(id), max(id) FROM approval_event")
-            .fetch_one(pool)
-            .await?;
+/// The oldest id held WITHIN `age` and the newest id held (`None` when no event is that recent).
+///
+/// The pruner keeps the events of a request still `pending` however old, so the plain minimum can be an old kept event with newer ones
+/// pruned after it; a resume from before the prune must not pass the bounds check, so the low bound counts only events of the last `age`
+/// (the ones the pruner never removes).
+pub async fn bounds(pool: &PgPool, age: Duration) -> anyhow::Result<Option<(i64, i64)>> {
+    let (lo, hi): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT min(id) FILTER (WHERE created_at >= now() - $1), max(id) FROM approval_event",
+    )
+    .bind(age)
+    .fetch_one(pool)
+    .await?;
     Ok(lo.zip(hi))
 }
 

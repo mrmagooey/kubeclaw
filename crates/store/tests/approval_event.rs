@@ -95,20 +95,31 @@ async fn head_is_zero_on_an_empty_table_and_the_last_assigned_id_after_a_prune()
     ar::prune_resolved_older_than(&pool, Duration::from_secs(30 * 86400))
         .await
         .unwrap();
-    assert_eq!(approval_event::bounds(&pool).await.unwrap(), None);
+    assert_eq!(
+        approval_event::bounds(&pool, RETENTION).await.unwrap(),
+        None
+    );
     assert_eq!(approval_event::head(&pool).await.unwrap(), 2);
 }
+
+const RETENTION: Duration = Duration::from_secs(30 * 86400);
 
 #[tokio::test]
 async fn bounds_report_the_oldest_held_id() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     insert_channel(&pool, "c1", "none").await;
     let alice = insert_user(&pool, "alice", None, "active").await;
-    assert_eq!(approval_event::bounds(&pool).await.unwrap(), None);
+    assert_eq!(
+        approval_event::bounds(&pool, RETENTION).await.unwrap(),
+        None
+    );
     let a = row(&pool, alice).await;
     ar::resolve_row(&pool, a, "denied", "api").await.unwrap();
     let _b = row(&pool, alice).await;
-    assert_eq!(approval_event::bounds(&pool).await.unwrap(), Some((1, 3)));
+    assert_eq!(
+        approval_event::bounds(&pool, RETENTION).await.unwrap(),
+        Some((1, 3))
+    );
     sqlx::query("UPDATE approval_event SET created_at = now() - interval '40 days' WHERE id <= 2")
         .execute(&pool)
         .await
@@ -116,7 +127,10 @@ async fn bounds_report_the_oldest_held_id() {
     approval_event::prune_older_than(&pool, Duration::from_secs(30 * 86400))
         .await
         .unwrap();
-    assert_eq!(approval_event::bounds(&pool).await.unwrap(), Some((3, 3)));
+    assert_eq!(
+        approval_event::bounds(&pool, RETENTION).await.unwrap(),
+        Some((3, 3))
+    );
 }
 
 #[tokio::test]
@@ -156,4 +170,34 @@ async fn prune_older_than_removes_events_with_the_resolved_rows_in_batches() {
         .await
         .unwrap();
     assert_eq!(left, vec![pending, fresh, fresh]);
+}
+
+#[tokio::test]
+async fn bounds_ignore_old_events_the_pruner_kept_for_a_pending_request() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "c1", "none").await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    let _pending = row(&pool, alice).await; // event 1, stays pending
+    let done = row(&pool, alice).await; // event 2
+    ar::resolve_row(&pool, done, "denied", "api").await.unwrap(); // event 3
+    sqlx::query("UPDATE approval_event SET created_at = now() - interval '40 days'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE approval_request SET decided_at = now() - interval '40 days' WHERE state <> 'pending'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    ar::prune_resolved_older_than(&pool, RETENTION)
+        .await
+        .unwrap();
+    approval_event::prune_older_than(&pool, RETENTION)
+        .await
+        .unwrap();
+    let _fresh = row(&pool, alice).await; // event 4
+    assert_eq!(
+        approval_event::bounds(&pool, RETENTION).await.unwrap(),
+        Some((4, 4)),
+        "the kept event 1 is not the low bound: 2 and 3 were pruned after it"
+    );
 }
