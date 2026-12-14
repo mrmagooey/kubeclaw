@@ -1937,6 +1937,8 @@ struct DrainCase {
     live_session: bool,
     /// Seconds the row's `created_at` is moved into the past.
     age_secs: i64,
+    /// The process runs in active mode: every End is a stored outbox row.
+    active: bool,
 }
 
 impl Default for DrainCase {
@@ -1947,6 +1949,7 @@ impl Default for DrainCase {
             acks: false,
             live_session: false,
             age_secs: 0,
+            active: false,
         }
     }
 }
@@ -1973,6 +1976,31 @@ async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, Stri
         });
     if case.acks {
         p1.registry.set_instance_acks(&channel, true);
+    }
+    if case.active {
+        ci::register(
+            pool,
+            &NewInstance {
+                id: p1.id(),
+                pod_name: "p".into(),
+                pod_ip: "10.0.0.7".into(),
+                gateway_port: 1,
+                admin_port: 2,
+                grpc_port: 3,
+                tls: false,
+                binary_version: "0.1.0".into(),
+                schema_version: 118,
+                mode: "active".into(),
+            },
+        )
+        .await
+        .unwrap();
+        kubeclaw_coordinator::channel::outbound_route::install_active(
+            pool,
+            &p1.registry,
+            &p1.sink,
+            p1.id(),
+        );
     }
     // The instance is known to the registry (its adapter attached once); with no live session the End is only buffered. The held
     // receiver must outlive the turn when the session stays attached.
@@ -2121,6 +2149,35 @@ async fn max_resumes_zero_exhausted_resumes_too_old_acks_and_delivered_ends_comp
         let r = until_ended(&pool, id).await;
         assert_eq!(r.end_reason, Some(EndReason::Completed), "{label}: {r:?}");
     }
+}
+
+/// Fix wave A of HA R9 (M4): in active mode the End of a drain-window completion is a stored row, so it is durable: the turn ends
+/// `completed` with its End routed, instead of staying `running` for a resume that would find the End already stored. The End row waits
+/// for a session of any replica; single mode (the test above) still leaves the row running.
+#[tokio::test]
+async fn a_stored_end_of_a_drain_window_completion_in_active_mode_is_durable_and_the_turn_ends() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    let case = DrainCase {
+        active: true,
+        ..Default::default()
+    };
+    let (_p1, id, channel, _r) = drain_window_turn(&pool, &case).await;
+    let done = until_ended(&pool, id).await;
+    assert_eq!(done.end_reason, Some(EndReason::Completed), "{done:?}");
+    until_row(&pool, id, "end_routed", |r| r.end_routed_at.is_some()).await;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, state FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2",
+    )
+    .bind(&channel)
+    .bind(id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        rows.contains(&("end".to_string(), "pending".to_string())),
+        "the End waits as a row: {rows:?}"
+    );
 }
 
 // ---------- pending_delivery helper ----------

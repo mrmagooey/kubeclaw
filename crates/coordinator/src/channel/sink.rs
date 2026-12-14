@@ -421,6 +421,13 @@ impl OutboundSink for RegistryOutboundSink {
             .is_some_and(|f| f.attachments)
     }
 
+    async fn end_is_stored(&self, instance_id: &str, turn_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active.end_stored(instance_id, turn_id).await,
+            None => false,
+        }
+    }
+
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
         if let Some(active) = self.active.get() {
             self.start_active(active, turn_id, conversation_ref).await;

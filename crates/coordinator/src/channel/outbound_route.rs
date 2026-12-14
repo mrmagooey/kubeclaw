@@ -367,6 +367,17 @@ impl ActiveOutbound {
         self.registry.fire_redelivered(turn_id);
     }
 
+    /// Whether the End of `turn_id` is stored in the outbox (any state: an acked End leaves a tombstone). A failed read says no.
+    pub async fn end_stored(&self, instance: &str, turn_id: &str) -> bool {
+        match channel_outbound::exists_for_turn(&self.pool, instance, turn_id).await {
+            Ok(stored) => stored,
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, turn_id, "reading whether the End is stored failed");
+                false
+            }
+        }
+    }
+
     /// Whether the instance's current session is on this replica (HA-D17); an error reads as no.
     pub async fn session_here(&self, instance: &str) -> bool {
         self.presence

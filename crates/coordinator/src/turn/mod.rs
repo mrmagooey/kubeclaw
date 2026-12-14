@@ -202,6 +202,13 @@ pub trait OutboundSink: Send + Sync {
         let _ = (instance_id, due_since);
         true
     }
+    /// Whether the End of `turn_id` is stored in a durable row that outlives this process (the active-mode outbox row of an End that was
+    /// `Buffered` because no session of this replica took it yet). Such an End needs no resume of its turn: it is delivered from the
+    /// row. The default is `false`: an in-memory buffered End (single mode) dies with the process.
+    async fn end_is_stored(&self, instance_id: &str, turn_id: &str) -> bool {
+        let _ = (instance_id, turn_id);
+        false
+    }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()>;
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()>;
     /// A typing indicator for `turn_id` (S4, D27/D28): `true` = running, `false` = ended. Live-only and gated by the adapter's
@@ -5213,9 +5220,13 @@ fn failed_row_left_running(reason: kubeclaw_store::turn::EndReason, error: &Endi
 
 /// Spec 3 (runtime safety): whether the End just buffered by a draining process is left for the next process's resume: reads the row
 /// once (`resume_count`, `created_at`) and applies [`control::drain_end_left_for_resend`]. A failed or missing read says no (today's
-/// behaviour). Called only for a `Buffered` End.
+/// behaviour). A `Buffered` End that is a stored outbox row (active mode) is never left: it is durable. Called only for a `Buffered` End.
 async fn drain_end_left(deps: &TurnDeps, ctx: &TurnContext) -> bool {
     if !deps.turn_control.is_shut_down() {
+        return false;
+    }
+    // A stored End is durable (active mode): the next process or another replica sends it from the row, so the turn ends as usual.
+    if deps.outbound.end_is_stored(&ctx.channel_instance, &ctx.turn_id.0).await {
         return false;
     }
     let policy = deps.turn_control.restart_policy();
