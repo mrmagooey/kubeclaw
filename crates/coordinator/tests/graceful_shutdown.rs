@@ -290,7 +290,7 @@ async fn readyz_is_200_and_pool_gauges_are_exposed() {
     assert!(body.contains("# TYPE kubeclaw_retention_deleted_total counter\n"), "{body}");
     assert!(body.contains("\nkubeclaw_outbox_gave_up{outbox=\"lifecycle\"} 0\n"), "{body}");
     assert!(!body.contains("kubeclaw_outbox_gave_up{outbox=\"hook_notice\"}"), "{body}");
-    for o in ["channel_outbound", "lifecycle", "task_event"] {
+    for o in ["channel_outbound", "channel_frame", "lifecycle", "task_event"] {
         assert!(body.contains(&format!("\nkubeclaw_outbox_gave_up_total{{outbox=\"{o}\"}} 0\n")), "{o}: {body}");
     }
     sigterm(&c.child);

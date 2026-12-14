@@ -4981,7 +4981,9 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
-| `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
+| `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `channel_frame` (a start, approval or redaction frame that expired unsent), `lifecycle` and `task_event`; never falls |
+| `kubeclaw_channel_frames_waiting{kind}` | gauge | stored channel frames other than the final reply that have not been sent yet, by `kind` (`start`, `approval_request`, `approval_resolved`, `redact`); 0 when none |
+| `kubeclaw_channel_frames_oldest_age_seconds{kind}` | gauge | age of the oldest such frame of a kind, 0 when none |
 | `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `egress_event`, `egress_workload`, `blob`, `conversation` (whole conversations) |
 | `kubeclaw_self_erase_total{outcome}` | counter | the `/forget-me` self-erasure flow, by outcome: `requested`, `refused`, `erased`, `failed` (series at 0 from start; no user or text labels) |
 | `kubeclaw_llm_tokens_total{source,class,model}` | counter | model tokens recorded in the usage ledger by call site (`turn`, `agent`, `compaction`, `gateway`), class (`input` is uncached input, `cache_creation`, `cache_read`, `output`) and model |

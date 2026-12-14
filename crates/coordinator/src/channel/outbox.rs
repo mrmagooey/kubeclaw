@@ -270,9 +270,17 @@ async fn expire_and_prune(pool: &PgPool, registry: &ConnectionRegistry) {
     // carry on to the resend pass.
     match kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await {
         Ok(expired) => {
-            crate::outbox_metrics::note_gave_up("channel_outbound", expired.len() as u64);
-            for (instance, turn, _kind) in expired {
-                tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
+            // Every kind expires, but only End rows count in the `channel_outbound` series (its gauges see Ends only); a Start,
+            // approval or redact frame that expired unsent counts in its own series and is logged as what it was.
+            let ends = expired.iter().filter(|(_, _, kind)| kind == "end").count();
+            crate::outbox_metrics::note_gave_up("channel_outbound", ends as u64);
+            crate::outbox_metrics::note_gave_up("channel_frame", (expired.len() - ends) as u64);
+            for (instance, turn, kind) in expired {
+                if kind == "end" {
+                    tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
+                } else {
+                    tracing::warn!(instance_id = %instance, turn_id = %turn, kind = %kind, "a stored channel frame expired unsent");
+                }
                 registry.forget_stored_sends(&instance, &turn);
             }
         }
