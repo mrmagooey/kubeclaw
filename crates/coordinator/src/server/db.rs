@@ -58,7 +58,6 @@ async fn lock_stage(
     config: &CoordinatorConfig,
     shutdown: Shutdown,
 ) -> anyhow::Result<Option<Locks>> {
-    crate::replica::require_pod_ip(config.mode, |k| std::env::var(k).ok())?;
     if !config.singleton_lock {
         return Ok(Some(Locks {
             singleton: None,
