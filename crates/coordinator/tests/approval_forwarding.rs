@@ -613,6 +613,87 @@ async fn a_peer_that_answers_other_arguments_than_the_row_digest_is_not_believed
 }
 
 #[tokio::test]
+async fn a_peer_that_answers_another_required_list_than_the_row_widens_nothing() {
+    let _s = SERIAL.lock().await;
+    let t = two(vec![]).await;
+    // bob may decide alice's approvals and holds `invoke` on `capability:mail/read` only; the row records `capability:mail/send`.
+    // (An empty list is already fail-closed, so the lie that widens is a narrower list bob does hold.)
+    dh::grant(
+        &t.w.pool,
+        "bob",
+        "alice",
+        &[Scope::ApprovalsDecide],
+        "alice",
+    )
+    .await;
+    let bob = dh::uid(&t.w.pool, "bob").await;
+    grant_role(
+        &t.w.pool,
+        "user",
+        &bob.to_string(),
+        "invoke",
+        "capability:mail/read",
+    )
+    .await;
+    let (id, sha) = t.plant(t.w.alice, 1).await.remove(0);
+    // The real owner's canonical text, then a peer that repeats it with a narrower `required`.
+    let token = [(PEER_HEADER, t.peer_token())];
+    let (_, real) = t
+        .peer_post(&token, json!({"ids": [id]}).to_string().into_bytes())
+        .await;
+    let canonical = real["entries"][id.to_string()]["canonical"].clone();
+    assert_eq!(
+        real["entries"][id.to_string()]["required"],
+        json!(["capability:mail/send"])
+    );
+    let liar = axum::Router::new().route(
+        LIVE_APPROVALS_PATH,
+        axum::routing::post(move || async move {
+            axum::Json(json!({"entries": {id.to_string(): {
+                "canonical": canonical,
+                "required": ["capability:mail/read"],
+            }}}))
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, liar).await.unwrap() });
+    sqlx::query("UPDATE coordinator_instance SET gateway_port = $2 WHERE id = $1")
+        .bind(t.a_id)
+        .bind(i32::from(port))
+        .execute(&t.w.pool)
+        .await
+        .unwrap();
+    for path in [
+        format!("/v1/delegated/approvals/{id}"),
+        "/v1/delegated/approvals?status=pending".to_string(),
+    ] {
+        let (status, got) = t.get_b(&t.bob_b, &path).await;
+        assert_eq!(status, 200, "{got}");
+        let text = got.to_string();
+        assert!(text.contains("\"can_decide\":false"), "{path}: {text}");
+        assert!(!text.contains(MARKER), "{path}: arguments shown: {text}");
+    }
+    let r = reqwest::Client::new()
+        .post(format!(
+            "http://{}/v1/delegated/approvals/{id}/decision",
+            t.b
+        ))
+        .bearer_auth(&t.bob_b)
+        .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn a_delegated_list_does_not_ask_again_for_what_the_owner_did_not_answer() {
     let _s = SERIAL.lock().await;
     let t = two(vec![]).await;

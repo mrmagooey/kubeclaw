@@ -152,16 +152,11 @@ pub(crate) async fn canonical_arguments(
         .flatten()
 }
 
-/// The `invoke` resources the gate recorded for approval `id` (O3): the registry entry's, else the stored row's. `None` when none were
-/// recorded or the lookup failed (not decidable by a delegate: fail closed).
+/// The `invoke` resources the gate recorded for approval `id` (O3): the local registry entry's, else the stored row's. Never a peer's
+/// answer: the row holds the same list and nothing ties a peer's copy to it. `None` when none were recorded or the lookup failed (not
+/// decidable by a delegate: fail closed).
 pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<Vec<String>> {
     if let Some(r) = state.turns.approvals().required_of(id) {
-        return Some(r);
-    }
-    if let Some(r) = live_peer::fetch_one(state, id)
-        .await
-        .and_then(|e| e.required)
-    {
         return Some(r);
     }
     approval_request::required_resources(&state.pool, id)
@@ -207,12 +202,7 @@ async fn required_for(state: &AdminState, views: &[&ApprovalView]) -> Prefetched
             .get(id)
             .is_some_and(|d| live_peer::matches_digest(e, d))
     });
-    for (id, entry) in &fetched {
-        if let Some(r) = &entry.required {
-            known.insert(*id, r.clone());
-        }
-    }
-    stored.retain(|id| !known.contains_key(id));
+    // A peer's `required` list is never read: the stored row holds the gate's own list (every non-registry pending id is in `stored`).
     if !stored.is_empty() {
         if let Ok(more) = approval_request::required_resources_many(&state.pool, &stored).await {
             known.extend(more);
