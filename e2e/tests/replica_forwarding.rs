@@ -136,7 +136,8 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
     let credential = seed_e2e_fixture_with_capability_and(
         CHANNEL,
         USER,
-        &["capability:echo"],
+        // The forwarded call is the capability's own model call: the owner authorizes `llm:messages` for the user.
+        &["capability:echo", "llm:messages"],
         &[("echo", CAPABILITY_ENDPOINT, &[])],
         &["--capability-uses", r#"echo:{"llm":true}"#],
     )?;
