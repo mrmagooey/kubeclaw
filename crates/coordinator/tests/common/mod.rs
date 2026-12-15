@@ -27,6 +27,7 @@ pub mod binary;
 pub mod delegated_http;
 pub mod forward_world;
 pub mod llm_stub;
+pub mod mcp_stub;
 pub mod process;
 pub mod runs_world;
 pub mod upstream_stub;
