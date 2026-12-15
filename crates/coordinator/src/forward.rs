@@ -38,6 +38,12 @@ pub const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 pub const OWNER_CACHE_MAX: usize = 4096;
 /// How often a call still waiting for response headers re-checks that its owner is alive (ruling Q6).
 pub const WATCH_EVERY: Duration = Duration::from_secs(5);
+/// Header of a peer call that is not a forwarded request (the live-approval fetch): a peer token, `mint_peer` of the sending replica.
+pub const PEER_HEADER: &str = "x-kubeclaw-peer";
+/// The gateway route the live-approval fetch calls (HA R10 decision 9).
+pub const LIVE_APPROVALS_PATH: &str = "/v1/peer/live-approvals";
+/// The most ids one live-approval fetch carries; a request with more is refused `400`.
+pub const LIVE_FETCH_MAX_IDS: usize = 64;
 /// Hidden: the connect timeout of a forwarded call, milliseconds, `500..=10000`.
 pub const PEER_CONNECT_VAR: &str = "KUBECLAW_COORDINATOR_PEER_CONNECT_MS";
 
@@ -94,15 +100,19 @@ impl OwnerSource for PgOwners {
         if row.is_none() {
             row = owner_of_turn(&self.0, &key.turn_id).await?;
         }
-        row.map(|r| {
-            Ok(PeerAddr {
-                instance: r.instance,
-                ip: r.pod_ip,
-                gateway_port: u16::try_from(r.gateway_port).context("gateway_port out of range")?,
-                admin_port: u16::try_from(r.admin_port).context("admin_port out of range")?,
-            })
+        row.map(PeerAddr::from_row).transpose()
+    }
+}
+
+impl PeerAddr {
+    /// The address of a live replica as the store reports it; a port outside `u16` is an error.
+    pub fn from_row(r: kubeclaw_store::coordinator_instance::OwnerRow) -> anyhow::Result<Self> {
+        Ok(Self {
+            instance: r.instance,
+            ip: r.pod_ip,
+            gateway_port: u16::try_from(r.gateway_port).context("gateway_port out of range")?,
+            admin_port: u16::try_from(r.admin_port).context("admin_port out of range")?,
         })
-        .transpose()
     }
 }
 

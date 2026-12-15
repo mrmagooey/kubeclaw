@@ -273,6 +273,13 @@ pub(crate) async fn owner_object(state: &AdminState, principal: PrincipalId, id:
                     v["arguments"] = arguments_value(args);
                 }
             }
+            // HA R10: a pending, unexpired LIVE request this replica's registry does not hold is held by the replica that runs its turn
+            // (single mode has no live peer: nothing is asked).
+            if !row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
+                if let Some(entry) = super::live_peer::fetch_one(state, id).await {
+                    v["arguments"] = arguments_value(entry.canonical);
+                }
+            }
             Ok(Some(v))
         }
         _ => Ok(None),

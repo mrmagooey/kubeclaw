@@ -15,6 +15,7 @@ pub mod embeddings;
 pub mod error;
 pub mod exchange;
 mod forward_step;
+mod peer_routes;
 pub(crate) mod inflight;
 pub mod listing;
 pub mod mcp;
@@ -541,6 +542,9 @@ pub struct GatewayState {
     /// Active mode only (HA R10): the forwarder the forward step sends a call for a turn another replica owns through. Never set in
     /// single mode, where the forward step passes every request on.
     forwarder: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
+    /// The turn control whose approval registry `POST /v1/peer/live-approvals` answers from, set once at startup; unset: that route
+    /// answers no entries.
+    turn_control: std::sync::OnceLock<Arc<crate::turn::control::TurnControl>>,
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
@@ -560,6 +564,16 @@ impl GatewayState {
     /// The forwarder; `None` in single mode.
     pub fn forwarder(&self) -> Option<&Arc<crate::forward::Forwarder>> {
         self.forwarder.get()
+    }
+
+    /// Sets the turn control the peer live-approval route reads once; a second call is ignored.
+    pub fn set_turn_control(&self, turn_control: Arc<crate::turn::control::TurnControl>) {
+        let _ = self.turn_control.set(turn_control);
+    }
+
+    /// The approval registry of this process, as the peer live-approval route reads it.
+    pub(crate) fn approvals(&self) -> Option<&crate::turn::approval::ApprovalRegistry> {
+        self.turn_control.get().map(|t| t.approvals())
     }
 
     /// Sets the activity hub once; a second call is ignored.
@@ -687,6 +701,7 @@ impl GatewayState {
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
             forwarder: std::sync::OnceLock::new(),
+            turn_control: std::sync::OnceLock::new(),
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
@@ -1565,6 +1580,10 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         .route(
             "/v1/egress-events",
             post(egress_events::handler).fallback(method_not_allowed),
+        )
+        .route(
+            crate::forward::LIVE_APPROVALS_PATH,
+            post(peer_routes::live_approvals).fallback(method_not_allowed),
         )
         .route(
             "/v1/service-token",

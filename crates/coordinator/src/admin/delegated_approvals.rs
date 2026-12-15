@@ -51,6 +51,7 @@ use super::delegated_api::DELEGATED;
 use super::delegated_decision;
 use super::delegated_stream::{session_check, Candidates};
 use super::error::AdminError;
+use super::live_peer;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::sse::{self, Out, Sequenced, Start, Timing};
 use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
@@ -124,12 +125,17 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
 }
 
 /// The call's canonical arguments of a pending approval: the registry entry's, or the parked run's stored call.
+///
+/// A live approval this replica's registry does not hold is asked of the replica that owns its turn (HA R10; nothing in single mode, and a
+/// failed fetch is `None`: fail closed).
 pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView) -> Option<String> {
     if let Some((_, canonical)) = state.turns.approvals().get(view.id) {
         return Some(canonical);
     }
     if !view.parked {
-        return None;
+        return live_peer::fetch_one(state, view.id)
+            .await
+            .map(|e| e.canonical);
     }
     approval_request::parked_arguments(&state.pool, view.id, view.principal.0)
         .await
@@ -143,6 +149,12 @@ pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<V
     if let Some(r) = state.turns.approvals().required_of(id) {
         return Some(r);
     }
+    if let Some(r) = live_peer::fetch_one(state, id)
+        .await
+        .and_then(|e| e.required)
+    {
+        return Some(r);
+    }
     approval_request::required_resources(&state.pool, id)
         .await
         .ok()
@@ -154,14 +166,28 @@ pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<V
 async fn required_for(state: &AdminState, views: &[&ApprovalView]) -> HashMap<Uuid, Vec<String>> {
     let mut known = HashMap::new();
     let mut stored = Vec::new();
+    let mut live = Vec::new();
     for v in views.iter().filter(|v| v.state == ApprovalState::Pending) {
         match state.turns.approvals().required_of(v.id) {
             Some(r) => {
                 known.insert(v.id, r);
             }
-            None => stored.push(v.id),
+            None => {
+                stored.push(v.id);
+                // A live approval may be held by another replica (HA R10); a parked one never is.
+                if !v.parked {
+                    live.push(v.id);
+                }
+            }
         }
     }
+    // One fetch for the whole list; the answers also warm the cache the arguments of each item are read from.
+    for (id, entry) in live_peer::fetch_missing(state, &live).await {
+        if let Some(r) = entry.required {
+            known.insert(id, r);
+        }
+    }
+    stored.retain(|id| !known.contains_key(id));
     if !stored.is_empty() {
         if let Ok(more) = approval_request::required_resources_many(&state.pool, &stored).await {
             known.extend(more);

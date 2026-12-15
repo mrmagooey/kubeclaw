@@ -1427,7 +1427,11 @@ pub(crate) async fn prompt_and_wait(deps: &TurnDeps, subject: &PromptSubject<'_>
         },
     };
 
-    let refusal = conclude_prompt(deps, subject, metric, view, &settled, feature).await;
+    let concluded = conclude_prompt(deps, subject, metric, view, &settled, feature).await;
+    let refusal = match approval_wait::admitted_after_decision(deps, subject.turn_id, concluded) {
+        Ok(refusal) => refusal,
+        Err(refused) => return refused,
+    };
     match refusal {
         None => {
             tracing::info!(turn_id = %subject.turn_id, tool = %name, reason = "approved", "tool approval granted");

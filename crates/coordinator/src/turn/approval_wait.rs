@@ -306,6 +306,25 @@ pub(crate) async fn expire(
     }
 }
 
+/// Owner admission after a decision (HA R10): a gate that read `approved` runs the tool only while its turn is still admitted. A turn
+/// that was fenced after the prompt, or taken over by another replica (a zombie), is refused with the "could not be recorded" text and
+/// the gate's caller leaves `proceeded` false, so the dropped gate's row task writes `approved_not_run`. Any other `refusal` (and an
+/// approval for a turn that is admitted) passes through unchanged.
+pub(crate) fn admitted_after_decision(
+    deps: &super::TurnDeps,
+    turn_id: &str,
+    refusal: Option<Refusal>,
+) -> Result<Option<Refusal>, super::GateOutcome> {
+    if refusal.is_none() && !deps.live_turns.admits_gate(turn_id) {
+        tracing::warn!(turn_id = %turn_id, "an approved tool call is not run: its turn is no longer admitted on this coordinator");
+        return Err(super::GateOutcome::Refused(
+            super::failure::FailureCode::InternalError,
+            super::error_result(super::approval::RECORD_FAILED_TEXT),
+        ));
+    }
+    Ok(refusal)
+}
+
 /// The view a settled row announces: the gate's own view with the row's state, resolution and decision time overlaid; a delegate's
 /// decision reads the row once more for the decider's label (a failed read leaves the label out).
 pub(crate) async fn resolved_view(

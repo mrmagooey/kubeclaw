@@ -265,7 +265,8 @@ async fn a_drop_that_finds_the_row_approved_records_approved_not_run_and_leaves_
     assert!(ar::resolve_row(&pool, f.view.id, "approved", "api").await.unwrap());
     drop(t.resolve);
     let got = approval_audit_after_drop(&pool, 1).await;
-    assert_eq!(got, vec![("approved_not_run".to_string(), "deny".to_string(), Some("channel:chan-1".to_string()), Some("turn-1".to_string()))]);
+    // HA R10: the audit row names the surface that decided (here `api`), not always the channel.
+    assert_eq!(got, vec![("approved_not_run".to_string(), "deny".to_string(), Some("api".to_string()), Some("turn-1".to_string()))]);
     let after = row(&pool, f.view.id).await;
     assert_eq!((after.state.as_str(), after.resolution.as_deref()), ("approved", Some("api")), "the row is not changed");
     // Nothing else is written afterwards.

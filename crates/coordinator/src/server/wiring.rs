@@ -586,29 +586,33 @@ fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<cr
 fn wire_gateway(
     gateway_state: &crate::gateway::GatewayState,
     launcher: &Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
-    turn_control: &crate::turn::control::TurnControl,
+    turn_control: &Arc<crate::turn::control::TurnControl>,
     output_rules: &Arc<crate::output_rules::OutputRules>,
 ) -> anyhow::Result<()> {
     wire_launcher(gateway_state, launcher)?;
     gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_turn_control(turn_control.clone());
     gateway_state.set_output_rules(output_rules.clone());
     Ok(())
 }
 
-/// Active mode only (HA R10): the gateway forwards a call for a turn another replica owns. Single mode builds nothing, so the gateway's
+/// Active mode only (HA R10): the gateway forwards a call for a turn another replica owns, and the admin surface fetches the live
+/// arguments of an approval another replica holds (`LivePeer`, over the same forwarder). Single mode builds nothing, so the gateway's
 /// forward step never runs. The peer connect timeout is read here (a bad value fails startup, in single mode too: `config::parse_peer_connect`).
 fn wire_forwarder(
     gateway_state: &crate::gateway::GatewayState,
     pool: &sqlx::PgPool,
+    keyring: &kubeclaw_broker::KeyRing,
     replica: Option<&Replica>,
-) -> anyhow::Result<Option<Arc<crate::forward::Forwarder>>> {
+) -> anyhow::Result<Option<(Arc<crate::forward::Forwarder>, Arc<crate::admin::live_peer::LivePeer>)>> {
     let raw = std::env::var_os(crate::forward::PEER_CONNECT_VAR);
     let connect = crate::config::parse_peer_connect(raw.as_deref())?;
     if let Some(r) = replica.filter(|r| r.mode() == crate::config::CoordinatorMode::Active) {
         let source = Arc::new(crate::forward::PgOwners(pool.clone()));
         let forwarder = crate::forward::Forwarder::new(source, r.id(), connect);
         gateway_state.set_forwarder(forwarder.clone());
-        return Ok(Some(forwarder));
+        let live_peer = crate::admin::live_peer::LivePeer::new(forwarder.clone(), pool.clone(), keyring.clone());
+        return Ok(Some((forwarder, live_peer)));
     }
     Ok(None)
 }
@@ -831,7 +835,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_cancel_broadcast(deps.background.singletons().is_active()),
     );
     wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
-    let forwarder = wire_forwarder(&gateway_state, &pool, replica)?;
+    let forwarder = wire_forwarder(&gateway_state, &pool, &keyring, replica)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
@@ -878,7 +882,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
         .with_usage(usage.clone())
-        .with_forwarder(forwarder),
+        .with_peers(forwarder),
     );
 
     // The attachment blob upload server's state (spec A3).

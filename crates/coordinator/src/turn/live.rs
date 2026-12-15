@@ -201,6 +201,13 @@ impl LiveTurns {
         }
     }
 
+    /// Owner admission of a gate that has just read `approved` (HA R10): the turn is live under the epoch it is registered at, not
+    /// fenced and its lease clock fresh. A turn taken over by another replica (fenced, or no longer registered here) is refused, so a
+    /// zombie's gate never runs a tool a peer approved.
+    pub fn admits_gate(&self, turn_id: &str) -> bool {
+        self.admit(turn_id, Some(self.epoch_or_zero(turn_id))) == Admission::Admitted
+    }
+
     /// Why a registered turn is not admitted for its log line: `"fenced"` (its stop token fired) or `"stale_lease"` (the lease clock is
     /// stale); `None` when the turn is absent or fine.
     pub fn fenced_or_stale(&self, turn_id: &str) -> Option<&'static str> {

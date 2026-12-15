@@ -321,21 +321,45 @@ async fn cancel_row(pool: &PgPool, mut view: ApprovalView, qualified_tool: &str,
     turn_control.approvals().emit(ApprovalEvent::Resolved(view));
 }
 
+/// The surface that decided an approval, from the row's `resolution` and `decided_by_delegate` (HA R10 decision 10): `channel`, `api`,
+/// `admin` or `delegate`; a missing or unknown resolution keeps `channel` (what this audit row always said before). The row does not
+/// record which operator denied or approved, so an `admin` surface names the nil operator (`admin:00000000-...`): the decision's own
+/// audit row carries the operator.
+fn deciding_surface(resolution: Option<&str>, delegate: Option<uuid::Uuid>) -> super::approval::Surface {
+    use super::approval::{DelegateRef, Surface};
+    let delegated = |id: uuid::Uuid| {
+        Surface::Delegate(DelegateRef {
+            id: kubeclaw_store::PrincipalId(id),
+            username: String::new(),
+            integration: false,
+            grant_id: uuid::Uuid::nil(),
+        })
+    };
+    match (resolution, delegate) {
+        // The delegate's own erase clears `decided_by_delegate`; the resolution `delegate` stays.
+        (Some("delegate"), id) => delegated(id.unwrap_or_default()),
+        (Some("api"), Some(id)) => delegated(id),
+        (Some("api"), None) => Surface::Api,
+        (Some("admin"), _) => Surface::Admin(kubeclaw_store::PrincipalId(uuid::Uuid::nil())),
+        _ => Surface::Channel,
+    }
+}
+
 /// The drop's write lost to a decision: when that decision is `approved` the tool never runs (the turn ended or the prompt was never
 /// delivered), yet the row, the stream and the `approved` audit row all say approved. The row is NOT changed (it records the decision);
 /// one `warn` and one `authz_audit` row with reason `approved_not_run` say what happened. Any other state (denied, expired, cancelled
 /// elsewhere) needs no note: the call did not run, as recorded.
 pub(super) async fn note_approved_not_run(pool: &PgPool, view: &ApprovalView, qualified_tool: &str) {
-    match approval_request::state_of(pool, view.id).await {
-        Ok(Some(settled)) if settled.state == "approved" => {}
+    let settled = match approval_request::state_of(pool, view.id).await {
+        Ok(Some(settled)) if settled.state == "approved" => settled,
         Ok(_) => return,
         Err(e) => {
             tracing::error!(approval_id = %view.id, error = %e, "reading the approval row to check for an approved-not-run decision failed");
             return;
         }
-    }
+    };
     tracing::warn!(approval_id = %view.id, turn_id = %view.turn_id, tool = %qualified_tool, "an approved tool call did not run: its turn ended before it did");
-    let via = super::approval::Surface::Channel.via(&view.channel_instance);
+    let via = deciding_surface(settled.resolution.as_deref(), settled.decided_by_delegate).via(&view.channel_instance);
     let agent_run = view.agent_run.as_ref().map(|a| a.id);
     if let Err(e) = kubeclaw_store::audit::insert_approval_audit(
         pool,
