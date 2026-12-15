@@ -488,6 +488,7 @@ async fn a_different_instance_after_owner_gone_gets_exactly_one_retry() {
     .await;
     let old = addr(Uuid::new_v4(), "127.0.0.1", old_port);
     let new = addr(Uuid::new_v4(), "127.0.0.1", new_port);
+    let new_instance = new.instance;
     let source = script(vec![Some(old), None, Some(new)]);
     let f = forwarder(source, Duration::from_secs(2), Duration::from_millis(20));
     let out = f
@@ -496,9 +497,15 @@ async fn a_different_instance_after_owner_gone_gets_exactly_one_retry() {
         .unwrap();
     match out {
         ForwardOutcome::Response {
-            response, retried, ..
+            response,
+            retried,
+            owner,
         } => {
             assert!(retried);
+            assert_eq!(
+                owner, new_instance,
+                "the answering instance is the second one"
+            );
             assert_eq!(response.status, StatusCode::OK);
         }
         _ => panic!("expected the new owner's answer"),
@@ -542,6 +549,41 @@ async fn a_reset_mid_call_is_unavailable_with_no_retry() {
 }
 
 #[tokio::test]
+async fn a_timeout_after_the_request_was_written_is_io_and_never_resent() {
+    let (port, count, _first) = counting_silent_peer().await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let (port_b, count_b, _first_b) = counting_silent_peer().await;
+    let owner_b = addr(Uuid::new_v4(), "127.0.0.1", port_b);
+    // A total timeout makes the error `is_timeout()` without `is_connect()`, as a TCP user timeout does after delivery.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .no_proxy()
+        .build()
+        .unwrap();
+    let f = Forwarder::with_client(
+        script(vec![Some(owner_b)]),
+        Uuid::new_v4(),
+        Duration::from_secs(2),
+        Duration::from_secs(60),
+        client,
+    );
+    let e = f
+        .send(&owner, Port::Gateway, request(HeaderMap::new()))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e, SendError::Io);
+    let out = f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap();
+    assert!(matches!(out, ForwardOutcome::Unavailable));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // Exactly one request reached the peer behind `forward`: no resend to the same instance.
+    assert_eq!(count_b.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_421_is_retried_once_after_a_fresh_lookup() {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let h = hits.clone();
@@ -560,6 +602,7 @@ async fn a_421_is_retried_once_after_a_fresh_lookup() {
     ))
     .await;
     let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let instance = owner.instance;
     let f = forwarder(
         script(vec![Some(owner)]),
         Duration::from_secs(2),
@@ -571,11 +614,37 @@ async fn a_421_is_retried_once_after_a_fresh_lookup() {
         .unwrap()
     {
         ForwardOutcome::Response {
-            response, retried, ..
+            response,
+            retried,
+            owner,
         } => {
-            assert!(retried && response.status == StatusCode::OK)
+            assert!(retried && response.status == StatusCode::OK);
+            assert_eq!(owner, instance);
         }
         _ => panic!("expected a retried answer"),
+    }
+}
+
+#[tokio::test]
+async fn a_plain_success_names_the_first_instance_as_the_answering_owner() {
+    let port = serve(Router::new().route("/v1/messages", any(|| async { "ok" }))).await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let instance = owner.instance;
+    let f = forwarder(
+        script(vec![Some(owner)]),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    );
+    match f
+        .forward(&key(), Port::Gateway, request(HeaderMap::new()))
+        .await
+        .unwrap()
+    {
+        ForwardOutcome::Response { retried, owner, .. } => {
+            assert!(!retried);
+            assert_eq!(owner, instance);
+        }
+        _ => panic!("expected the owner's answer"),
     }
 }
 

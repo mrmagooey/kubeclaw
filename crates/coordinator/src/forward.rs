@@ -174,6 +174,18 @@ impl Forwarder {
             .no_proxy()
             .build()
             .expect("a client with only a connect timeout builds");
+        Self::with_client(source, me, connect, watch_every, client)
+    }
+
+    /// [`Forwarder::with_watch`] with the HTTP client supplied (a test gives it a short total timeout to produce a
+    /// post-delivery timeout error).
+    pub fn with_client(
+        source: Arc<dyn OwnerSource>,
+        me: Uuid,
+        connect: Duration,
+        watch_every: Duration,
+        client: reqwest::Client,
+    ) -> Arc<Self> {
         Arc::new(Self {
             source,
             me,
@@ -273,8 +285,10 @@ impl Forwarder {
             .send()
             .await
             .map_err(|e| {
-                // The client has no total timeout, so a timeout is the connect timeout.
-                if e.is_connect() || e.is_timeout() {
+                // Only a connect error (which includes the connect timeout: hyper wraps every connector error) proves the request
+                // never reached the peer. Any other error, a timeout after the request was written included (TCP user timeout,
+                // keepalive), may follow delivery and is never resent to the same instance.
+                if e.is_connect() {
                     SendError::Connect
                 } else {
                     SendError::Io
