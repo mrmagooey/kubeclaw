@@ -126,6 +126,7 @@ mod tests {
             ("kubeclaw_gateway_forwarded_total", "counter"),
             ("kubeclaw_gateway_not_owner_total", "counter"),
             ("kubeclaw_admin_forwarded_total", "counter"),
+            ("kubeclaw_peer_reachable", "gauge"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

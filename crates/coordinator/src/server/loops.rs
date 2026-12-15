@@ -23,6 +23,16 @@ fn spawn_registry_sync(wiring: &Wiring, shutdown: &Shutdown) {
     crate::registry_sync::RegistrySync::new(wiring.pool.clone(), targets, gate).with_bus(&wiring.signal_bus).spawn(shutdown.clone());
 }
 
+/// Active mode only (HA R10): the peer self-check, which connects to the lowest-id alive peer's listeners every 60 s and sets
+/// `kubeclaw_peer_reachable`. Single mode has no peer and starts nothing.
+fn spawn_peer_check(wiring: &Wiring, shutdown: &Shutdown) {
+    if !wiring.deps.background.singletons().is_active() {
+        return;
+    }
+    let me = wiring.deps.background.instance_id();
+    Arc::new(crate::peer_check::PeerCheck::new(wiring.pool.clone(), me, shutdown.clone())).spawn();
+}
+
 /// Active mode only (HA R9): the session presence of this replica (one `channel_session` row per attached adapter session) and the watch
 /// that keeps it in step with the table. Single mode builds neither and attaches sessions exactly as before.
 fn spawn_session_presence(wiring: &Wiring, shutdown: &Shutdown) {
@@ -133,6 +143,7 @@ pub fn spawn_background_loops(
     // Picks up rule edits made through another replica or directly in the database.
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     spawn_registry_sync(wiring, shutdown);
+    spawn_peer_check(wiring, shutdown);
     spawn_signal_bus(wiring, shutdown);
     spawn_turn_cancel_poll(wiring, shutdown);
     spawn_session_presence(wiring, shutdown);

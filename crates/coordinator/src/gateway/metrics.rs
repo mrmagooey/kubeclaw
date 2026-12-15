@@ -333,6 +333,7 @@ pub fn render(out: &mut String) {
     FORWARDED.render(out);
     NOT_OWNER.render(out);
     crate::forward::render(out);
+    crate::peer_check::render(out);
 }
 
 #[cfg(test)]
