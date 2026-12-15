@@ -118,6 +118,13 @@ fn add_peer_config(added: &mut PeerConfig) -> Result<()> {
     Ok(())
 }
 
+/// True when the pod-IP env and both peer rules are already in place.
+fn peer_config_present() -> Result<bool> {
+    Ok(env_position()?.is_some()
+        && rule_position(INGRESS_POLICY, "ingress", "from")?.is_some()
+        && rule_position(EGRESS_POLICY, "egress", "to")?.is_some())
+}
+
 /// Removes what `add_peer_config` added; an entry already gone is skipped. Every removal is attempted; the first error is returned.
 fn remove_peer_config(added: PeerConfig) -> Result<()> {
     let mut first: Result<()> = Ok(());
@@ -130,7 +137,10 @@ fn remove_peer_config(added: PeerConfig) -> Result<()> {
         keep(env_position().and_then(|i| match i {
             Some(i) => json_patch(
                 "deployment/coordinator",
-                serde_json::json!([{"op": "remove", "path": format!("{ENV_PATH}/{i}")}]),
+                serde_json::json!([
+                    {"op": "test", "path": format!("{ENV_PATH}/{i}/name"), "value": POD_IP_VAR},
+                    {"op": "remove", "path": format!("{ENV_PATH}/{i}")},
+                ]),
             ),
             None => Ok(()),
         }));
@@ -143,7 +153,10 @@ fn remove_peer_config(added: PeerConfig) -> Result<()> {
             keep(rule_position(policy, section, direction).and_then(|i| match i {
                 Some(i) => json_patch(
                     &format!("networkpolicy/{policy}"),
-                    serde_json::json!([{"op": "remove", "path": format!("/spec/{section}/{i}")}]),
+                    serde_json::json!([
+                        {"op": "test", "path": format!("/spec/{section}/{i}"), "value": peer_rule(direction)},
+                        {"op": "remove", "path": format!("/spec/{section}/{i}")},
+                    ]),
                 ),
                 None => Ok(()),
             }));
@@ -243,7 +256,11 @@ fn wait_no_pods() -> Result<()> {
 /// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
 pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
     let want = n as usize;
-    if mode_is_active()? && ready_pods()?.len() == want && all_pod_count()? == want {
+    if mode_is_active()?
+        && ready_pods()?.len() == want
+        && all_pod_count()? == want
+        && peer_config_present()?
+    {
         return Ok(ActiveReplicas {
             pods: wait_ready(want)?,
             restore_single: false,
@@ -276,24 +293,22 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
 
 impl Drop for ActiveReplicas {
     fn drop(&mut self) {
-        if !self.restore_single && !self.added.any() {
+        // An already-active cluster keeps whatever peer config was added (active mode needs the pod IP); only a restore to single
+        // mode removes it.
+        if !self.restore_single {
             return;
         }
         let run = || -> Result<()> {
             scale(0)?;
             wait_no_pods()?;
-            let mode = if self.restore_single {
-                k(&[
-                    "set",
-                    "env",
-                    "deployment/coordinator",
-                    &format!("{MODE_VAR}-"),
-                    &format!("{ALLOW_VAR}-"),
-                ])
-                .map(|_| ())
-            } else {
-                Ok(())
-            };
+            let mode = k(&[
+                "set",
+                "env",
+                "deployment/coordinator",
+                &format!("{MODE_VAR}-"),
+                &format!("{ALLOW_VAR}-"),
+            ])
+            .map(|_| ());
             // Both removals are attempted before either error is reported.
             let peers = remove_peer_config(self.added);
             mode?;
