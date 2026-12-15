@@ -29,6 +29,8 @@ const MARKER: &str = "GWCALL-MARKER";
 const MODEL: &str = "stub-model";
 
 const MSG_OK: &str = "kubeclaw_gateway_requests_total{route=\"messages\",outcome=\"ok\"}";
+const MSG_FORWARDED: &str =
+    "kubeclaw_gateway_requests_total{route=\"messages\",outcome=\"forwarded\"}";
 const FWD_OK: &str = "kubeclaw_gateway_forwarded_total{result=\"ok\"}";
 const FWD_RETRIED: &str = "kubeclaw_gateway_forwarded_total{result=\"retried_ok\"}";
 const FWD_NO_OWNER: &str = "kubeclaw_gateway_forwarded_total{result=\"no_owner\"}";
@@ -209,8 +211,9 @@ async fn a_gateway_call_sent_to_the_non_owner_is_served_by_the_owner() {
     })
     .await;
     assert_eq!(r.n(b, FWD_OK), b_fwd + 1.0, "B forwarded it once");
-    // B's own request counter also counts the call (the forward layer sits inside the metrics layer), so the proof that A served it is
-    // A's counter and the one upstream request, not B's silence.
+    // B's own request counter counts the hop as `forwarded`, never as `ok`: the served call is counted once, by A.
+    assert_eq!(r.n(b, MSG_FORWARDED), 1.0, "B counted the hop");
+    assert_eq!(r.n(b, MSG_OK), 0.0, "B did not count it as served");
     assert_eq!(r.stub.marked_calls(), 1, "one upstream request");
 }
 
