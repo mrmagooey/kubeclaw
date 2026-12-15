@@ -193,9 +193,15 @@ async fn list_route(
         })?),
     };
     let hub = state.turns.activity();
-    let mut all = hub.visible_summaries(&reader, conversation, None);
-    // Active mode: turns another coordinator runs are listed from their `turn` rows (single mode reads nothing here).
-    all.extend(super::activity_forward::row_summaries(&state, &reader, conversation).await?);
+    let all = if state.forwarder.is_some() {
+        // Active mode: turns another coordinator runs are listed from their `turn` rows. The hub's summaries and the ids the row query
+        // leaves out come from one read, so an entry opened in between is in one source or the other.
+        let (mut all, local_ids) = hub.visible_with_ids(&reader, conversation);
+        all.extend(super::activity_forward::row_summaries(&state, &reader, conversation, &local_ids).await?);
+        all
+    } else {
+        hub.visible_summaries(&reader, conversation, None)
+    };
     let page = super::pagination::Page::from_all(all, &page, super::delegated_activity::order_key);
     let items: Vec<Value> = page.items.iter().map(summary_json).collect();
     Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
@@ -432,7 +438,7 @@ async fn events_route(
     let mut permit = Some(state.activity_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("activity"))?);
     if let Some(turn) = q.turn.as_deref() {
         // A per-turn stream of a turn this hub does not show the caller follows the turn on its owner (the unfiltered stream never does).
-        if state.turns.activity().snapshot(&reader, None, Some(turn)).1.is_empty() {
+        if state.forwarder.is_some() && state.turns.activity().snapshot(&reader, None, Some(turn)).1.is_empty() {
             if let Some(answer) = super::activity_forward::forward_detail(&state, &headers, &uri, turn, &mut permit).await {
                 return Ok(answer);
             }

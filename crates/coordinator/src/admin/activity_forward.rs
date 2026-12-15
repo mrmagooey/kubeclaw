@@ -10,6 +10,9 @@
 //! What is not forwarded, and why:
 //! - the unfiltered stream (`/v1/activity/events` without `turn`) shows the entries of this coordinator's own hub only (HA-D14);
 //! - a request that carries the forward guard header is never forwarded again: the owner answers from its own hub, or `404`;
+//! - the detail and stream of an ENDED turn answer `404` on a coordinator that does not hold it: the owner lookup (`owner_of_turn`) only
+//!   finds unfinished turns, so an ended turn's buffer is served by its owner only (the list still shows it from its row, until the hub's
+//!   retention). TODO(R11, active-mode gate): forward it, or document the gap, next to the item below;
 //! - the detail and stream of a background or capability-started run (an entry with its own random turn id, which no `turn` row holds)
 //!   answer `404` on a coordinator that does not hold it, and the delegated activity list and run events read the local hub only.
 //!   TODO(R11, active-mode gate): forward them (they need the run id as the owner key) or document the gap before active mode is enabled.
@@ -71,12 +74,15 @@ pub(super) async fn forward_detail<P: Send + 'static>(
     match outcome {
         ForwardOutcome::Response { response, .. } => {
             record_admin_forwarded("ok");
-            Some(relay(
-                response.status,
-                response.headers,
-                response.body,
-                held.take(),
-            ))
+            Some(
+                relay(
+                    response.status,
+                    response.headers,
+                    response.body,
+                    held.take(),
+                )
+                .await,
+            )
         }
         ForwardOutcome::Here { .. } => None,
         ForwardOutcome::TurnEnded => {
@@ -99,24 +105,37 @@ fn owner_unavailable() -> AdminError {
     )
 }
 
-/// The owner's answer, streamed, with `held` kept until the body ends or the caller disconnects (which drops the upstream request).
-fn relay<P: Send + 'static>(
+/// The owner's answer, streamed, with `held` kept until the body ends or the caller disconnects (which drops the upstream request). An
+/// error answer is small: it is read whole, and marked as an envelope only when it is JSON with a string `code` (what the owner's admin
+/// router wrote); anything else (a proxy's page, a bare status) is left unmarked for this router's net to wrap.
+async fn relay<P: Send + 'static>(
     status: StatusCode,
     headers: HeaderMap,
     body: Body,
     held: P,
 ) -> Response {
-    let stream =
-        futures::stream::unfold((body.into_data_stream(), held), |(mut s, h)| async move {
-            s.next().await.map(|item| (item, (s, h)))
-        });
-    let mut resp = Response::new(Body::from_stream(stream));
+    const ERROR_BODY_MAX: usize = 64 * 1024;
+    let mut resp = if status.is_client_error() || status.is_server_error() {
+        let bytes = axum::body::to_bytes(body, ERROR_BODY_MAX)
+            .await
+            .unwrap_or_default();
+        let enveloped = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .is_some_and(|v| v.get("code").is_some_and(serde_json::Value::is_string));
+        let mut resp = Response::new(Body::from(bytes));
+        if enveloped {
+            resp.extensions_mut().insert(super::envelope::Enveloped);
+        }
+        resp
+    } else {
+        let stream =
+            futures::stream::unfold((body.into_data_stream(), held), |(mut s, h)| async move {
+                s.next().await.map(|item| (item, (s, h)))
+            });
+        Response::new(Body::from_stream(stream))
+    };
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
-    // The owner's admin router already put its errors in the envelope; this marks the relayed answer as one so this router's net keeps it.
-    if status.is_client_error() || status.is_server_error() {
-        resp.extensions_mut().insert(super::envelope::Enveloped);
-    }
     resp
 }
 
@@ -126,11 +145,13 @@ fn relay<P: Send + 'static>(
 /// reads the hub only and issues no query).
 ///
 /// A turn row without a conversation id (admitted, not yet attached to its conversation) is not listed, exactly as the hub has no
-/// entry for it before the conversation is known. The newest 512 rows of the deployment are read before the visibility filter.
+/// entry for it before the conversation is known. The store filters by the reader (own turns, roster conversations; everything for an operator) and puts unfinished turns first before
+/// its 512-row limit; an operator's list beyond 512 rows is cut (TODO(R11): keyset in SQL).
 pub(super) async fn row_summaries(
     state: &AdminState,
     reader: &Reader,
     conversation: Option<Uuid>,
+    local_ids: &[String],
 ) -> Result<Vec<TurnSummary>, AdminError> {
     if state.forwarder.is_none() {
         return Ok(Vec::new());
@@ -139,12 +160,15 @@ pub(super) async fn row_summaries(
     let retention =
         chrono::Duration::from_std(hub.retention()).unwrap_or(chrono::Duration::days(1));
     let since = chrono::Utc::now() - retention;
-    let exclude = hub.turn_ids();
+    let principal = (!reader.admin).then_some(reader.principal.0);
+    let members: Vec<Uuid> = reader.members.iter().copied().collect();
     let rows = kubeclaw_store::turn::activity_rows(
         &state.pool,
         since,
         conversation,
-        &exclude,
+        local_ids,
+        principal,
+        &members,
         ACTIVITY_ROWS_MAX,
     )
     .await

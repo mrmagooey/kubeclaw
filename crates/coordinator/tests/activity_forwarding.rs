@@ -819,3 +819,58 @@ async fn single_mode_activity_list_reads_no_turn_rows() {
     assert_eq!(status, 404);
     assert_eq!(single.lookups.count(), 0);
 }
+
+#[tokio::test]
+async fn detail_of_an_ended_turn_is_served_by_its_owner_only() {
+    let w = world().await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    entry.end(kubeclaw_coordinator::activity::event::Outcome::Completed);
+    sqlx::query(
+        "UPDATE turn SET state = 'ended', end_reason = 'completed', ended_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let path = format!("/v1/activity/turns/{id}");
+    let (status, _) = get_as(&w.http, &w.a, &w.alice_t, &path).await;
+    assert_eq!(status, 200, "the owner still holds the buffer");
+    // The owner lookup only finds unfinished turns: another coordinator answers 404 (documented gap, R11 gate note).
+    let (status, v) = get_as(&w.http, &w.b, &w.alice_t, &path).await;
+    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+    // The list still shows it from its row.
+    let (_, list) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns").await;
+    assert_eq!(ids(&list), [id.to_string()]);
+    assert_eq!(list["items"][0]["status"], "ended");
+}
+
+#[tokio::test]
+async fn a_peer_error_that_is_not_an_envelope_is_wrapped_by_this_coordinators_net() {
+    let w = world().await;
+    let app = axum::Router::new().route(
+        "/v1/activity/turns/:id",
+        get(|| async {
+            Response::builder()
+                .status(502)
+                .header("content-type", "text/html")
+                .body(Body::from("<html>bad gateway</html>"))
+                .unwrap()
+        }),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let owner = Uuid::new_v4();
+    register_instance(&w.pool, owner, port).await;
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, owner, w.alice, Some(conv), "inbound", false, 1).await;
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{id}"),
+    )
+    .await;
+    assert_eq!(status, 502);
+    assert_eq!(v["code"], "bad_gateway", "{v}");
+}

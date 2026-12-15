@@ -63,7 +63,7 @@ fn since(secs: i64) -> chrono::DateTime<Utc> {
 }
 
 async fn ids(w: &World, conv: Option<Uuid>, exclude: &[String], limit: i64) -> Vec<Uuid> {
-    let mut v: Vec<Uuid> = activity_rows(&w.pool, since(300), conv, exclude, limit)
+    let mut v: Vec<Uuid> = activity_rows(&w.pool, since(300), conv, exclude, None, &[], limit)
         .await
         .unwrap()
         .into_iter()
@@ -118,7 +118,7 @@ async fn activity_rows_joins_owner_name_conversation_kind_and_output_settings() 
     .await
     .unwrap();
     let t = turn_in(&w, w.conv, "inbound", Some(30)).await;
-    let rows = activity_rows(&w.pool, since(300), None, &[], 10)
+    let rows = activity_rows(&w.pool, since(300), None, &[], None, &[], 10)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -154,4 +154,90 @@ async fn activity_rows_filters_by_conversation_and_caps_the_limit() {
     assert!(ids(&w, None, &[], 0).await.is_empty());
     assert_eq!(ids(&w, None, &[], i64::MAX).await.len(), 5);
     assert_eq!(ACTIVITY_ROWS_MAX, 512);
+}
+
+/// `n` turn rows of `user` in `conv` in one statement; ended ones ended `ended_ago` seconds ago.
+async fn bulk(w: &World, user: Uuid, conv: Uuid, n: i32, ended_ago: Option<i64>, started_ago: i64) {
+    let (state, reason, ended) = match ended_ago {
+        Some(s) => (
+            "ended",
+            "'completed'",
+            format!("now() - interval '{s} seconds'"),
+        ),
+        None => ("running", "NULL", "NULL".to_string()),
+    };
+    sqlx::query(&format!(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, state, end_reason, ended_at, \
+                           owner_instance, lease_until, started_at) \
+         SELECT gen_random_uuid(), 'inbound', 'c1', 'bulk-' || gen_random_uuid(), $1, $2, $3, {reason}, {ended}, gen_random_uuid(), \
+                now() + interval '1 minute', now() - interval '{started_ago} seconds' \
+         FROM generate_series(1, $4)"
+    ))
+    .bind(user)
+    .bind(conv)
+    .bind(state)
+    .bind(n)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_principal_filter_keeps_a_callers_older_turn_behind_600_rows_of_others() {
+    let w = world().await;
+    let bob = insert_user(&w.pool, "bob", None, "active").await;
+    let mine = turn_in(&w, w.conv, "inbound", None).await;
+    sqlx::query("UPDATE turn SET started_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(mine)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    bulk(&w, bob, w.conv, 600, None, 10).await;
+    // Unfiltered, the newest 512 rows are bob's and the caller's row is cut off.
+    let all = activity_rows(&w.pool, since(300), None, &[], None, &[], 512)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 512);
+    assert!(!all.iter().any(|r| r.turn_id == mine));
+    // Filtered to the caller, it is returned (and nothing of bob's).
+    let own = activity_rows(&w.pool, since(300), None, &[], Some(w.user), &[], 512)
+        .await
+        .unwrap();
+    assert_eq!(
+        own.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
+        vec![mine]
+    );
+    // A roster member of the conversation sees the conversation's rows, not those of another conversation.
+    let other =
+        kubeclaw_store::conversation::load_or_create_conversation(&w.pool, "c1", "elsewhere")
+            .await
+            .unwrap()
+            .0;
+    let elsewhere = turn_in(&w, other, "inbound", None).await;
+    let carol = Uuid::new_v4();
+    let via_roster = activity_rows(&w.pool, since(300), None, &[], Some(carol), &[other], 512)
+        .await
+        .unwrap();
+    assert_eq!(
+        via_roster.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
+        vec![elsewhere]
+    );
+}
+
+#[tokio::test]
+async fn a_live_turn_is_returned_behind_600_recently_ended_ones() {
+    let w = world().await;
+    let live = turn_in(&w, w.conv, "inbound", None).await;
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 hours' WHERE id = $1")
+        .bind(live)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    bulk(&w, w.user, w.conv, 600, Some(5), 60).await;
+    let rows = activity_rows(&w.pool, since(300), None, &[], None, &[], 512)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 512);
+    assert_eq!(rows[0].turn_id, live, "unfinished turns come first");
+    assert!(rows[1..].iter().all(|r| r.state == "ended"));
 }
