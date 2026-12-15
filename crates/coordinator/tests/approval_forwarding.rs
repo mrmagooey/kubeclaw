@@ -77,11 +77,6 @@ struct Two {
     dave_b: String,
 }
 
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 async fn instance(pool: &PgPool, id: Uuid, gateway: u16, admin: u16) {
     register(
         pool,
@@ -538,10 +533,20 @@ async fn an_unreachable_owner_degrades_to_the_read_only_object() {
     let t = two(vec![]).await;
     t.grants().await;
     let (id, sha) = t.plant(t.w.alice, 1).await.remove(0);
-    // A's gateway port now refuses connections.
+    // A's gateway port now accepts a connection and drops it: every attempt is one counted connection.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let dropper = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dropper_port = dropper.local_addr().unwrap().port();
+    let counted = attempts.clone();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = dropper.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(conn);
+        }
+    });
     sqlx::query("UPDATE coordinator_instance SET gateway_port = $2 WHERE id = $1")
         .bind(t.a_id)
-        .bind(i32::from(closed_port()))
+        .bind(i32::from(dropper_port))
         .execute(&t.w.pool)
         .await
         .unwrap();
@@ -559,6 +564,81 @@ async fn an_unreachable_owner_degrades_to_the_read_only_object() {
     assert_eq!(status, 200, "{own}");
     assert!(own.get("arguments").is_none(), "{own}");
     assert_eq!(t.posts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the second read did not try the owner again"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_that_answers_other_arguments_than_the_row_digest_is_not_believed() {
+    let _s = SERIAL.lock().await;
+    let t = two(vec![]).await;
+    t.grants().await;
+    let (id, sha) = t.plant(t.w.alice, 1).await.remove(0);
+    // A's gateway port now serves a peer that answers the right id with arguments of another call.
+    let evil = axum::Router::new().route(
+        LIVE_APPROVALS_PATH,
+        axum::routing::post(move || async move {
+            axum::Json(json!({"entries": {id.to_string(): {
+                "canonical": canonical_args(&json!({"to": "elsewhere"})),
+                "required": ["capability:mail/send"],
+            }}}))
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, evil).await.unwrap() });
+    sqlx::query("UPDATE coordinator_instance SET gateway_port = $2 WHERE id = $1")
+        .bind(t.a_id)
+        .bind(i32::from(port))
+        .execute(&t.w.pool)
+        .await
+        .unwrap();
+    for path in [
+        format!("/v1/delegated/approvals/{id}"),
+        "/v1/delegated/approvals?status=pending".to_string(),
+    ] {
+        let (status, got) = t.get_b(&t.bob_b, &path).await;
+        assert_eq!(status, 200, "{got}");
+        let text = got.to_string();
+        assert!(text.contains("\"can_decide\":false"), "{text}");
+        for needle in ["elsewhere", MARKER, sha.as_str()] {
+            assert!(!text.contains(needle), "{needle} shown: {text}");
+        }
+    }
+    let (_, own) = t.get_b(&t.alice_b, &format!("/v1/approvals/{id}")).await;
+    assert!(own.get("arguments").is_none(), "{own}");
+}
+
+#[tokio::test]
+async fn a_delegated_list_does_not_ask_again_for_what_the_owner_did_not_answer() {
+    let _s = SERIAL.lock().await;
+    let t = two(vec![]).await;
+    t.grants().await;
+    t.plant(t.w.alice, 3).await;
+    // Two approvals whose rows exist but whose entries the owner has not published: it answers "not here".
+    t.plant_one(t.w.alice, "unpublished-1", false).await;
+    t.plant_one(t.w.alice, "unpublished-2", false).await;
+    let (status, list) = t
+        .get_b(&t.bob_b, "/v1/delegated/approvals?status=pending")
+        .await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5, "{list}");
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i["can_decide"] == json!(true))
+            .count(),
+        3
+    );
+    assert_eq!(
+        t.posts.load(Ordering::SeqCst),
+        1,
+        "one POST for the page, none per unanswered item"
+    );
 }
 
 #[tokio::test]
@@ -819,7 +899,7 @@ async fn single_mode_has_no_live_peer_and_the_registry_answers_alone() {
     );
     assert_eq!(decide(&t.w, id, "deny", &sha).await.0, 200);
     finish(&t.w, run).await;
-    // The gateway without a registry handle answers no entries.
+    // A gateway with no forwarder (single mode) has no such route: 404 even with a valid peer token, and nothing is read.
     let bare = GatewayState::try_new(
         t.w.pool.clone(),
         Arc::new(SqlPolicyEngine::new(t.w.pool.clone())),
@@ -833,15 +913,20 @@ async fn single_mode_has_no_live_peer_and_the_registry_answers_alone() {
     let addr = l.local_addr().unwrap();
     let app = router(Arc::new(bare));
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    let r = reqwest::Client::new()
-        .post(format!("http://{addr}{LIVE_APPROVALS_PATH}"))
-        .header(PEER_HEADER, t.peer_token())
-        .json(&json!({"ids": [stray]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.json::<Value>().await.unwrap()["entries"], json!({}));
+    for (token, body) in [
+        (Some(t.peer_token()), json!({"ids": [stray]}).to_string()),
+        (None, "x".repeat(200_000)),
+    ] {
+        let mut req = reqwest::Client::new()
+            .post(format!("http://{addr}{LIVE_APPROVALS_PATH}"))
+            .body(body);
+        if let Some(token) = token {
+            req = req.header(PEER_HEADER, token);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 404);
+        assert!(r.text().await.unwrap().contains("not_found"));
+    }
 }
 
 // ---- the R8 carries ----
@@ -924,18 +1009,24 @@ async fn the_delegated_list_applies_the_same_status_predicates() {
 
 /// A turn world whose lease clock goes stale after `allowed` and whose self-stop timer never fires (a thawed process): its turn is not
 /// admitted but nothing stops it, so its gate can read a decision.
-async fn frozen_world(script: Vec<Vec<StreamEvent>>) -> (W, Arc<LeaseClock>) {
+async fn frozen_world(
+    script: Vec<Vec<StreamEvent>>,
+) -> (W, Arc<LeaseClock>, tokio::task::JoinHandle<()>) {
     let clock = Arc::new(LeaseClock::new(Duration::from_millis(300)));
     clock.disable_self_stop(true);
     let live = Arc::new(LiveTurns::with_lease_clock(clock.clone()));
     let w = world_live(script, Duration::from_secs(60), live).await;
-    // Fresh for long enough to reach the prompt; the test then waits for the clock to go stale (no renewal ever follows).
-    clock.confirm(tokio::time::Instant::now() + FRESH_FOR);
-    (w, clock)
+    // Renewals are simulated until the test stops them (abort the handle): the turn reaches its prompt with a fresh clock, however
+    // long that takes, and the clock goes stale 300 ms after the last renewal.
+    let renewing = clock.clone();
+    let keep = tokio::spawn(async move {
+        loop {
+            renewing.confirm(tokio::time::Instant::now());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    (w, clock, keep)
 }
-
-/// How long a frozen world's lease clock stays fresh after it is built.
-const FRESH_FOR: Duration = Duration::from_secs(6);
 
 /// A zombie's turn ends with an error once its fence is noticed: only that it ends matters here.
 async fn settle(run: Running) {
@@ -955,6 +1046,20 @@ async fn wait_stale(clock: &LeaseClock) {
     .expect("the clock went stale");
 }
 
+async fn wait_not_run(pool: &PgPool) -> Vec<(String, String)> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = not_run_rows(pool).await;
+            if !n.is_empty() {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no approved_not_run row")
+}
+
 async fn not_run_rows(pool: &PgPool) -> Vec<(String, String)> {
     sqlx::query_as("SELECT reason, via FROM authz_audit WHERE reason = 'approved_not_run'")
         .fetch_all(pool)
@@ -963,25 +1068,16 @@ async fn not_run_rows(pool: &PgPool) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-async fn a_gate_that_reads_approved_on_a_fenced_turn_does_not_run_the_tool() {
-    let (w, clock) = frozen_world(vec![marker_batch("c1"), common::done()]).await;
+async fn a_gate_that_reads_approved_on_a_turn_with_a_stale_lease_clock_does_not_run_the_tool() {
+    let (w, clock, keep) = frozen_world(vec![marker_batch("c1"), common::done()]).await;
     let (run, id, sha) = start(&w, "c1").await;
+    keep.abort();
     wait_stale(&clock).await;
     // A peer decides `approved` after this process lost its lease.
     assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
     settle(run).await;
     assert_eq!(sends(&w), 0, "the tool never ran");
-    let notes = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let n = not_run_rows(&w.pool).await;
-            if !n.is_empty() {
-                return n;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("no approved_not_run row");
+    let notes = wait_not_run(&w.pool).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(
         rows(&w.pool).await,
@@ -990,24 +1086,20 @@ async fn a_gate_that_reads_approved_on_a_fenced_turn_does_not_run_the_tool() {
     );
 }
 
+/// The same refusal when the approval is decided by another coordinator's admin listener (a peer), after this one's renewals stopped
+/// (what a takeover looks like to the old owner: its lease clock goes stale).
 #[tokio::test]
-async fn a_gate_that_reads_approved_after_a_takeover_does_not_run_the_tool() {
-    let (w, clock) = frozen_world(vec![marker_batch("c1"), common::done()]).await;
+async fn a_gate_that_reads_a_peers_approval_after_its_renewals_stopped_does_not_run_the_tool() {
+    let (w, clock, keep) = frozen_world(vec![marker_batch("c1"), common::done()]).await;
     let (run, id, sha) = start(&w, "c1").await;
-    // The takeover: replica B registers the same turn one execution later; A's renewals stop, so its lease clock goes stale.
-    let turn: String = sqlx::query_scalar("SELECT turn_id FROM approval_request WHERE id = $1")
-        .bind(id)
-        .fetch_one(&w.pool)
-        .await
-        .unwrap();
-    let b = Arc::new(LiveTurns::default());
-    b.expect_epoch(&turn, w.deps.live_turns.epoch_or_zero(&turn) + 1);
-    let _taken = b.register(&turn, w.alice, 0, 4).unwrap();
-    assert!(b.admits_gate(&turn), "B runs the turn under execution+1");
+    keep.abort();
     wait_stale(&clock).await;
-    assert_eq!(decide(&w, id, "approve", &sha).await.0, 200);
+    let other = peer(&w).await;
+    assert_eq!(other.decide(id, "approve", &sha).await.0, 200);
     settle(run).await;
-    assert_eq!(sends(&w), 0, "A's gate did not run the tool");
+    assert_eq!(sends(&w), 0, "the tool never ran");
+    let notes = wait_not_run(&w.pool).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(rows(&w.pool).await.len(), 1);
 }
 

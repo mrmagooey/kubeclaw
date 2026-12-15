@@ -319,3 +319,8 @@ pub(crate) async fn fetch_missing(
 pub(crate) async fn fetch_one(state: &super::AdminState, id: Uuid) -> Option<LiveEntry> {
     fetch_missing(state, &[id]).await.remove(&id)
 }
+
+/// Whether `entry`'s arguments are the ones whose digest is `sha256` (the stored row's): a peer's text that does not match is never shown.
+pub(crate) fn matches_digest(entry: &LiveEntry, sha256: &str) -> bool {
+    crate::turn::approval::arguments_sha256(&entry.canonical) == sha256
+}

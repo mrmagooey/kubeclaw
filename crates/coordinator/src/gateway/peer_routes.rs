@@ -51,6 +51,10 @@ async fn run(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Reason> {
+    // Active mode only: a coordinator with no forwarder has no peers, so the route does not exist for it (nothing is read, no permit taken).
+    if state.forwarder().is_none() {
+        return Err(Reason::NotFound);
+    }
     let pre_auth = state.take_pre_auth()?;
     let token = headers
         .get(PEER_HEADER)
