@@ -1,0 +1,53 @@
+# Lets coordinator pods reach each other (docs/specs/2026-12-11-v2-coordinator-ha.md, HA R10 decision 8).
+# NOT part of the base. Enable from an overlay:
+#
+#   components:
+#     - ../../components/coordinator-peers
+#
+# Three JSON patches, nothing else; the base manifest and its three-rule policy pins are untouched:
+#   - coordinator-gateway-ingress gains a rule admitting `app: coordinator` pods on TCP 9002 and 9003 (the gateway and admin
+#     listeners a peer calls);
+#   - coordinator-egress gains the matching rule towards `app: coordinator` pods on TCP 9002 and 9003;
+#   - the coordinator container gets KUBECLAW_POD_IP from the downward API (status.podIP), the address a peer is reached at.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: NetworkPolicy
+      name: coordinator-gateway-ingress
+    patch: |-
+      - op: add
+        path: /spec/ingress/-
+        value:
+          from:
+            - podSelector:
+                matchLabels:
+                  app: coordinator
+          ports:
+            - {protocol: TCP, port: 9002}
+            - {protocol: TCP, port: 9003}
+  - target:
+      kind: NetworkPolicy
+      name: coordinator-egress
+    patch: |-
+      - op: add
+        path: /spec/egress/-
+        value:
+          to:
+            - podSelector:
+                matchLabels:
+                  app: coordinator
+          ports:
+            - {protocol: TCP, port: 9002}
+            - {protocol: TCP, port: 9003}
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP

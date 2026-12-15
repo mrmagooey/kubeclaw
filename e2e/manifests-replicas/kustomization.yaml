@@ -3,6 +3,8 @@
 # smoke tests need it; a 2-replica profile is not the gate profile until R11's HA profile.
 resources:
   - ../manifests
+components:
+  - ../../deploy/components/coordinator-peers
 patches:
   - target:
       kind: Deployment

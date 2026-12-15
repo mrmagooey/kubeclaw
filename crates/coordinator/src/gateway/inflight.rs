@@ -75,7 +75,8 @@ pub(crate) fn key_hash(key: &CallKey) -> String {
 }
 
 /// A plain task of the bus (not a named loop): a `kc_mcp_cancel` from a peer cancels the matching live call here. Advisory (HA-D21):
-/// no poll, so a lost notify cancels nothing and the call's own deadline still ends it. Subscribes before returning.
+/// no poll, so a lost notify cancels nothing and the call's own deadline still ends it. Only task and service scope cancels are sent
+/// (a turn-scope cancel travels with the forward step to the owner, HA R10). Subscribes before returning.
 pub(crate) fn spawn_cancel_listener(
     inflight: Arc<Inflight>,
     bus: &crate::signal_bus::SignalBus,

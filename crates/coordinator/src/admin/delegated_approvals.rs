@@ -51,6 +51,7 @@ use super::delegated_api::DELEGATED;
 use super::delegated_decision;
 use super::delegated_stream::{session_check, Candidates};
 use super::error::AdminError;
+use super::live_peer;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::sse::{self, Out, Sequenced, Start, Timing};
 use super::strict::{strict_page, AdminPath, NoParams, StrictPage, StrictQuery};
@@ -124,12 +125,26 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
 }
 
 /// The call's canonical arguments of a pending approval: the registry entry's, or the parked run's stored call.
-pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView) -> Option<String> {
+///
+/// A live approval this replica's registry does not hold is asked of the replica that owns its turn (HA R10; nothing in single mode, and a
+/// failed fetch is `None`: fail closed).
+pub(crate) async fn canonical_arguments(
+    state: &AdminState,
+    view: &ApprovalView,
+    prefetched: Option<&Prefetched>,
+) -> Option<String> {
     if let Some((_, canonical)) = state.turns.approvals().get(view.id) {
         return Some(canonical);
     }
     if !view.parked {
-        return None;
+        // A list or snapshot already asked the owners for the whole page: what they did not answer stays unanswered.
+        let entry = match prefetched {
+            Some(p) => p.live.get(&view.id).cloned(),
+            None => live_peer::fetch_one(state, view.id).await,
+        };
+        return entry
+            .filter(|e| live_peer::matches_digest(e, &view.arguments_sha256))
+            .map(|e| e.canonical);
     }
     approval_request::parked_arguments(&state.pool, view.id, view.principal.0)
         .await
@@ -137,8 +152,9 @@ pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView)
         .flatten()
 }
 
-/// The `invoke` resources the gate recorded for approval `id` (O3): the registry entry's, else the stored row's. `None` when none were
-/// recorded or the lookup failed (not decidable by a delegate: fail closed).
+/// The `invoke` resources the gate recorded for approval `id` (O3): the local registry entry's, else the stored row's. Never a peer's
+/// answer: the row holds the same list and nothing ties a peer's copy to it. `None` when none were recorded or the lookup failed (not
+/// decidable by a delegate: fail closed).
 pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<Vec<String>> {
     if let Some(r) = state.turns.approvals().required_of(id) {
         return Some(r);
@@ -149,25 +165,53 @@ pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<V
         .flatten()
 }
 
+/// What a list or snapshot read once for all its items: the recorded resources of every pending view and the live entries other replicas
+/// answered for them (an owner's "not here" is an absence here, not a reason to ask again per item).
+#[derive(Default)]
+pub(crate) struct Prefetched {
+    required: HashMap<Uuid, Vec<String>>,
+    live: HashMap<Uuid, live_peer::LiveEntry>,
+}
+
 /// The recorded resources of every pending view of a list, in one store query for those the registry does not hold (a failed lookup
-/// records nothing: those approvals are not decidable, fail closed).
-async fn required_for(state: &AdminState, views: &[&ApprovalView]) -> HashMap<Uuid, Vec<String>> {
+/// records nothing: those approvals are not decidable, fail closed), and one fetch per owner for the live ones another replica holds.
+/// An entry whose arguments do not match the view's digest is dropped (fail closed).
+async fn required_for(state: &AdminState, views: &[&ApprovalView]) -> Prefetched {
     let mut known = HashMap::new();
     let mut stored = Vec::new();
+    let mut live = Vec::new();
+    let mut digests = HashMap::new();
     for v in views.iter().filter(|v| v.state == ApprovalState::Pending) {
         match state.turns.approvals().required_of(v.id) {
             Some(r) => {
                 known.insert(v.id, r);
             }
-            None => stored.push(v.id),
+            None => {
+                stored.push(v.id);
+                // A live approval may be held by another replica (HA R10); a parked one never is.
+                if !v.parked {
+                    live.push(v.id);
+                    digests.insert(v.id, v.arguments_sha256.as_str());
+                }
+            }
         }
     }
+    let mut fetched = live_peer::fetch_missing(state, &live).await;
+    fetched.retain(|id, e| {
+        digests
+            .get(id)
+            .is_some_and(|d| live_peer::matches_digest(e, d))
+    });
+    // A peer's `required` list is never read: the stored row holds the gate's own list (every non-registry pending id is in `stored`).
     if !stored.is_empty() {
         if let Ok(more) = approval_request::required_resources_many(&state.pool, &stored).await {
             known.extend(more);
         }
     }
-    known
+    Prefetched {
+        required: known,
+        live: fetched,
+    }
 }
 
 /// The object a delegate is served for `view` (D6, D9, D10): [`delegated_json`], plus `can_decide: true`, `arguments` and
@@ -181,17 +225,17 @@ pub(crate) async fn project(
     grant: Option<&GrantRow>,
     view: &ApprovalView,
     label: &Value,
-    required: Option<&HashMap<Uuid, Vec<String>>>,
+    required: Option<&Prefetched>,
 ) -> Value {
     let mut v = delegated_json(view, label, who.id);
     if view.state != ApprovalState::Pending {
         return v;
     }
-    let Some(canonical) = canonical_arguments(state, view).await else {
+    let Some(canonical) = canonical_arguments(state, view, required).await else {
         return v;
     };
     let required = match required {
-        Some(map) => map.get(&view.id).cloned(),
+        Some(map) => map.required.get(&view.id).cloned(),
         None => required_resources(state, view.id).await,
     };
     let subject = Subject {

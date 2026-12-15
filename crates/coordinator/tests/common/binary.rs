@@ -30,6 +30,8 @@ pub struct Coordinator {
     pub gateway: String,
     pub metrics: String,
     pub stderr_path: std::path::PathBuf,
+    /// The keyring file's content: pass it to [`Coordinator::launch_sharing`] to start a replica that verifies this one's tokens.
+    pub keyring_json: String,
     _dir: tempfile::TempDir,
 }
 
@@ -43,15 +45,21 @@ impl Drop for Coordinator {
 impl Coordinator {
     /// Starts the binary without waiting for it. `extra_env` is applied last, so it can override.
     pub fn launch(db_url: &str, extra_env: &[(&str, &str)]) -> Coordinator {
+        let ring = kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap();
+        Self::launch_sharing(db_url, extra_env, &ring)
+    }
+
+    /// [`Self::launch`] with a given keyring (the `keyring_json` of another replica), so the replicas verify each other's tokens.
+    pub fn launch_sharing(
+        db_url: &str,
+        extra_env: &[(&str, &str)],
+        keyring_json: &str,
+    ) -> Coordinator {
         let dir = tempfile::tempdir().unwrap();
         let catalog = dir.path().join("catalog.json");
         std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
         let keyring = dir.path().join("keyring.json");
-        std::fs::write(
-            &keyring,
-            kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap(),
-        )
-        .unwrap();
+        std::fs::write(&keyring, keyring_json).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&keyring, std::fs::Permissions::from_mode(0o400)).unwrap();
@@ -89,6 +97,7 @@ impl Coordinator {
             gateway,
             metrics,
             stderr_path,
+            keyring_json: keyring_json.to_string(),
             _dir: dir,
         }
     }
@@ -100,6 +109,7 @@ impl Coordinator {
             &[
                 ("KUBECLAW_COORDINATOR_MODE", "active"),
                 ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+                ("KUBECLAW_POD_IP", "127.0.0.1"),
             ],
         )
     }
@@ -109,9 +119,25 @@ impl Coordinator {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
             ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+            ("KUBECLAW_POD_IP", "127.0.0.1"),
         ];
         env.extend_from_slice(extra_env);
         Self::launch(db_url, &env)
+    }
+
+    /// An active-mode replica with extra environment and a shared keyring.
+    pub fn launch_active_sharing(
+        db_url: &str,
+        extra_env: &[(&str, &str)],
+        keyring_json: &str,
+    ) -> Coordinator {
+        let mut env = vec![
+            ("KUBECLAW_COORDINATOR_MODE", "active"),
+            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+            ("KUBECLAW_POD_IP", "127.0.0.1"),
+        ];
+        env.extend_from_slice(extra_env);
+        Self::launch_sharing(db_url, &env, keyring_json)
     }
 
     pub fn log(&self) -> String {

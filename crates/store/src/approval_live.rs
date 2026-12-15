@@ -400,3 +400,21 @@ pub async fn owner_of_approval(pool: &PgPool, id: Uuid) -> anyhow::Result<Option
     .await?
     .flatten())
 }
+
+/// [`owner_of_approval`] for many ids at once: `(approval id, owner instance)` for each id whose owner is known (ids with none, or that do
+/// not exist, are absent). Same attribution: the turn's `owner_instance` (never a maintenance row), else the agent run's.
+pub async fn owners_of_approvals(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, Uuid)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, owner FROM ( \
+             SELECT a.id, COALESCE( \
+                 (SELECT t.owner_instance FROM turn t WHERE t.id = CASE WHEN a.turn_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                                                                       THEN a.turn_id::uuid END \
+                                                        AND t.kind <> 'maintenance'), \
+                 (SELECT r.owner_instance FROM agent_run r WHERE r.id = a.agent_run_id)) AS owner \
+             FROM approval_request a WHERE a.id = ANY($1)) o \
+         WHERE owner IS NOT NULL ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?)
+}

@@ -4093,3 +4093,116 @@ fn the_replicas_overlay_renders_two_active_replicas_and_the_default_overlay_is_u
     assert!(!prod.contains("KUBECLAW_COORDINATOR_MODE"), "{prod}");
     assert!(prod.contains("replicas: 1"), "{prod}");
 }
+
+// ---- HA R10, Task 7: the opt-in peer component (deploy/components/coordinator-peers) ----
+
+/// `(port)` numbers of a rule's `ports` list.
+fn rule_ports(rule: &Value) -> Vec<u64> {
+    rule["ports"]
+        .as_sequence()
+        .expect("a ports list")
+        .iter()
+        .map(|p| {
+            assert_eq!(p["protocol"], "TCP", "{p:?}");
+            p["port"].as_u64().expect("a numeric port")
+        })
+        .collect()
+}
+
+/// Asserts `rule` is a peer rule: one `app: coordinator` pod selector under `peers_key`, ports 9002 and 9003 only.
+fn assert_peer_rule(rule: &Value, peers_key: &str) {
+    let peers = rule[peers_key].as_sequence().expect("a peer list");
+    assert_eq!(peers.len(), 1, "{rule:?}");
+    assert_eq!(
+        peers[0]["podSelector"]["matchLabels"]["app"], "coordinator",
+        "{rule:?}"
+    );
+    assert_eq!(peers[0].as_mapping().unwrap().len(), 1, "{rule:?}");
+    assert_eq!(rule_ports(rule), [9002, 9003], "{rule:?}");
+}
+
+fn pod_ip_env(docs: &[Value]) -> Vec<Value> {
+    find(docs, "Deployment", "coordinator")["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_sequence()
+        .expect("an env list")
+        .iter()
+        .filter(|e| e["name"] == "KUBECLAW_POD_IP")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn the_coordinator_peers_component_adds_one_ingress_and_one_egress_rule_on_9002_and_9003_and_the_pod_ip_env(
+) {
+    let base = yaml_docs(&kustomize("deploy/overlays/production"));
+    let with = yaml_docs(&render_metrics_overlay("peers", &["coordinator-peers"]));
+    let rules_of = |docs: &[Value], policy: &str, key: &str| {
+        find(docs, "NetworkPolicy", policy)["spec"][key]
+            .as_sequence()
+            .expect("a rule list")
+            .clone()
+    };
+    for (policy, key, peers_key) in [
+        ("coordinator-gateway-ingress", "ingress", "from"),
+        ("coordinator-egress", "egress", "to"),
+    ] {
+        let before = rules_of(&base, policy, key);
+        let after = rules_of(&with, policy, key);
+        assert_eq!(after.len(), before.len() + 1, "{policy}: one rule added");
+        assert_eq!(
+            after[..before.len()],
+            before[..],
+            "{policy}: existing rules untouched"
+        );
+        assert_peer_rule(after.last().unwrap(), peers_key);
+    }
+    assert!(pod_ip_env(&base).is_empty(), "the base has no pod IP env");
+    let env = pod_ip_env(&with);
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert_eq!(
+        env[0]["valueFrom"]["fieldRef"]["fieldPath"], "status.podIP",
+        "{env:?}"
+    );
+    assert!(env[0].get("value").is_none(), "{env:?}");
+}
+
+#[test]
+fn the_base_and_production_overlays_render_without_the_peer_rules() {
+    for path in ["deploy/overlays/production", "e2e/manifests"] {
+        let docs = yaml_docs(&kustomize(path));
+        for (policy, key) in [
+            ("coordinator-gateway-ingress", "ingress"),
+            ("coordinator-egress", "egress"),
+        ] {
+            let text =
+                serde_yaml::to_string(&find(&docs, "NetworkPolicy", policy)["spec"][key]).unwrap();
+            assert!(
+                !text.contains("app: coordinator"),
+                "{path}: {policy} has a peer rule:\n{text}"
+            );
+        }
+        assert!(pod_ip_env(&docs).is_empty(), "{path}: no pod IP env");
+    }
+}
+
+#[test]
+fn the_e2e_replicas_overlay_includes_the_peer_rules_and_the_downward_api_env() {
+    let docs = yaml_docs(&kustomize("e2e/manifests-replicas"));
+    let ingress = find(&docs, "NetworkPolicy", "coordinator-gateway-ingress")["spec"]["ingress"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    assert_peer_rule(ingress.last().unwrap(), "from");
+    let egress = find(&docs, "NetworkPolicy", "coordinator-egress")["spec"]["egress"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    assert_peer_rule(egress.last().unwrap(), "to");
+    let env = pod_ip_env(&docs);
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert_eq!(env[0]["valueFrom"]["fieldRef"]["fieldPath"], "status.podIP");
+    // The existing replicas patches are kept.
+    let dep = coordinator_deployment(&kustomize("e2e/manifests-replicas"));
+    assert!(dep.contains("replicas: 2"), "{dep}");
+    assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
+}

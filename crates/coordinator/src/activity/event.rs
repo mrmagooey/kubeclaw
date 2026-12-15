@@ -139,6 +139,10 @@ pub struct TurnSummary {
     pub pending_approvals: u32,
     pub dropped: u64,
     pub level: Level,
+    /// `true` for a summary computed from a hub entry, which holds the live event buffer. `false` for one made from a `turn` row
+    /// (the answering coordinator does not buffer the entry): [`summary_json`] then writes `null` for the fields that only the buffer
+    /// knows (`model`, the counters, `open_tools`, `pending_approvals`, `dropped`, `context_window_tokens`).
+    pub buffered: bool,
 }
 
 /// The `[detail]` fields of `tool.started`.
@@ -376,8 +380,9 @@ fn ts(t: &DateTime<Utc>) -> String {
     crate::admin::timefmt::rfc3339(*t)
 }
 
-/// The summary object of spec 5.2.
+/// The summary object of spec 5.2. A summary that is not `buffered` carries `null` for the fields that need the live event buffer.
 pub fn summary_json(s: &TurnSummary) -> Value {
+    let live = |v: Value| if s.buffered { v } else { Value::Null };
     json!({
         "id": s.turn_id,
         "kind": s.kind.as_str(),
@@ -388,19 +393,19 @@ pub fn summary_json(s: &TurnSummary) -> Value {
         "conversation_ref": s.conversation_ref,
         "conversation_kind": s.conversation_kind.as_str(),
         "user": crate::admin::userref::joined(Some(s.owner_id), s.owner.as_deref(), Some(s.owner_integration)),
-        "model": s.model,
+        "model": live(json!(s.model)),
         "status": if s.ended { "ended" } else { "running" },
         "outcome": s.outcome.map(Outcome::as_str),
         "started_at": ts(&s.started_at),
         "ended_at": s.ended_at.as_ref().map(ts),
-        "model_calls": s.model_calls,
-        "input_tokens": s.input_tokens,
-        "output_tokens": s.output_tokens,
-        "context_window_tokens": s.context_window_tokens,
-        "last_input_tokens": s.last_input_tokens,
-        "open_tools": s.open_tools,
-        "pending_approvals": s.pending_approvals,
-        "dropped": s.dropped,
+        "model_calls": live(json!(s.model_calls)),
+        "input_tokens": live(json!(s.input_tokens)),
+        "output_tokens": live(json!(s.output_tokens)),
+        "context_window_tokens": live(json!(s.context_window_tokens)),
+        "last_input_tokens": if s.buffered { json!(s.last_input_tokens) } else { Value::Null },
+        "open_tools": live(json!(s.open_tools)),
+        "pending_approvals": live(json!(s.pending_approvals)),
+        "dropped": live(json!(s.dropped)),
         "level": s.level.as_str(),
     })
 }

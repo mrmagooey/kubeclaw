@@ -170,7 +170,7 @@ pub async fn world_with(
     timeout: Duration,
     tune: impl FnOnce(AdminState) -> AdminState,
 ) -> W {
-    build(script, timeout, tune, None, None).await
+    build(script, timeout, tune, None, None, None).await
 }
 
 /// Makes the turn's outbound sink from the world's database (its pool and url), in place of the recording [`Sink`] (which `W::sink` then
@@ -188,13 +188,22 @@ pub async fn world_outbound(
     timeout: Duration,
     hook: OutboundHook,
 ) -> W {
-    build(script, timeout, |s| s, None, Some(hook)).await
+    build(script, timeout, |s| s, None, Some(hook), None).await
 }
 
 /// [`world_with`] whose control is wired like a process's: its approval waiters have `wiring.poll` and, with `wiring.bus`, a signal bus
 /// on the database's LISTEN connection.
 pub async fn world_wired(script: Vec<Vec<StreamEvent>>, timeout: Duration, wiring: Wiring) -> W {
-    build(script, timeout, |s| s, Some(wiring), None).await
+    build(script, timeout, |s| s, Some(wiring), None, None).await
+}
+
+/// [`world`] whose turns are registered in `live` (a lease clock a test controls, a second replica's registry).
+pub async fn world_live(
+    script: Vec<Vec<StreamEvent>>,
+    timeout: Duration,
+    live: Arc<kubeclaw_coordinator::turn::live::LiveTurns>,
+) -> W {
+    build(script, timeout, |s| s, None, None, Some(live)).await
 }
 
 async fn build(
@@ -203,6 +212,7 @@ async fn build(
     tune: impl FnOnce(AdminState) -> AdminState,
     wiring: Option<Wiring>,
     hook: Option<OutboundHook>,
+    live: Option<Arc<kubeclaw_coordinator::turn::live::LiveTurns>>,
 ) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
@@ -241,6 +251,9 @@ async fn build(
         None => sink.clone(),
     };
     let mut d = rich_deps(pool.clone(), llm.clone(), cap.clone(), outbound);
+    if let Some(live) = live {
+        d.live_turns = live;
+    }
     let mut control = TurnControl::default()
         .with_approval_timeout(timeout)
         .with_approval_max_args_bytes(DEFAULT_APPROVAL_MAX_ARGS_BYTES);

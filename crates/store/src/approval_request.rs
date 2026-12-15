@@ -22,7 +22,7 @@ pub(crate) const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.ch
 pub(crate) const FROM_JOINS: &str = r#"FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate"#;
 
 pub use crate::approval_live::{
-    decide_live, find_pending_by_code, get_many, owner_of_approval, pending_page, pending_page_in, state_of, Check,
+    decide_live, find_pending_by_code, get_many, owner_of_approval, owners_of_approvals, pending_page, pending_page_in, state_of, Check,
     LiveDecision, LiveOutcome, Settled,
 };
 
@@ -269,6 +269,13 @@ pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>>
     .await?)
 }
 
+/// The `state` filter of the list reads: a stale pending row (past `expires_at`, not yet swept) counts as `expired`, not as `pending`;
+/// any other value matches the stored state.
+const STATE_FILTER: &str = "(CASE $2::text \
+         WHEN 'expired' THEN (a.state = 'expired' OR (a.state = 'pending' AND a.expires_at <= now())) \
+         WHEN 'pending' THEN (a.state = 'pending' AND a.expires_at > now()) \
+         ELSE a.state = $2 END)";
+
 /// One keyset page, newest first (`created_at DESC, id DESC`): the rows strictly older than `after` in that order,
 /// at most `limit` of them (callers ask for one extra row to learn whether more remain).
 pub async fn list_page(
@@ -282,7 +289,7 @@ pub async fn list_page(
     Ok(sqlx::query_as(&format!(
         r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
             WHERE ($1::uuid IS NULL OR a.principal = $1)
-              AND ($2::text IS NULL OR a.state = $2)
+              AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))
@@ -308,7 +315,7 @@ pub async fn list_page_for(
     Ok(sqlx::query_as(&format!(
         r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
             WHERE a.principal = ANY($1)
-              AND ($2::text IS NULL OR a.state = $2)
+              AND ($2::text IS NULL OR {STATE_FILTER})
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
             ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
     ))

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use async_trait::async_trait;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -193,7 +193,15 @@ async fn list_route(
         })?),
     };
     let hub = state.turns.activity();
-    let all = hub.visible_summaries(&reader, conversation, None);
+    let all = if state.forwarder.is_some() {
+        // Active mode: turns another coordinator runs are listed from their `turn` rows. The hub's summaries and the ids the row query
+        // leaves out come from one read, so an entry opened in between is in one source or the other.
+        let (mut all, local_ids) = hub.visible_with_ids(&reader, conversation);
+        all.extend(super::activity_forward::row_summaries(&state, &reader, conversation, &local_ids).await?);
+        all
+    } else {
+        hub.visible_summaries(&reader, conversation, None)
+    };
     let page = super::pagination::Page::from_all(all, &page, super::delegated_activity::order_key);
     let items: Vec<Value> = page.items.iter().map(summary_json).collect();
     Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
@@ -207,15 +215,23 @@ fn no_such_turn() -> AdminError {
 /// `GET /v1/activity/turns/:turn_id`: the entry's summary and its buffered events at the caller's level, oldest first.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    uri: Uri,
     Authed { principal, credential }: Authed,
     AdminPath(turn_id): AdminPath<String>,
     StrictQuery(_): StrictQuery<NoParams>,
-) -> Result<Json<Value>, AdminError> {
+) -> Result<Response, AdminError> {
     // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     let (principal, reader) = reader_for(&state, principal, credential).await?;
     let hub = state.turns.activity();
-    let view = hub.turn_view(&reader, &turn_id).ok_or_else(no_such_turn)?;
+    let Some(view) = hub.turn_view(&reader, &turn_id) else {
+        // Not in this hub (or not visible to the caller): in active mode the coordinator that runs the turn answers.
+        return match super::activity_forward::forward_detail(&state, &headers, &uri, &turn_id, &mut None::<()>).await {
+            Some(answer) => Ok(answer),
+            None => Err(no_such_turn()),
+        };
+    };
     let level = view.summary.level;
     let events: Vec<Value> = view
         .events
@@ -231,7 +247,7 @@ async fn get_route(
     if level == Level::Detail && !view.is_owner {
         audit_detail(&state, &turn_id, principal).await;
     }
-    Ok(Json(body))
+    Ok(Json(body).into_response())
 }
 
 #[derive(Deserialize)]
@@ -408,6 +424,7 @@ impl Feed<Wake> for OwnerFeed {
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    uri: Uri,
     Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
@@ -418,7 +435,16 @@ async fn events_route(
     let roster_rx = state.turns.activity().subscribe_roster();
     let (principal, reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
-    let permit = state.activity_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("activity"))?;
+    let mut permit = Some(state.activity_streams.acquire(principal).ok_or_else(|| sse::too_many_streams("activity"))?);
+    if let Some(turn) = q.turn.as_deref() {
+        // A per-turn stream of a turn this hub does not show the caller follows the turn on its owner (the unfiltered stream never does).
+        if state.forwarder.is_some() && state.turns.activity().snapshot(&reader, None, Some(turn)).1.is_empty() {
+            if let Some(answer) = super::activity_forward::forward_detail(&state, &headers, &uri, turn, &mut permit).await {
+                return Ok(answer);
+            }
+        }
+    }
+    let permit = permit.expect("the forward kept the permit: it answered nothing");
     let start = start_for(&state, &headers, &reader, q.turn.as_deref());
     let mut feed = OwnerFeed { state: state.clone(), headers, principal, reader, turn: q.turn, high_water: 0 };
     let first = match start {
@@ -454,7 +480,9 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .paged()
             .ok(200, page_with(r("ActivityTurn"), vec![("epoch", string())]))
             .errors(GATES),
-        doc("GET", "/v1/activity/turns/:turn_id", "One turn with its retained events.", "activity").ok(200, detail).errors(GATES),
+        doc("GET", "/v1/activity/turns/:turn_id", "One turn with its retained events.", "activity")
+            .ok(200, detail)
+            .errors(&["activity_disabled", "session_required", "owner_unavailable"]),
     ]
 }
 
@@ -479,7 +507,7 @@ pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
         .query("turn", string(), "Only this turn.")
         .header("Last-Event-ID", string(), "Resume after this event id.")
         .sse(obj(vec![("epoch", string()), ("items", array(r("ActivityTurn")))]), event_frames(r("ActivityEvent")))
-        .errors(&["activity_disabled", "session_required", "too_many_streams"])]
+        .errors(&["activity_disabled", "session_required", "too_many_streams", "owner_unavailable"])]
 }
 
 #[cfg(test)]

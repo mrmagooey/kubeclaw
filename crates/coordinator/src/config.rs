@@ -1157,6 +1157,11 @@ pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::t
     parse_bounded_seconds("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
 }
 
+/// `KUBECLAW_COORDINATOR_PEER_CONNECT_MS` (hidden): the connect timeout of a call forwarded to a peer replica, default 2000, `500..=10000`.
+pub fn parse_peer_connect(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_PEER_CONNECT_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
 /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS`: default 2000, `500..=10000`.
 pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
     parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
@@ -1810,6 +1815,18 @@ mod tests {
         for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
             let e = parse_signal_poll(Some(&os(bad))).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_peer_connect_bounds_and_names_the_variable() {
+        use std::time::Duration;
+        assert_eq!(parse_peer_connect(None).unwrap(), Duration::from_millis(2000));
+        assert_eq!(parse_peer_connect(Some(&os("500"))).unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_peer_connect(Some(&os("10000"))).unwrap(), Duration::from_millis(10000));
+        for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
+            let e = parse_peer_connect(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_PEER_CONNECT_MS"), "{bad:?}: {e}");
         }
     }
 

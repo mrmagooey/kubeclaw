@@ -376,3 +376,79 @@ pub const SEEDED_CHAN: &str = "chan-t";
 pub const SEEDED_CONV: &str = "conv-1";
 /// The arguments digest of a seeded approval.
 pub const SEEDED_DIGEST: &str = "abababababababababababababababababababababababababababababababab";
+
+/// A turn-mode delegation token of `turn` at `epoch` (the execution it was minted under), signed with `keyring_json` (the
+/// `Coordinator::keyring_json` the replicas share). `via` is the calling capability, as `capability:<name>`.
+pub fn mint_turn_token(
+    keyring_json: &str,
+    sub: Uuid,
+    via: &str,
+    channel_instance: &str,
+    conversation_ref: &str,
+    turn: &str,
+    epoch: i32,
+) -> String {
+    use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
+    let claims = DelegationClaims {
+        agent_run: None,
+        guard_hops: None,
+        sub: sub.to_string(),
+        via: via.to_string(),
+        mode: DelegationMode::Turn,
+        turn_id: Some(turn.to_string()),
+        channel_instance: Some(channel_instance.to_string()),
+        conversation_ref: Some(conversation_ref.to_string()),
+        depth: 1,
+        epoch: Some(epoch),
+        task_id: None,
+    };
+    KeyRing::from_json(keyring_json)
+        .unwrap()
+        .mint_delegation(&claims, Duration::from_secs(300))
+        .unwrap()
+}
+
+/// What a gateway call answered.
+pub struct GatewayReply {
+    pub status: u16,
+    pub text: String,
+}
+
+impl GatewayReply {
+    /// The refusal code: the text before the first colon of the error message (both error shapes), empty when there is none.
+    pub fn code(&self) -> String {
+        serde_json::from_str::<serde_json::Value>(&self.text)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+            .and_then(|m| m.split(':').next().map(str::to_owned))
+            .unwrap_or_default()
+    }
+}
+
+/// `POST http://{addr}{path}` with the token as `x-api-key` and a JSON body; `extra_headers` are added as given.
+pub async fn gateway_post(
+    addr: &str,
+    path: &str,
+    token: &str,
+    body: &serde_json::Value,
+    extra_headers: &[(&str, &str)],
+) -> GatewayReply {
+    let mut req = reqwest::Client::new()
+        .post(format!("http://{addr}{path}"))
+        .header("x-api-key", token)
+        .json(body);
+    for (k, v) in extra_headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send().await.expect("the gateway answered");
+    let status = resp.status().as_u16();
+    GatewayReply {
+        status,
+        text: resp.text().await.unwrap_or_default(),
+    }
+}
+
+/// A counter or gauge of a replica, `0` while the series has no sample yet.
+pub fn count(c: &super::binary::Coordinator, series: &str) -> f64 {
+    c.metric(series).unwrap_or(0.0)
+}

@@ -731,10 +731,16 @@ pub(super) struct CallPlan {
 /// C10 D7: ends the in-flight call of the notifying caller named by `params.requestId`. The key is built from the notifier's own
 /// claims, so a foreign, unknown, finished or mistyped id finds nothing; the reply is 202 either way. A call this replica does not
 /// hold may live on a peer, so a miss, when other coordinators run, broadcasts the key's hash on `kc_mcp_cancel` from a detached task bounded to 2 s (HA R6; best effort, advisory: no poll, no retry).
+/// Only task and service scopes broadcast: a turn-scope cancel is a `/mcp` POST with a turn token, which the forward step (HA R10) sends to
+/// the turn's owner, so a miss there means the call is gone.
 async fn cancel_inflight(state: &GatewayState, claims: &DelegationClaims, params: &Value) {
     let key = params.get("requestId").and_then(|id| super::inflight::key_for(claims, id));
     if let Some(key) = key {
-        if !state.inflight.cancel(&key) && state.broadcast_cancel {
+        // A turn-scope cancel never broadcasts (HA-D21): the forward step already carried this POST to the turn's owner, which holds the call.
+        if !state.inflight.cancel(&key)
+            && state.broadcast_cancel
+            && claims.mode != DelegationMode::Turn
+        {
             // Detached and bounded: the 202 never waits on the database (a saturated pool would hold it for the acquire timeout).
             let pool = state.pool.clone();
             let payload = <crate::signal_bus::McpCancelTopic as crate::signal_bus::Topic>::encode(&super::inflight::key_hash(&key));

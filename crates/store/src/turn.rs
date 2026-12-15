@@ -1053,3 +1053,73 @@ pub async fn list_cancel_requested(
         })
         .collect()
 }
+
+/// The most rows [`activity_rows`] returns whatever `limit` is asked for.
+pub const ACTIVITY_ROWS_MAX: i64 = 512;
+
+/// One turn as the activity list shows it when no replica's hub holds it (HA R10 decision 11).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ActivityRow {
+    pub turn_id: Uuid,
+    pub kind: String,
+    pub principal_id: Uuid,
+    pub owner_name: Option<String>,
+    pub owner_integration: bool,
+    pub conversation_id: Uuid,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub conversation_kind: Option<i16>,
+    pub state: String,
+    pub end_reason: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    /// The channel instance's stored output settings (`channel_instance.output`).
+    pub output: Option<Value>,
+}
+
+/// Unfinished turns plus ended ones with `ended_at >= since`, never `maintenance`, newest first, one statement. `conversation` limits
+/// the rows to one conversation, `exclude` leaves out turn ids (a caller's hub already holds them), `limit` is capped at
+/// [`ACTIVITY_ROWS_MAX`]. A row without a conversation id is not listed (it has no activity key: the hub opens an entry only once the
+/// turn's conversation is known).
+///
+/// `principal` limits the rows to what that reader can possibly see: their own turns, or turns of a conversation in `members` (roster
+/// membership; the caller still applies the per-instance `activity_members` switch through `level_for`). `None` (an operator) reads every
+/// principal's rows. The limit is applied after this filter and after the ordering, which puts unfinished turns first (then newest
+/// first), so neither other principals' rows nor a burst of recently ended turns push an unfinished turn out of the page.
+///
+/// An operator's list beyond [`ACTIVITY_ROWS_MAX`] rows is cut at the limit: it would need the list keyset pushed into this SQL.
+/// TODO(R11, active-mode gate): push the keyset (`cursor`) into the query.
+pub async fn activity_rows(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+    conversation: Option<Uuid>,
+    exclude: &[String],
+    principal: Option<Uuid>,
+    members: &[Uuid],
+    limit: i64,
+) -> Result<Vec<ActivityRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT t.id AS turn_id, t.kind, t.principal_id, u.username AS owner_name, COALESCE(u.integration, false) AS owner_integration,
+                  t.conversation_id, t.channel_instance_id AS channel_instance, t.conversation_ref, c.kind AS conversation_kind,
+                  t.state, t.end_reason, COALESCE(t.started_at, t.created_at) AS started_at, t.ended_at, ci.output
+           FROM turn t
+           JOIN conversation c ON c.id = t.conversation_id
+           LEFT JOIN "user" u ON u.id = t.principal_id
+           LEFT JOIN channel_instance ci ON ci.id = t.channel_instance_id
+           WHERE t.kind <> 'maintenance'
+             AND (t.state <> 'ended' OR t.ended_at >= $1)
+             AND ($2::uuid IS NULL OR t.conversation_id = $2)
+             AND NOT (t.id::text = ANY($3))
+             AND ($5::uuid IS NULL OR t.principal_id = $5 OR t.conversation_id = ANY($6))
+           ORDER BY (t.state = 'ended'), COALESCE(t.ended_at, t.started_at, t.created_at) DESC, t.id DESC
+           LIMIT $4"#,
+    )
+    .bind(since)
+    .bind(conversation)
+    .bind(exclude)
+    .bind(limit.clamp(0, ACTIVITY_ROWS_MAX))
+    .bind(principal)
+    .bind(members)
+    .fetch_all(pool)
+    .await
+}

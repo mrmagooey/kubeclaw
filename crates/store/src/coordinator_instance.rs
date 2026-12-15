@@ -163,6 +163,53 @@ pub async fn list_alive_peers(pool: &PgPool) -> Result<Vec<PeerView>, sqlx::Erro
     .await
 }
 
+/// A live replica as a forwarder addresses it: its id and where its two listeners are.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct OwnerRow {
+    pub instance: Uuid,
+    pub pod_ip: String,
+    pub gateway_port: i32,
+    pub admin_port: i32,
+}
+
+/// The alive owner of the unfinished, non-maintenance turn `turn_id` (HA R10). The turn is matched on its primary key through the
+/// canonical-uuid guard of `approval_live::owner_of_approval` (a test id or any other non-uuid text names no turn and cannot make the cast
+/// fail). `None` when the turn is ended, missing or a maintenance row, or when its owner row is stopped or stale.
+pub async fn owner_of_turn(pool: &PgPool, turn_id: &str) -> anyhow::Result<Option<OwnerRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
+         FROM turn t JOIN coordinator_instance c ON c.id = t.owner_instance \
+         WHERE t.id = CASE WHEN $1 ~ '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' THEN $1::uuid END \
+           AND t.state <> 'ended' AND t.kind <> 'maintenance' AND c.{ALIVE_SQL}"
+    ))
+    .bind(turn_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The alive owner of the agent run `run` while its status is `running` (HA R10); `None` otherwise.
+pub async fn owner_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<OwnerRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
+         FROM agent_run r JOIN coordinator_instance c ON c.id = r.owner_instance \
+         WHERE r.id = $1 AND r.status = 'running' AND c.{ALIVE_SQL}"
+    ))
+    .bind(run)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The alive replicas other than `me`, by id (the peer self-check reads the first).
+pub async fn alive_peers(pool: &PgPool, me: Uuid) -> anyhow::Result<Vec<OwnerRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT id AS instance, pod_ip, gateway_port, admin_port FROM coordinator_instance \
+         WHERE id <> $1 AND {ALIVE_SQL} ORDER BY id"
+    ))
+    .bind(me)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Deletes rows whose `COALESCE(stopped_at, last_seen_at)` is older than `older_than_hours` and that no `channel_session` row references. Idempotent; safe on every replica.
 pub async fn prune_old(pool: &PgPool, older_than_hours: i64) -> Result<u64, sqlx::Error> {
     Ok(sqlx::query(

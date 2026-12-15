@@ -245,6 +245,13 @@ async fn turn_user(w: &World, name: &str) -> (Uuid, String) {
     (user, mint(&w.ring, &claims(user, DelegationMode::Turn)))
 }
 
+/// A service principal that may call `rag`, and a service-scope token as it (the scope that still broadcasts its cancel, HA R10).
+async fn service_caller(w: &World, name: &str) -> (Uuid, String) {
+    let svc = insert_user(&w.pool, &format!("svc:{name}"), "service").await;
+    grant(&w.pool, "user", &svc.to_string(), "capability:rag").await;
+    (svc, mint(&w.ring, &claims(svc, DelegationMode::Service)))
+}
+
 fn claims(sub: Uuid, mode: DelegationMode) -> DelegationClaims {
     let turn = matches!(mode, DelegationMode::Turn);
     DelegationClaims {
@@ -359,14 +366,14 @@ async fn a_registry_write_on_a_applies_on_b_within_a_notify_not_a_poll() {
     w.trigger.fire();
 }
 
-/// A turn-scope call registered on B, cancelled through A.
+/// A turn-scope call registered on B, cancelled through A: the cancel is not broadcast (HA R10: it travels with the forward step to the
+/// turn's owner instead), so A finds nothing and B's call keeps running until its own caller cancels it.
 #[tokio::test]
-async fn a_mcp_cancel_on_a_cancels_a_turn_scope_call_on_b() {
+async fn a_turn_scope_mcp_cancel_through_a_is_not_broadcast_to_b() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (user, token) = turn_user(&w, "ursula").await;
-    let _ = user;
+    let (_, token) = turn_user(&w, "ursula").await;
     let a = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let b = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let _live_a = a
@@ -377,24 +384,36 @@ async fn a_mcp_cancel_on_a_cancels_a_turn_scope_call_on_b() {
         .live
         .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
         .unwrap();
+    let mut plain = PgListener::connect(&w.url).await.unwrap();
+    plain.listen("kc_mcp_cancel").await.unwrap();
     let driver = async {
         until("B dials the callee", || {
             b.callee.dialled.load(Ordering::SeqCst) == 1
         })
         .await;
         assert_eq!(cancel(a.addr, &token, 41).await, 202);
+        // A positive control behind it on the channel: had the cancel notified, its payload would arrive first.
+        kubeclaw_store::signal::notify_pool(
+            &w.pool,
+            kubeclaw_store::signal::Channel::McpCancel,
+            "control",
+        )
+        .await;
+        let n = tokio::time::timeout(Duration::from_secs(10), plain.recv())
+            .await
+            .expect("the control notify arrives")
+            .unwrap();
+        assert_eq!(n.payload(), "control", "no notify was sent by the cancel");
+        assert!(
+            !b.callee.dropped.load(Ordering::SeqCst),
+            "B's call is still running"
+        );
+        assert_eq!(cancel(b.addr, &token, 41).await, 202);
     };
     let (_, (s, v)) = tokio::join!(driver, call_with_id(b.addr, &token, 41));
     assert_eq!(s, 200, "{v}");
-    assert_eq!(
-        (v["result"]["isError"].clone(), text(&v)),
-        (json!(true), json!(CANCELLED)),
-        "{v}"
-    );
-    assert!(
-        b.callee.dropped.load(Ordering::SeqCst),
-        "the callee call future was dropped on B"
-    );
+    assert_eq!(text(&v), json!(CANCELLED), "{v}");
+    assert!(b.callee.dropped.load(Ordering::SeqCst));
     assert_eq!(a.callee.dialled.load(Ordering::SeqCst), 0);
     w.trigger.fire();
 }
@@ -428,18 +447,10 @@ async fn a_mcp_cancel_from_another_caller_cancels_nothing() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (_, token) = turn_user(&w, "ursula").await;
-    let (_, mallory) = turn_user(&w, "mallory").await;
+    let (_, token) = service_caller(&w, "ursula").await;
+    let (_, mallory) = service_caller(&w, "mallory").await;
     let a = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let b = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
-    let _live_a = a
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
-    let _live_b = b
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
     // The owner's call (id 41) and a sentinel under Mallory's own key (id 99), both live on B.
     let driver = async {
         until("B dials both calls", || {
@@ -487,12 +498,8 @@ async fn a_cancel_that_finds_no_local_call_notifies_and_changes_nothing() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (_, token) = turn_user(&w, "ursula").await;
+    let (_, token) = service_caller(&w, "ursula").await;
     let a = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
-    let _live = a
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
     let mut plain = PgListener::connect(&w.url).await.unwrap();
     plain.listen("kc_mcp_cancel").await.unwrap();
     assert_eq!(cancel(a.addr, &token, 9).await, 202);
@@ -519,12 +526,8 @@ async fn a_cancel_that_finds_no_local_call_sends_no_notify_in_single_mode() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (_, token) = turn_user(&w, "ursula").await;
+    let (_, token) = service_caller(&w, "ursula").await;
     let a = replica_with(&w.pool, &w.url, &w.ring, &w.shutdown, false).await;
-    let _live = a
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
     let mut plain = PgListener::connect(&w.url).await.unwrap();
     plain.listen("kc_mcp_cancel").await.unwrap();
     assert_eq!(cancel(a.addr, &token, 9).await, 202);
@@ -548,17 +551,9 @@ async fn an_mcp_cancel_with_the_notify_dropped_is_not_retried() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     seed_capabilities(&w.pool).await;
-    let (_, token) = turn_user(&w, "ursula").await;
+    let (_, token) = service_caller(&w, "ursula").await;
     let a = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
     let b = replica(&w.pool, &w.url, &w.ring, &w.shutdown).await;
-    let _live_a = a
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
-    let live_b = b
-        .live
-        .register("t1", kubeclaw_store::PrincipalId(Uuid::nil()), 0, 4)
-        .unwrap();
     b.bus.drop_notifications(true);
     let mut plain = PgListener::connect(&w.url).await.unwrap();
     plain.listen("kc_mcp_cancel").await.unwrap();
@@ -583,14 +578,11 @@ async fn an_mcp_cancel_with_the_notify_dropped_is_not_retried() {
             !b.callee.dropped.load(Ordering::SeqCst),
             "and it is not retried"
         );
-        drop(live_b); // the turn's end is what finally stops the call
+        // Notifications back on: a second cancel is heard and ends the call.
+        assert_eq!(cancel(a.addr, &token, 41).await, 202);
     };
     let (_, (s, v)) = tokio::join!(driver, call_with_id(b.addr, &token, 41));
     assert_eq!(s, 200, "{v}");
-    assert_eq!(
-        text(&v),
-        json!("capability call cancelled: the turn ended"),
-        "{v}"
-    );
+    assert_eq!(text(&v), json!(CANCELLED), "{v}");
     w.trigger.fire();
 }
