@@ -156,6 +156,26 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
         CHANNEL,
         &credential_file,
     )?;
+    // Everything slow happens before the turn starts: the turn is only held for 10 s, and the window between seeing its tool call and the
+    // POST must hold nothing but the token mint and the POST.
+    let principal = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{USER}'"
+    ))?
+    .trim()
+    .to_string();
+    if principal.is_empty() {
+        bail!("no user row for {USER:?} -- a seed problem, not a test result");
+    }
+    let llm_before = forwarded_llm_calls()?;
+    let other_lines_before = forwarded_lines(&other_pod)?.len();
+    let owner_lines_before = forwarded_lines(&owner_pod)?.len();
+    let audit_after: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
+        .trim()
+        .parse()?;
+    // The gateway listener (container port `gateway`, 9003; 9002 is the admin listener) of the pod that does NOT own the turn.
+    let gw = port_forward_to_pod(&other_pod, 9003)?;
+    let client = reqwest::blocking::Client::new();
+
     let a = adapter.say_in_background(NATIVE_USER, &conv, HOLD, &unique("k-a"));
     let describe = || {
         format!(
@@ -200,14 +220,6 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
     )?;
 
     // A turn-mode delegation for this very turn, minted with the shared keyring (no epoch: the owner's admission accepts it).
-    let principal = psql_scalar(&format!(
-        "SELECT id FROM \"user\" WHERE username = '{USER}'"
-    ))?
-    .trim()
-    .to_string();
-    if principal.is_empty() {
-        bail!("no user row for {USER:?} -- a seed problem, not a test result");
-    }
     let token = ring.mint_delegation(
         &DelegationClaims {
             sub: principal.clone(),
@@ -225,16 +237,8 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
         Duration::from_secs(120),
     )?;
 
-    let llm_before = forwarded_llm_calls()?;
-    let other_lines_before = forwarded_lines(&other_pod)?.len();
-    let owner_lines_before = forwarded_lines(&owner_pod)?.len();
-    let audit_after: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
-        .trim()
-        .parse()?;
-
-    // The gateway listener (container port `gateway`, 9003; 9002 is the admin listener) of the pod that does NOT own the turn.
-    let gw = port_forward_to_pod(&other_pod, 9003)?;
-    let resp = reqwest::blocking::Client::new()
+    // Nothing but the POST sits between the tool call and the owner's turn ending (the 10 s hold), so everything else was done above.
+    let resp = client
         .post(format!("http://127.0.0.1:{}/v1/messages", gw.local_port))
         .header("x-kubeclaw-delegation", &token)
         .json(&json!({
@@ -247,6 +251,12 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
         .context("POST /v1/messages to the non-owner pod's gateway")?;
     let status = resp.status().as_u16();
     let body = resp.text().unwrap_or_default();
+    if status == 401 {
+        let state = turn_field(&conv, "state", None)?;
+        if state != "running" {
+            bail!("HARNESS_SLOW: the forwarded call answered 401 after the turn left `running` (turn state {state:?}): {body}");
+        }
+    }
     assert_eq!(status, 200, "the forwarded call is answered: {body}");
 
     // Exactly one upstream call carried the forwarded call's marker (a turn's own calls never do, so no timing dependence).
