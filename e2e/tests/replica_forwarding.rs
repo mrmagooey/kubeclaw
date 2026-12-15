@@ -104,9 +104,17 @@ fn forwarded_lines(pod: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn llm_calls() -> Result<usize> {
+/// The `max_tokens` only the test's forwarded call carries (fake-llm's `/debug/calls` records no message text), so a call of the
+/// held turn itself is never counted.
+const FORWARDED_MAX_TOKENS: u64 = 13;
+
+/// How many `/v1/messages` calls with [`FORWARDED_MAX_TOKENS`] fake-llm has recorded.
+fn forwarded_llm_calls() -> Result<usize> {
     let pf = PortForward::start("fake-llm", 8080)?;
-    Ok(fake_llm_call_list(pf.local_port)?.len())
+    Ok(fake_llm_call_list(pf.local_port)?
+        .iter()
+        .filter(|c| c["path"] == "/v1/messages" && c["max_tokens"] == FORWARDED_MAX_TOKENS)
+        .count())
 }
 
 fn audit_rows(principal: &str, after_id: i64) -> Result<i64> {
@@ -217,7 +225,7 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
         Duration::from_secs(120),
     )?;
 
-    let llm_before = llm_calls()?;
+    let llm_before = forwarded_llm_calls()?;
     let other_lines_before = forwarded_lines(&other_pod)?.len();
     let owner_lines_before = forwarded_lines(&owner_pod)?.len();
     let audit_after: i64 = psql_scalar("SELECT coalesce(max(id), 0) FROM authz_audit")?
@@ -231,7 +239,7 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
         .header("x-kubeclaw-delegation", &token)
         .json(&json!({
             "model": MODEL,
-            "max_tokens": 16,
+            "max_tokens": FORWARDED_MAX_TOKENS,
             "messages": [{"role": "user", "content": "forwarded call"}]
         }))
         .timeout(Duration::from_secs(60))
@@ -241,15 +249,11 @@ fn a_gateway_call_sent_to_the_non_owner_pod_is_forwarded_to_the_owner() -> Resul
     let body = resp.text().unwrap_or_default();
     assert_eq!(status, 200, "the forwarded call is answered: {body}");
 
-    // The turn is still held: the only new upstream call is the forwarded one.
-    let (_, results) = tool_progress(&conv)?;
-    if results != "0" {
-        bail!("HARNESS_SLOW: the 10 s tool call finished before the assertions; the turn's own next model call would be counted");
-    }
+    // Exactly one upstream call carried the forwarded call's marker (a turn's own calls never do, so no timing dependence).
     assert_eq!(
-        llm_calls()? - llm_before,
+        forwarded_llm_calls()? - llm_before,
         1,
-        "the fake LLM saw exactly one more call"
+        "the fake LLM saw exactly one more forwarded call"
     );
     let lines = wait_until(
         "the non-owner pod's forwarding log line",

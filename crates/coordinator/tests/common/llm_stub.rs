@@ -211,19 +211,6 @@ impl LlmStub {
         self.inner.marked.load(Ordering::SeqCst)
     }
 
-    /// Polls until at least `n` marked requests arrived; panics after 60 s.
-    pub async fn wait_marked(&self, n: usize) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while self.marked_calls() < n {
-            assert!(
-                Instant::now() < deadline,
-                "stub saw {} marked calls, wanted {n}",
-                self.marked_calls()
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
     /// Lets the held first request finish its stream (a permit is stored when nobody waits yet).
     pub fn release_first(&self) {
         self.inner.release.notify_one();
