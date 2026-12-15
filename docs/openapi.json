@@ -890,7 +890,14 @@
             "type": "string"
           },
           "context_window_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "conversation_id": {
             "format": "uuid",
@@ -908,7 +915,14 @@
             "type": "string"
           },
           "dropped": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "ended_at": {
             "oneOf": [
@@ -924,7 +938,14 @@
             "type": "string"
           },
           "input_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "enum": [
@@ -953,13 +974,34 @@
             "type": "string"
           },
           "model": {
-            "type": "string"
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "model_calls": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "open_tools": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "outcome": {
             "oneOf": [
@@ -979,7 +1021,14 @@
             ]
           },
           "output_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "parent_turn_id": {
             "oneOf": [
@@ -992,7 +1041,14 @@
             ]
           },
           "pending_approvals": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run": {
             "oneOf": [
@@ -35616,7 +35672,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -36101,7 +36157,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {

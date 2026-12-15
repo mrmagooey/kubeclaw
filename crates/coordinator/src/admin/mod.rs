@@ -32,6 +32,7 @@ pub mod openapi;
 pub use access::RouteSpec;
 mod access_grant_routes;
 pub mod activity_api;
+mod activity_forward;
 mod agent_routes;
 pub mod agent_run_api;
 mod api_key_routes;
@@ -287,6 +288,9 @@ pub struct AdminState {
     pub audit_export_streams: audit_export::AuditExportStreams,
     /// The conversations a principal is a roster member of, for the activity API's member level (spec 6.1).
     pub member_source: Arc<dyn crate::activity::access::MemberSource>,
+    /// Active mode only (HA R10): the forwarder the activity routes send a per-turn read through to the coordinator that owns the turn.
+    /// `None` in single mode, where no activity route ever forwards or reads `turn` rows.
+    pub forwarder: Option<Arc<crate::forward::Forwarder>>,
     /// How often an approvals stream sends a keepalive and re-checks its credential (spec section 4.5).
     pub approval_keepalive: Duration,
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
@@ -362,6 +366,7 @@ impl AdminState {
             run_event_poll: run_events::POLL,
             audit_export_streams: audit_export::AuditExportStreams::default(),
             member_source: Arc::new(crate::activity::access::NoMembers),
+            forwarder: None,
             approval_keepalive: sse::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
             signal_bus: crate::signal_bus::SignalBus::new(),
@@ -395,6 +400,12 @@ impl AdminState {
     /// Test-only: shortens the approvals stream keepalive (and so its credential re-check interval).
     pub fn with_approval_keepalive(mut self, d: Duration) -> Self {
         self.approval_keepalive = d;
+        self
+    }
+
+    /// Active mode: the forwarder activity detail and per-turn streams are sent through (`None` keeps every activity route local).
+    pub fn with_forwarder(mut self, forwarder: Option<Arc<crate::forward::Forwarder>>) -> Self {
+        self.forwarder = forwarder;
         self
     }
 

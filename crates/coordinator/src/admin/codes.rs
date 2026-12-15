@@ -724,6 +724,12 @@ pub const CODES: &[CodeSpec] = &[
     ),
     r("kubernetes_unavailable", 503, 5, "the PVC listing failed"),
     r(
+        "owner_unavailable",
+        503,
+        2,
+        "the coordinator that runs the turn could not be reached",
+    ),
+    r(
         "secret_store_unavailable",
         503,
         5,

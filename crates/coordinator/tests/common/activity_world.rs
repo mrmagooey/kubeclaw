@@ -282,6 +282,14 @@ pub struct Sse {
 }
 
 impl Sse {
+    /// A reader over a response the caller made (another listener, extra headers).
+    pub fn from_response(resp: reqwest::Response) -> Sse {
+        Sse {
+            resp,
+            buf: String::new(),
+        }
+    }
+
     pub async fn open(
         aw: &AW,
         bearer: &str,

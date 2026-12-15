@@ -1,0 +1,821 @@
+//! Activity in active mode (HA R10 task 5): the list reads `turn` rows, so every coordinator lists every turn (HA-D14); a turn's detail
+//! and its per-turn event stream are served by the coordinator that owns the turn; the unfiltered stream stays local. Replicas here are
+//! real admin routers over one database, each with its own activity hub and `Forwarder`.
+
+mod common;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::response::Response;
+use axum::routing::get;
+use common::activity_world::{activity_audit, info, tool_pair, Members, Sse};
+use common::approvals_world::{seed_password, CHAN, PASSWORD};
+use common::forward_world::Counting;
+use kubeclaw_coordinator::activity::{ActivityHub, ActivityTurn};
+use kubeclaw_coordinator::forward::{Forwarder, PgOwners, FORWARD_HEADER};
+use kubeclaw_coordinator::turn::control::TurnControl;
+use kubeclaw_store::coordinator_instance::{register, NewInstance};
+use kubeclaw_store::PrincipalId;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Rep {
+    id: Uuid,
+    addr: SocketAddr,
+    hub: Arc<ActivityHub>,
+    lookups: Arc<Counting>,
+}
+
+struct FW {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    http: reqwest::Client,
+    members: Arc<Members>,
+    alice: PrincipalId,
+    bob: PrincipalId,
+    carol: PrincipalId,
+    alice_t: String,
+    bob_t: String,
+    carol_t: String,
+    root_t: String,
+    root: PrincipalId,
+    a: Rep,
+    b: Rep,
+}
+
+async fn register_instance(pool: &PgPool, id: Uuid, port: u16) {
+    register(
+        pool,
+        &NewInstance {
+            id,
+            pod_name: format!("pod-{id}"),
+            pod_ip: "127.0.0.1".into(),
+            gateway_port: i32::from(port),
+            admin_port: i32::from(port),
+            grpc_port: 9004,
+            tls: false,
+            binary_version: "0.1.0".into(),
+            schema_version: 118,
+            mode: "active".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// One replica: an admin router with its own hub and a forwarder (`active`), registered with its admin port.
+async fn replica(pool: &PgPool, members: &Arc<Members>, active: bool) -> Rep {
+    let id = Uuid::new_v4();
+    let lookups = Counting::new(Arc::new(PgOwners(pool.clone())));
+    let fwd = Forwarder::new(lookups.clone(), id, Duration::from_secs(2));
+    let turns = Arc::new(TurnControl::default());
+    let hub = turns.activity().clone();
+    let src = members.clone();
+    let addr = common::spawn_admin_server_tuned(pool.clone(), turns, move |s| {
+        let s = s.with_member_source(src);
+        s.with_forwarder(active.then_some(fwd))
+    })
+    .await;
+    register_instance(pool, id, addr.port()).await;
+    Rep {
+        id,
+        addr,
+        hub,
+        lookups,
+    }
+}
+
+async fn world() -> FW {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    common::insert_channel(&pool, CHAN).await;
+    let mut ids = Vec::new();
+    for name in ["alice", "bob", "carol", "root"] {
+        let p = common::insert_user(&pool, name).await;
+        seed_password(&pool, p).await;
+        ids.push(p);
+    }
+    common::grant_role(&pool, "user", &ids[3].0.to_string(), "read", "admin:turns").await;
+    let members = Arc::new(Members::default());
+    let a = replica(&pool, &members, true).await;
+    let b = replica(&pool, &members, true).await;
+    let mut tokens = Vec::new();
+    for name in ["alice", "bob", "carol", "root"] {
+        tokens.push(common::http_login(a.addr, name, PASSWORD).await);
+    }
+    FW {
+        pool,
+        _g: g,
+        http: reqwest::Client::new(),
+        members,
+        alice: ids[0],
+        bob: ids[1],
+        carol: ids[2],
+        root: ids[3],
+        alice_t: tokens[0].clone(),
+        bob_t: tokens[1].clone(),
+        carol_t: tokens[2].clone(),
+        root_t: tokens[3].clone(),
+        a,
+        b,
+    }
+}
+
+async fn conversation(pool: &PgPool) -> Uuid {
+    let r = format!("ref-{}", Uuid::new_v4());
+    kubeclaw_store::conversation::load_or_create_conversation(pool, CHAN, &r)
+        .await
+        .unwrap()
+        .0
+}
+
+/// Output settings of the test instance.
+async fn set_output(w: &FW, detail: bool, members: bool) {
+    sqlx::query("UPDATE channel_instance SET output = $2::jsonb WHERE id = $1")
+        .bind(CHAN)
+        .bind(json!({"activity_detail": detail, "activity_members": members}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+/// A `turn` row; `ended` set means it ended, `conv` `None` leaves the conversation id unset.
+async fn row(
+    pool: &PgPool,
+    owner: Uuid,
+    user: PrincipalId,
+    conv: Option<Uuid>,
+    kind: &str,
+    ended: bool,
+    minutes_ago: i64,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let (state, reason, ended_at) = if ended {
+        ("ended", Some("completed"), "now()")
+    } else {
+        ("running", None, "NULL")
+    };
+    sqlx::query(&format!(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, state, end_reason, ended_at, \
+                           owner_instance, lease_until, started_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, {ended_at}, $9, now() + interval '1 minute', now() - make_interval(mins => $10::int))"
+    ))
+    .bind(id)
+    .bind(kind)
+    .bind(CHAN)
+    .bind(format!("room-{id}"))
+    .bind(user.0)
+    .bind(conv)
+    .bind(state)
+    .bind(reason)
+    .bind(owner)
+    .bind(i32::try_from(minutes_ago).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+/// A turn `rep` runs: its row and its hub entry (detail allowed), owned by alice.
+async fn own(w: &FW, rep: &Rep, detail: bool) -> (Uuid, Uuid, ActivityTurn) {
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, rep.id, w.alice, Some(conv), "inbound", false, 1).await;
+    let entry = rep
+        .hub
+        .open(info(&id.to_string(), w.alice, conv, detail, false));
+    (id, conv, entry)
+}
+
+fn url(rep: &Rep, path: &str) -> String {
+    format!("http://{}{}", rep.addr, path)
+}
+
+async fn get_as(http: &reqwest::Client, rep: &Rep, token: &str, path: &str) -> (u16, Value) {
+    let r = http
+        .get(url(rep, path))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+async fn open_stream(
+    http: &reqwest::Client,
+    rep: &Rep,
+    token: &str,
+    query: &str,
+    last: Option<&str>,
+) -> (reqwest::header::HeaderMap, Sse) {
+    let mut req = http
+        .get(url(rep, &format!("/v1/activity/events?{query}")))
+        .bearer_auth(token);
+    if let Some(l) = last {
+        req = req.header("Last-Event-ID", l);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    (resp.headers().clone(), Sse::from_response(resp))
+}
+
+async fn mint_key(w: &FW) -> String {
+    let r = w
+        .http
+        .post(url(&w.a, "/v1/api-keys"))
+        .bearer_auth(&w.alice_t)
+        .json(&json!({"name": "k", "approvals": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    r.json::<Value>().await.unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn ids(v: &Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------- detail
+
+#[tokio::test]
+async fn activity_detail_on_b_for_a_turn_owned_by_a_is_served_by_a() {
+    let w = world().await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    tool_pair(&entry, "c1", json!({"q": 1}));
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{id}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // The owner's view: A's epoch, at detail, with the buffered events.
+    assert_eq!(v["epoch"], w.a.hub.epoch());
+    assert_ne!(v["epoch"], w.b.hub.epoch());
+    assert_eq!(v["turn"]["level"], "detail");
+    assert_eq!(v["turn"]["id"], id.to_string());
+    assert!(!v["events"].as_array().unwrap().is_empty());
+    assert!(w.b.hub.turn_ids().is_empty(), "B never copies the entry");
+    // An admin's first detail read writes one audit row, on A, however many times it is read and through whom.
+    for rep in [&w.b, &w.b, &w.a] {
+        let (status, v) =
+            get_as(&w.http, rep, &w.root_t, &format!("/v1/activity/turns/{id}")).await;
+        assert_eq!((status, v["turn"]["level"].as_str()), (200, Some("detail")));
+    }
+    let rows = activity_audit(&w.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, w.root.0);
+}
+
+#[tokio::test]
+async fn the_forwarded_detail_keeps_visibility_a_stranger_gets_the_same_404_as_for_an_unknown_turn()
+{
+    let w = world().await;
+    let (id, _, _entry) = own(&w, &w.a, true).await;
+    let (s1, b1) = get_as(&w.http, &w.b, &w.bob_t, &format!("/v1/activity/turns/{id}")).await;
+    let (s2, b2) = get_as(
+        &w.http,
+        &w.b,
+        &w.bob_t,
+        &format!("/v1/activity/turns/{}", Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!((s1, s2), (404, 404));
+    assert_eq!(b1, b2);
+    assert_eq!(b1["code"], "not_found");
+}
+
+#[tokio::test]
+async fn an_unauthenticated_caller_causes_no_lookup_and_no_connect() {
+    let w = world().await;
+    // A turn whose owner accepts connections and counts them.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let n = accepted.clone();
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            n.fetch_add(1, Ordering::SeqCst);
+            held.push(s);
+        }
+    });
+    let owner = Uuid::new_v4();
+    register_instance(&w.pool, owner, port).await;
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, owner, w.alice, Some(conv), "inbound", false, 1).await;
+    for path in [
+        format!("/v1/activity/turns/{id}"),
+        format!("/v1/activity/events?turn={id}"),
+    ] {
+        for token in [None, Some("nonsense")] {
+            let mut r = w.http.get(url(&w.b, &path));
+            if let Some(t) = token {
+                r = r.bearer_auth(t);
+            }
+            assert_eq!(r.send().await.unwrap().status(), 401, "{path}");
+        }
+    }
+    assert_eq!(w.b.lookups.count(), 0);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_api_key_is_refused_before_any_forward() {
+    let w = world().await;
+    let (id, _, _entry) = own(&w, &w.a, true).await;
+    let key = mint_key(&w).await;
+    for path in [
+        format!("/v1/activity/turns/{id}"),
+        format!("/v1/activity/events?turn={id}"),
+    ] {
+        let (status, v) = get_as(&w.http, &w.b, &key, &path).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (403, Some("session_required")),
+            "{path}"
+        );
+    }
+    assert_eq!(w.b.lookups.count(), 0);
+}
+
+#[tokio::test]
+async fn a_guarded_detail_request_never_forwards() {
+    let w = world().await;
+    let (id, _, _entry) = own(&w, &w.a, true).await;
+    for path in [format!("/v1/activity/turns/{id}")] {
+        let r = w
+            .http
+            .get(url(&w.b, &path))
+            .bearer_auth(&w.alice_t)
+            .header(FORWARD_HEADER, Uuid::new_v4().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+    }
+    let r = w
+        .http
+        .get(url(&w.b, &format!("/v1/activity/events?turn={id}")))
+        .bearer_auth(&w.alice_t)
+        .header(FORWARD_HEADER, Uuid::new_v4().to_string())
+        .send()
+        .await
+        .unwrap();
+    // The stream answers locally (an empty snapshot, as for any turn the hub does not hold).
+    assert_eq!(r.status(), 200);
+    assert_eq!(w.b.lookups.count(), 0);
+}
+
+#[tokio::test]
+async fn detail_for_a_turn_whose_owner_is_dead_is_404() {
+    let w = world().await;
+    let (id, _, _entry) = own(&w, &w.a, true).await;
+    sqlx::query("UPDATE coordinator_instance SET stopped_at = now() WHERE id = $1")
+        .bind(w.a.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{id}"),
+    )
+    .await;
+    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+}
+
+#[tokio::test]
+async fn a_turn_this_coordinator_owns_but_does_not_hold_is_404() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, w.b.id, w.alice, Some(conv), "inbound", false, 1).await;
+    let (status, _) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{id}"),
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn detail_for_an_unreachable_owner_is_503_owner_unavailable() {
+    let w = world().await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let dead = Uuid::new_v4();
+    register_instance(&w.pool, dead, port).await;
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, dead, w.alice, Some(conv), "inbound", false, 1).await;
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{id}"),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (503, Some("owner_unavailable")),
+        "{v}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------- stream
+
+#[tokio::test]
+async fn a_per_turn_event_stream_on_b_follows_the_turn_on_a() {
+    let w = world().await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    let (headers, mut sse) =
+        open_stream(&w.http, &w.b, &w.alice_t, &format!("turn={id}"), None).await;
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let first = sse.next().await;
+    assert_eq!(first.name, "snapshot");
+    assert_eq!(first.data["epoch"], w.a.hub.epoch());
+    assert_eq!(ids(&first.data), [id.to_string()]);
+    tool_pair(&entry, "c1", json!({}));
+    let ev = sse.next().await;
+    assert_eq!(ev.name, "tool.started");
+    let last = ev.id.clone().unwrap();
+    assert!(last.starts_with(w.a.hub.epoch()), "{last}");
+    assert_eq!(sse.next().await.name, "tool.finished");
+    drop(sse);
+    // A new event while disconnected; the resume carries A's epoch and replays what was missed, with no snapshot.
+    tool_pair(&entry, "c2", json!({}));
+    let (_, mut again) = open_stream(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("turn={id}"),
+        Some(&last),
+    )
+    .await;
+    assert_eq!(
+        again.next().await.name,
+        "tool.finished",
+        "the rest of c1 first"
+    );
+    let next = again.next().await;
+    assert_eq!(
+        (next.name.as_str(), next.data["call_id"].as_str()),
+        ("tool.started", Some("c2"))
+    );
+}
+
+#[tokio::test]
+async fn a_per_turn_stream_ends_when_the_owner_connection_drops_and_the_client_reconnects_to_the_new_owner(
+) {
+    let w = world().await;
+    // The first owner is a stub that sends one frame and closes.
+    let app = axum::Router::new().route(
+        "/v1/activity/events",
+        get(|| async {
+            let frame = "id: old-1\nevent: snapshot\ndata: {\"epoch\":\"old\",\"items\":[]}\n\n";
+            let body = Body::from_stream(futures::stream::iter([Ok::<_, Infallible>(
+                bytes::Bytes::from(frame),
+            )]));
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .header("connection", "close")
+                .body(body)
+                .unwrap()
+        }),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let stub = Uuid::new_v4();
+    register_instance(&w.pool, stub, port).await;
+    let conv = conversation(&w.pool).await;
+    let id = row(&w.pool, stub, w.alice, Some(conv), "inbound", false, 1).await;
+    let (_, mut sse) = open_stream(&w.http, &w.b, &w.alice_t, &format!("turn={id}"), None).await;
+    assert_eq!(sse.next().await.name, "snapshot");
+    assert!(
+        sse.try_next(WAIT).await.is_none(),
+        "the stream ends with the owner's connection"
+    );
+    // The turn moves: the stub is gone and a new owner holds the turn.
+    server.abort();
+    let _ = server.await;
+    sqlx::query("UPDATE coordinator_instance SET stopped_at = now() WHERE id = $1")
+        .bind(stub)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let c = replica(&w.pool, &w.members, true).await;
+    let _held = c
+        .hub
+        .open(info(&id.to_string(), w.alice, conv, true, false));
+    sqlx::query("UPDATE turn SET owner_instance = $2 WHERE id = $1")
+        .bind(id)
+        .bind(c.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // The client reconnects with the old owner's id: B's cached owner refuses, B looks up afresh, and the new owner answers a reset (as for
+    // any id of another epoch) and a snapshot.
+    let (_, mut again) = open_stream(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("turn={id}"),
+        Some("old-1"),
+    )
+    .await;
+    let reset = again.next().await;
+    assert_eq!(
+        (reset.name.as_str(), reset.data["reason"].as_str()),
+        ("reset", Some("restart"))
+    );
+    let snap = again.next().await;
+    assert_eq!(
+        (snap.name.as_str(), snap.data["epoch"].as_str()),
+        ("snapshot", Some(c.hub.epoch()))
+    );
+    assert_eq!(ids(&snap.data), [id.to_string()]);
+}
+
+#[tokio::test]
+async fn the_unfiltered_stream_on_b_shows_only_local_events() {
+    let w = world().await;
+    let (a_id, _, a_entry) = own(&w, &w.a, true).await;
+    let (b_id, _, b_entry) = own(&w, &w.b, true).await;
+    let (_, mut sse) = open_stream(&w.http, &w.b, &w.alice_t, "", None).await;
+    let snap = sse.next().await;
+    assert_eq!(snap.data["epoch"], w.b.hub.epoch());
+    assert_eq!(ids(&snap.data), [b_id.to_string()]);
+    // A's events never reach B's stream; B's own do.
+    tool_pair(&a_entry, "from-a", json!({}));
+    tool_pair(&b_entry, "from-b", json!({}));
+    let ev = sse.next().await;
+    assert_eq!(
+        (ev.name.as_str(), ev.data["call_id"].as_str()),
+        ("tool.started", Some("from-b")),
+        "{a_id}"
+    );
+    assert_eq!(
+        w.b.lookups.count(),
+        0,
+        "the unfiltered stream never consults the owner table"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------- list
+
+#[tokio::test]
+async fn the_list_on_b_shows_a_turn_owned_by_a_from_its_row_with_null_counters() {
+    let w = world().await;
+    let (id, conv, entry) = own(&w, &w.a, true).await;
+    tool_pair(&entry, "c1", json!({}));
+    let (status, v) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["epoch"], w.b.hub.epoch());
+    let item = &v["items"][0];
+    assert_eq!(ids(&v), [id.to_string()]);
+    assert_eq!(item["status"], "running");
+    assert_eq!(item["kind"], "inbound");
+    assert_eq!(item["conversation_id"], conv.to_string());
+    assert_eq!(item["channel_instance"], CHAN);
+    assert_eq!(item["user"]["username"], "alice");
+    assert_eq!(
+        item["level"], "status",
+        "a row-only entry is never at detail"
+    );
+    for k in [
+        "model",
+        "model_calls",
+        "input_tokens",
+        "output_tokens",
+        "context_window_tokens",
+        "last_input_tokens",
+        "open_tools",
+        "pending_approvals",
+        "dropped",
+    ] {
+        assert!(item[k].is_null(), "{k}: {item}");
+    }
+    // A's own list has the counters.
+    let (_, a) = get_as(&w.http, &w.a, &w.alice_t, "/v1/activity/turns").await;
+    assert_eq!(a["items"][0]["model"], "m");
+    assert!(a["items"][0]["model_calls"].is_number());
+}
+
+#[tokio::test]
+async fn the_list_prefers_the_hub_entry_over_the_row_for_a_local_turn() {
+    let w = world().await;
+    let (id, _, _entry) = own(&w, &w.b, true).await;
+    let (_, v) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns").await;
+    assert_eq!(ids(&v), [id.to_string()], "no duplicate id");
+    assert_eq!(v["items"][0]["model"], "m");
+    assert_eq!(v["items"][0]["model_calls"], 0);
+    assert_eq!(v["items"][0]["level"], "detail");
+}
+
+#[tokio::test]
+async fn a_row_only_entry_respects_owner_admin_and_member_visibility() {
+    let w = world().await;
+    // Detail and member access are on for the instance: a row-only entry still never reaches detail.
+    set_output(&w, true, true).await;
+    let (id, conv, _entry) = own(&w, &w.a, true).await;
+    w.members.set(w.bob, &[conv]);
+    for (who, token) in [
+        ("alice", &w.alice_t),
+        ("root", &w.root_t),
+        ("bob", &w.bob_t),
+    ] {
+        let (_, v) = get_as(&w.http, &w.b, token, "/v1/activity/turns").await;
+        assert_eq!(ids(&v), [id.to_string()], "{who}");
+        assert_eq!(v["items"][0]["level"], "status", "{who}");
+    }
+    let (_, v) = get_as(&w.http, &w.b, &w.carol_t, "/v1/activity/turns").await;
+    assert!(ids(&v).is_empty(), "a stranger sees nothing");
+    // With the instance's switches off, a member and (for detail) nobody else see it; owner and admin still see status.
+    set_output(&w, false, false).await;
+    let (_, v) = get_as(&w.http, &w.b, &w.bob_t, "/v1/activity/turns").await;
+    assert!(
+        ids(&v).is_empty(),
+        "members_allowed is read from the row's instance"
+    );
+    let (_, v) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns").await;
+    assert_eq!(v["items"][0]["level"], "status");
+    assert!(w.carol != w.bob);
+}
+
+#[tokio::test]
+async fn the_list_pages_over_the_union_with_one_keyset() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    let mut want = Vec::new();
+    let _local: Vec<_> = (0..2)
+        .map(|_| {
+            let id = Uuid::new_v4();
+            want.push(id.to_string());
+            w.b.hub
+                .open(info(&id.to_string(), w.alice, conv, false, false))
+        })
+        .collect();
+    for minutes in [5, 10, 15] {
+        let id = row(
+            &w.pool,
+            w.a.id,
+            w.alice,
+            Some(conv),
+            "inbound",
+            false,
+            minutes,
+        )
+        .await;
+        want.push(id.to_string());
+    }
+    // An ended row within retention is listed after the live ones.
+    want.push(
+        row(&w.pool, w.a.id, w.alice, Some(conv), "scheduled", true, 20)
+            .await
+            .to_string(),
+    );
+    let (_, all) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns?limit=100").await;
+    let full = ids(&all);
+    let mut sorted = full.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 6, "{full:?}");
+    assert_eq!(
+        &full[2..5],
+        &want[2..5],
+        "the rows follow the hub entries, newest first"
+    );
+    assert_eq!(full[5], want[5], "ended last");
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let q = match &cursor {
+            Some(c) => format!("/v1/activity/turns?limit=2&cursor={c}"),
+            None => "/v1/activity/turns?limit=2".to_string(),
+        };
+        let (status, v) = get_as(&w.http, &w.b, &w.alice_t, &q).await;
+        assert_eq!(status, 200, "{v}");
+        paged.extend(ids(&v));
+        pages += 1;
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+        assert!(pages < 10);
+    }
+    assert_eq!(paged, full);
+    assert_eq!(pages, 3);
+}
+
+#[tokio::test]
+async fn every_turn_kind_the_hub_lists_is_listed_from_its_row_and_a_row_without_a_conversation_is_not(
+) {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    let mut want = Vec::new();
+    for (kind, as_kind) in [
+        ("inbound", "inbound"),
+        ("scheduled", "scheduled"),
+        ("task_result", "task_result"),
+        ("task_group_result", "task_result"),
+    ] {
+        let id = row(&w.pool, w.a.id, w.alice, Some(conv), kind, false, 1).await;
+        want.push((id.to_string(), as_kind));
+    }
+    // Admitted, not yet attached to a conversation: the hub has no entry for it either (its key is the conversation), so it is not listed.
+    let unattached = row(&w.pool, w.a.id, w.alice, None, "inbound", false, 1).await;
+    // A maintenance row is never listed.
+    sqlx::query("UPDATE turn SET kind = 'maintenance' WHERE id = $1")
+        .bind(unattached)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (_, v) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns?limit=100").await;
+    let got: Vec<(String, String)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            (
+                i["id"].as_str().unwrap().into(),
+                i["kind"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    for (id, kind) in want {
+        assert!(got.contains(&(id.clone(), kind.to_string())), "{id}");
+    }
+    assert!(!got.iter().any(|(id, _)| *id == unattached.to_string()));
+}
+
+#[tokio::test]
+async fn single_mode_activity_list_reads_no_turn_rows() {
+    // A coordinator without a forwarder: rows owned by anyone are not read, and the list is the hub's, with every field present.
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let members = Arc::new(Members::default());
+    common::insert_channel(&pool, CHAN).await;
+    let alice = common::insert_user(&pool, "alice").await;
+    seed_password(&pool, alice).await;
+    let single = replica(&pool, &members, false).await;
+    let other = Uuid::new_v4();
+    register_instance(&pool, other, 9).await;
+    let http = reqwest::Client::new();
+    let token = common::http_login(single.addr, "alice", PASSWORD).await;
+    let conv = conversation(&pool).await;
+    let foreign = row(&pool, other, alice, Some(conv), "inbound", false, 1).await;
+    let local = Uuid::new_v4().to_string();
+    let _entry = single.hub.open(info(&local, alice, conv, false, false));
+    let (status, v) = get_as(&http, &single, &token, "/v1/activity/turns").await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&v), std::slice::from_ref(&local));
+    let mut item = v["items"][0].clone();
+    item.as_object_mut().unwrap().remove("started_at");
+    assert_eq!(
+        item,
+        json!({
+            "id": local, "kind": "inbound", "parent_turn_id": null, "run": null, "channel_instance": CHAN,
+            "conversation_id": conv.to_string(), "conversation_ref": "ref", "conversation_kind": "direct",
+            "user": {"id": alice.0.to_string(), "username": "alice", "integration": false},
+            "model": "m", "status": "running", "outcome": null, "ended_at": null, "model_calls": 0, "input_tokens": 0,
+            "output_tokens": 0, "context_window_tokens": 200000, "last_input_tokens": null, "open_tools": 0,
+            "pending_approvals": 0, "dropped": 0, "level": "status"
+        })
+    );
+    // Detail of a foreign turn is not forwarded either.
+    let (status, _) = get_as(
+        &http,
+        &single,
+        &token,
+        &format!("/v1/activity/turns/{foreign}"),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(single.lookups.count(), 0);
+}

@@ -9,6 +9,7 @@
 pub mod access;
 pub mod event;
 pub mod roster;
+mod row;
 pub mod tap;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -303,6 +304,7 @@ impl Entry {
             pending_approvals: self.pending_approvals,
             dropped: self.dropped,
             level,
+            buffered: true,
         }
     }
 }
@@ -856,6 +858,12 @@ impl ActivityHub {
         } else {
             self.count_no_entry();
         }
+    }
+
+    /// The turn ids of every entry the hub holds, whoever may see them (the activity list leaves these out of its row query: the hub's own
+    /// summary of a turn it holds is the better one).
+    pub fn turn_ids(&self) -> Vec<String> {
+        self.with_state(|st| st.entries.keys().cloned().collect())
     }
 
     /// The reader's visible entries: live first, then by `started_at` descending.

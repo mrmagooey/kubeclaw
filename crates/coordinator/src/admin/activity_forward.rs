@@ -1,0 +1,163 @@
+//! The activity routes in active mode (HA R10): a turn's detail and its per-turn event stream live in the buffer of the coordinator
+//! that runs the turn, so a request that reaches another coordinator is sent on to the owner. The list needs no forward: it reads the
+//! `turn` rows (see `activity_api::list_route`).
+//!
+//! The caller is authenticated before this module is reached (`reader_for` runs first in every handler), so an unauthenticated or
+//! wrong-credential caller never causes an owner lookup or a connect. The request is sent with the caller's own headers (the session
+//! or key travels unchanged), so the owner decides what the caller may see: a stranger gets the owner's `404 no such turn`, the same
+//! answer as for an unknown turn. The answer streams back unbuffered (`Last-Event-ID` is a header and travels with the request).
+//!
+//! What is not forwarded, and why:
+//! - the unfiltered stream (`/v1/activity/events` without `turn`) shows the entries of this coordinator's own hub only (HA-D14);
+//! - a request that carries the forward guard header is never forwarded again: the owner answers from its own hub, or `404`;
+//! - the detail and stream of a background or capability-started run (an entry with its own random turn id, which no `turn` row holds)
+//!   answer `404` on a coordinator that does not hold it, and the delegated activity list and run events read the local hub only.
+//!   TODO(R11, active-mode gate): forward them (they need the run id as the owner key) or document the gap before active mode is enabled.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use futures::StreamExt;
+use kubeclaw_store::turn::ACTIVITY_ROWS_MAX;
+use uuid::Uuid;
+
+use super::error::AdminError;
+use super::AdminState;
+use crate::activity::access::{level_for, Reader};
+use crate::activity::{EntryMeta, TurnSummary};
+use crate::forward::{
+    passthrough_headers, record_admin_forwarded, ForwardOutcome, OwnerKey, PeerRequest, Port,
+    FORWARD_HEADER,
+};
+
+/// Sends the `GET` for `turn_id` to the coordinator that owns the turn and returns its answer, or `None` when the request is to be
+/// answered here: no forwarder (single mode), a request that was forwarded already, a turn with no live owner, or one this coordinator
+/// owns (the handler's own `404 no such turn`). `Some` is the owner's answer, or `503 owner_unavailable` when the owner could not be
+/// reached after the forwarder's whole retry sequence (a frozen or dead owner never hangs the request). The handler calls this only when
+/// its own hub has no entry visible to the caller.
+///
+/// `held` is what the answer keeps until its body ends or the caller disconnects (a stream permit): it is taken only when `Some` answer
+/// streams back, so on `None` the caller still has it.
+pub(super) async fn forward_detail<P: Send + 'static>(
+    state: &AdminState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    turn_id: &str,
+    held: &mut Option<P>,
+) -> Option<Response> {
+    let forwarder = state.forwarder.as_ref()?;
+    if headers.contains_key(FORWARD_HEADER) {
+        return None;
+    }
+    let key = OwnerKey {
+        turn_id: turn_id.to_owned(),
+        agent_run: None,
+    };
+    let req = PeerRequest {
+        method: Method::GET,
+        path_and_query: uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |p| p.as_str().to_owned()),
+        headers: passthrough_headers(headers),
+        body: bytes::Bytes::new(),
+    };
+    let outcome = match forwarder.forward(&key, Port::Admin, req).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id, "activity forward: owner lookup failed");
+            ForwardOutcome::Unavailable
+        }
+    };
+    match outcome {
+        ForwardOutcome::Response { response, .. } => {
+            record_admin_forwarded("ok");
+            Some(relay(
+                response.status,
+                response.headers,
+                response.body,
+                held.take(),
+            ))
+        }
+        ForwardOutcome::Here { .. } => None,
+        ForwardOutcome::TurnEnded => {
+            record_admin_forwarded("no_owner");
+            None
+        }
+        ForwardOutcome::Unavailable => {
+            record_admin_forwarded("unreachable");
+            Some(owner_unavailable().into_response())
+        }
+    }
+}
+
+/// 503 in the admin error envelope: the owner could not be reached; the caller may retry.
+fn owner_unavailable() -> AdminError {
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "owner_unavailable",
+        "the coordinator that runs this turn could not be reached",
+    )
+}
+
+/// The owner's answer, streamed, with `held` kept until the body ends or the caller disconnects (which drops the upstream request).
+fn relay<P: Send + 'static>(
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Body,
+    held: P,
+) -> Response {
+    let stream =
+        futures::stream::unfold((body.into_data_stream(), held), |(mut s, h)| async move {
+            s.next().await.map(|item| (item, (s, h)))
+        });
+    let mut resp = Response::new(Body::from_stream(stream));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    // The owner's admin router already put its errors in the envelope; this marks the relayed answer as one so this router's net keeps it.
+    if status.is_client_error() || status.is_server_error() {
+        resp.extensions_mut().insert(super::envelope::Enveloped);
+    }
+    resp
+}
+
+/// The `turn` rows the list shows besides the local hub's entries (HA R10 decision 11): unfinished turns and ended ones within the hub's
+/// retention that the local hub does not hold, as summaries without the buffer fields, limited to what `reader` may see. Every row
+/// the reader may see is at `Status` level: detail needs the buffer, which only the owner has. Empty without a forwarder (single mode
+/// reads the hub only and issues no query).
+///
+/// A turn row without a conversation id (admitted, not yet attached to its conversation) is not listed, exactly as the hub has no
+/// entry for it before the conversation is known. The newest 512 rows of the deployment are read before the visibility filter.
+pub(super) async fn row_summaries(
+    state: &AdminState,
+    reader: &Reader,
+    conversation: Option<Uuid>,
+) -> Result<Vec<TurnSummary>, AdminError> {
+    if state.forwarder.is_none() {
+        return Ok(Vec::new());
+    }
+    let hub = state.turns.activity();
+    let retention =
+        chrono::Duration::from_std(hub.retention()).unwrap_or(chrono::Duration::days(1));
+    let since = chrono::Utc::now() - retention;
+    let exclude = hub.turn_ids();
+    let rows = kubeclaw_store::turn::activity_rows(
+        &state.pool,
+        since,
+        conversation,
+        &exclude,
+        ACTIVITY_ROWS_MAX,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "activity list: reading the turn rows failed");
+        AdminError::internal()
+    })?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let meta = EntryMeta::from_row(row)?;
+            level_for(reader, &meta)?;
+            Some(TurnSummary::from_row(&meta, row))
+        })
+        .collect())
+}

@@ -312,6 +312,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `broker_refused` | 502 | - | the secret broker refused the write |
 | `agent_run_api_unavailable` | 503 | 5 s | the `kubeclaw-api` instance is missing |
 | `kubernetes_unavailable` | 503 | 5 s | the PVC listing failed |
+| `owner_unavailable` | 503 | 2 s | the coordinator that runs the turn could not be reached (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events?turn=`) |
 | `not_healthy` | 503 | - | `GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod |
 | `secret_store_unavailable` | 503 | 5 s | the secret store cannot be reached |
 | `service_unavailable` | 503 | 5 s | a layer answered 503 without a code of its own |
@@ -1702,7 +1703,7 @@ conversation id. The keyset is a snapshot of the in-memory hub: an entry that en
 The summary: `id` (the turn id), `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
 `conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `user` (the owner as a user reference), `model`, `status` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
 `model_calls`, `input_tokens`, `output_tokens`, `context_window_tokens`, `last_input_tokens`, `open_tools` (started, not finished), `pending_approvals`, `dropped` and `level` (the reader's level, `status` or
-`detail`). It is recomputed from the entry on every read.
+`detail`). It is recomputed from the entry on every read. Fields that need the live event buffer (`model`, `model_calls`, `input_tokens`, `output_tokens`, `context_window_tokens`, `last_input_tokens`, `open_tools`, `pending_approvals`, `dropped`) are `null` when the answering coordinator does not buffer the entry; the list may include such an entry, always at `status` level.
 
 ### GET /v1/activity/turns/:turn_id
 

@@ -601,14 +601,16 @@ fn wire_forwarder(
     gateway_state: &crate::gateway::GatewayState,
     pool: &sqlx::PgPool,
     replica: Option<&Replica>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Arc<crate::forward::Forwarder>>> {
     let raw = std::env::var_os(crate::forward::PEER_CONNECT_VAR);
     let connect = crate::config::parse_peer_connect(raw.as_deref())?;
     if let Some(r) = replica.filter(|r| r.mode() == crate::config::CoordinatorMode::Active) {
         let source = Arc::new(crate::forward::PgOwners(pool.clone()));
-        gateway_state.set_forwarder(crate::forward::Forwarder::new(source, r.id(), connect));
+        let forwarder = crate::forward::Forwarder::new(source, r.id(), connect);
+        gateway_state.set_forwarder(forwarder.clone());
+        return Ok(Some(forwarder));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
@@ -829,7 +831,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_cancel_broadcast(deps.background.singletons().is_active()),
     );
     wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
-    wire_forwarder(&gateway_state, &pool, replica)?;
+    let forwarder = wire_forwarder(&gateway_state, &pool, replica)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
@@ -875,7 +877,8 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
-        .with_usage(usage.clone()),
+        .with_usage(usage.clone())
+        .with_forwarder(forwarder),
     );
 
     // The attachment blob upload server's state (spec A3).
