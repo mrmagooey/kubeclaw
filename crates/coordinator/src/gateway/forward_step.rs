@@ -237,7 +237,10 @@ async fn forward_call(state: &Arc<GatewayState>, call: Call, req: Request, next:
         metrics::record_forwarded(label);
     }
     match outcome {
-        ForwardOutcome::Response { response, .. } => {
+        ForwardOutcome::Response {
+            response, owner, ..
+        } => {
+            tracing::info!(owner = %owner, route = ?call.route, "gateway call forwarded");
             relay(response.status, response.headers, response.body, permit)
         }
         ForwardOutcome::Here { .. } => {
@@ -360,6 +363,7 @@ mod tests {
         );
         assert_eq!(result_label(&ForwardOutcome::Here { changed: false }), None);
         let r = |retried| ForwardOutcome::Response {
+            owner: uuid::Uuid::nil(),
             response: crate::forward::PeerResponse {
                 status: axum::http::StatusCode::OK,
                 headers: Default::default(),

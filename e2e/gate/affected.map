@@ -367,3 +367,13 @@ crates/coordinator/src/replica_prune.rs replica_outbound
 crates/coordinator/src/schedule/* replica_outbound
 crates/store/src/channel_session.rs replica_outbound
 crates/store/src/channel_outbound.rs replica_outbound
+crates/coordinator/src/forward.rs replica_forwarding
+crates/coordinator/src/gateway/forward_step.rs replica_forwarding
+crates/coordinator/src/gateway/peer_routes.rs replica_forwarding
+crates/coordinator/src/admin/activity_forward.rs replica_forwarding
+crates/coordinator/src/admin/live_peer.rs replica_forwarding
+crates/coordinator/src/peer_check.rs replica_forwarding
+crates/store/src/coordinator_instance.rs replica_forwarding
+crates/broker/src/peer_token.rs replica_forwarding
+deploy/components/coordinator-peers/* replica_forwarding
+e2e/manifests-replicas/* replica_forwarding

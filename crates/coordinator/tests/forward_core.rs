@@ -495,7 +495,9 @@ async fn a_different_instance_after_owner_gone_gets_exactly_one_retry() {
         .await
         .unwrap();
     match out {
-        ForwardOutcome::Response { response, retried } => {
+        ForwardOutcome::Response {
+            response, retried, ..
+        } => {
             assert!(retried);
             assert_eq!(response.status, StatusCode::OK);
         }
@@ -568,7 +570,9 @@ async fn a_421_is_retried_once_after_a_fresh_lookup() {
         .await
         .unwrap()
     {
-        ForwardOutcome::Response { response, retried } => {
+        ForwardOutcome::Response {
+            response, retried, ..
+        } => {
             assert!(retried && response.status == StatusCode::OK)
         }
         _ => panic!("expected a retried answer"),

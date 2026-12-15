@@ -176,3 +176,4 @@
 40.00 replica_conversation_slots 1
 61.00 replica_approvals 1
 45.00 replica_outbound 1
+60.00 replica_forwarding 1

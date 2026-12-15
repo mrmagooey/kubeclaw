@@ -362,6 +362,7 @@ impl Forwarder {
                 return Ok(ForwardOutcome::Response {
                     response,
                     retried: false,
+                    owner: first.instance,
                 })
             }
             Err(f) => f,
@@ -384,6 +385,7 @@ impl Forwarder {
             Ok(response) => Ok(ForwardOutcome::Response {
                 response,
                 retried: true,
+                owner: second.instance,
             }),
             Err(Failure::Io) => {
                 self.forget(&key.turn_id);
@@ -438,6 +440,8 @@ pub enum ForwardOutcome {
     Response {
         response: PeerResponse,
         retried: bool,
+        /// The instance that answered.
+        owner: Uuid,
     },
     /// This replica owns the turn: serve locally. `changed`: a fresh lookup after a failure named it.
     Here { changed: bool },
