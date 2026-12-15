@@ -4,6 +4,10 @@
 //!
 //! Active mode only (`server/loops.rs` starts it). It only reads and connects: a failure logs and sets the gauge, it never stops the
 //! process.
+//!
+//! TODO(R11, active-mode gate): the check is a bare TCP connect, so with listener TLS on the admin port it reports `admin` reachable
+//! while every forwarded activity call (plain `http://`, see `admin::activity_forward`) is refused. R11 must give the admin forward a
+//! peer trust design and make this check speak the same protocol.
 
 use std::sync::Mutex;
 use std::time::Duration;

@@ -23,9 +23,10 @@ use futures::StreamExt;
 use kubeclaw_broker::DelegationMode;
 
 use super::error::{ErrorShape, Reason};
+use super::metrics::GatewayOutcome;
 use super::permits::Pool;
 use super::wire::read_capped_body_with;
-use super::{authenticate, metrics, GatewayState};
+use super::{metrics, GatewayState};
 use crate::forward::{
     not_owner, owner_unavailable, passthrough_headers, ForwardOutcome, OwnerKey, PeerRequest, Port,
     FORWARD_HEADER,
@@ -140,7 +141,9 @@ fn call_of(state: &GatewayState, req: &Request) -> Option<Call> {
     if *req.method() != route.method() {
         return None;
     }
-    let claims = authenticate(state, req.headers()).ok()?;
+    // Quiet: a bad token falls through to the handler, which logs the refusal once.
+    let token = super::extract_token(req.headers()).ok()?;
+    let claims = state.keyring.verify_delegation_with_exp(&token).ok()?.0;
     if claims.mode != DelegationMode::Turn {
         return None;
     }
@@ -240,7 +243,7 @@ async fn forward_call(state: &Arc<GatewayState>, call: Call, req: Request, next:
         ForwardOutcome::Response {
             response, owner, ..
         } => {
-            tracing::info!(owner = %owner, route = ?call.route, "gateway call forwarded");
+            tracing::info!(owner = %owner, turn_id = %call.turn_id, route = ?call.route, "gateway call forwarded");
             relay(response.status, response.headers, response.body, permit)
         }
         ForwardOutcome::Here { .. } => {
@@ -284,6 +287,8 @@ fn relay(
     let mut resp = Response::new(Body::from_stream(held));
     *resp.status_mut() = status;
     *resp.headers_mut() = headers;
+    // The owner counts the call under its real outcome; this replica's sample is the hop.
+    resp.extensions_mut().insert(GatewayOutcome("forwarded"));
     resp
 }
 

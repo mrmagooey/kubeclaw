@@ -33,6 +33,12 @@ fn not_owner_count(reason: &str) -> f64 {
     metric_value(&format!("{NOT_OWNER}{{reason=\"{reason}\"}}"))
 }
 
+fn requests(outcome: &str) -> f64 {
+    metric_value(&format!(
+        "kubeclaw_gateway_requests_total{{route=\"messages\",outcome=\"{outcome}\"}}"
+    ))
+}
+
 fn in_flight(pool: &str) -> f64 {
     metric_value(&format!("kubeclaw_gateway_in_flight{{pool=\"{pool}\"}}"))
 }
@@ -345,6 +351,7 @@ async fn a_gateway_call_for_a_turn_owned_by_a_sent_to_b_succeeds_and_counts_agai
     assert!(one_call_rows >= 1);
 
     let (ok, audit) = (forwarded("ok"), w.audit_rows().await);
+    let (hop, served) = (requests("forwarded"), requests("ok"));
     let calls = w.upstream.calls();
     let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
     assert_eq!(r.status, 200, "{}", r.text);
@@ -361,6 +368,9 @@ async fn a_gateway_call_for_a_turn_owned_by_a_sent_to_b_succeeds_and_counts_agai
         "written once, by A"
     );
     assert_eq!(forwarded("ok") - ok, 1.0);
+    // The forwarding replica counts the hop as `forwarded`; the owner counts the call under its own outcome (one `ok`, not two).
+    assert_eq!(requests("forwarded") - hop, 1.0);
+    assert_eq!(requests("ok") - served, 1.0);
 }
 
 #[tokio::test]
@@ -724,6 +734,51 @@ async fn a_forwarded_agent_run_leaves_the_other_pool_unchanged() {
     );
     release.add_permits(1);
     assert_eq!(call.await.unwrap().status, 200);
+}
+
+#[tokio::test]
+async fn a_forwarded_agent_run_holds_the_run_permits_on_the_forwarding_replica() {
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let id = Uuid::new_v4();
+    let b = w
+        .replica_tuned(id, Arc::new(LiveTurns::default()), None, None, true, |s| {
+            s.with_agent_run_permits(1, 1)
+        })
+        .await;
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (ar, re) = (arrived.clone(), release.clone());
+    let peer = Router::new().fallback(any(move || {
+        let (ar, re) = (ar.clone(), re.clone());
+        async move {
+            ar.notify_one();
+            re.acquire().await.unwrap().forget();
+            "done"
+        }
+    }));
+    let owner = w.stub_peer(peer).await;
+    let run = running_run(&w, owner).await;
+    let token = w.mint_turn_token(&new_turn_id(), Some(run));
+    let addr = b.addr;
+    let first = {
+        let token = token.clone();
+        tokio::spawn(async move {
+            post_json(addr, "/v1/agent-runs", &token, &[], &serde_json::json!({})).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), arrived.notified())
+        .await
+        .expect("the owner was reached");
+    // The first forwarded run holds the only permit: the second is refused here, and never reaches the owner.
+    let second = post_json(addr, "/v1/agent-runs", &token, &[], &serde_json::json!({})).await;
+    assert_eq!(second.status, 429, "{}", second.text);
+    release.add_permits(1);
+    assert_eq!(first.await.unwrap().status, 200);
+    // The permits came back with the stream's end.
+    release.add_permits(1);
+    let third = post_json(addr, "/v1/agent-runs", &token, &[], &serde_json::json!({})).await;
+    assert_eq!(third.status, 200, "{}", third.text);
 }
 
 #[tokio::test]

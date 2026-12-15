@@ -1518,6 +1518,13 @@ async fn not_found() -> Response {
 async fn method_not_allowed() -> Response {
     Reason::MethodNotAllowed.into_response()
 }
+/// The peer route's other methods: the route does not exist without a forwarder (single mode keeps answering 404).
+async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<Arc<GatewayState>>) -> Response {
+    if state.forwarder().is_none() {
+        return Reason::NotFound.into_response();
+    }
+    Reason::MethodNotAllowed.into_response()
+}
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
@@ -1583,7 +1590,7 @@ pub fn router(state: Arc<GatewayState>) -> Router {
         )
         .route(
             crate::forward::LIVE_APPROVALS_PATH,
-            post(peer_routes::live_approvals).fallback(method_not_allowed),
+            post(peer_routes::live_approvals).fallback(peer_method_fallback),
         )
         .route(
             "/v1/service-token",

@@ -7,6 +7,12 @@
 //! or key travels unchanged), so the owner decides what the caller may see: a stranger gets the owner's `404 no such turn`, the same
 //! answer as for an unknown turn. The answer streams back unbuffered (`Last-Event-ID` is a header and travels with the request).
 //!
+//! TODO(R11, active-mode gate): the forward always speaks plain `http://` to the peer's admin port. With listener TLS configured
+//! (`KUBECLAW_LISTENER_TLS_CERT_FILE`/`_KEY_FILE`) the admin listener only accepts TLS, so every forwarded activity detail and stream
+//! answers 503 `owner_unavailable`. The operator's certificate names a Service, not a pod IP: R11 needs a peer trust design (pin the
+//! listener certificate or its CA and skip hostname verification behind the peer token, or a plaintext peer-only admin port) and
+//! `peer_check` must then check what the forward uses. Do not enable active mode with listener TLS before that.
+//!
 //! What is not forwarded, and why:
 //! - the unfiltered stream (`/v1/activity/events` without `turn`) shows the entries of this coordinator's own hub only (HA-D14);
 //! - a request that carries the forward guard header is never forwarded again: the owner answers from its own hub, or `404`;
@@ -106,8 +112,9 @@ fn owner_unavailable() -> AdminError {
 }
 
 /// The owner's answer, streamed, with `held` kept until the body ends or the caller disconnects (which drops the upstream request). An
-/// error answer is small: it is read whole, and marked as an envelope only when it is JSON with a string `code` (what the owner's admin
-/// router wrote); anything else (a proxy's page, a bare status) is left unmarked for this router's net to wrap.
+/// error answer is read whole, for at most `ERROR_BODY_MAX` bytes and `ERROR_BODY_WAIT`: a body over the cap, a read error or a stall
+/// past the wait leaves an empty body. It is marked as an envelope only when it is JSON with a string `code` (what the owner's admin
+/// router wrote); anything else (a proxy's page, a bare status, an empty body) is left unmarked for this router's net to wrap.
 async fn relay<P: Send + 'static>(
     status: StatusCode,
     headers: HeaderMap,
@@ -115,10 +122,13 @@ async fn relay<P: Send + 'static>(
     held: P,
 ) -> Response {
     const ERROR_BODY_MAX: usize = 64 * 1024;
+    const ERROR_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     let mut resp = if status.is_client_error() || status.is_server_error() {
-        let bytes = axum::body::to_bytes(body, ERROR_BODY_MAX)
-            .await
-            .unwrap_or_default();
+        let bytes =
+            tokio::time::timeout(ERROR_BODY_WAIT, axum::body::to_bytes(body, ERROR_BODY_MAX))
+                .await
+                .map(Result::unwrap_or_default)
+                .unwrap_or_default();
         let enveloped = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .is_some_and(|v| v.get("code").is_some_and(serde_json::Value::is_string));
@@ -145,8 +155,9 @@ async fn relay<P: Send + 'static>(
 /// reads the hub only and issues no query).
 ///
 /// A turn row without a conversation id (admitted, not yet attached to its conversation) is not listed, exactly as the hub has no
-/// entry for it before the conversation is known. The store filters by the reader (own turns, roster conversations; everything for an operator) and puts unfinished turns first before
-/// its 512-row limit; an operator's list beyond 512 rows is cut (TODO(R11): keyset in SQL).
+/// entry for it before the conversation is known. The store filters by the reader (own turns, roster conversations; everything for an
+/// operator) and puts unfinished turns first before its 512-row limit; an operator's list beyond 512 rows is cut (TODO(R11): keyset in
+/// SQL).
 pub(super) async fn row_summaries(
     state: &AdminState,
     reader: &Reader,

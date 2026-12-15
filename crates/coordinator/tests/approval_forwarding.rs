@@ -1008,6 +1008,20 @@ async fn single_mode_has_no_live_peer_and_the_registry_answers_alone() {
         assert_eq!(r.status().as_u16(), 404);
         assert!(r.text().await.unwrap().contains("not_found"));
     }
+    // Another method is 404 too in single mode (the route does not exist), and 405 once a forwarder makes it exist.
+    let r = reqwest::Client::new()
+        .get(format!("http://{addr}{LIVE_APPROVALS_PATH}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 404);
+    assert!(r.text().await.unwrap().contains("not_found"));
+    let r = reqwest::Client::new()
+        .get(format!("http://{}{LIVE_APPROVALS_PATH}", t.gw))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 405);
 }
 
 // ---- the R8 carries ----
