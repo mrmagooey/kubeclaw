@@ -285,6 +285,31 @@ async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn active_without_a_pod_ip_exits_70_before_touching_the_database_and_names_the_variable() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::empty_db_url().await;
+    for ip in [None, Some("")] {
+        let mut env = vec![
+            ("KUBECLAW_COORDINATOR_MODE", "active"),
+            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+        ];
+        env.extend(ip.map(|v| ("KUBECLAW_POD_IP", v)));
+        let mut c = Coordinator::launch(&url, &env);
+        let st = c.wait_exit(Duration::from_secs(30));
+        assert_eq!(st.code(), Some(70), "{st}: {}", c.log());
+        assert!(c.log().contains("KUBECLAW_POD_IP"), "{}", c.log());
+        assert!(!c.grpc_accepts());
+    }
+    let pool = pool_of(&url).await;
+    let migrated: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(migrated.is_none(), "the database was touched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_mode_value_is_refused() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;

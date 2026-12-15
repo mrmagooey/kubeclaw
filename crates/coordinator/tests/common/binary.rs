@@ -109,6 +109,7 @@ impl Coordinator {
             &[
                 ("KUBECLAW_COORDINATOR_MODE", "active"),
                 ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+                ("KUBECLAW_POD_IP", "127.0.0.1"),
             ],
         )
     }
@@ -118,6 +119,7 @@ impl Coordinator {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
             ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+            ("KUBECLAW_POD_IP", "127.0.0.1"),
         ];
         env.extend_from_slice(extra_env);
         Self::launch(db_url, &env)
@@ -132,6 +134,7 @@ impl Coordinator {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
             ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
+            ("KUBECLAW_POD_IP", "127.0.0.1"),
         ];
         env.extend_from_slice(extra_env);
         Self::launch_sharing(db_url, &env, keyring_json)

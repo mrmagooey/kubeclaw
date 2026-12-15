@@ -127,6 +127,23 @@ pub fn pod_identity(lookup: impl Fn(&str) -> Option<String>) -> (String, String)
     )
 }
 
+/// Active mode must know its own address: a peer forwards calls to `pod_ip`, and the `127.0.0.1` default would send them back to the caller.
+/// Refuses (exit 70) when `KUBECLAW_POD_IP` is unset or empty in active mode; single mode keeps the default.
+pub fn require_pod_ip(
+    mode: crate::config::CoordinatorMode,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    if mode == crate::config::CoordinatorMode::Active
+        && lookup("KUBECLAW_POD_IP").is_none_or(|v| v.is_empty())
+    {
+        return Err(anyhow::Error::from(StartupRefused { code: 70 }).context(
+            "KUBECLAW_POD_IP is unset or empty: an active coordinator needs its own pod address (the coordinator-peers component sets it \
+             from the status.podIP downward API)",
+        ));
+    }
+    Ok(())
+}
+
 /// Timings of the replica loops; tests shorten them.
 #[derive(Debug, Clone, Copy)]
 pub struct ReplicaTiming {
@@ -478,5 +495,20 @@ mod tests {
             pod_identity(env),
             ("kc-0".to_string(), "10.1.2.3".to_string())
         );
+    }
+
+    #[test]
+    fn active_mode_refuses_an_unset_or_empty_pod_ip() {
+        use crate::config::CoordinatorMode::{Active, Single};
+        for lookup in [None, Some(String::new())] {
+            let l = lookup.clone();
+            let err = require_pod_ip(Active, move |_| l.clone()).unwrap_err();
+            assert!(format!("{err:#}").contains("KUBECLAW_POD_IP"), "{err:#}");
+            assert_eq!(err.downcast_ref::<StartupRefused>().unwrap().code, 70);
+        }
+        require_pod_ip(Active, |_| Some("10.1.2.3".to_string())).unwrap();
+        require_pod_ip(Single, |_| None).unwrap();
+        require_pod_ip(Single, |_| Some(String::new())).unwrap();
+        assert_eq!(pod_identity(|_| None).1, "127.0.0.1");
     }
 }

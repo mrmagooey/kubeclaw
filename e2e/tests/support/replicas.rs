@@ -12,11 +12,144 @@ use super::{kube_context, kubectl, psql_scalar, wait_until, PortForward, NAMESPA
 
 const MODE_VAR: &str = "KUBECLAW_COORDINATOR_MODE";
 const ALLOW_VAR: &str = "KUBECLAW_UNSTABLE_ALLOW_ACTIVE";
+const POD_IP_VAR: &str = "KUBECLAW_POD_IP";
+const INGRESS_POLICY: &str = "coordinator-gateway-ingress";
+const EGRESS_POLICY: &str = "coordinator-egress";
 
 /// The coordinator pods of an active deployment; dropping restores single mode when `ensure_active_replicas` changed it.
 pub struct ActiveReplicas {
     pub pods: Vec<String>,
     restore_single: bool,
+    /// What `ensure_active_replicas` added of the coordinator-peers component (the pod-IP env, the two policy rules); dropping removes it.
+    added: PeerConfig,
+}
+
+/// The parts of `deploy/components/coordinator-peers` that a profile installed without the component lacks.
+#[derive(Default, Clone, Copy)]
+struct PeerConfig {
+    pod_ip_env: bool,
+    ingress_rule: bool,
+    egress_rule: bool,
+}
+
+impl PeerConfig {
+    fn any(self) -> bool {
+        self.pod_ip_env || self.ingress_rule || self.egress_rule
+    }
+}
+
+fn pod_ip_env_entry() -> serde_json::Value {
+    serde_json::json!({"name": POD_IP_VAR, "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}})
+}
+
+/// The rule the component appends: `app: coordinator` pods on the gateway and admin ports, under `from` (ingress) or `to` (egress).
+fn peer_rule(direction: &str) -> serde_json::Value {
+    serde_json::json!({
+        direction: [{"podSelector": {"matchLabels": {"app": "coordinator"}}}],
+        "ports": [{"protocol": "TCP", "port": 9002}, {"protocol": "TCP", "port": 9003}],
+    })
+}
+
+fn get_json(resource: &str) -> Result<serde_json::Value> {
+    Ok(serde_json::from_str(&k(&["get", resource, "-o", "json"])?)?)
+}
+
+fn json_patch(resource: &str, ops: serde_json::Value) -> Result<()> {
+    k(&["patch", resource, "--type=json", "-p", &ops.to_string()]).map(|_| ())
+}
+
+/// Index of the first element of `list` equal to `want` (or whose `name` is `want`'s, for env entries).
+fn position_of(
+    list: Option<&serde_json::Value>,
+    want: &serde_json::Value,
+    by_name: bool,
+) -> Option<usize> {
+    list?.as_array()?.iter().position(|v| {
+        if by_name {
+            v["name"] == want["name"]
+        } else {
+            v == want
+        }
+    })
+}
+
+const ENV_PATH: &str = "/spec/template/spec/containers/0/env";
+
+fn env_position() -> Result<Option<usize>> {
+    let d = get_json("deployment/coordinator")?;
+    Ok(position_of(d.pointer(ENV_PATH), &pod_ip_env_entry(), true))
+}
+
+fn rule_position(policy: &str, section: &str, direction: &str) -> Result<Option<usize>> {
+    let p = get_json(&format!("networkpolicy/{policy}"))?;
+    Ok(position_of(
+        p.pointer(&format!("/spec/{section}")),
+        &peer_rule(direction),
+        false,
+    ))
+}
+
+/// Adds what is missing of the component (the Deployment is scaled to 0), recording each part in `added` as it lands.
+fn add_peer_config(added: &mut PeerConfig) -> Result<()> {
+    if env_position()?.is_none() {
+        json_patch(
+            "deployment/coordinator",
+            serde_json::json!([{"op": "add", "path": format!("{ENV_PATH}/-"), "value": pod_ip_env_entry()}]),
+        )?;
+        added.pod_ip_env = true;
+    }
+    for (policy, section, direction) in [
+        (INGRESS_POLICY, "ingress", "from"),
+        (EGRESS_POLICY, "egress", "to"),
+    ] {
+        if rule_position(policy, section, direction)?.is_some() {
+            continue;
+        }
+        json_patch(
+            &format!("networkpolicy/{policy}"),
+            serde_json::json!([{"op": "add", "path": format!("/spec/{section}/-"), "value": peer_rule(direction)}]),
+        )?;
+        if section == "ingress" {
+            added.ingress_rule = true;
+        } else {
+            added.egress_rule = true;
+        }
+    }
+    Ok(())
+}
+
+/// Removes what `add_peer_config` added; an entry already gone is skipped. Every removal is attempted; the first error is returned.
+fn remove_peer_config(added: PeerConfig) -> Result<()> {
+    let mut first: Result<()> = Ok(());
+    let mut keep = |r: Result<()>| {
+        if first.is_ok() {
+            first = r;
+        }
+    };
+    if added.pod_ip_env {
+        keep(env_position().and_then(|i| match i {
+            Some(i) => json_patch(
+                "deployment/coordinator",
+                serde_json::json!([{"op": "remove", "path": format!("{ENV_PATH}/{i}")}]),
+            ),
+            None => Ok(()),
+        }));
+    }
+    for (on, policy, section, direction) in [
+        (added.ingress_rule, INGRESS_POLICY, "ingress", "from"),
+        (added.egress_rule, EGRESS_POLICY, "egress", "to"),
+    ] {
+        if on {
+            keep(rule_position(policy, section, direction).and_then(|i| match i {
+                Some(i) => json_patch(
+                    &format!("networkpolicy/{policy}"),
+                    serde_json::json!([{"op": "remove", "path": format!("/spec/{section}/{i}")}]),
+                ),
+                None => Ok(()),
+            }));
+        }
+    }
+    first
 }
 
 fn k(args: &[&str]) -> Result<String> {
@@ -114,6 +247,7 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         return Ok(ActiveReplicas {
             pods: wait_ready(want)?,
             restore_single: false,
+            added: PeerConfig::default(),
         });
     }
     let was_active = mode_is_active()?;
@@ -121,6 +255,7 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
     let mut guard = ActiveReplicas {
         pods: Vec::new(),
         restore_single: !was_active,
+        added: PeerConfig::default(),
     };
     scale(0)?;
     wait_no_pods()?;
@@ -131,6 +266,9 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         &format!("{MODE_VAR}=active"),
         &format!("{ALLOW_VAR}=1"),
     ])?;
+    // Active replicas reach each other at their pod IP: a profile installed without the coordinator-peers component gets its parts here.
+    // Each part is recorded in the guard right after it is added, so a failure midway still removes exactly what was added.
+    add_peer_config(&mut guard.added)?;
     scale(n)?;
     guard.pods = wait_ready(want)?;
     Ok(guard)
@@ -138,19 +276,28 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
 
 impl Drop for ActiveReplicas {
     fn drop(&mut self) {
-        if !self.restore_single {
+        if !self.restore_single && !self.added.any() {
             return;
         }
         let run = || -> Result<()> {
             scale(0)?;
             wait_no_pods()?;
-            k(&[
-                "set",
-                "env",
-                "deployment/coordinator",
-                &format!("{MODE_VAR}-"),
-                &format!("{ALLOW_VAR}-"),
-            ])?;
+            let mode = if self.restore_single {
+                k(&[
+                    "set",
+                    "env",
+                    "deployment/coordinator",
+                    &format!("{MODE_VAR}-"),
+                    &format!("{ALLOW_VAR}-"),
+                ])
+                .map(|_| ())
+            } else {
+                Ok(())
+            };
+            // Both removals are attempted before either error is reported.
+            let peers = remove_peer_config(self.added);
+            mode?;
+            peers?;
             scale(1)?;
             wait_ready(1).map(|_| ())
         };
