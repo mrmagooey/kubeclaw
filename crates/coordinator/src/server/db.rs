@@ -10,7 +10,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::EarlyHealth;
+use super::{release_gate, EarlyHealth};
 use crate::config::CoordinatorMode;
 use crate::readiness::Readiness;
 use crate::replica::{open_instance_session, InstanceLockHeld, Replica, StartupRefused};
@@ -123,12 +123,24 @@ async fn database_stage(
     locks: Locks,
     readiness: Readiness,
     early_health: Option<EarlyHealth>,
-) -> anyhow::Result<Database> {
+    shutdown: Shutdown,
+) -> anyhow::Result<Option<Database>> {
     let pool = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
         .connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
+    // Before the gate: a database newer than this binary can never be migrated by it, so no waiting helps (exit 70).
+    release_gate::refuse_newer_schema(
+        kubeclaw_store::applied_schema_version_or_none(&pool)
+            .await
+            .context("reading the applied schema version")?,
+        kubeclaw_store::known_schema_version(),
+    )?;
+    // The release gate and the mode gate (HA-D6): before the replica row exists, so a waiting binary shows no row.
+    if !release_gate::wait(&pool, config, &readiness, shutdown).await? {
+        return Ok(None);
+    }
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;
@@ -160,13 +172,13 @@ async fn database_stage(
     }
     // No approval sweep here: a live peer may own pending approvals. Recovery cancels the pending approvals of a dead owner's turns
     // (per recovered turn, and `cancel_pending_for_dead_owners`; docs/specs/2026-12-11-v2-coordinator-ha.md HA-D5).
-    Ok(Database {
+    Ok(Some(Database {
         pool,
         readiness,
         singleton,
         replica,
         early_health,
-    })
+    }))
 }
 
 /// [`open_database_with_tls`] with the listener TLS loaded from `config.listener_tls` here (tests; the binary passes the acceptor
@@ -204,13 +216,15 @@ async fn open_with(
     let readiness = Readiness::new(crate::readiness::CHECK_INTERVAL);
     readiness.set_phase("migrating");
     let early_health = if bind_early {
-        EarlyHealth::bind(config, tls, readiness.clone(), shutdown).await
+        EarlyHealth::bind(config, tls, readiness.clone(), shutdown.clone()).await
     } else {
         None
     };
-    Ok(Opened::Ready(Box::new(
-        database_stage(config, locks, readiness, early_health).await?,
-    )))
+    let Some(database) = database_stage(config, locks, readiness, early_health, shutdown).await?
+    else {
+        return Ok(Opened::Shutdown);
+    };
+    Ok(Opened::Ready(Box::new(database)))
 }
 
 impl Database {
