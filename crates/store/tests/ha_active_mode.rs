@@ -540,11 +540,29 @@ fn known_schema_version_is_119() {
 async fn activity_rows_pages_with_the_keyset_and_neither_repeats_nor_skips() {
     let w = world().await;
     let owner = Uuid::new_v4();
-    // 600 rows: a third unfinished, the rest ended; every `at` repeated so the id tiebreak is exercised.
+    // 600 rows: a third unfinished, the rest ended.
     for i in 0..600i64 {
         let ended = if i % 3 == 0 { None } else { Some(10 + (i % 7)) };
         turn_of(&w, "inbound", ended, owner).await;
     }
+    // Groups of 50 rows share one `at` (one fixed second each), so the id tiebreak decides inside a group. The page size 97 puts a
+    // page boundary inside a tied group in both the unfinished block (rows 0..200: boundaries 97, 194) and the ended block (200..600).
+    for (state_filter, column) in [("<> 'ended'", "started_at"), ("= 'ended'", "ended_at")] {
+        sqlx::query(&format!(
+            "UPDATE turn t SET {column} = now() - interval '20 seconds' - (n.rn / 50) * interval '1 second' \
+             FROM (SELECT id, (row_number() OVER (ORDER BY id) - 1) AS rn FROM turn WHERE state {state_filter}) n WHERE t.id = n.id"
+        ))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    let tied: i64 = sqlx::query_scalar(
+        "SELECT max(c) FROM (SELECT count(*) AS c FROM turn GROUP BY state = 'ended', COALESCE(ended_at, started_at)) g",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(tied >= 50, "groups share one `at`: {tied}");
     let since = Utc::now() - Dur::seconds(300);
     let all = activity_rows(
         &w.pool,
