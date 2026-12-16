@@ -7,11 +7,8 @@
 //! or key travels unchanged), so the owner decides what the caller may see: a stranger gets the owner's `404 no such turn`, the same
 //! answer as for an unknown turn. The answer streams back unbuffered (`Last-Event-ID` is a header and travels with the request).
 //!
-//! TODO(R11, active-mode gate): the forward always speaks plain `http://` to the peer's admin port. With listener TLS configured
-//! (`KUBECLAW_LISTENER_TLS_CERT_FILE`/`_KEY_FILE`) the admin listener only accepts TLS, so every forwarded activity detail and stream
-//! answers 503 `owner_unavailable`. The operator's certificate names a Service, not a pod IP: R11 needs a peer trust design (pin the
-//! listener certificate or its CA and skip hostname verification behind the peer token, or a plaintext peer-only admin port) and
-//! `peer_check` must then check what the forward uses. Do not enable active mode with listener TLS before that.
+//! Note (HA-D24): the forward always speaks plain `http://` to the peer's admin port. That is correct because active mode refuses
+//! listener TLS at startup (`replica::refuse_listener_tls`, exit 70); a peer trust design for TLS is a follow-up.
 //!
 //! What is not forwarded, and why:
 //! - the unfiltered stream (`/v1/activity/events` without `turn`) shows the entries of this coordinator's own hub only (HA-D14);

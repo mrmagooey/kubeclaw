@@ -144,6 +144,25 @@ pub fn require_pod_ip(
     Ok(())
 }
 
+/// Active mode serves its admin and gateway forwards over plain `http://` and `peer_check` is a bare TCP connect (HA-D24), so listener
+/// TLS (`KUBECLAW_LISTENER_TLS_CERT_FILE`/`_KEY_FILE`) is refused with several coordinators: exit 70 naming both variables.
+/// Single mode is never refused.
+pub fn refuse_listener_tls(
+    mode: crate::config::CoordinatorMode,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    let set = |k: &str| lookup(k).is_some_and(|v| !v.is_empty());
+    if mode == crate::config::CoordinatorMode::Active
+        && (set("KUBECLAW_LISTENER_TLS_CERT_FILE") || set("KUBECLAW_LISTENER_TLS_KEY_FILE"))
+    {
+        return Err(anyhow::Error::from(StartupRefused { code: 70 }).context(
+            "KUBECLAW_LISTENER_TLS_CERT_FILE / KUBECLAW_LISTENER_TLS_KEY_FILE are set: listener TLS is unsupported with several coordinators \
+             (peers forward over plain http); unset both or run KUBECLAW_COORDINATOR_MODE=single",
+        ));
+    }
+    Ok(())
+}
+
 /// Timings of the replica loops; tests shorten them.
 #[derive(Debug, Clone, Copy)]
 pub struct ReplicaTiming {
@@ -475,6 +494,29 @@ async fn heartbeat_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuse_listener_tls_in_active_mode_names_both_variables() {
+        use crate::config::CoordinatorMode::Active;
+        for (cert, key) in [(Some("/c"), None), (None, Some("/k")), (Some("/c"), Some("/k"))] {
+            let e = refuse_listener_tls(Active, |k| match k {
+                "KUBECLAW_LISTENER_TLS_CERT_FILE" => cert.map(String::from),
+                "KUBECLAW_LISTENER_TLS_KEY_FILE" => key.map(String::from),
+                _ => None,
+            })
+            .unwrap_err();
+            let text = format!("{e:#}");
+            assert!(text.contains("KUBECLAW_LISTENER_TLS_CERT_FILE") && text.contains("KUBECLAW_LISTENER_TLS_KEY_FILE"), "{text}");
+            assert_eq!(e.downcast_ref::<StartupRefused>().map(|r| r.code), Some(70));
+        }
+        assert!(refuse_listener_tls(Active, |_| None).is_ok());
+        assert!(refuse_listener_tls(Active, |_| Some(String::new())).is_ok());
+    }
+
+    #[test]
+    fn single_mode_with_listener_tls_is_not_refused() {
+        assert!(refuse_listener_tls(crate::config::CoordinatorMode::Single, |_| Some("/x".into())).is_ok());
+    }
 
     #[test]
     fn pod_identity_defaults_are_local_when_the_environment_is_empty() {

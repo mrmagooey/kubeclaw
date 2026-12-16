@@ -1152,6 +1152,23 @@ pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::
     }
 }
 
+/// `KUBECLAW_COORDINATOR_DRAIN_SECONDS`: how long an active replica drains after a stop signal, `0..=600`, default 120.
+/// Single mode has no drain: a valid value is ignored (one INFO line) and the result is 0; an unparsable or out-of-range value
+/// fails startup in both modes.
+pub fn parse_drain(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode) -> anyhow::Result<std::time::Duration> {
+    let seconds = parse_bounded_seconds("KUBECLAW_COORDINATOR_DRAIN_SECONDS", raw, DEFAULT_DRAIN_SECONDS, 0, 600)?;
+    if mode == CoordinatorMode::Single {
+        if raw.is_some() {
+            tracing::info!("KUBECLAW_COORDINATOR_DRAIN_SECONDS is ignored in single mode");
+        }
+        return Ok(std::time::Duration::ZERO);
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+/// The active-mode drain window when `KUBECLAW_COORDINATOR_DRAIN_SECONDS` is unset.
+pub const DEFAULT_DRAIN_SECONDS: u64 = 120;
+
 /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook): default 2000, `500..=10000`.
 pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
     parse_bounded_seconds("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
@@ -1804,6 +1821,48 @@ mod tests {
     #[test]
     fn the_gate_alone_changes_nothing() {
         assert_eq!(parse_mode(None, true).unwrap(), CoordinatorMode::Single);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn parse_drain_bounds_and_single_mode_ignores_a_valid_value() {
+        use std::time::Duration;
+        let logs = Captured::default();
+        let sub = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        let active = CoordinatorMode::Active;
+        let single = CoordinatorMode::Single;
+        assert_eq!(parse_drain(None, active).unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_drain(Some(&os("0")), active).unwrap(), Duration::ZERO);
+        assert_eq!(parse_drain(Some(&os("600")), active).unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_drain(None, single).unwrap(), Duration::ZERO);
+        assert!(logs.0.lock().unwrap().is_empty(), "an unset value logs nothing");
+        for mode in [active, single] {
+            for bad in ["601", "-1", "1.5", "", "2m"] {
+                let e = parse_drain(Some(&os(bad)), mode).unwrap_err().to_string();
+                assert!(e.contains("KUBECLAW_COORDINATOR_DRAIN_SECONDS"), "{mode:?} {bad}: {e}");
+            }
+        }
+        assert_eq!(parse_drain(Some(&os("30")), single).unwrap(), Duration::ZERO);
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert_eq!(text.matches("is ignored in single mode").count(), 1, "{text}");
     }
 
     #[test]

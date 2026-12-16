@@ -87,6 +87,8 @@ pub struct Wiring {
     pub agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
     /// The signal bus (HA R6): no connection until `spawn_background_loops` starts it, so a test `Wiring` runs on polls alone.
     pub signal_bus: Arc<crate::signal_bus::SignalBus>,
+    /// The drain window after a stop signal (zero in single mode); read by `serve`.
+    pub drain: std::time::Duration,
 }
 
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
@@ -736,6 +738,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         thinking_budget,
         large_attachment_max_bytes,
         default_system_prompt,
+        drain,
     } = params;
     let Externals {
         jobs,
@@ -912,6 +915,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
         large_reads,
         agent_launcher,
         signal_bus,
+        drain,
     })
 }
 

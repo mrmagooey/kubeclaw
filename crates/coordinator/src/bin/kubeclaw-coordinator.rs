@@ -391,6 +391,7 @@ async fn run_server_inner(
     let params = StartupParams::from_env()?;
     // Before any database access: an active replica without its pod address would register 127.0.0.1 and be forwarded to by peers.
     kubeclaw_coordinator::replica::require_pod_ip(params.config.mode, |k| std::env::var(k).ok())?;
+    kubeclaw_coordinator::replica::refuse_listener_tls(params.config.mode, |k| std::env::var(k).ok())?;
     let tls = params.listener_tls.as_ref().map(|t| t.acceptor.clone());
     let mut db = match open_database_with_tls(&params.config, shutdown.clone(), tls).await? {
         Opened::Ready(db) => db,
