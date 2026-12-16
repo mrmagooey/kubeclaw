@@ -312,6 +312,9 @@ async fn single_mode_never_starts_the_peer_check() {
         "single mode ran the peer check\n{}",
         single.log()
     );
+    // Switching modes is a full stop (HA-D6): the active replica waits while a single-mode one is alive.
+    single.sigterm();
+    single.wait_exit(START);
     let mut active =
         Coordinator::launch_active_with(&url, &[("KUBECLAW_COORDINATOR_LEADER_POLL_MS", "500")]);
     active.wait_ready(START);

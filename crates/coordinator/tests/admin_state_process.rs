@@ -277,12 +277,6 @@ async fn the_registry_poller_runs_in_active_mode_and_not_in_single_mode() {
         &[("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", &stub.base_url())],
     );
     single.wait_ready(START);
-    let mut active_replica = active(&url, &stub);
-    active_replica.wait_ready(START);
-    until("the active replica's registry_sync pass", || async {
-        (active_replica.metric(SYNC_OK).unwrap_or(0.0) >= 1.0).then_some(())
-    })
-    .await;
     // The single replica's metrics endpoint must be up, or the absence below proves nothing (`metric` is `None` for a failed scrape).
     until("the single replica's metrics are up", || async {
         single
@@ -291,15 +285,24 @@ async fn the_registry_poller_runs_in_active_mode_and_not_in_single_mode() {
             .map(|_| ())
     })
     .await;
+    assert!(
+        single.metric(RUNNING).is_none(),
+        "single mode ran the poller\n{}",
+        single.log()
+    );
+    // Switching modes is a full stop (HA-D6): the active replica waits while a single-mode one is alive.
+    single.sigterm();
+    single.wait_exit(START);
+    let mut active_replica = active(&url, &stub);
+    active_replica.wait_ready(START);
+    until("the active replica's registry_sync pass", || async {
+        (active_replica.metric(SYNC_OK).unwrap_or(0.0) >= 1.0).then_some(())
+    })
+    .await;
     assert_eq!(
         active_replica.metric(RUNNING),
         Some(1.0),
         "{}",
         active_replica.log()
-    );
-    assert!(
-        single.metric(RUNNING).is_none(),
-        "single mode ran the poller\n{}",
-        single.log()
     );
 }
