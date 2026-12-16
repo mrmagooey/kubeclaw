@@ -315,7 +315,8 @@ impl ActiveOutbound {
 
     /// The replica drains: no unsolicited work is started from now on. Never cleared.
     pub fn set_draining(&self) {
-        self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn is_draining(&self) -> bool {

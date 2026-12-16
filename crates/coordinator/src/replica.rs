@@ -507,7 +507,11 @@ mod tests {
     #[test]
     fn refuse_listener_tls_in_active_mode_names_both_variables() {
         use crate::config::CoordinatorMode::Active;
-        for (cert, key) in [(Some("/c"), None), (None, Some("/k")), (Some("/c"), Some("/k"))] {
+        for (cert, key) in [
+            (Some("/c"), None),
+            (None, Some("/k")),
+            (Some("/c"), Some("/k")),
+        ] {
             let e = refuse_listener_tls(Active, |k| match k {
                 "KUBECLAW_LISTENER_TLS_CERT_FILE" => cert.map(String::from),
                 "KUBECLAW_LISTENER_TLS_KEY_FILE" => key.map(String::from),
@@ -515,7 +519,11 @@ mod tests {
             })
             .unwrap_err();
             let text = format!("{e:#}");
-            assert!(text.contains("KUBECLAW_LISTENER_TLS_CERT_FILE") && text.contains("KUBECLAW_LISTENER_TLS_KEY_FILE"), "{text}");
+            assert!(
+                text.contains("KUBECLAW_LISTENER_TLS_CERT_FILE")
+                    && text.contains("KUBECLAW_LISTENER_TLS_KEY_FILE"),
+                "{text}"
+            );
             assert_eq!(e.downcast_ref::<StartupRefused>().map(|r| r.code), Some(70));
         }
         assert!(refuse_listener_tls(Active, |_| None).is_ok());
@@ -524,7 +532,12 @@ mod tests {
 
     #[test]
     fn single_mode_with_listener_tls_is_not_refused() {
-        assert!(refuse_listener_tls(crate::config::CoordinatorMode::Single, |_| Some("/x".into())).is_ok());
+        assert!(
+            refuse_listener_tls(crate::config::CoordinatorMode::Single, |_| Some(
+                "/x".into()
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
