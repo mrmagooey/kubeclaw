@@ -120,6 +120,17 @@ impl SessionPresence {
         });
     }
 
+    /// [`Self::unregister`], but the row is deleted before this returns (the drain closes a session only after its row is gone, so a peer
+    /// never sees a session that is about to close). An error is logged; the session watch removes a ghost row.
+    pub async fn unregister_now(&self, local: SessionId) {
+        let Some(row) = self.forget(local) else {
+            return;
+        };
+        if let Err(e) = channel_session::unregister(&self.pool, row).await {
+            tracing::warn!(error = ?e, session = %row, "removing a channel session row failed; the session watch removes the ghost row on its next pass");
+        }
+    }
+
     /// Drops the local mapping without touching the row (the state a failed unregister delete leaves).
     #[doc(hidden)]
     pub fn forget_for_test(&self, local: SessionId) {

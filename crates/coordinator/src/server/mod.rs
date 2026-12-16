@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod db;
+pub mod drain;
 pub mod early_health;
 pub mod loops;
 pub mod params;

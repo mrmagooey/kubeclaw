@@ -258,6 +258,8 @@ pub struct Node {
     pub sink: Arc<RegistryOutboundSink>,
     pub registry: Arc<ConnectionRegistry>,
     instance: String,
+    addr: SocketAddr,
+    cred: String,
     tx: mpsc::Sender<ChannelMsg>,
     frames: Arc<Mutex<Vec<CoordinatorMsg>>>,
     _trigger: Trigger,
@@ -308,6 +310,8 @@ impl Node {
             sink,
             registry,
             instance: w.instance.clone(),
+            addr,
+            cred: w.cred.clone(),
             tx,
             frames,
             _trigger: trigger,
@@ -404,6 +408,14 @@ impl Node {
     pub fn instance(&self) -> &str {
         &self.instance
     }
+
+    /// Opens one more `Session` stream to this replica: the status it was refused with, or the open stream.
+    pub async fn open_session(
+        &self,
+    ) -> Result<(mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>), Box<tonic::Status>>
+    {
+        try_connect(self.addr, &self.instance, &self.cred).await
+    }
 }
 
 pub fn error_code(e: &OutboundEnd) -> Option<String> {
@@ -428,6 +440,14 @@ async fn connect(
     instance: &str,
     cred: &str,
 ) -> (mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>) {
+    try_connect(addr, instance, cred).await.unwrap()
+}
+
+async fn try_connect(
+    addr: SocketAddr,
+    instance: &str,
+    cred: &str,
+) -> Result<(mpsc::Sender<ChannelMsg>, tonic::Streaming<CoordinatorMsg>), Box<tonic::Status>> {
     let mut client = ChannelServiceClient::connect(format!("http://{addr}"))
         .await
         .unwrap();
@@ -448,5 +468,8 @@ async fn connect(
     let mut req = Request::new(ReceiverStream::new(rx));
     req.metadata_mut()
         .insert(CRED_HEADER, MetadataValue::try_from(cred).unwrap());
-    (tx, client.session(req).await.unwrap().into_inner())
+    Ok((
+        tx,
+        client.session(req).await.map_err(Box::new)?.into_inner(),
+    ))
 }

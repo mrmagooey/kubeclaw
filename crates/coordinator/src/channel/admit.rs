@@ -151,6 +151,8 @@ async fn enter_active(
     if control.is_shut_down() {
         return ActiveEntry::Shutdown;
     }
+    // Counted before the drain flag is read: a drain that has already cleared once waits for this admission (HA-D22).
+    let _in_flight = control.admissions_in_flight();
     let me = e.deps.background.instance_id();
     let mut row = inbound_row(
         me,
@@ -160,10 +162,9 @@ async fn enter_active(
         e.m.principal.0,
         &e.m.to_payload(&e.verified_hash),
     );
-    // A message admitted while the process drains is claimable by any replica (R11 clears the rest).
-    // (R11's drain, which clears `admitted_by` on a draining replica's queued rows, drives the real path; until then the shutdown
-    // flag is the only drain state.)
-    row.admitted_by = (!control.is_shut_down()).then_some(me);
+    // A message admitted while the process drains is claimable by any replica: the drain clears `admitted_by` once more after every
+    // admission that started before the flag has finished.
+    row.admitted_by = (!control.is_shut_down() && !control.is_draining()).then_some(me);
     let caps = Caps {
         per_key: MAX_QUEUED_PER_KEY as i64,
         per_owner: MAX_QUEUED_PER_OWNER as i64,
@@ -171,6 +172,7 @@ async fn enter_active(
     let admitted = async {
         let mut tx = e.deps.pool.begin().await?;
         let out = admit_active(&mut tx, e.m.idem.as_deref(), &row, caps).await?;
+        control.admission_pause_point().await;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(out)
     }

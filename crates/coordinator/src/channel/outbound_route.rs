@@ -291,6 +291,8 @@ pub struct ActiveOutbound {
     /// One drain per instance at a time (in this process); two replicas can still race, which the claim CAS settles.
     drains: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub streams: StreamStates,
+    /// Set by the drain (HA-D22); consumed by the unsolicited-work gates (R11 Task 7).
+    draining: std::sync::atomic::AtomicBool,
 }
 
 impl ActiveOutbound {
@@ -307,7 +309,17 @@ impl ActiveOutbound {
             presence,
             drains: Mutex::new(HashMap::new()),
             streams: StreamStates::default(),
+            draining: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The replica drains: no unsolicited work is started from now on. Never cleared.
+    pub fn set_draining(&self) {
+        self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Stores one unsolicited frame (no origin session: it goes to the instance's current session) in its own transaction (`redeliver` is

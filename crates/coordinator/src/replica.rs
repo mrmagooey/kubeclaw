@@ -379,6 +379,15 @@ impl Replica {
             .context("marking the instance ready")
     }
 
+    /// HA-D22: the row says draining and not ready, and this replica's queued rows lose their admitter (one transaction), bounded by
+    /// [`HEARTBEAT_BOUND`]. Returns how many rows were cleared.
+    pub async fn begin_drain(&self, pool: &PgPool) -> anyhow::Result<u64> {
+        tokio::time::timeout(HEARTBEAT_BOUND, store::begin_drain(pool, self.id))
+            .await
+            .context("beginning the drain timed out")?
+            .context("beginning the drain")
+    }
+
     /// Clear ready, mark stopped (each bounded, failures logged), release the leader session, and the instance lock LAST.
     pub async fn stop(self, pool: &PgPool) {
         // The heartbeat and the instance ping end here, just before the row is marked stopped (a `finish`, not a failure).

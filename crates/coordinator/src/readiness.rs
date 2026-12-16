@@ -29,6 +29,8 @@ struct State {
     /// Whether `serve` has marked the coordinator started. Only consulted once a phase was set (a `Readiness` that never had one
     /// follows the database check alone, as before).
     started: bool,
+    /// Set by [`Readiness::mark_draining`] (HA-D22): the replica is draining, so it answers not-ready for good.
+    draining: bool,
 }
 
 /// Shared readiness state (cheap to clone).
@@ -48,6 +50,7 @@ impl Readiness {
                 last_check: None,
                 phase: None,
                 started: false,
+                draining: false,
             })),
             interval,
         }
@@ -88,6 +91,15 @@ impl Readiness {
         self.state().started = true;
     }
 
+    /// The drain began: `/readyz` answers 503 `draining` from now on, whatever the database checks say. Idempotent, never undone.
+    pub fn mark_draining(&self) {
+        self.state().draining = true;
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.state().draining
+    }
+
     /// The startup phase while the coordinator has not started (`None` once it has, or when no phase was ever set).
     pub fn starting_phase(&self) -> Option<&'static str> {
         let s = self.state();
@@ -100,7 +112,7 @@ impl Readiness {
 
     pub fn is_ready(&self, now: Instant) -> bool {
         let s = self.state();
-        if s.phase.is_some() && !s.started {
+        if s.draining || (s.phase.is_some() && !s.started) {
             return false;
         }
         let Some(last) = s.last_check else {

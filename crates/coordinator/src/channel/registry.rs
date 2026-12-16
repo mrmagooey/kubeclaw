@@ -231,6 +231,30 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Closes every local session whose instance is not in `busy` (the drain, HA-D22): each session's presence row is removed before its
+    /// stream is closed, so peers stop routing to it first. Returns how many were closed. Touches no database pool connection beyond the
+    /// row deletes.
+    pub async fn close_sessions_except(&self, busy: &std::collections::HashSet<String>, reason: &str) -> usize {
+        let targets: Vec<(String, SessionId)> = {
+            let instances = self.instances.lock().unwrap();
+            instances
+                .iter()
+                .filter(|(id, _)| !busy.contains(*id))
+                .flat_map(|(id, st)| st.sessions.iter().map(|s| (id.clone(), s.id)))
+                .collect()
+        };
+        let mut closed = 0;
+        for (instance, session) in targets {
+            if let Some(p) = self.presence() {
+                p.unregister_now(session).await;
+            }
+            if self.close_session(&instance, session, reason) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// The local routing target's id, `None` when no session is attached.
     pub fn current_session_id(&self, instance_id: &str) -> Option<SessionId> {
         let instances = self.instances.lock().unwrap();

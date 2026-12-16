@@ -461,6 +461,36 @@ pub struct TurnControl {
     /// This replica's instance id, set together with the slot waiter by `with_db_slots` (active mode): the owner of the maintenance rows
     /// it writes (R7).
     instance_id: Option<uuid::Uuid>,
+    /// Set by `begin_drain` (HA-D22): nothing new is admitted to this replica's own queue and no row is claimed. Never cleared.
+    draining: std::sync::atomic::AtomicBool,
+    /// Admissions between taking their guard and committing their row (`admissions_in_flight`).
+    admissions: Arc<AdmissionCount>,
+    /// A test pause point inside an admission, before its transaction commits.
+    admission_pause: Mutex<Option<AdmissionPause>>,
+}
+
+/// How many admissions hold an [`AdmissionGuard`], with the wake-up `admissions_settled` waits on.
+#[derive(Default)]
+pub struct AdmissionCount {
+    in_flight: std::sync::atomic::AtomicUsize,
+    settled: Notify,
+}
+
+/// Held by `enter_active` from before its transaction to after the commit.
+pub struct AdmissionGuard(Arc<AdmissionCount>);
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.settled.notify_waiters();
+        }
+    }
+}
+
+/// The two halves of [`TurnControl::pause_admission_before_commit`].
+struct AdmissionPause {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -592,6 +622,9 @@ impl TurnControl {
             db_slots: None,
             approval_waits: std::sync::OnceLock::new(),
             instance_id: None,
+            draining: std::sync::atomic::AtomicBool::new(false),
+            admissions: Arc::new(AdmissionCount::default()),
+            admission_pause: Mutex::new(None),
         }
     }
 
@@ -1351,6 +1384,68 @@ impl TurnControl {
     /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
     pub fn is_shut_down(&self) -> bool {
         self.lock().shut_down
+    }
+
+    /// Starts the drain (HA-D22): from now on `is_draining` is true. Idempotent; running turns and queued waiters are untouched.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(d) = &self.db_slots {
+            d.wake_all();
+        }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The channel instances that have a running turn here (their sessions stay open through a drain).
+    pub fn running_instances(&self) -> HashSet<String> {
+        let inner = self.lock();
+        inner
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.running.is_some())
+            .map(|(key, _)| key.channel_instance.clone())
+            .collect()
+    }
+
+    /// Counts one admission as in flight until the guard drops. Taken BEFORE the drain flag is read, so an admission that read "not
+    /// draining" is always counted by the time `admissions_settled` is asked.
+    pub fn admissions_in_flight(&self) -> AdmissionGuard {
+        self.admissions.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AdmissionGuard(self.admissions.clone())
+    }
+
+    /// Resolves once no admission holds a guard.
+    pub async fn admissions_settled(&self) {
+        loop {
+            let notified = self.admissions.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.admissions.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Test hook: the next admission stops before its transaction commits. Returns `(reached, release)`: `reached` is notified when an
+    /// admission is parked at the point, and the admission continues once `release` is notified (both use `notify_one`).
+    #[doc(hidden)]
+    pub fn pause_admission_before_commit(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *self.admission_pause.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(AdmissionPause { reached: reached.clone(), release: release.clone() });
+        (reached, release)
+    }
+
+    /// The pause point of [`Self::pause_admission_before_commit`]; a no-op unless a test armed it (once).
+    pub(crate) async fn admission_pause_point(&self) {
+        let pause = self.admission_pause.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = pause {
+            p.reached.notify_one();
+            p.release.notified().await;
+        }
     }
 
     fn is_busy(&self, key: &SlotKey) -> bool {
