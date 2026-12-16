@@ -1077,27 +1077,54 @@ pub struct ActivityRow {
     pub output: Option<Value>,
 }
 
-/// Unfinished turns plus ended ones with `ended_at >= since`, never `maintenance`, newest first, one statement. `conversation` limits
-/// the rows to one conversation, `exclude` leaves out turn ids (a caller's hub already holds them), `limit` is capped at
-/// [`ACTIVITY_ROWS_MAX`]. A row without a conversation id is not listed (it has no activity key: the hub opens an entry only once the
-/// turn's conversation is known).
+/// Which rows an activity read may see.
+#[derive(Debug, Clone, Copy)]
+pub enum ActivityFilter<'a> {
+    /// Every principal's rows.
+    Operator,
+    /// `principal`'s own turns, plus turns of a conversation in `members` (roster membership) on a channel instance whose stored output has
+    /// `activity_members` true (default false: without it the members branch matches nothing).
+    Reader {
+        principal: Uuid,
+        members: &'a [Uuid],
+    },
+    /// Only turns of these principals (a delegate's visible owners).
+    Delegate { owners: &'a [Uuid] },
+}
+
+/// The position of the last row of a page: the next page starts after it in the list order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityKey {
+    /// `state = 'ended'` of that row.
+    pub ended: bool,
+    /// `COALESCE(ended_at, started_at, created_at)` of that row.
+    pub at: DateTime<Utc>,
+    /// The turn id (canonical uuid text).
+    pub id: String,
+}
+
+/// Unfinished turns plus ended ones with `ended_at >= since`, never `maintenance`, one statement, ordered unfinished first, then newest
+/// first (`(state = 'ended'), COALESCE(ended_at, started_at, created_at) DESC, id DESC`). `conversation` limits the rows to one
+/// conversation, `exclude` leaves out turn ids (a caller's hub already holds them), `filter` limits what the reader may see, `after` is the
+/// keyset position of the last row of the previous page (rows strictly after it), and `limit` is capped at [`ACTIVITY_ROWS_MAX`]. A row
+/// without a conversation id is not listed (it has no activity key: the hub opens an entry only once the turn's conversation is known).
 ///
-/// `principal` limits the rows to what that reader can possibly see: their own turns, or turns of a conversation in `members` (roster
-/// membership; the caller still applies the per-instance `activity_members` switch through `level_for`). `None` (an operator) reads every
-/// principal's rows. The limit is applied after this filter and after the ordering, which puts unfinished turns first (then newest
-/// first), so neither other principals' rows nor a burst of recently ended turns push an unfinished turn out of the page.
-///
-/// An operator's list beyond [`ACTIVITY_ROWS_MAX`] rows is cut at the limit: it would need the list keyset pushed into this SQL.
-/// TODO(R11, active-mode gate): push the keyset (`cursor`) into the query.
+/// The limit is applied after the filter and the ordering, so neither other principals' rows nor a burst of recently ended turns push an
+/// unfinished turn out of the page.
 pub async fn activity_rows(
     pool: &PgPool,
     since: DateTime<Utc>,
     conversation: Option<Uuid>,
     exclude: &[String],
-    principal: Option<Uuid>,
-    members: &[Uuid],
+    filter: ActivityFilter<'_>,
+    after: Option<&ActivityKey>,
     limit: i64,
 ) -> Result<Vec<ActivityRow>, sqlx::Error> {
+    let (mode, principal, members, owners): (&str, Option<Uuid>, &[Uuid], &[Uuid]) = match filter {
+        ActivityFilter::Operator => ("operator", None, &[], &[]),
+        ActivityFilter::Reader { principal, members } => ("reader", Some(principal), members, &[]),
+        ActivityFilter::Delegate { owners } => ("delegate", None, &[], owners),
+    };
     sqlx::query_as(
         r#"SELECT t.id AS turn_id, t.kind, t.principal_id, u.username AS owner_name, COALESCE(u.integration, false) AS owner_integration,
                   t.conversation_id, t.channel_instance_id AS channel_instance, t.conversation_ref, c.kind AS conversation_kind,
@@ -1110,7 +1137,14 @@ pub async fn activity_rows(
              AND (t.state <> 'ended' OR t.ended_at >= $1)
              AND ($2::uuid IS NULL OR t.conversation_id = $2)
              AND NOT (t.id::text = ANY($3))
-             AND ($5::uuid IS NULL OR t.principal_id = $5 OR t.conversation_id = ANY($6))
+             AND ($5 = 'operator'
+                  OR ($5 = 'reader' AND (t.principal_id = $6
+                        OR (t.conversation_id = ANY($7) AND COALESCE(ci.output @> '{"activity_members": true}'::jsonb, false))))
+                  OR ($5 = 'delegate' AND t.principal_id = ANY($8)))
+             AND ($9::bool IS NULL
+                  OR (t.state = 'ended') > $9
+                  OR ((t.state = 'ended') = $9
+                      AND (COALESCE(t.ended_at, t.started_at, t.created_at), t.id) < ($10, $11::uuid)))
            ORDER BY (t.state = 'ended'), COALESCE(t.ended_at, t.started_at, t.created_at) DESC, t.id DESC
            LIMIT $4"#,
     )
@@ -1118,8 +1152,13 @@ pub async fn activity_rows(
     .bind(conversation)
     .bind(exclude)
     .bind(limit.clamp(0, ACTIVITY_ROWS_MAX))
+    .bind(mode)
     .bind(principal)
     .bind(members)
+    .bind(owners)
+    .bind(after.map(|k| k.ended))
+    .bind(after.map(|k| k.at))
+    .bind(after.map(|k| k.id.as_str()))
     .fetch_all(pool)
     .await
 }

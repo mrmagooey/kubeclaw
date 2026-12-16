@@ -172,31 +172,165 @@ pub struct OwnerRow {
     pub admin_port: i32,
 }
 
-/// The alive owner of the unfinished, non-maintenance turn `turn_id` (HA R10). The turn is matched on its primary key through the
-/// canonical-uuid guard of `approval_live::owner_of_approval` (a test id or any other non-uuid text names no turn and cannot make the cast
-/// fail). `None` when the turn is ended, missing or a maintenance row, or when its owner row is stopped or stale.
-pub async fn owner_of_turn(pool: &PgPool, turn_id: &str) -> anyhow::Result<Option<OwnerRow>> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
-         FROM turn t JOIN coordinator_instance c ON c.id = t.owner_instance \
+/// What an owner lookup found (HA R11): the alive owner, a finished subject (terminal: it never comes back), or nobody alive to ask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerLookup {
+    Alive(OwnerRow),
+    /// The turn is `ended` / the run is not `running`. Terminal, so a caller may cache it.
+    Ended,
+    /// Missing, a maintenance row, a non-uuid id, or an owner that is stopped or stale. Never cache this.
+    NoLiveOwner,
+}
+
+const OWNER_COLS: &str = "c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port";
+
+/// The owner of the non-maintenance turn `turn_id`, told apart from the ways there is none (HA R11). The turn is matched on its primary key
+/// through the canonical-uuid guard of `approval_live::owner_of_approval` (a test id or any other non-uuid text names no turn and cannot
+/// make the cast fail): such an id is `NoLiveOwner`, as is a missing or maintenance row or a stopped or stale owner.
+pub async fn lookup_turn_owner(pool: &PgPool, turn_id: &str) -> anyhow::Result<OwnerLookup> {
+    let row: Option<OwnerProbe> = sqlx::query_as(&format!(
+        "SELECT (t.state = 'ended') AS ended, c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
+         FROM turn t LEFT JOIN coordinator_instance c ON c.id = t.owner_instance AND c.{ALIVE_SQL} \
          WHERE t.id = CASE WHEN $1 ~ '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' THEN $1::uuid END \
-           AND t.state <> 'ended' AND t.kind <> 'maintenance' AND c.{ALIVE_SQL}"
+           AND t.kind <> 'maintenance'"
     ))
     .bind(turn_id)
     .fetch_optional(pool)
-    .await?)
+    .await?;
+    Ok(classify(row))
+}
+
+/// The owner of the agent run `run` (HA R11): `Ended` when its status is not `running`.
+pub async fn lookup_run_owner(pool: &PgPool, run: Uuid) -> anyhow::Result<OwnerLookup> {
+    let row: Option<OwnerProbe> = sqlx::query_as(&format!(
+        "SELECT (r.status <> 'running') AS ended, c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
+         FROM agent_run r LEFT JOIN coordinator_instance c ON c.id = r.owner_instance AND c.{ALIVE_SQL} \
+         WHERE r.id = $1"
+    ))
+    .bind(run)
+    .fetch_optional(pool)
+    .await?;
+    Ok(classify(row))
+}
+
+/// What an owner lookup reads: whether the subject is finished, and the owner's columns when the owner is alive (all `NULL` otherwise).
+#[derive(sqlx::FromRow)]
+struct OwnerProbe {
+    ended: bool,
+    instance: Option<Uuid>,
+    pod_ip: Option<String>,
+    gateway_port: Option<i32>,
+    admin_port: Option<i32>,
+}
+
+fn classify(row: Option<OwnerProbe>) -> OwnerLookup {
+    match row {
+        None => OwnerLookup::NoLiveOwner,
+        Some(OwnerProbe { ended: true, .. }) => OwnerLookup::Ended,
+        Some(OwnerProbe {
+            instance: Some(instance),
+            pod_ip: Some(pod_ip),
+            gateway_port: Some(gateway_port),
+            admin_port: Some(admin_port),
+            ..
+        }) => OwnerLookup::Alive(OwnerRow {
+            instance,
+            pod_ip,
+            gateway_port,
+            admin_port,
+        }),
+        Some(_) => OwnerLookup::NoLiveOwner,
+    }
+}
+
+/// The alive owner of the unfinished, non-maintenance turn `turn_id` (HA R10); `None` when the turn is ended, missing or a maintenance row,
+/// or when its owner row is stopped or stale. See [`lookup_turn_owner`] for the three-way answer.
+pub async fn owner_of_turn(pool: &PgPool, turn_id: &str) -> anyhow::Result<Option<OwnerRow>> {
+    Ok(match lookup_turn_owner(pool, turn_id).await? {
+        OwnerLookup::Alive(row) => Some(row),
+        OwnerLookup::Ended | OwnerLookup::NoLiveOwner => None,
+    })
 }
 
 /// The alive owner of the agent run `run` while its status is `running` (HA R10); `None` otherwise.
 pub async fn owner_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<OwnerRow>> {
+    Ok(match lookup_run_owner(pool, run).await? {
+        OwnerLookup::Alive(row) => Some(row),
+        OwnerLookup::Ended | OwnerLookup::NoLiveOwner => None,
+    })
+}
+
+/// The alive last owner of the ENDED, non-maintenance turn `turn_id` whose `ended_at >= since` (HA R11: an ended turn's detail is only
+/// served by the replica whose hub still holds it, which is the last owner; `since` is the activity retention cutoff).
+pub async fn owner_of_ended_turn(
+    pool: &PgPool,
+    turn_id: &str,
+    since: DateTime<Utc>,
+) -> anyhow::Result<Option<OwnerRow>> {
     Ok(sqlx::query_as(&format!(
-        "SELECT c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
-         FROM agent_run r JOIN coordinator_instance c ON c.id = r.owner_instance \
-         WHERE r.id = $1 AND r.status = 'running' AND c.{ALIVE_SQL}"
+        "SELECT {OWNER_COLS} FROM turn t JOIN coordinator_instance c ON c.id = t.owner_instance \
+         WHERE t.id = CASE WHEN $1 ~ '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$' THEN $1::uuid END \
+           AND t.state = 'ended' AND t.kind <> 'maintenance' AND t.ended_at >= $2 AND c.{ALIVE_SQL}"
     ))
-    .bind(run)
+    .bind(turn_id)
+    .bind(since)
     .fetch_optional(pool)
     .await?)
+}
+
+/// The alive owner of the agent run whose activity entry id is `activity_turn_id` (`agent_run.activity_turn_id`, migration 0119), in any
+/// run status: a finished run's entry may still sit in its owner's hub.
+pub async fn owner_of_activity_run(
+    pool: &PgPool,
+    activity_turn_id: &str,
+) -> anyhow::Result<Option<OwnerRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {OWNER_COLS} FROM agent_run r JOIN coordinator_instance c ON c.id = r.owner_instance \
+         WHERE r.activity_turn_id = $1 AND c.{ALIVE_SQL} ORDER BY r.created_at DESC LIMIT 1"
+    ))
+    .bind(activity_turn_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Starts `me`'s drain in ONE transaction (HA-D22): `draining_since = now()` (kept if already set), `ready_since` cleared, then
+/// `turn_slot::clear_admitted_by` so peers may claim `me`'s queued rows. Returns how many rows were cleared.
+pub async fn begin_drain(pool: &PgPool, me: Uuid) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE coordinator_instance SET draining_since = COALESCE(draining_since, now()), ready_since = NULL WHERE id = $1",
+    )
+    .bind(me)
+    .execute(&mut *tx)
+    .await?;
+    let cleared = crate::turn_slot::clear_admitted_by(&mut *tx, me).await?;
+    tx.commit().await?;
+    Ok(cleared)
+}
+
+/// A live replica as the release gate and mode gate see it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct PeerSchema {
+    pub id: Uuid,
+    pub schema_version: i32,
+    pub mode: String,
+}
+
+/// The live rows' schema version and mode. Runs before migrations, so an empty `Vec` when `coordinator_instance` does not exist yet
+/// (a database not migrated through 0110).
+pub async fn live_schema_peers(pool: &PgPool) -> Result<Vec<PeerSchema>, sqlx::Error> {
+    let present: bool =
+        sqlx::query_scalar("SELECT to_regclass('coordinator_instance') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !present {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(&format!(
+        "SELECT id, schema_version, mode FROM coordinator_instance WHERE {ALIVE_SQL} ORDER BY started_at, id"
+    ))
+    .fetch_all(pool)
+    .await
 }
 
 /// The alive replicas other than `me`, by id (the peer self-check reads the first).

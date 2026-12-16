@@ -101,6 +101,55 @@ pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The highest migration version this binary embeds.
+pub fn known_schema_version() -> i64 {
+    sqlx::migrate!("./migrations")
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The highest successfully applied migration version, or `None` when `_sqlx_migrations` does not exist (an empty database). Safe to call
+/// before migrations.
+pub async fn applied_schema_version_or_none(pool: &PgPool) -> anyhow::Result<Option<i64>> {
+    let present: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !present {
+        return Ok(None);
+    }
+    Ok(Some(
+        sqlx::query_scalar("SELECT COALESCE(max(version), 0)::bigint FROM _sqlx_migrations WHERE success")
+            .fetch_one(pool)
+            .await?,
+    ))
+}
+
+/// Whether this binary embeds a migration the database has not applied (true on an empty database).
+pub async fn pending_migrations(pool: &PgPool) -> anyhow::Result<bool> {
+    let Some(applied) = applied_schema_version_or_none(pool).await? else {
+        return Ok(true);
+    };
+    Ok(applied < known_schema_version())
+}
+
+/// Applies only the migrations up to `max` (tests that need an older schema).
+#[doc(hidden)]
+pub async fn run_migrations_through(pool: &PgPool, max: i64) -> anyhow::Result<()> {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version <= max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    migrator.run(pool).await?;
+    Ok(())
+}
+
 /// Looks up the principal linked to a channel-native or OIDC identity.
 /// Returns `None` for an identity nobody has linked yet. The caller (the
 /// coordinator) is responsible for falling back to `ANONYMOUS_PRINCIPAL`

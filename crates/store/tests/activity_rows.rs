@@ -1,7 +1,7 @@
 //! `turn::activity_rows` (HA R10 task 1): the turn rows the activity list shows when no hub holds them.
 
 use chrono::{Duration as Dur, Utc};
-use kubeclaw_store::turn::{activity_rows, ACTIVITY_ROWS_MAX};
+use kubeclaw_store::turn::{activity_rows, ActivityFilter, ACTIVITY_ROWS_MAX};
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -63,12 +63,20 @@ fn since(secs: i64) -> chrono::DateTime<Utc> {
 }
 
 async fn ids(w: &World, conv: Option<Uuid>, exclude: &[String], limit: i64) -> Vec<Uuid> {
-    let mut v: Vec<Uuid> = activity_rows(&w.pool, since(300), conv, exclude, None, &[], limit)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.turn_id)
-        .collect();
+    let mut v: Vec<Uuid> = activity_rows(
+        &w.pool,
+        since(300),
+        conv,
+        exclude,
+        ActivityFilter::Operator,
+        None,
+        limit,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.turn_id)
+    .collect();
     v.sort();
     v
 }
@@ -118,9 +126,17 @@ async fn activity_rows_joins_owner_name_conversation_kind_and_output_settings() 
     .await
     .unwrap();
     let t = turn_in(&w, w.conv, "inbound", Some(30)).await;
-    let rows = activity_rows(&w.pool, since(300), None, &[], None, &[], 10)
-        .await
-        .unwrap();
+    let rows = activity_rows(
+        &w.pool,
+        since(300),
+        None,
+        &[],
+        ActivityFilter::Operator,
+        None,
+        10,
+    )
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
     assert_eq!(r.turn_id, t);
@@ -194,15 +210,34 @@ async fn the_principal_filter_keeps_a_callers_older_turn_behind_600_rows_of_othe
         .unwrap();
     bulk(&w, bob, w.conv, 600, None, 10).await;
     // Unfiltered, the newest 512 rows are bob's and the caller's row is cut off.
-    let all = activity_rows(&w.pool, since(300), None, &[], None, &[], 512)
-        .await
-        .unwrap();
+    let all = activity_rows(
+        &w.pool,
+        since(300),
+        None,
+        &[],
+        ActivityFilter::Operator,
+        None,
+        512,
+    )
+    .await
+    .unwrap();
     assert_eq!(all.len(), 512);
     assert!(!all.iter().any(|r| r.turn_id == mine));
     // Filtered to the caller, it is returned (and nothing of bob's).
-    let own = activity_rows(&w.pool, since(300), None, &[], Some(w.user), &[], 512)
-        .await
-        .unwrap();
+    let own = activity_rows(
+        &w.pool,
+        since(300),
+        None,
+        &[],
+        ActivityFilter::Reader {
+            principal: w.user,
+            members: &[],
+        },
+        None,
+        512,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         own.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
         vec![mine]
@@ -215,9 +250,26 @@ async fn the_principal_filter_keeps_a_callers_older_turn_behind_600_rows_of_othe
             .0;
     let elsewhere = turn_in(&w, other, "inbound", None).await;
     let carol = Uuid::new_v4();
-    let via_roster = activity_rows(&w.pool, since(300), None, &[], Some(carol), &[other], 512)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE channel_instance SET output = '{\"activity_members\": true}' WHERE id = 'c1'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let via_roster = activity_rows(
+        &w.pool,
+        since(300),
+        None,
+        &[],
+        ActivityFilter::Reader {
+            principal: carol,
+            members: &[other],
+        },
+        None,
+        512,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         via_roster.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
         vec![elsewhere]
@@ -234,9 +286,17 @@ async fn a_live_turn_is_returned_behind_600_recently_ended_ones() {
         .await
         .unwrap();
     bulk(&w, w.user, w.conv, 600, Some(5), 60).await;
-    let rows = activity_rows(&w.pool, since(300), None, &[], None, &[], 512)
-        .await
-        .unwrap();
+    let rows = activity_rows(
+        &w.pool,
+        since(300),
+        None,
+        &[],
+        ActivityFilter::Operator,
+        None,
+        512,
+    )
+    .await
+    .unwrap();
     assert_eq!(rows.len(), 512);
     assert_eq!(rows[0].turn_id, live, "unfinished turns come first");
     assert!(rows[1..].iter().all(|r| r.state == "ended"));

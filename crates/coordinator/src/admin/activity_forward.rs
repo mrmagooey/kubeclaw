@@ -171,15 +171,22 @@ pub(super) async fn row_summaries(
     let retention =
         chrono::Duration::from_std(hub.retention()).unwrap_or(chrono::Duration::days(1));
     let since = chrono::Utc::now() - retention;
-    let principal = (!reader.admin).then_some(reader.principal.0);
     let members: Vec<Uuid> = reader.members.iter().copied().collect();
+    let filter = if reader.admin {
+        kubeclaw_store::turn::ActivityFilter::Operator
+    } else {
+        kubeclaw_store::turn::ActivityFilter::Reader {
+            principal: reader.principal.0,
+            members: &members,
+        }
+    };
     let rows = kubeclaw_store::turn::activity_rows(
         &state.pool,
         since,
         conversation,
         local_ids,
-        principal,
-        &members,
+        filter,
+        None,
         ACTIVITY_ROWS_MAX,
     )
     .await
