@@ -478,10 +478,8 @@ fn a_postgres_restart_makes_every_replica_exit_70_and_running_turns_resume_once(
     let logs = PodLogs::start("ha-failover-pg");
     let _clean = CleanOnExit::new(&CHANNELS);
     let r = (|| -> Result<()> {
-        let mut channels = Vec::new();
-        for c in CHANNELS {
-            channels.push(seed_channel(c, USER, TOOL, &[])?);
-        }
+        // One user per channel: a second seed for the same user would unlink the first channel's identity.
+        let channels = seed_channels(&CHANNELS, USER, TOOL)?;
         // One running turn per replica, each entering through (and owned by) its own pod.
         let mut entries = Vec::new();
         let mut sent = Vec::new();

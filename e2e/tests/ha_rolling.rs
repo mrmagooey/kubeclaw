@@ -204,10 +204,8 @@ fn a_two_version_rolling_restart_under_load_resumes_each_turn_at_most_once() -> 
     let logs = PodLogs::start("ha-rolling-roll");
     let _clean = CleanOnExit::new(&CHANNELS);
     logged(&logs, || {
-        let mut channels = Vec::new();
-        for c in CHANNELS {
-            channels.push(seed_channel(c, USER, TOOL, &[])?);
-        }
+        // One user per channel: a second seed for the same user would unlink the first channel's identity.
+        let channels = seed_channels(&CHANNELS, USER, TOOL)?;
         // Pre-roll: the pods the main roll replaces must drain for 20 s (a pod drains with its own template's window).
         let pre = rollout_restart_coordinator(&[(DRAIN_VAR, "20")])?;
         let pods = wait_ha_ready()?;
@@ -1043,10 +1041,8 @@ fn scaling_3_to_1_with_turns_running_loses_no_turn() -> Result<()> {
     let _clean = CleanOnExit::new(&CHANNELS);
     let _back = ScaleBack;
     logged(&logs, || {
-        let mut channels = Vec::new();
-        for c in CHANNELS {
-            channels.push(seed_channel(c, USER, TOOL, &[])?);
-        }
+        // One user per channel: a second seed for the same user would unlink the first channel's identity.
+        let channels = seed_channels(&CHANNELS, USER, TOOL)?;
         // Per pod: a turn held 30 s (shorter than the 120 s drain) and a queued turn behind it, both entering through that pod.
         let mut entries = Vec::new();
         let mut sent = Vec::new();

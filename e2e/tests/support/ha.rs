@@ -27,6 +27,10 @@ pub struct HaChannel {
 
 /// Seeds `id` for `user` with the hold tool `tool` (`tool-slow:e2e`, foreground) and `extra_tools` granted, and sets the tool's
 /// timeout to [`TOOL_TIMEOUT_SECONDS`].
+///
+/// `seed-e2e-fixture` deletes and recreates the `user` row (its `identity` rows cascade), so seeding a second channel for the SAME
+/// user unlinks the first: `e2e-user` on the first channel then resolves to the anonymous principal and its turns are refused
+/// (`anonymous_no_bucket`). Several channels in one test go through [`seed_channels`], which gives each its own user.
 pub fn seed_channel(id: &str, user: &str, tool: &str, extra_tools: &[&str]) -> Result<HaChannel> {
     let mut grants = vec![tool];
     grants.extend_from_slice(extra_tools);
@@ -39,6 +43,15 @@ pub fn seed_channel(id: &str, user: &str, tool: &str, extra_tools: &[&str]) -> R
         user: user.to_string(),
         credential_file: write_temp_credential(id, &credential),
     })
+}
+
+/// Seeds every channel of `ids` like [`seed_channel`], each for its own user `<user>-<index>` (see there why one user cannot hold
+/// several fixture channels). [`clean_channels`] removes the quota buckets of those users with `user`'s.
+pub fn seed_channels(ids: &[&str], user: &str, tool: &str) -> Result<Vec<HaChannel>> {
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| seed_channel(id, &format!("{user}-{i}"), tool, &[]))
+        .collect()
 }
 
 /// The message that holds a turn inside one call of `tool` for `seconds` (tool-slow sleeps; SIGTERM ends it early).
@@ -173,7 +186,8 @@ pub fn unsettled_outbox(channels: &[&str]) -> Result<u32> {
         .with_context(|| format!("outbox count {v:?}"))
 }
 
-/// Removes the channels' turns, outbox rows and conversations and the users' LLM quota buckets. A failed statement is reported.
+/// Removes the channels' turns, outbox rows and conversations and the LLM quota buckets of the users and of their per-channel users
+/// (`<user>-<n>`, [`seed_channels`]). A failed statement is reported.
 pub fn clean_channels(channels: &[&str], users: &[&str]) {
     let list = channels.join("','");
     let names = users.join("','");
@@ -181,7 +195,10 @@ pub fn clean_channels(channels: &[&str], users: &[&str]) {
         format!("DELETE FROM turn WHERE channel_instance_id IN ('{list}')"),
         format!("DELETE FROM channel_outbound WHERE channel_instance_id IN ('{list}')"),
         format!("DELETE FROM conversation WHERE channel_instance_id IN ('{list}')"),
-        format!("DELETE FROM quota_bucket WHERE principal IN (SELECT id FROM \"user\" WHERE username IN ('{names}'))"),
+        format!(
+            "DELETE FROM quota_bucket WHERE principal IN (SELECT u.id FROM \"user\" u, unnest(ARRAY['{names}']) n \
+             WHERE u.username = n OR u.username LIKE n || '-%')"
+        ),
     ] {
         if let Err(e) = psql_scalar(&sql) {
             eprintln!("ha cleanup failed ({sql}): {e:#}");
