@@ -291,8 +291,10 @@ pub struct ActiveOutbound {
     /// One drain per instance at a time (in this process); two replicas can still race, which the claim CAS settles.
     drains: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub streams: StreamStates,
-    /// Set by the drain (HA-D22); consumed by the unsolicited-work gates (R11 Task 7).
+    /// Set by the drain (HA-D22); read by the unsolicited-work gates ([`Self::session_here`], [`Self::may_fire_schedule`]).
     draining: std::sync::atomic::AtomicBool,
+    /// Test hook: the next outbox drain stops after reading its rows (see [`Self::pause_drain_after_read`]).
+    drain_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl ActiveOutbound {
@@ -310,6 +312,7 @@ impl ActiveOutbound {
             drains: Mutex::new(HashMap::new()),
             streams: StreamStates::default(),
             draining: std::sync::atomic::AtomicBool::new(false),
+            drain_pause: Mutex::new(None),
         })
     }
 
@@ -416,7 +419,11 @@ impl ActiveOutbound {
     }
 
     /// Whether the instance's current session is on this replica (HA-D17); an error reads as no.
+    /// A draining replica answers no: it starts no unsolicited work (HA-D22), so a peer holding the current session does.
     pub async fn session_here(&self, instance: &str) -> bool {
+        if self.is_draining() {
+            return false;
+        }
         self.presence
             .current_local(&self.registry, instance)
             .await
@@ -425,6 +432,9 @@ impl ActiveOutbound {
 
     /// The schedule firing rule (HA-D17), decided on the database clock in one statement; an error reads as "may not fire".
     pub async fn may_fire_schedule(&self, instance: &str, due_since: DateTime<Utc>) -> bool {
+        if self.is_draining() {
+            return false;
+        }
         let secs = NO_SESSION_FIRE_DELAY.as_secs() as i64;
         match kubeclaw_store::channel_session::may_fire(
             &self.pool, instance, self.me, due_since, secs,
@@ -525,6 +535,26 @@ impl ActiveOutbound {
         self.drain_locked(instance).await
     }
 
+    /// Test hook: the next outbox drain stops after it read its rows, before it sends any. `(reached, release)`: `reached` is notified
+    /// when it is parked, it goes on once `release` is notified (both `notify_one`).
+    #[doc(hidden)]
+    pub fn pause_drain_after_read(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pair = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *self.drain_pause.lock().unwrap() = Some(pair.clone());
+        pair
+    }
+
+    async fn drain_pause_point(&self) {
+        let pause = self.drain_pause.lock().unwrap().take();
+        if let Some((reached, release)) = pause {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
+
     /// [`Self::drain`] of every instance this replica holds a session of; returns the number of rows sent.
     pub async fn drain_here(&self) -> usize {
         let instances: BTreeSet<String> = self
@@ -554,6 +584,7 @@ impl ActiveOutbound {
                 channel_outbound::unsent_for_sessions(&self.pool, instance, &targets, DRAIN_BATCH)
                     .await?;
             let batch = rows.len() as i64;
+            self.drain_pause_point().await;
             let mut stopped: HashSet<Uuid> = HashSet::new();
             for row in rows {
                 let Some(target) = row.target else { continue };
@@ -564,6 +595,10 @@ impl ActiveOutbound {
                 let Some(local) = open.iter().find(|l| l.row == target).map(|l| l.local) else {
                     continue;
                 };
+                // The snapshot can be older than the session (a drain closed it meanwhile): a row whose target is gone is a peer's.
+                if self.presence.uuid_of(local) != Some(target) {
+                    continue;
+                }
                 if let Step::Stop = self.send_row(instance, local, row, report).await? {
                     report.waiting += 1;
                     stopped.insert(target);
@@ -585,6 +620,9 @@ impl ActiveOutbound {
         row: FrameRow,
         report: &mut DrainReport,
     ) -> anyhow::Result<Step> {
+        let Some(target) = row.target else {
+            return Ok(Step::Next);
+        };
         // The row's own target session, not the registry's routing pointer (the most recent local attach), which can differ from the table.
         let Some(slot) = self.registry.reserve_session(instance, local) else {
             return Ok(Step::Stop);
@@ -593,7 +631,7 @@ impl ActiveOutbound {
             Built::Send(msg) => msg,
             Built::Drop(why) => {
                 tracing::debug!(instance_id = instance, turn_id = %row.turn_id, kind = row.kind.as_str(), why, "a stored channel frame is dropped, not sent");
-                channel_outbound::claim(&self.pool, row.id, self.me).await?;
+                channel_outbound::claim_on_session(&self.pool, row.id, self.me, target).await?;
                 return Ok(Step::Next);
             }
         };
@@ -601,11 +639,11 @@ impl ActiveOutbound {
             slot.permit.send(Ok(*msg));
             channel_outbound::mark_sent(&self.pool, row.id).await?;
         } else {
-            if channel_outbound::claim(&self.pool, row.id, self.me)
+            if channel_outbound::claim_on_session(&self.pool, row.id, self.me, target)
                 .await?
                 .is_none()
             {
-                // Another drain (another replica, during a move) took it: not ours to send.
+                // Another drain (another replica, during a move) took it, or the session closed: not ours to send.
                 return Ok(Step::Next);
             }
             slot.permit.send(Ok(*msg));
