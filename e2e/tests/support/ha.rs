@@ -1,6 +1,6 @@
 // e2e/tests/support/ha.rs
 //
-// Shared pieces of the HA suite (`ha_failover.rs`, `ha_rolling.rs`; coordinator HA R11, three active replicas on the HA profile):
+// Shared pieces of the HA suite (`ha_failover.rs`, `ha_rolling.rs`, `ha_cross.rs`, `ha_adapters.rs`; coordinator HA R11, three active replicas on the HA profile):
 // a host channel-http adapter attached straight to ONE pod, the foreground hold tool (`tool-slow:e2e` registered without
 // `background`), turn-row reads and waits that survive a Postgres restart. Pod-level operations (pause, kill, SIGTERM, scale, logs,
 // metrics) live in `replicas.rs`.
@@ -192,12 +192,7 @@ pub fn clean_channels(channels: &[&str], users: &[&str]) {
 /// The names of every foreground Job ever created for `tool` in `turn_id` (`kubeclaw-tool-<tool>-<turn8>-<job8>`): the live Jobs
 /// plus the Jobs named by an Event (the job controller's `SuccessfulCreate` outlives a Job the coordinator already deleted).
 pub fn tool_jobs_of_turn(tool: &str, turn_id: &str) -> Result<BTreeSet<String>> {
-    let turn_part: String = turn_id
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .take(8)
-        .collect();
-    let prefix = format!("kubeclaw-tool-{tool}-{turn_part}-");
+    let prefix = tool_job_prefix(tool, turn_id);
     let mut names: BTreeSet<String> = job_names()?
         .into_iter()
         .filter(|n| n.starts_with(&prefix))
@@ -222,6 +217,25 @@ pub fn tool_jobs_of_turn(tool: &str, turn_id: &str) -> Result<BTreeSet<String>> 
         }
     }
     Ok(names)
+}
+
+/// The name prefix of the foreground Jobs of `tool` in `turn_id` (`kubeclaw-tool-<tool>-<turn8>-`).
+pub fn tool_job_prefix(tool: &str, turn_id: &str) -> String {
+    let turn_part: String = turn_id
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(8)
+        .collect();
+    format!("kubeclaw-tool-{tool}-{turn_part}-")
+}
+
+/// The live Jobs of `tool` in `turn_id` (a cancelled turn's Job is reaped: this becomes empty).
+pub fn live_tool_jobs(tool: &str, turn_id: &str) -> Result<Vec<String>> {
+    let prefix = tool_job_prefix(tool, turn_id);
+    Ok(job_names()?
+        .into_iter()
+        .filter(|n| n.starts_with(&prefix))
+        .collect())
 }
 
 /// The id of the newest `coordinator_instance` row of a pod (live or not): a killed container's row stays without `stopped_at`.
@@ -263,4 +277,195 @@ pub fn ends_for(adapter: &ChannelHttpProcess, turn_id: &str) -> Result<Vec<serde
         .into_iter()
         .filter(|e| e["turn_id"] == turn_id)
         .collect())
+}
+
+/// The coordinator instance of every `channel_session` row of `channel`, oldest attach first.
+pub fn session_instances(channel: &str) -> Result<Vec<String>> {
+    Ok(psql_scalar(&format!(
+        "SELECT instance FROM channel_session WHERE channel_instance_id = '{channel}' ORDER BY attach_seq"
+    ))?
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty())
+    .collect())
+}
+
+/// Waits until `channel` has exactly the sessions of `instances` (in attach order): an adapter attached or a killed one's row gone.
+pub fn wait_sessions<S: AsRef<str>>(channel: &str, instances: &[S]) -> Result<()> {
+    let want: Vec<String> = instances.iter().map(|s| s.as_ref().to_string()).collect();
+    wait_until(
+        &format!("the sessions of {channel} being {want:?}"),
+        Duration::from_secs(60),
+        Duration::from_millis(250),
+        || Ok((session_instances(channel)? == want).then_some(())),
+        || format!("{:?}", session_instances(channel)),
+    )
+}
+
+/// The bootstrap admin the HA suite uses for `kubeclaw-admin` operations (passwords, users, grants).
+pub const HA_ADMIN: &str = "ha-suite-admin";
+pub const HA_ADMIN_PW: &str = "ha-suite-admin-password-1";
+
+/// Runs `kubeclaw-admin <args> --token <admin token>` and returns stdout; a failure names stderr.
+pub fn admin_op(admin: &AdminSession, args: &[&str], stdin: Option<&str>) -> Result<String> {
+    let mut full = args.to_vec();
+    full.extend(["--token", &admin.token]);
+    let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &full, stdin)?;
+    if !ok {
+        return Err(anyhow!("kubeclaw-admin {args:?} failed: {err}"));
+    }
+    Ok(out)
+}
+
+/// Gives an existing user (a fixture principal) a local password.
+pub fn set_local_password(admin: &AdminSession, user: &str, password: &str) -> Result<()> {
+    admin_op(
+        admin,
+        &["user", "set-password", "--username", user],
+        Some(&format!("{password}\n")),
+    )
+    .map(|_| ())
+}
+
+/// `POST /v1/session` through `base` (a port-forward to one pod's admin listener, 9002), waiting out the login throttle (429, shared
+/// by every file on a cluster); any other failure is returned at once.
+pub fn login_local(base: &str, user: &str, password: &str) -> Result<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{base}/v1/session"))
+            .json(&serde_json::json!({"type": "local", "username": user, "password": password}))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .context("POST /v1/session")?;
+        let status = resp.status().as_u16();
+        let body = resp.text().unwrap_or_default();
+        if status == 201 || status == 200 {
+            let v: serde_json::Value = serde_json::from_str(&body)
+                .with_context(|| format!("login body was not JSON: {body}"))?;
+            return v["token"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("login answered {status} without a token: {body}"));
+        }
+        if status != 429 || std::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "login as {user} through {base} answered {status}: {body}"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// `GET <base><path>` with a bearer token: `(status, JSON body or null)`.
+pub fn api_get(base: &str, token: &str, path: &str) -> Result<(u16, serde_json::Value)> {
+    let resp = reqwest::blocking::Client::new()
+        .get(format!("{base}{path}"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .with_context(|| format!("GET {base}{path}"))?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json().unwrap_or(serde_json::Value::Null)))
+}
+
+/// One frame of an [`IdSse`] stream.
+#[derive(Debug, Clone)]
+pub struct IdFrame {
+    /// The `id:` line, absent on control frames (`reset`, `session_expired`).
+    pub id: Option<String>,
+    pub name: String,
+    pub data: serde_json::Value,
+}
+
+/// A long-lived SSE response read on a background thread, like `SseCollector`, that also keeps each frame's `id:` (a resume test
+/// sends it back as `Last-Event-ID`). The thread ends when the server closes the stream or the connection breaks.
+pub struct IdSse {
+    frames: std::sync::Arc<std::sync::Mutex<Vec<IdFrame>>>,
+    status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl IdSse {
+    pub fn start(request: reqwest::blocking::RequestBuilder) -> IdSse {
+        use std::io::BufRead;
+        let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (fr, st, cl) = (frames.clone(), status.clone(), closed.clone());
+        std::thread::spawn(move || {
+            if let Ok(resp) = request.send() {
+                *st.lock().unwrap() = Some(resp.status().as_u16());
+                let (mut id, mut name, mut data) = (None, String::new(), String::new());
+                for line in std::io::BufReader::new(resp).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(v) = line.strip_prefix("id:") {
+                        id = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("event:") {
+                        name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(v.strip_prefix(' ').unwrap_or(v));
+                    } else if line.is_empty() && !data.is_empty() {
+                        let value = serde_json::from_str(&data)
+                            .unwrap_or(serde_json::Value::String(data.clone()));
+                        fr.lock().unwrap().push(IdFrame {
+                            id: id.take(),
+                            name: std::mem::take(&mut name),
+                            data: value,
+                        });
+                        data.clear();
+                    }
+                }
+            }
+            cl.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        IdSse {
+            frames,
+            status,
+            closed,
+        }
+    }
+
+    pub fn frames(&self) -> Vec<IdFrame> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        *self.status.lock().unwrap()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for the first frame named `name` whose data `matches`; returns it.
+    pub fn wait_frame(
+        &self,
+        name: &str,
+        budget: Duration,
+        matches: impl Fn(&serde_json::Value) -> bool,
+    ) -> Result<IdFrame> {
+        wait_until(
+            &format!("an SSE frame {name:?}"),
+            budget,
+            Duration::from_millis(200),
+            || {
+                Ok(self
+                    .frames()
+                    .into_iter()
+                    .find(|f| f.name == name && matches(&f.data)))
+            },
+            || {
+                format!(
+                    "{:?} (closed: {}, status: {:?})",
+                    self.frames(),
+                    self.is_closed(),
+                    self.status()
+                )
+            },
+        )
+    }
 }

@@ -180,3 +180,5 @@
 240.00 ha_strategy_switch 2 estimate
 780.00 ha_failover 3 estimate
 1900.00 ha_rolling 6 estimate
+780.00 ha_cross 6 estimate
+300.00 ha_adapters 2 estimate

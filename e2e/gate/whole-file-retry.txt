@@ -13,3 +13,5 @@ workload_identity
 ha_strategy_switch
 ha_failover
 ha_rolling
+ha_cross
+ha_adapters

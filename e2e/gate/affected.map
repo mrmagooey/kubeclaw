@@ -379,18 +379,34 @@ deploy/components/coordinator-peers/* replica_forwarding
 e2e/manifests-replicas/* replica_forwarding
 e2e/manifests-ha/* install_render ha_strategy_switch
 deploy/components/coordinator-ha/* install_render ha_strategy_switch
-crates/coordinator/src/server/* ha_failover ha_rolling
+crates/coordinator/src/server/* ha_failover ha_rolling ha_cross ha_adapters
 crates/coordinator/src/turn/recovery.rs ha_failover ha_rolling
 crates/coordinator/src/turn/dead_owner.rs ha_failover ha_rolling
 crates/coordinator/src/turn/claim_gate.rs ha_rolling
 crates/coordinator/src/turn/durable.rs ha_failover
-crates/coordinator/src/replica.rs ha_failover ha_rolling
+crates/coordinator/src/replica.rs ha_failover ha_rolling ha_cross ha_adapters
 crates/store/src/coordinator_instance.rs ha_failover ha_rolling
 crates/coordinator/src/singleton.rs ha_rolling
 crates/coordinator/src/schedule/* ha_rolling
 crates/coordinator/src/task/background.rs ha_rolling
-crates/coordinator/src/channel/* ha_rolling
+crates/coordinator/src/channel/* ha_rolling ha_cross ha_adapters
 crates/store/src/turn_slot.rs ha_rolling
-crates/store/src/channel_session.rs ha_rolling
-e2e/manifests-ha/* ha_failover ha_rolling
-deploy/components/coordinator-ha/* ha_failover ha_rolling
+crates/store/src/channel_session.rs ha_rolling ha_cross ha_adapters
+e2e/manifests-ha/* ha_failover ha_rolling ha_cross ha_adapters
+deploy/components/coordinator-ha/* ha_failover ha_rolling ha_cross ha_adapters
+crates/coordinator/src/forward.rs ha_cross
+crates/coordinator/src/signal_bus.rs ha_cross
+crates/coordinator/src/signal_keyed.rs ha_cross
+crates/coordinator/src/admin/approval_* ha_cross
+crates/coordinator/src/admin/activity_* ha_cross
+crates/coordinator/src/admin/delegated_* ha_cross
+crates/coordinator/src/admin/sse.rs ha_cross
+crates/coordinator/src/activity/* ha_cross
+crates/coordinator/src/turn/approval* ha_cross
+crates/coordinator/src/turn/mod.rs ha_cross
+crates/coordinator/src/turn/control.rs ha_cross
+crates/coordinator/src/outbox_metrics.rs ha_adapters
+crates/store/src/approval_* ha_cross
+crates/store/src/channel_outbound.rs ha_cross ha_adapters
+crates/store/src/turn_slot.rs ha_cross ha_adapters
+crates/store/src/access_grant.rs ha_cross
