@@ -769,3 +769,42 @@ async fn a_tool_scoped_key_that_is_revoked_gets_session_expired_on_a_tool_call_s
         rest.iter().map(|f| &f.name).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn run_events_on_b_show_the_approval_arguments_of_a_run_parked_on_a() {
+    // Run events read the rows, not a replica's activity buffer: a second coordinator (active, with its own hub) over the same database
+    // serves the same stream, arguments included, for the key that started the run (HA R11 task 12).
+    let w = world().await;
+    let (run, approval) = w.parked(RunKind::Agent, Some(&w.starter)).await;
+    let me = Uuid::new_v4();
+    let forwarder = kubeclaw_coordinator::forward::Forwarder::new(
+        std::sync::Arc::new(kubeclaw_coordinator::forward::PgOwners(w.pool().clone())),
+        me,
+        Duration::from_secs(2),
+    );
+    let b = common::spawn_admin_server_tuned(
+        w.pool().clone(),
+        std::sync::Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default()),
+        move |s| {
+            s.with_agent_run_api_enabled(true)
+                .with_run_event_poll(Duration::from_millis(40))
+                .with_approval_keepalive(Duration::from_millis(300))
+                .with_forwarder(Some(forwarder))
+        },
+    )
+    .await;
+    let path = format!("/v1/agent-runs/{run}/events");
+    let mut sse = Sse::open(b, &w.starter.1, &path).await.unwrap();
+    let snap = sse.next().await;
+    assert_eq!(
+        (snap.name.as_str(), snap.data["status"].as_str()),
+        ("snapshot", Some("waiting"))
+    );
+    assert_eq!(snap.data["pending_approval_id"], approval.to_string());
+    let created = sse.next().await;
+    assert_eq!(created.name, "approval.created");
+    assert!(created.data["arguments"].to_string().contains(MARKER));
+    // A caller who may not see the run gets the same answer here as on the first coordinator.
+    let refused = Sse::open(b, &w.aw.bob_token, &path).await.err().unwrap();
+    assert_eq!(refused.0, 404);
+}

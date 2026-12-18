@@ -22,13 +22,16 @@
 //!   record of the parking replica, so a non-owner answers `404` until the run resumes and is owned again (the approval itself is
 //!   reached through the approval API and the run events, which read rows, not the buffer; pinned by
 //!   `a_parked_runs_entry_on_another_replica_is_404`);
-//! - the delegated activity list and run events read the local hub only (R11 task 12).
+//! - the unfiltered delegated stream (`/v1/delegated/activity/events` without `turn`) is local too; its per-turn form and the delegated
+//!   list follow the same rules as the owner's (the list from rows, the stream to the turn's owner with the caller's own session);
+//! - run events (`/v1/agent-runs/:id/events`, `/v1/tool-calls/:id/events`) read rows, not a buffer, so every replica serves them
+//!   (pinned by `run_events_on_b_show_the_approval_arguments_of_a_run_parked_on_a`).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use kubeclaw_store::turn::{ActivityKey, ACTIVITY_ROWS_MAX};
+use kubeclaw_store::turn::{ActivityFilter, ActivityKey, ACTIVITY_ROWS_MAX};
 use uuid::Uuid;
 
 use async_trait::async_trait;
@@ -36,7 +39,7 @@ use async_trait::async_trait;
 use super::error::AdminError;
 use super::pagination::{exactly, invalid_cursor, Resolved, MAX_LIMIT};
 use super::AdminState;
-use crate::activity::access::{level_for, Reader};
+use crate::activity::access::{DelegatedReader, Reader, Viewer};
 use crate::activity::{EntryMeta, TurnSummary};
 use crate::forward::{
     addressed_elsewhere, passthrough_headers, record_admin_forwarded, ForwardOutcome, Lookup,
@@ -147,8 +150,8 @@ pub(super) async fn forward_detail<P: Send + 'static>(
 /// 421 `not_owner` for a request to a forwarded activity route (a per-turn detail, which also serves a background run's entry and an
 /// ended turn, or the event stream) that names another instance in `x-kubeclaw-forward-to`. The access middleware calls this before it
 /// authenticates. `None` in single mode (no forwarder), for every other route and for a call that names this instance or none. Making
-/// every template refuse the header would need `not_owner` declared on every route in the OpenAPI document; the forwarded set did not
-/// grow in R11 (a background run and an ended turn use these same two templates), so the list stays.
+/// every template refuse the header would need `not_owner` declared on every route in the OpenAPI document. The forwarded set grew in
+/// R11 by one template, the delegated event stream (its per-turn form is forwarded); a background run and an ended turn use the first two.
 pub(super) fn wrong_instance(
     state: &AdminState,
     headers: &HeaderMap,
@@ -157,7 +160,7 @@ pub(super) fn wrong_instance(
     let me = state.forwarder.as_ref()?.me();
     let forwarded = matches!(
         template,
-        "/v1/activity/turns/:turn_id" | "/v1/activity/events"
+        "/v1/activity/turns/:turn_id" | "/v1/activity/events" | "/v1/delegated/activity/events"
     );
     (forwarded && addressed_elsewhere(headers, me)).then(|| {
         AdminError::new(
@@ -236,16 +239,49 @@ pub(super) async fn active_entries(
     conversation: Option<Uuid>,
     page: &mut Resolved,
 ) -> Result<Vec<TurnSummary>, AdminError> {
+    let members: Vec<Uuid> = reader.members.iter().copied().collect();
+    let filter = if reader.admin {
+        ActivityFilter::Operator
+    } else {
+        ActivityFilter::Reader {
+            principal: reader.principal.0,
+            members: &members,
+        }
+    };
+    merged_entries(state, reader, filter, conversation, page).await
+}
+
+/// [`active_entries`] for a delegate: the entries of the targets the caller holds an `activity` grant on (HA R11 task 12), every one at
+/// `Status`.
+pub(super) async fn delegated_entries(
+    state: &AdminState,
+    reader: &DelegatedReader,
+    conversation: Option<Uuid>,
+    page: &mut Resolved,
+) -> Result<Vec<TurnSummary>, AdminError> {
+    let owners: Vec<Uuid> = reader.owners.iter().copied().collect();
+    let filter = ActivityFilter::Delegate { owners: &owners };
+    merged_entries(state, reader, filter, conversation, page).await
+}
+
+async fn merged_entries(
+    state: &AdminState,
+    viewer: &impl Viewer,
+    filter: ActivityFilter<'_>,
+    conversation: Option<Uuid>,
+    page: &mut Resolved,
+) -> Result<Vec<TurnSummary>, AdminError> {
     let (mut all, local_ids) = state
         .turns
         .activity()
-        .visible_with_ids(reader, conversation);
+        .visible_with_ids(viewer, conversation);
     let cursor = activity_cursor(&page.after)?;
     let after = cursor.as_ref().map(|c| &c.0);
     all.extend(
         row_summaries(
             state,
-            reader,
+            viewer,
+            filter,
             conversation,
             &local_ids,
             after,
@@ -260,7 +296,7 @@ pub(super) async fn active_entries(
 }
 
 /// The `turn` rows the list shows besides the local hub's entries (HA R10 decision 11): unfinished turns and ended ones within the hub's
-/// retention that the local hub does not hold, as summaries without the buffer fields, limited to what `reader` may see. Every row
+/// retention that the local hub does not hold, as summaries without the buffer fields, limited to what `viewer` may see. Every row
 /// the reader may see is at `Status` level: detail needs the buffer, which only the owner has. Empty without a forwarder (single mode
 /// reads the hub only and issues no query).
 ///
@@ -271,7 +307,8 @@ pub(super) async fn active_entries(
 /// more than its page size).
 pub(super) async fn row_summaries(
     state: &AdminState,
-    reader: &Reader,
+    viewer: &impl Viewer,
+    filter: ActivityFilter<'_>,
     conversation: Option<Uuid>,
     local_ids: &[String],
     after: Option<&ActivityKey>,
@@ -284,15 +321,6 @@ pub(super) async fn row_summaries(
     let retention =
         chrono::Duration::from_std(hub.retention()).unwrap_or(chrono::Duration::days(1));
     let since = chrono::Utc::now() - retention;
-    let members: Vec<Uuid> = reader.members.iter().copied().collect();
-    let filter = if reader.admin {
-        kubeclaw_store::turn::ActivityFilter::Operator
-    } else {
-        kubeclaw_store::turn::ActivityFilter::Reader {
-            principal: reader.principal.0,
-            members: &members,
-        }
-    };
     let rows = kubeclaw_store::turn::activity_rows(
         &state.pool,
         since,
@@ -311,7 +339,7 @@ pub(super) async fn row_summaries(
         .iter()
         .filter_map(|row| {
             let meta = EntryMeta::from_row(row)?;
-            level_for(reader, &meta)?;
+            viewer.level_of(&meta)?;
             Some(TurnSummary::from_row(&meta, row))
         })
         .collect())

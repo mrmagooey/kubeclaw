@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Uri};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -139,8 +139,20 @@ async fn list_route(
     delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
     let (reader, labels) = reader_from(caller, &targets);
     let hub = state.turns.activity();
-    let all = hub.visible_summaries(&reader, conversation, None);
-    let page = Page::from_all(all, &page, order_key);
+    let mut page = page;
+    let (all, key) = match state.forwarder {
+        // Active mode: the hub's entries and the rows of the turns other coordinators run (the operator list's machinery).
+        Some(_) => (
+            super::activity_forward::delegated_entries(&state, &reader, conversation, &mut page)
+                .await?,
+            super::activity_forward::list_order_key as fn(&_) -> Vec<String>,
+        ),
+        None => (
+            hub.visible_summaries(&reader, conversation, None),
+            order_key as fn(&_) -> Vec<String>,
+        ),
+    };
+    let page = Page::from_all(all, &page, key);
     let items: Vec<Value> = page
         .items
         .iter()
@@ -305,6 +317,7 @@ impl sse::Feed<Wake> for Feed {
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    uri: Uri,
     Session(caller): Session,
     StrictQuery(q): StrictQuery<EventsQuery>,
 ) -> Result<Response, AdminError> {
@@ -317,9 +330,22 @@ async fn events_route(
         .activity_streams
         .acquire(caller)
         .ok_or_else(|| sse::too_many_streams("activity"))?;
+    let (reader, labels) = reader_from(caller, &targets);
+    let mut permit = Some(permit);
+    let followed = follow_turn(
+        &state,
+        &headers,
+        &uri,
+        &reader,
+        q.turn.as_deref(),
+        &mut permit,
+    );
+    if let Some(answer) = followed.await {
+        return Ok(answer);
+    }
+    let permit = permit.expect("the forward kept the permit: it answered nothing");
     // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
     delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
-    let (reader, labels) = reader_from(caller, &targets);
     let start = start_for(&state, &headers, &reader, q.turn.as_deref());
     let mut feed = Feed {
         state: state.clone(),
@@ -343,6 +369,35 @@ async fn events_route(
         Timing::keepalive(state.approval_keepalive),
     ))
     .into_response())
+}
+
+/// A per-turn stream of a turn this hub shows the caller nothing of follows the turn on its owner (HA R11 task 12), with the caller's
+/// own session: the owner re-reads the grant before each frame, so a revoked grant gets no frame. Not followed in single mode, for a
+/// caller with no visible target (nothing to ask the owner for), for a request that was forwarded already, or without `turn` (the
+/// unfiltered stream is local, HA-D14). The owner audits the read, so a followed stream is not audited here too.
+async fn follow_turn(
+    state: &AdminState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    reader: &DelegatedReader,
+    turn: Option<&str>,
+    permit: &mut Option<sse::StreamPermit>,
+) -> Option<Response> {
+    let turn = turn?;
+    state.forwarder.as_ref()?;
+    if reader.owners.is_empty() {
+        return None;
+    }
+    if !state
+        .turns
+        .activity()
+        .snapshot(reader, None, Some(turn))
+        .1
+        .is_empty()
+    {
+        return None;
+    }
+    super::activity_forward::forward_detail(state, headers, uri, turn, permit).await
 }
 
 /// The declarations of these routes.
@@ -378,6 +433,12 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             ]),
             super::activity_api::event_frames(r("DelegatedActivityEvent")),
         )
-        .errors(&["activity_disabled", "session_required", "too_many_streams"]),
+        .errors(&[
+            "activity_disabled",
+            "session_required",
+            "too_many_streams",
+            "owner_unavailable",
+            "not_owner",
+        ]),
     ]
 }

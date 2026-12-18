@@ -15,10 +15,12 @@ use axum::response::Response;
 use axum::routing::get;
 use common::activity_world::{activity_audit, info, tool_pair, Members, Sse};
 use common::approvals_world::{seed_password, CHAN, PASSWORD};
+use common::delegated_http::{self as dh, Next, Sse as DSse};
 use common::forward_world::Counting;
 use kubeclaw_coordinator::activity::{ActivityHub, ActivityTurn};
 use kubeclaw_coordinator::forward::{Forwarder, PgOwners, FORWARD_HEADER};
 use kubeclaw_coordinator::turn::control::TurnControl;
+use kubeclaw_store::access_grant::Scope;
 use kubeclaw_store::coordinator_instance::{register, NewInstance};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -81,7 +83,9 @@ async fn replica(pool: &PgPool, members: &Arc<Members>, active: bool) -> Rep {
     let hub = turns.activity().clone();
     let src = members.clone();
     let addr = common::spawn_admin_server_tuned(pool.clone(), turns, move |s| {
-        let s = s.with_member_source(src);
+        let s = s
+            .with_member_source(src)
+            .with_approval_keepalive(Duration::from_millis(200));
         s.with_forwarder(active.then_some(fwd))
     })
     .await;
@@ -1256,4 +1260,219 @@ async fn page_alternating_from(
     assert_eq!(status, 200, "{v}");
     let next = v["next_cursor"].as_str().map(str::to_string);
     (v, next)
+}
+
+// ---------------------------------------------------------------------------------------------------------------- delegated (R11 task 12)
+
+/// bob holds an `activity` grant on alice.
+async fn grant_bob(w: &FW) -> Uuid {
+    dh::grant(&w.pool, "bob", "alice", &[Scope::Activity], "carol").await
+}
+
+fn delegated_path(path: &str) -> String {
+    format!("/v1/delegated/activity/{path}")
+}
+
+#[tokio::test]
+async fn the_delegated_list_on_b_shows_a_targets_turn_owned_by_a_from_its_row() {
+    let w = world().await;
+    grant_bob(&w).await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    tool_pair(&entry, "c1", json!({}));
+    let (status, v) = dh::get(w.b.addr, &w.bob_t, &delegated_path("turns")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(ids(&v), [id.to_string()]);
+    let item = &v["items"][0];
+    assert_eq!(item["level"], "status");
+    assert_eq!(item["user"]["username"], "alice");
+    assert!(item["model_calls"].is_null(), "a row-only entry: {item}");
+    assert!(
+        item.get("approval_id").is_none() && !item.to_string().contains("approval_id"),
+        "{item}"
+    );
+    // Rows of a user bob has no grant on are not listed, and `?user=` narrows.
+    let _other = row(
+        &w.pool,
+        w.a.id,
+        w.carol,
+        Some(conversation(&w.pool).await),
+        "inbound",
+        false,
+        1,
+    )
+    .await;
+    let (_, v) = dh::get(w.b.addr, &w.bob_t, &delegated_path("turns")).await;
+    assert_eq!(ids(&v), [id.to_string()]);
+    let (_, v) = dh::get(
+        w.b.addr,
+        &w.bob_t,
+        &delegated_path("turns?user=alice&limit=1"),
+    )
+    .await;
+    assert_eq!(ids(&v), [id.to_string()]);
+}
+
+#[tokio::test]
+async fn the_delegated_list_pages_over_hub_and_rows_with_one_keyset() {
+    let w = world().await;
+    grant_bob(&w).await;
+    let conv = conversation(&w.pool).await;
+    let mut want = Vec::new();
+    for minutes in [1, 2, 3] {
+        want.push(
+            row(
+                &w.pool,
+                w.a.id,
+                w.alice,
+                Some(conv),
+                "inbound",
+                false,
+                minutes,
+            )
+            .await,
+        );
+    }
+    let local = row(&w.pool, w.b.id, w.alice, Some(conv), "inbound", false, 4).await;
+    let _entry =
+        w.b.hub
+            .open(info(&local.to_string(), w.alice, conv, false, false));
+    // The local hub entry is keyed by the hub's clock (now): the newest (see the known limit on `active_entries`).
+    want.insert(0, local);
+    let mut got = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let path = delegated_path(&format!("turns?limit=2{cursor}"));
+        let (status, v) = dh::get(w.b.addr, &w.bob_t, &path).await;
+        assert_eq!(status, 200, "{v}");
+        got.extend(ids(&v));
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = format!("&cursor={c}"),
+            None => break,
+        }
+    }
+    let want: Vec<String> = want.iter().map(Uuid::to_string).collect();
+    assert_eq!(got, want, "newest first, no repeat, no gap");
+}
+
+#[tokio::test]
+async fn a_delegated_per_turn_stream_on_b_follows_the_turn_on_a() {
+    let w = world().await;
+    grant_bob(&w).await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    let path = delegated_path(&format!("events?turn={id}"));
+    let mut sse = DSse::open(w.b.addr, &w.bob_t, &path).await.unwrap();
+    let first = sse.next().await;
+    assert_eq!(first.name, "snapshot");
+    assert_eq!(first.data["epoch"], w.a.hub.epoch());
+    assert_eq!(ids(&first.data), [id.to_string()]);
+    assert_eq!(first.data["items"][0]["user"]["username"], "alice");
+    tool_pair(&entry, "c1", json!({"secret": "ARGS"}));
+    let ev = sse.next().await;
+    assert_eq!(ev.name, "tool.started");
+    assert!(ev.id.unwrap().starts_with(w.a.hub.epoch()));
+    assert_eq!(ev.data["user"]["username"], "alice");
+    assert!(
+        !ev.data.to_string().contains("ARGS"),
+        "status level: no arguments"
+    );
+    assert_eq!(sse.next().await.name, "tool.finished");
+}
+
+#[tokio::test]
+async fn a_delegate_whose_grant_is_revoked_gets_no_forwarded_frames() {
+    let w = world().await;
+    let grant = grant_bob(&w).await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    let path = delegated_path(&format!("events?turn={id}"));
+    let mut sse = DSse::open(w.b.addr, &w.bob_t, &path).await.unwrap();
+    assert_eq!(sse.next().await.name, "snapshot");
+    dh::revoke(&w.pool, grant, "carol").await;
+    tool_pair(&entry, "c1", json!({}));
+    // The owner re-reads the grant before each frame, so the event is dropped (the revocation is before the publish, so the order is
+    // forced); the owner's keepalive ticks (200 ms) pass with nothing to relay.
+    assert!(
+        matches!(sse.poll_next(Duration::from_secs(1)).await, Next::Timeout),
+        "no frame after the revocation"
+    );
+    // Without a grant at all, B does not follow the turn on A.
+    let before = w.b.lookups.count();
+    let mut none = DSse::open(w.b.addr, &w.bob_t, &path).await.unwrap();
+    let first = none.next().await;
+    assert!(ids(&first.data).is_empty());
+    assert_eq!(w.b.lookups.count(), before, "no grant: nothing to follow");
+}
+
+#[tokio::test]
+async fn the_unfiltered_delegated_stream_stays_local() {
+    let w = world().await;
+    grant_bob(&w).await;
+    let (_id, _, entry) = own(&w, &w.a, true).await;
+    let before = w.b.lookups.count();
+    let mut sse = DSse::open(w.b.addr, &w.bob_t, &delegated_path("events"))
+        .await
+        .unwrap();
+    let first = sse.next().await;
+    assert!(ids(&first.data).is_empty(), "B's hub holds nothing");
+    tool_pair(&entry, "c1", json!({}));
+    assert!(
+        matches!(
+            sse.poll_next(Duration::from_millis(500)).await,
+            Next::Timeout
+        ),
+        "A's events do not reach B's unfiltered stream"
+    );
+    assert_eq!(w.b.lookups.count(), before);
+}
+
+#[tokio::test]
+async fn a_forwarded_delegated_stream_addressed_to_another_instance_gets_421() {
+    let w = world().await;
+    grant_bob(&w).await;
+    let before = w.b.lookups.count();
+    let r = w
+        .http
+        .get(url(&w.b, &delegated_path("events?turn=x")))
+        .header("x-kubeclaw-forward-to", w.a.id.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 421);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_owner");
+    // The call that names this instance is served.
+    let r = w
+        .http
+        .get(url(&w.b, &delegated_path("events?turn=x")))
+        .bearer_auth(&w.bob_t)
+        .header("x-kubeclaw-forward-to", w.b.id.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(w.b.lookups.count(), before);
+}
+
+#[tokio::test]
+async fn single_mode_delegated_list_reads_no_rows() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let members = Arc::new(Members::default());
+    common::insert_channel(&pool, CHAN).await;
+    for name in ["alice", "bob", "carol"] {
+        let p = common::insert_user(&pool, name).await;
+        seed_password(&pool, p).await;
+    }
+    let single = replica(&pool, &members, false).await;
+    let other = Uuid::new_v4();
+    register_instance(&pool, other, 9).await;
+    dh::grant(&pool, "bob", "alice", &[Scope::Activity], "carol").await;
+    let alice = PrincipalId(dh::uid(&pool, "alice").await);
+    let conv = conversation(&pool).await;
+    let _foreign = row(&pool, other, alice, Some(conv), "inbound", false, 1).await;
+    let local = Uuid::new_v4().to_string();
+    let _entry = single.hub.open(info(&local, alice, conv, false, false));
+    let token = common::http_login(single.addr, "bob", PASSWORD).await;
+    let (status, v) = dh::get(single.addr, &token, &delegated_path("turns")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(ids(&v), std::slice::from_ref(&local));
+    assert_eq!(v["items"][0]["model_calls"], 0, "the hub's entry");
+    assert_eq!(single.lookups.count(), 0);
 }
