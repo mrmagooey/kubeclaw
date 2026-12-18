@@ -73,6 +73,7 @@ async fn probe_series_exist_with_help_and_type_lines() {
     let body = client().get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap();
     for (name, kind) in [
         ("kubeclaw_signal_bus_probe_failures_total", "counter"),
+        ("kubeclaw_signal_bus_probe_send_failures_total", "counter"),
         ("kubeclaw_signal_bus_probe_roundtrip_seconds", "gauge"),
     ] {
         assert!(body.contains(&format!("# HELP {name} ")), "{name} HELP missing: {body}");

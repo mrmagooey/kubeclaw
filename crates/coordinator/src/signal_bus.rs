@@ -39,7 +39,11 @@ pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
 static PROBE_FAILURES: Counter = Counter::new(
     "kubeclaw_signal_bus_probe_failures_total",
-    "LISTEN probes whose own ping did not come back in time; each rebuilt the LISTEN connection.",
+    "LISTEN probes whose own ping was sent but did not come back in time; each rebuilt the LISTEN connection, so each also increments kubeclaw_signal_bus_reconnects_total.",
+);
+static PROBE_SEND_FAILURES: Counter = Counter::new(
+    "kubeclaw_signal_bus_probe_send_failures_total",
+    "LISTEN probes skipped because the ping could not be sent (no pool connection in time, or a send error); the LISTEN connection is left alone.",
 );
 static PROBE_ROUNDTRIP: Gauge = Gauge::new(
     "kubeclaw_signal_bus_probe_roundtrip_seconds",
@@ -55,6 +59,7 @@ pub fn render(out: &mut String) {
     RECONNECTS.render(out);
     CONNECTED.render(out);
     PROBE_FAILURES.render(out);
+    PROBE_SEND_FAILURES.render(out);
     PROBE_ROUNDTRIP.render(out);
 }
 
@@ -342,10 +347,33 @@ impl SignalBus {
     /// "No error" from a connection is not liveness; this is the check that does not trust it. The task ends with `shutdown`.
     pub fn spawn_probe(self: &Arc<Self>, probe: Probe, shutdown: Shutdown) {
         let bus = self.clone();
+        let probe = Arc::new(probe);
         tokio::spawn(async move {
             let mut stop = Box::pin(shutdown.wait());
-            tokio::select! { _ = &mut stop => {}, _ = bus.probe_loop(&probe) => {} }
+            tokio::select! { _ = &mut stop => {}, _ = bus.supervise_probe(probe) => {} }
         });
+    }
+
+    /// Runs the probe loop on a task of its own and starts it again after a panic (logged at ERROR), so a bug in one probe cannot end
+    /// probing silently. The inner task is aborted when this future is dropped (the shutdown).
+    async fn supervise_probe(self: Arc<Self>, probe: Arc<Probe>) {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        loop {
+            let (bus, p) = (self.clone(), probe.clone());
+            let mut task = AbortOnDrop(tokio::spawn(async move { bus.probe_loop(&p).await }));
+            match (&mut task.0).await {
+                Err(e) if e.is_panic() => {
+                    tracing::error!(error = %e, "the signal bus LISTEN probe panicked; restarting it");
+                    tokio::time::sleep(probe.every).await;
+                }
+                _ => return,
+            }
+        }
     }
 
     async fn probe_loop(&self, probe: &Probe) {
@@ -367,12 +395,18 @@ impl SignalBus {
         let mut rx = self.ping_receiver();
         let started = tokio::time::Instant::now();
         let payload = ping_payload(probe.instance, seq);
-        // A failed send is a miss like any other: nothing comes back.
-        let _ = tokio::time::timeout(
+        // Only a ping that was actually sent can be missed: a failed send says nothing about the listener, and rebuilding a healthy one
+        // under pool exhaustion would make every subscriber re-query the exhausted pool.
+        let sent = tokio::time::timeout(
             probe.deadline,
-            kubeclaw_store::signal::notify_pool(&probe.pool, Channel::Ping, &payload),
+            kubeclaw_store::signal::notify_pool_checked(&probe.pool, Channel::Ping, &payload),
         )
         .await;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return self.send_failed(&e.to_string()),
+            Err(_) => return self.send_failed("no pool connection within the deadline"),
+        }
         let left = probe.deadline.saturating_sub(started.elapsed());
         if wait_for_ping(&mut rx, probe.instance, seq, left).await {
             PROBE_ROUNDTRIP.set(started.elapsed().as_secs_f64());
@@ -393,6 +427,16 @@ struct Run {
     connects: u64,
 }
 
+impl SignalBus {
+    fn send_failed(&self, why: &str) {
+        PROBE_SEND_FAILURES.inc();
+        tracing::warn!(
+            error = why,
+            "the signal bus LISTEN probe could not send its ping; skipping this probe"
+        );
+    }
+}
+
 impl Run {
     /// A connection (or reconnection) is up: gauge, metric, one epoch for every subscriber.
     fn up(&mut self) {
@@ -400,6 +444,8 @@ impl Run {
         if self.connects > 1 {
             RECONNECTS.inc();
         }
+        // A rebuild requested while no select was waiting would invalidate this fresh connection for nothing.
+        let _ = futures::FutureExt::now_or_never(self.bus.rebuild.notified());
         self.bus.set_connected(true);
         self.bus.bump_epoch();
         self.backoff = BACKOFF_MIN;

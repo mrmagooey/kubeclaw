@@ -347,3 +347,42 @@ async fn another_replicas_ping_is_ignored() {
     bus.publish(Channel::Ping, &ping_payload(me, 3));
     assert!(wait_for_ping(&mut rx, me, 3, Duration::from_secs(10)).await);
 }
+
+/// A probe that cannot send (the only pool connection is held) is a send failure, not a deaf listener: no miss, no rebuild.
+#[tokio::test]
+async fn a_probe_that_cannot_send_does_not_rebuild_the_listener() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(200))
+        .connect(&url)
+        .await
+        .unwrap();
+    let held = pool.acquire().await.unwrap();
+    let (trigger, shutdown) = Shutdown::channel();
+    let bus = SignalBus::new();
+    let mut queue = bus.subscribe::<QueueTopic>();
+    bus.spawn(url.clone(), shutdown.clone());
+    assert_eq!(next_wake(&mut queue).await, Wake::Resync);
+    let (failures, reconnected) = (probe_failures(), reconnects());
+    let send_failures = series("kubeclaw_signal_bus_probe_send_failures_total");
+    let mut probe = fast_probe(&pool);
+    // One probe only: the next would be an hour away.
+    probe.every = Duration::from_secs(3600);
+    probe.deadline = Duration::from_secs(5);
+    bus.spawn_probe(probe, shutdown);
+    until("the send failure is counted", || async {
+        series("kubeclaw_signal_bus_probe_send_failures_total") > send_failures
+    })
+    .await;
+    assert_eq!(
+        series("kubeclaw_signal_bus_probe_send_failures_total"),
+        send_failures + 1.0
+    );
+    assert_eq!(probe_failures(), failures);
+    assert_eq!(reconnects(), reconnected);
+    assert_eq!(queue.wait(POLL).await, Wake::Poll, "no resync was issued");
+    drop(held);
+    drop(trigger);
+}

@@ -90,14 +90,16 @@ pub async fn notify(conn: &mut PgConnection, c: Channel, payload: &str) -> sqlx:
     Ok(())
 }
 
+/// `pg_notify` on a connection taken from `pool`, outside any transaction, with the failure returned (an acquire timeout or a send
+/// error). For a caller that must tell "not sent" from "sent and not answered".
+pub async fn notify_pool_checked(pool: &PgPool, c: Channel, payload: &str) -> sqlx::Result<()> {
+    let mut conn = pool.acquire().await?;
+    notify(&mut conn, c, payload).await
+}
+
 /// A best-effort `pg_notify` outside any transaction (advisory signals); a failure is logged at DEBUG.
 pub async fn notify_pool(pool: &PgPool, c: Channel, payload: &str) {
-    let result = async {
-        let mut conn = pool.acquire().await?;
-        notify(&mut conn, c, payload).await
-    }
-    .await;
-    if let Err(e) = result {
+    if let Err(e) = notify_pool_checked(pool, c, payload).await {
         tracing::debug!(error = %e, channel = c.name(), "signal notify failed");
     }
 }

@@ -96,6 +96,7 @@ mod tests {
             ("kubeclaw_signal_bus_reconnects_total", "counter"),
             ("kubeclaw_signal_bus_connected", "gauge"),
             ("kubeclaw_signal_bus_probe_failures_total", "counter"),
+            ("kubeclaw_signal_bus_probe_send_failures_total", "counter"),
             ("kubeclaw_signal_bus_probe_roundtrip_seconds", "gauge"),
             ("kubeclaw_outbox_backlog", "gauge"),
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
