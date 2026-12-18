@@ -187,7 +187,8 @@ fn wrong_instance(state: &GatewayState, req: &Request) -> Option<Response> {
     if !addressed_elsewhere(req.headers(), me) {
         return None;
     }
-    tracing::info!(route = ?route, "gateway call refused: it names another instance");
+    // Unauthenticated: debug only, so a caller cannot write a log line per request (`not_owner{reason="wrong_instance"}` counts it).
+    tracing::debug!(route = ?route, "gateway call refused: it names another instance");
     metrics::record_not_owner("wrong_instance");
     Some(not_owner(route.shape()))
 }
