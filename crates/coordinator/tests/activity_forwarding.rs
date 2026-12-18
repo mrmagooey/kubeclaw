@@ -982,3 +982,150 @@ async fn a_peer_error_that_is_not_an_envelope_is_wrapped_by_this_coordinators_ne
     assert_eq!(status, 502);
     assert_eq!(v["code"], "bad_gateway", "{v}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------- keyset (R11 task 11)
+
+/// `n` rows for `user` in `conv` on `owner`: every third one ended, started_at spread over 40 minutes so many rows tie.
+async fn bulk_rows(pool: &PgPool, owner: Uuid, user: PrincipalId, conv: Uuid, n: i32) {
+    sqlx::query(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, state, end_reason, ended_at, \
+                           owner_instance, lease_until, started_at) \
+         SELECT gen_random_uuid(), 'inbound', $1, 'room-' || g, $2, $3, \
+                CASE WHEN g % 3 = 0 THEN 'ended' ELSE 'running' END, \
+                CASE WHEN g % 3 = 0 THEN 'completed' END, \
+                CASE WHEN g % 3 = 0 THEN date_trunc('minute', now()) - make_interval(mins => g % 7) END, \
+                $4, now() + interval '1 minute', date_trunc('minute', now()) - make_interval(mins => g % 40) \
+         FROM generate_series(1, $5) g",
+    )
+    .bind(CHAN)
+    .bind(user.0)
+    .bind(conv)
+    .bind(owner)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Every page of `path` at `limit`, followed by cursors.
+async fn page_all(w: &FW, token: &str, limit: u32) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..50 {
+        let q = match &cursor {
+            Some(c) => format!("/v1/activity/turns?limit={limit}&cursor={c}"),
+            None => format!("/v1/activity/turns?limit={limit}"),
+        };
+        let (status, v) = get_as(&w.http, &w.b, token, &q).await;
+        assert_eq!(status, 200, "{v}");
+        all.extend(ids(&v));
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => return all,
+        }
+    }
+    panic!("the list never ended");
+}
+
+#[tokio::test]
+async fn an_operator_list_pages_past_512_rows_with_no_repeat_and_no_gap() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    bulk_rows(&w.pool, w.a.id, w.alice, conv, 700).await;
+    let local = Uuid::new_v4();
+    let _entry =
+        w.b.hub
+            .open(info(&local.to_string(), w.alice, conv, false, false));
+    let paged = page_all(&w, &w.root_t, 100).await;
+    let mut unique = paged.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), paged.len(), "no repeat");
+    assert_eq!(paged.len(), 701, "no gap past 512 rows");
+    // A second walk with another page size yields the same order.
+    assert_eq!(page_all(&w, &w.root_t, 37).await, paged);
+    // The order is the one the store sorts by: unfinished first, newest first, id descending on a tie.
+    let want: Vec<String> = sqlx::query_scalar(
+        "SELECT id::text FROM turn WHERE id::text <> $1 \
+         ORDER BY (state = 'ended'), COALESCE(ended_at, started_at, created_at) DESC, id DESC",
+    )
+    .bind(local.to_string())
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    let rows: Vec<String> = paged
+        .into_iter()
+        .filter(|i| *i != local.to_string())
+        .collect();
+    assert_eq!(rows, want);
+}
+
+#[tokio::test]
+async fn the_members_branch_respects_activity_members() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    bulk_rows(&w.pool, w.a.id, w.alice, conv, 600).await;
+    w.members.set(w.bob, &[conv]);
+    set_output(&w, false, false).await;
+    assert!(
+        page_all(&w, &w.bob_t, 500).await.is_empty(),
+        "a member sees nothing while the instance leaves activity_members off"
+    );
+    set_output(&w, false, true).await;
+    let seen = page_all(&w, &w.bob_t, 500).await;
+    let mut unique = seen.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!((seen.len(), unique.len()), (600, 600));
+    assert!(page_all(&w, &w.carol_t, 500).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_cursor_from_before_the_change_still_pages() {
+    use base64::Engine;
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    let mut want = Vec::new();
+    for minutes in [3, 6, 9, 12] {
+        let id = row(
+            &w.pool,
+            w.a.id,
+            w.alice,
+            Some(conv),
+            "inbound",
+            false,
+            minutes,
+        )
+        .await;
+        want.push(id);
+    }
+    let ended = row(&w.pool, w.a.id, w.alice, Some(conv), "inbound", true, 30).await;
+    end_row(&w.pool, ended, 2).await;
+    // A cursor as the previous release wrote it: [ended flag, i64::MAX - started_at micros, id] of the last row of page one.
+    let (started,): (chrono::DateTime<chrono::Utc>,) =
+        sqlx::query_as("SELECT started_at FROM turn WHERE id = $1")
+            .bind(want[1])
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    let old = serde_json::to_vec(&[
+        "0".to_string(),
+        format!("{:020}", i64::MAX - started.timestamp_micros()),
+        want[1].to_string(),
+    ])
+    .unwrap();
+    let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(old);
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns?limit=10&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        ids(&v),
+        [want[2], want[3], ended].map(|i| i.to_string()),
+        "the rows after the cursor, ended last"
+    );
+}

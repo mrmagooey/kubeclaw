@@ -185,7 +185,7 @@ async fn list_route(
     ensure_enabled(&state)?;
     let (_, reader) = reader_for(&state, principal, credential).await?;
     let q: ListQuery = parse_query(raw)?;
-    let page = q.page().resolve()?;
+    let mut page = q.page().resolve()?;
     let conversation = match q.conversation.as_deref() {
         None => None,
         Some(c) => Some(Uuid::parse_str(c).map_err(|_| {
@@ -194,15 +194,15 @@ async fn list_route(
     };
     let hub = state.turns.activity();
     let all = if state.forwarder.is_some() {
-        // Active mode: turns another coordinator runs are listed from their `turn` rows. The hub's summaries and the ids the row query
-        // leaves out come from one read, so an entry opened in between is in one source or the other.
-        let (mut all, local_ids) = hub.visible_with_ids(&reader, conversation);
-        all.extend(super::activity_forward::row_summaries(&state, &reader, conversation, &local_ids).await?);
-        all
+        super::activity_forward::active_entries(&state, &reader, conversation, &mut page).await?
     } else {
         hub.visible_summaries(&reader, conversation, None)
     };
-    let page = super::pagination::Page::from_all(all, &page, super::delegated_activity::order_key);
+    let key = match state.forwarder {
+        Some(_) => super::activity_forward::list_order_key,
+        None => super::delegated_activity::order_key,
+    };
+    let page = super::pagination::Page::from_all(all, &page, key);
     let items: Vec<Value> = page.items.iter().map(summary_json).collect();
     Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
 }

@@ -28,12 +28,13 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use kubeclaw_store::turn::ACTIVITY_ROWS_MAX;
+use kubeclaw_store::turn::ActivityKey;
 use uuid::Uuid;
 
 use async_trait::async_trait;
 
 use super::error::AdminError;
+use super::pagination::{exactly, invalid_cursor, Resolved};
 use super::AdminState;
 use crate::activity::access::{level_for, Reader};
 use crate::activity::{EntryMeta, TurnSummary};
@@ -214,6 +215,39 @@ async fn relay<P: Send + 'static>(
     resp
 }
 
+/// The entries of the active-mode list that can belong to the page `page` asks for: the local hub's summaries and the rows of the turns
+/// other coordinators run, read after the cursor (`limit + 1` of them). Rewrites `page.after` to the form [`list_order_key`] compares
+/// with. The hub's summaries and the ids the row query leaves out come from one read, so an entry opened in between is in one source or
+/// the other.
+pub(super) async fn active_entries(
+    state: &AdminState,
+    reader: &Reader,
+    conversation: Option<Uuid>,
+    page: &mut Resolved,
+) -> Result<Vec<TurnSummary>, AdminError> {
+    let (mut all, local_ids) = state
+        .turns
+        .activity()
+        .visible_with_ids(reader, conversation);
+    let cursor = activity_cursor(&page.after)?;
+    let after = cursor.as_ref().map(|c| &c.0);
+    all.extend(
+        row_summaries(
+            state,
+            reader,
+            conversation,
+            &local_ids,
+            after,
+            page.limit + 1,
+        )
+        .await?,
+    );
+    if let Some((_, canonical)) = cursor {
+        page.after = Some(canonical);
+    }
+    Ok(all)
+}
+
 /// The `turn` rows the list shows besides the local hub's entries (HA R10 decision 11): unfinished turns and ended ones within the hub's
 /// retention that the local hub does not hold, as summaries without the buffer fields, limited to what `reader` may see. Every row
 /// the reader may see is at `Status` level: detail needs the buffer, which only the owner has. Empty without a forwarder (single mode
@@ -221,13 +255,16 @@ async fn relay<P: Send + 'static>(
 ///
 /// A turn row without a conversation id (admitted, not yet attached to its conversation) is not listed, exactly as the hub has no
 /// entry for it before the conversation is known. The store filters by the reader (own turns, roster conversations; everything for an
-/// operator) and puts unfinished turns first before its 512-row limit; an operator's list beyond 512 rows is cut (TODO(R11): keyset in
-/// SQL).
+/// operator) and puts unfinished turns first before its 512-row limit; an operator's list pages past 512 rows by keyset in
+/// SQL, done: `after` is the keyset position of the last row of the previous page and `limit` the rows to fetch; the caller asks for one
+/// more than its page size).
 pub(super) async fn row_summaries(
     state: &AdminState,
     reader: &Reader,
     conversation: Option<Uuid>,
     local_ids: &[String],
+    after: Option<&ActivityKey>,
+    limit: i64,
 ) -> Result<Vec<TurnSummary>, AdminError> {
     if state.forwarder.is_none() {
         return Ok(Vec::new());
@@ -251,8 +288,8 @@ pub(super) async fn row_summaries(
         conversation,
         local_ids,
         filter,
-        None,
-        ACTIVITY_ROWS_MAX,
+        after,
+        limit,
     )
     .await
     .map_err(|e| {
@@ -267,4 +304,84 @@ pub(super) async fn row_summaries(
             Some(TurnSummary::from_row(&meta, row))
         })
         .collect())
+}
+
+/// The keyset position of an entry in the active-mode list, the order the store sorts the rows by: unfinished first, then newest first
+/// (an ended entry by its end, any other by its start), then turn id. The same three strings as [`super::delegated_activity::order_key`]
+/// (so a cursor issued before R11 pages on), with the end time for an ended entry, which is what the SQL keyset compares.
+pub(super) fn list_order_key(s: &TurnSummary) -> Vec<String> {
+    let at = match (s.ended, s.ended_at) {
+        (true, Some(ended_at)) => ended_at,
+        _ => s.started_at,
+    };
+    vec![
+        u8::from(s.ended).to_string(),
+        format!("{:020}", i64::MAX - at.timestamp_micros().max(0)),
+        descending_id(&s.turn_id),
+    ]
+}
+
+/// The turn id as it sorts in a list key: the store breaks ties by `id DESC` and the keys sort ascending, so a uuid's hex digits are
+/// complemented (`0` <-> `f`, `a` <-> `5`, dashes stay) and written in upper case, which tells it from the plain id of a cursor issued
+/// before R11 (always lower case); decoding applies the same map. Any other id (a hub entry may have one) is kept.
+fn descending_id(id: &str) -> String {
+    match Uuid::parse_str(id) {
+        Ok(u) => flip_hex(&u.to_string()).to_ascii_uppercase(),
+        Err(_) => id.to_owned(),
+    }
+}
+
+fn flip_hex(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            c.to_digit(16)
+                .map_or(c, |d| char::from_digit(15 - d, 16).unwrap_or(c))
+        })
+        .collect()
+}
+
+/// The store keyset position of a decoded list cursor (see [`list_order_key`]), and the cursor in the form the entries' keys compare
+/// with; `None` without a cursor. A cursor that is not one of this list's is the usual `invalid_cursor`. A cursor issued before R11 holds
+/// the plain id (lower case): it pages on from that row, and only rows that tie with it to the microsecond may repeat or be skipped.
+/// An id that is not a uuid (a hub entry has any id) reads as the greatest uuid: the store then returns a superset of the rows after
+/// it, and the merge drops the ones at or before the cursor.
+pub(super) fn activity_cursor(
+    after: &Option<Vec<String>>,
+) -> Result<Option<(ActivityKey, Vec<String>)>, AdminError> {
+    // Years 1..=9999 only (see `pagination::parse_ts_id`).
+    const MIN_MICROS: i64 = -62_135_596_800_000_000;
+    const MAX_MICROS: i64 = 253_402_300_799_999_999;
+    let Some(parts) = exactly::<3>(after)? else {
+        return Ok(None);
+    };
+    let [ended, rev, id] = parts;
+    let flag = match ended.as_str() {
+        "0" => false,
+        "1" => true,
+        _ => return Err(invalid_cursor()),
+    };
+    let at = rev
+        .parse::<i64>()
+        .ok()
+        .map(|r| i64::MAX - r)
+        .filter(|m| (MIN_MICROS..=MAX_MICROS).contains(m))
+        .and_then(chrono::DateTime::from_timestamp_micros)
+        .ok_or_else(invalid_cursor)?;
+    let plain = if id.chars().any(|c| c.is_ascii_uppercase()) {
+        flip_hex(id)
+    } else {
+        id.clone()
+    };
+    let turn = Uuid::parse_str(&plain).ok();
+    let key = ActivityKey {
+        ended: flag,
+        at,
+        id: turn.unwrap_or(Uuid::max()).to_string(),
+    };
+    let canonical = vec![
+        ended.clone(),
+        rev.clone(),
+        turn.map_or_else(|| id.clone(), |u| descending_id(&u.to_string())),
+    ];
+    Ok(Some((key, canonical)))
 }
