@@ -13,8 +13,8 @@ use axum::Router;
 use common::approvals_world::{seed_password, PASSWORD};
 use common::forward_world::{messages_body, metric_value, new_turn_id, post_json, World};
 use kubeclaw_coordinator::forward::{
-    Forwarder, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners, Port, FORWARD_HEADER,
-    FORWARD_TO_HEADER, LIVE_APPROVALS_PATH, PEER_HEADER,
+    Forwarder, Lookup, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners, Port,
+    FORWARD_HEADER, FORWARD_TO_HEADER, LIVE_APPROVALS_PATH, PEER_HEADER,
 };
 use kubeclaw_coordinator::turn::control::TurnControl;
 use kubeclaw_store::PrincipalId;
@@ -58,12 +58,15 @@ struct Scripted {
 
 #[async_trait]
 impl OwnerSource for Scripted {
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(peer) = self.first.lock().unwrap().take() {
-            return Ok(Some(peer));
+            return Ok(Lookup::Peer(peer));
         }
         self.store.lookup(key).await
+    }
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        self.store.is_alive(instance).await
     }
 }
 
@@ -180,11 +183,9 @@ async fn a_caller_set_forward_to_header_only_yields_a_421() {
     let peer = w.stub_peer(recording(seen.clone())).await;
     let turn2 = new_turn_id();
     w.turn_row(peer, &turn2).await;
-    let target = PgOwners(w.pool.clone())
-        .lookup(&key(&turn2))
-        .await
-        .unwrap()
-        .expect("the stub peer owns the turn");
+    let Lookup::Peer(target) = PgOwners(w.pool.clone()).lookup(&key(&turn2)).await.unwrap() else {
+        panic!("the stub peer owns the turn");
+    };
     let fwd = Forwarder::new(
         Arc::new(PgOwners(w.pool.clone())),
         Uuid::new_v4(),
@@ -258,11 +259,9 @@ async fn the_admin_forward_and_the_live_peer_fetch_carry_the_header() {
         a_id,
         std::time::Duration::from_secs(2),
     );
-    let target = PgOwners(w.pool.clone())
-        .lookup(&key(&turn))
-        .await
-        .unwrap()
-        .expect("the stub peer owns the turn");
+    let Lookup::Peer(target) = PgOwners(w.pool.clone()).lookup(&key(&turn)).await.unwrap() else {
+        panic!("the stub peer owns the turn");
+    };
     let mut headers = HeaderMap::new();
     headers.insert(PEER_HEADER, "t".parse().unwrap());
     let req = PeerRequest {
@@ -339,4 +338,58 @@ async fn single_mode_ignores_a_forward_to_header() {
         .await
         .unwrap();
     assert_ne!(r.status(), 421);
+}
+
+#[tokio::test]
+async fn a_queued_turn_promoted_to_running_is_never_cached_as_ended() {
+    use kubeclaw_coordinator::forward::Owner;
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let b = w.replica().await;
+    let admitter = w.replica().await;
+    let turn = new_turn_id();
+    // Queued under an admitter that has since stopped: not ended, no live owner. Not cached.
+    sqlx::query(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, state, owner_instance, lease_until) \
+         VALUES ($1::uuid, 'inbound', 'chan', $3, $2, 'queued', $4, now() + interval '1 minute')",
+    )
+    .bind(&turn)
+    .bind(w.user)
+    .bind(format!("room-{turn}"))
+    .bind(admitter.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    kubeclaw_store::coordinator_instance::mark_stopped(&w.pool, admitter.id)
+        .await
+        .unwrap();
+    let store = PgOwners(w.pool.clone());
+    assert_eq!(
+        store.lookup(&key(&turn)).await.unwrap(),
+        Lookup::NoLiveOwner
+    );
+    let f = Forwarder::new(
+        Arc::new(PgOwners(w.pool.clone())),
+        Uuid::new_v4(),
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(f.resolve(&key(&turn), false).await.unwrap(), Owner::Gone);
+    // Promoted to running under B: the very next, cached-allowed resolve finds B.
+    sqlx::query("UPDATE turn SET state = 'running', owner_instance = $2, lease_until = now() + interval '1 minute' WHERE id = $1::uuid")
+        .bind(&turn)
+        .bind(b.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    match f.resolve(&key(&turn), false).await.unwrap() {
+        Owner::Peer(p) => assert_eq!(p.instance, b.id),
+        other => panic!("{other:?}"),
+    }
+    // Ended is terminal and told apart from "no live owner".
+    sqlx::query("UPDATE turn SET state = 'ended', ended_at = now(), end_reason = 'completed' WHERE id = $1::uuid")
+        .bind(&turn)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(store.lookup(&key(&turn)).await.unwrap(), Lookup::Ended);
 }

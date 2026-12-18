@@ -15,7 +15,9 @@ use axum::routing::{any, get};
 use axum::Router;
 use common::forward_world::{messages_body, metric_value, new_turn_id, post_json, send, World};
 use futures::StreamExt;
-use kubeclaw_coordinator::forward::{OwnerKey, OwnerSource, PeerAddr, PgOwners, FORWARD_HEADER};
+use kubeclaw_coordinator::forward::{
+    Lookup, OwnerKey, OwnerSource, PeerAddr, PgOwners, FORWARD_HEADER,
+};
 use kubeclaw_coordinator::turn::lease::LeaseClock;
 use kubeclaw_coordinator::turn::live::{LiveTurns, StopReason};
 use uuid::Uuid;
@@ -591,14 +593,17 @@ struct Takeover {
 
 #[async_trait]
 impl OwnerSource for Takeover {
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
         if self.n.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Ok(Some(self.first.clone()));
+            return Ok(Lookup::Peer(self.first.clone()));
         }
         if let Some(f) = self.then.lock().unwrap().take() {
             f();
         }
         self.inner.lookup(key).await
+    }
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        self.inner.is_alive(instance).await
     }
 }
 

@@ -23,6 +23,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures::FutureExt;
 use kubeclaw_metrics::CounterVec;
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -38,6 +39,8 @@ pub const FORWARD_TO_HEADER: &str = "x-kubeclaw-forward-to";
 pub const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 /// The most owner answers held at once.
 pub const OWNER_CACHE_MAX: usize = 4096;
+/// The most instances the shared liveness watch remembers at once; the oldest read is evicted first.
+pub const WATCH_MAX_INSTANCES: usize = 64;
 /// How often a call still waiting for response headers re-checks that its owner is alive (ruling Q6).
 pub const WATCH_EVERY: Duration = Duration::from_secs(5);
 /// Header of a peer call that is not a forwarded request (the live-approval fetch): a peer token, `mint_peer` of the sending replica.
@@ -82,10 +85,23 @@ pub struct OwnerKey {
     pub agent_run: Option<Uuid>,
 }
 
+/// What an owner lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// A live replica owns the turn.
+    Peer(PeerAddr),
+    /// The turn (or run) is finished. Terminal: a turn row never leaves `ended`, so the answer may be cached.
+    Ended,
+    /// No live owner: missing, queued, or its owner is stopped or stale. Never cached: it can change at any moment.
+    NoLiveOwner,
+}
+
 #[async_trait]
 pub trait OwnerSource: Send + Sync {
-    /// The live owner of `key`, `None` when there is none. An error is "could not find out", never "no owner".
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>>;
+    /// Who owns `key`. An error is "could not find out", never "no owner".
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup>;
+    /// Whether the replica `instance` is alive (one cheap read; the liveness watch shares it per instance, [`Forwarder::owner_alive`]).
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool>;
 }
 
 /// [`OwnerSource`] over the store: the agent run's owner first, then the turn's.
@@ -93,16 +109,26 @@ pub struct PgOwners(pub PgPool);
 
 #[async_trait]
 impl OwnerSource for PgOwners {
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
-        use kubeclaw_store::coordinator_instance::{owner_of_run, owner_of_turn};
-        let mut row = None;
-        if let Some(run) = key.agent_run {
-            row = owner_of_run(&self.0, run).await?;
-        }
-        if row.is_none() {
-            row = owner_of_turn(&self.0, &key.turn_id).await?;
-        }
-        row.map(PeerAddr::from_row).transpose()
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
+        use kubeclaw_store::coordinator_instance::{
+            lookup_run_owner, lookup_turn_owner, OwnerLookup,
+        };
+        let found = match key.agent_run {
+            Some(run) => match lookup_run_owner(&self.0, run).await? {
+                OwnerLookup::NoLiveOwner => lookup_turn_owner(&self.0, &key.turn_id).await?,
+                decided => decided,
+            },
+            None => lookup_turn_owner(&self.0, &key.turn_id).await?,
+        };
+        Ok(match found {
+            OwnerLookup::Alive(row) => Lookup::Peer(PeerAddr::from_row(row)?),
+            OwnerLookup::Ended => Lookup::Ended,
+            OwnerLookup::NoLiveOwner => Lookup::NoLiveOwner,
+        })
+    }
+
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        Ok(kubeclaw_store::coordinator_instance::is_alive(&self.0, instance).await?)
     }
 }
 
@@ -144,9 +170,24 @@ pub enum SendError {
     OwnerGone,
 }
 
+/// What the owner cache holds: a peer, or the terminal "ended".
+#[derive(Clone)]
+enum Known {
+    Peer(PeerAddr),
+    Ended,
+}
+
 struct Cached {
     at: Instant,
-    peer: PeerAddr,
+    known: Known,
+}
+
+type AliveRead = futures::future::Shared<futures::future::BoxFuture<'static, bool>>;
+
+/// One instance's liveness read: when it began and its (possibly still running) single flight.
+struct Watched {
+    at: Instant,
+    read: AliveRead,
 }
 
 pub struct Forwarder {
@@ -156,6 +197,7 @@ pub struct Forwarder {
     watch_every: Duration,
     client: reqwest::Client,
     cache: Mutex<HashMap<String, Cached>>,
+    watch: Mutex<HashMap<Uuid, Watched>>,
 }
 
 impl Forwarder {
@@ -195,6 +237,7 @@ impl Forwarder {
             watch_every,
             client,
             cache: Mutex::new(HashMap::new()),
+            watch: Mutex::new(HashMap::new()),
         })
     }
 
@@ -206,44 +249,45 @@ impl Forwarder {
         self.connect
     }
 
-    /// The owner of `key.turn_id`. The cache is read only when `!fresh`; a fresh lookup replaces the entry.
+    /// The owner of `key.turn_id`. The cache is read only when `!fresh`; a fresh lookup replaces the entry. Peers and ended turns are
+    /// cached for [`OWNER_CACHE_TTL`]; "no live owner" never is.
     pub async fn resolve(&self, key: &OwnerKey, fresh: bool) -> anyhow::Result<Owner> {
         if !fresh {
-            if let Some(peer) = self.cached(&key.turn_id) {
-                return Ok(self.classify(peer));
+            if let Some(known) = self.cached(&key.turn_id) {
+                return Ok(self.classify(known));
             }
         }
-        match self.source.lookup(key).await? {
-            Some(peer) => {
-                self.remember(&key.turn_id, &peer);
-                Ok(self.classify(peer))
-            }
-            None => {
+        let known = match self.source.lookup(key).await? {
+            Lookup::Peer(peer) => Known::Peer(peer),
+            Lookup::Ended => Known::Ended,
+            Lookup::NoLiveOwner => {
                 self.forget(&key.turn_id);
-                Ok(Owner::Gone)
+                return Ok(Owner::Gone);
             }
-        }
+        };
+        self.remember(&key.turn_id, &known);
+        Ok(self.classify(known))
     }
 
     pub fn forget(&self, turn_id: &str) {
         self.cache.lock().unwrap().remove(turn_id);
     }
 
-    fn classify(&self, peer: PeerAddr) -> Owner {
-        if peer.instance == self.me {
-            Owner::Here
-        } else {
-            Owner::Peer(peer)
+    fn classify(&self, known: Known) -> Owner {
+        match known {
+            Known::Ended => Owner::Gone,
+            Known::Peer(peer) if peer.instance == self.me => Owner::Here,
+            Known::Peer(peer) => Owner::Peer(peer),
         }
     }
 
-    fn cached(&self, turn_id: &str) -> Option<PeerAddr> {
+    fn cached(&self, turn_id: &str) -> Option<Known> {
         let cache = self.cache.lock().unwrap();
         let hit = cache.get(turn_id)?;
-        (hit.at.elapsed() < OWNER_CACHE_TTL).then(|| hit.peer.clone())
+        (hit.at.elapsed() < OWNER_CACHE_TTL).then(|| hit.known.clone())
     }
 
-    fn remember(&self, turn_id: &str, peer: &PeerAddr) {
+    fn remember(&self, turn_id: &str, known: &Known) {
         let mut cache = self.cache.lock().unwrap();
         if cache.len() >= OWNER_CACHE_MAX && !cache.contains_key(turn_id) {
             cache.retain(|_, c| c.at.elapsed() < OWNER_CACHE_TTL);
@@ -261,9 +305,47 @@ impl Forwarder {
             turn_id.to_owned(),
             Cached {
                 at: Instant::now(),
-                peer: peer.clone(),
+                known: known.clone(),
             },
         );
+    }
+
+    /// Whether `instance` is alive, shared by every call waiting on it (decision 13): one `is_alive` read per instance per
+    /// `watch_every`, single flight (callers inside the period join or reuse the read). A failed read counts as alive: only a
+    /// definite "not alive" abandons a call. At most [`WATCH_MAX_INSTANCES`] instances are remembered; the oldest read is evicted.
+    pub async fn owner_alive(&self, instance: Uuid) -> bool {
+        let read = {
+            let mut watch = self.watch.lock().unwrap();
+            match watch.get(&instance) {
+                Some(w) if w.at.elapsed() < self.watch_every => w.read.clone(),
+                _ => {
+                    if watch.len() >= WATCH_MAX_INSTANCES && !watch.contains_key(&instance) {
+                        let oldest = watch.iter().min_by_key(|(_, w)| w.at).map(|(k, _)| *k);
+                        if let Some(k) = oldest {
+                            watch.remove(&k);
+                        }
+                    }
+                    let source = self.source.clone();
+                    let read: AliveRead = async move {
+                        source.is_alive(instance).await.unwrap_or_else(|e| {
+                            tracing::debug!(error = %e, %instance, "owner liveness read failed; still waiting");
+                            true
+                        })
+                    }
+                    .boxed()
+                    .shared();
+                    watch.insert(
+                        instance,
+                        Watched {
+                            at: Instant::now(),
+                            read: read.clone(),
+                        },
+                    );
+                    read
+                }
+            }
+        };
+        read.await
     }
 
     /// Sends `req` to `peer`'s `port` with the guard header; resolves at the response head, the body streams.
@@ -308,14 +390,15 @@ impl Forwarder {
         })
     }
 
-    /// [`Forwarder::send`] with the liveness watch: every `watch_every` until the response head arrives, the owner of `key` is
-    /// looked up again; if it is no longer `peer` the attempt is dropped (the connection closes) and `OwnerGone` returned.
+    /// [`Forwarder::send`] with the liveness watch: every `watch_every` until the response head arrives, `peer` is checked alive
+    /// ([`Forwarder::owner_alive`], shared by every call waiting on it); if it is not the attempt is dropped (the connection closes)
+    /// and `OwnerGone` returned.
     /// The aborted instance is `peer.instance`. The send keeps being polled while a lookup runs, and a head that is ready
     /// when the lookup says "gone" wins. A lookup error does not abort. Once the head has arrived the body streams with no
     /// watch and no total timeout. Not retry-safe on `OwnerGone`: the request may have been delivered ([`Forwarder::forward`]).
     pub async fn send_watched(
         &self,
-        key: &OwnerKey,
+        _key: &OwnerKey,
         peer: &PeerAddr,
         port: Port,
         req: PeerRequest,
@@ -329,7 +412,7 @@ impl Forwarder {
                 biased;
                 answered = &mut sending => return answered,
                 _ = tick.tick() => {
-                    let mut check = std::pin::pin!(self.still_owner(key, peer));
+                    let mut check = std::pin::pin!(self.owner_alive(peer.instance));
                     let alive = tokio::select! {
                         biased;
                         answered = &mut sending => return answered,
@@ -342,16 +425,6 @@ impl Forwarder {
                         return Err(SendError::OwnerGone);
                     }
                 }
-            }
-        }
-    }
-
-    async fn still_owner(&self, key: &OwnerKey, peer: &PeerAddr) -> bool {
-        match self.source.lookup(key).await {
-            Ok(found) => found.is_some_and(|p| p.instance == peer.instance),
-            Err(e) => {
-                tracing::debug!(error = %e, turn_id = %key.turn_id, "owner liveness lookup failed; still waiting");
-                true
             }
         }
     }
@@ -617,29 +690,43 @@ mod tests {
 
     struct Fake {
         calls: AtomicUsize,
-        answer: Mutex<anyhow::Result<Option<PeerAddr>>>,
+        alive_reads: AtomicUsize,
+        alive: Mutex<bool>,
+        answer: Mutex<anyhow::Result<Lookup>>,
     }
 
     impl Fake {
         fn new(answer: Option<PeerAddr>) -> Arc<Self> {
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
-                answer: Mutex::new(Ok(answer)),
+                alive_reads: AtomicUsize::new(0),
+                alive: Mutex::new(true),
+                answer: Mutex::new(Ok(answer.map_or(Lookup::NoLiveOwner, Lookup::Peer))),
             })
         }
         fn calls(&self) -> usize {
             self.calls.load(Ordering::SeqCst)
         }
+        fn alive_reads(&self) -> usize {
+            self.alive_reads.load(Ordering::SeqCst)
+        }
+        fn say(&self, l: Lookup) {
+            *self.answer.lock().unwrap() = Ok(l);
+        }
     }
 
     #[async_trait]
     impl OwnerSource for Fake {
-        async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+        async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Lookup> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match &*self.answer.lock().unwrap() {
                 Ok(a) => Ok(a.clone()),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
             }
+        }
+        async fn is_alive(&self, _: Uuid) -> anyhow::Result<bool> {
+            self.alive_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(*self.alive.lock().unwrap())
         }
     }
 
@@ -718,7 +805,7 @@ mod tests {
         let f = forwarder(&src);
         f.resolve(&key("t1"), false).await.unwrap();
         let second = peer();
-        *src.answer.lock().unwrap() = Ok(Some(second.clone()));
+        src.say(Lookup::Peer(second.clone()));
         assert_eq!(
             f.resolve(&key("t1"), true).await.unwrap(),
             Owner::Peer(second.clone())
@@ -735,7 +822,7 @@ mod tests {
     async fn a_lookup_naming_this_replica_is_here() {
         let src = Fake::new(None);
         let f = forwarder(&src);
-        *src.answer.lock().unwrap() = Ok(Some(PeerAddr {
+        src.say(Lookup::Peer(PeerAddr {
             instance: f.me(),
             ..peer()
         }));
@@ -747,10 +834,108 @@ mod tests {
         let src = Fake::new(Some(peer()));
         let f = forwarder(&src);
         f.resolve(&key("t1"), false).await.unwrap();
-        *src.answer.lock().unwrap() = Ok(None);
+        src.say(Lookup::NoLiveOwner);
         assert_eq!(f.resolve(&key("t1"), true).await.unwrap(), Owner::Gone);
         assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Gone);
         assert_eq!(src.calls(), 3, "a Gone answer is not cached");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_turn_costs_one_lookup_per_30_seconds() {
+        let src = Fake::new(None);
+        src.say(Lookup::Ended);
+        let f = forwarder(&src);
+        for _ in 0..20 {
+            assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Gone);
+        }
+        assert_eq!(src.calls(), 1, "an ended turn is served from the cache");
+        tokio::time::advance(Duration::from_secs(29)).await;
+        f.resolve(&key("t1"), false).await.unwrap();
+        assert_eq!(src.calls(), 1, "29 s: still a hit");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Gone);
+        assert_eq!(src.calls(), 2, "31 s: one more lookup");
+        assert_eq!(
+            f.resolve(&key("t1"), true).await.unwrap(),
+            Owner::Gone,
+            "a fresh lookup still reads the source"
+        );
+        assert_eq!(src.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_no_live_owner_is_never_cached() {
+        let src = Fake::new(None);
+        let f = forwarder(&src);
+        for n in 1..=5 {
+            assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Gone);
+            assert_eq!(src.calls(), n, "every call reads the source");
+        }
+        assert!(f.cache.lock().unwrap().is_empty());
+        let p = peer();
+        src.say(Lookup::Peer(p.clone()));
+        assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Peer(p));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_lookup_that_finds_an_owner_replaces_an_ended_entry() {
+        let src = Fake::new(None);
+        src.say(Lookup::Ended);
+        let f = forwarder(&src);
+        f.resolve(&key("t1"), false).await.unwrap();
+        let p = peer();
+        src.say(Lookup::Peer(p.clone()));
+        assert_eq!(
+            f.resolve(&key("t1"), true).await.unwrap(),
+            Owner::Peer(p.clone())
+        );
+        assert_eq!(f.resolve(&key("t1"), false).await.unwrap(), Owner::Peer(p));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ten_waiting_calls_to_one_owner_cost_one_liveness_read_per_period() {
+        let src = Fake::new(None);
+        let f = forwarder(&src);
+        let owner = Uuid::new_v4();
+        let ten = |f: Arc<Forwarder>| async move {
+            futures::future::join_all((0..10).map(|_| f.owner_alive(owner))).await
+        };
+        assert!(ten(f.clone()).await.into_iter().all(|a| a));
+        assert_eq!(src.alive_reads(), 1, "ten callers, one read");
+        tokio::time::advance(WATCH_EVERY - Duration::from_millis(1)).await;
+        ten(f.clone()).await;
+        assert_eq!(src.alive_reads(), 1, "inside the period: still one read");
+        tokio::time::advance(Duration::from_millis(2)).await;
+        ten(f.clone()).await;
+        assert_eq!(src.alive_reads(), 2, "the next period reads once more");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_owner_is_reported_dead_to_every_caller_of_the_period() {
+        let src = Fake::new(None);
+        *src.alive.lock().unwrap() = false;
+        let f = forwarder(&src);
+        let owner = Uuid::new_v4();
+        let all = futures::future::join_all((0..4).map(|_| f.owner_alive(owner))).await;
+        assert!(all.into_iter().all(|a| !a));
+        assert_eq!(src.alive_reads(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_map_is_bounded_at_64_instances() {
+        let src = Fake::new(None);
+        let f = forwarder(&src);
+        let first = Uuid::new_v4();
+        f.owner_alive(first).await;
+        for _ in 0..WATCH_MAX_INSTANCES + 20 {
+            tokio::time::advance(Duration::from_millis(1)).await;
+            f.owner_alive(Uuid::new_v4()).await;
+        }
+        assert_eq!(f.watch.lock().unwrap().len(), WATCH_MAX_INSTANCES);
+        assert!(
+            !f.watch.lock().unwrap().contains_key(&first),
+            "the oldest entry went first"
+        );
     }
 
     #[tokio::test]

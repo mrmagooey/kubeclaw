@@ -7,8 +7,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::routing::any;
 use axum::Router;
 use kubeclaw_coordinator::forward::{
-    ForwardOutcome, Forwarder, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners, Port,
-    SendError, FORWARD_HEADER,
+    ForwardOutcome, Forwarder, Lookup, OwnerKey, OwnerSource, PeerAddr, PeerRequest, PgOwners,
+    Port, SendError, FORWARD_HEADER,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,8 +50,21 @@ struct Flip(Mutex<Option<PeerAddr>>);
 
 #[async_trait]
 impl OwnerSource for Flip {
-    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
-        Ok(self.0.lock().unwrap().clone())
+    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Lookup> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Lookup::NoLiveOwner, Lookup::Peer))
+    }
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.instance == instance))
     }
 }
 
@@ -416,13 +429,23 @@ struct Script(Mutex<std::collections::VecDeque<Option<PeerAddr>>>);
 
 #[async_trait]
 impl OwnerSource for Script {
-    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Lookup> {
+        Ok(self.next().map_or(Lookup::NoLiveOwner, Lookup::Peer))
+    }
+    /// The watch consumes the next scripted answer too: `None` means the owner died.
+    async fn is_alive(&self, _: Uuid) -> anyhow::Result<bool> {
+        Ok(self.next().is_some())
+    }
+}
+
+impl Script {
+    fn next(&self) -> Option<PeerAddr> {
         let mut q = self.0.lock().unwrap();
-        Ok(if q.len() > 1 {
+        if q.len() > 1 {
             q.pop_front().unwrap()
         } else {
             q.front().cloned().unwrap()
-        })
+        }
     }
 }
 
@@ -658,13 +681,14 @@ struct Gated {
 
 #[async_trait]
 impl OwnerSource for Gated {
-    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Ok(Some(self.owner.clone()));
-        }
+    async fn lookup(&self, _: &OwnerKey) -> anyhow::Result<Lookup> {
+        Ok(Lookup::Peer(self.owner.clone()))
+    }
+    async fn is_alive(&self, _: Uuid) -> anyhow::Result<bool> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.notify_one();
         self.release.notified().await;
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -749,4 +773,40 @@ async fn a_second_421_after_the_retry_is_turn_ended_after_exactly_two_requests()
         .unwrap();
     assert!(matches!(out, ForwardOutcome::TurnEnded));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_owner_that_dies_while_calls_wait_aborts_every_waiting_call() {
+    let (port, accepted_count, first) = counting_silent_peer().await;
+    let owner = addr(Uuid::new_v4(), "127.0.0.1", port);
+    let source = Arc::new(Flip(Mutex::new(Some(owner.clone()))));
+    let f = forwarder(
+        source.clone(),
+        Duration::from_secs(2),
+        Duration::from_millis(20),
+    );
+    let calls: Vec<_> = (0..6)
+        .map(|_| {
+            let (f, owner) = (f.clone(), owner.clone());
+            tokio::spawn(async move {
+                f.send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+                    .await
+                    .err()
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), first.notified())
+        .await
+        .unwrap();
+    while accepted_count.load(Ordering::SeqCst) < 6 {
+        tokio::task::yield_now().await;
+    }
+    *source.0.lock().unwrap() = None;
+    for c in calls {
+        let e = tokio::time::timeout(Duration::from_secs(5), c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e, Some(SendError::OwnerGone));
+    }
 }

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use axum::routing::post;
 use axum::Router;
 use kubeclaw_broker::{DelegationClaims, DelegationMode, KeyRing};
-use kubeclaw_coordinator::forward::{Forwarder, OwnerKey, OwnerSource, PeerAddr, PgOwners};
+use kubeclaw_coordinator::forward::{Forwarder, Lookup, OwnerKey, OwnerSource, PgOwners};
 use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
 use kubeclaw_coordinator::turn::live::{LiveTurnGuard, LiveTurns};
 use kubeclaw_policy::SqlPolicyEngine;
@@ -46,9 +46,12 @@ impl Counting {
 
 #[async_trait]
 impl OwnerSource for Counting {
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         self.inner.lookup(key).await
+    }
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        self.inner.is_alive(instance).await
     }
 }
 
