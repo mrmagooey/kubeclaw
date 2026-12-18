@@ -1129,3 +1129,131 @@ async fn a_cursor_from_before_the_change_still_pages() {
         "the rows after the cursor, ended last"
     );
 }
+
+/// The `started_at` and `ended_at` of the entry `id` in `rep`'s hub, truncated to the microseconds a row stores.
+fn hub_times(
+    w: &FW,
+    rep: &Rep,
+    id: Uuid,
+) -> (
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let reader = kubeclaw_coordinator::activity::access::Reader {
+        principal: w.root,
+        admin: true,
+        members: Default::default(),
+    };
+    let s = rep
+        .hub
+        .visible_summaries(&reader, None, None)
+        .into_iter()
+        .find(|s| s.turn_id == id.to_string())
+        .unwrap();
+    let micros = |t: chrono::DateTime<chrono::Utc>| {
+        chrono::DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap()
+    };
+    (micros(s.started_at), s.ended_at.map(micros))
+}
+
+/// Every page of the operator list at `limit`, each fetched from the other replica than the last.
+async fn page_alternating(w: &FW, limit: u32) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut cursor: Option<String> = None;
+    for n in 0..60 {
+        let rep = if n % 2 == 0 { &w.a } else { &w.b };
+        let q = match &cursor {
+            Some(c) => format!("/v1/activity/turns?limit={limit}&cursor={c}"),
+            None => format!("/v1/activity/turns?limit={limit}"),
+        };
+        let (status, v) = get_as(&w.http, rep, &w.root_t, &q).await;
+        assert_eq!(status, 200, "{v}");
+        all.extend(ids(&v));
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => return all,
+        }
+    }
+    panic!("the list never ended");
+}
+
+#[tokio::test]
+async fn an_operator_list_paged_alternately_through_both_replicas_has_no_repeat_and_no_gap() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    // Hub entries on both replicas, every third one ended; each row carries the times its hub reports (the precondition of an exact
+    // cross-replica page: see the known limit on `active_entries`).
+    let mut held = Vec::new();
+    let mut want = Vec::new();
+    for n in 0..12 {
+        let rep = if n % 2 == 0 { &w.a } else { &w.b };
+        let id = row(&w.pool, rep.id, w.alice, Some(conv), "inbound", false, 0).await;
+        let entry = rep
+            .hub
+            .open(info(&id.to_string(), w.alice, conv, false, false));
+        want.push(id.to_string());
+        if n % 3 == 0 {
+            entry.end(kubeclaw_coordinator::activity::Outcome::Completed);
+            sqlx::query("UPDATE turn SET state = 'ended', end_reason = 'completed', ended_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        } else {
+            held.push(entry);
+        }
+        let (started, ended) = hub_times(&w, rep, id);
+        sqlx::query("UPDATE turn SET started_at = $2, ended_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(started)
+            .bind(ended)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let single = page_all(&w, &w.root_t, 500).await;
+    assert_eq!(single.len(), 12);
+    for limit in [1, 2, 5] {
+        let alternating = page_alternating(&w, limit).await;
+        assert_eq!(alternating, single, "limit {limit}");
+    }
+    let mut got = single;
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+/// The documented limit (see `active_entries`): the entry a replica's hub holds is keyed by the hub's clock, the other replica's list
+/// keys it by its row. When the two differ and straddle the cursor, a list paged through both replicas skips the entry.
+#[tokio::test]
+async fn entries_whose_hub_and_row_times_differ_can_be_skipped_across_replicas() {
+    let w = world().await;
+    let conv = conversation(&w.pool).await;
+    let x = row(&w.pool, w.a.id, w.alice, Some(conv), "inbound", false, 10).await;
+    let _x_entry =
+        w.a.hub
+            .open(info(&x.to_string(), w.alice, conv, false, false));
+    let p = row(&w.pool, w.b.id, w.alice, Some(conv), "inbound", false, 5).await;
+    // On b the row (10 minutes ago) puts x after p; on a the hub (now) puts it before p.
+    let (page, next) = page_alternating_from(&w, &w.b, 1, None).await;
+    assert_eq!(ids(&page), [p.to_string()]);
+    let (page, next) = page_alternating_from(&w, &w.a, 1, next.as_deref()).await;
+    assert!(ids(&page).is_empty(), "x is skipped: {page}");
+    assert!(next.is_none());
+}
+
+async fn page_alternating_from(
+    w: &FW,
+    rep: &Rep,
+    limit: u32,
+    cursor: Option<&str>,
+) -> (Value, Option<String>) {
+    let q = match cursor {
+        Some(c) => format!("/v1/activity/turns?limit={limit}&cursor={c}"),
+        None => format!("/v1/activity/turns?limit={limit}"),
+    };
+    let (status, v) = get_as(&w.http, rep, &w.root_t, &q).await;
+    assert_eq!(status, 200, "{v}");
+    let next = v["next_cursor"].as_str().map(str::to_string);
+    (v, next)
+}

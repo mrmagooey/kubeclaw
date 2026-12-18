@@ -28,13 +28,13 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use kubeclaw_store::turn::ActivityKey;
+use kubeclaw_store::turn::{ActivityKey, ACTIVITY_ROWS_MAX};
 use uuid::Uuid;
 
 use async_trait::async_trait;
 
 use super::error::AdminError;
-use super::pagination::{exactly, invalid_cursor, Resolved};
+use super::pagination::{exactly, invalid_cursor, Resolved, MAX_LIMIT};
 use super::AdminState;
 use crate::activity::access::{level_for, Reader};
 use crate::activity::{EntryMeta, TurnSummary};
@@ -215,10 +215,21 @@ async fn relay<P: Send + 'static>(
     resp
 }
 
+/// The row query's limit clamp must leave room for the probe row (`limit + 1`).
+const _: () = assert!((MAX_LIMIT as i64) < ACTIVITY_ROWS_MAX);
+
 /// The entries of the active-mode list that can belong to the page `page` asks for: the local hub's summaries and the rows of the turns
 /// other coordinators run, read after the cursor (`limit + 1` of them). Rewrites `page.after` to the form [`list_order_key`] compares
 /// with. The hub's summaries and the ids the row query leaves out come from one read, so an entry opened in between is in one source or
 /// the other.
+///
+/// Known limit (HA R11, carried to the section 11 list): a page is exact only while every entry sorts at the same place on every
+/// replica. The entry the local hub holds is keyed by the hub's own clock (`started_at` and `ended_at` are `Utc::now()` in the process
+/// when it opens and ends the entry), every other replica lists the same turn from its row, keyed by the database's times. A list paged
+/// through different replicas can therefore repeat or skip an entry whose two keys straddle the cursor. The window is the lag between the
+/// row's time and the hub's (milliseconds in practice). Aligning the hub to the row's times (open with the row's start, end with the end
+/// `UPDATE`'s `RETURNING ended_at`) touches every end path of a turn and of a run, so it is not done here; pinned by
+/// `entries_whose_hub_and_row_times_differ_can_repeat_across_replicas`.
 pub(super) async fn active_entries(
     state: &AdminState,
     reader: &Reader,
@@ -255,8 +266,8 @@ pub(super) async fn active_entries(
 ///
 /// A turn row without a conversation id (admitted, not yet attached to its conversation) is not listed, exactly as the hub has no
 /// entry for it before the conversation is known. The store filters by the reader (own turns, roster conversations; everything for an
-/// operator) and puts unfinished turns first before its 512-row limit; an operator's list pages past 512 rows by keyset in
-/// SQL, done: `after` is the keyset position of the last row of the previous page and `limit` the rows to fetch; the caller asks for one
+/// operator) and puts unfinished turns first before its 512-row limit; the list pages past 512 rows by keyset in SQL:
+/// `after` is the keyset position of the last row of the previous page and `limit` the number of rows to fetch (the caller asks for one
 /// more than its page size).
 pub(super) async fn row_summaries(
     state: &AdminState,
@@ -308,7 +319,8 @@ pub(super) async fn row_summaries(
 
 /// The keyset position of an entry in the active-mode list, the order the store sorts the rows by: unfinished first, then newest first
 /// (an ended entry by its end, any other by its start), then turn id. The same three strings as [`super::delegated_activity::order_key`]
-/// (so a cursor issued before R11 pages on), with the end time for an ended entry, which is what the SQL keyset compares.
+/// (so a cursor issued before R11 pages on), with the end time for an ended entry, which is what the SQL keyset compares. The time of a
+/// hub entry is the hub's own clock: see the known limit on [`active_entries`].
 pub(super) fn list_order_key(s: &TurnSummary) -> Vec<String> {
     let at = match (s.ended, s.ended_at) {
         (true, Some(ended_at)) => ended_at,
@@ -342,7 +354,9 @@ fn flip_hex(s: &str) -> String {
 
 /// The store keyset position of a decoded list cursor (see [`list_order_key`]), and the cursor in the form the entries' keys compare
 /// with; `None` without a cursor. A cursor that is not one of this list's is the usual `invalid_cursor`. A cursor issued before R11 holds
-/// the plain id (lower case): it pages on from that row, and only rows that tie with it to the microsecond may repeat or be skipped.
+/// the plain id (lower case): among the unfinished entries it pages on from that row, and only rows that tie with it to the microsecond may
+/// repeat or be skipped. The old key placed an ended entry by its start, the new one by its end, so a cursor in the ended section resumes
+/// by end time and may repeat or skip entries (active mode was never released, and single mode keeps the old key).
 /// An id that is not a uuid (a hub entry has any id) reads as the greatest uuid: the store then returns a superset of the rows after
 /// it, and the merge drops the ones at or before the cursor.
 pub(super) fn activity_cursor(
