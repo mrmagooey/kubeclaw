@@ -66,3 +66,16 @@ async fn a_large_post_body_gets_405_promptly() {
     assert_eq!(r.status(), 405);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn probe_series_exist_with_help_and_type_lines() {
+    let base = serve().await;
+    let body = client().get(format!("{base}/metrics")).send().await.unwrap().text().await.unwrap();
+    for (name, kind) in [
+        ("kubeclaw_signal_bus_probe_failures_total", "counter"),
+        ("kubeclaw_signal_bus_probe_roundtrip_seconds", "gauge"),
+    ] {
+        assert!(body.contains(&format!("# HELP {name} ")), "{name} HELP missing: {body}");
+        assert!(body.contains(&format!("# TYPE {name} {kind}")), "{name} TYPE missing");
+    }
+}

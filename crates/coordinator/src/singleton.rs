@@ -22,7 +22,9 @@ use std::time::Duration;
 use anyhow::Context;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_metrics::Gauge;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
+use std::str::FromStr;
 use tokio::task::JoinHandle;
 
 use crate::supervise::LoopHandle;
@@ -154,6 +156,15 @@ pub enum LockKind {
 }
 
 impl LockKind {
+    /// The `application_name` of this kind's connection (HA R11 decision 15: every connection is named).
+    pub const fn application_name(self) -> &'static str {
+        match self {
+            LockKind::Singleton => "kubeclaw-singleton",
+            LockKind::Instance => "kubeclaw-instance-lock",
+            LockKind::Leader => "kubeclaw-leader",
+        }
+    }
+
     /// The supervised loop name of this kind.
     pub const fn loop_name(self) -> &'static str {
         match self {
@@ -366,8 +377,14 @@ impl SingletonLock {
 
 /// A fresh session connection with the server-side TCP keepalives set, so a dead peer's session (and its lock) is gone within ~25 s.
 /// (sqlx 0.8 has no client-side socket keepalive option; the server-side setting is the contract and the 3 s ping covers the client.)
-pub(crate) async fn connect_session(url: &str) -> anyhow::Result<PgConnection> {
-    let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect(url))
+pub(crate) async fn connect_session(
+    url: &str,
+    application_name: &str,
+) -> anyhow::Result<PgConnection> {
+    let options = PgConnectOptions::from_str(url)
+        .context("parsing the database url")?
+        .application_name(application_name);
+    let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, PgConnection::connect_with(&options))
         .await
         .map_err(|_| anyhow::Error::from(TimedOut(CONNECT_TIMEOUT)))
         .context("connecting for the singleton lock")?
@@ -399,7 +416,7 @@ async fn try_once(
     conn: &mut Option<PgConnection>,
 ) -> anyhow::Result<Option<(i64, LockIdentity)>> {
     if conn.is_none() {
-        *conn = Some(connect_session(url).await?);
+        *conn = Some(connect_session(url, LockKind::Singleton.application_name()).await?);
     }
     let c = conn.as_mut().expect("connected above");
     let key = bounded(lock_key(c))
@@ -424,7 +441,7 @@ pub async fn open_session(url: &str, kind: LockKind, name: &str) -> anyhow::Resu
         kind != LockKind::Singleton,
         "open_session opens instance and leader sessions; the singleton lock is taken by acquire"
     );
-    let mut conn = connect_session(url).await?;
+    let mut conn = connect_session(url, kind.application_name()).await?;
     let key = bounded(kubeclaw_store::singleton::lock_key_for(&mut conn, name))
         .await
         .context("computing the session lock key")?;

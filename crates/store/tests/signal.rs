@@ -36,7 +36,8 @@ fn channel_names_round_trip_and_cover_every_spec_channel() {
             "kc_revoke",
             "kc_registry",
             "kc_mcp_cancel",
-            "kc_session"
+            "kc_session",
+            "kc_ping"
         ]
     );
     for c in Channel::ALL {

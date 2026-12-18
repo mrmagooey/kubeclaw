@@ -6,8 +6,9 @@
 
 use anyhow::Context;
 use kubeclaw_broker::shutdown::Shutdown;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
+use std::str::FromStr;
 use uuid::Uuid;
 
 use super::{release_gate, EarlyHealth};
@@ -16,6 +17,9 @@ use crate::readiness::Readiness;
 use crate::replica::{open_instance_session, InstanceLockHeld, Replica, StartupRefused};
 use crate::singleton::{self, Acquired, SingletonLock};
 use crate::CoordinatorConfig;
+
+/// The `application_name` of the pool's connections (HA R11 decision 15).
+const POOL_APPLICATION_NAME: &str = "kubeclaw-coordinator";
 
 /// What stage 2 produced.
 pub struct Database {
@@ -125,9 +129,12 @@ async fn database_stage(
     early_health: Option<EarlyHealth>,
     shutdown: Shutdown,
 ) -> anyhow::Result<Option<Database>> {
+    let options = PgConnectOptions::from_str(&config.database_url)
+        .context("parsing the database url")?
+        .application_name(POOL_APPLICATION_NAME);
     let pool = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
-        .connect(&config.database_url)
+        .connect_with(options)
         .await
         .context("connecting to Postgres")?;
     // Before the gate: a database newer than this binary can never be migrated by it, so no waiting helps (exit 70).

@@ -16,7 +16,8 @@ use std::time::Duration;
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_metrics::{Counter, Gauge};
 use kubeclaw_store::signal::{Channel, Event, Listener};
-use tokio::sync::{broadcast, watch};
+use sqlx::PgPool;
+use tokio::sync::{broadcast, watch, Notify};
 use uuid::Uuid;
 
 use crate::supervise::{FailureEpisode, PassResult, Transition};
@@ -31,6 +32,19 @@ static RECONNECTS: Counter = Counter::new(
     "kubeclaw_signal_bus_reconnects_total",
     "Times the signal bus LISTEN connection was re-established after the first successful connect.",
 );
+/// How often the LISTEN connection is probed (HA R11): a `kc_ping` is sent and must come back on the same connection.
+pub const PROBE_EVERY: Duration = Duration::from_secs(30);
+/// How long a probe waits for its own ping before it counts a miss and rebuilds the connection.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+static PROBE_FAILURES: Counter = Counter::new(
+    "kubeclaw_signal_bus_probe_failures_total",
+    "LISTEN probes whose own ping did not come back in time; each rebuilt the LISTEN connection.",
+);
+static PROBE_ROUNDTRIP: Gauge = Gauge::new(
+    "kubeclaw_signal_bus_probe_roundtrip_seconds",
+    "Seconds the last successful LISTEN probe took from NOTIFY to delivery on the LISTEN connection.",
+);
 static CONNECTED: Gauge = Gauge::new(
     "kubeclaw_signal_bus_connected",
     "1 while the signal bus LISTEN connection is up, 0 otherwise.",
@@ -40,6 +54,8 @@ static CONNECTED: Gauge = Gauge::new(
 pub fn render(out: &mut String) {
     RECONNECTS.render(out);
     CONNECTED.render(out);
+    PROBE_FAILURES.render(out);
+    PROBE_ROUNDTRIP.render(out);
 }
 
 /// A typed channel: its Postgres channel, its payload type and how a raw payload is read. A payload that does not parse is dropped.
@@ -161,6 +177,57 @@ pub struct SignalBus {
     epoch: watch::Sender<u64>,
     connected: AtomicBool,
     dropping: AtomicBool,
+    /// Asks the loop to drop its connection and listen again (a probe miss).
+    rebuild: Notify,
+    /// Test hook: asks the loop to `UNLISTEN *` on its live connection, and counts the answers.
+    unlisten_req: Notify,
+    unlisten_done: watch::Sender<u64>,
+}
+
+/// What the LISTEN probe needs: a pool to send the ping on, this replica's identity (a replica answers only to its own pings) and the timing.
+pub struct Probe {
+    pub pool: PgPool,
+    pub instance: Uuid,
+    pub every: Duration,
+    pub deadline: Duration,
+}
+
+impl Probe {
+    /// The production timing ([`PROBE_EVERY`], [`PROBE_DEADLINE`]).
+    pub fn new(pool: PgPool, instance: Uuid) -> Probe {
+        Probe {
+            pool,
+            instance,
+            every: PROBE_EVERY,
+            deadline: PROBE_DEADLINE,
+        }
+    }
+}
+
+/// The `kc_ping` payload: `<instance>:<sequence>`, at most 57 bytes.
+pub fn ping_payload(instance: Uuid, seq: u64) -> String {
+    format!("{instance}:{seq}")
+}
+
+/// Waits up to `deadline` for the ping of `instance` with sequence `seq` on `rx`. Pings of other replicas and other sequences are
+/// ignored. True when it arrived.
+pub async fn wait_for_ping(
+    rx: &mut broadcast::Receiver<String>,
+    instance: Uuid,
+    seq: u64,
+    deadline: Duration,
+) -> bool {
+    let want = ping_payload(instance, seq);
+    let arrived = async {
+        loop {
+            match rx.recv().await {
+                Ok(p) if p == want => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+            }
+        }
+    };
+    tokio::time::timeout(deadline, arrived).await.is_ok()
 }
 
 impl SignalBus {
@@ -174,6 +241,9 @@ impl SignalBus {
             epoch: watch::channel(0).0,
             connected: AtomicBool::new(false),
             dropping: AtomicBool::new(false),
+            rebuild: Notify::new(),
+            unlisten_req: Notify::new(),
+            unlisten_done: watch::channel(0).0,
         })
     }
 
@@ -194,6 +264,11 @@ impl SignalBus {
             seen: *self.epoch.borrow(),
             _topic: PhantomData,
         }
+    }
+
+    /// A receiver of every ping the LISTEN connection hears (the probe's answers).
+    pub fn ping_receiver(&self) -> broadcast::Receiver<String> {
+        self.sender(Channel::Ping).subscribe()
     }
 
     /// Whether the LISTEN connection is up.
@@ -227,6 +302,15 @@ impl SignalBus {
         self.epoch.send_modify(|e| *e += 1);
     }
 
+    /// Stops the live LISTEN connection from hearing anything while it stays up, and returns once it has. Test only: the failure the
+    /// probe exists to catch.
+    #[doc(hidden)]
+    pub async fn unlisten_all(&self) {
+        let mut done = self.unlisten_done.subscribe();
+        self.unlisten_req.notify_one();
+        let _ = done.changed().await;
+    }
+
     fn set_connected(&self, up: bool) {
         self.connected.store(up, Ordering::SeqCst);
         CONNECTED.set(if up { 1.0 } else { 0.0 });
@@ -249,6 +333,54 @@ impl SignalBus {
             run.bus.set_connected(false);
             run.handle.finish();
         });
+    }
+}
+
+impl SignalBus {
+    /// Starts the LISTEN probe: while the connection is up, a ping goes out every `probe.every` (the first as soon as it is up) and has to
+    /// come back on the connection within `probe.deadline`. A miss counts, and the connection is rebuilt (every subscriber resyncs).
+    /// "No error" from a connection is not liveness; this is the check that does not trust it. The task ends with `shutdown`.
+    pub fn spawn_probe(self: &Arc<Self>, probe: Probe, shutdown: Shutdown) {
+        let bus = self.clone();
+        tokio::spawn(async move {
+            let mut stop = Box::pin(shutdown.wait());
+            tokio::select! { _ = &mut stop => {}, _ = bus.probe_loop(&probe) => {} }
+        });
+    }
+
+    async fn probe_loop(&self, probe: &Probe) {
+        let mut epoch = self.epoch.subscribe();
+        let mut seq = 0u64;
+        loop {
+            while !self.connected() {
+                if epoch.changed().await.is_err() {
+                    return;
+                }
+            }
+            seq += 1;
+            self.probe_once(probe, seq).await;
+            tokio::time::sleep(probe.every).await;
+        }
+    }
+
+    async fn probe_once(&self, probe: &Probe, seq: u64) {
+        let mut rx = self.ping_receiver();
+        let started = tokio::time::Instant::now();
+        let payload = ping_payload(probe.instance, seq);
+        // A failed send is a miss like any other: nothing comes back.
+        let _ = tokio::time::timeout(
+            probe.deadline,
+            kubeclaw_store::signal::notify_pool(&probe.pool, Channel::Ping, &payload),
+        )
+        .await;
+        let left = probe.deadline.saturating_sub(started.elapsed());
+        if wait_for_ping(&mut rx, probe.instance, seq, left).await {
+            PROBE_ROUNDTRIP.set(started.elapsed().as_secs_f64());
+        } else {
+            PROBE_FAILURES.inc();
+            tracing::warn!(deadline = ?probe.deadline, "the signal bus LISTEN probe got no answer; rebuilding the connection");
+            self.rebuild.notify_one();
+        }
     }
 }
 
@@ -293,6 +425,18 @@ impl Run {
         self.backoff = (self.backoff * 2).min(BACKOFF_MAX);
     }
 
+    async fn handle(&mut self, event: anyhow::Result<Event>) {
+        match event {
+            Ok(Event::Notification { channel, payload }) => self.bus.dispatch(channel, &payload),
+            Ok(Event::Reconnected) => self.up(),
+            Err(e) => {
+                // A later `recv` retries the reconnect and yields `Reconnected`.
+                self.failed(&e);
+                self.pause().await;
+            }
+        }
+    }
+
     /// Never returns (the caller races it with shutdown).
     async fn run(&mut self, url: &str) {
         loop {
@@ -306,15 +450,14 @@ impl Run {
             };
             self.up();
             loop {
-                match listener.recv().await {
-                    Ok(Event::Notification { channel, payload }) => {
-                        self.bus.dispatch(channel, &payload)
-                    }
-                    Ok(Event::Reconnected) => self.up(),
-                    Err(e) => {
-                        // A later `recv` retries the reconnect and yields `Reconnected`.
-                        self.failed(&e);
-                        self.pause().await;
+                tokio::select! {
+                    event = listener.recv() => self.handle(event).await,
+                    () = self.bus.rebuild.notified() => listener.invalidate(),
+                    () = self.bus.unlisten_req.notified() => {
+                        if let Err(e) = listener.unlisten_all().await {
+                            tracing::warn!(error = %e, "test hook: UNLISTEN failed");
+                        }
+                        self.bus.unlisten_done.send_modify(|n| *n += 1);
                     }
                 }
             }

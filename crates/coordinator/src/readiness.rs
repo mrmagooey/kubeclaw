@@ -7,6 +7,7 @@
 //! a dead checker cannot hold the pod ready.
 
 use crate::supervise::{self, PassResult};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Deadline of one `SELECT 1` (also the checker pool's `acquire_timeout`).
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// The `application_name` of the checker's connection.
+pub const APPLICATION_NAME: &str = "kubeclaw-readiness";
 /// Consecutive failures that make the state unready.
 pub const FAILURES_TO_UNREADY: u32 = 3;
 /// A last completed check older than this many intervals makes the state unready.
@@ -128,10 +131,12 @@ pub fn spawn_checker(
     readiness: Readiness,
     database_url: &str,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let options = sqlx::postgres::PgConnectOptions::from_str(database_url)?
+        .application_name(APPLICATION_NAME);
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(CHECK_TIMEOUT)
-        .connect_lazy(database_url)?;
+        .connect_lazy_with(options);
     Ok(supervise::spawn_loop(
         "readiness_checker",
         |handle| async move {

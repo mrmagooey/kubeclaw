@@ -246,3 +246,104 @@ async fn a_cut_established_connection_degrades_to_the_poll_and_recovers_with_a_r
     until("connected again", || async { bus.connected() }).await;
     assert_eq!(reconnects(), before + 1.0);
 }
+
+// ---- the LISTEN round-trip probe (HA R11, Task 13) ----
+
+use kubeclaw_coordinator::signal_bus::{ping_payload, wait_for_ping, Probe};
+use uuid::Uuid;
+
+fn probe_failures() -> f64 {
+    series("kubeclaw_signal_bus_probe_failures_total")
+}
+
+fn roundtrip() -> f64 {
+    series("kubeclaw_signal_bus_probe_roundtrip_seconds")
+}
+
+fn fast_probe(pool: &PgPool) -> Probe {
+    let mut probe = Probe::new(pool.clone(), Uuid::new_v4());
+    probe.every = Duration::from_millis(100);
+    probe.deadline = Duration::from_secs(5);
+    probe
+}
+
+#[test]
+fn ping_is_in_channel_all_and_its_payload_fits() {
+    assert!(Channel::ALL.contains(&Channel::Ping));
+    assert_eq!(Channel::ALL.len(), 9);
+    assert_eq!(Channel::Ping.name(), "kc_ping");
+    assert_eq!(Channel::parse("kc_ping"), Some(Channel::Ping));
+    let payload = ping_payload(Uuid::new_v4(), u64::MAX);
+    assert!(payload.len() <= signal::MAX_PAYLOAD, "{payload}");
+}
+
+#[tokio::test]
+async fn a_probe_roundtrip_sets_the_gauge() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    let before = roundtrip();
+    let failures = probe_failures();
+    let (trigger, shutdown) = Shutdown::channel();
+    let bus = SignalBus::new();
+    bus.spawn(url.clone(), shutdown.clone());
+    bus.spawn_probe(fast_probe(&pool), shutdown);
+    until("a round trip is measured", || async {
+        roundtrip() != before && roundtrip() > 0.0
+    })
+    .await;
+    assert_eq!(probe_failures(), failures);
+    drop(trigger);
+}
+
+#[tokio::test]
+async fn a_listener_that_stops_receiving_is_rebuilt_by_the_probe() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = PgPool::connect(&url).await.unwrap();
+    let (trigger, shutdown) = Shutdown::channel();
+    let bus = SignalBus::new();
+    let mut queue = bus.subscribe::<QueueTopic>();
+    bus.spawn(url.clone(), shutdown.clone());
+    assert_eq!(next_wake(&mut queue).await, Wake::Resync);
+    let mut probe = fast_probe(&pool);
+    // Held back until the listener has been silenced: the probe runs only afterwards, so the first one must miss.
+    probe.deadline = Duration::from_millis(300);
+    let failures = probe_failures();
+    let reconnected = reconnects();
+    bus.unlisten_all().await;
+    bus.spawn_probe(probe, shutdown);
+    until("the miss is counted", || async {
+        probe_failures() > failures
+    })
+    .await;
+    // The rebuild resyncs every subscriber and listens again: a notify now arrives.
+    assert_eq!(next_wake(&mut queue).await, Wake::Resync);
+    assert!(reconnects() > reconnected);
+    let mut conn = pool.acquire().await.unwrap();
+    signal::notify(&mut conn, Channel::Queue, "after-rebuild")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_wake(&mut queue).await,
+        Wake::Signal("after-rebuild".to_string())
+    );
+    drop(trigger);
+}
+
+/// Virtual time, no database: only the matching `<instance>:<seq>` counts as the answer.
+#[tokio::test(start_paused = true)]
+async fn another_replicas_ping_is_ignored() {
+    let me = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let bus = SignalBus::new();
+    let mut rx = bus.ping_receiver();
+    bus.publish(Channel::Ping, &ping_payload(other, 1));
+    bus.publish(Channel::Ping, &ping_payload(me, 2));
+    assert!(
+        !wait_for_ping(&mut rx, me, 1, Duration::from_secs(10)).await,
+        "a foreign ping and a stale sequence of mine are no answer"
+    );
+    bus.publish(Channel::Ping, &ping_payload(me, 3));
+    assert!(wait_for_ping(&mut rx, me, 3, Duration::from_secs(10)).await);
+}
