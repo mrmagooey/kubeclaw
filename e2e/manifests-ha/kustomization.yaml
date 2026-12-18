@@ -1,0 +1,6 @@
+# The e2e overlay for the HA profile: three active coordinator replicas (KUBECLAW_E2E_COORDINATOR_REPLICAS=3, docs/specs/2026-12-11-v2-coordinator-ha.md R11).
+# It is the e2e manifests plus deploy/components/coordinator-ha, which already includes coordinator-peers.
+resources:
+  - ../manifests
+components:
+  - ../../deploy/components/coordinator-ha

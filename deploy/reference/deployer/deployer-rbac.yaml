@@ -97,6 +97,9 @@ rules:
   - apiGroups: ["cilium.io"]
     resources: ["ciliumnetworkpolicies"]
     verbs: ["get", "create", "patch"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "create", "patch"]                  # deploy/components/coordinator-ha
   # Read-only, by name: the namespaced RBAC that admin-bootstrap.sh owns. `kubeclaw-coordinator-warm-sandboxes` is the Role of the optional
   # deploy/components/warm-sandboxes (docs/specs/2026-11-26-v2-warm-sandboxes.md W4); the cluster admin applies it (admin-bootstrap.sh has
   # `escalate`), so the deployer never needs `pods` create/delete or `pods/exec`, and must not be given them. Likewise
