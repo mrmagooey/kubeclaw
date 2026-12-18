@@ -112,18 +112,14 @@ fn a_turn_dispatches_a_job_pinned_to_the_api_registered_image_and_the_api_refuse
     )
     .context("seeding the local admin account via the real `kubeclaw-store seed` CLI")?;
 
-    let (ok, token, stderr) = run_admin_cli(
+    // The limiter's per-address backoff is shared by every file on the cluster (all logins come through a port-forward):
+    // wait it out like every other admin login helper.
+    let token = admin_login_waiting_out_throttle(
         &admin_binary,
         &admin_addr,
-        &[
-            "login",
-            "--username",
-            "e2e-registry-admin",
-            "--password-stdin",
-        ],
-        Some("registry-correct-horse\n"),
+        "e2e-registry-admin",
+        "registry-correct-horse",
     )?;
-    assert!(ok, "login must succeed, stderr: {stderr}");
 
     // Guard the `registry_probe` row and every temp file this test writes
     // from here on, so a panic anywhere below still cleans up.

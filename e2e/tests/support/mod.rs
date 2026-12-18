@@ -3235,6 +3235,15 @@ pub struct AdminSession {
     _pg_pf: PortForward,
 }
 
+/// Forgets the login limiter's per-address failures of the loopback address (`login_attempt` key `ip:127.0.0.1`). Every login a test
+/// makes arrives through a kubectl port-forward, so that ONE key counts the failed logins of every file on the cluster, survives
+/// coordinator restarts (HA R5 moved the limiter into Postgres) and is never reset by a success; once it passes the five free
+/// failures, a later file's right credentials get `429 login_throttled`. A file whose assertions need exact login answers (a 401
+/// for a wrong password, a 200 for the right one) calls this first. It touches no `user:` key and no other address.
+pub fn forget_loopback_login_failures() -> Result<()> {
+    psql_scalar("DELETE FROM login_attempt WHERE key = 'ip:127.0.0.1'").map(|_| ())
+}
+
 /// `kubeclaw-admin login` with the right password, waiting out the login limiter. The limiter's per-address backoff is shared by
 /// every test file on a cluster (all logins arrive through a port-forward), so a file that runs right after one that fails logins
 /// on purpose (`identity`) can be refused with "login throttled" although its own credentials are right. That refusal is retried
