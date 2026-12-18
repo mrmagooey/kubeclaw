@@ -5,10 +5,12 @@
 // `kubeclaw-e2e-2`; drain 120 s, grace 165 s, RollingUpdate maxSurge 1 / maxUnavailable 0).
 //
 //   * `a_two_version_rolling_restart_under_load_resumes_each_turn_at_most_once`: the template is first rolled to drain 20 (so the pods
-//     that are later replaced drain for 20 s), six conversations then hold a tool for 60 s (two per pod), and the template is rolled to
-//     `KUBECLAW_UNSTABLE_TEST_HOOKS=1` + `KUBECLAW_UNSTABLE_BINARY_VERSION=99.0.0` + drain 20. A turn longer than its pod's drain is cut
-//     by the drain; version-aware claiming (HA-D6) leaves the cut rows to the 99.0.0 pods. Every turn completes with resume_count <= 1,
-//     at least one has resume_count 1 (not vacuous) and was resumed by a 99.0.0 instance, no End carries an error, `rollout status` ends.
+//     that are later replaced drain for 20 s), six conversations then hold a tool for 240 s (two per pod; longer than the whole roll
+//     plus a drain, below the 300 s tool timeout; a resume closes the dangling call, so the hold does not lengthen the test), and the
+//     template is rolled to `KUBECLAW_UNSTABLE_TEST_HOOKS=1` + `KUBECLAW_UNSTABLE_BINARY_VERSION=99.0.0` + drain 20. Every old pod's
+//     drain cuts its turns; version-aware claiming (HA-D6) leaves the cut rows to the 99.0.0 pods. Every turn completes with
+//     resume_count exactly 1 (at most once, and cut on every rolled pod), was resumed by a 99.0.0 instance and ran its tool once; no
+//     End carries an error; `rollout status` ends.
 //   * `a_sigterm_drains_queued_turns_to_peers`: two running turns and a queued one behind each on one pod; SIGTERM: /readyz says
 //     `draining`, the queued rows lose their admitter, the running turns finish on the draining pod, the queued ones and an inbound
 //     sent DURING the drain run on peers.
@@ -17,7 +19,10 @@
 //     still alive.
 //   * `a_one_shot_and_a_cron_schedule_fire_exactly_once_across_a_leader_kill`: the leader also holds the instance's only session; it
 //     is SIGKILLed and both schedules are made due at once; each fires exactly once (one turn, one allow audit row) and the cron one
-//     advances, checked after two more scheduler passes on every replica.
+//     advances, checked after two more scheduler passes on every replica. The scheduler is a CAS loop on every replica, not a leader
+//     loop, and the schedules become due only after the kill: this proves exactly-once among the surviving CAS racers (with the
+//     session holder gone, so the no-session escape fires them) after a failover; "not fired by the killed process" holds by
+//     construction and is kept only as a sanity check.
 //   * `a_background_job_is_supervised_once_across_a_leader_kill`: a background Job started on the leader; the leader is SIGKILLed; the
 //     new leader adopts the row once (supervisor CAS), the Job is never recreated and its result is delivered once.
 //   * `scaling_3_to_1_with_turns_running_loses_no_turn`: a running and a queued turn per pod; scale to 1; every turn completes
@@ -49,6 +54,8 @@ const HOOKS_VAR: &str = "KUBECLAW_UNSTABLE_TEST_HOOKS";
 const VERSION_VAR: &str = "KUBECLAW_UNSTABLE_BINARY_VERSION";
 /// The drain of the HA component (`deploy/components/coordinator-ha`), put back after the rolling test.
 const COMPONENT_DRAIN: &str = "120";
+/// The rolling test's tool hold: longer than the whole roll plus the 20 s drain, below `TOOL_TIMEOUT_SECONDS` (300).
+const ROLL_HOLD_SECONDS: u64 = 240;
 
 /// Cleans the channels at start and on drop, then waits for the three replicas (a failed test must not leave the next one short).
 struct CleanOnExit {
@@ -217,7 +224,7 @@ fn a_two_version_rolling_restart_under_load_resumes_each_turn_at_most_once() -> 
                 sent.push(a.adapter.say_in_background(
                     NATIVE_USER,
                     &conv,
-                    &hold(TOOL, 60),
+                    &hold(TOOL, ROLL_HOLD_SECONDS),
                     &unique("k"),
                 ));
                 convs.push((i, conv));
@@ -267,6 +274,14 @@ fn a_two_version_rolling_restart_under_load_resumes_each_turn_at_most_once() -> 
                 e.resume_count,
                 describe_turns(&CHANNELS)
             );
+            // The hold outlasts the whole roll plus the 20 s drain of every old pod, so every turn's pod cut it.
+            assert_eq!(
+                e.resume_count, 1,
+                "{} was not cut by its pod's drain: the roll took {rolled:?}, the hold is {ROLL_HOLD_SECONDS} s and the drain 20 s, so \
+                 every old pod was terminated with this turn still in its tool: {}",
+                e.id,
+                describe_turns(&CHANNELS)
+            );
             let jobs = tool_jobs_of_turn(TOOL, &t.id)?;
             assert_eq!(
                 jobs.len(),
@@ -292,7 +307,7 @@ fn a_two_version_rolling_restart_under_load_resumes_each_turn_at_most_once() -> 
         ensure!(
             resumed >= 1,
             "no turn was cut by a drain, so the assertion is vacuous: the roll took {rolled:?}; the first new pod must be Ready within \
-             40 s of the roll for the 60 s holds to outlast a 20 s drain. {}",
+             {ROLL_HOLD_SECONDS} s of the holds' start, minus the 20 s drain. {}",
             describe_turns(&CHANNELS)
         );
         eprintln!("{resumed} of 6 turns resumed once, the rest completed where they ran");
@@ -335,14 +350,15 @@ fn a_sigterm_drains_queued_turns_to_peers() -> Result<()> {
         let me = instance_of_pod(&draining)?
             .ok_or_else(|| anyhow!("no live instance row for {draining}"))?;
         let entry = adapter_on(&draining, &ch)?;
-        // Two conversations: a running turn held 25 s (shorter than the 120 s drain) and a queued turn behind it.
+        // Two conversations: a running turn held 60 s (well inside the 120 s drain, and long enough to cover the setup after SIGTERM
+        // while the during-drain inbound still needs the session those turns keep open) and a queued turn behind it.
         let convs = [unique("ha-drain-a"), unique("ha-drain-b")];
         let mut sent = Vec::new();
         for c in &convs {
             sent.push(entry.adapter.say_in_background(
                 NATIVE_USER,
                 c,
-                &hold(TOOL, 25),
+                &hold(TOOL, 60),
                 &unique("k"),
             ));
         }
@@ -399,12 +415,43 @@ fn a_sigterm_drains_queued_turns_to_peers() -> Result<()> {
         }
         // An inbound that reaches the draining pod (its session stays open while its turns of this instance run) is stored for a peer.
         let during = unique("ha-drain-during");
-        sent.push(entry.adapter.say_in_background(
+        let during_sent = entry.adapter.say_in_background(
             NATIVE_USER,
             &during,
             "sent during the drain",
             &unique("k"),
-        ));
+        );
+        let appeared = wait_until(
+            "the during-drain inbound stored",
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+            || {
+                if !turns_in(CHANNEL, &during)?.is_empty() {
+                    return Ok(Some(true));
+                }
+                Ok(during_sent.is_finished().then_some(false))
+            },
+            || describe_turns(&[CHANNEL]),
+        )?;
+        if !appeared {
+            let outcome = during_sent.join();
+            bail!(
+                "the during-drain inbound was never stored; its send ended with {outcome:?} (the session to the draining pod stays \
+                 open only while its held turns run): {}",
+                describe_turns(&[CHANNEL])
+            );
+        }
+        // The inbound reached the drainer only because its held turns were still running then (decision 10); if they had ended,
+        // the session would have closed and this test would not prove anything about a draining replica's inbounds.
+        for c in &convs {
+            if turns_in(CHANNEL, c)?.first().map(|t| t.state.as_str()) != Some("running") {
+                bail!(
+                    "HARNESS_SLOW: the held turn of {c} ended before the during-drain inbound was stored: {}",
+                    describe_turns(&[CHANNEL])
+                );
+            }
+        }
+        sent.push(during_sent);
         let first_running: Vec<String> = convs
             .iter()
             .map(|c| Ok::<_, anyhow::Error>(turns_in(CHANNEL, c)?[0].id.clone()))
@@ -751,6 +798,37 @@ fn a_one_shot_and_a_cron_schedule_fire_exactly_once_across_a_leader_kill() -> Re
     })
 }
 
+/// Cancels and deletes the background task row and its Job on drop (also on panic); `clean_channels` does not touch `task`.
+struct TaskCleanup(std::cell::RefCell<Option<String>>);
+
+impl Drop for TaskCleanup {
+    fn drop(&mut self) {
+        let Some(id) = self.0.borrow().clone() else {
+            return;
+        };
+        for sql in [
+            format!("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e-cleanup', cancel_reason = 'e2e' WHERE id = '{id}' AND status = 'running'"),
+            format!("DELETE FROM task WHERE id = '{id}'"),
+        ] {
+            if let Err(e) = psql_scalar(&sql) {
+                eprintln!("ha_rolling cleanup failed ({sql}): {e:#}");
+            }
+        }
+        let job = format!("kubeclaw-bg-{id}");
+        if let Err(e) = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "delete",
+            "job",
+            &job,
+            "--ignore-not-found",
+            "--wait=false",
+        ]) {
+            eprintln!("ha_rolling cleanup: deleting the background Job failed: {e:#}");
+        }
+    }
+}
+
 #[test]
 fn a_background_job_is_supervised_once_across_a_leader_kill() -> Result<()> {
     const CHANNEL: &str = "ha-rolling-bg";
@@ -758,7 +836,8 @@ fn a_background_job_is_supervised_once_across_a_leader_kill() -> Result<()> {
     start()?;
     let logs = PodLogs::start("ha-rolling-bg");
     let _clean = CleanOnExit::new(&[CHANNEL]);
-    let task_id = std::cell::RefCell::new(None::<String>);
+    let task = TaskCleanup(std::cell::RefCell::new(None));
+    let task_id = &task.0;
     let r = logged(&logs, || {
         let caps: &[(&str, &str, &[&str])] = &[];
         let tool_arg = format!("{TOOL}:{SLOW_IMAGE}:");
@@ -933,27 +1012,6 @@ fn a_background_job_is_supervised_once_across_a_leader_kill() -> Result<()> {
         );
         Ok(())
     });
-    if let Some(id) = task_id.borrow().as_ref() {
-        for sql in [
-            format!("UPDATE task SET status = 'cancelled', ended_at = now(), cancelled_by = 'system:e2e-cleanup', cancel_reason = 'e2e' WHERE id = '{id}' AND status = 'running'"),
-            format!("DELETE FROM task WHERE id = '{id}'"),
-        ] {
-            if let Err(e) = psql_scalar(&sql) {
-                eprintln!("ha_rolling cleanup failed ({sql}): {e:#}");
-            }
-        }
-        if let Err(e) = kubectl(&[
-            "-n",
-            NAMESPACE,
-            "delete",
-            "job",
-            &format!("kubeclaw-bg-{id}"),
-            "--ignore-not-found",
-            "--wait=false",
-        ]) {
-            eprintln!("ha_rolling cleanup: deleting the background Job failed: {e:#}");
-        }
-    }
     r
 }
 

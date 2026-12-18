@@ -274,7 +274,122 @@ pub fn ensure_ha_profile() -> Result<Vec<String>> {
              KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_PROFILE=kubeclaw-e2e-2 KUBECLAW_E2E_HOST_FIXTURES=0 ./cluster-up.sh"
         );
     }
+    let leftovers = ha_template_leftovers(&get_json("deployment/coordinator")?);
+    if !leftovers.is_empty() {
+        bail!(
+            "the HA profile's coordinator template carries leftovers of an earlier test whose restore failed: {}; put it back with \
+             `kubectl -n {NAMESPACE} set env deployment/coordinator {HOOKS_VAR}- {VERSION_VAR}- {DRAIN_VAR}={HA_DRAIN}` and a \
+             re-apply of e2e/manifests-ha (cluster-refresh.sh with KUBECLAW_E2E_COORDINATOR_REPLICAS=3), then rerun",
+            leftovers.join("; ")
+        );
+    }
     wait_ready(HA_REPLICAS)
+}
+
+/// The test hook variables the rolling test sets, and the drain and liveness settings HA tests change temporarily.
+const HOOKS_VAR: &str = "KUBECLAW_UNSTABLE_TEST_HOOKS";
+const VERSION_VAR: &str = "KUBECLAW_UNSTABLE_BINARY_VERSION";
+/// The drain window of `deploy/components/coordinator-ha`.
+const HA_DRAIN: &str = "120";
+const PROBE_PATH: &str = "/spec/template/spec/containers/0/livenessProbe";
+
+/// What an HA test left changed on the coordinator template (empty when it is the profile's own): the test-hook or version variable,
+/// a drain other than 120, a liveness `failureThreshold` other than the default 3.
+fn ha_template_leftovers(d: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let env = d
+        .pointer(ENV_PATH)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let value = |name: &str| {
+        env.iter()
+            .find(|e| e["name"] == name)
+            .map(|e| e["value"].as_str().unwrap_or("").to_string())
+    };
+    for var in [HOOKS_VAR, VERSION_VAR] {
+        if let Some(v) = value(var) {
+            out.push(format!("{var}={v}"));
+        }
+    }
+    match value(DRAIN_VAR) {
+        Some(v) if v == HA_DRAIN => {}
+        other => out.push(format!("{DRAIN_VAR}={other:?} (want {HA_DRAIN})")),
+    }
+    // The API server defaults an unset threshold to 3, so the stored template carries 3 unless a test raised it.
+    match d
+        .pointer(&format!("{PROBE_PATH}/failureThreshold"))
+        .and_then(|v| v.as_u64())
+    {
+        None | Some(3) => {}
+        Some(t) => out.push(format!(
+            "livenessProbe.failureThreshold={t} (want the default 3)"
+        )),
+    }
+    out
+}
+
+/// Waits for the coordinator rollout (bounded by `--timeout`, not by `k`'s request timeout) and then for its Ready pods.
+fn wait_rollout() -> Result<Vec<String>> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/coordinator",
+        "--timeout=900s",
+    ])?;
+    let want = get_json("deployment/coordinator")?
+        .pointer("/spec/replicas")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as usize;
+    wait_ready(want)
+}
+
+/// A coordinator template whose liveness probe tolerates a long freeze; dropping it puts the original probe back (also on panic) and
+/// waits for that rollout.
+pub struct LivenessRelaxed {
+    pub pods: Vec<String>,
+    original: Option<serde_json::Value>,
+}
+
+/// Rolls the coordinator to a liveness `failureThreshold` of `threshold` (the base probes every 10 s with the default 3, so a frozen
+/// container is restarted after about 30 s) and returns the new Ready pods. The guard exists before the patch, so a failed roll is
+/// still restored.
+pub fn relax_liveness(threshold: u32) -> Result<LivenessRelaxed> {
+    let d = get_json("deployment/coordinator")?;
+    let original = d
+        .pointer(PROBE_PATH)
+        .cloned()
+        .ok_or_else(|| anyhow!("the coordinator container has no livenessProbe"))?;
+    let mut guard = LivenessRelaxed {
+        pods: Vec::new(),
+        original: Some(original),
+    };
+    json_patch(
+        "deployment/coordinator",
+        serde_json::json!([{"op": "add", "path": format!("{PROBE_PATH}/failureThreshold"), "value": threshold}]),
+    )?;
+    guard.pods = wait_rollout()?;
+    Ok(guard)
+}
+
+impl Drop for LivenessRelaxed {
+    fn drop(&mut self) {
+        let Some(original) = self.original.take() else {
+            return;
+        };
+        let run = || -> Result<()> {
+            json_patch(
+                "deployment/coordinator",
+                serde_json::json!([{"op": "replace", "path": PROBE_PATH, "value": original}]),
+            )?;
+            wait_rollout().map(|_| ())
+        };
+        if let Err(e) = run() {
+            eprintln!("replicas cleanup: restoring the coordinator liveness probe failed: {e:#}");
+        }
+    }
 }
 
 /// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
@@ -509,19 +624,7 @@ pub fn rollout_restart_coordinator(extra_env: &[(&str, &str)]) -> Result<Duratio
         k(&["rollout", "restart", "deployment/coordinator"])?;
     }
     // Not through `k`: its `--request-timeout=30s` would end the status watch after 30 s; `--timeout` bounds the wait instead.
-    kubectl(&[
-        "-n",
-        NAMESPACE,
-        "rollout",
-        "status",
-        "deployment/coordinator",
-        "--timeout=900s",
-    ])?;
-    let want = get_json("deployment/coordinator")?
-        .pointer("/spec/replicas")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as usize;
-    wait_ready(want)?;
+    wait_rollout()?;
     Ok(started.elapsed())
 }
 

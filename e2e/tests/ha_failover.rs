@@ -6,12 +6,15 @@
 // addresses.
 //
 //   * `a_replica_killed_mid_turn_has_its_turn_resumed_once_by_a_peer`: the owner's container is SIGKILLed while its turn is inside a
-//     tool call; another instance takes the row before the lease lapses, closes the dangling call and completes the turn under its
+//     tool call; another instance (normally a peer pod; the killed pod's own restarted container is a new process and may win the claim
+//     too, which the test prints) takes the row before the lease lapses, closes the dangling call and completes the turn under its
 //     original id (resume_count 1, one tool Job, the End once at an adapter on a surviving pod).
 //   * `a_paused_replica_that_thaws_after_takeover_is_fenced_and_the_tool_runs_once`: the owner is frozen (`docker pause`) while the
 //     model call is held by the fake LLM (`DELAY_MS`); a peer takes the turn, runs its tool and completes it; the owner is thawed only
 //     after the turn ended AND its lease lapsed; its held model answer would run the tool, but the turn is fenced: one tool Job, and
-//     `kubeclaw_turns_total{outcome="fenced"}` rises on the thawed pod.
+//     `kubeclaw_turns_total{outcome="fenced"}` rises by one on the thawed pod (or, when the thawed process exits 70 before the scrape,
+//     its own followed log holds the `turn fenced` line). The pause outlasts the base liveness budget (about 30 s), so the test first
+//     rolls the template to a liveness failureThreshold of 30 and restores the original probe on drop.
 //   * `a_postgres_restart_makes_every_replica_exit_70_and_running_turns_resume_once`: one running turn per replica; Postgres is
 //     SIGKILLed in place (data kept); every coordinator container exits 70 and restarts; each running turn spends exactly one resume.
 //
@@ -28,8 +31,8 @@ use anyhow::{bail, ensure, Result};
 use support::ha::*;
 use support::replicas::{
     coordinator_container_state, ensure_ha_profile, kill_container, metric_sum, pause_container,
-    pod_container_id, restart_postgres, scrape_metrics, turn_owner_pod, unpause_container,
-    wait_ha_ready, PodLogs,
+    pod_container_id, relax_liveness, restart_postgres, scrape_metrics, turn_owner_pod,
+    unpause_container, wait_ha_ready, PodLogs,
 };
 use support::*;
 
@@ -212,11 +215,15 @@ fn a_replica_killed_mid_turn_has_its_turn_resumed_once_by_a_peer() -> Result<()>
             "t",
             "taken before the dead owner's lease ({lease}) lapsed"
         );
+        let taker_pod = pod_of_instance(&taken.owner)?;
+        let whose = if taker_pod == owner_pod {
+            "the killed pod's restarted container"
+        } else {
+            "a peer pod"
+        };
         eprintln!(
-            "turn {} taken by instance {} on {}",
-            turn.id,
-            taken.owner,
-            pod_of_instance(&taken.owner)?
+            "turn {} taken by instance {} on {taker_pod} ({whose})",
+            turn.id, taken.owner
         );
 
         let end = wait_end_once(&receiver.adapter, CHANNEL, &turn.id)?;
@@ -264,7 +271,11 @@ fn a_replica_killed_mid_turn_has_its_turn_resumed_once_by_a_peer() -> Result<()>
 fn a_paused_replica_that_thaws_after_takeover_is_fenced_and_the_tool_runs_once() -> Result<()> {
     const CHANNEL: &str = "ha-failover-pause";
     const TOOL: &str = "hapause";
-    let pods = start()?;
+    start()?;
+    // The pause lasts well over a minute (the frozen owner's lease must lapse and the peer's resumed model call is held too); the base
+    // liveness probe (10 s period, default threshold 3) would restart the frozen container after about 30 s. 30 failures = 300 s.
+    let liveness = relax_liveness(30)?;
+    let pods = liveness.pods.clone();
     let logs = PodLogs::start("ha-failover-pause");
     let _clean = CleanOnExit::new(&[CHANNEL]);
     let r = (|| -> Result<()> {
@@ -278,6 +289,7 @@ fn a_paused_replica_that_thaws_after_takeover_is_fenced_and_the_tool_runs_once()
             ))
         };
         let fenced_before = fenced(&frozen_pod)?;
+        let (restarts_before, _) = coordinator_container_state(&frozen_pod)?;
         let entry = adapter_on(&frozen_pod, &ch)?;
         let conv = unique("ha-pause");
         // The model's first answer (a tool call) is held 30 s by the fake LLM: the turn sits in that model call when it is frozen. The
@@ -371,27 +383,51 @@ fn a_paused_replica_that_thaws_after_takeover_is_fenced_and_the_tool_runs_once()
         )?;
         paused.thaw()?;
         eprintln!("thawed {frozen_pod}");
-        let now_fenced = wait_until(
-            "the thawed pod counting a fenced turn",
+        // The fenced end is read from the thawed process's counter while that process lives. A lock-session ping that timed out
+        // during the freeze may fire the loss action (exit 70) right after the thaw, before the scrape: then the process's own
+        // followed log (pod#restart count before the pause) must hold the `turn fenced` line of this turn.
+        let log_key = format!("{frozen_pod}#{restarts_before}: ");
+        let fenced_line = || -> Option<String> {
+            logs.grep("turn fenced")
+                .into_iter()
+                .find(|l| l.starts_with(&log_key) && l.contains(&turn.id))
+        };
+        let evidence = wait_until(
+            "the thawed process recording the fenced end",
             Duration::from_secs(90),
             Duration::from_secs(2),
             || {
-                let v = fenced(&frozen_pod)?;
-                Ok((v > fenced_before).then_some(v))
+                if let Some(line) = fenced_line() {
+                    return Ok(Some(format!("log: {line}")));
+                }
+                let (restarts, _) = coordinator_container_state(&frozen_pod)?;
+                if restarts != restarts_before {
+                    // A new process: its counter started at zero and says nothing about the frozen one; only the log can.
+                    return Ok(None);
+                }
+                let v = match fenced(&frozen_pod) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                };
+                if v > fenced_before {
+                    ensure!(
+                        v == fenced_before + 1.0,
+                        "exactly the one frozen execution is fenced: {fenced_before} -> {v}"
+                    );
+                    return Ok(Some(format!(
+                        "kubeclaw_turns_total{{outcome=\"fenced\"}} {fenced_before} -> {v}"
+                    )));
+                }
+                Ok(None)
             },
             || {
                 format!(
-                    "fenced was {fenced_before}; container {:?}",
+                    "fenced was {fenced_before}; container {:?} (restart count before the pause {restarts_before})",
                     coordinator_container_state(&frozen_pod)
                 )
             },
         )?;
-        let (restarts, _) = coordinator_container_state(&frozen_pod)?;
-        assert_eq!(
-            now_fenced,
-            fenced_before + 1.0,
-            "exactly the one frozen execution is fenced (restart count {restarts})"
-        );
+        eprintln!("the thawed process was fenced ({evidence})");
         // The thawed process held a tool-call answer; fenced, it wrote and sent nothing: still one Job, one tool row, one End.
         let jobs = tool_jobs_of_turn(TOOL, &turn.id)?;
         assert_eq!(
@@ -486,7 +522,8 @@ fn a_postgres_restart_makes_every_replica_exit_70_and_running_turns_resume_once(
             assert_eq!(
                 code,
                 Some(70),
-                "{pod} exited 70 on the database loss (restart count {count})"
+                "{pod} exited 70 on the database loss (restart count {count}; the exit code is lastState.terminated of the FIRST observed \
+                 restart, so a second crash with another code before this poll also fails here: see the followed log {pod}#{was})"
             );
         }
         drop(entries);
