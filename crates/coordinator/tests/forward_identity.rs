@@ -157,6 +157,70 @@ async fn a_reassigned_address_is_refused_by_the_wrong_coordinator_and_the_forwar
 }
 
 #[tokio::test]
+async fn an_admin_forward_to_a_reassigned_address_gets_421_and_relooks_up_once() {
+    // HA R11 fix wave T8m4: the admin side of the reassigned-address case. The row of instance `x` names an address where coordinator C
+    // now listens; C refuses the forward (it is not `x`), and the forwarder's one re-lookup finds the real owner.
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    seed_password(&w.pool, PrincipalId(w.user)).await;
+    let admin_with = |me: Uuid| {
+        let fwd = Forwarder::new(
+            Arc::new(PgOwners(w.pool.clone())),
+            me,
+            std::time::Duration::from_secs(2),
+        );
+        common::spawn_admin_server_tuned(
+            w.pool.clone(),
+            Arc::new(TurnControl::default()),
+            move |s| s.with_forwarder(Some(fwd)),
+        )
+    };
+    let c = admin_with(Uuid::new_v4()).await;
+    let a = admin_with(Uuid::new_v4()).await;
+    let token = common::http_login(a, "u", PASSWORD).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let owner = w.stub_peer(recording(seen.clone())).await;
+    let turn = new_turn_id();
+    // `x`'s address reaches C through a relay that, once C has answered, moves the turn to its real owner (the re-lookup's answer).
+    let relayed = Arc::new(Mutex::new(Vec::new()));
+    let (pool, relay_turn, log) = (w.pool.clone(), turn.clone(), relayed.clone());
+    let relay = Router::new().fallback(any(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let (pool, turn, log) = (pool.clone(), relay_turn.clone(), log.clone());
+        async move {
+            let r = reqwest::Client::new()
+                .get(format!("http://{c}{uri}"))
+                .headers(headers)
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = r.bytes().await.unwrap();
+            log.lock().unwrap().push(status.as_u16());
+            sqlx::query("UPDATE turn SET owner_instance = $2 WHERE id = $1::uuid")
+                .bind(&turn)
+                .bind(owner)
+                .execute(&pool)
+                .await
+                .unwrap();
+            (status, body)
+        }
+    }));
+    let x = w.stub_peer(relay).await;
+    w.turn_row(x, &turn).await;
+    let r = reqwest::Client::new()
+        .get(format!("http://{a}/v1/activity/turns/{turn}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "the real owner's own answer");
+    assert_eq!(*relayed.lock().unwrap(), vec![421], "C refused once");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "one retry, to the re-looked-up owner");
+    assert_eq!(seen[0].get(FORWARD_TO_HEADER).unwrap(), &owner.to_string());
+}
+
+#[tokio::test]
 async fn a_caller_set_forward_to_header_only_yields_a_421() {
     let _s = SERIAL.lock().await;
     let w = World::new().await;
