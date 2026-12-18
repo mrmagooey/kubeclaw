@@ -379,3 +379,18 @@ deploy/components/coordinator-peers/* replica_forwarding
 e2e/manifests-replicas/* replica_forwarding
 e2e/manifests-ha/* install_render ha_strategy_switch
 deploy/components/coordinator-ha/* install_render ha_strategy_switch
+crates/coordinator/src/server/* ha_failover ha_rolling
+crates/coordinator/src/turn/recovery.rs ha_failover ha_rolling
+crates/coordinator/src/turn/dead_owner.rs ha_failover ha_rolling
+crates/coordinator/src/turn/claim_gate.rs ha_rolling
+crates/coordinator/src/turn/durable.rs ha_failover
+crates/coordinator/src/replica.rs ha_failover ha_rolling
+crates/store/src/coordinator_instance.rs ha_failover ha_rolling
+crates/coordinator/src/singleton.rs ha_rolling
+crates/coordinator/src/schedule/* ha_rolling
+crates/coordinator/src/task/background.rs ha_rolling
+crates/coordinator/src/channel/* ha_rolling
+crates/store/src/turn_slot.rs ha_rolling
+crates/store/src/channel_session.rs ha_rolling
+e2e/manifests-ha/* ha_failover ha_rolling
+deploy/components/coordinator-ha/* ha_failover ha_rolling

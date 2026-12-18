@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 
 pub mod device;
+/// Shared pieces of the three-replica HA suite (`ha_*.rs`).
+pub mod ha;
 /// Active coordinator replicas for the 2-replica HA smoke tests.
 pub mod replicas;
 /// The overlay's test-only coordinator tick knobs and the e2e waits derived from them.
@@ -1586,7 +1588,7 @@ impl PortForward {
 /// Marks every inherited fd >= 3 close-on-exec in the child. A long-lived child (a port-forward) otherwise inherits the
 /// `flock(1)` fd that `scripts/test.sh` / `flock /tmp/kubeclaw-test.lock cargo test` holds, and an orphaned one (the test
 /// binary killed or panicking past its Drop) keeps `/tmp/kubeclaw-test.lock` locked for every later run.
-fn close_inherited_fds_on_exec(cmd: &mut Command) {
+pub(crate) fn close_inherited_fds_on_exec(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
     // SAFETY: the closure only makes one async-signal-safe syscall between fork and exec. An unsupported kernel

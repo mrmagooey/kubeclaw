@@ -258,9 +258,11 @@ fn wait_no_pods() -> Result<()> {
 /// True when the Deployment is the HA profile: three replicas, RollingUpdate, active mode (applied from `e2e/manifests-ha`).
 fn is_ha_profile() -> Result<bool> {
     let d = get_json("deployment/coordinator")?;
-    Ok(d.pointer("/spec/replicas").and_then(|v| v.as_u64()) == Some(HA_REPLICAS as u64)
-        && d.pointer("/spec/strategy/type").and_then(|v| v.as_str()) == Some("RollingUpdate")
-        && mode_is_active()?)
+    Ok(
+        d.pointer("/spec/replicas").and_then(|v| v.as_u64()) == Some(HA_REPLICAS as u64)
+            && d.pointer("/spec/strategy/type").and_then(|v| v.as_str()) == Some("RollingUpdate")
+            && mode_is_active()?,
+    )
 }
 
 /// The three Ready coordinator pods of the HA profile. It never scales or restores: a profile that is not the HA one is an error that
@@ -405,7 +407,15 @@ fn container_cmd(verb: &str, container_id: &str) -> Result<()> {
     }
     let remote_cmd = format!("sudo docker {verb} {container_id}");
     let out = std::process::Command::new("timeout")
-        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", &remote_cmd])
+        .args([
+            "60",
+            "minikube",
+            "-p",
+            &kube_context(),
+            "ssh",
+            "--",
+            &remote_cmd,
+        ])
         .output()?;
     if !out.status.success() {
         bail!(
@@ -429,24 +439,51 @@ pub fn unpause_container(container_id: &str) -> Result<()> {
 /// Restarts the Postgres container in place (SIGKILL through the node; the pod and its emptyDir survive, so the data stays) and waits
 /// until the pod is Ready again and answers a query. Every active coordinator replica loses its connections and exits 70.
 pub fn restart_postgres() -> Result<()> {
-    let pod = kubectl(&["get", "pod", "-n", NAMESPACE, "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}"])?;
+    let pod = kubectl(&[
+        "get",
+        "pod",
+        "-n",
+        NAMESPACE,
+        "-l",
+        "app=postgres",
+        "-o",
+        "jsonpath={.items[0].metadata.name}",
+    ])?;
     let pod = pod.trim().to_string();
     check_name(&pod)?;
     let before = restart_count(&pod)?;
-    let raw = k(&["get", "pod", &pod, "-o", "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].containerID}"])?;
+    let raw = k(&[
+        "get",
+        "pod",
+        &pod,
+        "-o",
+        "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].containerID}",
+    ])?;
     kill_container(raw.trim().rsplit("://").next().unwrap_or_default())?;
     wait_until(
         "postgres restarted and answering",
         Duration::from_secs(180),
         Duration::from_secs(2),
-        || Ok((restart_count(&pod)? > before && psql_scalar("SELECT 1").is_ok_and(|v| v.trim() == "1")).then_some(())),
+        || {
+            Ok((restart_count(&pod)? > before
+                && psql_scalar("SELECT 1").is_ok_and(|v| v.trim() == "1"))
+            .then_some(()))
+        },
         || format!("restart count {:?} (was {before})", restart_count(&pod)),
     )
 }
 
 fn restart_count(pod: &str) -> Result<u32> {
-    let n = k(&["get", "pod", pod, "-o", "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].restartCount}"])?;
-    n.trim().parse().map_err(|e| anyhow!("postgres restart count {n:?}: {e}"))
+    let n = k(&[
+        "get",
+        "pod",
+        pod,
+        "-o",
+        "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].restartCount}",
+    ])?;
+    n.trim()
+        .parse()
+        .map_err(|e| anyhow!("postgres restart count {n:?}: {e}"))
 }
 
 /// Rolls the coordinator and waits for the rollout; returns how long it took. With `extra_env` the roll is the template change of one
@@ -454,16 +491,32 @@ fn restart_count(pod: &str) -> Result<u32> {
 pub fn rollout_restart_coordinator(extra_env: &[(&str, &str)]) -> Result<Duration> {
     let started = std::time::Instant::now();
     if !extra_env.is_empty() {
-        let mut args = vec!["set".to_string(), "env".to_string(), "deployment/coordinator".to_string()];
+        let mut args = vec![
+            "set".to_string(),
+            "env".to_string(),
+            "deployment/coordinator".to_string(),
+        ];
         for (name, value) in extra_env {
-            args.push(if name.ends_with('-') { (*name).to_string() } else { format!("{name}={value}") });
+            args.push(if name.ends_with('-') {
+                (*name).to_string()
+            } else {
+                format!("{name}={value}")
+            });
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         k(&refs)?;
     } else {
         k(&["rollout", "restart", "deployment/coordinator"])?;
     }
-    k(&["rollout", "status", "deployment/coordinator", "--timeout=900s"])?;
+    // Not through `k`: its `--request-timeout=30s` would end the status watch after 30 s; `--timeout` bounds the wait instead.
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "rollout",
+        "status",
+        "deployment/coordinator",
+        "--timeout=900s",
+    ])?;
     let want = get_json("deployment/coordinator")?
         .pointer("/spec/replicas")
         .and_then(|v| v.as_u64())
@@ -472,15 +525,39 @@ pub fn rollout_restart_coordinator(extra_env: &[(&str, &str)]) -> Result<Duratio
     Ok(started.elapsed())
 }
 
-/// The value of the `kubeclaw_coordinator_leader` gauge of one pod (`/metrics` on 9004, through a port-forward).
-fn leader_gauge(pod: &str) -> Result<u8> {
+/// The `/metrics` text of one pod (port 9004, through a port-forward straight to the pod).
+pub fn scrape_metrics(pod: &str) -> Result<String> {
     let pf = port_forward_to_pod(pod, 9004)?;
-    let text = reqwest::blocking::Client::new()
+    reqwest::blocking::Client::new()
         .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
         .timeout(Duration::from_secs(15))
         .send()
         .and_then(|r| r.text())
-        .map_err(|e| anyhow!("scraping {pod}: {e}"))?;
+        .map_err(|e| anyhow!("scraping {pod}: {e}"))
+}
+
+/// The sum of the samples of `family` in a `/metrics` text whose label set contains every `label="value"` pair in `labels`
+/// (0 when none matches: a counter series appears only once it was first incremented).
+pub fn metric_sum(text: &str, family: &str, labels: &[(&str, &str)]) -> f64 {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let (series, value) = l.rsplit_once(' ')?;
+            let rest = series.strip_prefix(family)?;
+            if !(rest.is_empty() || rest.starts_with('{')) {
+                return None;
+            }
+            labels
+                .iter()
+                .all(|(k, v)| rest.contains(&format!("{k}=\"{v}\"")))
+                .then(|| value.parse::<f64>().ok())?
+        })
+        .sum()
+}
+
+/// The value of the `kubeclaw_coordinator_leader` gauge of one pod (`/metrics` on 9004, through a port-forward).
+fn leader_gauge(pod: &str) -> Result<u8> {
+    let text = scrape_metrics(pod)?;
     let line = text
         .lines()
         .find(|l| l.starts_with("kubeclaw_coordinator_leader "))
@@ -595,4 +672,207 @@ fn check_name(s: &str) -> Result<()> {
         bail!("unexpected name {s:?}");
     }
     Ok(())
+}
+
+/// A graceful stop of one coordinator pod: `kubectl delete pod --wait=false` sends SIGTERM and gives the pod its full grace (on the HA
+/// profile drain + 45 s), so the pod drains (HA-D22); the Deployment starts a replacement at once.
+pub fn sigterm_pod(pod: &str) -> Result<()> {
+    check_name(pod)?;
+    k(&["delete", "pod", pod, "--wait=false"]).map(|_| ())
+}
+
+/// True while the pod object exists (a draining pod exists until its process exits).
+pub fn pod_exists(pod: &str) -> Result<bool> {
+    check_name(pod)?;
+    let out = k(&["get", "pods", "-l", "app=coordinator", "-o", "name"])?;
+    Ok(out.lines().any(|l| l.trim() == format!("pod/{pod}")))
+}
+
+/// Scales the coordinator to `n` and waits for exactly `n` Ready pods (terminating ones gone) and `n` alive instance rows.
+pub fn scale_coordinator(n: u32) -> Result<Vec<String>> {
+    scale(n)?;
+    wait_ready(n as usize)
+}
+
+/// The three Ready pods of the HA profile again (after a test replaced or restarted some), with their alive instance rows.
+pub fn wait_ha_ready() -> Result<Vec<String>> {
+    wait_ready(HA_REPLICAS)
+}
+
+/// `(restart count, exit code of the last terminated run)` of a pod's `coordinator` container.
+pub fn coordinator_container_state(pod: &str) -> Result<(u32, Option<i64>)> {
+    check_name(pod)?;
+    let out = k(&[
+        "get",
+        "pod",
+        pod,
+        "-o",
+        "jsonpath={.status.containerStatuses[?(@.name==\"coordinator\")].restartCount}|{.status.containerStatuses[?(@.name==\"coordinator\")].lastState.terminated.exitCode}",
+    ])?;
+    let (count, code) = out.trim().split_once('|').unwrap_or((out.trim(), ""));
+    let count = count
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("restart count of {pod} {count:?}: {e}"))?;
+    let code = if code.trim().is_empty() {
+        None
+    } else {
+        Some(
+            code.trim()
+                .parse()
+                .map_err(|e| anyhow!("exit code of {pod} {code:?}: {e}"))?,
+        )
+    };
+    Ok((count, code))
+}
+
+/// Every coordinator pod with the restart count and the start time of its running `coordinator` container (empty while not running).
+fn coordinator_runs() -> Result<Vec<(String, String, bool)>> {
+    let out = k(&["get", "pods", "-l", "app=coordinator", "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.status.containerStatuses[?(@.name==\"coordinator\")].restartCount}{\"|\"}{.status.containerStatuses[?(@.name==\"coordinator\")].state.running.startedAt}{\"\\n\"}{end}"])?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('|');
+            let (name, restarts, started) = (f.next()?, f.next()?, f.next()?);
+            (!name.is_empty())
+                .then(|| (name.to_string(), restarts.to_string(), !started.is_empty()))
+        })
+        .collect())
+}
+
+struct Followed {
+    key: String,
+    path: std::path::PathBuf,
+    child: std::process::Child,
+}
+
+/// Follows the logs of every coordinator container while a test runs: pods are replaced and containers restart during the HA tests,
+/// so logs read afterwards would miss the run that mattered. A background thread looks every 2 s for a running container (pod and
+/// restart count) not yet followed and starts one `kubectl logs -f` for it into a temp file. Dropping it stops the thread and kills
+/// each follower by its own PID; when the test failed (a panic, or `failed()` was called) the tail of every file is printed first.
+pub struct PodLogs {
+    state: std::sync::Arc<std::sync::Mutex<Vec<Followed>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    failed: std::sync::atomic::AtomicBool,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PodLogs {
+    pub fn start(tag: &str) -> PodLogs {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Followed>::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s, st, tag) = (state.clone(), stop.clone(), tag.to_string());
+        let thread = std::thread::spawn(move || {
+            while !st.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Err(e) = Self::follow_new(&s, &tag) {
+                    eprintln!("pod logs: {e:#}");
+                }
+                for _ in 0..20 {
+                    if st.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        PodLogs {
+            state,
+            stop,
+            failed: std::sync::atomic::AtomicBool::new(false),
+            thread: Some(thread),
+        }
+    }
+
+    fn follow_new(state: &std::sync::Mutex<Vec<Followed>>, tag: &str) -> Result<()> {
+        for (pod, restarts, running) in coordinator_runs()? {
+            let key = format!("{pod}#{restarts}");
+            let mut followed = state.lock().unwrap_or_else(|p| p.into_inner());
+            if !running || followed.iter().any(|f| f.key == key) {
+                continue;
+            }
+            check_name(&pod)?;
+            let path = std::env::temp_dir().join(format!(
+                "kc-{tag}-{}-{pod}-{restarts}.log",
+                std::process::id()
+            ));
+            let file = std::fs::File::create(&path)?;
+            let mut cmd = super::kubectl_cmd();
+            cmd.args([
+                "-n",
+                NAMESPACE,
+                "logs",
+                "-f",
+                "--timestamps",
+                "-c",
+                "coordinator",
+                &format!("pod/{pod}"),
+            ])
+            .stdout(std::process::Stdio::from(file))
+            .stderr(std::process::Stdio::null());
+            super::close_inherited_fds_on_exec(&mut cmd);
+            let child = cmd.spawn()?;
+            followed.push(Followed { key, path, child });
+        }
+        Ok(())
+    }
+
+    /// Marks the run failed, so dropping prints the logs (for a test that returns `Err` instead of panicking).
+    pub fn failed(&self) {
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The last `lines` lines of every followed container, ANSI-stripped, each under its pod and restart count.
+    pub fn tails(&self, lines: usize) -> String {
+        let followed = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = String::new();
+        for f in followed.iter() {
+            let text =
+                super::strip_ansi_codes(&std::fs::read_to_string(&f.path).unwrap_or_default());
+            let all: Vec<&str> = text.lines().collect();
+            out.push_str(&format!(
+                "===== coordinator {} ({}) =====\n",
+                f.key,
+                f.path.display()
+            ));
+            for l in &all[all.len().saturating_sub(lines)..] {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Lines of every followed container (all of them) that contain `needle`, ANSI-stripped.
+    pub fn grep(&self, needle: &str) -> Vec<String> {
+        let followed = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        followed
+            .iter()
+            .flat_map(|f| {
+                super::strip_ansi_codes(&std::fs::read_to_string(&f.path).unwrap_or_default())
+                    .lines()
+                    .filter(|l| l.contains(needle))
+                    .map(|l| format!("{}: {l}", f.key))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+impl Drop for PodLogs {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if std::thread::panicking() || self.failed.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("{}", self.tails(300));
+        }
+        let mut followed = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for f in followed.iter_mut() {
+            let _ = f.child.kill();
+            let _ = f.child.wait();
+            let _ = std::fs::remove_file(&f.path);
+        }
+    }
 }

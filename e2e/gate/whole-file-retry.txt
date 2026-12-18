@@ -11,3 +11,5 @@ capability_auth_proxy
 capability_credentials
 workload_identity
 ha_strategy_switch
+ha_failover
+ha_rolling

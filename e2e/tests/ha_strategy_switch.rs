@@ -40,16 +40,32 @@ fn coordinator_deployment(rendered: &str) -> Result<Value> {
 /// `kubectl apply --dry-run=server -n <ns> -f - -o json` of one JSON document; returns the object the server would store.
 fn server_dry_run(namespace: &str, doc: &Value) -> Result<Value> {
     let mut child = kubectl_cmd()
-        .args(["apply", "--dry-run=server", "-n", namespace, "-f", "-", "-o", "json"])
+        .args([
+            "apply",
+            "--dry-run=server",
+            "-n",
+            namespace,
+            "-f",
+            "-",
+            "-o",
+            "json",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("spawning kubectl")?;
-    child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?.write_all(doc.to_string().as_bytes())?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("no stdin"))?
+        .write_all(doc.to_string().as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
-        bail!("server-side dry-run was refused: {}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "server-side dry-run was refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Ok(serde_json::from_slice(&out.stdout)?)
 }
@@ -63,11 +79,22 @@ fn assert_strategy(stored: &Value, want: &str) {
     let strategy = &stored["spec"]["strategy"];
     assert_eq!(strategy_type(stored), want, "stored strategy: {strategy}");
     if want == "Recreate" {
-        assert!(strategy["rollingUpdate"].is_null(), "a Recreate strategy kept its rollingUpdate block: {strategy}");
+        assert!(
+            strategy["rollingUpdate"].is_null(),
+            "a Recreate strategy kept its rollingUpdate block: {strategy}"
+        );
     } else {
         let ru = &strategy["rollingUpdate"];
-        assert_eq!(ru["maxSurge"].to_string().trim_matches('"'), "1", "{strategy}");
-        assert_eq!(ru["maxUnavailable"].to_string().trim_matches('"'), "0", "{strategy}");
+        assert_eq!(
+            ru["maxSurge"].to_string().trim_matches('"'),
+            "1",
+            "{strategy}"
+        );
+        assert_eq!(
+            ru["maxUnavailable"].to_string().trim_matches('"'),
+            "0",
+            "{strategy}"
+        );
     }
 }
 
@@ -76,7 +103,14 @@ struct Scratch(&'static str);
 
 impl Scratch {
     fn create(name: &'static str) -> Result<Scratch> {
-        kubectl(&["delete", "namespace", name, "--ignore-not-found", "--wait=true", "--timeout=180s"])?;
+        kubectl(&[
+            "delete",
+            "namespace",
+            name,
+            "--ignore-not-found",
+            "--wait=true",
+            "--timeout=180s",
+        ])?;
         kubectl(&["create", "namespace", name])?;
         Ok(Scratch(name))
     }
@@ -87,13 +121,28 @@ impl Scratch {
         dep["metadata"]["namespace"] = Value::from(self.0);
         dep["spec"]["replicas"] = Value::from(0);
         kubectl_apply_in(self.0, &serde_json::to_string(&dep)?)?;
-        Ok(serde_json::from_str(&kubectl(&["get", "deployment/coordinator", "-n", self.0, "-o", "json"])?)?)
+        Ok(serde_json::from_str(&kubectl(&[
+            "get",
+            "deployment/coordinator",
+            "-n",
+            self.0,
+            "-o",
+            "json",
+        ])?)?)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = kubectl_cmd().args(["delete", "namespace", self.0, "--ignore-not-found", "--wait=false"]).output();
+        let _ = kubectl_cmd()
+            .args([
+                "delete",
+                "namespace",
+                self.0,
+                "--ignore-not-found",
+                "--wait=false",
+            ])
+            .output();
     }
 }
 
@@ -102,8 +151,14 @@ fn apply_k_moves_recreate_to_rolling_and_back_server_side() -> Result<()> {
     let scratch = Scratch::create("kc-ha-strategy-probe-kustomize")?;
     let single = coordinator_deployment(&kustomize("e2e/manifests"))?;
     let ha = coordinator_deployment(&kustomize("e2e/manifests-ha"))?;
-    for (step, dep, want) in [("manifests", &single, "Recreate"), ("manifests-ha", &ha, "RollingUpdate"), ("manifests again", &single, "Recreate")] {
-        let stored = scratch.apply_coordinator(dep).with_context(|| format!("apply of {step}"))?;
+    for (step, dep, want) in [
+        ("manifests", &single, "Recreate"),
+        ("manifests-ha", &ha, "RollingUpdate"),
+        ("manifests again", &single, "Recreate"),
+    ] {
+        let stored = scratch
+            .apply_coordinator(dep)
+            .with_context(|| format!("apply of {step}"))?;
         assert_strategy(&stored, want);
     }
     // Extra: the same flip as a server-side dry-run over whatever the live coordinator Deployment is.
@@ -114,15 +169,28 @@ fn apply_k_moves_recreate_to_rolling_and_back_server_side() -> Result<()> {
 }
 
 fn render_chart(ns: &str, ha_enabled: bool) -> Result<String> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize()?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()?;
     let out = std::process::Command::new("helm")
-        .args(["template", "kubeclaw", "charts/kubeclaw", "-n", ns, "--show-only", "templates/deployments.yaml"])
+        .args([
+            "template",
+            "kubeclaw",
+            "charts/kubeclaw",
+            "-n",
+            ns,
+            "--show-only",
+            "templates/deployments.yaml",
+        ])
         .args(["--set", &format!("coordinator.ha.enabled={ha_enabled}")])
         .current_dir(&root)
         .output()
         .context("spawning helm")?;
     if !out.status.success() {
-        bail!("helm template (ha.enabled={ha_enabled}) failed: {}", String::from_utf8_lossy(&out.stderr));
+        bail!(
+            "helm template (ha.enabled={ha_enabled}) failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     Ok(String::from_utf8(out.stdout)?)
 }
@@ -131,14 +199,27 @@ fn render_chart(ns: &str, ha_enabled: bool) -> Result<String> {
 fn kubectl_three_way_merge_of_the_chart_ha_renders_flips_the_strategy_both_ways() -> Result<()> {
     const NS: &str = "kc-ha-strategy-probe-chart";
     let scratch = Scratch::create(NS)?;
-    for (enabled, want) in [(true, "RollingUpdate"), (false, "Recreate"), (true, "RollingUpdate")] {
+    for (enabled, want) in [
+        (true, "RollingUpdate"),
+        (false, "Recreate"),
+        (true, "RollingUpdate"),
+    ] {
         let dep = coordinator_deployment(&render_chart(NS, enabled)?)?;
         if !enabled {
             // What helm's own old -> new patch relies on: the non-ha render has no rollingUpdate key at all.
-            assert!(dep["spec"]["strategy"]["rollingUpdate"].is_null(), "{}", dep["spec"]["strategy"]);
+            assert!(
+                dep["spec"]["strategy"]["rollingUpdate"].is_null(),
+                "{}",
+                dep["spec"]["strategy"]
+            );
         }
-        assert_strategy(&server_dry_run(NS, &dep).with_context(|| format!("ha.enabled={enabled}"))?, want);
-        let stored = scratch.apply_coordinator(&dep).with_context(|| format!("apply of ha.enabled={enabled}"))?;
+        assert_strategy(
+            &server_dry_run(NS, &dep).with_context(|| format!("ha.enabled={enabled}"))?,
+            want,
+        );
+        let stored = scratch
+            .apply_coordinator(&dep)
+            .with_context(|| format!("apply of ha.enabled={enabled}"))?;
         assert_strategy(&stored, want);
     }
     Ok(())
