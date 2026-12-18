@@ -39544,6 +39544,16 @@
             },
             "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_owner` (meanings: the error table of docs/ADMIN-API.md)."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -39582,7 +39592,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {

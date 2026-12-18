@@ -15,7 +15,7 @@ use axum::response::Response;
 use axum::routing::get;
 use common::activity_world::{activity_audit, info, tool_pair, Members, Sse};
 use common::approvals_world::{seed_password, CHAN, PASSWORD};
-use common::delegated_http::{self as dh, Next, Sse as DSse};
+use common::delegated_http::{self as dh, Sse as DSse};
 use common::forward_world::Counting;
 use kubeclaw_coordinator::activity::{ActivityHub, ActivityTurn};
 use kubeclaw_coordinator::forward::{Forwarder, PgOwners, FORWARD_HEADER};
@@ -1388,12 +1388,28 @@ async fn a_delegate_whose_grant_is_revoked_gets_no_forwarded_frames() {
     assert_eq!(sse.next().await.name, "snapshot");
     dh::revoke(&w.pool, grant, "carol").await;
     tool_pair(&entry, "c1", json!({}));
-    // The owner re-reads the grant before each frame, so the event is dropped (the revocation is before the publish, so the order is
-    // forced); the owner's keepalive ticks (200 ms) pass with nothing to relay.
-    assert!(
-        matches!(sse.poll_next(Duration::from_secs(1)).await, Next::Timeout),
-        "no frame after the revocation"
-    );
+    // The owner re-reads the grant before each frame, so the event is dropped. Two keepalive comments relayed after the publish are the
+    // barrier: the owner handles its queue in order, so everything it would send for the event comes before them. An empty snapshot
+    // (a keepalive reload that saw the owner set change) is fine; a tool frame is not.
+    let seen = sse.keepalives_recording(2).await;
+    let tools: Vec<&str> = seen
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|n| n.starts_with("tool."))
+        .collect();
+    assert!(tools.is_empty(), "frames after the revocation: {tools:?}");
+    assert!(seen.iter().all(|f| ids(&f.data).is_empty()));
+    // The stream is still live: a fresh grant is noticed at the owner's next reload and a new event is delivered.
+    let again = grant_bob(&w).await;
+    loop {
+        let f = sse.next().await;
+        if f.name == "snapshot" && !ids(&f.data).is_empty() {
+            break;
+        }
+    }
+    tool_pair(&entry, "c2", json!({}));
+    assert_eq!(sse.next().await.name, "tool.started");
+    dh::revoke(&w.pool, again, "carol").await;
     // Without a grant at all, B does not follow the turn on A.
     let before = w.b.lookups.count();
     let mut none = DSse::open(w.b.addr, &w.bob_t, &path).await.unwrap();
@@ -1414,11 +1430,10 @@ async fn the_unfiltered_delegated_stream_stays_local() {
     let first = sse.next().await;
     assert!(ids(&first.data).is_empty(), "B's hub holds nothing");
     tool_pair(&entry, "c1", json!({}));
+    // B's stream serves its own hub only: two keepalives after the publish carry no event of A's.
+    let seen = sse.keepalives_recording(2).await;
     assert!(
-        matches!(
-            sse.poll_next(Duration::from_millis(500)).await,
-            Next::Timeout
-        ),
+        seen.is_empty(),
         "A's events do not reach B's unfiltered stream"
     );
     assert_eq!(w.b.lookups.count(), before);
@@ -1475,4 +1490,30 @@ async fn single_mode_delegated_list_reads_no_rows() {
     assert_eq!(ids(&v), std::slice::from_ref(&local));
     assert_eq!(v["items"][0]["model_calls"], 0, "the hub's entry");
     assert_eq!(single.lookups.count(), 0);
+}
+
+#[tokio::test]
+async fn a_delegate_following_another_users_turn_gets_the_unknown_turn_answer_with_no_forward() {
+    let w = world().await;
+    grant_bob(&w).await;
+    // A turn of carol's (no grant) live on A, and one that does not exist.
+    let conv = conversation(&w.pool).await;
+    let carols = row(&w.pool, w.a.id, w.carol, Some(conv), "inbound", false, 1).await;
+    let _entry =
+        w.a.hub
+            .open(info(&carols.to_string(), w.carol, conv, true, false));
+    let before = w.b.lookups.count();
+    let mut answers = Vec::new();
+    for turn in [carols.to_string(), Uuid::new_v4().to_string()] {
+        let path = delegated_path(&format!("events?turn={turn}"));
+        let mut sse = DSse::open(w.b.addr, &w.bob_t, &path).await.unwrap();
+        let first = sse.next().await;
+        answers.push((first.name, first.data["epoch"].clone(), ids(&first.data)));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "the same answer as for an unknown turn"
+    );
+    assert_eq!(answers[0].1, w.b.hub.epoch(), "B's own empty snapshot");
+    assert_eq!(w.b.lookups.count(), before, "no forward, no owner lookup");
 }

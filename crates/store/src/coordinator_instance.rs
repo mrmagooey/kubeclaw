@@ -293,6 +293,22 @@ pub async fn owner_of_activity_run(
     .await?)
 }
 
+/// The user an activity entry belongs to: the `principal_id` of the `turn` row with this id, else the `principal` of the background run
+/// whose `activity_turn_id` it is; `None` for an id that is neither. A delegated stream is followed to its owner only for an entry of a
+/// user the caller holds a grant on.
+pub async fn activity_entry_principal(
+    pool: &PgPool,
+    entry_id: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT principal_id FROM turn WHERE id::text = $1 \
+         UNION ALL SELECT principal FROM agent_run WHERE activity_turn_id = $1 LIMIT 1",
+    )
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Starts `me`'s drain in ONE transaction (HA-D22): `draining_since = now()` (kept if already set), `ready_since` cleared, then
 /// `turn_slot::clear_admitted_by` so peers may claim `me`'s queued rows. Returns how many rows were cleared.
 pub async fn begin_drain(pool: &PgPool, me: Uuid) -> Result<u64, sqlx::Error> {

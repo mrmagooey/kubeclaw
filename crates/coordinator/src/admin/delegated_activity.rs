@@ -7,7 +7,8 @@
 //! - Login session only. The reader is a [`DelegatedReader`]: entries OWNED by a target the caller holds an `activity` grant on, always
 //!   at `Level::Status` (never detail, whatever the instance allows, and even when the caller is also an operator: here the caller acts as
 //!   a delegate). The caller's own entries, roster and operator rights are not consulted. `approval_id` is never projected: a delegate
-//!   does not own the entry. Every entry and frame carries the owner's `user` label. No audit row (a status read has none today).
+//!   does not own the entry. Every entry and frame carries the owner's `user` label. Every read is audited before data is returned (O6):
+//!   opening a stream is one read.
 //! - `?user=<username>` narrows to one target (unknown or not visible: `delegation::user_not_found`).
 //! - The stream re-reads the grant before EACH frame it would send and at each keepalive (which also re-checks the session, reloads the
 //!   visible owners and sends a fresh `snapshot` when they changed). An owner whose grant is gone is dropped from the reader at once.
@@ -15,6 +16,10 @@
 //! - Fail closed: a snapshot is never built from the in-memory reader. After a broadcast lag the reader is rebuilt from the database
 //!   first; a failed reload (or a transient session-check error at a keepalive) leaves the stream open with NO visible owner until a
 //!   reload succeeds.
+//! - Active mode (HA R11): the list merges the local hub with the `turn` rows of the granted users' turns other coordinators run (the
+//!   operator list's keyset, `Status` level, no `approval_id`); a per-turn stream (`turn=`) for an entry of a granted user that this hub
+//!   does not show is followed to its owner with the caller's own session, and the owner re-reads the grant before each frame. The
+//!   unfiltered stream is local to this coordinator's hub (HA-D14). Single mode reads the hub only.
 //! - While the activity hub is disabled these routes answer `404 activity_disabled`, after the session check.
 
 #![allow(clippy::result_large_err)]
@@ -374,7 +379,9 @@ async fn events_route(
 /// A per-turn stream of a turn this hub shows the caller nothing of follows the turn on its owner (HA R11 task 12), with the caller's
 /// own session: the owner re-reads the grant before each frame, so a revoked grant gets no frame. Not followed in single mode, for a
 /// caller with no visible target (nothing to ask the owner for), for a request that was forwarded already, or without `turn` (the
-/// unfiltered stream is local, HA-D14). The owner audits the read, so a followed stream is not audited here too.
+/// unfiltered stream is local, HA-D14), or for an entry that is not a granted user's. The owner audits the read, so a followed stream is
+/// not audited here too; when the owner cannot be reached (503) no data is returned and no audit row is written anywhere (O6: a read is
+/// audited before data is returned).
 async fn follow_turn(
     state: &AdminState,
     headers: &HeaderMap,
@@ -395,6 +402,14 @@ async fn follow_turn(
         .1
         .is_empty()
     {
+        return None;
+    }
+    // Only an entry of a user the caller holds a grant on is followed: any other id answers as an unknown turn does (here, no forward).
+    let owner = kubeclaw_store::coordinator_instance::activity_entry_principal(&state.pool, turn)
+        .await
+        .ok()
+        .flatten()?;
+    if !reader.owners.contains(&owner) {
         return None;
     }
     super::activity_forward::forward_detail(state, headers, uri, turn, permit).await
