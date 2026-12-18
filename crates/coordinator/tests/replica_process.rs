@@ -271,6 +271,7 @@ async fn active_mode_starts_with_mode_and_pod_ip_only() {
             ("KUBECLAW_COORDINATOR_MODE", "active"),
             ("KUBECLAW_POD_IP", "127.0.0.1"),
             ("KUBECLAW_UNSTABLE_TEST_HOOKS", "0"),
+            ("KUBECLAW_UNSTABLE_BINARY_VERSION", "9.9.9"),
         ],
     );
     c.wait_ready(Duration::from_secs(60));
@@ -280,6 +281,16 @@ async fn active_mode_starts_with_mode_and_pod_ip_only() {
         .await
         .unwrap();
     assert_eq!(mode, "active");
+    let version: String =
+        sqlx::query_scalar("SELECT binary_version FROM coordinator_instance LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        version,
+        env!("CARGO_PKG_VERSION"),
+        "the hook is ignored without TEST_HOOKS=1"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,9 +298,7 @@ async fn active_without_a_pod_ip_exits_70_before_touching_the_database_and_names
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
     for ip in [None, Some("")] {
-        let mut env = vec![
-            ("KUBECLAW_COORDINATOR_MODE", "active"),
-        ];
+        let mut env = vec![("KUBECLAW_COORDINATOR_MODE", "active")];
         env.extend(ip.map(|v| ("KUBECLAW_POD_IP", v)));
         let mut c = Coordinator::launch(&url, &env);
         let st = c.wait_exit(Duration::from_secs(30));
@@ -311,12 +320,7 @@ async fn an_unknown_mode_value_is_refused() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
     for bad in ["Active", "ha", "true"] {
-        let mut c = Coordinator::launch(
-            &url,
-            &[
-                ("KUBECLAW_COORDINATOR_MODE", bad),
-                ],
-        );
+        let mut c = Coordinator::launch(&url, &[("KUBECLAW_COORDINATOR_MODE", bad)]);
         let st = c.wait_exit(Duration::from_secs(30));
         assert!(!st.success(), "{bad}: {st}");
         assert!(

@@ -121,6 +121,37 @@ fn load_tls(config: &CoordinatorConfig) -> Result<Option<tokio_rustls::TlsAccept
     }
 }
 
+/// Runs the gates. A single-mode replica that finds active replicas alive gives up the singleton lock (its key is the active leader
+/// lock's, so holding it would stop every leader-only loop of the fleet), waits for them to stop, takes the lock again and re-checks.
+/// `None`: the shutdown signal arrived.
+async fn gate_stage(
+    pool: &sqlx::PgPool,
+    config: &CoordinatorConfig,
+    mut locks: Locks,
+    readiness: &Readiness,
+    shutdown: Shutdown,
+) -> anyhow::Result<Option<Locks>> {
+    loop {
+        match release_gate::wait(pool, config, readiness, shutdown.clone()).await? {
+            release_gate::Waited::Proceed => return Ok(Some(locks)),
+            release_gate::Waited::Shutdown => return Ok(None),
+            release_gate::Waited::ActiveRunning => {}
+        }
+        if let Some(held) = locks.singleton.take() {
+            held.release().await;
+        }
+        if !release_gate::wait_for_active_stop(pool, readiness, shutdown.clone()).await {
+            return Ok(None);
+        }
+        if config.singleton_lock {
+            match singleton::acquire(&config.database_url, shutdown.clone(), None).await? {
+                Acquired::Held(l) => locks.singleton = Some(l),
+                Acquired::Shutdown => return Ok(None),
+            }
+        }
+    }
+}
+
 /// HA-D4 step 5 and what follows: the pool, migrations, the replica row (after the migrations, so `schema_version` is the post-migration
 /// value), phase `starting`, the readiness checker and the samplers.
 async fn database_stage(
@@ -146,9 +177,9 @@ async fn database_stage(
         kubeclaw_store::known_schema_version(),
     )?;
     // The release gate and the mode gate (HA-D6): before the replica row exists, so a waiting binary shows no row.
-    if !release_gate::wait(&pool, config, &readiness, shutdown).await? {
+    let Some(locks) = gate_stage(&pool, config, locks, &readiness, shutdown).await? else {
         return Ok(None);
-    }
+    };
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;

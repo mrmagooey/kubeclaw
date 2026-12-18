@@ -74,14 +74,25 @@ pub fn refuse_newer_schema(applied: Option<i64>, known: i64) -> anyhow::Result<(
     }
 }
 
-/// Waits until [`decide`] says proceed. `Ok(false)`: the shutdown signal arrived while waiting (the caller exits 0). Sets the readiness
-/// phase while waiting and restores `migrating` on proceed.
+/// How [`wait`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    Proceed,
+    /// The shutdown signal arrived while waiting (the caller exits 0).
+    Shutdown,
+    /// A single-mode replica found active replicas alive. The readiness phase and the first log line are set; the caller must give up
+    /// the singleton lock (it is the active leader lock's key) and call [`wait_for_active_stop`] before taking it again.
+    ActiveRunning,
+}
+
+/// Waits until [`decide`] says proceed, or returns [`Waited::ActiveRunning`] for a single replica that must let go of its lock first.
+/// Sets the readiness phase while waiting and restores `migrating` on proceed.
 pub async fn wait(
     pool: &PgPool,
     config: &CoordinatorConfig,
     readiness: &Readiness,
     shutdown: Shutdown,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Waited> {
     let known = kubeclaw_store::known_schema_version();
     let mut last_log: Option<Instant> = None;
     loop {
@@ -91,7 +102,7 @@ pub async fn wait(
             Err(e) if last_log.is_some() => {
                 tracing::warn!(error = %format!("{e:#}"), "{GATE_READ_RETRY}");
                 tokio::select! {
-                    _ = shutdown.clone().wait() => return Ok(false),
+                    _ = shutdown.clone().wait() => return Ok(Waited::Shutdown),
                     _ = tokio::time::sleep(GATE_RETRY) => {}
                 }
                 continue;
@@ -101,11 +112,15 @@ pub async fn wait(
         let phase = match decide(config.mode, pending, known, &peers) {
             Gate::Proceed => {
                 readiness.set_phase("migrating");
-                return Ok(true);
+                return Ok(Waited::Proceed);
+            }
+            Gate::WaitActiveRunning => {
+                readiness.set_phase(ACTIVE_RUNNING_PHASE);
+                tracing::warn!("{ACTIVE_RUNNING_PHASE}");
+                return Ok(Waited::ActiveRunning);
             }
             Gate::WaitFullStop => FULL_STOP_PHASE,
             Gate::WaitModeSwitch => MODE_SWITCH_PHASE,
-            Gate::WaitActiveRunning => ACTIVE_RUNNING_PHASE,
         };
         readiness.set_phase(phase);
         if last_log.is_none_or(|t| t.elapsed() >= GATE_LOG_EVERY) {
@@ -113,8 +128,34 @@ pub async fn wait(
             last_log = Some(Instant::now());
         }
         tokio::select! {
-            _ = shutdown.clone().wait() => return Ok(false),
+            _ = shutdown.clone().wait() => return Ok(Waited::Shutdown),
             _ = tokio::time::sleep(GATE_RETRY) => {}
+        }
+    }
+}
+
+/// Waits, holding no lock, until no live `active` replica remains (same retry and log cadence as [`wait`]). `false`: the shutdown signal
+/// arrived. A failed read keeps the phase and is retried.
+pub async fn wait_for_active_stop(
+    pool: &PgPool,
+    readiness: &Readiness,
+    shutdown: Shutdown,
+) -> bool {
+    let mut last_log = Instant::now();
+    loop {
+        tokio::select! {
+            _ = shutdown.clone().wait() => return false,
+            _ = tokio::time::sleep(GATE_RETRY) => {}
+        }
+        match kubeclaw_store::coordinator_instance::live_schema_peers(pool).await {
+            Ok(peers) if !peers.iter().any(|p| p.mode == "active") => return true,
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %format!("{e:#}"), "{GATE_READ_RETRY}"),
+        }
+        readiness.set_phase(ACTIVE_RUNNING_PHASE);
+        if last_log.elapsed() >= GATE_LOG_EVERY {
+            tracing::warn!("{ACTIVE_RUNNING_PHASE}");
+            last_log = Instant::now();
         }
     }
 }
@@ -178,10 +219,16 @@ mod tests {
     #[test]
     fn single_mode_ignores_migrations_and_single_peers_but_waits_for_active_ones() {
         let peers = [peer(1, "single")];
-        assert_eq!(decide(CoordinatorMode::Single, true, 9, &peers), Gate::Proceed);
+        assert_eq!(
+            decide(CoordinatorMode::Single, true, 9, &peers),
+            Gate::Proceed
+        );
         assert_eq!(decide(CoordinatorMode::Single, true, 9, &[]), Gate::Proceed);
         let peers = [peer(1, "single"), peer(1, "active")];
-        assert_eq!(decide(CoordinatorMode::Single, false, 9, &peers), Gate::WaitActiveRunning);
+        assert_eq!(
+            decide(CoordinatorMode::Single, false, 9, &peers),
+            Gate::WaitActiveRunning
+        );
     }
 
     #[test]

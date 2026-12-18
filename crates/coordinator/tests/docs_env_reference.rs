@@ -19,13 +19,14 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_PROXY_HOSTPORT",
     // Hidden until R11 (HA-D27); R11 removes these entries and adds the INSTALL rows.
     "KUBECLAW_COORDINATOR_MODE",
-    "KUBECLAW_UNSTABLE_TEST_HOOKS",
     "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
-    "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
     "KUBECLAW_COORDINATOR_PEER_CONNECT_MS",
+    "KUBECLAW_POD_IP",
+    // Permanently hidden test hooks (plan rulings 4 and 6): never documented for operators.
+    "KUBECLAW_UNSTABLE_TEST_HOOKS",
     "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
     "KUBECLAW_UNSTABLE_BINARY_VERSION",
-    "KUBECLAW_POD_IP",
+    "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
 ];
 
 fn repo_root() -> PathBuf {

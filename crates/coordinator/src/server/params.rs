@@ -177,7 +177,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(p.drain, std::time::Duration::from_secs(30));
-        let p = from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")] ).unwrap();
+        let p = from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")]).unwrap();
         assert_eq!(p.drain, std::time::Duration::from_secs(120));
         assert!(err_of(&[("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "601")]).contains("KUBECLAW_COORDINATOR_DRAIN_SECONDS"));
     }
