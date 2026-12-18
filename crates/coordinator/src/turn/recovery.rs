@@ -638,7 +638,10 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
                 wait_ms = wait.as_millis() as u64,
                 "startup turn recovery: retrying the claim"
             );
-            tokio::time::sleep(wait).await;
+            // The guard above is held through the wait: a drain that starts meanwhile ends it, and no retry follows (HA R11 fix wave M6).
+            if !wait_unless_draining(&rec.deps.turn_control, wait).await {
+                break;
+            }
             out.err = None;
         }
         let me = rec.deps.background.instance_id();
@@ -682,6 +685,24 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
     }
     out
 }
+
+/// Waits `wait`, looking at the drain flag every [`DRAIN_LOOK_EVERY`]; `false` as soon as the replica drains.
+async fn wait_unless_draining(control: &crate::turn::control::TurnControl, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if control.is_draining() {
+            return false;
+        }
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        tokio::time::sleep(left.min(DRAIN_LOOK_EVERY)).await;
+    }
+}
+
+/// How often a startup claim retry's wait looks at the drain flag.
+const DRAIN_LOOK_EVERY: Duration = Duration::from_millis(100);
 
 /// The batch loop of [`claim_and_admit`]; `rows.0` collects the rows whose savepoint rolled back, `rows.1` the rows the preference held.
 async fn claim_batches(

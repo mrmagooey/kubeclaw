@@ -493,3 +493,46 @@ async fn a_recovery_pass_in_flight_cannot_claim_past_the_drains_final_clear() {
     );
     w.llm.release(2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_startup_claim_retry_stops_waiting_once_the_drain_starts() {
+    // HA R11 fix wave M6: a failed startup claim waits before its retry while holding the in-flight guard; the drain flag ends that
+    // wait, so the drain's wait for admissions is not held by it.
+    let w = World::new().await;
+    let a = w.node(true).await;
+    w.register_alive(a.id).await;
+    let failures = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut rec = recovery(&a);
+    // A retry wait far longer than any bound below: only the drain flag can end it.
+    rec.retry_base = Duration::from_secs(600);
+    let seen = failures.clone();
+    rec.claim_fault = Some(Arc::new(move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    }));
+    let startup = tokio::spawn(async move {
+        kubeclaw_coordinator::turn::recovery::recover_startup(
+            &rec,
+            kubeclaw_coordinator::turn::durable::Phase1Gate::new().signal(),
+        )
+        .await
+    });
+    until("the first startup claim failed", || async {
+        failures.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })
+    .await;
+    a.control.begin_drain();
+    tokio::time::timeout(HANG, a.control.admissions_settled())
+        .await
+        .expect("the retry wait released the in-flight guard");
+    let result = tokio::time::timeout(HANG, startup)
+        .await
+        .expect("the startup pass returned")
+        .unwrap();
+    assert!(result.is_err(), "the failed claim is still reported");
+    assert_eq!(
+        failures.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no retry after the drain flag"
+    );
+}
