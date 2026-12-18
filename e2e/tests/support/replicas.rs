@@ -277,9 +277,13 @@ pub fn ensure_ha_profile() -> Result<Vec<String>> {
 
 /// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
 /// A switch from single mode also sets the drain to 0 (the base grace is 30 s and a longer drain would be SIGKILLed; the HA
-/// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods.
+/// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods,
+/// and a caller that asked for any other count gets an error (the `replica_*` suites ask for 2 and run on the single or 2-replica profile).
 pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
     if is_ha_profile()? {
+        if n as usize != HA_REPLICAS {
+            bail!("ensure_active_replicas({n}) on the HA profile: it has {HA_REPLICAS} replicas and is never scaled; run this suite on another profile");
+        }
         return Ok(ActiveReplicas {
             pods: wait_ready(HA_REPLICAS)?,
             restore_single: false,
@@ -468,19 +472,50 @@ pub fn rollout_restart_coordinator(extra_env: &[(&str, &str)]) -> Result<Duratio
     Ok(started.elapsed())
 }
 
-/// The pod whose connection named `kubeclaw-leader` is open (HA-D4): matched through the connection's client address.
-pub fn leader_pod() -> Result<Option<String>> {
-    let ip = psql_scalar("SELECT host(client_addr) FROM pg_stat_activity WHERE application_name = 'kubeclaw-leader' LIMIT 1")?;
-    let ip = ip.trim();
-    if ip.is_empty() {
-        return Ok(None);
+/// The value of the `kubeclaw_coordinator_leader` gauge of one pod (`/metrics` on 9004, through a port-forward).
+fn leader_gauge(pod: &str) -> Result<u8> {
+    let pf = port_forward_to_pod(pod, 9004)?;
+    let text = reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .and_then(|r| r.text())
+        .map_err(|e| anyhow!("scraping {pod}: {e}"))?;
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("kubeclaw_coordinator_leader "))
+        .ok_or_else(|| anyhow!("{pod} exposes no kubeclaw_coordinator_leader sample"))?;
+    match line.split_whitespace().nth(1) {
+        Some("1") => Ok(1),
+        Some("0") => Ok(0),
+        other => bail!("{pod}: unexpected leader gauge value {other:?}"),
     }
-    check_name(ip)?;
-    let out = k(&["get", "pods", "-l", "app=coordinator", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.status.podIP}{\"\\n\"}{end}"])?;
-    Ok(out.lines().find_map(|l| {
-        let (name, pod_ip) = l.split_once('|')?;
-        (pod_ip == ip).then(|| name.to_string())
-    }))
+}
+
+/// The one Ready coordinator pod whose `kubeclaw_coordinator_leader` gauge is 1. Polls until `until` (a failover settles within a
+/// few seconds) and then fails naming what it saw: zero leaders, several leaders, or a scrape that failed.
+pub fn leader_pod(until: Duration) -> Result<String> {
+    let deadline = std::time::Instant::now() + until;
+    loop {
+        let seen = (|| -> Result<Vec<String>> {
+            let mut leaders = Vec::new();
+            for pod in ready_pods()? {
+                if leader_gauge(&pod)? == 1 {
+                    leaders.push(pod);
+                }
+            }
+            Ok(leaders)
+        })();
+        let problem = match seen {
+            Ok(l) if l.len() == 1 => return Ok(l.into_iter().next().unwrap_or_default()),
+            Ok(l) => format!("{} pods report leader=1: {l:?}", l.len()),
+            Err(e) => format!("{e:#}"),
+        };
+        if std::time::Instant::now() >= deadline {
+            bail!("no single leader within {until:?}: {problem}");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 /// The newest live `coordinator_instance.id` of a pod (by `pod_name`), if any.

@@ -1,13 +1,20 @@
 // e2e/tests/ha_strategy_switch.rs
 //
-// Coordinator HA R11 Review Focus 7: a strategy flip on a live Deployment (Recreate <-> RollingUpdate) must work through
-// `kubectl apply -k` in BOTH directions, and through `helm upgrade` toggling `coordinator.ha.enabled`. A client-side apply and helm's
-// three-way merge remove the `rollingUpdate` block they applied before, so the flip is accepted; the API server refuses a Recreate
-// strategy that still carries a `rollingUpdate` block, which is what these server-side dry-runs would show if it were not removed.
+// Coordinator HA R11 Review Focus 7: a strategy flip on a live Deployment (Recreate <-> RollingUpdate) must work in BOTH directions.
+// The flip is a client-side `kubectl apply` (the operator path for `apply -k`): its three-way merge removes the `rollingUpdate` block
+// it applied before, and the API server refuses a Recreate strategy that still carries one.
 //
-// Nothing here changes the cluster (the helm test uses a scratch namespace it deletes). The live Deployment is whichever the profile
-// installed; the overlay that DIFFERS from it is the flip under test, and the other one is a no-op that must also validate. Run once
-// on a single-mode profile (flips to RollingUpdate) and once on the HA profile (flips to Recreate) to cover both directions.
+// What this file does to the cluster: both tests CREATE a scratch namespace (`kc-ha-strategy-probe-*`, never the e2e namespace),
+// apply ONLY the coordinator Deployment into it (scaled to 0 so no pod starts; no cluster-scoped kind is applied), and delete the
+// namespace on drop. A namespace left by a killed earlier run is deleted (waited for) before the next run creates it. The one
+// remaining check, a server-side dry-run over the live coordinator Deployment, changes nothing.
+//
+//   * `apply_k_moves_recreate_to_rolling_and_back_server_side`: manifests -> manifests-ha -> manifests in the scratch namespace, with
+//     the strategy asserted after each step (independent of the profile the cluster runs), plus the live dry-run.
+//   * `kubectl_three_way_merge_of_the_chart_ha_renders_flips_the_strategy_both_ways`: the chart's coordinator Deployment rendered with
+//     `coordinator.ha.enabled` true, false, true, applied with kubectl. This is NOT a real `helm upgrade` (the chart renders
+//     cluster-scoped RBAC, so none is run). Helm's own release-diff merge is reasoned, not cluster-proven: the non-ha render has no
+//     `rollingUpdate` key, so helm's old -> new patch deletes it (pinned offline by the same test's render check).
 //
 // COMPILE ONLY from an implementer's session -- the coordinator session runs it (needs `kubectl`, `helm` on PATH and the cluster).
 mod support;
@@ -51,31 +58,38 @@ fn strategy_type(dep: &Value) -> &str {
     dep["spec"]["strategy"]["type"].as_str().unwrap_or("")
 }
 
-/// The strategy the server would store must be the rendered one, and a Recreate must carry no `rollingUpdate` block.
+/// The strategy the server stored must be the rendered one: Recreate carries no `rollingUpdate`, RollingUpdate is surge 1, unavailable 0.
 fn assert_strategy(stored: &Value, want: &str) {
-    assert_eq!(strategy_type(stored), want, "stored strategy: {}", stored["spec"]["strategy"]);
+    let strategy = &stored["spec"]["strategy"];
+    assert_eq!(strategy_type(stored), want, "stored strategy: {strategy}");
     if want == "Recreate" {
-        assert!(stored["spec"]["strategy"]["rollingUpdate"].is_null(), "a Recreate strategy kept its rollingUpdate block: {}", stored["spec"]["strategy"]);
+        assert!(strategy["rollingUpdate"].is_null(), "a Recreate strategy kept its rollingUpdate block: {strategy}");
+    } else {
+        let ru = &strategy["rollingUpdate"];
+        assert_eq!(ru["maxSurge"].to_string().trim_matches('"'), "1", "{strategy}");
+        assert_eq!(ru["maxUnavailable"].to_string().trim_matches('"'), "0", "{strategy}");
     }
 }
 
-#[test]
-fn apply_k_moves_recreate_to_rolling_and_back_server_side() -> Result<()> {
-    let live: Value = serde_json::from_str(&kubectl(&["get", "deployment/coordinator", "-n", NAMESPACE, "-o", "json"])?)?;
-    eprintln!("live coordinator strategy: {}", strategy_type(&live));
-    for (overlay, want) in [("e2e/manifests", "Recreate"), ("e2e/manifests-ha", "RollingUpdate")] {
-        let dep = coordinator_deployment(&kustomize(overlay))?;
-        let stored = server_dry_run(NAMESPACE, &dep).with_context(|| format!("apply -k {overlay} over the live {} Deployment", strategy_type(&live)))?;
-        assert_strategy(&stored, want);
-        if overlay.ends_with("manifests-ha") {
-            assert_eq!(stored["spec"]["replicas"], 3);
-        }
-    }
-    Ok(())
-}
-
-/// A scratch namespace for the helm dry-runs: created here, deleted on drop (it never touches the e2e namespace).
+/// A scratch namespace: any leftover of a killed run is deleted (and waited for) first, then it is created; dropped, it is deleted.
 struct Scratch(&'static str);
+
+impl Scratch {
+    fn create(name: &'static str) -> Result<Scratch> {
+        kubectl(&["delete", "namespace", name, "--ignore-not-found", "--wait=true", "--timeout=180s"])?;
+        kubectl(&["create", "namespace", name])?;
+        Ok(Scratch(name))
+    }
+
+    /// Client-side `kubectl apply` of the coordinator Deployment into the namespace (scaled to 0), then the stored object.
+    fn apply_coordinator(&self, dep: &Value) -> Result<Value> {
+        let mut dep = dep.clone();
+        dep["metadata"]["namespace"] = Value::from(self.0);
+        dep["spec"]["replicas"] = Value::from(0);
+        kubectl_apply_in(self.0, &serde_json::to_string(&dep)?)?;
+        Ok(serde_json::from_str(&kubectl(&["get", "deployment/coordinator", "-n", self.0, "-o", "json"])?)?)
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -84,26 +98,48 @@ impl Drop for Scratch {
 }
 
 #[test]
-fn helm_upgrade_toggling_ha_validates_server_side() -> Result<()> {
-    const NS: &str = "kc-ha-strategy-probe";
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize()?;
-    kubectl(&["create", "namespace", NS])?;
-    let _scratch = Scratch(NS);
-    for (enabled, want) in [(true, "RollingUpdate"), (false, "Recreate"), (true, "RollingUpdate")] {
-        let out = std::process::Command::new("helm")
-            .args(["template", "kubeclaw", "charts/kubeclaw", "-n", NS, "--show-only", "templates/deployments.yaml"])
-            .args(["--set", &format!("coordinator.ha.enabled={enabled}")])
-            .current_dir(&root)
-            .output()
-            .context("spawning helm")?;
-        if !out.status.success() {
-            bail!("helm template (ha.enabled={enabled}) failed: {}", String::from_utf8_lossy(&out.stderr));
-        }
-        let dep = coordinator_deployment(&String::from_utf8(out.stdout)?)?;
-        let stored = server_dry_run(NS, &dep).with_context(|| format!("ha.enabled={enabled}"))?;
+fn apply_k_moves_recreate_to_rolling_and_back_server_side() -> Result<()> {
+    let scratch = Scratch::create("kc-ha-strategy-probe-kustomize")?;
+    let single = coordinator_deployment(&kustomize("e2e/manifests"))?;
+    let ha = coordinator_deployment(&kustomize("e2e/manifests-ha"))?;
+    for (step, dep, want) in [("manifests", &single, "Recreate"), ("manifests-ha", &ha, "RollingUpdate"), ("manifests again", &single, "Recreate")] {
+        let stored = scratch.apply_coordinator(dep).with_context(|| format!("apply of {step}"))?;
         assert_strategy(&stored, want);
-        // The flip itself: the second and third renders go over a Deployment of the previous strategy.
-        kubectl_apply_in(NS, &serde_json::to_string(&dep)?)?;
+    }
+    // Extra: the same flip as a server-side dry-run over whatever the live coordinator Deployment is.
+    for (dep, want) in [(&single, "Recreate"), (&ha, "RollingUpdate")] {
+        assert_strategy(&server_dry_run(NAMESPACE, dep)?, want);
+    }
+    Ok(())
+}
+
+fn render_chart(ns: &str, ha_enabled: bool) -> Result<String> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize()?;
+    let out = std::process::Command::new("helm")
+        .args(["template", "kubeclaw", "charts/kubeclaw", "-n", ns, "--show-only", "templates/deployments.yaml"])
+        .args(["--set", &format!("coordinator.ha.enabled={ha_enabled}")])
+        .current_dir(&root)
+        .output()
+        .context("spawning helm")?;
+    if !out.status.success() {
+        bail!("helm template (ha.enabled={ha_enabled}) failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+#[test]
+fn kubectl_three_way_merge_of_the_chart_ha_renders_flips_the_strategy_both_ways() -> Result<()> {
+    const NS: &str = "kc-ha-strategy-probe-chart";
+    let scratch = Scratch::create(NS)?;
+    for (enabled, want) in [(true, "RollingUpdate"), (false, "Recreate"), (true, "RollingUpdate")] {
+        let dep = coordinator_deployment(&render_chart(NS, enabled)?)?;
+        if !enabled {
+            // What helm's own old -> new patch relies on: the non-ha render has no rollingUpdate key at all.
+            assert!(dep["spec"]["strategy"]["rollingUpdate"].is_null(), "{}", dep["spec"]["strategy"]);
+        }
+        assert_strategy(&server_dry_run(NS, &dep).with_context(|| format!("ha.enabled={enabled}"))?, want);
+        let stored = scratch.apply_coordinator(&dep).with_context(|| format!("apply of ha.enabled={enabled}"))?;
+        assert_strategy(&stored, want);
     }
     Ok(())
 }

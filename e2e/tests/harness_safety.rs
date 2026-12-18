@@ -1845,7 +1845,7 @@ fn the_restore_runs_only_for_one_replica_and_unsets_mode_and_drain() {
 fn pause_and_unpause_take_hex_ids_only() {
     let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
     let start = replicas.find("fn container_cmd").expect("container_cmd");
-    let body = &replicas[start..start + 400];
+    let body = replicas.get(start..(start + 400).min(replicas.len())).unwrap_or(&replicas[start..]);
     assert!(body.contains("is_ascii_hexdigit"), "{body}");
     assert!(body.find("is_ascii_hexdigit").unwrap() < replicas[start..].find("Command::new").unwrap(), "the id is checked before the command is built");
     assert!(replicas.contains("pub fn pause_container") && replicas.contains("pub fn unpause_container"));
@@ -1861,4 +1861,27 @@ fn refresh_waits_900_seconds_for_three_replicas() {
     // The 900 s applies to the coordinator only, and the header says so.
     assert!(refresh.contains("[ \"${d}\" = coordinator ]"));
     assert!(refresh.contains("900 s instead of 300 s"));
+}
+
+#[test]
+fn the_strategy_probe_namespaces_are_scratch_and_only_a_deployment_is_applied() {
+    let src = std::fs::read_to_string(e2e_root().join("tests/ha_strategy_switch.rs")).unwrap();
+    // Every probe namespace is its own name, never the e2e namespace, and is deleted (waited for) before it is created.
+    let names: Vec<&str> = src.match_indices("\"kc-ha-strategy-probe").map(|(i, _)| src[i + 1..].split('"').next().unwrap()).collect();
+    assert!(!names.is_empty());
+    for n in &names {
+        assert_ne!(*n, "kubeclaw-e2e");
+        assert!(n.starts_with("kc-ha-strategy-probe"), "{n}");
+    }
+    assert!(src.contains("\"--wait=true\""), "the leftover namespace is deleted with --wait=true before create");
+    assert!(src.find("\"--wait=true\"").unwrap() < src.find("\"create\", \"namespace\"").unwrap());
+    // Only the coordinator Deployment is applied by the test, and no cluster-scoped kind appears in it.
+    assert!(src.contains("fn apply_coordinator"));
+    assert_eq!(src.matches("kubectl_apply_in(").count(), 1, "one apply site");
+    for kind in ["ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition", "PersistentVolume", "StorageClass"] {
+        assert!(!src.contains(&format!("kind\": \"{kind}")), "{kind}");
+    }
+    // The header owns up to the scratch namespace.
+    assert!(!src.contains("Nothing here changes the cluster"));
+    assert!(src.contains("CREATE a scratch namespace"));
 }
