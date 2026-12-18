@@ -820,28 +820,136 @@ async fn single_mode_activity_list_reads_no_turn_rows() {
     assert_eq!(single.lookups.count(), 0);
 }
 
-#[tokio::test]
-async fn detail_of_an_ended_turn_is_served_by_its_owner_only() {
-    let w = world().await;
-    let (id, _, entry) = own(&w, &w.a, true).await;
-    entry.end(kubeclaw_coordinator::activity::event::Outcome::Completed);
+/// Ends `id`'s row `ago_minutes` ago.
+async fn end_row(pool: &PgPool, id: Uuid, ago_minutes: i32) {
     sqlx::query(
-        "UPDATE turn SET state = 'ended', end_reason = 'completed', ended_at = now() WHERE id = $1",
+        "UPDATE turn SET state = 'ended', end_reason = 'completed', ended_at = now() - make_interval(mins => $2) WHERE id = $1",
     )
     .bind(id)
-    .execute(&w.pool)
+    .bind(ago_minutes)
+    .execute(pool)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_ended_turns_detail_on_b_is_served_by_its_owner_within_retention() {
+    let w = world().await;
+    let (id, _, entry) = own(&w, &w.a, true).await;
+    tool_pair(&entry, "c1", json!({}));
+    entry.end(kubeclaw_coordinator::activity::event::Outcome::Completed);
+    end_row(&w.pool, id, 0).await;
     let path = format!("/v1/activity/turns/{id}");
-    let (status, _) = get_as(&w.http, &w.a, &w.alice_t, &path).await;
-    assert_eq!(status, 200, "the owner still holds the buffer");
-    // The owner lookup only finds unfinished turns: another coordinator answers 404 (documented gap, R11 gate note).
     let (status, v) = get_as(&w.http, &w.b, &w.alice_t, &path).await;
-    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["epoch"], w.a.hub.epoch(), "the owner's buffer");
+    assert_eq!(v["turn"]["level"], "detail");
+    assert!(!v["events"].as_array().unwrap().is_empty());
+    // A stranger gets the owner's 404, as for an unknown turn.
+    let (status, _) = get_as(&w.http, &w.b, &w.bob_t, &path).await;
+    assert_eq!(status, 404);
     // The list still shows it from its row.
     let (_, list) = get_as(&w.http, &w.b, &w.alice_t, "/v1/activity/turns").await;
     assert_eq!(ids(&list), [id.to_string()]);
     assert_eq!(list["items"][0]["status"], "ended");
+}
+
+#[tokio::test]
+async fn an_ended_turn_past_retention_or_with_a_dead_owner_is_404() {
+    let w = world().await;
+    // Ended two days ago: past the hub's one-day retention, even though the owner is alive and still holds the entry.
+    let (old, _, _e1) = own(&w, &w.a, true).await;
+    end_row(&w.pool, old, 2 * 24 * 60).await;
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{old}"),
+    )
+    .await;
+    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+    // Ended just now, but its owner stopped.
+    let (fresh, _, _e2) = own(&w, &w.a, true).await;
+    end_row(&w.pool, fresh, 0).await;
+    sqlx::query("UPDATE coordinator_instance SET stopped_at = now() WHERE id = $1")
+        .bind(w.a.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = get_as(
+        &w.http,
+        &w.b,
+        &w.alice_t,
+        &format!("/v1/activity/turns/{fresh}"),
+    )
+    .await;
+    assert_eq!((status, v["code"].as_str()), (404, Some("not_found")));
+}
+
+/// A background run on `rep`: an `agent_run` row it owns whose activity entry id is `entry` (no `turn` row holds that id), and the
+/// hub entry itself.
+async fn background_run(w: &FW, rep: &Rep, entry: &str, status: &str) -> (Uuid, ActivityTurn) {
+    let conv = conversation(&w.pool).await;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_turn_id, \
+                                parent_tool_use_id, status, profile_snapshot, effective_tools, task_text, owner_instance, activity_turn_id) \
+         VALUES ($1, 'general', 'background', $2, $3, $4, 'r', 't', 'u', $5, '{}', '[]', 'x', $6, $7)",
+    )
+    .bind(run)
+    .bind(w.alice.0)
+    .bind(conv)
+    .bind(CHAN)
+    .bind(status)
+    .bind(rep.id)
+    .bind(entry)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    (run, rep.hub.open(info(entry, w.alice, conv, true, false)))
+}
+
+#[tokio::test]
+async fn a_background_runs_detail_and_stream_on_b_are_served_by_the_runs_owner() {
+    let w = world().await;
+    let entry_id = Uuid::new_v4().to_string();
+    let (_, entry) = background_run(&w, &w.a, &entry_id, "running").await;
+    tool_pair(&entry, "c1", json!({}));
+    let path = format!("/v1/activity/turns/{entry_id}");
+    let (status, v) = get_as(&w.http, &w.b, &w.alice_t, &path).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["epoch"], w.a.hub.epoch());
+    assert!(w.b.hub.turn_ids().is_empty());
+    let (status, _) = get_as(&w.http, &w.b, &w.bob_t, &path).await;
+    assert_eq!(status, 404, "a stranger gets the owner's 404");
+    let (_, mut sse) =
+        open_stream(&w.http, &w.b, &w.alice_t, &format!("turn={entry_id}"), None).await;
+    let first = sse.next().await;
+    assert_eq!(first.name, "snapshot");
+    assert_eq!(first.data["epoch"], w.a.hub.epoch());
+    tool_pair(&entry, "c2", json!({}));
+    assert_eq!(sse.next().await.name, "tool.started");
+    // A finished run's entry is still served by its owner while the owner holds it.
+    sqlx::query("UPDATE agent_run SET status = 'completed' WHERE activity_turn_id = $1")
+        .bind(&entry_id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (status, v) = get_as(&w.http, &w.b, &w.alice_t, &path).await;
+    assert_eq!((status, v["epoch"].as_str()), (200, Some(w.a.hub.epoch())));
+    // A forwarded call addressed to another instance is refused before authentication, on the detail and on the stream.
+    let stream_path = format!("/v1/activity/events?turn={entry_id}");
+    for p in [path.as_str(), stream_path.as_str()] {
+        let r = w
+            .http
+            .get(url(&w.b, p))
+            .header("x-kubeclaw-forward-to", w.a.id.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 421, "{p}");
+        assert_eq!(r.json::<Value>().await.unwrap()["code"], "not_owner");
+    }
 }
 
 #[tokio::test]

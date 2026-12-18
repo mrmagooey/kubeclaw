@@ -363,6 +363,13 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // opens another one. Dropped without `end` it closes as cancelled; the failure paths below end it `failed`.
     let label = crate::activity::RunLabel { id: row.id, profile: row.profile.clone(), mode: "background".to_string() };
     let act = crate::activity::open_run_entry(deps, &ctx, ctx.turn_id.0.clone(), &row.parent_turn_id, label).await;
+    // HA R11 decision 11: the entry id is a fresh random turn id no `turn` row holds, so the run row records it for the activity routes of
+    // the other replicas to find this one. Written in both modes; a stale execution or a lost lease leaves it unwritten.
+    match agent_run::set_activity_turn_id(&deps.pool, row.id, owner, i64::from(row.execution), &ctx.turn_id.0).await {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!(run = %row.id, "the run no longer holds its execution; its activity owner is not recorded"),
+        Err(error) => tracing::warn!(?error, run = %row.id, "recording the activity entry id of a background subagent run failed"),
+    }
     let live = match task::running_task(&deps.pool, task_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {

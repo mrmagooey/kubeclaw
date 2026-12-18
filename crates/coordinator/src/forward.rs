@@ -170,6 +170,25 @@ pub enum SendError {
     OwnerGone,
 }
 
+/// Where an owner lookup goes: a source, and the cache namespace its answers live in.
+struct Route<'a> {
+    source: &'a dyn OwnerSource,
+    prefix: &'static str,
+}
+
+impl<'a> Route<'a> {
+    fn own(f: &'a Forwarder) -> Self {
+        Self {
+            source: &*f.source,
+            prefix: "",
+        }
+    }
+
+    fn cache_key(&self, key: &OwnerKey) -> String {
+        format!("{}{}", self.prefix, key.turn_id)
+    }
+}
+
 /// What the owner cache holds: a peer, or the terminal "ended".
 #[derive(Clone)]
 enum Known {
@@ -252,20 +271,31 @@ impl Forwarder {
     /// The owner of `key.turn_id`. The cache is read only when `!fresh`; a fresh lookup replaces the entry. Peers and ended turns are
     /// cached for [`OWNER_CACHE_TTL`]; "no live owner" never is.
     pub async fn resolve(&self, key: &OwnerKey, fresh: bool) -> anyhow::Result<Owner> {
+        self.resolve_in(&Route::own(self), key, fresh).await
+    }
+
+    /// [`Forwarder::resolve`] through `route`: its source answers, and its answers are cached apart from every other route's.
+    async fn resolve_in(
+        &self,
+        route: &Route<'_>,
+        key: &OwnerKey,
+        fresh: bool,
+    ) -> anyhow::Result<Owner> {
+        let ck = route.cache_key(key);
         if !fresh {
-            if let Some(known) = self.cached(&key.turn_id) {
+            if let Some(known) = self.cached(&ck) {
                 return Ok(self.classify(known));
             }
         }
-        let known = match self.source.lookup(key).await? {
+        let known = match route.source.lookup(key).await? {
             Lookup::Peer(peer) => Known::Peer(peer),
             Lookup::Ended => Known::Ended,
             Lookup::NoLiveOwner => {
-                self.forget(&key.turn_id);
+                self.forget(&ck);
                 return Ok(Owner::Gone);
             }
         };
-        self.remember(&key.turn_id, &known);
+        self.remember(&ck, &known);
         Ok(self.classify(known))
     }
 
@@ -446,7 +476,34 @@ impl Forwarder {
         port: Port,
         req: PeerRequest,
     ) -> anyhow::Result<ForwardOutcome> {
-        let first = match self.resolve(key, false).await? {
+        self.forward_in(&Route::own(self), key, port, req).await
+    }
+
+    /// [`Forwarder::forward`] with the owner found by `source` instead of the forwarder's own (the activity routes also follow ended
+    /// turns and background runs, HA R11 task 10). Liveness watching still reads the forwarder's own source. The owner cache keeps
+    /// `source`'s answers apart from the forwarder's own, so a gateway call's `Ended` never hides an activity owner.
+    pub async fn forward_via(
+        &self,
+        source: &dyn OwnerSource,
+        key: &OwnerKey,
+        port: Port,
+        req: PeerRequest,
+    ) -> anyhow::Result<ForwardOutcome> {
+        let route = Route {
+            source,
+            prefix: "via:",
+        };
+        self.forward_in(&route, key, port, req).await
+    }
+
+    async fn forward_in(
+        &self,
+        route: &Route<'_>,
+        key: &OwnerKey,
+        port: Port,
+        req: PeerRequest,
+    ) -> anyhow::Result<ForwardOutcome> {
+        let first = match self.resolve_in(route, key, false).await? {
             Owner::Here => return Ok(ForwardOutcome::Here { changed: false }),
             Owner::Gone => return Ok(ForwardOutcome::TurnEnded),
             Owner::Peer(p) => p,
@@ -462,11 +519,11 @@ impl Forwarder {
             Err(f) => f,
         };
         if failure == Failure::Io {
-            self.forget(&key.turn_id);
+            self.forget(&route.cache_key(key));
             return Ok(ForwardOutcome::Unavailable);
         }
-        self.forget(&key.turn_id);
-        let second = match self.resolve(key, true).await {
+        self.forget(&route.cache_key(key));
+        let second = match self.resolve_in(route, key, true).await {
             Ok(Owner::Peer(p)) => p,
             Ok(Owner::Here) => return Ok(ForwardOutcome::Here { changed: true }),
             Ok(Owner::Gone) => return Ok(ForwardOutcome::TurnEnded),
@@ -482,17 +539,17 @@ impl Forwarder {
                 owner: second.instance,
             }),
             Err(Failure::Io) => {
-                self.forget(&key.turn_id);
+                self.forget(&route.cache_key(key));
                 Ok(ForwardOutcome::Unavailable)
             }
             // A second 421: the turn is not where the fresh lookup said (HA-D11).
             Err(Failure::Misdirected) => {
-                self.forget(&key.turn_id);
+                self.forget(&route.cache_key(key));
                 Ok(ForwardOutcome::TurnEnded)
             }
             Err(_) => {
-                self.forget(&key.turn_id);
-                Ok(match self.resolve(key, true).await {
+                self.forget(&route.cache_key(key));
+                Ok(match self.resolve_in(route, key, true).await {
                     Ok(Owner::Gone) => ForwardOutcome::TurnEnded,
                     _ => ForwardOutcome::Unavailable,
                 })

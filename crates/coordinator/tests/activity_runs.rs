@@ -1040,3 +1040,27 @@ async fn resumed_background_run_reuses_nothing_stale() {
         "the old approval is not repeated in the new entry: {k:?}"
     );
 }
+
+#[tokio::test]
+async fn the_run_start_records_the_activity_turn_id_in_both_modes() {
+    // The write is unconditional: this world has no forwarder (single mode), and the column is written all the same.
+    let router = Router::new(vec![
+        calls(&[start_call("c1", "worker", "BG")]),
+        text_turn("started"),
+    ])
+    .run("BG", vec![text_turn("BG-REPORT")]);
+    let w = world(router, false).await;
+    let _ = parent_turn(&w).await;
+    pass(&w).await;
+    idle(&w).await;
+    let own = run_entries(&w);
+    assert_eq!(own.len(), 1, "{:?}", entries(&w));
+    let (run, recorded, owner): (Uuid, Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT id, activity_turn_id, owner_instance FROM agent_run")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(own[0].run.as_ref().unwrap().id, run);
+    assert_eq!(recorded.as_deref(), Some(own[0].turn_id.as_str()));
+    let _ = owner;
+}

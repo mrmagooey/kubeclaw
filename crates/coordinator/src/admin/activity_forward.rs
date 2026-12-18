@@ -10,15 +10,15 @@
 //! Note (HA-D24): the forward always speaks plain `http://` to the peer's admin port. That is correct because active mode refuses
 //! listener TLS at startup (`replica::refuse_listener_tls`, exit 70); a peer trust design for TLS is a follow-up.
 //!
+//! The owner of a detail or a stream is [`ActivityOwners`]: the replica running the turn, or the one that ran it while the entry is
+//! within the hub's retention (HA R11 Q4), or the one running a background run whose entry id is `agent_run.activity_turn_id`.
+//!
 //! What is not forwarded, and why:
 //! - the unfiltered stream (`/v1/activity/events` without `turn`) shows the entries of this coordinator's own hub only (HA-D14);
 //! - a request that carries the forward guard header is never forwarded again: the owner answers from its own hub, or `404`;
-//! - the detail and stream of an ENDED turn answer `404` on a coordinator that does not hold it: the owner lookup (`owner_of_turn`) only
-//!   finds unfinished turns, so an ended turn's buffer is served by its owner only (the list still shows it from its row, until the hub's
-//!   retention). TODO(R11, active-mode gate): forward it, or document the gap, next to the item below;
-//! - the detail and stream of a background or capability-started run (an entry with its own random turn id, which no `turn` row holds)
-//!   answer `404` on a coordinator that does not hold it, and the delegated activity list and run events read the local hub only.
-//!   TODO(R11, active-mode gate): forward them (they need the run id as the owner key) or document the gap before active mode is enabled.
+//! - an ended turn or a finished run whose owner is stopped, or that ended before the hub's retention, answers `404` (the buffer is gone
+//!   with its owner; the list still shows the turn from its row);
+//! - the delegated activity list and run events read the local hub only (R11 task 12).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -27,14 +27,50 @@ use futures::StreamExt;
 use kubeclaw_store::turn::ACTIVITY_ROWS_MAX;
 use uuid::Uuid;
 
+use async_trait::async_trait;
+
 use super::error::AdminError;
 use super::AdminState;
 use crate::activity::access::{level_for, Reader};
 use crate::activity::{EntryMeta, TurnSummary};
 use crate::forward::{
-    addressed_elsewhere, passthrough_headers, record_admin_forwarded, ForwardOutcome, OwnerKey,
-    PeerRequest, Port, FORWARD_HEADER,
+    addressed_elsewhere, passthrough_headers, record_admin_forwarded, ForwardOutcome, Lookup,
+    OwnerKey, OwnerSource, PeerAddr, PeerRequest, Port, FORWARD_HEADER,
 };
+
+/// Who owns an activity entry (HA R11 Q4): the replica running the turn; for an ended turn, the replica that ran it while it is alive
+/// and the entry is within `retention`; for a background run, the replica that owns the run whose `activity_turn_id` is the entry id.
+pub(super) struct ActivityOwners {
+    pub(super) pool: sqlx::PgPool,
+    pub(super) retention: chrono::Duration,
+}
+
+#[async_trait]
+impl OwnerSource for ActivityOwners {
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
+        use kubeclaw_store::coordinator_instance::{
+            lookup_turn_owner, owner_of_activity_run, owner_of_ended_turn, OwnerLookup,
+        };
+        let found = match lookup_turn_owner(&self.pool, &key.turn_id).await? {
+            OwnerLookup::Alive(row) => return Ok(Lookup::Peer(PeerAddr::from_row(row)?)),
+            OwnerLookup::Ended => Lookup::Ended,
+            OwnerLookup::NoLiveOwner => Lookup::NoLiveOwner,
+        };
+        let since = chrono::Utc::now() - self.retention;
+        let row = match owner_of_ended_turn(&self.pool, &key.turn_id, since).await? {
+            Some(row) => Some(row),
+            None => owner_of_activity_run(&self.pool, &key.turn_id).await?,
+        };
+        Ok(match row {
+            Some(row) => Lookup::Peer(PeerAddr::from_row(row)?),
+            None => found,
+        })
+    }
+
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        Ok(kubeclaw_store::coordinator_instance::is_alive(&self.pool, instance).await?)
+    }
+}
 
 /// Sends the `GET` for `turn_id` to the coordinator that owns the turn and returns its answer, or `None` when the request is to be
 /// answered here: no forwarder (single mode), a request that was forwarded already, a turn with no live owner, or one this coordinator
@@ -67,7 +103,12 @@ pub(super) async fn forward_detail<P: Send + 'static>(
         headers: passthrough_headers(headers),
         body: bytes::Bytes::new(),
     };
-    let outcome = match forwarder.forward(&key, Port::Admin, req).await {
+    let owners = ActivityOwners {
+        pool: state.pool.clone(),
+        retention: chrono::Duration::from_std(state.turns.activity().retention())
+            .unwrap_or(chrono::Duration::days(1)),
+    };
+    let outcome = match forwarder.forward_via(&owners, &key, Port::Admin, req).await {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(error = %e, turn_id, "activity forward: owner lookup failed");
@@ -99,9 +140,11 @@ pub(super) async fn forward_detail<P: Send + 'static>(
     }
 }
 
-/// 421 `not_owner` for a request to a forwarded activity route (a per-turn detail or the event stream) that names another instance
-/// in `x-kubeclaw-forward-to`. The access middleware calls this before it authenticates. `None` in single mode (no forwarder), for
-/// every other route and for a call that names this instance or none.
+/// 421 `not_owner` for a request to a forwarded activity route (a per-turn detail, which also serves a background run's entry and an
+/// ended turn, or the event stream) that names another instance in `x-kubeclaw-forward-to`. The access middleware calls this before it
+/// authenticates. `None` in single mode (no forwarder), for every other route and for a call that names this instance or none. Making
+/// every template refuse the header would need `not_owner` declared on every route in the OpenAPI document; the forwarded set did not
+/// grow in R11 (a background run and an ended turn use these same two templates), so the list stays.
 pub(super) fn wrong_instance(
     state: &AdminState,
     headers: &HeaderMap,
