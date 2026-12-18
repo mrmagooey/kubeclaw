@@ -4,7 +4,8 @@
 //! * A release with a migration is a full stop: while this binary embeds a migration the database lacks and a live peer runs another
 //!   schema, wait (log every [`GATE_LOG_EVERY`], retry every [`GATE_RETRY`]).
 //! * Mode switches are a full stop too, enforced on the active side: an active replica waits while a live `single` replica exists.
-//! * ...and on the single side: a single replica that holds the singleton lock waits while a live `active` replica exists.
+//! * ...and on the single side: a single replica that finds a live `active` replica gives up the singleton lock (its key is the active
+//!   leader lock's), waits WITHOUT it while a live `active` replica exists, then takes the lock again and re-runs the gate.
 //! * A database newer than the binary is refused (exit 70); sqlx's own unknown-migration error stays the second line.
 
 use std::time::{Duration, Instant};
