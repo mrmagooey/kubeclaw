@@ -177,3 +177,4 @@
 61.00 replica_approvals 1
 45.00 replica_outbound 1
 60.00 replica_forwarding 1
+240.00 ha_strategy_switch 2 estimate

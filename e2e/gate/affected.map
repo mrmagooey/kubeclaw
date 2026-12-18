@@ -377,3 +377,5 @@ crates/store/src/coordinator_instance.rs replica_forwarding
 crates/broker/src/peer_token.rs replica_forwarding
 deploy/components/coordinator-peers/* replica_forwarding
 e2e/manifests-replicas/* replica_forwarding
+e2e/manifests-ha/* install_render ha_strategy_switch
+deploy/components/coordinator-ha/* install_render ha_strategy_switch

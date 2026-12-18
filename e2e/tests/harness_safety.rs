@@ -1080,8 +1080,14 @@ fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_
     all.sort();
     all.dedup();
     assert_eq!(all.len(), n, "a file is planned twice");
-    let stems = std::fs::read_dir(e2e_root().join("tests")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")).count();
-    assert_eq!(n, stems, "the full tier plans every test file once");
+    // the ha_* files run only on the HA profile (gate.sh), which replaces shard 2 while it runs: the shard plan never has them
+    let stems = std::fs::read_dir(e2e_root().join("tests"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with("ha_"))
+        .count();
+    assert_eq!(n, stems, "the full tier plans every test file except the HA-profile ha_* files once");
     // LPT keeps the shards within the longest single file of each other.
     let longest = std::fs::read_to_string(e2e_root().join("gate/baseline-durations.txt"))
         .unwrap()

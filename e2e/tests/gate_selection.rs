@@ -217,16 +217,22 @@ struct Sel {
 /// No GATE_* variable of the developer's shell may leak into a test; the load threshold is pinned for the shim runs.
 fn clear_gate_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
-        if k.starts_with("GATE_") {
+        // the profile variables decide which files are selected (HA files, fixture files): tests pin them explicitly
+        if k.starts_with("GATE_") || k.starts_with("KUBECLAW_E2E_") {
             cmd.env_remove(k);
         }
     }
 }
 
 fn gate(args: &[&str], changed: Option<&str>) -> Output {
+    gate_env(args, changed, &[])
+}
+
+fn gate_env(args: &[&str], changed: Option<&str>, env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new("bash");
     cmd.arg(e2e_root().join("gate.sh")).arg("--dry-run").args(args);
     clear_gate_env(&mut cmd);
+    cmd.envs(env.iter().copied());
     if let Some(c) = changed {
         cmd.env("GATE_CHANGED_PATHS", c);
     }
@@ -241,6 +247,7 @@ fn parse(out: &Output) -> Sel {
         match l {
             "== no-cluster" => section = "n",
             "== cluster" => section = "c",
+            l if l.starts_with("dropped (") => {}
             l if l.starts_with("selected ") => selected = l.split_whitespace().nth(1).unwrap().parse().unwrap(),
             l => match section {
                 "n" => no_cluster.push(l.to_string()),
@@ -252,8 +259,29 @@ fn parse(out: &Output) -> Sel {
     Sel { no_cluster, cluster, selected }
 }
 
+fn ha_stems() -> BTreeSet<String> {
+    all_stems().into_iter().filter(|s| s.starts_with("ha_")).collect()
+}
+
+fn shard1_only() -> BTreeSet<String> {
+    list("gate/shard1-only.txt").into_iter().collect()
+}
+
+/// Every file of the profile's own cluster section: `ha` is KUBECLAW_E2E_COORDINATOR_REPLICAS=3, `fixtures` is
+/// KUBECLAW_E2E_HOST_FIXTURES=1 (the default).
+fn cluster_for(ha: bool, fixtures: bool) -> BTreeSet<String> {
+    let mut c: BTreeSet<String> = all_stems().difference(&no_cluster()).cloned().collect();
+    if !ha {
+        c = c.difference(&ha_stems()).cloned().collect();
+    }
+    if !fixtures {
+        c = c.difference(&shard1_only()).cloned().collect();
+    }
+    c
+}
+
 fn cluster_all() -> BTreeSet<String> {
-    all_stems().difference(&no_cluster()).cloned().collect()
+    cluster_for(false, true)
 }
 
 #[test]
@@ -261,7 +289,75 @@ fn full_is_every_file_and_the_no_cluster_section_comes_first() {
     let s = parse(&gate(&["--tier", "full"], None));
     assert_eq!(s.no_cluster.iter().cloned().collect::<BTreeSet<_>>(), no_cluster());
     assert_eq!(s.cluster.iter().cloned().collect::<BTreeSet<_>>(), cluster_all());
-    assert_eq!(s.selected, all_stems().len());
+    assert_eq!(s.selected, all_stems().len() - ha_stems().len());
+}
+
+#[test]
+fn ha_files_are_selected_only_on_the_ha_profile() {
+    assert!(!ha_stems().is_empty(), "the HA profile has no ha_* file to select");
+    for (replicas, ha) in [(None, false), (Some("1"), false), (Some("2"), false), (Some("3"), true)] {
+        let env: Vec<(&str, &str)> = replicas.map(|r| ("KUBECLAW_E2E_COORDINATOR_REPLICAS", r)).into_iter().collect();
+        let s = parse(&gate_env(&["--tier", "full"], None, &env));
+        let got: BTreeSet<String> = s.cluster.iter().cloned().collect();
+        assert_eq!(got.iter().filter(|x| x.starts_with("ha_")).cloned().collect::<BTreeSet<_>>(), if ha { ha_stems() } else { BTreeSet::new() }, "replicas {replicas:?}");
+        assert_eq!(got, cluster_for(ha, true), "replicas {replicas:?}");
+    }
+    // a changed ha_ file selects itself only on the HA profile (the map's own stems are filtered the same way)
+    let p = "e2e/tests/ha_strategy_switch.rs";
+    let off = parse(&gate(&["--tier", "affected", "HEAD"], Some(p)));
+    assert!(!off.cluster.contains(&"ha_strategy_switch".to_string()));
+    let on = parse(&gate_env(&["--tier", "affected", "HEAD"], Some(p), &[("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")]));
+    assert!(on.cluster.contains(&"ha_strategy_switch".to_string()));
+    // asking for one by name where it cannot run is a usage error, not an empty green selection
+    let out = gate(&["--tier", "files", "ha_strategy_switch"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let out = gate_env(&["--tier", "files", "ha_strategy_switch"], None, &[("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_fixture_less_profile_drops_and_names_the_shard1_only_files() {
+    let out = gate_env(&["--tier", "full"], None, &[("KUBECLAW_E2E_HOST_FIXTURES", "0")]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let s = parse(&out);
+    assert_eq!(s.cluster.iter().cloned().collect::<BTreeSet<_>>(), cluster_for(false, false));
+    for stem in shard1_only() {
+        assert!(!s.cluster.contains(&stem), "{stem} is shard-1-only but was selected on a fixture-less profile");
+    }
+    let line = text.lines().find(|l| l.starts_with("dropped (fixture-less")).expect("the dropped fixture files are named");
+    for stem in shard1_only() {
+        assert!(line.split_whitespace().any(|w| w == stem), "{stem} is not named in: {line}");
+    }
+    // the default profile drops nothing of the sort and prints no line about it
+    let def = String::from_utf8_lossy(&gate(&["--tier", "full"], None).stdout).into_owned();
+    assert!(!def.contains("dropped (fixture-less"));
+    // both filters together: the HA profile is fixture-less
+    let both = parse(&gate_env(
+        &["--tier", "full"],
+        None,
+        &[("KUBECLAW_E2E_HOST_FIXTURES", "0"), ("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3")],
+    ));
+    assert_eq!(both.cluster.iter().cloned().collect::<BTreeSet<_>>(), cluster_for(true, false));
+    // asking for a fixture file by name on a fixture-less profile is refused
+    let out = gate_env(&["--tier", "files", "irc"], None, &[("KUBECLAW_E2E_HOST_FIXTURES", "0")]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn every_ha_file_is_in_whole_file_retry() {
+    let whole: BTreeSet<_> = list("gate/whole-file-retry.txt").into_iter().collect();
+    for s in ha_stems() {
+        assert!(whole.contains(&s), "{s} is an ha_ file (restarts, rollouts) but is not in gate/whole-file-retry.txt");
+    }
+    // the baseline has a line for each, so the full-tier comparison and refresh-baseline know it
+    let base: BTreeSet<String> = std::fs::read_to_string(e2e_root().join("gate/baseline-durations.txt"))
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect();
+    for s in ha_stems() {
+        assert!(base.contains(&s), "{s} has no line in gate/baseline-durations.txt (an estimate until a gate run measures it)");
+    }
 }
 
 #[test]

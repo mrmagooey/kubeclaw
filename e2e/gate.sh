@@ -94,6 +94,19 @@ NOCLUSTER="$(list_file "${GATE_DIR}/no-cluster.txt")"
 SMOKE="$(list_file "${GATE_DIR}/smoke.txt")"
 ALL="$(all_stems)"
 CLUSTER_ALL="$(comm -23 <(echo "$ALL") <(echo "$NOCLUSTER"))"
+# PROFILE FILTER on the cluster files (the plan's HA decision 16): `ha_*` run only on the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3),
+# and the shard-1-only stems (gate/shard1-only.txt: files that reach a host fixture) are dropped on a fixture-less profile
+# (KUBECLAW_E2E_HOST_FIXTURES=0). Both lists are built from the stems of existing files, so a drop can never name an unknown stem. The
+# dropped stems are named in the selection output ("dropped ...") and a `--tier files` request for one is refused, never silently emptied.
+DROPPED_HA=""; DROPPED_FIX=""
+if [ "${HARNESS_COORDINATOR_REPLICAS}" != 3 ]; then
+  DROPPED_HA="$(grep '^ha_' <<<"$CLUSTER_ALL" || true)"
+fi
+if [ "${HARNESS_HOST_FIXTURES}" = 0 ]; then
+  DROPPED_FIX="$(comm -12 <(list_file "${GATE_DIR}/shard1-only.txt") <(echo "$CLUSTER_ALL"))"
+fi
+DROPPED="$(printf '%s\n%s\n' "$DROPPED_HA" "$DROPPED_FIX" | grep -v '^$' | sort -u || true)"
+if [ -n "$DROPPED" ]; then CLUSTER_ALL="$(comm -23 <(echo "$CLUSTER_ALL") <(echo "$DROPPED"))"; fi
 SEL_NO=""; SEL_CLUSTER=""
 
 is_stem() { grep -qxF -- "$1" <<<"$ALL"; }
@@ -174,6 +187,7 @@ case "$TIER" in
   files)
     for s in "${TIER_ARGS[@]}"; do
       if ! is_stem "$s"; then echo "gate: unknown file '$s' (--tier files takes stems from e2e/tests, not paths)" >&2; exit 2; fi
+      if grep -qxF -- "$s" <<<"$DROPPED"; then echo "gate: '$s' does not run on this profile (ha_* need KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/shard1-only.txt files need KUBECLAW_E2E_HOST_FIXTURES=1)" >&2; exit 2; fi
     done
     sorted="$(printf '%s\n' "${TIER_ARGS[@]}" | sort -u)"
     SEL_NO="$(comm -12 <(echo "$sorted") <(echo "$NOCLUSTER"))"
@@ -187,6 +201,8 @@ print_selection() {
   [ -z "$SEL_NO" ] || echo "$SEL_NO"
   echo "== cluster"
   [ -z "$SEL_CLUSTER" ] || echo "$SEL_CLUSTER"
+  [ -z "$DROPPED_HA" ] || echo "dropped (not the HA profile, KUBECLAW_E2E_COORDINATOR_REPLICAS=3): $(echo $DROPPED_HA)"
+  [ -z "$DROPPED_FIX" ] || echo "dropped (fixture-less profile, KUBECLAW_E2E_HOST_FIXTURES=0; gate/shard1-only.txt): $(echo $DROPPED_FIX)"
   local n=0
   [ -z "$SEL_NO" ] || n=$((n + $(echo "$SEL_NO" | wc -l)))
   [ -z "$SEL_CLUSTER" ] || n=$((n + $(echo "$SEL_CLUSTER" | wc -l)))
@@ -475,7 +491,7 @@ if [ "$TIER" = full ]; then
        { stem = $2; for (i = 1; i <= NF; i++) if (index($i, "secs=") == 1) s = substr($i, 6); cur[stem] += s; ct += s }
        END { printf "total test seconds %d against baseline %d (%+d)\n", ct, bt, ct - bt;
              for (s in cur) if (s in b) printf "%8.0f -> %5d  %+6d  %s\n", b[s], cur[s], cur[s] - b[s], s }' \
-    "${GATE_DIR}/baseline-durations.txt" "${OUT}/summary.txt" | sort -rn | head -200
+    <(awk 'NR == FNR { s[$1] = 1; next } $2 in s' <(echo "$SELECTED") "${GATE_DIR}/baseline-durations.txt") "${OUT}/summary.txt" | sort -rn | head -200
 fi
 # success proves every selected file ended ok (a file with no record at all must fail the gate)
 [ "$BAD" -eq 0 ] && [ "$OKN" -eq "$SELECTED_COUNT" ]

@@ -105,7 +105,7 @@ make_plan() {
   fi
   [ "$(tr ' ' '\n' <<<"$profiles" | sort -u | grep -c .)" -eq "$N" ] || { echo "gate-shards: the shard profiles are not distinct: $profiles" >&2; return 2; }
   # "kind stem" from gate.sh's two sections
-  awk '$0 == "== no-cluster" { k = "nocluster"; next } $0 == "== cluster" { k = "cluster"; next } /^selected / { next } k != "" && NF { print k, $1 }' <<<"$sel" \
+  awk '$0 == "== no-cluster" { k = "nocluster"; next } $0 == "== cluster" { k = "cluster"; next } /^selected / { next } /^dropped / { next } k != "" && NF { print k, $1 }' <<<"$sel" \
     | awk -v n="$N" -v profiles="$profiles" -v pinfile="$PIN_FILE" -v basefile="$BASELINE" '
       BEGIN {
         split(profiles, prof, " ")
