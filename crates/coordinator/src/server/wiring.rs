@@ -716,6 +716,38 @@ fn base_builtins(
     (builtins, cancel_task_tool)
 }
 
+/// The workload gateway's state (spec §4.4) over what `deps` already holds. `try_new` fails closed without a keyring or broker URL; the
+/// live-turn set is the SAME Arc the turn loop registers into.
+fn build_gateway_state(
+    deps: &Arc<TurnDeps>,
+    config: &CoordinatorConfig,
+    broker_bare_base_url: &str,
+    catalog: &Catalog,
+    large_reads: &Arc<tokio::sync::Semaphore>,
+    token_reviewer: Arc<dyn crate::gateway::token_review::TokenReviewer>,
+) -> anyhow::Result<Arc<crate::gateway::GatewayState>> {
+    Ok(Arc::new(
+        crate::gateway::GatewayState::try_new(
+            deps.pool.clone(),
+            deps.policy.clone(),
+            deps.keyring.clone(),
+            deps.live_turns.clone(),
+            config.gateway.clone().with_default_model(&deps.model),
+            broker_bare_base_url,
+        )?
+        .with_capabilities(deps.capabilities.clone())
+        .with_health(deps.health.clone())
+        .with_catalog(Arc::new(catalog.clone()))
+        .with_services(deps.services.clone())
+        .with_usage(deps.usage.clone())
+        .with_pending_attachments(deps.pending_attachments.clone())
+        .with_large_reads(large_reads.clone())
+        .with_task_output_max_bytes(config.background.task_output_max_bytes)
+        .with_token_reviewer(token_reviewer)
+        .with_cancel_broadcast(deps.background.singletons().is_active()),
+    ))
+}
+
 /// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
 async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
@@ -817,26 +849,7 @@ async fn build_components(base: Base, externals: Externals, replica: Option<&Rep
 
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
     // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
-    let gateway_state = Arc::new(
-        crate::gateway::GatewayState::try_new(
-            pool.clone(),
-            policy.clone(),
-            deps.keyring.clone(),
-            live_turns.clone(),
-            config.gateway.clone().with_default_model(&deps.model),
-            &broker_bare_base_url,
-        )?
-        .with_capabilities(capabilities.clone())
-        .with_health(health.clone())
-        .with_catalog(Arc::new(catalog.clone()))
-        .with_services(service_ctx.clone())
-        .with_usage(usage.clone())
-        .with_pending_attachments(pending_attachments.clone())
-        .with_large_reads(large_reads.clone())
-        .with_task_output_max_bytes(config.background.task_output_max_bytes)
-        .with_token_reviewer(token_reviewer)
-        .with_cancel_broadcast(deps.background.singletons().is_active()),
-    );
+    let gateway_state = build_gateway_state(&deps, &config, &broker_bare_base_url, &catalog, &large_reads, token_reviewer)?;
     wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
     let forwarder = wire_forwarder(&gateway_state, &pool, &keyring, replica)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
