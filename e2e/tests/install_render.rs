@@ -4205,6 +4205,15 @@ fn the_e2e_replicas_overlay_includes_the_peer_rules_and_the_downward_api_env() {
     let dep = coordinator_deployment(&kustomize("e2e/manifests-replicas"));
     assert!(dep.contains("replicas: 2"), "{dep}");
     assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
+    // Drain 0 under the base grace of 30 s (harness-lib.sh's restore comment relies on the overlay setting it).
+    let env = coordinator_env(&docs);
+    assert!(
+        env.contains(&(
+            "KUBECLAW_COORDINATOR_DRAIN_SECONDS".to_string(),
+            "0".to_string()
+        )),
+        "{env:?}"
+    );
 }
 
 // ---- HA R11, Task 16: the coordinator-ha component (deploy/components/coordinator-ha) ----
