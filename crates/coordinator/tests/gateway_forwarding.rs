@@ -376,6 +376,41 @@ async fn a_gateway_call_for_a_turn_owned_by_a_sent_to_b_succeeds_and_counts_agai
 }
 
 #[tokio::test]
+async fn a_finished_foreground_runs_token_does_not_end_its_running_parent_on_a_non_owner() {
+    // HA R11 fix wave I1: a foreground run shares its parent's turn id, so its `Ended` must not be cached for the parent.
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let (a, b) = (w.replica().await, w.replica().await);
+    let turn = new_turn_id();
+    let _guard = w.own_turn(&a, &turn).await;
+    let run =
+        common::runs_world::insert_run(&w.pool, "u", common::runs_world::RunKind::Agent, None)
+            .await;
+    sqlx::query("UPDATE agent_run SET status = 'completed', owner_instance = $2, started_at = now(), ended_at = now() WHERE id = $1")
+        .bind(run)
+        .bind(a.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = messages(b.addr, &w.mint_turn_token(&turn, Some(run)), &[]).await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (401, "turn_ended"),
+        "{}",
+        r.text
+    );
+    let ok = forwarded("ok");
+    let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
+    assert_eq!(
+        r.status, 200,
+        "the parent turn is still forwarded: {}",
+        r.text
+    );
+    assert_eq!(a.live.nested_calls(&turn), Some(1), "served by A");
+    assert_eq!(forwarded("ok") - ok, 1.0);
+}
+
+#[tokio::test]
 async fn a_large_response_streams_through_the_forwarder_without_buffering() {
     let _s = SERIAL.lock().await;
     let w = World::new().await;

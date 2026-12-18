@@ -1,7 +1,7 @@
 //! The forwarder core (HA R10): where a gateway or admin call goes when another replica owns its turn, and how it gets there.
 //!
 //! - [`OwnerSource`] answers "which live replica owns this turn" ([`PgOwners`] reads the store); [`Forwarder::resolve`] caches
-//!   the answer by turn id for [`OWNER_CACHE_TTL`] (at most [`OWNER_CACHE_MAX`] entries).
+//!   the answer by turn id (by run id for an agent run's token) for [`OWNER_CACHE_TTL`] (at most [`OWNER_CACHE_MAX`] entries).
 //! - [`Forwarder::send`] replays a buffered request to a peer's gateway or admin port with the guard header [`FORWARD_HEADER`]
 //!   (a second hop is refused by the receiver) and streams the response back. There is no total timeout: only the connect is
 //!   bounded (`KUBECLAW_COORDINATOR_PEER_CONNECT_MS`, default 2 s).
@@ -35,7 +35,7 @@ use crate::gateway::error::ErrorShape;
 pub const FORWARD_HEADER: &str = "x-kubeclaw-forwarded";
 /// Names the instance a forwarded call is meant for (HA-D24, active mode only): a receiver that is another instance answers 421.
 pub const FORWARD_TO_HEADER: &str = "x-kubeclaw-forward-to";
-/// How long an owner answer is reused. Keyed by turn id alone.
+/// How long an owner answer is reused. Keyed by turn id, or by run id when the token names an agent run.
 pub const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 /// The most owner answers held at once.
 pub const OWNER_CACHE_MAX: usize = 4096;
@@ -184,8 +184,13 @@ impl<'a> Route<'a> {
         }
     }
 
+    /// A run's answer is kept apart from its turn's: a foreground run shares its parent's turn id, and its `Ended` must not answer
+    /// for the still-running parent (HA R11 fix wave I1).
     fn cache_key(&self, key: &OwnerKey) -> String {
-        format!("{}{}", self.prefix, key.turn_id)
+        match key.agent_run {
+            Some(run) => format!("{}run:{run}", self.prefix),
+            None => format!("{}{}", self.prefix, key.turn_id),
+        }
     }
 }
 
@@ -299,8 +304,9 @@ impl Forwarder {
         Ok(self.classify(known))
     }
 
-    pub fn forget(&self, turn_id: &str) {
-        self.cache.lock().unwrap().remove(turn_id);
+    /// Drops the cache entry `cache_key`: a turn id, or `run:<run id>` for an agent run's token.
+    pub fn forget(&self, cache_key: &str) {
+        self.cache.lock().unwrap().remove(cache_key);
     }
 
     fn classify(&self, known: Known) -> Owner {
@@ -832,16 +838,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cache_is_keyed_by_turn_id_alone_so_a_changed_execution_hits_it() {
-        let src = Fake::new(Some(peer()));
+    async fn a_finished_runs_ended_is_cached_apart_from_its_parent_turn() {
+        // A foreground run shares its parent's turn id: its `Ended` must not answer for the parent (HA R11 fix wave I1).
+        let src = Fake::new(None);
         let f = forwarder(&src);
-        f.resolve(&key("t1"), false).await.unwrap();
-        let other_run = OwnerKey {
+        let run = OwnerKey {
             turn_id: "t1".into(),
             agent_run: Some(Uuid::new_v4()),
         };
-        f.resolve(&other_run, false).await.unwrap();
-        assert_eq!(src.calls(), 1);
+        src.say(Lookup::Ended);
+        assert_eq!(f.resolve(&run, false).await.unwrap(), Owner::Gone);
+        let owner = peer();
+        src.say(Lookup::Peer(owner.clone()));
+        assert_eq!(
+            f.resolve(&key("t1"), false).await.unwrap(),
+            Owner::Peer(owner.clone())
+        );
+        assert_eq!(src.calls(), 2, "the parent turn was looked up");
+        assert_eq!(f.resolve(&run, false).await.unwrap(), Owner::Gone);
+        assert_eq!(src.calls(), 2, "the run's answer is cached under the run");
+        f.forget(&format!("run:{}", run.agent_run.unwrap()));
+        assert_eq!(f.resolve(&run, false).await.unwrap(), Owner::Peer(owner));
+        assert_eq!(src.calls(), 3, "forget takes the run's key");
     }
 
     #[tokio::test]
