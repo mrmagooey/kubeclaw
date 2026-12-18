@@ -404,7 +404,10 @@ fn a_paused_replica_that_thaws_after_takeover_is_fenced_and_the_tool_runs_once()
                 if let Some(line) = fenced_line() {
                     return Ok(Some(format!("log: {line}")));
                 }
-                let (restarts, _) = coordinator_container_state(&frozen_pod)?;
+                // One transient kubectl error is "not yet", not the end of the wait (the deadline still bounds it).
+                let Ok((restarts, _)) = coordinator_container_state(&frozen_pod) else {
+                    return Ok(None);
+                };
                 if restarts != restarts_before {
                     // A new process: its counter started at zero and says nothing about the frozen one; only the log can.
                     return Ok(None);
