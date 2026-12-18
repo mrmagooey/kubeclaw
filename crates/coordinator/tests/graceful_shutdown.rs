@@ -336,7 +336,7 @@ async fn a_second_signal_during_the_drain_force_exits_130() {
     use common::binary::{http_get, Coordinator as Bin};
     use common::llm_stub::LlmStub;
     use common::process::{
-        connect, insert_instance_and_user, replica_id, send_inbound, until, START,
+        connect, insert_instance_and_user, send_inbound, until, START,
     };
     use kubeclaw_test_support::fixtures::grant_role;
 
@@ -360,28 +360,22 @@ async fn a_second_signal_during_the_drain_force_exits_130() {
     send_inbound(&adapter, "conv-d", "k-1").await;
     stub.wait_calls(1).await;
 
-    let id = replica_id(&pool, &c.grpc).await;
     c.sigterm();
-    // The drain began once the replica's own row says so. (`/readyz` on the blob port cannot be the signal: in the real binary that
-    // listener is the early-health one and stops with the process signal; see the fix report.)
-    until("the replica row says draining", || {
-        let early = c
-            .exited()
-            .map(|st| format!("exited during the drain: {st}\n{}", c.log()));
+    // The probe listener stays up through the drain (it follows the derived `stop`, not the process signal): `/readyz` says draining.
+    let blob = c.blob.clone();
+    until("readyz answers 503 draining", || {
+        let early = c.exited().map(|st| format!("exited during the drain: {st}\n{}", c.log()));
         assert!(early.is_none(), "{early:?}");
-        let pool = pool.clone();
-        async move {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT draining_since IS NOT NULL FROM coordinator_instance WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .then_some(())
-        }
+        std::future::ready(
+            matches!(http_get(&blob, "/readyz"), Some((503, b)) if b == "draining").then_some(()),
+        )
     })
     .await;
+    assert!(
+        matches!(http_get(&c.blob, "/healthz"), Some((200, _))),
+        "the blob listener answers during the drain\n{}",
+        c.log()
+    );
     assert!(
         matches!(http_get(&c.gateway, "/healthz"), Some((200, _))),
         "the gateway keeps answering during the drain\n{}",
@@ -392,5 +386,9 @@ async fn a_second_signal_during_the_drain_force_exits_130() {
     c.sigterm();
     let st = c.wait_exit(Duration::from_secs(10));
     assert_eq!(st.code(), Some(130), "{st}\n{}", c.log());
+    assert!(
+        http_get(&c.blob, "/healthz").is_none(),
+        "the blob listener is closed once the process is gone"
+    );
     drop((adapter, stub, guard));
 }

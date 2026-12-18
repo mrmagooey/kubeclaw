@@ -327,7 +327,7 @@ fn start_blob(
         let app = crate::blob_router(wiring.blob_state.clone()).merge(crate::net::readyz_router(wiring.readiness.clone()));
         publish(bound, |b| b.blob = Some(early.addr()));
         tracing::info!(bind = %early.addr(), "attachment blob upload server listening");
-        return early.handoff(app);
+        return early.handoff(app, shutdown.clone());
     }
     let (state, readiness) = (wiring.blob_state.clone(), wiring.readiness.clone());
     let (bind, shutdown, bound) = (wiring.config.blob_bind, shutdown.clone(), bound.clone());
