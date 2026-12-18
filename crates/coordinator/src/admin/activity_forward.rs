@@ -32,8 +32,8 @@ use super::AdminState;
 use crate::activity::access::{level_for, Reader};
 use crate::activity::{EntryMeta, TurnSummary};
 use crate::forward::{
-    passthrough_headers, record_admin_forwarded, ForwardOutcome, OwnerKey, PeerRequest, Port,
-    FORWARD_HEADER,
+    addressed_elsewhere, passthrough_headers, record_admin_forwarded, ForwardOutcome, OwnerKey,
+    PeerRequest, Port, FORWARD_HEADER,
 };
 
 /// Sends the `GET` for `turn_id` to the coordinator that owns the turn and returns its answer, or `None` when the request is to be
@@ -97,6 +97,28 @@ pub(super) async fn forward_detail<P: Send + 'static>(
             Some(owner_unavailable().into_response())
         }
     }
+}
+
+/// 421 `not_owner` for a request to a forwarded activity route (a per-turn detail or the event stream) that names another instance
+/// in `x-kubeclaw-forward-to`. The access middleware calls this before it authenticates. `None` in single mode (no forwarder), for
+/// every other route and for a call that names this instance or none.
+pub(super) fn wrong_instance(
+    state: &AdminState,
+    headers: &HeaderMap,
+    template: &str,
+) -> Option<AdminError> {
+    let me = state.forwarder.as_ref()?.me();
+    let forwarded = matches!(
+        template,
+        "/v1/activity/turns/:turn_id" | "/v1/activity/events"
+    );
+    (forwarded && addressed_elsewhere(headers, me)).then(|| {
+        AdminError::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "not_owner",
+            "this coordinator is not the instance the call names",
+        )
+    })
 }
 
 /// 503 in the admin error envelope: the owner could not be reached; the caller may retry.

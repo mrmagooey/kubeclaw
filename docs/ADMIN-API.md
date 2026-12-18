@@ -312,6 +312,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `broker_refused` | 502 | - | the secret broker refused the write |
 | `agent_run_api_unavailable` | 503 | 5 s | the `kubeclaw-api` instance is missing |
 | `kubernetes_unavailable` | 503 | 5 s | the PVC listing failed |
+| `not_owner` | 421 | - | the request names another coordinator instance than this one (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events`); a forwarded call that reached the wrong address |
 | `owner_unavailable` | 503 | 2 s | the coordinator that runs the turn could not be reached (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events?turn=`) |
 | `not_healthy` | 503 | - | `GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod |
 | `secret_store_unavailable` | 503 | 5 s | the secret store cannot be reached |

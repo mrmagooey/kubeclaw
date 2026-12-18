@@ -55,6 +55,14 @@ async fn run(
     if state.forwarder().is_none() {
         return Err(Reason::NotFound);
     }
+    // A call that names another instance is refused before anything is taken or read (HA-D24).
+    if crate::forward::addressed_elsewhere(&headers, state.forwarder().expect("checked above").me())
+    {
+        super::metrics::record_not_owner("wrong_instance");
+        return Ok(crate::forward::not_owner(
+            super::error::ErrorShape::Anthropic,
+        ));
+    }
     let pre_auth = state.take_pre_auth()?;
     let token = headers
         .get(PEER_HEADER)

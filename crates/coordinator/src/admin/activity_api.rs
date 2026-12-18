@@ -482,7 +482,7 @@ pub(crate) fn api() -> Vec<super::openapi::RouteDoc> {
             .errors(GATES),
         doc("GET", "/v1/activity/turns/:turn_id", "One turn with its retained events.", "activity")
             .ok(200, detail)
-            .errors(&["activity_disabled", "session_required", "owner_unavailable"]),
+            .errors(&["activity_disabled", "session_required", "owner_unavailable", "not_owner"]),
     ]
 }
 
@@ -507,7 +507,7 @@ pub(crate) fn stream_api() -> Vec<super::openapi::RouteDoc> {
         .query("turn", string(), "Only this turn.")
         .header("Last-Event-ID", string(), "Resume after this event id.")
         .sse(obj(vec![("epoch", string()), ("items", array(r("ActivityTurn")))]), event_frames(r("ActivityEvent")))
-        .errors(&["activity_disabled", "session_required", "too_many_streams", "owner_unavailable"])]
+        .errors(&["activity_disabled", "session_required", "too_many_streams", "owner_unavailable", "not_owner"])]
 }
 
 #[cfg(test)]

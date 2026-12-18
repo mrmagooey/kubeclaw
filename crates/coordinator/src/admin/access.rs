@@ -250,6 +250,10 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
         }
         return resp;
     }
+    // A forwarded activity call that names another instance is refused before anything else (HA-D24, active mode only).
+    if let Some(e) = super::activity_forward::wrong_instance(&st.state, req.headers(), template) {
+        return e.into_response();
+    }
     // A disabled activity hub answers 404 to everyone before authentication; the activity handlers re-check it (defence in depth).
     if let Some(e) = super::activity_api::pre_auth_gate(&st.state, template) {
         return e.into_response();

@@ -32,6 +32,8 @@ use crate::gateway::error::ErrorShape;
 
 /// The guard header: its value is the forwarding replica's instance id. A receiver that sees it never forwards again.
 pub const FORWARD_HEADER: &str = "x-kubeclaw-forwarded";
+/// Names the instance a forwarded call is meant for (HA-D24, active mode only): a receiver that is another instance answers 421.
+pub const FORWARD_TO_HEADER: &str = "x-kubeclaw-forward-to";
 /// How long an owner answer is reused. Keyed by turn id alone.
 pub const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 /// The most owner answers held at once.
@@ -277,6 +279,11 @@ impl Forwarder {
             HeaderName::from_static(FORWARD_HEADER),
             HeaderValue::from_str(&self.me.to_string()).expect("a uuid is a header value"),
         );
+        // A caller's own value is replaced: the call names the instance it is really sent to.
+        headers.insert(
+            HeaderName::from_static(FORWARD_TO_HEADER),
+            HeaderValue::from_str(&peer.instance.to_string()).expect("a uuid is a header value"),
+        );
         let resp = self
             .client
             .request(req.method, url)
@@ -509,6 +516,21 @@ pub fn passthrough_headers(incoming: &HeaderMap) -> HeaderMap {
         out.append(name.clone(), value.clone());
     }
     out
+}
+
+/// Whether a call names an instance other than `me` in [`FORWARD_TO_HEADER`]. Absent is not elsewhere (a client call carries no
+/// header); a value that is not a uuid, or a second value, counts as elsewhere. Active mode only: single mode never asks.
+pub fn addressed_elsewhere(headers: &HeaderMap, me: Uuid) -> bool {
+    let mut values = headers.get_all(FORWARD_TO_HEADER).iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    values.next().is_some()
+        || first
+            .to_str()
+            .ok()
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .is_none_or(|to| to != me)
 }
 
 /// A refusal of the forwarder in the route's error shape; `message` is `"{code}: {text}"`.
@@ -778,6 +800,20 @@ mod tests {
             "Bearer x",
             "the caller's own value is kept, never invented"
         );
+    }
+
+    #[test]
+    fn addressed_elsewhere_is_false_only_for_no_header_or_this_instance() {
+        let me = Uuid::new_v4();
+        assert!(!addressed_elsewhere(&HeaderMap::new(), me));
+        let named = |v: &str| headers(&[(FORWARD_TO_HEADER, v)]);
+        assert!(!addressed_elsewhere(&named(&me.to_string()), me));
+        assert!(addressed_elsewhere(&named(&Uuid::new_v4().to_string()), me));
+        assert!(addressed_elsewhere(&named("not-a-uuid"), me));
+        assert!(addressed_elsewhere(&named(""), me));
+        let mut two = named(&me.to_string());
+        two.append(FORWARD_TO_HEADER, me.to_string().parse().unwrap());
+        assert!(addressed_elsewhere(&two, me), "two values are ambiguous");
     }
 
     #[test]
