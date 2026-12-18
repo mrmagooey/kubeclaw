@@ -4,6 +4,7 @@
 //! * A release with a migration is a full stop: while this binary embeds a migration the database lacks and a live peer runs another
 //!   schema, wait (log every [`GATE_LOG_EVERY`], retry every [`GATE_RETRY`]).
 //! * Mode switches are a full stop too, enforced on the active side: an active replica waits while a live `single` replica exists.
+//! * ...and on the single side: a single replica that holds the singleton lock waits while a live `active` replica exists.
 //! * A database newer than the binary is refused (exit 70); sqlx's own unknown-migration error stays the second line.
 
 use std::time::{Duration, Instant};
@@ -26,6 +27,9 @@ pub const FULL_STOP_PHASE: &str = "waiting for a full stop: this release carries
 /// The readiness phase (and log text) of the mode gate.
 pub const MODE_SWITCH_PHASE: &str = "waiting for a full stop: a single-mode coordinator is running; scale to 0 before switching modes";
 
+/// The readiness phase (and log text) of a single-mode replica that finds active replicas alive.
+pub const ACTIVE_RUNNING_PHASE: &str = "waiting for a full stop: active-mode coordinators are running; scale to 0 before switching modes";
+
 /// Logged when a read fails while the gate already waits; the gate reads again at the next retry (HA R11 fix wave M3).
 pub const GATE_READ_RETRY: &str = "the release gate could not read the replicas; retrying";
 
@@ -35,12 +39,20 @@ pub enum Gate {
     Proceed,
     WaitFullStop,
     WaitModeSwitch,
+    /// A single-mode replica holds the singleton lock while active replicas are alive.
+    WaitActiveRunning,
 }
 
 /// The pure decision. `pending`: this binary embeds a migration the database lacks; `known`: the highest migration this binary embeds.
 pub fn decide(mode: CoordinatorMode, pending: bool, known: i64, peers: &[PeerSchema]) -> Gate {
     if mode == CoordinatorMode::Single {
-        return Gate::Proceed;
+        // The singleton lock shares its key with the active leader lock, so a leader gap lets a single replica win it beside live
+        // active replicas: wait for the full stop instead (HA-D27).
+        return if peers.iter().any(|p| p.mode == "active") {
+            Gate::WaitActiveRunning
+        } else {
+            Gate::Proceed
+        };
     }
     if peers.iter().any(|p| p.mode == "single") {
         return Gate::WaitModeSwitch;
@@ -93,6 +105,7 @@ pub async fn wait(
             }
             Gate::WaitFullStop => FULL_STOP_PHASE,
             Gate::WaitModeSwitch => MODE_SWITCH_PHASE,
+            Gate::WaitActiveRunning => ACTIVE_RUNNING_PHASE,
         };
         readiness.set_phase(phase);
         if last_log.is_none_or(|t| t.elapsed() >= GATE_LOG_EVERY) {
@@ -163,12 +176,12 @@ mod tests {
     }
 
     #[test]
-    fn single_mode_never_waits() {
-        let peers = [peer(1, "active"), peer(1, "single")];
-        assert_eq!(
-            decide(CoordinatorMode::Single, true, 9, &peers),
-            Gate::Proceed
-        );
+    fn single_mode_ignores_migrations_and_single_peers_but_waits_for_active_ones() {
+        let peers = [peer(1, "single")];
+        assert_eq!(decide(CoordinatorMode::Single, true, 9, &peers), Gate::Proceed);
+        assert_eq!(decide(CoordinatorMode::Single, true, 9, &[]), Gate::Proceed);
+        let peers = [peer(1, "single"), peer(1, "active")];
+        assert_eq!(decide(CoordinatorMode::Single, false, 9, &peers), Gate::WaitActiveRunning);
     }
 
     #[test]

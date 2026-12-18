@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::binary::{http_get, Coordinator};
 use kubeclaw_coordinator::server::release_gate::{
-    FULL_STOP_PHASE, GATE_READ_RETRY, MODE_SWITCH_PHASE,
+    ACTIVE_RUNNING_PHASE, FULL_STOP_PHASE, GATE_READ_RETRY, MODE_SWITCH_PHASE,
 };
 use kubeclaw_store::coordinator_instance::{self as ci, NewInstance};
 use sqlx::PgPool;
@@ -277,6 +277,47 @@ async fn a_single_replica_started_after_an_active_leader_blocks_on_the_singleton
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_single_replica_waits_while_an_active_replica_is_alive() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let peer = Peer::start(&pool, 119, "active").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    waiting_with(&mut c, ACTIVE_RUNNING_PHASE).await;
+    assert_eq!(live_rows(&pool).await, 1, "the waiting binary has no row");
+    assert!(!c.grpc_accepts(), "gRPC listened while waiting");
+    peer.stop(&pool).await;
+    c.wait_ready(START);
+    assert_eq!(live_rows(&pool).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_replica_with_no_active_row_alive_starts_unchanged() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    // A stopped active row and a live single row do not hold a single replica back.
+    let stopped = Peer::start(&pool, 119, "active").await;
+    stopped.stop(&pool).await;
+    let _single = Peer::start(&pool, 119, "single").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    c.wait_ready(START);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_while_a_single_replica_waits_for_active_replicas_exits_0() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let _peer = Peer::start(&pool, 119, "active").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    waiting_with(&mut c, ACTIVE_RUNNING_PHASE).await;
+    c.sigterm();
+    let st = c.wait_exit(Duration::from_secs(30));
+    assert_eq!(st.code(), Some(0), "{st}\n{}", c.log());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_database_newer_than_the_binary_exits_70_naming_both_versions() {
     let _s = SERIAL.lock().await;
     let (url, g) = kubeclaw_test_support::fresh_db_url().await;
@@ -292,7 +333,6 @@ async fn a_database_newer_than_the_binary_exits_70_naming_both_versions() {
         &[][..],
         &[
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
             ("KUBECLAW_POD_IP", "127.0.0.1"),
         ][..],
     ] {
