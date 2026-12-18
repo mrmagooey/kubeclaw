@@ -151,20 +151,22 @@ fn coordinator_and_broker_are_ready_through_their_health_probes() -> Result<()> 
             !probe.contains("tcpSocket"),
             "{dep} must not use a tcpSocket probe: {probe}"
         );
-        let ready = kubectl(&[
+        // Every replica the Deployment asks for (one, or three on the HA profile) is Ready through that probe.
+        let counts = kubectl(&[
             "-n",
             NAMESPACE,
             "get",
             "deployment",
             dep,
             "-o",
-            "jsonpath={.status.readyReplicas}",
+            "jsonpath={.spec.replicas}|{.status.readyReplicas}",
         ])?;
-        assert_eq!(
-            ready.trim(),
-            "1",
-            "{dep} must be Ready via its health probe"
+        let (want, ready) = counts.trim().split_once('|').unwrap_or((counts.trim(), ""));
+        assert!(
+            want.parse::<u32>().is_ok_and(|n| n >= 1),
+            "{dep} spec.replicas: {counts}"
         );
+        assert_eq!(ready, want, "{dep} must be Ready via its health probe (spec|ready: {counts})");
     }
     Ok(())
 }
