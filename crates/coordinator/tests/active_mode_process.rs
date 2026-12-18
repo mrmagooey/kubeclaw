@@ -375,37 +375,42 @@ async fn active_mode_with_listener_tls_exits_70_naming_the_variables() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let pool = PgPool::connect(&url).await.unwrap();
-    // A valid pair, so the refusal (and not a load error of the files) is what stops the process.
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (cert_path, key_path) = (dir.path().join("tls.crt"), dir.path().join("tls.key"));
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
     std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
-    let (cert_s, key_s) = (
-        cert_path.to_str().unwrap().to_string(),
-        key_path.to_str().unwrap().to_string(),
-    );
-    // Both variables set (a half-set pair is a configuration error of its own, refused earlier with exit 1 by the config loader).
-    let env = [
-        ("KUBECLAW_LISTENER_TLS_CERT_FILE", cert_s.as_str()),
-        ("KUBECLAW_LISTENER_TLS_KEY_FILE", key_s.as_str()),
+    let (cert_s, key_s) = (cert_path.to_str().unwrap(), key_path.to_str().unwrap());
+    let absent = dir.path().join("absent.pem");
+    let missing = absent.to_str().unwrap();
+    const CERT: &str = "KUBECLAW_LISTENER_TLS_CERT_FILE";
+    const KEY: &str = "KUBECLAW_LISTENER_TLS_KEY_FILE";
+    // A valid pair, each half alone, and an unreadable file: the refusal runs before the config loader reads or checks the files.
+    let cases: [(&str, Vec<(&str, &str)>); 4] = [
+        ("a valid pair", vec![(CERT, cert_s), (KEY, key_s)]),
+        ("the cert only", vec![(CERT, cert_s)]),
+        ("the key only", vec![(KEY, key_s)]),
+        ("an unreadable cert", vec![(CERT, missing), (KEY, key_s)]),
     ];
-    let mut c = Coordinator::launch_active_with(&url, &env);
-    let st = c.wait_exit(START);
-    let log = c.log();
-    assert_eq!(st.code(), Some(70), "{st}\n{log}");
-    for var in [
-        "KUBECLAW_LISTENER_TLS_CERT_FILE",
-        "KUBECLAW_LISTENER_TLS_KEY_FILE",
-    ] {
-        assert!(log.contains(var), "the error names {var}\n{log}");
+    for (case, env) in cases {
+        let mut c = Coordinator::launch_active_with(&url, &env);
+        let st = c.wait_exit(START);
+        let log = c.log();
+        assert_eq!(st.code(), Some(70), "{case}: {st}\n{log}");
+        for var in [CERT, KEY] {
+            assert!(log.contains(var), "{case}: the error names {var}\n{log}");
+        }
+        assert!(
+            !log.contains("TLS enabled"),
+            "{case}: refused before the files are loaded\n{log}"
+        );
+        // Refused before any database access: no replica row was ever registered.
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM coordinator_instance")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "{case}");
     }
-    // Refused before any database access: no replica row was ever registered.
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM coordinator_instance")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

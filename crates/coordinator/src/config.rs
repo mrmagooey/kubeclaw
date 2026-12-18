@@ -1199,7 +1199,8 @@ pub fn parse_recovery_tick(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode)
     parse_bounded_seconds(RECOVERY_TICK_VAR, raw, default_ms, 100, 60000).map(std::time::Duration::from_millis)
 }
 
-/// The replica-identity settings (mode, gate, leader poll), read together so `CoordinatorConfig::from_lookup` stays short.
+/// The replica-identity settings (mode, gate, leader poll), read together so `CoordinatorConfig::from_lookup` stays short. Active mode's
+/// listener-TLS refusal runs here, right after the mode is known.
 pub struct ReplicaSettings;
 
 impl ReplicaSettings {
@@ -1208,6 +1209,8 @@ impl ReplicaSettings {
     ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>, std::time::Duration)> {
         let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
         let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
+        // Before `ListenerTlsFiles::from_lookup` checks the pair and the files are loaded: active mode refuses either variable (exit 70).
+        crate::replica::refuse_listener_tls(mode, |k| lookup(k).and_then(|v| v.into_string().ok()))?;
         let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
         let tick_override = lookup(RECOVERY_TICK_VAR).filter(|_| allow_active);
         let recovery_tick = parse_recovery_tick(tick_override.as_deref(), mode)?;
