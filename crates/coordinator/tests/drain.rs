@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::Request;
 use kubeclaw_coordinator::readiness::Readiness;
-use kubeclaw_coordinator::server::drain::{run_with, DrainReport, Targets};
+use kubeclaw_coordinator::server::drain::{run_with, DrainReport, Targets, POST_WINDOW_CAP};
 use slot_world::{until, Node, World, ALICE_NATIVE, BOB_NATIVE};
 use tower::ServiceExt;
 
@@ -242,4 +242,141 @@ async fn closing_sessions_leaves_the_pool_untouched() {
         .await;
     assert_eq!(closed, 1);
     assert_eq!(gauge(&w.pool), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_admission_does_not_hold_the_drain_past_its_cap() {
+    // HA R11 fix wave I3: an admission that never finishes (parked before its commit) bounds the wait for admissions.
+    let w = World::new().await;
+    let n = w.node(true).await;
+    let (reached, release) = n.control.pause_admission_before_commit();
+    n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
+        .await;
+    reached.notified().await;
+    let readiness = Readiness::new(Duration::from_secs(3));
+    let t = targets(&w, &n, &readiness);
+    let window = Duration::from_secs(1);
+    let report = tokio::time::timeout(Duration::from_secs(60), run_with(&t, window))
+        .await
+        .expect("the drain returns while an admission is held");
+    assert!(
+        report.waited <= window + POST_WINDOW_CAP + Duration::from_secs(1),
+        "{report:?}"
+    );
+    release.notify_one();
+    w.llm.release(8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_queued_row_does_not_hold_the_drain_past_its_cap() {
+    // HA R11 fix wave I3: every `admitted_by` clear blocks on a row lock another session holds; each is bounded and the whole drain
+    // returns within its window plus the post-window cap.
+    let w = World::new().await;
+    let n = w.node(true).await;
+    n.say(ALICE_NATIVE, ROOM, "k1", "first").await;
+    w.llm.wait_started(1).await;
+    n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
+        .await;
+    until("the second message is queued behind the first", || async {
+        queued_admitters(&w).await == vec![Some(n.id)]
+    })
+    .await;
+    let mut locker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM turn WHERE conversation_ref = $1 AND state = 'queued' FOR UPDATE")
+        .bind(ROOM)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let readiness = Readiness::new(Duration::from_secs(3));
+    let t = targets(&w, &n, &readiness);
+    let window = Duration::from_secs(1);
+    let report = tokio::time::timeout(Duration::from_secs(60), run_with(&t, window))
+        .await
+        .expect("the drain returns while its clears are blocked");
+    assert!(
+        report.waited <= window + POST_WINDOW_CAP + Duration::from_secs(1),
+        "{report:?}"
+    );
+    assert_eq!(report.running_left, 1, "{report:?}");
+    locker.rollback().await.unwrap();
+    w.llm.release(8);
+}
+
+/// A registered active replica row on `w`'s database (its loops are not started: nothing else writes its row).
+async fn active_replica(w: &World) -> kubeclaw_coordinator::replica::Replica {
+    use kubeclaw_coordinator::config::{CoordinatorConfig, CoordinatorMode};
+    let url = w.url.clone();
+    let config = CoordinatorConfig::from_lookup(&move |k| match k {
+        "KUBECLAW_DATABASE_URL" => Some(url.clone().into()),
+        "KUBECLAW_NAMESPACE" => Some("kubeclaw".into()),
+        "KUBECLAW_KEYRING_PATH" => Some("/nonexistent/keyring".into()),
+        "KUBECLAW_RESTRICTED_DNS_IP" => Some("10.0.0.1".into()),
+        "KUBECLAW_WORKSPACE_INIT_IMAGE" => Some("img".into()),
+        "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => Some("http://127.0.0.1:1/anthropic".into()),
+        "KUBECLAW_CATALOG_PATH" => Some("/nonexistent/catalog".into()),
+        _ => None,
+    })
+    .unwrap();
+    let id = uuid::Uuid::new_v4();
+    let session = kubeclaw_coordinator::replica::open_instance_session(&w.url, id)
+        .await
+        .unwrap()
+        .open_leader(&w.url)
+        .await
+        .unwrap();
+    let held = session.take().await.unwrap();
+    kubeclaw_coordinator::replica::Replica::register(
+        &w.pool,
+        held,
+        &config,
+        CoordinatorMode::Active,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_draining_row_write_is_tried_once_more_after_the_admissions_settle() {
+    // HA R11 fix wave M2: the first `begin_drain` times out on a held row lock; the retry after `admissions_settled` lands.
+    let w = World::new().await;
+    let n = w.node(true).await;
+    let replica = active_replica(&w).await;
+    let (reached, release) = n.control.pause_admission_before_commit();
+    n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
+        .await;
+    reached.notified().await;
+    let mut locker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM coordinator_instance WHERE id = $1 FOR UPDATE")
+        .bind(replica.id())
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let readiness = Readiness::new(Duration::from_secs(3));
+    let t = Targets {
+        replica: Some(&replica),
+        ..targets(&w, &n, &readiness)
+    };
+    let draining = run_with(&t, Duration::from_secs(1));
+    tokio::pin!(draining);
+    let steps = async {
+        // The drain parks at `admissions_settled` only after its first row write has given up.
+        n.control.admissions_settle_parked().await;
+        locker.rollback().await.unwrap();
+        release.notify_one();
+    };
+    tokio::select! {
+        report = &mut draining => panic!("the drain returned before the admission settled: {report:?}"),
+        () = steps => {}
+    }
+    tokio::time::timeout(Duration::from_secs(60), draining)
+        .await
+        .expect("the drain returns");
+    let draining_since: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT draining_since FROM coordinator_instance WHERE id = $1")
+            .bind(replica.id())
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(draining_since.is_some(), "the retried row write landed");
+    w.llm.release(8);
 }

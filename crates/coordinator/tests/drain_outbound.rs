@@ -161,3 +161,68 @@ async fn a_draining_replica_claims_no_row_whose_target_session_is_not_open_here(
     assert_eq!(sb.received(), vec!["end:t1"]);
     let _ = HASH;
 }
+
+#[tokio::test]
+async fn the_claim_fence_skips_a_row_whose_session_row_is_gone_while_the_local_mapping_stays() {
+    // HA R11 fix wave I6: with the local mapping still in place, only the `EXISTS` on `channel_session` in `claim_on_session` stops
+    // the draining replica from claiming the row (a plain `claim` would send it into the closing stream).
+    let w = world(2, LONG).await;
+    let a = &w.replicas[0];
+    let mut sa = a.attach("c1", features(false)).await;
+    a.active
+        .enqueue("c1", "t1", REF, FrameKind::End, end_frame("t1"), false)
+        .await
+        .unwrap();
+    let (reached, release) = a.active.pause_drain_after_read();
+    let a2 = a.active.clone();
+    let task = tokio::spawn(async move { a2.drain("c1").await });
+    reached.notified().await;
+    a.active.set_draining();
+    let row = a
+        .presence
+        .uuid_of(sa.local)
+        .expect("the session has a presence row");
+    kubeclaw_store::channel_session::unregister(&w.pool, row)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.presence.uuid_of(sa.local),
+        Some(row),
+        "the local mapping stays"
+    );
+    release.notify_one();
+    let report = task.await.unwrap();
+    assert_eq!(
+        report.sent, 0,
+        "a row whose session row is gone is not sent"
+    );
+    assert!(sa.received().is_empty());
+    assert_eq!(
+        rows(&w.pool, "c1").await,
+        vec![("end".into(), "pending".into(), false)],
+        "the row stays pending and unclaimed"
+    );
+}
+
+#[tokio::test]
+async fn a_locked_session_row_does_not_hold_the_session_close() {
+    // HA R11 fix wave I3: the presence-row delete of each closing session is bounded; the stream still closes.
+    let w = world(1, LONG).await;
+    let a = &w.replicas[0];
+    let sa = a.attach("c1", features(false)).await;
+    let mut locker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM channel_session WHERE channel_instance_id = 'c1' FOR UPDATE")
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.registry
+            .close_sessions_except(&HashSet::new(), "draining"),
+    )
+    .await
+    .expect("the close returns while the row delete is blocked");
+    assert_eq!(closed, 1);
+    assert!(sa.token.is_cancelled(), "the stream is closed");
+    locker.rollback().await.unwrap();
+}
