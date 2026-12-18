@@ -1447,22 +1447,24 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
     assert!(!sb.log().contains("kustomize"), "{}", sb.log());
-    // A single-replica apply clears the 2-replica test's leftover env (an idempotent unset) after the last apply.
-    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-";
+    // A single-replica apply clears the test hooks and the 2-replica test's leftover env (an idempotent unset) after the last apply.
+    let hooks = "KUBECLAW_UNSTABLE_TEST_HOOKS- KUBECLAW_UNSTABLE_BINARY_VERSION-";
+    let unset = format!(
+        "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator {hooks} KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-"
+    );
     let log = sb.log();
-    assert_eq!(log.matches(unset).count(), 1, "{log}");
-    assert!(log.rfind("apply -k").unwrap() < log.find(unset).unwrap(), "{log}");
-    // The 2-replica overlay sets that env itself and is left alone.
-    let sb2 = Sandbox::new();
-    let out = lib_bash(&sb2, "KUBECLAW_E2E_COORDINATOR_REPLICAS=2; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!sb2.log().contains("set env"), "{}", sb2.log());
-
-    // The 3-replica HA profile sets mode and drain itself too, and is left alone.
-    let sb3 = Sandbox::new();
-    let out = lib_bash(&sb3, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!sb3.log().contains("set env"), "{}", sb3.log());
+    assert_eq!(log.matches(&unset).count(), 1, "{log}");
+    assert_eq!(log.matches("set env").count(), 1, "{log}");
+    assert!(log.rfind("apply -k").unwrap() < log.find(&unset).unwrap(), "{log}");
+    // The 2- and 3-replica overlays set mode and drain themselves: only the test hooks are unset there.
+    for n in ["2", "3"] {
+        let sb2 = Sandbox::new();
+        let out = lib_bash(&sb2, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null"));
+        assert!(out.status.success(), "{}", stderr(&out));
+        let want = format!("kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator {hooks}\n");
+        assert_eq!(sb2.log().matches("set env").count(), 1, "{}", sb2.log());
+        assert!(sb2.log().contains(&want), "{n}: {}", sb2.log());
+    }
 
     // The rewrite on the real manifests leaves no fixture-subnet address behind and changes nothing else.
     let mut text = String::new();
@@ -1895,7 +1897,10 @@ fn the_restore_runs_only_for_one_replica_and_unsets_mode_and_drain() {
     let lib = std::fs::read_to_string(e2e_root().join("harness-lib.sh")).unwrap();
     assert!(lib.contains("if [ \"${HARNESS_COORDINATOR_REPLICAS}\" = 1 ]; then"), "restore must run for one replica only");
     assert!(!lib.contains("COORDINATOR_REPLICAS}\" != 2"), "the old `!= 2` restore condition is back");
-    assert!(lib.contains("KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-"), "restore must unset mode and drain");
+    assert!(lib.contains("unset_env+=(KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-)"), "restore must unset mode and drain");
+    assert!(lib.contains("local unset_env=(KUBECLAW_UNSTABLE_TEST_HOOKS- KUBECLAW_UNSTABLE_BINARY_VERSION-)"), "every profile unsets the hooks");
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    assert!(replicas.contains("for a raised liveness failureThreshold"), "ensure_ha_profile names the liveness restore");
     let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
     assert!(replicas.contains("&format!(\"{DRAIN_VAR}=0\")") && replicas.contains("&format!(\"{DRAIN_VAR}-\")"), "the switch helper sets drain 0 and removes it");
     assert!(!replicas.contains("UNSTABLE_ALLOW_ACTIVE"), "the gate variable is gone (Task 15)");

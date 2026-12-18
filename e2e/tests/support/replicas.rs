@@ -278,8 +278,10 @@ pub fn ensure_ha_profile() -> Result<Vec<String>> {
     if !leftovers.is_empty() {
         bail!(
             "the HA profile's coordinator template carries leftovers of an earlier test whose restore failed: {}; put it back with \
-             `kubectl -n {NAMESPACE} set env deployment/coordinator {HOOKS_VAR}- {VERSION_VAR}- {DRAIN_VAR}={HA_DRAIN}` and a \
-             re-apply of e2e/manifests-ha (cluster-refresh.sh with KUBECLAW_E2E_COORDINATOR_REPLICAS=3), then rerun",
+             a re-apply of e2e/manifests-ha (cluster-refresh.sh with KUBECLAW_E2E_COORDINATOR_REPLICAS=3: the apply restores \
+             {DRAIN_VAR}={HA_DRAIN} and unsets {HOOKS_VAR} and {VERSION_VAR}) and, for a raised liveness failureThreshold, \
+             `kubectl -n {NAMESPACE} patch deployment/coordinator --type=json -p \
+             '[{{\"op\":\"replace\",\"path\":\"{PROBE_PATH}/failureThreshold\",\"value\":3}}]'`, then rerun",
             leftovers.join("; ")
         );
     }

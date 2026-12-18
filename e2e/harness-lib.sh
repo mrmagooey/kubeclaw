@@ -692,11 +692,15 @@ harness_apply_overlay() {
   out+=$'\n'"$(harness_apply_kustomization "${dir}/secret-namespaces")"
   printf '%s\n' "${out}"
   HARNESS_APPLY_OUT="${out}"
-  # `kubectl apply -k` never removes env it did not own: a test killed before its restore guard ran leaves
-  # KUBECLAW_COORDINATOR_MODE and KUBECLAW_COORDINATOR_DRAIN_SECONDS (added by `kubectl set env`) on the Deployment. A trailing
-  # `-` unsets a variable; unsetting an absent one changes nothing (no rollout). Only the single-replica profile runs it: the
-  # 2- and 3-replica overlays set both themselves.
+  # `kubectl apply -k` never removes env it did not own: a test killed before its restore guard ran leaves the variables it added
+  # with `kubectl set env` on the Deployment. A trailing `-` unsets a variable; unsetting an absent one changes nothing (no rollout).
+  # Every profile unsets the test-hook variables (KUBECLAW_UNSTABLE_TEST_HOOKS, KUBECLAW_UNSTABLE_BINARY_VERSION: the HA rolling
+  # test); the single-replica profile also unsets KUBECLAW_COORDINATOR_MODE and KUBECLAW_COORDINATOR_DRAIN_SECONDS (the 2-replica
+  # switch helper), which the 2- and 3-replica overlays set themselves. A raised liveness failureThreshold is not env: the HA
+  # tests' ensure_ha_profile refuses it and names the command that restores it.
+  local unset_env=(KUBECLAW_UNSTABLE_TEST_HOOKS- KUBECLAW_UNSTABLE_BINARY_VERSION-)
   if [ "${HARNESS_COORDINATOR_REPLICAS}" = 1 ]; then
-    kubectl set env -n "${NAMESPACE}" deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS- >/dev/null
+    unset_env+=(KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-)
   fi
+  kubectl set env -n "${NAMESPACE}" deployment/coordinator "${unset_env[@]}" >/dev/null
 }
