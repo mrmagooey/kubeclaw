@@ -1877,9 +1877,18 @@ fn a_mode_switch_is_a_full_stop_before_the_apply() {
 #[test]
 fn replicas_3_applies_manifests_ha() {
     let sb = Sandbox::new();
-    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_check_shard_config; harness_overlay_dir");
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_HOST_FIXTURES=0; source \"$1/harness-lib.sh\"; harness_check_shard_config; harness_overlay_dir");
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "manifests-ha");
+    // The HA profile is fixture-less: three replicas with the host fixtures are refused, on any subnet.
+    for subnet in ["192.168.58.0/24", "192.168.60.0/24"] {
+        let out = lib_bash(
+            &sb,
+            &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_HOST_FIXTURES=1 KUBECLAW_E2E_SUBNET={subnet}; source \"$1/harness-lib.sh\"; harness_check_shard_config"),
+        );
+        assert!(!out.status.success(), "{subnet}");
+        assert!(stderr(&out).contains("KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile, which is fixture-less"), "{}", stderr(&out));
+    }
     for (n, dir) in [("1", "manifests"), ("2", "manifests-replicas")] {
         let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; harness_overlay_dir"));
         assert_eq!(stdout(&out).trim(), dir);

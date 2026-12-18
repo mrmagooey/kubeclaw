@@ -14,7 +14,8 @@
 #   replicas 2 and KUBECLAW_COORDINATOR_MODE=active) instead of e2e/manifests; only e2e/tests/replica_recovery.rs needs it, and
 #   it can also switch a running profile itself (support::replicas::ensure_active_replicas). 3 is the HA profile: it applies
 #   e2e/manifests-ha (three active replicas, RollingUpdate, drain 120, grace 165, PDB) and is for the ha_* suite on the fixture-less
-#   kubeclaw-e2e-2 only (HA-D28: it replaces shard 2 while it runs).
+#   kubeclaw-e2e-2 only (HA-D28: it replaces shard 2 while it runs); harness_check_shard_config refuses it with
+#   KUBECLAW_E2E_HOST_FIXTURES=1.
 #
 # Sharding (e2e/gate-shards.sh, e2e/shards-up.sh): several profiles can run side by side on one host docker daemon.
 #   KUBECLAW_E2E_SUBNET         the profile's docker subnet, a.b.c.0/24 (default 192.168.58.0/24). cluster-up.sh refuses one
@@ -116,6 +117,11 @@ harness_check_shard_config() {
     echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1, 2 or 3." >&2
     return 1 ;;
   esac
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ] && [ "${HARNESS_HOST_FIXTURES}" = 1 ]; then
+    echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile, which is fixture-less (HA-D28: it replaces shard 2):" >&2
+    echo "  set KUBECLAW_E2E_HOST_FIXTURES=0 (and KUBECLAW_E2E_PROFILE=kubeclaw-e2e-2 with its own KUBECLAW_E2E_SUBNET)." >&2
+    return 1
+  fi
   if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "${HARNESS_SUBNET}" != "${HARNESS_FIXTURE_SUBNET}" ]; then
     echo "REFUSING: the host fixtures live at fixed ${HARNESS_FIXTURE_SUBNET%.0/24}.10-.13 addresses that the tests dial literally, so a" >&2
     echo "  profile on ${HARNESS_SUBNET} must be fixture-less: set KUBECLAW_E2E_HOST_FIXTURES=0 (see e2e/shards-up.sh)." >&2
