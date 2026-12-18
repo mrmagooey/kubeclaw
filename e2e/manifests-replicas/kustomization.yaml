@@ -18,8 +18,3 @@ patches:
         value:
           name: KUBECLAW_COORDINATOR_MODE
           value: active
-      - op: add
-        path: /spec/template/spec/containers/0/env/-
-        value:
-          name: KUBECLAW_UNSTABLE_ALLOW_ACTIVE
-          value: "1"

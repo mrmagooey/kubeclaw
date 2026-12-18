@@ -11,7 +11,6 @@ use anyhow::{anyhow, bail, Result};
 use super::{kube_context, kubectl, psql_scalar, wait_until, PortForward, NAMESPACE};
 
 const MODE_VAR: &str = "KUBECLAW_COORDINATOR_MODE";
-const ALLOW_VAR: &str = "KUBECLAW_UNSTABLE_ALLOW_ACTIVE";
 const POD_IP_VAR: &str = "KUBECLAW_POD_IP";
 const INGRESS_POLICY: &str = "coordinator-gateway-ingress";
 const EGRESS_POLICY: &str = "coordinator-egress";
@@ -281,7 +280,6 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         "env",
         "deployment/coordinator",
         &format!("{MODE_VAR}=active"),
-        &format!("{ALLOW_VAR}=1"),
     ])?;
     // Active replicas reach each other at their pod IP: a profile installed without the coordinator-peers component gets its parts here.
     // Each part is recorded in the guard right after it is added, so a failure midway still removes exactly what was added.
@@ -306,7 +304,6 @@ impl Drop for ActiveReplicas {
                 "env",
                 "deployment/coordinator",
                 &format!("{MODE_VAR}-"),
-                &format!("{ALLOW_VAR}-"),
             ])
             .map(|_| ());
             // Both removals are attempted before either error is reported.

@@ -1,5 +1,5 @@
 //! Process-level replica tests (HA R1): the REAL `kubeclaw-coordinator` binary against a real Postgres, one fresh database per test.
-//! Single mode, and active mode behind the hidden gate (`KUBECLAW_COORDINATOR_MODE=active` plus `KUBECLAW_UNSTABLE_ALLOW_ACTIVE=1`).
+//! Single mode and active mode (`KUBECLAW_COORDINATOR_MODE=active`).
 //! Nothing sleeps on timing: every wait polls the metrics, the routes or the table. The file is self-serialised (`SERIAL`: each test spawns up to
 //! two processes), so default test threads are fine. The existing `startup_modes.rs` refusal tests are the pin for the other exit codes.
 
@@ -262,26 +262,24 @@ async fn a_crash_after_the_row_exists_leaves_a_row_peers_see_as_dead() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn active_without_the_gate_exits_non_zero_before_touching_the_database_and_names_both_variables(
-) {
+async fn active_mode_starts_with_mode_and_pod_ip_only() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::empty_db_url().await;
-    let mut c = Coordinator::launch(&url, &[("KUBECLAW_COORDINATOR_MODE", "active")]);
-    let st = c.wait_exit(Duration::from_secs(30));
-    assert!(!st.success(), "{st}");
-    let log = c.log();
-    assert!(
-        log.contains("KUBECLAW_COORDINATOR_MODE") && log.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
-        "{log}"
+    let mut c = Coordinator::launch(
+        &url,
+        &[
+            ("KUBECLAW_COORDINATOR_MODE", "active"),
+            ("KUBECLAW_POD_IP", "127.0.0.1"),
+            ("KUBECLAW_UNSTABLE_TEST_HOOKS", "0"),
+        ],
     );
-    assert!(!c.grpc_accepts());
+    c.wait_ready(Duration::from_secs(60));
     let pool = pool_of(&url).await;
-    let migrated: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations')::text")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(migrated.is_none(), "the database was touched");
+    let mode: String = sqlx::query_scalar("SELECT mode FROM coordinator_instance LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, "active");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -291,7 +289,6 @@ async fn active_without_a_pod_ip_exits_70_before_touching_the_database_and_names
     for ip in [None, Some("")] {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
         ];
         env.extend(ip.map(|v| ("KUBECLAW_POD_IP", v)));
         let mut c = Coordinator::launch(&url, &env);
@@ -318,8 +315,7 @@ async fn an_unknown_mode_value_is_refused() {
             &url,
             &[
                 ("KUBECLAW_COORDINATOR_MODE", bad),
-                ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
-            ],
+                ],
         );
         let st = c.wait_exit(Duration::from_secs(30));
         assert!(!st.success(), "{bad}: {st}");

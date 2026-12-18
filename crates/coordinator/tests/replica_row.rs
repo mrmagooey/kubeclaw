@@ -563,14 +563,14 @@ async fn a_dropped_replica_ends_its_loops_without_spinning() {
 }
 
 #[tokio::test]
-async fn registered_binary_version_follows_the_unstable_override_only_with_the_gate() {
+async fn registered_binary_version_follows_the_unstable_override_only_with_test_hooks() {
     let _s = SERIAL.lock().await;
     let (url, pool, _g) = db().await;
     for (gate, want) in [(Some("1"), "9.9.9"), (None, env!("CARGO_PKG_VERSION"))] {
         let (u, d) = (url.clone(), gate);
         let cfg = CoordinatorConfig::from_lookup(&move |k| match k {
             "KUBECLAW_UNSTABLE_BINARY_VERSION" => Some("9.9.9".into()),
-            "KUBECLAW_UNSTABLE_ALLOW_ACTIVE" => d.map(Into::into),
+            "KUBECLAW_UNSTABLE_TEST_HOOKS" => d.map(Into::into),
             "KUBECLAW_COORDINATOR_MODE" => d.map(|_| "active".into()),
             "KUBECLAW_DATABASE_URL" => Some(u.clone().into()),
             "KUBECLAW_NAMESPACE" => Some("kubeclaw".into()),

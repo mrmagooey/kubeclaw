@@ -1424,7 +1424,7 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
     assert!(!sb.log().contains("kustomize"), "{}", sb.log());
     // A single-replica apply clears the 2-replica test's leftover env (an idempotent unset) after the last apply.
-    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_UNSTABLE_ALLOW_ACTIVE-";
+    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE-";
     let log = sb.log();
     assert_eq!(log.matches(unset).count(), 1, "{log}");
     assert!(log.rfind("apply -k").unwrap() < log.find(unset).unwrap(), "{log}");

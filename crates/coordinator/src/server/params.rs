@@ -163,9 +163,8 @@ mod tests {
     }
 
     #[test]
-    fn active_mode_without_the_gate_stops_startup_before_the_configuration_is_otherwise_used() {
-        let e = err_of(&[("KUBECLAW_COORDINATOR_MODE", "active")]);
-        assert!(e.contains("KUBECLAW_COORDINATOR_MODE") && e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{e}");
+    fn active_mode_starts_params_without_any_other_variable() {
+        assert!(from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")]).is_ok());
     }
 
     #[test]
@@ -174,12 +173,11 @@ mod tests {
         assert_eq!(p.drain, std::time::Duration::ZERO, "single mode ignores a valid value");
         let p = from_env_with(&[
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
             ("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "30"),
         ])
         .unwrap();
         assert_eq!(p.drain, std::time::Duration::from_secs(30));
-        let p = from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active"), ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1")]).unwrap();
+        let p = from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")] ).unwrap();
         assert_eq!(p.drain, std::time::Duration::from_secs(120));
         assert!(err_of(&[("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "601")]).contains("KUBECLAW_COORDINATOR_DRAIN_SECONDS"));
     }

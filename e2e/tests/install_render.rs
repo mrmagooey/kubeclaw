@@ -4068,8 +4068,8 @@ fn the_replicas_overlay_renders_two_active_replicas_and_the_default_overlay_is_u
     assert!(dep.contains("replicas: 2"), "two replicas:\n{dep}");
     assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
     assert!(
-        dep.contains("name: KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
-        "{dep}"
+        !dep.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
+        "the gate is gone:\n{dep}"
     );
     assert!(
         dep.contains("type: Recreate"),
