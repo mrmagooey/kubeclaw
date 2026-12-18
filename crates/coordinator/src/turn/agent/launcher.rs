@@ -167,12 +167,7 @@ impl TurnAgentLauncher {
         // parent, opened after admission so a refused start publishes none. Dropped without `end` (any early exit) it closes as cancelled.
         let label = crate::activity::RunLabel { id: adm.run_id, profile: adm.profile.name.clone(), mode: "foreground".to_string() };
         let entry_id = Uuid::new_v4().to_string();
-        // HA R11 decision 11: recorded beside the task text (execution 0, as there) so another replica's activity routes find this one.
-        match agent_run::set_activity_turn_id(&deps.pool, adm.run_id, adm.owner, 0, &entry_id).await {
-            Ok(true) => {}
-            Ok(false) => tracing::debug!(run = %adm.run_id, "the run row no longer matches; its activity owner is not recorded"),
-            Err(error) => tracing::warn!(?error, run = %adm.run_id, "recording the activity entry id of a capability-started subagent run failed"),
-        }
+        crate::task::agent::record_activity_turn_id(&deps.pool, adm.run_id, adm.owner, 0, &entry_id).await;
         let act = crate::activity::open_run_entry(deps, &ctx, entry_id, &req.turn_id, label).await;
         // G5: the run is raced against the turn's end. `changed()` returns Err when the turn's entry (and its sender) is dropped; nothing is
         // ever sent, so an Ok is ignored. The loser's future is dropped: a dropped run leaves the row to the finish below.

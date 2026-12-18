@@ -337,6 +337,24 @@ async fn load_resume_approvals(deps: &TurnDeps, row: &RunRow) -> anyhow::Result<
     Ok((Some(ResumeParked { approval_id: id, tool_use_id, pre_approval, decision }), declined))
 }
 
+/// HA R11 decision 11: the activity entry id of a run is a fresh random turn id no `turn` row holds, so the run row records it for the
+/// activity routes of the other replicas to find this one. Written in both modes and for background and capability-started runs; a stale
+/// execution or a lost lease leaves it unwritten.
+pub(crate) async fn record_activity_turn_id(pool: &sqlx::PgPool, run: Uuid, owner: Uuid, execution: i32, entry_id: &str) {
+    match agent_run::set_activity_turn_id(pool, run, owner, i64::from(execution), entry_id).await {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!(run = %run, "the run no longer holds its execution; its activity owner is not recorded"),
+        Err(error) => tracing::warn!(?error, run = %run, "recording the activity entry id of a subagent run failed"),
+    }
+}
+
+/// The run's own activity entry (key: this execution's turn id) with its id recorded on the run row ([`record_activity_turn_id`]).
+async fn open_recorded_run_entry(deps: &TurnDeps, ctx: &TurnContext, row: &RunRow, owner: Uuid, label: crate::activity::RunLabel) -> crate::activity::RunEntry {
+    let entry = crate::activity::open_run_entry(deps, ctx, ctx.turn_id.0.clone(), &row.parent_turn_id, label).await;
+    record_activity_turn_id(&deps.pool, row.id, owner, row.execution, &ctx.turn_id.0).await;
+    entry
+}
+
 /// One run, from claim to its last write. Every exit drops the `LiveTurnGuard` (the run's delegations die with it).
 async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId, guard: &mut RunRowGuard, mut stop: RunHandle) {
     // T7: the shared counters start from the row (a resumed run's earlier executions), BEFORE anything can finish the row: every ending
@@ -362,14 +380,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     // The run's own activity entry (spec 4.2): a fresh key (this execution's turn id), the starting turn as its parent. A resumed execution
     // opens another one. Dropped without `end` it closes as cancelled; the failure paths below end it `failed`.
     let label = crate::activity::RunLabel { id: row.id, profile: row.profile.clone(), mode: "background".to_string() };
-    let act = crate::activity::open_run_entry(deps, &ctx, ctx.turn_id.0.clone(), &row.parent_turn_id, label).await;
-    // HA R11 decision 11: the entry id is a fresh random turn id no `turn` row holds, so the run row records it for the activity routes of
-    // the other replicas to find this one. Written in both modes; a stale execution or a lost lease leaves it unwritten.
-    match agent_run::set_activity_turn_id(&deps.pool, row.id, owner, i64::from(row.execution), &ctx.turn_id.0).await {
-        Ok(true) => {}
-        Ok(false) => tracing::debug!(run = %row.id, "the run no longer holds its execution; its activity owner is not recorded"),
-        Err(error) => tracing::warn!(?error, run = %row.id, "recording the activity entry id of a background subagent run failed"),
-    }
+    let act = open_recorded_run_entry(deps, &ctx, &row, owner, label).await;
     let live = match task::running_task(&deps.pool, task_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {
