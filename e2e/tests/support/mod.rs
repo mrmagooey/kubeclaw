@@ -69,6 +69,60 @@ pub fn kube_context() -> String {
         .unwrap_or_else(|| DEFAULT_KUBE_CONTEXT.to_string())
 }
 
+/// The e2e overlay (repo-relative) of the active profile, as `harness-lib.sh`'s `harness_overlay_dir` picks it from
+/// `KUBECLAW_E2E_COORDINATOR_REPLICAS`: `e2e/manifests-replicas` for 2, `e2e/manifests-ha` for 3 (the HA profile), else `e2e/manifests`.
+/// Every test that re-applies the overlay (or layers a component over it) must use this one: applying `e2e/manifests` over the HA
+/// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
+pub fn profile_overlay_dir() -> &'static str {
+    overlay_dir_for(std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref())
+}
+
+/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety).
+pub fn overlay_dir_for(replicas: Option<&str>) -> &'static str {
+    match replicas {
+        Some("2") => "e2e/manifests-replicas",
+        Some("3") => "e2e/manifests-ha",
+        _ => "e2e/manifests",
+    }
+}
+
+/// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
+pub fn overlay_mode_of(dir: &str) -> &'static str {
+    if dir == "e2e/manifests" {
+        "single"
+    } else {
+        "active"
+    }
+}
+
+/// Refuses (HARNESS_BROKEN) when the live coordinator's mode is not the one [`profile_overlay_dir`] runs: a re-apply of the overlay
+/// would then be a mode switch, which needs a full stop (`harness_full_stop_on_mode_switch`), and usually means the test runs with
+/// the wrong `KUBECLAW_E2E_COORDINATOR_REPLICAS` for this cluster.
+pub fn ensure_overlay_matches_live_mode() -> Result<&'static str> {
+    let dir = profile_overlay_dir();
+    let live = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_COORDINATOR_MODE\")].value}",
+    ])?;
+    let live = match live.trim() {
+        "" => "single",
+        m => m,
+    };
+    if live != overlay_mode_of(dir) {
+        bail!(
+            "HARNESS_BROKEN: the live coordinator runs mode `{live}` but the profile overlay {dir} (KUBECLAW_E2E_COORDINATOR_REPLICAS={:?}) \
+             runs `{}`; re-applying it would switch modes mid-test. Run with the profile's KUBECLAW_E2E_COORDINATOR_REPLICAS.",
+            std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok(),
+            overlay_mode_of(dir)
+        );
+    }
+    Ok(dir)
+}
+
 /// The directory holding the port-forward PID file: `KUBECLAW_E2E_RUN_DIR`, else
 /// `${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/kubeclaw-e2e-<uid>-<profile>` -- the identical derivation as `harness-lib.sh`
 /// (an empty variable counts as unset). Pure so a test can compare it with the shell for any inputs.

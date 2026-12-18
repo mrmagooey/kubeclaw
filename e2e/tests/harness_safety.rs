@@ -1959,3 +1959,57 @@ fn the_strategy_probe_namespaces_are_scratch_and_only_a_deployment_is_applied() 
     assert!(!src.contains("Nothing here changes the cluster"));
     assert!(src.contains("CREATE a scratch namespace"));
 }
+
+/// R11b triage: egress_cni re-applied `e2e/manifests` mid-gate and turned the HA profile (three active replicas, RollingUpdate)
+/// back into one single-mode replica with Recreate, so every later `ha_*` file failed at `ensure_ha_profile`. Every test that
+/// applies an e2e overlay to the live cluster must take it from `support::profile_overlay_dir` (the same choice as
+/// harness-lib.sh's `harness_overlay_dir`), never from a literal `e2e/manifests` path.
+#[test]
+fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
+    // The Rust mapping is harness-lib's.
+    for (n, want) in [(None, "manifests"), (Some("1"), "manifests"), (Some("2"), "manifests-replicas"), (Some("3"), "manifests-ha")] {
+        let sb = Sandbox::new();
+        let set = n.map(|n| format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; ")).unwrap_or_default();
+        let out = lib_bash(&sb, &format!("{set}harness_overlay_dir"));
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).trim(), want, "{n:?}");
+        assert_eq!(support::overlay_dir_for(n), format!("e2e/{want}"), "{n:?}");
+        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n)), if want == "manifests" { "single" } else { "active" });
+    }
+    // Files that render a literal overlay but never apply it to the live e2e namespace: offline renders, a server-side dry-run, a
+    // scratch namespace (ha_strategy_switch applies ONLY the coordinator Deployment into `kc-ha-strategy-probe-*`).
+    const RENDER_ONLY: [&str; 6] =
+        ["deploy_ops_render", "ha_strategy_switch", "install_e2e", "install_render", "secret_manifests_internal", "secret_manifests_k8s"];
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(e2e_root().join("tests")).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") || RENDER_ONLY.contains(&stem.as_str()) || stem == "harness_safety" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for literal in [
+            "\"e2e/manifests\"",
+            "\"e2e/manifests-ha\"",
+            "\"e2e/manifests-replicas\"",
+            "../../manifests\\n",
+            "../../manifests-ha\\n",
+            "apply -k e2e/manifests\"",
+        ] {
+            // A literal path in an apply/render call (not in a comment or a precondition message, which name the command for a human).
+            for line in text.lines().filter(|l| l.contains(literal)) {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("///") {
+                    continue;
+                }
+                if code.contains("render(") || code.contains("kustomize(") || code.contains("resources:") || code.contains("apply") && !code.contains('`') {
+                    offenders.push(format!("{stem}: {code}"));
+                }
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "apply or layer the profile overlay via support::profile_overlay_dir: {offenders:#?}");
+    let cni = std::fs::read_to_string(e2e_root().join("tests/egress_cni.rs")).unwrap();
+    assert!(cni.contains("ensure_overlay_matches_live_mode()"), "egress_cni must layer over the live profile's overlay");
+    assert!(cni.contains("render(self.overlay)"), "egress_cni must restore the overlay it layered over");
+}
