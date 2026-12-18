@@ -26,6 +26,9 @@ pub const FULL_STOP_PHASE: &str = "waiting for a full stop: this release carries
 /// The readiness phase (and log text) of the mode gate.
 pub const MODE_SWITCH_PHASE: &str = "waiting for a full stop: a single-mode coordinator is running; scale to 0 before switching modes";
 
+/// Logged when a read fails while the gate already waits; the gate reads again at the next retry (HA R11 fix wave M3).
+pub const GATE_READ_RETRY: &str = "the release gate could not read the replicas; retrying";
+
 /// What the gate decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -70,12 +73,19 @@ pub async fn wait(
     let known = kubeclaw_store::known_schema_version();
     let mut last_log: Option<Instant> = None;
     loop {
-        let pending = kubeclaw_store::pending_migrations(pool)
-            .await
-            .context("reading the pending migrations")?;
-        let peers = kubeclaw_store::coordinator_instance::live_schema_peers(pool)
-            .await
-            .context("reading the live replicas")?;
+        // The first read's error stops startup as before; once the gate waits, a failed read keeps the readiness text and is retried.
+        let (pending, peers) = match read(pool).await {
+            Ok(r) => r,
+            Err(e) if last_log.is_some() => {
+                tracing::warn!(error = %format!("{e:#}"), "{GATE_READ_RETRY}");
+                tokio::select! {
+                    _ = shutdown.clone().wait() => return Ok(false),
+                    _ = tokio::time::sleep(GATE_RETRY) => {}
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let phase = match decide(config.mode, pending, known, &peers) {
             Gate::Proceed => {
                 readiness.set_phase("migrating");
@@ -94,6 +104,17 @@ pub async fn wait(
             _ = tokio::time::sleep(GATE_RETRY) => {}
         }
     }
+}
+
+/// What the gate reads: whether this binary has migrations to apply, and the live replicas.
+async fn read(pool: &PgPool) -> anyhow::Result<(bool, Vec<PeerSchema>)> {
+    let pending = kubeclaw_store::pending_migrations(pool)
+        .await
+        .context("reading the pending migrations")?;
+    let peers = kubeclaw_store::coordinator_instance::live_schema_peers(pool)
+        .await
+        .context("reading the live replicas")?;
+    Ok((pending, peers))
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::binary::{http_get, Coordinator};
-use kubeclaw_coordinator::server::release_gate::{FULL_STOP_PHASE, MODE_SWITCH_PHASE};
+use kubeclaw_coordinator::server::release_gate::{
+    FULL_STOP_PHASE, GATE_READ_RETRY, MODE_SWITCH_PHASE,
+};
 use kubeclaw_store::coordinator_instance::{self as ci, NewInstance};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -134,6 +136,37 @@ async fn a_release_with_a_migration_waits_not_ready_while_an_older_peer_is_alive
     c.wait_ready(START);
     assert!(applied(&pool, 119).await);
     assert_eq!(live_rows(&pool).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_error_while_waiting_is_retried_and_the_wait_goes_on() {
+    // HA R11 fix wave M3: a waiting replica that cannot read the replicas once logs it and reads again at the next retry.
+    let _s = SERIAL.lock().await;
+    let (url, pool, _g) = db_through(118).await;
+    let peer = Peer::start(&pool, 118, "active").await;
+    let mut c = Coordinator::launch_active(&url);
+    waiting_with(&mut c, FULL_STOP_PHASE).await;
+    // The gate's peer read names `mode`: without the column it fails, as a transient database error would.
+    sqlx::query("ALTER TABLE coordinator_instance RENAME COLUMN mode TO mode_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    until(START, "the gate logs the failed read", || {
+        if let Some(st) = c.exited() {
+            panic!("exited on a read error while waiting: {st}\n{}", c.log());
+        }
+        std::future::ready(c.log().contains(GATE_READ_RETRY).then_some(()))
+    })
+    .await;
+    sqlx::query("ALTER TABLE coordinator_instance RENAME COLUMN mode_away TO mode")
+        .execute(&pool)
+        .await
+        .unwrap();
+    waiting_with(&mut c, FULL_STOP_PHASE).await;
+    assert!(!applied(&pool, 119).await, "119 applied while waiting");
+    peer.stop(&pool).await;
+    c.wait_ready(START);
+    assert!(applied(&pool, 119).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
