@@ -108,6 +108,9 @@ shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it i
 | `network.restrictedDnsIP`, `network.brokerDnsIP` | `10.96.0.53`, `10.96.0.54` | fixed IPs inside `serviceCIDR`; distinct per release in one cluster; `docs/INSTALL.md` step 3 explains when to change them |
 | `coordinator.model` | empty | `KUBECLAW_MODEL`; unset when empty |
 | `coordinator.extraEnv` | `[]` | extra coordinator variables, a list of `{name, value}` (strings); the way a chart install sets the optional-feature variables of `docs/INSTALL.md` |
+| `coordinator.ha.enabled` | `false` | active/active coordinators: `replicas` pods, RollingUpdate (`maxSurge: 1`, `maxUnavailable: 0`), `KUBECLAW_COORDINATOR_MODE=active`, `KUBECLAW_POD_IP`, topology spread across nodes (`ScheduleAnyway`), a PodDisruptionBudget (`maxUnavailable: 1`) and peer NetworkPolicy rules (`app: coordinator`, TCP 9002 and 9003). Needs a CNI that enforces NetworkPolicy. Off renders the single-replica Recreate Deployment unchanged |
+| `coordinator.ha.replicas` | `3` | coordinator replicas when `ha.enabled`; below 2 fails the render |
+| `coordinator.ha.drainSeconds` | `120` | `KUBECLAW_COORDINATOR_DRAIN_SECONDS` (0 to 600; outside it fails the render); `terminationGracePeriodSeconds` is this plus 45 |
 | `broker.catalogJson` | empty | the whole `catalog.json`; empty keeps the fixture catalog |
 | `broker.publicHttpsEgress` | `false` (the minimal example sets `true`) | renders the additive NetworkPolicy `broker-egress-extra`: TCP 443 to any address except link-local, CGNAT, RFC 1918 and the `network.*` CIDRs |
 | `broker.extraEgress` | `[]` | NetworkPolicy egress rules (`to`, `ports`) added to `broker-egress-extra`; never edit `broker-egress` itself, `helm upgrade` reverts that |

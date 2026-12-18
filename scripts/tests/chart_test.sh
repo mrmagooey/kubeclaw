@@ -64,6 +64,11 @@ cat >"$T/rows.want" <<'ROWS'
 9 broker-dns
 10a pvc-size
 10b pvc-storageclass
+16 ha-replicas-strategy
+17 ha-env
+18 ha-pod-spec
+19 ha-peer-ingress
+20 ha-peer-egress
 ROWS
 find scripts/chart -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 diff -u "$T/rows.want" "$T/rows" >/dev/null; check "the substitution table is in the pinned execution order" $?
@@ -79,7 +84,7 @@ cp -r charts/kubeclaw "$T/mut2"; echo 'kind: X' >"$T/mut2/templates/extra.yaml"
 cp -r charts/kubeclaw "$T/mut3"; echo '# hand' >>"$T/mut3/templates/bootstrap-job.yaml"
 "${GEN[@]}" --check --chart-dir "$T/mut3" >/dev/null 2>&1; check "bootstrap-job.yaml is hand-written and ignored by --check" $?
 "${GEN[@]}" --out "$T/regen" >/dev/null 2>&1
-diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
+diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x coordinator-pdb.yaml -x _helpers.tpl -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
 
 # ---- the committed templates ----
 grep -rn '10\.96\.\|10\.244\.\|REGISTRY/\|CHANGEME' charts/kubeclaw/templates >/dev/null; [ "$?" = 1 ]; check "no Service-CIDR, Pod-CIDR, REGISTRY or CHANGEME literal in the templates" $?
@@ -89,15 +94,17 @@ allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
     r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
-    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart\" \.name\)"
+    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart(?:: use coordinator\.ha)?\" \.name\)"
     r"|\. \| quote"
+    r"|if \.Values\.coordinator\.ha\.enabled|include \"kubeclaw\.coordinator\.(?:drain|replicas)\" \.(?: \| quote)?"
+    r"|add \(include \"kubeclaw\.coordinator\.drain\" \. \| int\) 45"
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
     r") -?\}\}$"
 )
 bad = []
 for f in sorted(glob.glob("charts/kubeclaw/templates/*.yaml")):
-    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml")):
+    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml", "coordinator-pdb.yaml")):
         continue
     for m in re.finditer(r"\{\{.*?\}\}", open(f).read()):
         if not allowed.match(m.group(0)):
@@ -106,7 +113,7 @@ print("\n".join(bad))
 PY
 ! grep -q . "$T/actions"; check "the generated templates hold only the table's actions" $?
 grep -q . "$T/actions" && sed 's/^/       /' "$T/actions"
-n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra') | wc -l)"
+n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra\|coordinator-pdb') | wc -l)"
 [ "$n" = 40 ]; check "40 generated objects (the render's 41 minus the Namespace): $n" $?
 grep -q '^kind: Namespace' charts/kubeclaw/templates/*.yaml; [ "$?" = 1 ]; check "no Namespace object in the chart" $?
 head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; check "generated files carry the DO NOT EDIT header" $?
@@ -177,6 +184,15 @@ else
   fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
   fails extraenv-model 'KUBECLAW_MODEL is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_MODEL --set coordinator.extraEnv[0].value=x
   fails extraenv-generated 'KUBECLAW_GRPC_BIND is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_GRPC_BIND --set coordinator.extraEnv[0].value=x
+  render ha --set coordinator.ha.enabled=true; check "helm template (coordinator.ha.enabled)" $?
+  render ha30 --set coordinator.ha.enabled=true --set coordinator.ha.drainSeconds=30; check "helm template (ha, drainSeconds 30)" $?
+  render haoff --set coordinator.ha.enabled=false --set coordinator.ha.replicas=1 --set coordinator.ha.drainSeconds=999; check "helm template (ha off, ha values ignored)" $?
+  fails ha-drain-high 'coordinator.ha.drainSeconds: 601 is outside' --set coordinator.ha.enabled=true --set coordinator.ha.drainSeconds=601
+  fails ha-drain-negative 'coordinator.ha.drainSeconds: -1 is outside' --set coordinator.ha.enabled=true --set coordinator.ha.drainSeconds=-1
+  fails ha-replicas-one 'coordinator.ha.replicas: 1 is below 2' --set coordinator.ha.enabled=true --set coordinator.ha.replicas=1
+  fails extraenv-ha-mode 'KUBECLAW_COORDINATOR_MODE is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_COORDINATOR_MODE --set coordinator.extraEnv[0].value=x
+  fails extraenv-ha-drain 'KUBECLAW_COORDINATOR_DRAIN_SECONDS is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_COORDINATOR_DRAIN_SECONDS --set coordinator.extraEnv[0].value=x
+  fails extraenv-ha-podip 'KUBECLAW_POD_IP is already set by the chart: use coordinator.ha' --set coordinator.extraEnv[0].name=KUBECLAW_POD_IP --set coordinator.extraEnv[0].value=x
   fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
   fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
   fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
@@ -246,6 +262,49 @@ check("40 objects in the default render", len(d) == 40, str(len(d)))
 check("no hook in the default render", not any(k.startswith("Job/") for k in d))
 check("the default render has no storageClassName", "storageClassName" not in d["PersistentVolumeClaim/kubeclaw/postgres-data"]["spec"])
 check("the default render has no KUBECLAW_MODEL", "KUBECLAW_MODEL" not in json.dumps(d))
+
+# coordinator.ha
+def cdep(o): return o["Deployment/kubeclaw/coordinator"]
+dep0, ha, ha30, haoff = cdep(d), load("ha"), load("ha30"), load("haoff")
+check("ha disabled: a single replica, Recreate and no rollingUpdate key at all",
+      dep0["spec"]["replicas"] == 1 and dep0["spec"]["strategy"] == {"type": "Recreate"}, str(dep0["spec"]["strategy"]))
+check("ha disabled: no PDB, no topology spread, no grace period, no HA env",
+      "PodDisruptionBudget/kubeclaw/coordinator" not in d and "topologySpreadConstraints" not in dep0["spec"]["template"]["spec"]
+      and "terminationGracePeriodSeconds" not in dep0["spec"]["template"]["spec"]
+      and not {"KUBECLAW_COORDINATOR_MODE", "KUBECLAW_COORDINATOR_DRAIN_SECONDS", "KUBECLAW_POD_IP"} & {e["name"] for e in dep0["spec"]["template"]["spec"]["containers"][0]["env"]})
+check("ha disabled: byte-equal to the default whatever the other coordinator.ha values are", haoff == d)
+peer_ports = [{"protocol": "TCP", "port": 9002}, {"protocol": "TCP", "port": 9003}]
+def peer_rules(o, pol, key, side):
+    return [r for r in o[f"NetworkPolicy/kubeclaw/{pol}"]["spec"][key]
+            if r.get(side) == [{"podSelector": {"matchLabels": {"app": "coordinator"}}}]]
+check("ha disabled: the peer rules are absent",
+      not peer_rules(d, "coordinator-gateway-ingress", "ingress", "from") and not peer_rules(d, "coordinator-egress", "egress", "to"))
+hd = cdep(ha)
+hp = hd["spec"]["template"]["spec"]
+henv = {e["name"]: e for e in hp["containers"][0]["env"]}
+check("ha enabled: three replicas and RollingUpdate maxSurge 1, maxUnavailable 0",
+      hd["spec"]["replicas"] == 3 and hd["spec"]["strategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}, str(hd["spec"]["strategy"]))
+check("ha enabled: grace 165 (drain 120 + 45), mode active, drain 120, pod IP from status.podIP",
+      hp["terminationGracePeriodSeconds"] == 165 and henv["KUBECLAW_COORDINATOR_MODE"]["value"] == "active"
+      and henv["KUBECLAW_COORDINATOR_DRAIN_SECONDS"]["value"] == "120"
+      and henv["KUBECLAW_POD_IP"]["valueFrom"] == {"fieldRef": {"fieldPath": "status.podIP"}}, str(hp.get("terminationGracePeriodSeconds")))
+check("ha enabled: topology spread across nodes, ScheduleAnyway",
+      hp["topologySpreadConstraints"] == [{"maxSkew": 1, "topologyKey": "kubernetes.io/hostname", "whenUnsatisfiable": "ScheduleAnyway",
+                                           "labelSelector": {"matchLabels": {"app": "coordinator"}}}], str(hp.get("topologySpreadConstraints")))
+ing, egr = peer_rules(ha, "coordinator-gateway-ingress", "ingress", "from"), peer_rules(ha, "coordinator-egress", "egress", "to")
+check("ha enabled: one ingress and one egress peer rule, app=coordinator on 9002 and 9003",
+      len(ing) == 1 and len(egr) == 1 and sorted(ing[0]["ports"], key=lambda p: p["port"]) == peer_ports
+      and sorted(egr[0]["ports"], key=lambda p: p["port"]) == peer_ports, f"{ing} {egr}")
+pdb = ha.get("PodDisruptionBudget/kubeclaw/coordinator")
+check("ha enabled: a PodDisruptionBudget, maxUnavailable 1, selecting the coordinator",
+      pdb is not None and pdb["spec"] == {"maxUnavailable": 1, "selector": {"matchLabels": {"app": "coordinator"}}}, str(pdb))
+check("ha enabled: only the coordinator Deployment, the two policies and the PDB differ from the default",
+      set(ha) - set(d) == {"PodDisruptionBudget/kubeclaw/coordinator"}
+      and {k for k in d if ha[k] != d[k]} == {"Deployment/kubeclaw/coordinator", "NetworkPolicy/kubeclaw/coordinator-gateway-ingress", "NetworkPolicy/kubeclaw/coordinator-egress"})
+tp = cdep(ha30)["spec"]["template"]["spec"]
+check("drainSeconds 30: grace 75 and the drain variable 30 (grace is computed from the drain)",
+      tp["terminationGracePeriodSeconds"] == 75
+      and {e["name"]: e.get("value") for e in tp["containers"][0]["env"]}["KUBECLAW_COORDINATOR_DRAIN_SECONDS"] == "30")
 
 # the hook
 h = load("hook")
