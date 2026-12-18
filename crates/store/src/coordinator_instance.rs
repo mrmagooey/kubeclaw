@@ -203,8 +203,8 @@ pub async fn lookup_turn_owner(pool: &PgPool, turn_id: &str) -> anyhow::Result<O
 /// The owner of the agent run `run` (HA R11): `Ended` when its status is not `running`.
 pub async fn lookup_run_owner(pool: &PgPool, run: Uuid) -> anyhow::Result<OwnerLookup> {
     let row: Option<OwnerProbe> = sqlx::query_as(&format!(
-        "SELECT (r.status <> 'running') AS ended, c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
-         FROM agent_run r LEFT JOIN coordinator_instance c ON c.id = r.owner_instance AND c.{ALIVE_SQL} \
+        "SELECT (r.status NOT IN ('pending', 'running', 'waiting')) AS ended, c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \
+         FROM agent_run r LEFT JOIN coordinator_instance c ON c.id = r.owner_instance AND r.status = 'running' AND c.{ALIVE_SQL} \
          WHERE r.id = $1"
     ))
     .bind(run)

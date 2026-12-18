@@ -250,7 +250,7 @@ async fn the_watch_abandons_a_call_whose_owner_stopped_being_alive() {
     let call = {
         let (f, owner) = (f.clone(), owner.clone());
         tokio::spawn(async move {
-            f.send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+            f.send_watched(&owner, Port::Gateway, request(HeaderMap::new()))
                 .await
                 .err()
         })
@@ -287,7 +287,7 @@ async fn the_watch_abandons_a_call_whose_owner_changed_and_the_retry_reaches_the
     let call = {
         let (f, old) = (f.clone(), old.clone());
         tokio::spawn(async move {
-            f.send_watched(&key(), &old, Port::Gateway, request(HeaderMap::new()))
+            f.send_watched(&old, Port::Gateway, request(HeaderMap::new()))
                 .await
                 .err()
         })
@@ -305,7 +305,7 @@ async fn the_watch_abandons_a_call_whose_owner_changed_and_the_retry_reaches_the
         kubeclaw_coordinator::forward::Owner::Peer(new.clone())
     );
     let r = f
-        .send_watched(&key(), &new, Port::Gateway, request(HeaderMap::new()))
+        .send_watched(&new, Port::Gateway, request(HeaderMap::new()))
         .await
         .unwrap();
     assert_eq!(r.status, StatusCode::OK);
@@ -340,7 +340,7 @@ async fn once_headers_arrive_the_watch_stops_and_a_dead_owner_cannot_cut_the_str
         Duration::from_millis(10),
     );
     let r = f
-        .send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+        .send_watched(&owner, Port::Gateway, request(HeaderMap::new()))
         .await
         .unwrap();
     *source.0.lock().unwrap() = None;
@@ -402,9 +402,9 @@ async fn pg_owners_sees_an_owner_stop_being_alive_and_the_watch_reacts() {
     };
     assert_eq!((peer.instance, peer.gateway_port), (owner, port));
     let call = {
-        let (f, key, peer) = (f.clone(), key.clone(), peer.clone());
+        let (f, peer) = (f.clone(), peer.clone());
         tokio::spawn(async move {
-            f.send_watched(&key, &peer, Port::Gateway, request(HeaderMap::new()))
+            f.send_watched(&peer, Port::Gateway, request(HeaderMap::new()))
                 .await
                 .err()
         })
@@ -726,7 +726,7 @@ async fn a_head_that_arrives_during_the_watch_lookup_is_returned_not_replayed() 
     let call = {
         let (f, owner) = (f.clone(), owner.clone());
         tokio::spawn(async move {
-            f.send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+            f.send_watched(&owner, Port::Gateway, request(HeaderMap::new()))
                 .await
         })
     };
@@ -789,7 +789,7 @@ async fn an_owner_that_dies_while_calls_wait_aborts_every_waiting_call() {
         .map(|_| {
             let (f, owner) = (f.clone(), owner.clone());
             tokio::spawn(async move {
-                f.send_watched(&key(), &owner, Port::Gateway, request(HeaderMap::new()))
+                f.send_watched(&owner, Port::Gateway, request(HeaderMap::new()))
                     .await
                     .err()
             })

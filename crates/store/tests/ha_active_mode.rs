@@ -700,3 +700,66 @@ async fn the_delegate_filter_returns_only_the_owners_rows() {
     .unwrap();
     assert!(none.is_empty());
 }
+
+async fn pending_run(w: &World, owner: Uuid) -> Uuid {
+    let task = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+            conversation_ref, conversation_id, origin_turn_id, description, status, deadline_at) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, 'c1', 'room', $4, 't1', 'subagent', 'running', now() + interval '1 hour')",
+    )
+    .bind(task)
+    .bind(format!("agent:{task}"))
+    .bind(w.user)
+    .bind(w.conv)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut new = run_of(w);
+    new.task_id = Some(task);
+    new.status = RunStatus::Pending;
+    agent_run::insert(&w.pool, &new, owner, Duration::from_secs(60), None)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_pending_or_waiting_run_is_never_cached_as_ended() {
+    let w = world().await;
+    let owner = replica(&w, "10.4.4.4").await;
+    // pending: not terminal, so "no live owner", never `Ended`; once claimed the owner is alive.
+    let run = pending_run(&w, owner).await;
+    assert_eq!(
+        lookup_run_owner(&w.pool, run).await.unwrap(),
+        OwnerLookup::NoLiveOwner
+    );
+    let got = agent_run::claim_pending(&w.pool, 10, owner, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(got.iter().any(|r| r.id == run));
+    assert_eq!(
+        lookup_run_owner(&w.pool, run).await.unwrap(),
+        OwnerLookup::Alive(row(owner, "10.4.4.4"))
+    );
+    // waiting (parked on an approval): same, and resuming makes it alive again.
+    exec(
+        &w,
+        "UPDATE agent_run SET status = 'waiting' WHERE id = $1",
+        run,
+    )
+    .await;
+    assert_eq!(
+        lookup_run_owner(&w.pool, run).await.unwrap(),
+        OwnerLookup::NoLiveOwner
+    );
+    exec(
+        &w,
+        "UPDATE agent_run SET status = 'running' WHERE id = $1",
+        run,
+    )
+    .await;
+    assert_eq!(
+        lookup_run_owner(&w.pool, run).await.unwrap(),
+        OwnerLookup::Alive(row(owner, "10.4.4.4"))
+    );
+}

@@ -6,7 +6,7 @@
 //!   (a second hop is refused by the receiver) and streams the response back. There is no total timeout: only the connect is
 //!   bounded (`KUBECLAW_COORDINATOR_PEER_CONNECT_MS`, default 2 s).
 //! - [`Forwarder::send_watched`] adds the liveness watch (controller ruling Q6): while the peer has not answered with headers,
-//!   the owner is looked up every [`WATCH_EVERY`]; when it is no longer the live owner the attempt is abandoned as
+//!   the owner instance's liveness is read every [`WATCH_EVERY`] (shared per instance); when it is not alive the attempt is abandoned as
 //!   [`SendError::OwnerGone`], which the caller treats like [`SendError::Connect`] (drop the cache entry, one re-lookup and retry).
 //! - [`passthrough_headers`] copies the caller's headers (credentials included) and never adds `Authorization`.
 //! - [`not_owner`] (421) and [`owner_unavailable`] (503) are rendered here, in the route's [`ErrorShape`], not as `Reason`s.
@@ -166,7 +166,7 @@ pub enum SendError {
     Connect,
     /// The connection broke before response headers arrived.
     Io,
-    /// The liveness watch saw the owner stop being the live owner while the call waited. Treated like `Connect`.
+    /// The liveness watch saw the owner instance stop being alive while the call waited. Treated like `Connect`.
     OwnerGone,
 }
 
@@ -341,7 +341,7 @@ impl Forwarder {
     }
 
     /// Whether `instance` is alive, shared by every call waiting on it (decision 13): one `is_alive` read per instance per
-    /// `watch_every`, single flight (callers inside the period join or reuse the read). A failed read counts as alive: only a
+    /// `watch_every`, single flight (callers inside the period join or reuse the read). A failed or timed-out (`watch_every`) read counts as alive: only a
     /// definite "not alive" abandons a call. At most [`WATCH_MAX_INSTANCES`] instances are remembered; the oldest read is evicted.
     pub async fn owner_alive(&self, instance: Uuid) -> bool {
         let read = {
@@ -356,11 +356,19 @@ impl Forwarder {
                         }
                     }
                     let source = self.source.clone();
+                    let period = self.watch_every;
                     let read: AliveRead = async move {
-                        source.is_alive(instance).await.unwrap_or_else(|e| {
-                            tracing::debug!(error = %e, %instance, "owner liveness read failed; still waiting");
-                            true
-                        })
+                        match tokio::time::timeout(period, source.is_alive(instance)).await {
+                            Ok(Ok(alive)) => alive,
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, %instance, "owner liveness read failed; still waiting");
+                                true
+                            }
+                            Err(_) => {
+                                tracing::debug!(%instance, "owner liveness read timed out; still waiting");
+                                true
+                            }
+                        }
                     }
                     .boxed()
                     .shared();
@@ -423,12 +431,11 @@ impl Forwarder {
     /// [`Forwarder::send`] with the liveness watch: every `watch_every` until the response head arrives, `peer` is checked alive
     /// ([`Forwarder::owner_alive`], shared by every call waiting on it); if it is not the attempt is dropped (the connection closes)
     /// and `OwnerGone` returned.
-    /// The aborted instance is `peer.instance`. The send keeps being polled while a lookup runs, and a head that is ready
-    /// when the lookup says "gone" wins. A lookup error does not abort. Once the head has arrived the body streams with no
+    /// The aborted instance is `peer.instance`. The send keeps being polled while the liveness read runs, and a head that is ready
+    /// when the read says "not alive" wins. A failed or timed-out read does not abort. Once the head has arrived the body streams with no
     /// watch and no total timeout. Not retry-safe on `OwnerGone`: the request may have been delivered ([`Forwarder::forward`]).
     pub async fn send_watched(
         &self,
-        _key: &OwnerKey,
         peer: &PeerAddr,
         port: Port,
         req: PeerRequest,
@@ -508,7 +515,7 @@ impl Forwarder {
             Owner::Gone => return Ok(ForwardOutcome::TurnEnded),
             Owner::Peer(p) => p,
         };
-        let failure = match self.attempt(key, &first, port, req.clone()).await {
+        let failure = match self.attempt(&first, port, req.clone()).await {
             Ok(response) => {
                 return Ok(ForwardOutcome::Response {
                     response,
@@ -532,7 +539,7 @@ impl Forwarder {
         if failure == Failure::Aborted && second.instance == first.instance {
             return Ok(ForwardOutcome::Unavailable);
         }
-        match self.attempt(key, &second, port, req).await {
+        match self.attempt(&second, port, req).await {
             Ok(response) => Ok(ForwardOutcome::Response {
                 response,
                 retried: true,
@@ -559,12 +566,11 @@ impl Forwarder {
 
     async fn attempt(
         &self,
-        key: &OwnerKey,
         peer: &PeerAddr,
         port: Port,
         req: PeerRequest,
     ) -> Result<PeerResponse, Failure> {
-        match self.send_watched(key, peer, port, req).await {
+        match self.send_watched(peer, port, req).await {
             Ok(r) if r.status == StatusCode::MISDIRECTED_REQUEST => Err(Failure::Misdirected),
             Ok(r) => Ok(r),
             Err(SendError::Connect) => Err(Failure::NotDelivered),
@@ -749,6 +755,7 @@ mod tests {
         calls: AtomicUsize,
         alive_reads: AtomicUsize,
         alive: Mutex<bool>,
+        gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
         answer: Mutex<anyhow::Result<Lookup>>,
     }
 
@@ -758,6 +765,7 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 alive_reads: AtomicUsize::new(0),
                 alive: Mutex::new(true),
+                gate: Mutex::new(None),
                 answer: Mutex::new(Ok(answer.map_or(Lookup::NoLiveOwner, Lookup::Peer))),
             })
         }
@@ -783,6 +791,10 @@ mod tests {
         }
         async fn is_alive(&self, _: Uuid) -> anyhow::Result<bool> {
             self.alive_reads.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(g) = gate {
+                g.notified().await;
+            }
             Ok(*self.alive.lock().unwrap())
         }
     }
@@ -952,19 +964,51 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ten_waiting_calls_to_one_owner_cost_one_liveness_read_per_period() {
         let src = Fake::new(None);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *src.gate.lock().unwrap() = Some(gate.clone());
         let f = forwarder(&src);
         let owner = Uuid::new_v4();
+        // Ten calls start while the first read is still in flight: they join it.
+        let calls: Vec<_> = (0..10)
+            .map(|_| {
+                let f = f.clone();
+                tokio::spawn(async move { f.owner_alive(owner).await })
+            })
+            .collect();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(src.alive_reads(), 1, "ten callers, one read in flight");
+        assert!(calls.iter().all(|c| !c.is_finished()), "all wait on it");
+        gate.notify_waiters();
+        for c in calls {
+            assert!(c.await.unwrap());
+        }
+        assert_eq!(src.alive_reads(), 1);
+        *src.gate.lock().unwrap() = None;
         let ten = |f: Arc<Forwarder>| async move {
             futures::future::join_all((0..10).map(|_| f.owner_alive(owner))).await
         };
-        assert!(ten(f.clone()).await.into_iter().all(|a| a));
-        assert_eq!(src.alive_reads(), 1, "ten callers, one read");
         tokio::time::advance(WATCH_EVERY - Duration::from_millis(1)).await;
         ten(f.clone()).await;
         assert_eq!(src.alive_reads(), 1, "inside the period: still one read");
         tokio::time::advance(Duration::from_millis(2)).await;
         ten(f.clone()).await;
         assert_eq!(src.alive_reads(), 2, "the next period reads once more");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_liveness_read_times_out_as_alive_after_one_period() {
+        let src = Fake::new(None);
+        *src.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new())); // never released
+        *src.alive.lock().unwrap() = false;
+        let f = forwarder(&src);
+        let owner = Uuid::new_v4();
+        let started = Instant::now();
+        let all = futures::future::join_all((0..3).map(|_| f.owner_alive(owner))).await;
+        assert!(all.into_iter().all(|a| a), "a timed-out read is alive");
+        assert_eq!(started.elapsed(), WATCH_EVERY);
+        assert_eq!(src.alive_reads(), 1);
     }
 
     #[tokio::test(start_paused = true)]
