@@ -9,6 +9,8 @@
 #
 # On the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) the coordinator rolls one replica at a time (RollingUpdate, drain 120 s,
 # grace 165 s) and its rollout wait is 900 s instead of 300 s. A refresh runs on an idle cluster, so each drain ends at once.
+# Refreshing a profile into the other coordinator mode (single <-> active, e.g. kubeclaw-e2e-2 with REPLICAS=3) is a full stop:
+# harness_apply_overlay scales the coordinator to 0 and waits until no coordinator pod is left before it applies the overlay.
 #
 # When to use which (docs/specs/2026-10-27-v2-test-speed.md):
 #   refresh   between code changes while iterating on the affected or smoke tier (gate.sh --tier affected|smoke|files).

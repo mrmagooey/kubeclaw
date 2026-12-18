@@ -650,9 +650,42 @@ harness_overlay_dir() {
   esac
 }
 
+# The coordinator mode the selected overlay runs: the 2- and 3-replica overlays set KUBECLAW_COORDINATOR_MODE=active, the
+# single-replica one leaves the default (single).
+harness_overlay_mode() {
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 1 ]; then echo single; else echo active; fi
+}
+
+# A mode switch is a full stop (docs/INSTALL.md, "Running several coordinators (active mode)"), and the product enforces it: new
+# active pods wait not Ready while a single-mode coordinator is alive, and the HA overlay's RollingUpdate (maxUnavailable 0) never
+# removes that old pod, so applying the HA overlay over a single-mode profile would wedge the rollout. When the live Deployment's
+# mode differs from the overlay's, scale the coordinator to 0 and wait (300 s deadline) until no coordinator pod is left; the
+# apply then brings the overlay's replicas back. No Deployment yet (a fresh profile) or the same mode: nothing to do.
+harness_full_stop_on_mode_switch() {
+  local live want deadline
+  live="$(kubectl get deployment coordinator -n "${NAMESPACE}" --ignore-not-found \
+    -o 'jsonpath={.metadata.name}|{.spec.template.spec.containers[?(@.name=="coordinator")].env[?(@.name=="KUBECLAW_COORDINATOR_MODE")].value}')"
+  [ -n "${live}" ] || return 0
+  live="${live#*|}"
+  [ -n "${live}" ] || live=single
+  want="$(harness_overlay_mode)"
+  [ "${live}" != "${want}" ] || return 0
+  echo "== coordinator mode ${live} -> ${want}: a full stop first (scale to 0, wait until no coordinator pod is left) =="
+  kubectl scale deployment/coordinator -n "${NAMESPACE}" --replicas=0 >/dev/null
+  deadline=$((SECONDS + 300))
+  while [ -n "$(kubectl get pods -l app=coordinator -n "${NAMESPACE}" -o name)" ]; do
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "REFUSING: coordinator pods still exist 300 s after scaling to 0 for the ${live} -> ${want} mode switch." >&2
+      return 1
+    fi
+    sleep 2
+  done
+}
+
 harness_apply_overlay() {
   local dir="${BASH_SOURCE[0]%/*}" out overlay
   overlay="$(harness_overlay_dir)"
+  harness_full_stop_on_mode_switch || return 1
   echo "== applying the e2e overlay e2e/${overlay} (deploy/base + fixtures, ${HARNESS_COORDINATOR_REPLICAS} coordinator replica(s))$([ "${HARNESS_SUBNET}" = "${HARNESS_FIXTURE_SUBNET}" ] || echo ", 192.168.58.x rewritten to ${HARNESS_SUBNET_PREFIX}.x") =="
   out="$(harness_apply_kustomization "${dir}/${overlay}")"
   echo "== applying the secret namespaces + broker RBAC (secret backends) =="

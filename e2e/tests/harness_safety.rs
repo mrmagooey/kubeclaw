@@ -47,6 +47,10 @@ case "$name" in
       "apply -f - "*|"apply -f -") cat > "$SHIM_APPLIED" ;;
       "apply -k "*) ;;
       "set env "*) ;;
+      # The live coordinator Deployment as "name|mode" (empty: none), the full stop's scale, and its pod listing (always empty).
+      "get deployment coordinator "*) printf '%s' "$SHIM_COORD_DEPLOY" ;;
+      "scale deployment/coordinator "*) ;;
+      "get pods -l "*) ;;
       *) unexpected "$@" ;;
     esac ;;
   docker)
@@ -1547,6 +1551,7 @@ case "$name" in
       *"get svc registry"*) printf 10.96.0.9 ;;
       "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
       *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
+      *"get deployment coordinator "*) cat "$RS/coordinator.mode" 2>/dev/null ;;
       "set env "*) ;;
       *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
       *"rollout status "*) echo "$a" >> "$RS/waited" ;;
@@ -1810,6 +1815,47 @@ fn a_background_step_that_fails_during_a_foreground_wait_ends_the_script_early()
     assert!(!out.status.success());
     assert!(stdout(&out).contains("[bad] early-fail") && !stdout(&out).contains("not-reached"), "{}", stdout(&out));
     assert!(t0.elapsed() < Duration::from_secs(20), "noticed only after the wait: {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_mode_switch_is_a_full_stop_before_the_apply() {
+    const SCALE: &str = "kubectl --context kubeclaw-e2e scale deployment/coordinator -n kubeclaw-e2e --replicas=0";
+    // (replicas, live Deployment as "name|mode", whether the apply is preceded by a full stop)
+    let cases: [(&str, &str, bool); 7] = [
+        ("3", "coordinator|", true),
+        ("3", "coordinator|single", true),
+        ("2", "coordinator|", true),
+        ("1", "coordinator|active", true),
+        ("3", "coordinator|active", false),
+        ("1", "coordinator|", false),
+        ("3", "", false),
+    ];
+    for (replicas, live, stop) in cases {
+        let sb = Sandbox::new();
+        let out = Command::new("bash")
+            .args(["-c", "set -euo pipefail; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null", "_"])
+            .arg(e2e_root())
+            .env_clear()
+            .env("PATH", sb.path())
+            .env("SHIM_LOG", sb.dir.join("shim.log"))
+            .env("SHIM_APPLIED", sb.dir.join("applied.yaml"))
+            .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir())
+            .env("KUBECLAW_E2E_COORDINATOR_REPLICAS", replicas)
+            .env("SHIM_COORD_DEPLOY", live)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{replicas} {live:?}: {}", stderr(&out));
+        let log = sb.log();
+        assert!(!log.contains("UNEXPECTED"), "{log}");
+        assert_eq!(log.contains(SCALE), stop, "{replicas} {live:?}\n{log}");
+        if stop {
+            let (scaled, listed) = (log.find(SCALE).unwrap(), log.find("get pods -l app=coordinator").expect("waits for no pod"));
+            let applied = log.find("apply -k").unwrap();
+            assert!(scaled < listed && listed < applied, "scale, wait for no pod, then apply:\n{log}");
+        }
+    }
+    let lib = std::fs::read_to_string(e2e_root().join("harness-lib.sh")).unwrap();
+    assert!(lib.contains("harness_full_stop_on_mode_switch || return 1"), "a failed full stop ends the apply");
 }
 
 #[test]
