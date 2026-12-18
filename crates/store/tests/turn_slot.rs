@@ -21,6 +21,7 @@ const OTHER: Uuid = Uuid::from_u128(2);
 const CAPS: Caps = Caps {
     per_key: 8,
     per_owner: 4,
+    force_queued: false,
 };
 
 struct World {
@@ -133,6 +134,7 @@ async fn the_caps_are_per_key_and_per_owner_and_a_refused_admit_records_no_dedup
     let caps = Caps {
         per_key: 3,
         per_owner: 2,
+        force_queued: false,
     };
     assert_eq!(
         admit(&w, &new_turn(w.user, "room", ME), None, caps).await,
@@ -179,6 +181,7 @@ async fn anonymous_owners_with_different_subjects_have_separate_caps_and_a_null_
     let caps = Caps {
         per_key: 20,
         per_owner: 1,
+        force_queued: false,
     };
     let anon = |subject: Option<&str>| {
         let mut r = new_turn(ANONYMOUS_PRINCIPAL, "room", ME);
@@ -624,6 +627,7 @@ async fn a_redelivery_is_a_duplicate_even_when_the_queue_is_full_and_nothing_new
     let caps = Caps {
         per_key: 1,
         per_owner: 1,
+        force_queued: false,
     };
     assert_eq!(
         admit(&w, &new_turn(w.user, "room", ME), None, caps).await,

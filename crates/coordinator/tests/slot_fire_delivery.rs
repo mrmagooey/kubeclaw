@@ -237,6 +237,7 @@ async fn a_fire_with_a_queued_row_ahead_is_deferred() {
     let caps = Caps {
         per_key: 8,
         per_owner: 4,
+        force_queued: false,
     };
     let queued = w.foreign();
     let admit = admit_active(&mut tx, None, &queued, caps).await.unwrap();

@@ -602,6 +602,10 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
         settled: Vec::new(),
         err: None,
     };
+    // A draining replica claims nothing: its peers take every row (HA-D22).
+    if rec.deps.turn_control.is_draining() {
+        return out;
+    }
     let mut remaining = if startup {
         STARTUP_CLAIM_LIMIT
     } else {
@@ -778,7 +782,8 @@ pub async fn recover_startup(
 /// `running` on purpose.
 async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
     let control = &rec.deps.turn_control;
-    if control.is_shut_down() {
+    // A draining replica's handed rows are `queued` with no waiter on purpose: the sweep must not end them.
+    if control.is_shut_down() || control.is_draining() {
         return Vec::new();
     }
     let pool = &rec.deps.pool;

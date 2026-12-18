@@ -20,6 +20,7 @@ const ME: Uuid = Uuid::from_u128(1);
 const CAPS: Caps = Caps {
     per_key: 8,
     per_owner: 4,
+    force_queued: false,
 };
 
 struct World {

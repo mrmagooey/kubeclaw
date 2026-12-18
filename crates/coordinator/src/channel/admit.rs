@@ -50,6 +50,8 @@ pub(super) enum ActiveEntry {
     Running(SlotGuard),
     /// The row waits (`queued`), or is `running` while a local turn that just ended still holds the in-memory slot.
     Waiting(DbWait),
+    /// The process drains: the row is stored `queued` with no admitter for a peer to run; nothing waits here (HA-D22).
+    Handed,
     /// The dedupe key was already recorded: nothing was written.
     Duplicate,
     /// A queue cap refused it: nothing was written and the key is not recorded.
@@ -79,6 +81,7 @@ impl Pending {
 enum Entry {
     Running(SlotGuard),
     Waiting(Pending),
+    Handed,
     Duplicate,
     Busy(BusyReason),
     Failed,
@@ -102,6 +105,7 @@ impl From<ActiveEntry> for Entry {
         match e {
             ActiveEntry::Running(g) => Entry::Running(g),
             ActiveEntry::Waiting(w) => Entry::Waiting(Pending::Db(w)),
+            ActiveEntry::Handed => Entry::Handed,
             ActiveEntry::Duplicate => Entry::Duplicate,
             ActiveEntry::Busy(r) => Entry::Busy(r),
             ActiveEntry::Failed => Entry::Failed,
@@ -164,11 +168,16 @@ async fn enter_active(
     );
     // A message admitted while the process drains is claimable by any replica: the drain clears `admitted_by` once more after every
     // admission that started before the flag has finished.
-    row.admitted_by = (!control.is_shut_down() && !control.is_draining()).then_some(me);
+    let handed = control.is_draining();
+    row.admitted_by = (!control.is_shut_down() && !handed).then_some(me);
     let caps = Caps {
         per_key: MAX_QUEUED_PER_KEY as i64,
         per_owner: MAX_QUEUED_PER_OWNER as i64,
+        // Stored `queued` even when the key is free: a draining replica runs nothing new.
+        force_queued: handed,
     };
+    // Listed as waited before the commit: no sweep may see the committed row without a waiter.
+    let listed = slots.listed(id);
     let admitted = async {
         let mut tx = e.deps.pool.begin().await?;
         let out = admit_active(&mut tx, e.m.idem.as_deref(), &row, caps).await?;
@@ -179,12 +188,12 @@ async fn enter_active(
     .await;
     match admitted {
         Ok(Admit::Running) => granted_locally(e, slots, key, adm).await,
-        Ok(Admit::Queued { .. }) => ActiveEntry::Waiting(DbWait::row(
+        Ok(Admit::Queued { .. }) if handed => ActiveEntry::Handed,
+        Ok(Admit::Queued { .. }) => ActiveEntry::Waiting(DbWait::listed_row(
             slots.clone(),
             control.clone(),
-            key,
-            Fence::fresh(id, me),
-            adm,
+            (key, Fence::fresh(id, me), adm),
+            listed,
         )),
         Ok(Admit::Duplicate) => {
             tracing::debug!(instance_id = %e.instance_id, dedupe_key = ?e.m.idem, "dropping duplicate inbound delivery");
@@ -395,6 +404,12 @@ async fn run_entered(e: Entering, entry: Entry, recorded: bool) {
                 .await;
             }
         },
+        Entry::Handed => {
+            // The row is durable and queued with no admitter: a peer claims and runs it. Answered as a queued message; nothing waits here.
+            sink.mark_queued(&turn_id);
+            accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+            admitted.fire();
+        }
         Entry::Waiting(waiter) => {
             // #171: the key is recorded BEFORE the queued Start goes out, so a Start (queued or running) always
             // means the dedupe key is durable. Whatever ends the wait without the turn running releases it again
