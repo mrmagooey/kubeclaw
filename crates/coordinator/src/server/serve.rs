@@ -112,7 +112,16 @@ async fn serve_inner(
     let (stop_trigger, stop) = Shutdown::channel();
     // Never dropped: a dropped trigger also resolves `stop.wait()`, so an early error return of this function (a bind failure) would
     // make every listener believe the drain was over, and the gateway supervisor would exit(1) before the caller logged the real error.
-    let stop_trigger = std::mem::ManuallyDrop::new(stop_trigger);
+    let stop_trigger = Arc::new(std::mem::ManuallyDrop::new(stop_trigger));
+    // With no drain to run, `stop` follows the signal from here on (HA R11 fix wave M1): a signal during the startup recovery or
+    // `mark_started` stops the listeners, loops and admission at once, as before R11. `drain_then_stop` fires it again, harmlessly.
+    if wiring.config.mode == crate::config::CoordinatorMode::Single || wiring.drain.is_zero() {
+        let (signal, trigger) = (shutdown.clone(), stop_trigger.clone());
+        tokio::spawn(async move {
+            signal.wait().await;
+            trigger.fire();
+        });
+    }
     {
         let logged = shutdown.clone();
         tokio::spawn(async move {
