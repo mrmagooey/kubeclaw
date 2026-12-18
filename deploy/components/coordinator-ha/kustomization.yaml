@@ -4,6 +4,9 @@
 #   components:
 #     - ../../components/coordinator-ha
 #
+# List it in the kustomization that sets `namespace:` (as the production overlay does): attached to an overlay built on that one
+# without its own `namespace:`, its PodDisruptionBudget renders with no namespace and lands in the kubectl context's namespace.
+#
 # Settings it makes, and nothing else:
 #   - replicas: 3 and strategy RollingUpdate (maxSurge 1, maxUnavailable 0), so a rollout never drops below three ready pods;
 #   - KUBECLAW_COORDINATOR_MODE=active and KUBECLAW_COORDINATOR_DRAIN_SECONDS=120 (the window a stopping replica spends handing its

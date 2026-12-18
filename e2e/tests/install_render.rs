@@ -4296,7 +4296,31 @@ fn the_component_includes_the_peer_rules_and_the_pod_ip() {
 
 #[test]
 fn the_component_adds_a_pdb_with_max_unavailable_one() {
+    // The component listed in the kustomization that sets `namespace:` (INSTALL): the PDB gets that namespace.
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("render-ha-pdb-ns-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    std::fs::write(
+        dir.join("kustomization.yaml"),
+        "namespace: kubeclaw\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n  - ../../../deploy/components/coordinator-ha\n",
+    )
+    .expect("write fixture");
+    let docs = yaml_docs(&kustomize(&format!(
+        "e2e/target/render-ha-pdb-ns-{}",
+        std::process::id()
+    )));
+    let pdb = find(&docs, "PodDisruptionBudget", "coordinator");
+    assert_eq!(pdb["metadata"]["namespace"], "kubeclaw", "{pdb:?}");
+    // Attached one level above the kustomization that sets the namespace, the PDB has none: hence the INSTALL rule.
     let docs = yaml_docs(&render_ha("ha-pdb", &[]));
+    assert!(
+        find(&docs, "PodDisruptionBudget", "coordinator")["metadata"]
+            .get("namespace")
+            .is_none(),
+        "the rule INSTALL states is no longer needed: update it"
+    );
     let pdbs: Vec<_> = docs
         .iter()
         .filter(|d| d["kind"] == "PodDisruptionBudget")
@@ -4398,7 +4422,10 @@ fn e2e_manifests_ha_is_manifests_plus_the_component() {
         v["components"].as_sequence().unwrap(),
         &[Value::from("../../deploy/components/coordinator-ha")]
     );
-    assert!(v.get("patches").is_none(), "no patches of its own");
+    // One patch of its own: the PDB's namespace (the namespace is set in e2e/manifests, below the component).
+    let patches = v["patches"].as_sequence().expect("patches");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert_eq!(patches[0]["target"]["kind"], "PodDisruptionBudget");
     let docs = yaml_docs(&kustomize("e2e/manifests-ha"));
     let dep = find(&docs, "Deployment", "coordinator");
     assert_eq!(dep["spec"]["replicas"], 3);
@@ -4406,5 +4433,20 @@ fn e2e_manifests_ha_is_manifests_plus_the_component() {
         dep["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
         165
     );
-    find(&docs, "PodDisruptionBudget", "coordinator");
+    let pdb = find(&docs, "PodDisruptionBudget", "coordinator");
+    assert_eq!(pdb["metadata"]["namespace"], "kubeclaw-e2e", "{pdb:?}");
+    // Every namespaced object of the render has a namespace: none lands in the kubectl context's namespace.
+    for d in &docs {
+        if d["kind"] == "PodDisruptionBudget"
+            || d["kind"] == "Deployment"
+            || d["kind"] == "NetworkPolicy"
+        {
+            assert!(
+                d["metadata"]["namespace"].is_string(),
+                "{} {:?} has no namespace",
+                d["kind"].as_str().unwrap_or(""),
+                d["metadata"]["name"]
+            );
+        }
+    }
 }
