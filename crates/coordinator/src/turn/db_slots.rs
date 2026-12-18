@@ -235,6 +235,8 @@ impl DbSlots {
         if control.is_shut_down() {
             return Some(Err(Denied::Shutdown));
         }
+        // A pass already past this check can still promote: the row then goes `running` here with its admitter intact, which is safe
+        // (the drain waits for running turns, and the invariant is only that no QUEUED row keeps `admitted_by = me`).
         if control.is_draining() {
             return self.drain_pass(f).await;
         }

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use kubeclaw_coordinator::readiness::Readiness;
 use kubeclaw_coordinator::schedule::{fire_due_schedules, FireOutcome};
+use kubeclaw_coordinator::server::drain::{run_with, Targets};
 use kubeclaw_coordinator::task::delivery::{deliver_pending, DeliveryOutcome};
 use kubeclaw_coordinator::turn::control::SlotKey;
 use kubeclaw_coordinator::turn::maintenance;
@@ -224,7 +226,7 @@ async fn a_queued_row_is_listed_as_waited_before_its_admission_commits() {
     release.notify_one();
     w.wait_queued(ROOM, 1).await;
     assert!(slots.is_waiting(id));
-    // The orphan sweep (two passes) leaves a listed, committed row alone however old it is.
+    // Afterwards (not the race pin, which is the hook-time assertion above): the sweep leaves a listed, committed row alone.
     age(&w, id, 120).await;
     let rec = recovery(&a);
     for _ in 0..3 {
@@ -280,7 +282,6 @@ struct Work {
     llm: Arc<GatedLlm>,
     sink: Arc<RecordingSink>,
     task_world: TaskWorld,
-    schedule: kubeclaw_store::schedule::ScheduleId,
 }
 
 async fn work_world() -> Work {
@@ -288,14 +289,13 @@ async fn work_world() -> Work {
     let t = task_world(&pool, json!({"tasks": true}), true).await;
     let (llm, _started, release) = gated();
     release.add_permits(64);
-    let (_, _, schedule) = due_schedule_fixture(&pool).await;
+    due_schedule_fixture(&pool).await;
     Work {
         pool,
         _g: g,
         llm,
         sink: Arc::new(RecordingSink::default()),
         task_world: t,
-        schedule,
     }
 }
 
@@ -378,7 +378,6 @@ async fn a_draining_replica_starts_no_delivery_fire_or_maintenance() {
     )
     .await;
     assert!(slot.is_some());
-    let _ = w.schedule;
 }
 
 #[tokio::test]
@@ -427,4 +426,70 @@ async fn single_mode_admission_is_unchanged() {
     w.llm.release(1);
     assert!(a.end_of(&second.turn_id).await.error.is_none());
     assert_eq!(w.llm.max_in_flight(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_pass_in_flight_cannot_claim_past_the_drains_final_clear() {
+    let w = World::new().await;
+    let a = w.node(true).await;
+    w.register_alive(a.id).await;
+    // A live peer's queued row behind its running turn, with nobody holding it: claimable by any replica.
+    let peer = w.node(true).await;
+    w.register_alive(peer.id).await;
+    peer.say(ALICE_NATIVE, ROOM, "k1", "m1").await;
+    w.llm.wait_started(1).await;
+    let queued = id_of(&peer.say(BOB_NATIVE, ROOM, "k2", "m2").await);
+    w.wait_queued(ROOM, 1).await;
+    sqlx::query("UPDATE turn SET admitted_by = NULL WHERE id = $1")
+        .bind(queued)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (reached, release) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let mut rec = recovery(&a);
+    rec.claim_pause = Some((reached.clone(), release.clone()));
+    let readiness = Readiness::new(Duration::from_secs(3));
+    let t = Targets {
+        pool: &w.pool,
+        control: &a.control,
+        registry: &a.registry,
+        outbound: None,
+        readiness: &readiness,
+        replica: None,
+        me: Some(a.id),
+    };
+    let drive = async {
+        // The pass checked the flag and is parked inside its batch; the drain starts now.
+        reached.notified().await;
+        let drain = run_with(&t, Duration::from_millis(400));
+        tokio::pin!(drain);
+        // With the guard the drain parks waiting for the pass; without it the drain simply finishes first.
+        let early = tokio::select! {
+            r = &mut drain => Some(r),
+            () = a.control.admissions_settle_parked() => None,
+        };
+        release.notify_one();
+        match early {
+            Some(report) => report,
+            None => drain.await,
+        }
+    };
+    let (pass, _report) = tokio::join!(recover_pass(&rec), drive);
+    assert_eq!(pass.unwrap().resumed, 1, "the pass claimed the row");
+    let admitters: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT admitted_by FROM turn WHERE state = 'queued' AND owner_instance = $1",
+    )
+    .bind(a.id)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        admitters,
+        vec![None],
+        "a queued row kept admitted_by = me after the drain"
+    );
+    w.llm.release(2);
 }
