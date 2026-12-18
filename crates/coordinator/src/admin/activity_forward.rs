@@ -18,6 +18,10 @@
 //! - a request that carries the forward guard header is never forwarded again: the owner answers from its own hub, or `404`;
 //! - an ended turn or a finished run whose owner is stopped, or that ended before the hub's retention, answers `404` (the buffer is gone
 //!   with its owner; the list still shows the turn from its row);
+//! - the entry of a run that is parked on an approval (`waiting`): parking clears `agent_run.owner_instance` and the row keeps no
+//!   record of the parking replica, so a non-owner answers `404` until the run resumes and is owned again (the approval itself is
+//!   reached through the approval API and the run events, which read rows, not the buffer; pinned by
+//!   `a_parked_runs_entry_on_another_replica_is_404`);
 //! - the delegated activity list and run events read the local hub only (R11 task 12).
 
 use axum::body::Body;
@@ -51,11 +55,9 @@ impl OwnerSource for ActivityOwners {
         use kubeclaw_store::coordinator_instance::{
             lookup_turn_owner, owner_of_activity_run, owner_of_ended_turn, OwnerLookup,
         };
-        let found = match lookup_turn_owner(&self.pool, &key.turn_id).await? {
-            OwnerLookup::Alive(row) => return Ok(Lookup::Peer(PeerAddr::from_row(row)?)),
-            OwnerLookup::Ended => Lookup::Ended,
-            OwnerLookup::NoLiveOwner => Lookup::NoLiveOwner,
-        };
+        if let OwnerLookup::Alive(row) = lookup_turn_owner(&self.pool, &key.turn_id).await? {
+            return Ok(Lookup::Peer(PeerAddr::from_row(row)?));
+        }
         let since = chrono::Utc::now() - self.retention;
         let row = match owner_of_ended_turn(&self.pool, &key.turn_id, since).await? {
             Some(row) => Some(row),
@@ -63,7 +65,8 @@ impl OwnerSource for ActivityOwners {
         };
         Ok(match row {
             Some(row) => Lookup::Peer(PeerAddr::from_row(row)?),
-            None => found,
+            // Never `Ended` (cacheable for 30 s): an owner that is not alive may be a heartbeat gap that recovers.
+            None => Lookup::NoLiveOwner,
         })
     }
 
