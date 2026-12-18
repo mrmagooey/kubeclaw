@@ -241,6 +241,7 @@ fn the_gate_documents_the_ha_run_replacing_shard_2() {
             "THE HA GATE RUN (HA-D28)",
             "It REPLACES shard 2",
             "names them in the \"dropped (fixture-less profile ...)\" line",
+            "the stems of gate/single-coordinator.txt are dropped and named in the \"dropped (HA profile ...)\" line",
             "`replica_*` stems",
         ],
     );

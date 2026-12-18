@@ -1063,6 +1063,20 @@ fn the_shard_plan_is_lpt_from_shard_one_s_pinned_load_with_the_median_for_unknow
 }
 
 #[test]
+fn the_shard_plan_selects_with_the_host_fixtures_whatever_the_shell_exported() {
+    // An HA run exports KUBECLAW_E2E_HOST_FIXTURES=0 in the controller's shell; a later sharded plan must still pin the fixture files.
+    let sb = Sandbox::new();
+    let plain = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[]);
+    let exported = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[("KUBECLAW_E2E_HOST_FIXTURES", "0")]);
+    assert!(plain.status.success() && exported.status.success(), "{}{}", stderr(&plain), stderr(&exported));
+    assert_eq!(stdout(&exported), stdout(&plain));
+    let (shards, _) = parse_shard_plan(&stdout(&exported));
+    for stem in gate_list("gate/shard1-only.txt") {
+        assert!(shards[0].2.contains(&stem), "{stem} is not on shard 1 with KUBECLAW_E2E_HOST_FIXTURES=0 exported");
+    }
+}
+
+#[test]
 fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_exactly_once() {
     let sb = Sandbox::new();
     let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[]);

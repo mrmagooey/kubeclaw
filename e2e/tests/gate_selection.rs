@@ -267,12 +267,18 @@ fn shard1_only() -> BTreeSet<String> {
     list("gate/shard1-only.txt").into_iter().collect()
 }
 
-/// Every file of the profile's own cluster section: `ha` is KUBECLAW_E2E_COORDINATOR_REPLICAS=3, `fixtures` is
-/// KUBECLAW_E2E_HOST_FIXTURES=1 (the default).
+fn single_coordinator() -> BTreeSet<String> {
+    list("gate/single-coordinator.txt").into_iter().collect()
+}
+
+/// Every file of the profile's own cluster section: `ha` is KUBECLAW_E2E_COORDINATOR_REPLICAS=3 (it drops gate/single-coordinator.txt),
+/// `fixtures` is KUBECLAW_E2E_HOST_FIXTURES=1 (the default).
 fn cluster_for(ha: bool, fixtures: bool) -> BTreeSet<String> {
     let mut c: BTreeSet<String> = all_stems().difference(&no_cluster()).cloned().collect();
     if !ha {
         c = c.difference(&ha_stems()).cloned().collect();
+    } else {
+        c = c.difference(&single_coordinator()).cloned().collect();
     }
     if !fixtures {
         c = c.difference(&shard1_only()).cloned().collect();
@@ -341,6 +347,46 @@ fn a_fixture_less_profile_drops_and_names_the_shard1_only_files() {
     // asking for a fixture file by name on a fixture-less profile is refused
     let out = gate_env(&["--tier", "files", "irc"], None, &[("KUBECLAW_E2E_HOST_FIXTURES", "0")]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn the_ha_profile_drops_and_names_the_single_coordinator_files() {
+    let single = single_coordinator();
+    // the seed of the R11b fix wave: every `replica_*` file and the three single-mode coordinator files
+    for s in ["singleton_lock", "restart_recovery", "graceful_shutdown"] {
+        assert!(single.contains(s), "{s} is not in gate/single-coordinator.txt");
+    }
+    for s in all_stems().into_iter().filter(|s| s.starts_with("replica_")) {
+        assert!(single.contains(&s), "{s} switches the profile to two replicas but is not in gate/single-coordinator.txt");
+    }
+    for s in &single {
+        assert!(all_stems().contains(s), "gate/single-coordinator.txt names {s}, which is not a file in e2e/tests");
+        assert!(!no_cluster().contains(s) && !s.starts_with("ha_"), "{s} is no single-coordinator cluster file");
+    }
+    let env = [("KUBECLAW_E2E_COORDINATOR_REPLICAS", "3"), ("KUBECLAW_E2E_HOST_FIXTURES", "0")];
+    let out = gate_env(&["--tier", "full"], None, &env);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let s = parse(&out);
+    for stem in &single {
+        assert!(!s.cluster.contains(stem), "{stem} was selected on the HA profile");
+    }
+    let line = text.lines().find(|l| l.starts_with("dropped (HA profile")).expect("the dropped single-coordinator files are named");
+    let named: BTreeSet<String> = line.split(": ").nth(1).unwrap().split_whitespace().map(str::to_string).collect();
+    assert_eq!(named, single, "{line}");
+    // every other profile selects them and prints no such line
+    for replicas in ["1", "2"] {
+        let out = gate_env(&["--tier", "full"], None, &[("KUBECLAW_E2E_COORDINATOR_REPLICAS", replicas)]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(!text.contains("dropped (HA profile"), "{text}");
+        let s = parse(&out);
+        for stem in &single {
+            assert!(s.cluster.contains(stem), "{stem} not selected with {replicas} replica(s)");
+        }
+    }
+    // asking for one by name on the HA profile is refused, not silently emptied
+    let out = gate_env(&["--tier", "files", "singleton_lock"], None, &env);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("gate/single-coordinator.txt"));
 }
 
 #[test]

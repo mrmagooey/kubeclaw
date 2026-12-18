@@ -102,17 +102,22 @@ CLUSTER_ALL="$(comm -23 <(echo "$ALL") <(echo "$NOCLUSTER"))"
 # applies e2e/manifests-ha; INSTALL "Running several coordinators (active mode)" describes the setting it exercises). It REPLACES shard 2
 # of the sharded gate while it runs: a fourth cluster does not fit the host, so the cluster of shard 2 serves as the HA profile for the
 # run and is not available as an ordinary shard meanwhile. Being fixture-less (KUBECLAW_E2E_HOST_FIXTURES=0) it drops the shard-1-only
-# stems and names them in the "dropped (fixture-less profile ...)" line of the selection output. What the gate does TODAY on that
-# profile: `ha_*` are selected, and the `replica_*` stems (the two-replica smoke tests of R3 to R10, written for e2e/manifests-replicas)
-# are NOT dropped; dropping them on the HA profile is a pending change.
-DROPPED_HA=""; DROPPED_FIX=""
+# stems and names them in the "dropped (fixture-less profile ...)" line of the selection output. On that profile `ha_*` are selected,
+# and the stems of gate/single-coordinator.txt are dropped and named in the "dropped (HA profile ...)" line: the files that need one
+# single-mode coordinator (singleton_lock, restart_recovery, graceful_shutdown) and the `replica_*` stems (the two-replica smoke tests
+# of R3 to R10, written for e2e/manifests-replicas, which switch the profile themselves).
+# `ha_strategy_switch` no longer depends on the HA profile (it works in a scratch namespace since its rewrite); it stays HA-only on
+# purpose, so the HA suite runs as one set on the one profile meant for it.
+DROPPED_HA=""; DROPPED_FIX=""; DROPPED_SINGLE=""
 if [ "${HARNESS_COORDINATOR_REPLICAS}" != 3 ]; then
   DROPPED_HA="$(grep '^ha_' <<<"$CLUSTER_ALL" || true)"
+else
+  DROPPED_SINGLE="$(comm -12 <(list_file "${GATE_DIR}/single-coordinator.txt") <(echo "$CLUSTER_ALL"))"
 fi
 if [ "${HARNESS_HOST_FIXTURES}" = 0 ]; then
   DROPPED_FIX="$(comm -12 <(list_file "${GATE_DIR}/shard1-only.txt") <(echo "$CLUSTER_ALL"))"
 fi
-DROPPED="$(printf '%s\n%s\n' "$DROPPED_HA" "$DROPPED_FIX" | grep -v '^$' | sort -u || true)"
+DROPPED="$(printf '%s\n%s\n%s\n' "$DROPPED_HA" "$DROPPED_FIX" "$DROPPED_SINGLE" | grep -v '^$' | sort -u || true)"
 if [ -n "$DROPPED" ]; then CLUSTER_ALL="$(comm -23 <(echo "$CLUSTER_ALL") <(echo "$DROPPED"))"; fi
 SEL_NO=""; SEL_CLUSTER=""
 
@@ -194,7 +199,7 @@ case "$TIER" in
   files)
     for s in "${TIER_ARGS[@]}"; do
       if ! is_stem "$s"; then echo "gate: unknown file '$s' (--tier files takes stems from e2e/tests, not paths)" >&2; exit 2; fi
-      if grep -qxF -- "$s" <<<"$DROPPED"; then echo "gate: '$s' does not run on this profile (ha_* need KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/shard1-only.txt files need KUBECLAW_E2E_HOST_FIXTURES=1)" >&2; exit 2; fi
+      if grep -qxF -- "$s" <<<"$DROPPED"; then echo "gate: '$s' does not run on this profile (ha_* need KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/shard1-only.txt files need KUBECLAW_E2E_HOST_FIXTURES=1; gate/single-coordinator.txt files do not run with KUBECLAW_E2E_COORDINATOR_REPLICAS=3)" >&2; exit 2; fi
     done
     sorted="$(printf '%s\n' "${TIER_ARGS[@]}" | sort -u)"
     SEL_NO="$(comm -12 <(echo "$sorted") <(echo "$NOCLUSTER"))"
@@ -210,6 +215,7 @@ print_selection() {
   [ -z "$SEL_CLUSTER" ] || echo "$SEL_CLUSTER"
   [ -z "$DROPPED_HA" ] || echo "dropped (not the HA profile, KUBECLAW_E2E_COORDINATOR_REPLICAS=3): $(echo $DROPPED_HA)"
   [ -z "$DROPPED_FIX" ] || echo "dropped (fixture-less profile, KUBECLAW_E2E_HOST_FIXTURES=0; gate/shard1-only.txt): $(echo $DROPPED_FIX)"
+  [ -z "$DROPPED_SINGLE" ] || echo "dropped (HA profile, KUBECLAW_E2E_COORDINATOR_REPLICAS=3; gate/single-coordinator.txt): $(echo $DROPPED_SINGLE)"
   local n=0
   [ -z "$SEL_NO" ] || n=$((n + $(echo "$SEL_NO" | wc -l)))
   [ -z "$SEL_CLUSTER" ] || n=$((n + $(echo "$SEL_CLUSTER" | wc -l)))
