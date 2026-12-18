@@ -330,31 +330,40 @@ pub fn set_local_password(admin: &AdminSession, user: &str, password: &str) -> R
 /// `POST /v1/session` through `base` (a port-forward to one pod's admin listener, 9002), waiting out the login throttle (429, shared
 /// by every file on a cluster); any other failure is returned at once.
 pub fn login_local(base: &str, user: &str, password: &str) -> Result<String> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let resp = reqwest::blocking::Client::new()
-            .post(format!("{base}/v1/session"))
-            .json(&serde_json::json!({"type": "local", "username": user, "password": password}))
-            .timeout(Duration::from_secs(30))
-            .send()
-            .context("POST /v1/session")?;
-        let status = resp.status().as_u16();
-        let body = resp.text().unwrap_or_default();
-        if status == 201 || status == 200 {
-            let v: serde_json::Value = serde_json::from_str(&body)
-                .with_context(|| format!("login body was not JSON: {body}"))?;
-            return v["token"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| anyhow!("login answered {status} without a token: {body}"));
-        }
-        if status != 429 || std::time::Instant::now() >= deadline {
-            return Err(anyhow!(
-                "login as {user} through {base} answered {status}: {body}"
-            ));
-        }
-        std::thread::sleep(Duration::from_secs(3));
-    }
+    let last = std::cell::RefCell::new(String::new());
+    wait_until(
+        &format!("a login as {user} through {base} past the throttle"),
+        Duration::from_secs(90),
+        Duration::from_secs(3),
+        || {
+            let resp = reqwest::blocking::Client::new()
+                .post(format!("{base}/v1/session"))
+                .json(&serde_json::json!({"type": "local", "username": user, "password": password}))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .context("POST /v1/session")?;
+            let status = resp.status().as_u16();
+            let body = resp.text().unwrap_or_default();
+            match status {
+                200 | 201 => {
+                    let v: serde_json::Value = serde_json::from_str(&body)
+                        .with_context(|| format!("login body was not JSON: {body}"))?;
+                    v["token"]
+                        .as_str()
+                        .map(|t| Some(t.to_string()))
+                        .ok_or_else(|| anyhow!("login answered {status} without a token: {body}"))
+                }
+                429 => {
+                    *last.borrow_mut() = body;
+                    Ok(None)
+                }
+                _ => Err(anyhow!(
+                    "login as {user} through {base} answered {status}: {body}"
+                )),
+            }
+        },
+        || format!("still throttled (429): {}", last.borrow()),
+    )
 }
 
 /// `GET <base><path>` with a bearer token: `(status, JSON body or null)`.

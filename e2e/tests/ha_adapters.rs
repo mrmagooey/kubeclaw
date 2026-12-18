@@ -76,7 +76,7 @@ fn hold_with(tool: &str, seconds: u64, marker: &str) -> String {
     format!(r#"CALL_TOOL:{tool}:{{"seconds":{seconds},"echo":"{marker}"}}"#)
 }
 
-/// Waits until the turn `id` runs inside a call of `tool` (its Job exists).
+/// Waits until the conversation's first turn runs inside a call of `tool` (its Job exists).
 fn wait_inside(channel: &str, conv: &str, tool: &str) -> Result<TurnRow> {
     wait_until(
         &format!("{channel}/{conv} running inside {tool}"),

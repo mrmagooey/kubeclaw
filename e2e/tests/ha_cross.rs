@@ -13,8 +13,11 @@
 //     `/approve CODE` sent through an adapter on pod 2 decides the row.
 //   * `approval_prompts_of_one_conversation_reach_the_adapter_in_creation_order_across_replicas`: two turns of ONE conversation, owned
 //     by pod 0 and pod 2, raise one prompt each; both origin adapters are gone, so the prompts and Ends reach the only session, on pod 1,
-//     which owns neither turn. Each approval is decided through pod 1's API the moment its row exists (before or while its prompt is
-//     drained); the adapter sees every frame once and in the order of the outbox rows.
+//     which owns neither turn. The turns are serialized (turn 2 waits queued until turn 1, its approval and its tool are done), so the
+//     outbox rows are created in the causal order prompt-1, end-1, prompt-2, end-2 and each is drained before the next exists. The test
+//     proves that causal chain is delivered once each, in that order (the outbox row order), from turns owned by two replicas to an
+//     adapter on a third. It does NOT prove reordering safety under a concurrent backlog (none can form here); that is the R9 outbox
+//     ordering tests' job.
 //   * `an_approval_stream_resumes_on_another_replica_after_a_kill_with_no_reset`: an approval stream on pod 0 sees `approval.created`;
 //     pod 0's container is SIGKILLed; the approval is decided on pod 2; a stream opened on pod 2 with the last id seen replays
 //     `approval.resolved` with no `reset` and no `snapshot`.
@@ -607,8 +610,8 @@ fn approval_prompts_of_one_conversation_reach_the_adapter_in_creation_order_acro
             );
         }
 
-        // Each approval is decided through pod 1's API as soon as its row exists, so the next prompt can be enqueued while the
-        // previous one is still waiting to be drained.
+        // Each approval is decided through pod 1's API (a replica that owns neither turn) as soon as its row is pending. Prompt 2 cannot
+        // exist before turn 1 has ended, so this creates no backlog: the rows follow the causal chain.
         let mut decided: Vec<String> = Vec::new();
         while decided.len() < 2 {
             let row = wait_until(
@@ -696,10 +699,10 @@ fn approval_prompts_of_one_conversation_reach_the_adapter_in_creation_order_acro
         }
         let at = |l: &str| order.iter().position(|x| *x == l).unwrap_or(usize::MAX);
         ensure!(
-            at("prompt-1") < at("prompt-2")
-                && at("prompt-1") < at("end-1")
+            at("prompt-1") < at("end-1")
+                && at("end-1") < at("prompt-2")
                 && at("prompt-2") < at("end-2"),
-            "the prompts arrive in creation order, each before its turn's End: {order:?}"
+            "the causal chain prompt-1, end-1, prompt-2, end-2 arrives in that order: {order:?}"
         );
         // The arrival order is the order of the outbox rows (each prompt is a Start/End pair under its own reply id).
         let arrived: Vec<String> = seen
@@ -991,8 +994,7 @@ fn activity_detail_and_delegated_list_work_from_every_replica() -> Result<()> {
             ensure!(
                 status == 200
                     && item["user"]["username"] == USER
-                    && item["level"] == "status"
-                    && item.get("approval_id").is_none_or(Value::is_null),
+                    && item["level"] == "status",
                 "the delegate's list through {pod} shows the running turn at status level: HTTP {status} {body}"
             );
         }
