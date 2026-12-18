@@ -16,6 +16,9 @@
 # concurrently with its cluster files. The plan is written to DIR/plan.txt ("<shard> <profile> <kind> <secs> <stem>").
 # A missing shard1-only.txt or baseline is an error (it would silently disable pinning or balancing). An empty selection
 # exits 0 without running anything.
+# HA RUN (HA-D28): the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3, fixture-less, e2e/manifests-ha) runs `ha_*` and replaces
+# shard 2 while it runs; see the THE HA GATE RUN comment in gate.sh for what it selects and drops (shard-1-only stems are dropped and
+# named; `replica_*` stems are not dropped today).
 # BASELINE: refresh e2e/gate/baseline-durations.txt (gate/refresh-baseline.sh) only from a SERIAL full run (gate.sh alone):
 # per-file seconds from a sharded run are inflated by the other shards' load and would skew every later plan.
 #

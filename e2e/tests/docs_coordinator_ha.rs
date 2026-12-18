@@ -165,3 +165,82 @@ fn the_values_the_docs_state_are_the_ones_the_component_and_the_chart_carry() {
         ],
     );
 }
+
+#[test]
+fn admin_api_describes_active_mode_activity_the_probe_bodies_and_the_codes() {
+    assert_mentions(
+        "docs/ADMIN-API.md",
+        &read_norm("docs/ADMIN-API.md"),
+        &[
+            "every coordinator answers the list from the stored turn rows",
+            "In active mode ended entries are ordered by `ended_at`; in single mode by `started_at`",
+            "is sent on to the coordinator that runs the turn",
+            "The **unfiltered** stream (no `turn`) shows only the events of the coordinator that served it",
+            "`draining`",
+            "`starting: waiting for a full stop: this release carries a migration; scale the coordinator to 0, apply, scale up`",
+            "`starting: waiting for a full stop: a single-mode coordinator is running; scale to 0 before switching modes`",
+            "`starting: waiting for a full stop: active-mode coordinators are running; scale to 0 before switching modes`",
+            "| `not_owner` | 421 | - | active mode only:",
+            "`x-kubeclaw-forward-to`",
+            "| `owner_unavailable` | 503 | 2 s | active mode only:",
+        ],
+    );
+}
+
+#[test]
+fn project_state_changelog_and_the_guides_describe_active_mode() {
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            "| **Active mode (coordinator HA R11)** |",
+            "169. **Slots and ordering: the database holds them in active mode",
+            "390. **Activity buffers are per process; a restart loses every buffer.**",
+            "503. **Side effects outside Postgres are not fenced",
+            "512. **Usage budgets can overshoot across coordinators",
+        ],
+    );
+    let changelog = read_norm("CHANGELOG.md");
+    assert_mentions(
+        "CHANGELOG.md",
+        &changelog,
+        &[
+            "Release type: stop (migrations 0113 to 0119).",
+            "Release type: stop (migration 0113).",
+            "Release type: stop (migrations 0114 and 0115).",
+            "Release type: stop (migration 0116).",
+            "Release type: stop (migrations 0117 and 0118).",
+            "Release type: roll (no migration).",
+            "Every migration from 0113 on is a `stop` release",
+            "refuses `KUBECLAW_COORDINATOR_MODE`, `KUBECLAW_COORDINATOR_DRAIN_SECONDS` and `KUBECLAW_POD_IP` in `coordinator.extraEnv`",
+            "`KUBECLAW_UNSTABLE_ALLOW_ACTIVE`, the hidden variable that gated",
+        ],
+    );
+    assert_mentions(
+        "CHANGELOG.md [Unreleased]",
+        &changelog,
+        &["## [Unreleased] ### Added - None. ## [0.1.0] - unreleased"],
+    );
+    assert_mentions(
+        "docs/capability-author-guide.md",
+        &read_norm("docs/capability-author-guide.md"),
+        &[
+            "**A coordinator failover looks like a restart.**",
+            "the turn is resumed by another coordinator from its stored transcript",
+        ],
+    );
+}
+
+#[test]
+fn the_gate_documents_the_ha_run_replacing_shard_2() {
+    assert_mentions(
+        "e2e/gate.sh",
+        &read_norm("e2e/gate.sh"),
+        &[
+            "THE HA GATE RUN (HA-D28)",
+            "It REPLACES shard 2",
+            "names them in the \"dropped (fixture-less profile ...)\" line",
+            "`replica_*` stems",
+        ],
+    );
+}

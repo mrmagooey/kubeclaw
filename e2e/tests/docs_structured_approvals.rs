@@ -97,7 +97,7 @@ fn install_chain_documents_grant_label_changelog_and_state() {
         &[
             "### From structured approvals, `docs/specs/2026-11-20-v2-structured-approvals.md`",
             "MERGED to main 2026-11-20",
-            "No cross-replica wake",
+            "No cross-replica wake in single mode",
             "A coordinator restart cancels every pending approval",
             "invisible to the user API",
             "Operator identity",

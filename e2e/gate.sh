@@ -98,6 +98,13 @@ CLUSTER_ALL="$(comm -23 <(echo "$ALL") <(echo "$NOCLUSTER"))"
 # and the shard-1-only stems (gate/shard1-only.txt: files that reach a host fixture) are dropped on a fixture-less profile
 # (KUBECLAW_E2E_HOST_FIXTURES=0). Both lists are built from the stems of existing files, so a drop can never name an unknown stem. The
 # dropped stems are named in the selection output ("dropped ...") and a `--tier files` request for one is refused, never silently emptied.
+# THE HA GATE RUN (HA-D28): the HA profile is KUBECLAW_E2E_COORDINATOR_REPLICAS=3 on the fixture-less profile `kubeclaw-e2e-2` (it
+# applies e2e/manifests-ha; INSTALL "Running several coordinators (active mode)" describes the setting it exercises). It REPLACES shard 2
+# of the sharded gate while it runs: a fourth cluster does not fit the host, so the cluster of shard 2 serves as the HA profile for the
+# run and is not available as an ordinary shard meanwhile. Being fixture-less (KUBECLAW_E2E_HOST_FIXTURES=0) it drops the shard-1-only
+# stems and names them in the "dropped (fixture-less profile ...)" line of the selection output. What the gate does TODAY on that
+# profile: `ha_*` are selected, and the `replica_*` stems (the two-replica smoke tests of R3 to R10, written for e2e/manifests-replicas)
+# are NOT dropped; dropping them on the HA profile is a pending change.
 DROPPED_HA=""; DROPPED_FIX=""
 if [ "${HARNESS_COORDINATOR_REPLICAS}" != 3 ]; then
   DROPPED_HA="$(grep '^ha_' <<<"$CLUSTER_ALL" || true)"
