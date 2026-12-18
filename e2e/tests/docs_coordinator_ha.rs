@@ -52,7 +52,7 @@ fn install_documents_the_full_stop_the_drain_and_the_release_rule() {
             "answers busy: retry, a peer serves it",
             "ends the process at once with exit code 130",
             "`KUBECLAW_COORDINATOR_DRAIN_SECONDS is ignored in single mode`",
-            "about eight minutes in the worst case",
+            "up to the drain window while that pod finishes its turns",
             "Releases: stop or roll.",
             "`waiting for a full stop: this release carries a migration; scale the coordinator to 0, apply, scale up`",
             "`the database schema N is newer than this binary (M): run the newer image or restore the database`",
@@ -72,7 +72,8 @@ fn install_documents_connections_and_what_differs_between_coordinators() {
         &[
             "**`max_connections` of Postgres (or of the session-mode pooler's server side) must be at least N x (pool + 5) + 10**",
             "Three replicas at the default are 3 x 15 = 45",
-            "size for N + 1",
+            "up to 2N coordinators can be connected at once",
+            "6 x (10 + 5) + 10 = 100",
             "`kubeclaw-readiness`",
             "`kubeclaw-instance-lock`",
             "`kubeclaw-leader`",
