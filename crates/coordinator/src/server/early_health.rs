@@ -146,7 +146,9 @@ impl EarlyHealth {
         if let Some(old) = self.forward.take() {
             old.abort();
         }
-        // The old forwarder may have fired already (a signal between bind and handoff): then the listener is closing, as before.
+        // The old forwarder may have fired already (a signal between bind and handoff): then the listener is closing, as before. That
+        // pre-handoff window (a signal between the release gate and `start_blob`) closes the early listener at once, so `/readyz` is
+        // unreachable for the rest of that short startup and its exit; accepted (HA R11 T4/T5, parked).
         drop(forward_shutdown(stop, self.local.clone())); // detached: ends when `stop` fires
         self.task
             .take()
@@ -286,10 +288,12 @@ mod tests {
         let app = Router::new().route("/x", axum::routing::get(|| async { "new" }));
         let task = early.handoff(app, stop);
         signal.fire();
+        // A deterministic settle: with the clock paused this sleep ends only once every other task is idle, so a listener that
+        // followed the signal would have finished by then. No connection is open yet, so no server timer is advanced.
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::resume();
         let client = reqwest::Client::new();
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
         assert_eq!(get(&client, addr, "/x").await, (200, "new".into()));
         assert!(
             !task.is_finished(),

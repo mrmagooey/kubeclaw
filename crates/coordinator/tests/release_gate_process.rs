@@ -197,14 +197,12 @@ async fn a_stale_or_stopped_peer_does_not_hold_the_gate() {
     .await
     .unwrap();
     let stopped = Peer::start(&pool, 118, "active").await;
-    let stopped_id = stopped.id;
     stopped.stop(&pool).await;
     let single = Peer::start(&pool, 118, "single").await;
     single.stop(&pool).await;
     let mut c = Coordinator::launch_active(&url);
     c.wait_ready(START);
     assert!(applied(&pool, 119).await);
-    assert_ne!(stale.id, stopped_id);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -302,9 +300,11 @@ async fn a_database_newer_than_the_binary_exits_70_naming_both_versions() {
         let st = c.wait_exit(Duration::from_secs(60));
         assert_eq!(st.code(), Some(70), "{st}\n{}", c.log());
         let log = c.log();
-        let known = kubeclaw_store::known_schema_version().to_string();
-        assert!(log.contains("99999") && log.contains(&known), "{log}");
-        assert!(log.contains("newer than this binary"), "{log}");
+        let known = kubeclaw_store::known_schema_version();
+        let refused = format!(
+            "the database schema 99999 is newer than this binary ({known}): run the newer image or restore the database"
+        );
+        assert!(log.contains(&refused), "{log}");
         assert!(!c.grpc_accepts());
     }
     assert_eq!(live_rows(&pool).await, 0);

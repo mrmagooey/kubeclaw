@@ -1054,7 +1054,7 @@ async fn replica_b(w: &W, owner: Uuid) -> (std::net::SocketAddr, String) {
         grpc_port: 9004,
         tls: false,
         binary_version: "0.1.0".into(),
-        schema_version: 119,
+        schema_version: i32::try_from(kubeclaw_store::known_schema_version()).unwrap(),
         mode: "active".into(),
     };
     register(&w.pool, &new(owner, w.addr.port())).await.unwrap();

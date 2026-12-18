@@ -505,6 +505,51 @@ async fn replica_role(pool: &PgPool, url: &str) -> (String, String) {
     (role.clone(), format!("postgres://{role}:{rest}"))
 }
 
+/// Drops the [`replica_role`] roles when the test ends, passed or failed (roles belong to the cluster, not to the test database). Never
+/// panics: a failure leaves a role behind and says so.
+struct Roles {
+    url: String,
+    names: Vec<String>,
+}
+
+impl Drop for Roles {
+    fn drop(&mut self) {
+        let (url, names) = (self.url.clone(), std::mem::take(&mut self.names));
+        let dropped = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                let Ok(pool) = PgPool::connect(&url).await else {
+                    eprintln!("could not connect to drop the roles {names:?}");
+                    return;
+                };
+                for role in names {
+                    let _ = sqlx::query(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+                    )
+                    .bind(&role)
+                    .execute(&pool)
+                    .await;
+                    if let Err(e) = sqlx::query(&format!("DROP ROLE IF EXISTS {role}"))
+                        .execute(&pool)
+                        .await
+                    {
+                        eprintln!("dropping the role {role} failed: {e}");
+                    }
+                }
+            });
+        })
+        .join();
+        if dropped.is_err() {
+            eprintln!("dropping the replica roles panicked");
+        }
+    }
+}
+
 /// Every client connection of `role` on this database, by `application_name`.
 async fn budget_of(pool: &PgPool, role: &str) -> Budget {
     sqlx::query_as::<_, (String, i64)>(
@@ -585,7 +630,11 @@ const WATCHERS: usize = 5;
 async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve() {
     let _s = SERIAL.lock().await;
     let mut r = Rig::new(REPLICAS).await;
-    let mut roles = Vec::new();
+    // Declared after the rig, so dropped first: while the database is still there.
+    let mut roles = Roles {
+        url: r.url.clone(),
+        names: Vec::new(),
+    };
     for at in 0..REPLICAS {
         let (role, url) = replica_role(&r.pool, &r.url).await;
         let drain: &[(&str, &str)] = if at == REPLICAS - 1 {
@@ -595,8 +644,8 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
         };
         let mut env = vec![("KUBECLAW_DB_MAX_CONNECTIONS", "10")];
         env.extend_from_slice(drain);
+        roles.names.push(role.clone());
         r.launch_on(&url, true, &env).await;
-        roles.push(role);
     }
     // 12 held turns: 4 conversations of each replica's own channel, all held in the model at once.
     let mut held = Vec::new();
@@ -642,7 +691,7 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
         );
     }
     assert_eq!(r.stub.marked_calls(), REPLICAS);
-    for (at, role) in roles.iter().enumerate() {
+    for (at, role) in roles.names.iter().enumerate() {
         let in_use = r.reps[at].metric(POOL_IN_USE).expect("the pool gauge");
         assert!(
             in_use < 10.0,
@@ -670,15 +719,5 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
     drop(streams);
     for c in &mut r.reps {
         c.kill9();
-    }
-    for role in roles {
-        // Best effort: the backends of the killed replicas go away on their own; a role left behind dies with the container.
-        let _ = until("the replica's connections are gone", || async {
-            budget_of(&r.pool, &role).await.is_empty().then_some(())
-        })
-        .await;
-        let _ = sqlx::query(&format!("DROP ROLE {role}"))
-            .execute(&r.pool)
-            .await;
     }
 }
