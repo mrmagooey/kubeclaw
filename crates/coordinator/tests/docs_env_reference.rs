@@ -8,8 +8,6 @@ const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 /// Names that appear in the source but are not configuration the operator sets on that process: environment the
 /// coordinator injects into tool Jobs and workloads (the tool author guide documents them).
 const NOT_OPERATOR_CONFIG: &[&str] = &[
-    // Documented by R11 Task 22.
-    "KUBECLAW_COORDINATOR_DRAIN_SECONDS",
     "KUBECLAW_DELEGATION_TOKEN",
     "KUBECLAW_CHAT_BASE_URL",
     "KUBECLAW_GATEWAY_URL",
@@ -17,11 +15,6 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_SERVICE_URL",
     "KUBECLAW_PROXY_TOKEN",
     "KUBECLAW_PROXY_HOSTPORT",
-    // Hidden until R11 (HA-D27); R11 removes these entries and adds the INSTALL rows.
-    "KUBECLAW_COORDINATOR_MODE",
-    "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
-    "KUBECLAW_COORDINATOR_PEER_CONNECT_MS",
-    "KUBECLAW_POD_IP",
     // Permanently hidden test hooks (plan rulings 4 and 6): never documented for operators.
     "KUBECLAW_UNSTABLE_TEST_HOOKS",
     "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",

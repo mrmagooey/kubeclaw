@@ -182,3 +182,4 @@
 1900.00 ha_rolling 6 estimate
 780.00 ha_cross 6 estimate
 300.00 ha_adapters 2 estimate
+0.00 docs_coordinator_ha 5

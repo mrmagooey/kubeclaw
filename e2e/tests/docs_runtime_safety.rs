@@ -31,7 +31,7 @@ fn install_documents_the_singleton_lock_and_what_a_second_pod_does() {
             "about 25 s",
             "within about 8 s of the loss",
             "at most about 8 s",
-            "A future change between one replica and several is a full stop",
+            "A change between single and active mode is a full stop",
         ],
     );
 }
