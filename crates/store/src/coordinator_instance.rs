@@ -295,13 +295,14 @@ pub async fn owner_of_activity_run(
 
 /// The user an activity entry belongs to: the `principal_id` of the `turn` row with this id, else the `principal` of the background run
 /// whose `activity_turn_id` it is; `None` for an id that is neither. A delegated stream is followed to its owner only for an entry of a
-/// user the caller holds a grant on.
+/// user the caller holds a grant on. The turn is matched on its primary key through the canonical-uuid guard of [`lookup_turn_owner`].
 pub async fn activity_entry_principal(
     pool: &PgPool,
     entry_id: &str,
 ) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT principal_id FROM turn WHERE id::text = $1 \
+        "SELECT principal_id FROM turn \
+         WHERE id = CASE WHEN $1 ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN $1::uuid END \
          UNION ALL SELECT principal FROM agent_run WHERE activity_turn_id = $1 LIMIT 1",
     )
     .bind(entry_id)

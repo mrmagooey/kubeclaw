@@ -3,8 +3,9 @@
 use chrono::{Duration as Dur, Utc};
 use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
 use kubeclaw_store::coordinator_instance::{
-    self as ci, begin_drain, live_schema_peers, lookup_run_owner, lookup_turn_owner,
-    owner_of_activity_run, owner_of_ended_turn, register, NewInstance, OwnerLookup, OwnerRow,
+    self as ci, activity_entry_principal, begin_drain, live_schema_peers, lookup_run_owner,
+    lookup_turn_owner, owner_of_activity_run, owner_of_ended_turn, register, NewInstance,
+    OwnerLookup, OwnerRow,
 };
 use kubeclaw_store::turn::{activity_rows, ActivityFilter, ActivityKey};
 use kubeclaw_store::{
@@ -352,6 +353,49 @@ async fn owner_of_activity_run_matches_the_column_and_needs_an_alive_owner() {
         owner_of_activity_run(&w.pool, "entry-1").await.unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn activity_entry_principal_reads_the_turn_then_the_run_and_misses_cleanly() {
+    let w = world().await;
+    let owner = replica(&w, "10.6.6.6").await;
+    let bob = insert_user(&w.pool, "bob", None, "active").await;
+    // The turn branch: a turn row's own id.
+    let turn = Uuid::new_v4();
+    turn_row(&w, turn, "inbound", None, owner, bob, w.conv).await;
+    assert_eq!(
+        activity_entry_principal(&w.pool, &turn.to_string())
+            .await
+            .unwrap(),
+        Some(bob)
+    );
+    // The run branch: a background run's activity entry id, which no turn row holds.
+    let run = agent_run::insert(&w.pool, &run_of(&w), owner, Duration::from_secs(60), None)
+        .await
+        .unwrap();
+    let entry = Uuid::new_v4().to_string();
+    sqlx::query("UPDATE agent_run SET activity_turn_id = $2 WHERE id = $1")
+        .bind(run)
+        .bind(&entry)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        activity_entry_principal(&w.pool, &entry).await.unwrap(),
+        Some(w.user)
+    );
+    // Misses: an unknown uuid, a non-uuid id (never a cast error), and a turn id in upper case (not canonical).
+    for miss in [
+        Uuid::new_v4().to_string(),
+        "entry-1".to_string(),
+        turn.to_string().to_uppercase(),
+    ] {
+        assert_eq!(
+            activity_entry_principal(&w.pool, &miss).await.unwrap(),
+            None,
+            "{miss}"
+        );
+    }
 }
 
 #[tokio::test]
