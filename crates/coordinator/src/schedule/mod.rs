@@ -329,6 +329,10 @@ async fn fire_due_inner(
     Vec<(ScheduleId, FireOutcome)>,
     Vec<tokio::task::JoinHandle<()>>,
 )> {
+    // A draining replica fires nothing: the schedules stay due for its peers (HA-D22).
+    if deps.turn_control.is_draining() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let due = kubeclaw_store::schedule::due_schedules(&deps.pool, now).await?;
     // A schedule that is no longer due (cancelled, failed) ends its deferral episode.
     let still_due: HashSet<uuid::Uuid> = due.iter().map(|r| r.id.0).collect();

@@ -711,3 +711,27 @@ async fn a_mcp_cancel_through_a_ends_a_task_scope_call_in_flight_on_b() {
         .unwrap();
     cross_replica_mcp_cancel(&r, &token).await;
 }
+
+/// The probe is wired by `serve` in both modes: a single-mode binary measures a LISTEN round trip soon after it is ready (the first
+/// probe runs as soon as the connection is up) and has counted no miss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_mode_runs_the_probe_too() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let stub = LlmStub::start().await;
+    let mut c = Coordinator::launch(
+        &url,
+        &[("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", &stub.base_url())],
+    );
+    c.wait_ready(START);
+    until("a probe round trip is measured", || async {
+        (c.metric("kubeclaw_signal_bus_probe_roundtrip_seconds")? > 0.0).then_some(())
+    })
+    .await;
+    assert_eq!(
+        c.metric("kubeclaw_signal_bus_probe_failures_total"),
+        Some(0.0),
+        "{}",
+        c.log()
+    );
+}

@@ -81,7 +81,7 @@ static FORWARDED: CounterVec = CounterVec::new(
 );
 static NOT_OWNER: CounterVec = CounterVec::new(
     "kubeclaw_gateway_not_owner_total",
-    "Forwarded gateway calls this coordinator refused with 421 not_owner because it does not own the turn, by reason: not_live (the turn is not live here) or fenced (the turn was fenced here).",
+    "Forwarded gateway calls this coordinator refused with 421 not_owner because it does not own the turn, by reason: not_live (the turn is not live here), fenced (the turn was fenced here) or wrong_instance (the call named another instance).",
     &["reason"],
 );
 
@@ -175,7 +175,7 @@ pub fn record_forwarded(result: &'static str) {
     FORWARDED.inc(&[result]);
 }
 
-/// Counts one 421 `not_owner`; `reason` is `not_live` or `fenced`.
+/// Counts one 421 `not_owner`; `reason` is `not_live`, `fenced` or `wrong_instance`.
 pub fn record_not_owner(reason: &'static str) {
     NOT_OWNER.inc(&[reason]);
 }
@@ -315,7 +315,7 @@ pub fn render(out: &mut String) {
     ] {
         FORWARDED.with(&[result]);
     }
-    for reason in ["not_live", "fenced"] {
+    for reason in ["not_live", "fenced", "wrong_instance"] {
         NOT_OWNER.with(&[reason]);
     }
     REQUESTS.render(out);
@@ -409,7 +409,7 @@ mod tests {
                 "{result}"
             );
         }
-        for reason in ["not_live", "fenced"] {
+        for reason in ["not_live", "fenced", "wrong_instance"] {
             assert!(
                 text.contains(&format!(
                     "kubeclaw_gateway_not_owner_total{{reason=\"{reason}\"}} "

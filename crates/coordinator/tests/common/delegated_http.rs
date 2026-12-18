@@ -317,6 +317,32 @@ impl Sse {
         }
     }
 
+    /// Like [`Sse::keepalives`], but returns the frames that arrived meanwhile. A keepalive that begins after the call is queued behind
+    /// everything the server had already queued, so the frames returned are all it sent before then (an ordering barrier, not a duration).
+    pub async fn keepalives_recording(&mut self, n: usize) -> Vec<Frame> {
+        let (mut seen, mut frames) = (0, Vec::new());
+        while seen < n {
+            match self.raw(Duration::from_secs(30)).await {
+                Raw::Frame(f) if f.starts_with(':') => seen += 1,
+                Raw::Frame(f) => {
+                    let field = |k: &str| {
+                        f.lines()
+                            .find_map(|l| l.strip_prefix(k))
+                            .map(|s| s.trim().to_string())
+                    };
+                    frames.push(Frame {
+                        name: field("event:").unwrap_or_default(),
+                        id: field("id:"),
+                        data: serde_json::from_str(&field("data:").unwrap_or_default()).unwrap(),
+                    });
+                }
+                Raw::Timeout => panic!("no keepalive within 30 s"),
+                Raw::Closed => panic!("the stream ended"),
+            }
+        }
+        frames
+    }
+
     /// Waits for `n` keepalive comments: a keepalive tick that began after this call has reloaded the stream's grants.
     pub async fn keepalives(&mut self, n: usize) {
         let mut seen = 0;

@@ -77,6 +77,9 @@ fn spawn_outbound(
 /// (each polls), so it never ends the process.
 fn spawn_signal_bus(wiring: &Wiring, shutdown: &Shutdown) {
     wiring.signal_bus.spawn(wiring.config.database_url.clone(), shutdown.clone());
+    // Both modes (HA R11): a LISTEN connection can go deaf without an error; the probe notices and rebuilds it.
+    let probe = crate::signal_bus::Probe::new(wiring.pool.clone(), wiring.deps.background.instance_id());
+    wiring.signal_bus.spawn_probe(probe, shutdown.clone());
     wiring.gateway_state.spawn_mcp_cancel_listener(&wiring.signal_bus, shutdown.clone());
     if let Some(slots) = wiring.turn_control.db_slots() {
         slots.start(shutdown.clone());

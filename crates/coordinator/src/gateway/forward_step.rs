@@ -3,6 +3,7 @@
 //! A turn-mode call is served by the replica that owns its turn. The layer decides from the path ([`route_of`]) and the header-only
 //! token check, in this order, and every earlier exit leaves the request to the handler exactly as in single mode:
 //!
+//! 0. a call that names another instance in `x-kubeclaw-forward-to` ([`wrong_instance`]): 421 `not_owner` before the token is looked at.
 //! 1. no forwarder (single mode), another route, another method, a token that does not verify, a token that is not turn mode, or
 //!    one with no turn id: pass on. A bad token causes no database query and no connect.
 //! 2. [`LiveTurns::admit`] says `Admitted`: pass on (the common case reads nothing).
@@ -28,8 +29,8 @@ use super::permits::Pool;
 use super::wire::read_capped_body_with;
 use super::{metrics, GatewayState};
 use crate::forward::{
-    not_owner, owner_unavailable, passthrough_headers, ForwardOutcome, OwnerKey, PeerRequest, Port,
-    FORWARD_HEADER,
+    addressed_elsewhere, not_owner, owner_unavailable, passthrough_headers, ForwardOutcome,
+    OwnerKey, PeerRequest, Port, FORWARD_HEADER,
 };
 use crate::turn::live::Admission;
 
@@ -163,6 +164,9 @@ pub(crate) async fn layer(
     if state.forwarder().is_none() {
         return next.run(req).await;
     }
+    if let Some(refusal) = wrong_instance(&state, &req) {
+        return refusal;
+    }
     let Some(call) = call_of(&state, &req) else {
         return next.run(req).await;
     };
@@ -173,6 +177,20 @@ pub(crate) async fn layer(
         Plan::Refuse421(reason) => refuse_not_owner(&state, &call, reason),
         Plan::Forward => forward_call(&state, call, req, next).await,
     }
+}
+
+/// 421 for a turn route call that names another instance (R11 decision 3 / ruling 2 (M7)): before authentication, permits, audit or
+/// the body. Active mode only (the caller checked the forwarder). Other routes are not forwarded and do not carry the header.
+fn wrong_instance(state: &GatewayState, req: &Request) -> Option<Response> {
+    let route = route_of(req.uri().path())?;
+    let me = state.forwarder()?.me();
+    if !addressed_elsewhere(req.headers(), me) {
+        return None;
+    }
+    // Unauthenticated: debug only, so a caller cannot write a log line per request (`not_owner{reason="wrong_instance"}` counts it).
+    tracing::debug!(route = ?route, "gateway call refused: it names another instance");
+    metrics::record_not_owner("wrong_instance");
+    Some(not_owner(route.shape()))
 }
 
 /// 421, before anything of the call is applied (the handler never runs). A fenced turn is stopped here.

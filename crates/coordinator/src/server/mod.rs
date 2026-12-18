@@ -3,9 +3,11 @@
 
 pub mod catalog;
 pub mod db;
+pub mod drain;
 pub mod early_health;
 pub mod loops;
 pub mod params;
+pub mod release_gate;
 pub mod serve;
 pub mod wiring;
 

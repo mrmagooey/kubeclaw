@@ -589,6 +589,29 @@ pub async fn claim(db: impl PgExecutor<'_>, id: i64, me: uuid::Uuid) -> anyhow::
     Ok(frame.flatten())
 }
 
+/// [`claim`] fenced on the target session: claims the row only while `session` is still a row of `me` in `channel_session`. A draining
+/// replica deletes its session rows before closing the streams (HA-D22), so a drain pass that read the row earlier claims nothing and
+/// the row stays pending for a peer. `None` when the row is gone, sent, claimed, or the session is no longer open on `me`.
+pub async fn claim_on_session(
+    db: impl PgExecutor<'_>,
+    id: i64,
+    me: uuid::Uuid,
+    session: uuid::Uuid,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let frame: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "WITH old AS (SELECT o.id, o.end_frame FROM channel_outbound o WHERE o.id = $1 AND o.state = 'pending' AND o.sent_at IS NULL \
+                      AND EXISTS (SELECT 1 FROM channel_session cs WHERE cs.session_id = $3 AND cs.instance = $2) FOR UPDATE OF o) \
+         UPDATE channel_outbound o SET state = 'sent', sent_at = now(), done_at = now(), claimed_by = $2, end_frame = NULL \
+         FROM old WHERE o.id = old.id RETURNING old.end_frame",
+    )
+    .bind(id)
+    .bind(me)
+    .bind(session)
+    .fetch_optional(db)
+    .await?;
+    Ok(frame.flatten())
+}
+
 /// The adapter acked the End: keep a tombstone (state `sent`, frame nulled) so the unique key still dedupes a second End. `true` iff
 /// THIS instance's pending End row existed.
 pub async fn ack_keep(

@@ -443,6 +443,29 @@ pub async fn set_result_preview_if_empty(pool: &PgPool, id: Uuid, text: &str) ->
         > 0)
 }
 
+/// Records the activity entry id of a run (`activity_turn_id`, migration 0119) at its start, so a replica that does not hold the run can find
+/// its owner from the entry id (HA R11 decision 11). Only a `running` row owned by `owner` in `execution` is touched; returns whether it was.
+pub async fn set_activity_turn_id(
+    pool: &PgPool,
+    run: Uuid,
+    owner: Uuid,
+    execution: i64,
+    turn_id: &str,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE agent_run SET activity_turn_id = $2 \
+         WHERE id = $1 AND status = 'running' AND owner_instance = $3 AND execution = $4::bigint",
+    )
+    .bind(run)
+    .bind(turn_id)
+    .bind(owner)
+    .bind(execution)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
 /// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row owned by `owner` is
 /// touched (L5).

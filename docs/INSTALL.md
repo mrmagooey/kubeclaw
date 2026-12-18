@@ -4982,6 +4982,9 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_coordinator_leader` | gauge | 1 while this coordinator is the leader (always 1 in a shipped install, where the one coordinator is the leader by construction), 0 otherwise |
 | `kubeclaw_signal_bus_reconnects_total` | counter | Times the dedicated Postgres LISTEN connection was re-established after the first successful connect |
 | `kubeclaw_signal_bus_connected` | gauge | 1 while that LISTEN connection is up, 0 otherwise (background work then runs on its polls) |
+| `kubeclaw_signal_bus_probe_failures_total` | counter | LISTEN probes whose own ping was sent but did not come back in time; each rebuilds the LISTEN connection, so each also counts in `kubeclaw_signal_bus_reconnects_total` |
+| `kubeclaw_signal_bus_probe_send_failures_total` | counter | LISTEN probes skipped because the ping could not be sent (no pool connection in time, or a send error); the LISTEN connection is left alone |
+| `kubeclaw_signal_bus_probe_roundtrip_seconds` | gauge | Seconds the last successful LISTEN probe took from NOTIFY to delivery on the LISTEN connection |
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |

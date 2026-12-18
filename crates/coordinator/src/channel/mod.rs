@@ -363,6 +363,10 @@ impl ChannelService for ChannelServiceImpl {
         &self,
         request: Request<Streaming<ChannelMsg>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        // A draining replica takes no new stream (HA-D22): the adapter reconnects elsewhere.
+        if self.deps.turn_control.is_draining() {
+            return Err(Status::unavailable("draining"));
+        }
         // Presence-only check here; the per-instance *value* check
         // (`auth::verify_channel_credential`) happens once the first
         // frame names an instance_id, inside `handle_connection` below.

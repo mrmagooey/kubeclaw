@@ -431,6 +431,10 @@ pub async fn deliver_pending_and_wait_groups(
 
 async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Pass> {
     let mut pass = Pass { rows: Vec::new(), groups: Vec::new(), turns: Vec::new() };
+    // A draining replica starts no delivery: its peers take them (HA-D22).
+    if deps.turn_control.is_draining() {
+        return Ok(pass);
+    }
     // The GROUP pass runs first (spec 4.4): readiness and detach, then the due groups. A failed group read is logged and the pass
     // moves on: it must never stop the ungrouped per-row deliveries of this tick (the next tick retries the groups).
     match task_group::mark_ready_groups(&deps.pool, GROUP_BATCH).await {

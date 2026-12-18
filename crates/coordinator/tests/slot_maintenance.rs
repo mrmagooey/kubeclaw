@@ -518,6 +518,7 @@ async fn retention_skips_a_conversation_with_a_running_or_queued_row_on_any_repl
         Caps {
             per_key: 8,
             per_owner: 4,
+            force_queued: false,
         },
     )
     .await

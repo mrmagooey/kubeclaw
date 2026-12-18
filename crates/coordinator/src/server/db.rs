@@ -2,20 +2,25 @@
 //!
 //! Order (HA-D4, HA-D26), in both modes: the lock stage (single: the blocking singleton lock first, then the instance session; active:
 //! the instance and leader sessions, no singleton lock), the pooler self-check, the instance lock; the health-only listener; the pool,
-//! migrations, the replica row, the readiness checker and the samplers. A second pod waiting on the singleton lock binds nothing.
+//! the newer-schema refusal and the release gate (HA-D6: it waits not ready, before any migration), migrations, the replica row, the
+//! readiness checker and the samplers. A second pod waiting on the singleton lock binds nothing.
 
 use anyhow::Context;
 use kubeclaw_broker::shutdown::Shutdown;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
+use std::str::FromStr;
 use uuid::Uuid;
 
-use super::EarlyHealth;
+use super::{release_gate, EarlyHealth};
 use crate::config::CoordinatorMode;
 use crate::readiness::Readiness;
 use crate::replica::{open_instance_session, InstanceLockHeld, Replica, StartupRefused};
 use crate::singleton::{self, Acquired, SingletonLock};
 use crate::CoordinatorConfig;
+
+/// The `application_name` of the pool's connections (HA R11 decision 15).
+const POOL_APPLICATION_NAME: &str = "kubeclaw-coordinator";
 
 /// What stage 2 produced.
 pub struct Database {
@@ -123,12 +128,27 @@ async fn database_stage(
     locks: Locks,
     readiness: Readiness,
     early_health: Option<EarlyHealth>,
-) -> anyhow::Result<Database> {
+    shutdown: Shutdown,
+) -> anyhow::Result<Option<Database>> {
+    let options = PgConnectOptions::from_str(&config.database_url)
+        .context("parsing the database url")?
+        .application_name(POOL_APPLICATION_NAME);
     let pool = PgPoolOptions::new()
         .max_connections(config.db_max_connections)
-        .connect(&config.database_url)
+        .connect_with(options)
         .await
         .context("connecting to Postgres")?;
+    // Before the gate: a database newer than this binary can never be migrated by it, so no waiting helps (exit 70).
+    release_gate::refuse_newer_schema(
+        kubeclaw_store::applied_schema_version_or_none(&pool)
+            .await
+            .context("reading the applied schema version")?,
+        kubeclaw_store::known_schema_version(),
+    )?;
+    // The release gate and the mode gate (HA-D6): before the replica row exists, so a waiting binary shows no row.
+    if !release_gate::wait(&pool, config, &readiness, shutdown).await? {
+        return Ok(None);
+    }
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;
@@ -160,13 +180,13 @@ async fn database_stage(
     }
     // No approval sweep here: a live peer may own pending approvals. Recovery cancels the pending approvals of a dead owner's turns
     // (per recovered turn, and `cancel_pending_for_dead_owners`; docs/specs/2026-12-11-v2-coordinator-ha.md HA-D5).
-    Ok(Database {
+    Ok(Some(Database {
         pool,
         readiness,
         singleton,
         replica,
         early_health,
-    })
+    }))
 }
 
 /// [`open_database_with_tls`] with the listener TLS loaded from `config.listener_tls` here (tests; the binary passes the acceptor
@@ -204,13 +224,15 @@ async fn open_with(
     let readiness = Readiness::new(crate::readiness::CHECK_INTERVAL);
     readiness.set_phase("migrating");
     let early_health = if bind_early {
-        EarlyHealth::bind(config, tls, readiness.clone(), shutdown).await
+        EarlyHealth::bind(config, tls, readiness.clone(), shutdown.clone()).await
     } else {
         None
     };
-    Ok(Opened::Ready(Box::new(
-        database_stage(config, locks, readiness, early_health).await?,
-    )))
+    let Some(database) = database_stage(config, locks, readiness, early_health, shutdown).await?
+    else {
+        return Ok(Opened::Shutdown);
+    };
+    Ok(Opened::Ready(Box::new(database)))
 }
 
 impl Database {

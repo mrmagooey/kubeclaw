@@ -13,7 +13,7 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Router;
-use kubeclaw_broker::shutdown::Shutdown;
+use kubeclaw_broker::shutdown::{Shutdown, Trigger};
 use tokio::task::JoinHandle;
 
 use super::serve::HEADER_READ_TIMEOUT;
@@ -27,6 +27,11 @@ pub struct EarlyHealth {
     /// The serving task; `None` once handed off. Dropping an `EarlyHealth` that was never handed off aborts it, so a startup error
     /// leaves no detached listener on the probe port.
     task: Option<JoinHandle<()>>,
+    /// What the listener stops on. Before the handoff the forwarder fires it with the process signal (a signal during startup closes
+    /// the listener); [`EarlyHealth::handoff`] re-points the forwarder at the derived `stop`, so the listener serves through the drain
+    /// (HA-D22). Held here and by the forwarder, so the channel never reads as "trigger dropped".
+    local: Arc<Trigger>,
+    forward: Option<JoinHandle<()>>,
 }
 
 impl Drop for EarlyHealth {
@@ -34,7 +39,18 @@ impl Drop for EarlyHealth {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        if let Some(forward) = self.forward.take() {
+            forward.abort();
+        }
     }
+}
+
+/// Fires `local` once `from` has fired.
+fn forward_shutdown(from: Shutdown, local: Arc<Trigger>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        from.wait().await;
+        local.fire();
+    })
 }
 
 /// What every path but `/healthz` and `/readyz` answers until the handoff.
@@ -84,6 +100,9 @@ impl EarlyHealth {
             }
         };
         let addr = listener.local_addr().ok()?;
+        let (local_trigger, local) = Shutdown::channel();
+        let local_trigger = Arc::new(local_trigger);
+        let forward = forward_shutdown(shutdown, local_trigger.clone());
         let current = Arc::new(RwLock::new(early_router(readiness, health)));
         let swappable = {
             let current = current.clone();
@@ -100,7 +119,7 @@ impl EarlyHealth {
         tracing::info!(%addr, "early health listener serving /healthz and /readyz");
         let task = tokio::spawn(async move {
             if let Err(e) =
-                crate::net::serve_maybe_tls(listener, swappable, HEADER_READ_TIMEOUT, shutdown, tls)
+                crate::net::serve_maybe_tls(listener, swappable, HEADER_READ_TIMEOUT, local, tls)
                     .await
             {
                 tracing::error!(error = %e, "blob upload server exited");
@@ -110,6 +129,8 @@ impl EarlyHealth {
             addr,
             current,
             task: Some(task),
+            local: local_trigger,
+            forward: Some(forward),
         })
     }
 
@@ -118,9 +139,17 @@ impl EarlyHealth {
         self.addr
     }
 
-    /// Swaps the served router to `app` and returns the serving task: the listener never closes, so there is no gap.
-    pub fn handoff(mut self, app: Router) -> JoinHandle<()> {
+    /// Swaps the served router to `app` and returns the serving task: the listener never closes, so there is no gap. From here on the
+    /// listener closes with `stop` (the derived signal that fires after the drain), not with the process signal.
+    pub fn handoff(mut self, app: Router, stop: Shutdown) -> JoinHandle<()> {
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = app;
+        if let Some(old) = self.forward.take() {
+            old.abort();
+        }
+        // The old forwarder may have fired already (a signal between bind and handoff): then the listener is closing, as before. That
+        // pre-handoff window (a signal between the release gate and `start_blob`) closes the early listener at once, so `/readyz` is
+        // unreachable for the rest of that short startup and its exit; accepted (HA R11 T4/T5, parked).
+        drop(forward_shutdown(stop, self.local.clone())); // detached: ends when `stop` fires
         self.task
             .take()
             .expect("the serving task is present until the handoff")
@@ -233,11 +262,48 @@ mod tests {
         let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
         assert_eq!(raw_get(&mut conn, "/x").await, (503, "starting".into()));
         let app = Router::new().route("/x", axum::routing::get(|| async { "new" }));
-        let task = early.handoff(app);
+        let (_stop_trigger, stop) = Shutdown::channel();
+        let task = early.handoff(app, stop);
         assert!(!task.is_finished(), "the serving task keeps running");
         assert_eq!(raw_get(&mut conn, "/x").await, (200, "new".into()));
         let fresh = reqwest::Client::new();
         assert_eq!(get(&fresh, addr, "/x").await, (200, "new".into()));
+    }
+
+    /// HA-D22: before the handoff the process signal closes the listener; after it only `stop` does.
+    #[tokio::test]
+    async fn after_the_handoff_the_listener_follows_stop_not_the_process_signal() {
+        let (signal, shutdown) = Shutdown::channel();
+        let early = EarlyHealth::bind_addr(
+            addr_of("127.0.0.1:0"),
+            None,
+            Readiness::new(Duration::from_secs(3)),
+            LoopHealth::fixed(vec![]),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let addr = early.addr();
+        let (stop_trigger, stop) = Shutdown::channel();
+        let app = Router::new().route("/x", axum::routing::get(|| async { "new" }));
+        let task = early.handoff(app, stop);
+        signal.fire();
+        // A deterministic settle: with the clock paused this sleep ends only once every other task is idle, so a listener that
+        // followed the signal would have finished by then. No connection is open yet, so no server timer is advanced.
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let client = reqwest::Client::new();
+        assert_eq!(get(&client, addr, "/x").await, (200, "new".into()));
+        assert!(
+            !task.is_finished(),
+            "the process signal alone must not stop the listener"
+        );
+        stop_trigger.fire();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the listener closes with stop")
+            .unwrap();
     }
 
     #[tokio::test]

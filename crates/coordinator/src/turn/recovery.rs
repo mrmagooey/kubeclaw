@@ -115,6 +115,9 @@ pub struct Recovery {
     /// Test hook of the claim: called before every claim transaction; `true` makes that claim fail as a database error would.
     #[doc(hidden)]
     pub claim_fault: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Test hook: every claim batch parks after its drain check, before its transaction: `(reached, release)` (`notify_one` both).
+    #[doc(hidden)]
+    pub claim_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     /// The first wait before a startup claim retry (doubles each retry); tests shorten it.
     #[doc(hidden)]
     pub retry_base: Duration,
@@ -156,6 +159,7 @@ impl Recovery {
             sweep_hook: None,
             resume_fault: None,
             claim_fault: None,
+            claim_pause: None,
             retry_base: STARTUP_RETRY_BASE,
         }
     }
@@ -602,6 +606,13 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
         settled: Vec::new(),
         err: None,
     };
+    // Counted before the drain flag is read and held for the whole pass: the drain's final `admitted_by` clear waits for a claim that
+    // started before the flag, so no claim lands after it (HA-D22). It waits on nothing itself.
+    let _in_flight = rec.deps.turn_control.admissions_in_flight();
+    // A draining replica claims nothing: its peers take every row (HA-D22).
+    if rec.deps.turn_control.is_draining() {
+        return out;
+    }
     let mut remaining = if startup {
         STARTUP_CLAIM_LIMIT
     } else {
@@ -627,7 +638,10 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
                 wait_ms = wait.as_millis() as u64,
                 "startup turn recovery: retrying the claim"
             );
-            tokio::time::sleep(wait).await;
+            // The guard above is held through the wait: a drain that starts meanwhile ends it, and no retry follows (HA R11 fix wave M6).
+            if !wait_unless_draining(&rec.deps.turn_control, wait).await {
+                break;
+            }
             out.err = None;
         }
         let me = rec.deps.background.instance_id();
@@ -672,6 +686,24 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
     out
 }
 
+/// Waits `wait`, looking at the drain flag every [`DRAIN_LOOK_EVERY`]; `false` as soon as the replica drains.
+async fn wait_unless_draining(control: &crate::turn::control::TurnControl, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if control.is_draining() {
+            return false;
+        }
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        tokio::time::sleep(left.min(DRAIN_LOOK_EVERY)).await;
+    }
+}
+
+/// How often a startup claim retry's wait looks at the drain flag.
+const DRAIN_LOOK_EVERY: Duration = Duration::from_millis(100);
+
 /// The batch loop of [`claim_and_admit`]; `rows.0` collects the rows whose savepoint rolled back, `rows.1` the rows the preference held.
 async fn claim_batches(
     rec: &Recovery,
@@ -683,6 +715,13 @@ async fn claim_batches(
 ) {
     while *remaining > 0 {
         let take = (*remaining).min(CLAIM_BATCH);
+        if rec.deps.turn_control.is_draining() {
+            break;
+        }
+        if let Some((reached, release)) = &rec.claim_pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         let exclude: Vec<Uuid> = failed.iter().chain(deferred.iter()).copied().collect();
         let batch = match claim_batch(rec, dead, pref, take, &exclude).await {
             Ok(b) => b,
@@ -778,7 +817,8 @@ pub async fn recover_startup(
 /// `running` on purpose.
 async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
     let control = &rec.deps.turn_control;
-    if control.is_shut_down() {
+    // A draining replica's handed rows are `queued` with no waiter on purpose: the sweep must not end them.
+    if control.is_shut_down() || control.is_draining() {
         return Vec::new();
     }
     let pool = &rec.deps.pool;

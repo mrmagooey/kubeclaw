@@ -33,7 +33,7 @@ pub struct DbSlots {
     cancel: Arc<KeyedWaiters<Uuid>>,
     waiting: AtomicUsize,
     /// The turn ids a [`wait`](Self::wait) is running for (see [`Self::is_waiting`]).
-    waiting_ids: Mutex<HashSet<Uuid>>,
+    waiting_ids: Arc<Mutex<HashSet<Uuid>>>,
     passes: AtomicUsize,
     /// Taken by [`start`](Self::start).
     subs: Mutex<Option<Subs>>,
@@ -56,17 +56,18 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Lists a turn id in [`DbSlots::waiting_ids`] for as long as it lives, whatever way its wait ends (return, cancel, abort).
-struct WaitingId<'a>(&'a Mutex<HashSet<Uuid>>, Uuid);
+/// Lists a turn id in [`DbSlots::waiting_ids`] for as long as it lives, whatever way its wait ends (return, cancel, abort). Taken
+/// before an admission commits ([`DbSlots::listed`]) and moved into the wait, so the orphan sweep never sees a row without it.
+pub struct WaitingId(Arc<Mutex<HashSet<Uuid>>>, Uuid);
 
-impl<'a> WaitingId<'a> {
-    fn new(ids: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Self {
+impl WaitingId {
+    fn new(ids: &Arc<Mutex<HashSet<Uuid>>>, id: Uuid) -> Self {
         ids.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
-        WaitingId(ids, id)
+        WaitingId(ids.clone(), id)
     }
 }
 
-impl Drop for WaitingId<'_> {
+impl Drop for WaitingId {
     fn drop(&mut self) {
         self.0
             .lock()
@@ -85,7 +86,7 @@ impl DbSlots {
             queue: KeyedWaiters::new(),
             cancel: KeyedWaiters::new(),
             waiting: AtomicUsize::new(0),
-            waiting_ids: Mutex::new(HashSet::new()),
+            waiting_ids: Arc::new(Mutex::new(HashSet::new())),
             passes: AtomicUsize::new(0),
             subs: Mutex::new(Some((bus.subscribe(), bus.subscribe()))),
             dispatchers: Mutex::new(Vec::new()),
@@ -153,6 +154,12 @@ impl DbSlots {
             .collect()
     }
 
+    /// Lists `turn` as waited from now until the returned handle drops: taken BEFORE the admission of a queued row commits and moved
+    /// into its [`DbWait`], so no sweep sees the committed row without a waiter (R7 carry).
+    pub fn listed(&self, turn: Uuid) -> WaitingId {
+        WaitingId::new(&self.waiting_ids, turn)
+    }
+
     /// Whether a wait is running for `id` right now.
     pub fn is_waiting(&self, id: Uuid) -> bool {
         self.waiting_ids
@@ -183,8 +190,20 @@ impl DbSlots {
         f: Fence,
         adm: Admission,
     ) -> Grant {
+        let listed = self.listed(f.turn);
+        self.wait_listed(listed, control, key, f, adm).await
+    }
+
+    /// [`wait`](Self::wait) for a row already listed through [`listed`](Self::listed).
+    pub async fn wait_listed(
+        self: &Arc<Self>,
+        _listed: WaitingId,
+        control: &Arc<TurnControl>,
+        key: SlotKey,
+        f: Fence,
+        adm: Admission,
+    ) -> Grant {
         let _counted = Waiting::new(&self.waiting);
-        let _listed = WaitingId::new(&self.waiting_ids, f.turn);
         let mut queue = self
             .queue
             .register(key_hash(&key.channel_instance, &key.conversation_ref));
@@ -216,6 +235,11 @@ impl DbSlots {
         if control.is_shut_down() {
             return Some(Err(Denied::Shutdown));
         }
+        // A pass already past this check can still promote: the row then goes `running` here with its admitter intact, which is safe
+        // (the drain waits for running turns, and the invariant is only that no QUEUED row keeps `admitted_by = me`).
+        if control.is_draining() {
+            return self.drain_pass(f).await;
+        }
         let promoted = promote(&self.pool, f, LEASE).await;
         if promoted.is_ok() && episode.observe(false) == Transition::Recovered {
             tracing::info!(turn_id = %f.turn, "promoting a queued turn works again");
@@ -235,6 +259,19 @@ impl DbSlots {
                 } else {
                     tracing::debug!(error = %e, turn_id = %f.turn, "promoting a queued turn failed again; the next pass retries");
                 }
+                None
+            }
+        }
+    }
+
+    /// The pass of a waiter on a draining replica (HA-D22): nothing is promoted (a peer claims the row, the drain cleared its admitter).
+    /// Over once the row has ended or another owner or execution holds it.
+    async fn drain_pass(&self, f: &Fence) -> Option<Grant> {
+        match store::get(&self.pool, f.turn).await {
+            Ok(Some(r)) if r.state != TurnState::Ended && Fence::of(&r) == *f => None,
+            Ok(_) => Some(Err(Denied::Fenced)),
+            Err(e) => {
+                tracing::debug!(error = %e, turn_id = %f.turn, "reading a queued turn during the drain failed; the next pass retries");
                 None
             }
         }
@@ -320,6 +357,7 @@ pub struct RowWait {
     key: SlotKey,
     fence: Fence,
     adm: Admission,
+    listed: WaitingId,
 }
 
 pub struct LocalWait {
@@ -329,7 +367,7 @@ pub struct LocalWait {
 }
 
 impl DbWait {
-    /// The wait of a `queued` row held under `fence` ([`DbSlots::wait`]).
+    /// The wait of a `queued` row held under `fence` ([`DbSlots::wait`]); the row is listed as waited from now on.
     pub fn row(
         slots: Arc<DbSlots>,
         control: Arc<TurnControl>,
@@ -337,12 +375,24 @@ impl DbWait {
         fence: Fence,
         adm: Admission,
     ) -> DbWait {
+        let listed = slots.listed(fence.turn);
+        Self::listed_row(slots, control, (key, fence, adm), listed)
+    }
+
+    /// [`row`](Self::row) for a row listed earlier through [`DbSlots::listed`] (before its admission committed).
+    pub fn listed_row(
+        slots: Arc<DbSlots>,
+        control: Arc<TurnControl>,
+        (key, fence, adm): (SlotKey, Fence, Admission),
+        listed: WaitingId,
+    ) -> DbWait {
         DbWait::Row(Box::new(RowWait {
             slots,
             control,
             key,
             fence,
             adm,
+            listed,
         }))
     }
 
@@ -365,8 +415,9 @@ impl DbWait {
                     key,
                     fence,
                     adm,
+                    listed,
                 } = *w;
-                slots.wait(&control, key, fence, adm).await
+                slots.wait_listed(listed, &control, key, fence, adm).await
             }
             DbWait::Local(w) => {
                 let LocalWait {

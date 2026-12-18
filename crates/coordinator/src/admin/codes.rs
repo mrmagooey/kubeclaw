@@ -68,6 +68,11 @@ pub const CODES: &[CodeSpec] = &[
     ),
     c("invalid_request", 400, "the request is malformed"),
     c(
+        "not_owner",
+        421,
+        "the request names another coordinator instance than this one",
+    ),
+    c(
         "not_supported",
         501,
         "the policy engine of this installation cannot answer a dry run (`POST /admin/authz/check`, effective permissions on a channel)",
@@ -789,6 +794,7 @@ mod tests {
             "CONFLICT" => 409,
             "PAYLOAD_TOO_LARGE" => 413,
             "UNSUPPORTED_MEDIA_TYPE" => 415,
+            "MISDIRECTED_REQUEST" => 421,
             "UNPROCESSABLE_ENTITY" => 422,
             "TOO_MANY_REQUESTS" => 429,
             "INTERNAL_SERVER_ERROR" => 500,

@@ -352,6 +352,7 @@ async fn seed_dead_queued(w: &World, text: &str, age_secs: f64) -> Uuid {
         kubeclaw_store::turn_slot::Caps {
             per_key: 8,
             per_owner: 4,
+            force_queued: false,
         },
     )
     .await

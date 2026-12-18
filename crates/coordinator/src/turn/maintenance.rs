@@ -100,6 +100,10 @@ pub async fn acquire(
     holder: &'static str,
     require_empty: bool,
 ) -> Option<MaintenanceSlot> {
+    // A draining replica starts no maintenance (HA-D22): busy, so the caller retries or skips.
+    if control.is_draining() {
+        return None;
+    }
     let id = Uuid::new_v4();
     let active = control.db_slots().zip(control.instance_id());
     let admission = Admission {

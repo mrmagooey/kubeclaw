@@ -8,6 +8,8 @@ const INSTALL: &str = include_str!("../../../docs/INSTALL.md");
 /// Names that appear in the source but are not configuration the operator sets on that process: environment the
 /// coordinator injects into tool Jobs and workloads (the tool author guide documents them).
 const NOT_OPERATOR_CONFIG: &[&str] = &[
+    // Documented by R11 Task 22.
+    "KUBECLAW_COORDINATOR_DRAIN_SECONDS",
     "KUBECLAW_DELEGATION_TOKEN",
     "KUBECLAW_CHAT_BASE_URL",
     "KUBECLAW_GATEWAY_URL",

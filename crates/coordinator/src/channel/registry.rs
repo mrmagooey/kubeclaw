@@ -231,6 +231,47 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Closes every local session whose instance is not in `busy` (the drain, HA-D22): each session's presence row is removed before its
+    /// stream is closed, so peers stop routing to it first. Returns how many were closed. Touches no database pool connection beyond the
+    /// row deletes, which share one [`crate::replica::HEARTBEAT_BOUND`] (see [`Self::close_sessions_except_by`]).
+    pub async fn close_sessions_except(&self, busy: &std::collections::HashSet<String>, reason: &str) -> usize {
+        let rows_by = tokio::time::Instant::now() + crate::replica::HEARTBEAT_BOUND;
+        self.close_sessions_except_by(busy, reason, rows_by).await
+    }
+
+    /// [`Self::close_sessions_except`] with the row deletes bounded by `rows_by` (HA R11 fix wave I3): a delete still running then is
+    /// abandoned and the stream closed anyway; the local mapping is already gone, and the session watch removes the ghost row.
+    pub async fn close_sessions_except_by(
+        &self,
+        busy: &std::collections::HashSet<String>,
+        reason: &str,
+        rows_by: tokio::time::Instant,
+    ) -> usize {
+        let targets: Vec<(String, SessionId)> = {
+            let instances = self.instances.lock().unwrap();
+            instances
+                .iter()
+                .filter(|(id, _)| !busy.contains(*id))
+                .flat_map(|(id, st)| st.sessions.iter().map(|s| (id.clone(), s.id)))
+                .collect()
+        };
+        let mut closed = 0;
+        for (instance, session) in targets {
+            if let Some(p) = self.presence() {
+                if tokio::time::timeout_at(rows_by, p.unregister_now(session))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(instance_id = %instance, ?session, "removing a closing session's row timed out; the session watch removes the ghost row");
+                }
+            }
+            if self.close_session(&instance, session, reason) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// The local routing target's id, `None` when no session is attached.
     pub fn current_session_id(&self, instance_id: &str) -> Option<SessionId> {
         let instances = self.instances.lock().unwrap();

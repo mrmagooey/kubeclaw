@@ -46,6 +46,8 @@ pub fn admission_key(instance: &str, conversation_ref: &str) -> String {
 pub struct Caps {
     pub per_key: i64,
     pub per_owner: i64,
+    /// The admitting replica is draining (HA-D22): the row is stored `queued` even when the key is free, so a peer runs it.
+    pub force_queued: bool,
 }
 
 /// What [`admit_active`] did.
@@ -241,7 +243,7 @@ async fn admit_locked(
             return Ok(Admit::Duplicate);
         }
     }
-    if !busy {
+    if !busy && !caps.force_queued {
         let mut sp = sqlx::Connection::begin(&mut *conn).await?;
         match insert_row(&mut sp, row, TurnState::Running).await {
             Ok(_) => {

@@ -43,6 +43,9 @@ impl LockProbe for NoProbe {
     }
 }
 
+/// The `application_name` of the probe's connection.
+pub const LOCK_PROBE_APPLICATION_NAME: &str = "kubeclaw-lock-probe";
+
 /// Probes through one lazily opened connection of its own.
 pub struct PgLockProbe {
     url: String,
@@ -60,7 +63,9 @@ impl PgLockProbe {
     async fn probe_once(&self, owner: Uuid) -> anyhow::Result<bool> {
         let mut guard = self.conn.lock().await;
         if guard.is_none() {
-            *guard = Some(crate::singleton::connect_session(&self.url).await?);
+            *guard = Some(
+                crate::singleton::connect_session(&self.url, LOCK_PROBE_APPLICATION_NAME).await?,
+            );
         }
         let conn = guard.as_mut().expect("connected above");
         let name = instance_lock_name(owner);

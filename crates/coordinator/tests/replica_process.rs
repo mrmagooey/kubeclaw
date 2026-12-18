@@ -515,7 +515,7 @@ async fn a_database_with_an_unknown_newer_migration_exits_non_zero_and_never_ser
         assert!(Instant::now() < deadline, "did not exit\n{}", c.log());
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert!(!st.success(), "{st}");
+    assert_eq!(st.code(), Some(70), "{st}\n{}", c.log());
     let log = c.log();
     assert!(
         log.contains("99999"),

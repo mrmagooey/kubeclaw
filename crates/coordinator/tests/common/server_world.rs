@@ -55,6 +55,7 @@ pub fn params(config: CoordinatorConfig) -> StartupParams {
         thinking_budget: None,
         large_attachment_max_bytes: kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES,
         default_system_prompt: None,
+        drain: std::time::Duration::ZERO,
     }
 }
 

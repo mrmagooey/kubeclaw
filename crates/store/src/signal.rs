@@ -37,10 +37,12 @@ pub enum Channel {
     McpCancel,
     /// Payload: the session id (HA-D15).
     Session,
+    /// Payload: `<instance uuid>:<sequence>` (the LISTEN round-trip probe; a replica answers only to its own).
+    Ping,
 }
 
 impl Channel {
-    pub const ALL: [Channel; 8] = [
+    pub const ALL: [Channel; 9] = [
         Channel::Cancel,
         Channel::Queue,
         Channel::Approval,
@@ -49,6 +51,7 @@ impl Channel {
         Channel::Registry,
         Channel::McpCancel,
         Channel::Session,
+        Channel::Ping,
     ];
 
     /// The Postgres channel name.
@@ -62,6 +65,7 @@ impl Channel {
             Channel::Registry => "kc_registry",
             Channel::McpCancel => "kc_mcp_cancel",
             Channel::Session => "kc_session",
+            Channel::Ping => "kc_ping",
         }
     }
 
@@ -86,14 +90,16 @@ pub async fn notify(conn: &mut PgConnection, c: Channel, payload: &str) -> sqlx:
     Ok(())
 }
 
+/// `pg_notify` on a connection taken from `pool`, outside any transaction, with the failure returned (an acquire timeout or a send
+/// error). For a caller that must tell "not sent" from "sent and not answered".
+pub async fn notify_pool_checked(pool: &PgPool, c: Channel, payload: &str) -> sqlx::Result<()> {
+    let mut conn = pool.acquire().await?;
+    notify(&mut conn, c, payload).await
+}
+
 /// A best-effort `pg_notify` outside any transaction (advisory signals); a failure is logged at DEBUG.
 pub async fn notify_pool(pool: &PgPool, c: Channel, payload: &str) {
-    let result = async {
-        let mut conn = pool.acquire().await?;
-        notify(&mut conn, c, payload).await
-    }
-    .await;
-    if let Err(e) = result {
+    if let Err(e) = notify_pool_checked(pool, c, payload).await {
         tracing::debug!(error = %e, channel = c.name(), "signal notify failed");
     }
 }
@@ -143,7 +149,7 @@ pub fn bus_pool(url: &str) -> anyhow::Result<PgPool> {
         .connect_lazy_with(options))
 }
 
-/// The dedicated LISTEN connection: one connection outside any shared pool, all eight channels, server-side keepalives.
+/// The dedicated LISTEN connection: one connection outside any shared pool, every channel, server-side keepalives.
 pub struct Listener {
     url: String,
     /// `None` after an error: the next `recv` builds a fresh listener and reports [`Event::Reconnected`]. sqlx's own retry after a
@@ -172,6 +178,22 @@ impl Listener {
             url: url.to_string(),
             inner: Some(Self::open(url).await?),
         })
+    }
+
+    /// Drops the connection: the next [`recv`](Self::recv) opens a fresh one, listens again and reports [`Event::Reconnected`]. The
+    /// probe's answer to a connection that is up but no longer hears anything.
+    pub fn invalidate(&mut self) {
+        self.inner = None;
+    }
+
+    /// Stops listening on every channel while the connection stays up: the listener then hears nothing and raises no error, which is
+    /// what the probe exists to catch. Test only.
+    #[doc(hidden)]
+    pub async fn unlisten_all(&mut self) -> anyhow::Result<()> {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.unlisten_all().await.context("UNLISTEN *")?;
+        }
+        Ok(())
     }
 
     /// The next event. A lost connection is reported as [`Event::Reconnected`] once it has been re-established and every channel

@@ -15,7 +15,9 @@ use axum::routing::{any, get};
 use axum::Router;
 use common::forward_world::{messages_body, metric_value, new_turn_id, post_json, send, World};
 use futures::StreamExt;
-use kubeclaw_coordinator::forward::{OwnerKey, OwnerSource, PeerAddr, PgOwners, FORWARD_HEADER};
+use kubeclaw_coordinator::forward::{
+    Lookup, OwnerKey, OwnerSource, PeerAddr, PgOwners, FORWARD_HEADER,
+};
 use kubeclaw_coordinator::turn::lease::LeaseClock;
 use kubeclaw_coordinator::turn::live::{LiveTurns, StopReason};
 use uuid::Uuid;
@@ -374,6 +376,41 @@ async fn a_gateway_call_for_a_turn_owned_by_a_sent_to_b_succeeds_and_counts_agai
 }
 
 #[tokio::test]
+async fn a_finished_foreground_runs_token_does_not_end_its_running_parent_on_a_non_owner() {
+    // HA R11 fix wave I1: a foreground run shares its parent's turn id, so its `Ended` must not be cached for the parent.
+    let _s = SERIAL.lock().await;
+    let w = World::new().await;
+    let (a, b) = (w.replica().await, w.replica().await);
+    let turn = new_turn_id();
+    let _guard = w.own_turn(&a, &turn).await;
+    let run =
+        common::runs_world::insert_run(&w.pool, "u", common::runs_world::RunKind::Agent, None)
+            .await;
+    sqlx::query("UPDATE agent_run SET status = 'completed', owner_instance = $2, started_at = now(), ended_at = now() WHERE id = $1")
+        .bind(run)
+        .bind(a.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = messages(b.addr, &w.mint_turn_token(&turn, Some(run)), &[]).await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (401, "turn_ended"),
+        "{}",
+        r.text
+    );
+    let ok = forwarded("ok");
+    let r = messages(b.addr, &w.mint_turn_token(&turn, None), &[]).await;
+    assert_eq!(
+        r.status, 200,
+        "the parent turn is still forwarded: {}",
+        r.text
+    );
+    assert_eq!(a.live.nested_calls(&turn), Some(1), "served by A");
+    assert_eq!(forwarded("ok") - ok, 1.0);
+}
+
+#[tokio::test]
 async fn a_large_response_streams_through_the_forwarder_without_buffering() {
     let _s = SERIAL.lock().await;
     let w = World::new().await;
@@ -591,14 +628,17 @@ struct Takeover {
 
 #[async_trait]
 impl OwnerSource for Takeover {
-    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Option<PeerAddr>> {
+    async fn lookup(&self, key: &OwnerKey) -> anyhow::Result<Lookup> {
         if self.n.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Ok(Some(self.first.clone()));
+            return Ok(Lookup::Peer(self.first.clone()));
         }
         if let Some(f) = self.then.lock().unwrap().take() {
             f();
         }
         self.inner.lookup(key).await
+    }
+    async fn is_alive(&self, instance: Uuid) -> anyhow::Result<bool> {
+        self.inner.is_alive(instance).await
     }
 }
 

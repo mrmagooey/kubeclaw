@@ -32,6 +32,7 @@ const OTHER: Uuid = Uuid::from_u128(2);
 const CAPS: Caps = Caps {
     per_key: 8,
     per_owner: 4,
+    force_queued: false,
 };
 const HOUR: Duration = Duration::from_secs(3600);
 const WITHIN: Duration = Duration::from_secs(10);
