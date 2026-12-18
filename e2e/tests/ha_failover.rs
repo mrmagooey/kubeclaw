@@ -16,7 +16,9 @@
 //     its own followed log holds the `turn fenced` line). The pause outlasts the base liveness budget (about 30 s), so the test first
 //     rolls the template to a liveness failureThreshold of 30 and restores the original probe on drop.
 //   * `a_postgres_restart_makes_every_replica_exit_70_and_running_turns_resume_once`: one running turn per replica; Postgres is
-//     SIGKILLed in place (data kept); every coordinator container exits 70 and restarts; each running turn spends exactly one resume.
+//     SIGKILLed in place (data kept); every coordinator container exits 70 (read from each process's own followed log, not from
+//     `lastState`, which a second start that meets Postgres still down overwrites) and restarts; each running turn spends exactly one
+//     resume.
 //
 // Races are forced by order (kill, pause/unpause, a held model answer), never by sleeps; every wait has a deadline. Coordinator logs
 // are followed during the run (`PodLogs`) and printed on failure, because the pods that matter are restarted under the test.
@@ -38,6 +40,8 @@ use support::*;
 
 const USER: &str = "ha-failover-user";
 const MAY_OR_MAY_NOT: &str = "may or may not have completed";
+/// The ERROR line `singleton::run_loop` logs right before the loss action exits the process with code 70.
+const LOCK_LOST_LINE: &str = "the lock session is lost; marking shutdown and exiting";
 
 /// Cleans the channels at start and on drop, then waits for the three replicas (a failed test must not leave the next one short).
 struct CleanOnExit {
@@ -519,12 +523,24 @@ fn a_postgres_restart_makes_every_replica_exit_70_and_running_turns_resume_once(
                 || Ok(coordinator_container_state(pod).ok().filter(|s| s.0 > *was)),
                 || format!("{:?}", coordinator_container_state(pod)),
             )?;
-            assert_eq!(
-                code,
-                Some(70),
-                "{pod} exited 70 on the database loss (restart count {count}; the exit code is lastState.terminated of the FIRST observed \
-                 restart, so a second crash with another code before this poll also fails here: see the followed log {pod}#{was})"
-            );
+            // The exit code is read from the process that held the turn, not from `lastState`: a restarted process that meets Postgres
+            // still unreachable exits again (code 1) and overwrites `lastState` before a poll may see the 70. The followed log of the
+            // run `{pod}#{was}` is that process's own: its lock-loss line is logged right before `process_loss_action` exits 70, and
+            // no other path logs it.
+            let key = format!("{pod}#{was}: ");
+            let lost = wait_until(
+                &format!("{pod}#{was} logging the lock-session loss (exit 70)"),
+                Duration::from_secs(30),
+                Duration::from_secs(1),
+                || {
+                    Ok(logs
+                        .grep(LOCK_LOST_LINE)
+                        .into_iter()
+                        .find(|l| l.starts_with(&key)))
+                },
+                || format!("{pod}: restart count {count}, lastState exit code {code:?}"),
+            )?;
+            eprintln!("{pod} exited 70 on the database loss: {lost}");
         }
         drop(entries);
         for s in sent {
