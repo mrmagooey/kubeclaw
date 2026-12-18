@@ -2,7 +2,8 @@
 //!
 //! Order (HA-D4, HA-D26), in both modes: the lock stage (single: the blocking singleton lock first, then the instance session; active:
 //! the instance and leader sessions, no singleton lock), the pooler self-check, the instance lock; the health-only listener; the pool,
-//! migrations, the replica row, the readiness checker and the samplers. A second pod waiting on the singleton lock binds nothing.
+//! the newer-schema refusal and the release gate (HA-D6: it waits not ready, before any migration), migrations, the replica row, the
+//! readiness checker and the samplers. A second pod waiting on the singleton lock binds nothing.
 
 use anyhow::Context;
 use kubeclaw_broker::shutdown::Shutdown;

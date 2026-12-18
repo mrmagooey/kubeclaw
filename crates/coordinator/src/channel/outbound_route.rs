@@ -636,6 +636,9 @@ impl ActiveOutbound {
             }
         };
         if row.redeliver && slot.features.acks {
+            // No session fence here: if the stream closes between the local check and the send, the frame is lost on this replica, but
+            // `mark_sent` leaves the row `pending` with `next_resend_at` set, and the resend pass sends it on the session that is then
+            // current (a peer's), at most one resend backoff late. At least once, never lost.
             slot.permit.send(Ok(*msg));
             channel_outbound::mark_sent(&self.pool, row.id).await?;
         } else {

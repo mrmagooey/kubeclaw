@@ -33,7 +33,8 @@ use crate::gateway::error::ErrorShape;
 
 /// The guard header: its value is the forwarding replica's instance id. A receiver that sees it never forwards again.
 pub const FORWARD_HEADER: &str = "x-kubeclaw-forwarded";
-/// Names the instance a forwarded call is meant for (HA-D24, active mode only): a receiver that is another instance answers 421.
+/// Names the instance a forwarded call is meant for (R11 decision 3 / ruling 2 (M7), active mode only): a receiver that is another
+/// instance answers 421.
 pub const FORWARD_TO_HEADER: &str = "x-kubeclaw-forward-to";
 /// How long an owner answer is reused. Keyed by turn id, or by run id when the token names an agent run.
 pub const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -435,7 +436,7 @@ impl Forwarder {
     }
 
     /// [`Forwarder::send`] with the liveness watch: every `watch_every` until the response head arrives, `peer` is checked alive
-    /// ([`Forwarder::owner_alive`], shared by every call waiting on it); if it is not the attempt is dropped (the connection closes)
+    /// ([`Forwarder::owner_alive`], shared by every call waiting on it); if it is not alive, the attempt is dropped (the connection closes)
     /// and `OwnerGone` returned.
     /// The aborted instance is `peer.instance`. The send keeps being polled while the liveness read runs, and a head that is ready
     /// when the read says "not alive" wins. A failed or timed-out read does not abort. Once the head has arrived the body streams with no

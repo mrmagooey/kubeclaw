@@ -179,8 +179,8 @@ pub(crate) async fn layer(
     }
 }
 
-/// 421 for a turn route call that names another instance (HA-D24): before authentication, permits, audit or the body. Active mode
-/// only (the caller checked the forwarder). Other routes are not forwarded and do not carry the header.
+/// 421 for a turn route call that names another instance (R11 decision 3 / ruling 2 (M7)): before authentication, permits, audit or
+/// the body. Active mode only (the caller checked the forwarder). Other routes are not forwarded and do not carry the header.
 fn wrong_instance(state: &GatewayState, req: &Request) -> Option<Response> {
     let route = route_of(req.uri().path())?;
     let me = state.forwarder()?.me();

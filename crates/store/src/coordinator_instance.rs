@@ -176,7 +176,7 @@ pub struct OwnerRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerLookup {
     Alive(OwnerRow),
-    /// The turn is `ended` / the run is not `running`. Terminal, so a caller may cache it.
+    /// The turn is `ended` / the run's status is terminal (not `pending`, `running` or `waiting`). Terminal, so a caller may cache it.
     Ended,
     /// Missing, a maintenance row, a non-uuid id, or an owner that is stopped or stale. Never cache this.
     NoLiveOwner,
@@ -200,7 +200,7 @@ pub async fn lookup_turn_owner(pool: &PgPool, turn_id: &str) -> anyhow::Result<O
     Ok(classify(row))
 }
 
-/// The owner of the agent run `run` (HA R11): `Ended` when its status is not `running`.
+/// The owner of the agent run `run` (HA R11): `Ended` when its status is terminal (not `pending`, `running` or `waiting`).
 pub async fn lookup_run_owner(pool: &PgPool, run: Uuid) -> anyhow::Result<OwnerLookup> {
     let row: Option<OwnerProbe> = sqlx::query_as(&format!(
         "SELECT (r.status NOT IN ('pending', 'running', 'waiting')) AS ended, c.id AS instance, c.pod_ip, c.gateway_port, c.admin_port \

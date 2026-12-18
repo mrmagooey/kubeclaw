@@ -250,7 +250,8 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
         }
         return resp;
     }
-    // A forwarded activity call that names another instance is refused before anything else (HA-D24, active mode only).
+    // A forwarded activity call that names another instance is refused before anything else (R11 decision 3 / ruling 2 (M7), active
+    // mode only).
     if let Some(e) = super::activity_forward::wrong_instance(&st.state, req.headers(), template) {
         return e.into_response();
     }

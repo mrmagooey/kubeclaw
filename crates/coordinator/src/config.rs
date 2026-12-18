@@ -1152,6 +1152,9 @@ pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::
     }
 }
 
+/// The active-mode drain window when `KUBECLAW_COORDINATOR_DRAIN_SECONDS` is unset.
+pub const DEFAULT_DRAIN_SECONDS: u64 = 120;
+
 /// `KUBECLAW_COORDINATOR_DRAIN_SECONDS`: how long an active replica drains after a stop signal, `0..=600`, default 120.
 /// Single mode has no drain: a valid value is ignored (one INFO line) and the result is 0; an unparsable or out-of-range value
 /// fails startup in both modes.
@@ -1165,9 +1168,6 @@ pub fn parse_drain(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode) -> anyh
     }
     Ok(std::time::Duration::from_secs(seconds))
 }
-
-/// The active-mode drain window when `KUBECLAW_COORDINATOR_DRAIN_SECONDS` is unset.
-pub const DEFAULT_DRAIN_SECONDS: u64 = 120;
 
 /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook): default 2000, `500..=10000`.
 pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {

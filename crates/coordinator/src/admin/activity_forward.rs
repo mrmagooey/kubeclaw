@@ -232,7 +232,7 @@ const _: () = assert!((MAX_LIMIT as i64) < ACTIVITY_ROWS_MAX);
 /// through different replicas can therefore repeat or skip an entry whose two keys straddle the cursor. The window is the lag between the
 /// row's time and the hub's (milliseconds in practice). Aligning the hub to the row's times (open with the row's start, end with the end
 /// `UPDATE`'s `RETURNING ended_at`) touches every end path of a turn and of a run, so it is not done here; pinned by
-/// `entries_whose_hub_and_row_times_differ_can_repeat_across_replicas`.
+/// `entries_whose_hub_and_row_times_differ_can_be_skipped_across_replicas`.
 pub(super) async fn active_entries(
     state: &AdminState,
     reader: &Reader,
@@ -363,7 +363,9 @@ pub(super) fn list_order_key(s: &TurnSummary) -> Vec<String> {
 
 /// The turn id as it sorts in a list key: the store breaks ties by `id DESC` and the keys sort ascending, so a uuid's hex digits are
 /// complemented (`0` <-> `f`, `a` <-> `5`, dashes stay) and written in upper case, which tells it from the plain id of a cursor issued
-/// before R11 (always lower case); decoding applies the same map. Any other id (a hub entry may have one) is kept.
+/// before R11 (always lower case); decoding applies the same map. Any other id (a hub entry may have one) is kept. The discriminator
+/// relies on turn ids being v4: the version nibble `4` always flips to `B`, so a flipped id always has an upper-case letter. A future
+/// non-v4 id whose flipped form has no letter would be read as a pre-R11 cursor and land off by one on ties only.
 fn descending_id(id: &str) -> String {
     match Uuid::parse_str(id) {
         Ok(u) => flip_hex(&u.to_string()).to_ascii_uppercase(),
