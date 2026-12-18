@@ -474,6 +474,8 @@ pub struct TurnControl {
 pub struct AdmissionCount {
     in_flight: std::sync::atomic::AtomicUsize,
     settled: Notify,
+    /// Test signal: `admissions_settled` is parked on a non-zero count (a stored permit, `notify_one`).
+    parked: Notify,
 }
 
 /// Held by `enter_active` from before its transaction to after the commit.
@@ -1425,8 +1427,15 @@ impl TurnControl {
             if self.admissions.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 return;
             }
+            self.admissions.parked.notify_one();
             notified.await;
         }
+    }
+
+    /// Test signal: resolves once `admissions_settled` has parked waiting for an admission (the drain is at that wait).
+    #[doc(hidden)]
+    pub async fn admissions_settle_parked(&self) {
+        self.admissions.parked.notified().await;
     }
 
     /// Test hook: the next admission stops before its transaction commits. Returns `(reached, release)`: `reached` is notified when an

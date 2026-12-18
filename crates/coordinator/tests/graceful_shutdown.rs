@@ -4,6 +4,8 @@
 //! period. Needs Postgres (shared fixture) but no cluster: the Kubernetes
 //! client is built from a fake kubeconfig and never dialled.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -325,4 +327,70 @@ async fn every_always_on_background_loop_is_running_on_metrics() {
     assert!(st.success(), "expected exit 0, got {st}");
     let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
     assert!(!log.contains("ended outside shutdown"), "a loop was reported dead on a clean shutdown:\n{log}");
+}
+
+/// HA R11 Task 5 (HA-D22): a second signal during an active replica's drain exits 130 at once, without waiting out the window. The
+/// turn is held in a gated model stub that never answers, so the 60 s drain window is what the second signal cuts short.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_during_the_drain_force_exits_130() {
+    use common::binary::{http_get, Coordinator as Bin};
+    use common::llm_stub::LlmStub;
+    use common::process::{
+        connect, insert_instance_and_user, replica_id, send_inbound, until, START,
+    };
+    use kubeclaw_test_support::fixtures::grant_role;
+
+    const CHAN: &str = "chan-d";
+    let (url, guard) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let user = insert_instance_and_user(&pool, CHAN).await;
+    grant_role(&pool, "user", &user.to_string(), "llm:messages").await;
+    grant_role(&pool, "channel_instance", CHAN, "llm:messages").await;
+    let stub = LlmStub::gated().await;
+    let base = stub.base_url();
+    let mut c = Bin::launch_active_with(
+        &url,
+        &[
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", base.as_str()),
+            ("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "60"),
+        ],
+    );
+    c.wait_ready(START);
+    let adapter = connect(&c.grpc, CHAN).await;
+    send_inbound(&adapter, "conv-d", "k-1").await;
+    stub.wait_calls(1).await;
+
+    let id = replica_id(&pool, &c.grpc).await;
+    c.sigterm();
+    // The drain began once the replica's own row says so. (`/readyz` on the blob port cannot be the signal: in the real binary that
+    // listener is the early-health one and stops with the process signal; see the fix report.)
+    until("the replica row says draining", || {
+        let early = c
+            .exited()
+            .map(|st| format!("exited during the drain: {st}\n{}", c.log()));
+        assert!(early.is_none(), "{early:?}");
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT draining_since IS NOT NULL FROM coordinator_instance WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .then_some(())
+        }
+    })
+    .await;
+    assert!(
+        matches!(http_get(&c.gateway, "/healthz"), Some((200, _))),
+        "the gateway keeps answering during the drain\n{}",
+        c.log()
+    );
+    assert!(c.exited().is_none(), "the drain waits for the held turn");
+
+    c.sigterm();
+    let st = c.wait_exit(Duration::from_secs(10));
+    assert_eq!(st.code(), Some(130), "{st}\n{}", c.log());
+    drop((adapter, stub, guard));
 }

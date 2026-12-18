@@ -72,7 +72,11 @@ async fn the_stop_signal_fires_only_after_the_drain_and_listeners_keep_serving_u
     .expect("every listener published its address")
     .unwrap()
     .to_owned();
-    let (gateway, blob) = (bound.gateway.unwrap(), bound.blob.unwrap());
+    let (gateway, blob, admin) = (
+        bound.gateway.unwrap(),
+        bound.blob.unwrap(),
+        bound.admin.unwrap(),
+    );
 
     trigger.fire();
     let deadline = Instant::now() + WAIT;
@@ -95,10 +99,10 @@ async fn the_stop_signal_fires_only_after_the_drain_and_listeners_keep_serving_u
         200,
         "the blob listener answers during the drain"
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !server.is_finished(),
-        "serve must not return while a turn runs inside the window"
+    assert_eq!(
+        get(format!("http://{admin}/healthz")).await.0,
+        200,
+        "the admin listener answers during the drain"
     );
     assert!(
         control.is_draining() && !control.is_shut_down(),
@@ -118,5 +122,11 @@ async fn the_stop_signal_fires_only_after_the_drain_and_listeners_keep_serving_u
             .await
             .is_err(),
         "the gateway stopped after the drain"
+    );
+    assert!(
+        reqwest::get(format!("http://{admin}/healthz"))
+            .await
+            .is_err(),
+        "the admin listener closed once serve returned"
     );
 }

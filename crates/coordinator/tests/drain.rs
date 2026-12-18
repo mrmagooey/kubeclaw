@@ -30,6 +30,21 @@ fn targets<'a>(w: &'a World, n: &'a Node, readiness: &'a Readiness) -> Targets<'
     }
 }
 
+/// Asserts, without any wall-clock wait, that the drain is past marking itself draining and still has not returned.
+async fn still_pending<F>(run: &mut F, readiness: &Readiness)
+where
+    F: std::future::Future<Output = DrainReport> + Unpin,
+{
+    tokio::select! {
+        report = &mut *run => panic!("the drain returned while a turn runs: {report:?}"),
+        () = until("the drain marks readiness draining", || async { readiness.is_draining() }) => {}
+    }
+    assert!(
+        futures::poll!(&mut *run).is_pending(),
+        "the drain must wait for the running turn"
+    );
+}
+
 async fn queued_admitters(w: &World) -> Vec<Option<uuid::Uuid>> {
     sqlx::query_scalar(
         "SELECT admitted_by FROM turn WHERE conversation_ref = $1 AND state = 'queued'",
@@ -44,36 +59,42 @@ async fn queued_admitters(w: &World) -> Vec<Option<uuid::Uuid>> {
 async fn an_admission_straddling_begin_drain_never_leaves_admitted_by_me() {
     let w = World::new().await;
     let n = w.node(true).await;
+    // Alice's turn is held in the model for the whole test, so the drain has a reason to stay open for its 60 s window.
     n.say(ALICE_NATIVE, ROOM, "k1", "first").await;
+    w.llm.wait_started(1).await;
     let (reached, release) = n.control.pause_admission_before_commit();
     n.send(Node::inbound(BOB_NATIVE, ROOM, "k2", "second"))
         .await;
     reached.notified().await;
     let readiness = Readiness::new(Duration::from_secs(3));
     let t = targets(&w, &n, &readiness);
-    let draining = run_with(&t, Duration::from_millis(400));
+    let draining = run_with(&t, Duration::from_secs(60));
     tokio::pin!(draining);
-    // The drain parks at `admissions_settled`, with the flag set and its first clear done; the admission is still uncommitted.
-    let release_once_flagged = async {
-        until("the drain flag is set", || async {
-            n.control.is_draining()
-        })
-        .await;
+    let steps = async {
+        // The drain parks at `admissions_settled`: the flag is set, its first clear is done and the admission is still uncommitted.
+        n.control.admissions_settle_parked().await;
+        assert!(n.control.is_draining());
         assert!(
             queued_admitters(&w).await.is_empty(),
             "nothing is committed yet"
         );
         release.notify_one();
+        // The admission commits `admitted_by = me`; only the clear after `admissions_settled` can null it while the turn still runs.
+        until("the straddling admission is cleared", || async {
+            queued_admitters(&w).await == vec![None]
+        })
+        .await;
     };
-    let (report, ()) = tokio::join!(&mut draining, release_once_flagged);
-    let admitters = queued_admitters(&w).await;
-    assert_eq!(
-        admitters,
-        vec![None],
-        "the straddling admission was cleared by the second clear: {report:?}"
-    );
-    assert!(report.cleared >= 1, "{report:?}");
+    tokio::select! {
+        report = &mut draining => panic!("the drain finished while Alice's turn runs: {report:?}"),
+        () = steps => {}
+    }
+    assert_eq!(n.control.counts().running, 1, "Alice's turn still runs");
     w.llm.release(8);
+    let report = tokio::time::timeout(Duration::from_secs(30), draining)
+        .await
+        .expect("the drain ends with the turn");
+    assert!(report.cleared >= 1, "{report:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -125,12 +146,7 @@ async fn drain_waits_for_a_running_turn_and_returns_when_it_ends() {
     let t = targets(&w, &n, &readiness);
     let run = run_with(&t, Duration::from_secs(60));
     tokio::pin!(run);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut run)
-            .await
-            .is_err(),
-        "the drain must wait for the running turn"
-    );
+    still_pending(&mut run, &readiness).await;
     w.llm.release(8);
     let report: DrainReport = tokio::time::timeout(Duration::from_secs(30), run)
         .await
@@ -174,9 +190,7 @@ async fn drain_closes_idle_instances_sessions_at_once_and_busy_ones_when_their_t
     let t = targets(&w, &busy, &busy_readiness);
     let run = run_with(&t, Duration::from_secs(60));
     tokio::pin!(run);
-    assert!(tokio::time::timeout(Duration::from_millis(500), &mut run)
-        .await
-        .is_err());
+    still_pending(&mut run, &busy_readiness).await;
     assert_eq!(sessions(&busy), 1, "a busy instance's session stays open");
     assert_eq!(
         busy.control.running_instances(),
