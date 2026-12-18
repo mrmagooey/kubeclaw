@@ -1424,7 +1424,7 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
     assert!(!sb.log().contains("kustomize"), "{}", sb.log());
     // A single-replica apply clears the 2-replica test's leftover env (an idempotent unset) after the last apply.
-    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE-";
+    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-";
     let log = sb.log();
     assert_eq!(log.matches(unset).count(), 1, "{log}");
     assert!(log.rfind("apply -k").unwrap() < log.find(unset).unwrap(), "{log}");
@@ -1433,6 +1433,12 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     let out = lib_bash(&sb2, "KUBECLAW_E2E_COORDINATOR_REPLICAS=2; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!sb2.log().contains("set env"), "{}", sb2.log());
+
+    // The 3-replica HA profile sets mode and drain itself too, and is left alone.
+    let sb3 = Sandbox::new();
+    let out = lib_bash(&sb3, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!sb3.log().contains("set env"), "{}", sb3.log());
 
     // The rewrite on the real manifests leaves no fixture-subnet address behind and changes nothing else.
     let mut text = String::new();
@@ -1798,4 +1804,55 @@ fn a_background_step_that_fails_during_a_foreground_wait_ends_the_script_early()
     assert!(!out.status.success());
     assert!(stdout(&out).contains("[bad] early-fail") && !stdout(&out).contains("not-reached"), "{}", stdout(&out));
     assert!(t0.elapsed() < Duration::from_secs(20), "noticed only after the wait: {:?}", t0.elapsed());
+}
+
+#[test]
+fn replicas_3_applies_manifests_ha() {
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_check_shard_config; harness_overlay_dir");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "manifests-ha");
+    for (n, dir) in [("1", "manifests"), ("2", "manifests-replicas")] {
+        let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; harness_overlay_dir"));
+        assert_eq!(stdout(&out).trim(), dir);
+    }
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=4; source \"$1/harness-lib.sh\"; harness_check_shard_config");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("must be 1, 2 or 3"), "{}", stderr(&out));
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("manifests-ha"), "{}", sb.log());
+}
+
+#[test]
+fn the_restore_runs_only_for_one_replica_and_unsets_mode_and_drain() {
+    let lib = std::fs::read_to_string(e2e_root().join("harness-lib.sh")).unwrap();
+    assert!(lib.contains("if [ \"${HARNESS_COORDINATOR_REPLICAS}\" = 1 ]; then"), "restore must run for one replica only");
+    assert!(!lib.contains("COORDINATOR_REPLICAS}\" != 2"), "the old `!= 2` restore condition is back");
+    assert!(lib.contains("KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-"), "restore must unset mode and drain");
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    assert!(replicas.contains("&format!(\"{DRAIN_VAR}=0\")") && replicas.contains("&format!(\"{DRAIN_VAR}-\")"), "the switch helper sets drain 0 and removes it");
+    assert!(!replicas.contains("UNSTABLE_ALLOW_ACTIVE"), "the gate variable is gone (Task 15)");
+}
+
+#[test]
+fn pause_and_unpause_take_hex_ids_only() {
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    let start = replicas.find("fn container_cmd").expect("container_cmd");
+    let body = &replicas[start..start + 400];
+    assert!(body.contains("is_ascii_hexdigit"), "{body}");
+    assert!(body.find("is_ascii_hexdigit").unwrap() < replicas[start..].find("Command::new").unwrap(), "the id is checked before the command is built");
+    assert!(replicas.contains("pub fn pause_container") && replicas.contains("pub fn unpause_container"));
+    assert!(replicas.contains("\"pause\"") && replicas.contains("\"unpause\""));
+}
+
+#[test]
+fn refresh_waits_900_seconds_for_three_replicas() {
+    let refresh = std::fs::read_to_string(e2e_root().join("cluster-refresh.sh")).unwrap();
+    assert!(refresh.contains("rollout_timeout=900"), "{refresh}");
+    assert!(refresh.contains("HARNESS_COORDINATOR_REPLICAS}\" = 3"));
+    assert!(refresh.contains("--timeout=\"${rollout_timeout}s\""));
+    // The 900 s applies to the coordinator only, and the header says so.
+    assert!(refresh.contains("[ \"${d}\" = coordinator ]"));
+    assert!(refresh.contains("900 s instead of 300 s"));
 }

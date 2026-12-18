@@ -10,9 +10,11 @@
 #   * port-forwards are stopped by PID file (e2e/tests/support/mod.rs records each one it starts), never by pattern;
 #   * KUBECLAW_E2E_DRY_RUN=1 prints each destructive action instead of running it.
 #
-# Coordinator replicas: KUBECLAW_E2E_COORDINATOR_REPLICAS (1 default, or 2). 2 applies e2e/manifests-replicas (the e2e overlay with
+# Coordinator replicas: KUBECLAW_E2E_COORDINATOR_REPLICAS (1 default, 2 or 3). 2 applies e2e/manifests-replicas (the e2e overlay with
 #   replicas 2 and KUBECLAW_COORDINATOR_MODE=active) instead of e2e/manifests; only e2e/tests/replica_recovery.rs needs it, and
-#   it can also switch a running profile itself (support::replicas::ensure_active_replicas).
+#   it can also switch a running profile itself (support::replicas::ensure_active_replicas). 3 is the HA profile: it applies
+#   e2e/manifests-ha (three active replicas, RollingUpdate, drain 120, grace 165, PDB) and is for the ha_* suite on the fixture-less
+#   kubeclaw-e2e-2 only (HA-D28: it replaces shard 2 while it runs).
 #
 # Sharding (e2e/gate-shards.sh, e2e/shards-up.sh): several profiles can run side by side on one host docker daemon.
 #   KUBECLAW_E2E_SUBNET         the profile's docker subnet, a.b.c.0/24 (default 192.168.58.0/24). cluster-up.sh refuses one
@@ -110,8 +112,8 @@ harness_check_shard_config() {
     echo "REFUSING: KUBECLAW_E2E_HOST_FIXTURES='${HARNESS_HOST_FIXTURES}' must be 0 or 1." >&2
     return 1 ;;
   esac
-  case "${HARNESS_COORDINATOR_REPLICAS}" in 1 | 2) ;; *)
-    echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1 or 2." >&2
+  case "${HARNESS_COORDINATOR_REPLICAS}" in 1 | 2 | 3) ;; *)
+    echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1, 2 or 3." >&2
     return 1 ;;
   esac
   if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "${HARNESS_SUBNET}" != "${HARNESS_FIXTURE_SUBNET}" ]; then
@@ -641,7 +643,11 @@ harness_apply_kustomization() {
 
 # The overlay directory (under e2e/) the coordinator replica count selects.
 harness_overlay_dir() {
-  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 2 ]; then echo manifests-replicas; else echo manifests; fi
+  case "${HARNESS_COORDINATOR_REPLICAS}" in
+    2) echo manifests-replicas ;;
+    3) echo manifests-ha ;;
+    *) echo manifests ;;
+  esac
 }
 
 harness_apply_overlay() {
@@ -653,10 +659,11 @@ harness_apply_overlay() {
   out+=$'\n'"$(harness_apply_kustomization "${dir}/secret-namespaces")"
   printf '%s\n' "${out}"
   HARNESS_APPLY_OUT="${out}"
-  # `kubectl apply -k` never removes env it did not own: a 2-replica test killed before its restore guard ran leaves
-  # KUBECLAW_COORDINATOR_MODE (added by `kubectl set env`) on the Deployment. A trailing
-  # `-` unsets a variable; unsetting an absent one changes nothing (no rollout).
-  if [ "${HARNESS_COORDINATOR_REPLICAS}" != 2 ]; then
-    kubectl set env -n "${NAMESPACE}" deployment/coordinator KUBECLAW_COORDINATOR_MODE- >/dev/null
+  # `kubectl apply -k` never removes env it did not own: a test killed before its restore guard ran leaves
+  # KUBECLAW_COORDINATOR_MODE and KUBECLAW_COORDINATOR_DRAIN_SECONDS (added by `kubectl set env`) on the Deployment. A trailing
+  # `-` unsets a variable; unsetting an absent one changes nothing (no rollout). Only the single-replica profile runs it: the
+  # 2- and 3-replica overlays set both themselves.
+  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 1 ]; then
+    kubectl set env -n "${NAMESPACE}" deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS- >/dev/null
   fi
 }

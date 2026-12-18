@@ -25,7 +25,9 @@
 # can therefore exist per host docker daemon; any number of fixture-less ones can run beside it on other subnets.
 #
 # KUBECLAW_E2E_COORDINATOR_REPLICAS=2 applies e2e/manifests-replicas (two ACTIVE coordinator replicas) instead of e2e/manifests. Such a
-# profile is for e2e/tests/replica_recovery.rs only, until R11's HA profile; the other suites assume one coordinator.
+# profile is for e2e/tests/replica_recovery.rs only; the other suites assume one coordinator.
+# KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile: it applies e2e/manifests-ha (three active replicas, RollingUpdate, drain 120,
+# grace 165, PDB) for the ha_* suite; use it on the fixture-less kubeclaw-e2e-2 only (KUBECLAW_E2E_HOST_FIXTURES=0).
 #
 # Overlap (docs/specs/2026-10-27-v2-test-speed.md): steps that do not depend on each other run as background jobs
 # (harness-lib.sh harness_bg / harness_wait: each is waited on by PID, its log replayed, and a failure ends this script;

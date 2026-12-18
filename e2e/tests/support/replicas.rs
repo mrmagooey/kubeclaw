@@ -11,6 +11,9 @@ use anyhow::{anyhow, bail, Result};
 use super::{kube_context, kubectl, psql_scalar, wait_until, PortForward, NAMESPACE};
 
 const MODE_VAR: &str = "KUBECLAW_COORDINATOR_MODE";
+const DRAIN_VAR: &str = "KUBECLAW_COORDINATOR_DRAIN_SECONDS";
+/// The replica count of the HA profile (`KUBECLAW_E2E_COORDINATOR_REPLICAS=3`, `e2e/manifests-ha`).
+const HA_REPLICAS: usize = 3;
 const POD_IP_VAR: &str = "KUBECLAW_POD_IP";
 const INGRESS_POLICY: &str = "coordinator-gateway-ingress";
 const EGRESS_POLICY: &str = "coordinator-egress";
@@ -252,8 +255,37 @@ fn wait_no_pods() -> Result<()> {
     )
 }
 
+/// True when the Deployment is the HA profile: three replicas, RollingUpdate, active mode (applied from `e2e/manifests-ha`).
+fn is_ha_profile() -> Result<bool> {
+    let d = get_json("deployment/coordinator")?;
+    Ok(d.pointer("/spec/replicas").and_then(|v| v.as_u64()) == Some(HA_REPLICAS as u64)
+        && d.pointer("/spec/strategy/type").and_then(|v| v.as_str()) == Some("RollingUpdate")
+        && mode_is_active()?)
+}
+
+/// The three Ready coordinator pods of the HA profile. It never scales or restores: a profile that is not the HA one is an error that
+/// names the command that makes it.
+pub fn ensure_ha_profile() -> Result<Vec<String>> {
+    if !is_ha_profile()? {
+        bail!(
+            "the coordinator Deployment is not the HA profile (3 replicas, RollingUpdate, active): make it with \
+             KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_PROFILE=kubeclaw-e2e-2 KUBECLAW_E2E_HOST_FIXTURES=0 ./cluster-up.sh"
+        );
+    }
+    wait_ready(HA_REPLICAS)
+}
+
 /// `n` Ready coordinator pods in active mode, switching the Deployment (stop, set env, scale up) when it is not already so.
+/// A switch from single mode also sets the drain to 0 (the base grace is 30 s and a longer drain would be SIGKILLed; the HA
+/// component sets grace = drain + 45 instead) and removes it on restore. On the HA profile it never scales: it returns the three pods.
 pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
+    if is_ha_profile()? {
+        return Ok(ActiveReplicas {
+            pods: wait_ready(HA_REPLICAS)?,
+            restore_single: false,
+            added: PeerConfig::default(),
+        });
+    }
     let want = n as usize;
     if mode_is_active()?
         && ready_pods()?.len() == want
@@ -280,6 +312,7 @@ pub fn ensure_active_replicas(n: u32) -> Result<ActiveReplicas> {
         "env",
         "deployment/coordinator",
         &format!("{MODE_VAR}=active"),
+        &format!("{DRAIN_VAR}=0"),
     ])?;
     // Active replicas reach each other at their pod IP: a profile installed without the coordinator-peers component gets its parts here.
     // Each part is recorded in the guard right after it is added, so a failure midway still removes exactly what was added.
@@ -304,6 +337,7 @@ impl Drop for ActiveReplicas {
                 "env",
                 "deployment/coordinator",
                 &format!("{MODE_VAR}-"),
+                &format!("{DRAIN_VAR}-"),
             ])
             .map(|_| ());
             // Both removals are attempted before either error is reported.
@@ -358,6 +392,95 @@ impl Drop for SignalPoll {
             eprintln!("replicas cleanup: unsetting {POLL_VAR} failed: {e:#}");
         }
     }
+}
+
+/// `docker pause` / `unpause` of a container through the cluster node (a frozen process, not a dead one: its sockets stay open).
+fn container_cmd(verb: &str, container_id: &str) -> Result<()> {
+    if container_id.is_empty() || !container_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("unexpected container id {container_id:?}");
+    }
+    let remote_cmd = format!("sudo docker {verb} {container_id}");
+    let out = std::process::Command::new("timeout")
+        .args(["60", "minikube", "-p", &kube_context(), "ssh", "--", &remote_cmd])
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "docker {verb} of the coordinator container failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Freezes a container (`docker pause`); `unpause_container` thaws it. The id is hex only (checked).
+pub fn pause_container(container_id: &str) -> Result<()> {
+    container_cmd("pause", container_id)
+}
+
+pub fn unpause_container(container_id: &str) -> Result<()> {
+    container_cmd("unpause", container_id)
+}
+
+/// Restarts the Postgres container in place (SIGKILL through the node; the pod and its emptyDir survive, so the data stays) and waits
+/// until the pod is Ready again and answers a query. Every active coordinator replica loses its connections and exits 70.
+pub fn restart_postgres() -> Result<()> {
+    let pod = kubectl(&["get", "pod", "-n", NAMESPACE, "-l", "app=postgres", "-o", "jsonpath={.items[0].metadata.name}"])?;
+    let pod = pod.trim().to_string();
+    check_name(&pod)?;
+    let before = restart_count(&pod)?;
+    let raw = k(&["get", "pod", &pod, "-o", "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].containerID}"])?;
+    kill_container(raw.trim().rsplit("://").next().unwrap_or_default())?;
+    wait_until(
+        "postgres restarted and answering",
+        Duration::from_secs(180),
+        Duration::from_secs(2),
+        || Ok((restart_count(&pod)? > before && psql_scalar("SELECT 1").is_ok_and(|v| v.trim() == "1")).then_some(())),
+        || format!("restart count {:?} (was {before})", restart_count(&pod)),
+    )
+}
+
+fn restart_count(pod: &str) -> Result<u32> {
+    let n = k(&["get", "pod", pod, "-o", "jsonpath={.status.containerStatuses[?(@.name==\"postgres\")].restartCount}"])?;
+    n.trim().parse().map_err(|e| anyhow!("postgres restart count {n:?}: {e}"))
+}
+
+/// Rolls the coordinator and waits for the rollout; returns how long it took. With `extra_env` the roll is the template change of one
+/// `set env` (a name ending in `-` unsets it, its value ignored); with none it is `kubectl rollout restart`.
+pub fn rollout_restart_coordinator(extra_env: &[(&str, &str)]) -> Result<Duration> {
+    let started = std::time::Instant::now();
+    if !extra_env.is_empty() {
+        let mut args = vec!["set".to_string(), "env".to_string(), "deployment/coordinator".to_string()];
+        for (name, value) in extra_env {
+            args.push(if name.ends_with('-') { (*name).to_string() } else { format!("{name}={value}") });
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        k(&refs)?;
+    } else {
+        k(&["rollout", "restart", "deployment/coordinator"])?;
+    }
+    k(&["rollout", "status", "deployment/coordinator", "--timeout=900s"])?;
+    let want = get_json("deployment/coordinator")?
+        .pointer("/spec/replicas")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as usize;
+    wait_ready(want)?;
+    Ok(started.elapsed())
+}
+
+/// The pod whose connection named `kubeclaw-leader` is open (HA-D4): matched through the connection's client address.
+pub fn leader_pod() -> Result<Option<String>> {
+    let ip = psql_scalar("SELECT host(client_addr) FROM pg_stat_activity WHERE application_name = 'kubeclaw-leader' LIMIT 1")?;
+    let ip = ip.trim();
+    if ip.is_empty() {
+        return Ok(None);
+    }
+    check_name(ip)?;
+    let out = k(&["get", "pods", "-l", "app=coordinator", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.status.podIP}{\"\\n\"}{end}"])?;
+    Ok(out.lines().find_map(|l| {
+        let (name, pod_ip) = l.split_once('|')?;
+        (pod_ip == ip).then(|| name.to_string())
+    }))
 }
 
 /// The newest live `coordinator_instance.id` of a pod (by `pod_name`), if any.
