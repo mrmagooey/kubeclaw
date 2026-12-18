@@ -71,3 +71,23 @@ pub fn keyring_adoption(
 pub fn adopt_needs_settle(pod_count: usize, terminating: usize, replicas: i64) -> bool {
     terminating > 0 || (pod_count as i64) > replicas
 }
+
+/// Whether the pods of a Deployment whose `spec.replicas` is `replicas` have settled after its rollout reported success (`pods` match
+/// the selector, `terminating` of them have a deletionTimestamp). One replica (and 0, as before): exactly one pod, terminating or not,
+/// so the old generation has fully gone. Several replicas (the HA profile's coordinator): exactly `replicas` pods not terminating; a
+/// replaced active coordinator drains for up to its window while it terminates, is out of the Service's endpoints, and is not waited for.
+pub fn rollout_settled(pods: usize, terminating: usize, replicas: usize) -> bool {
+    if replicas <= 1 {
+        return pods == 1;
+    }
+    pods.saturating_sub(terminating) == replicas
+}
+
+/// The `rollout status` timeout for a Deployment of `replicas` pods: `base` for one, `base` per pod for several (a rolling update
+/// replaces them one at a time, each waiting for the new pod to be Ready).
+pub fn rollout_timeout_for(base: std::time::Duration, replicas: usize) -> std::time::Duration {
+    if replicas <= 1 {
+        return base;
+    }
+    base * replicas as u32
+}

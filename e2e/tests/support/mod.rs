@@ -43,7 +43,9 @@ pub(crate) fn pg_url_host(local_port: u16) -> String {
 #[allow(unused_imports)]
 pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
 #[allow(unused_imports)]
-pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
+pub use adoption::{
+    adopt_needs_settle, keyring_adoption, rollout_settled, rollout_timeout_for, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER,
+};
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -560,12 +562,18 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
 /// it (or to something that caches state fetched from it, e.g. a
 /// capability's verify-key cache) needs this, not just a bare `rollout
 /// restart` + `rollout status`.
+///
+/// A Deployment of several replicas (the HA profile's coordinator, HA R11) waits for exactly `spec.replicas` pods that are not
+/// terminating instead (`rollout_settled`), and its `rollout status` timeout is `rollout_timeout` per replica (`rollout_timeout_for`).
+/// One replica behaves exactly as before.
 pub fn wait_for_rollout_stable(
     name: &str,
     label_selector: &str,
     rollout_timeout: Duration,
     stable_timeout: Duration,
 ) -> Result<()> {
+    let replicas = deployment_spec_replicas(name)?;
+    let rollout_timeout = rollout_timeout_for(rollout_timeout, replicas);
     kubectl(&[
         "-n",
         NAMESPACE,
@@ -575,9 +583,20 @@ pub fn wait_for_rollout_stable(
         &format!("--timeout={}s", rollout_timeout.as_secs()),
     ])
     .with_context(|| format!("deployment/{name} never became ready"))?;
-    wait_for_exactly_one_pod(label_selector, stable_timeout).with_context(|| {
+    wait_for_settled_pods(label_selector, replicas, stable_timeout).with_context(|| {
         format!("the old deployment/{name} pod never finished terminating after the rollout")
     })
+}
+
+/// `spec.replicas` of `deployment/<name>` (a missing field is Kubernetes' default, 1).
+fn deployment_spec_replicas(name: &str) -> Result<usize> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "jsonpath={.spec.replicas}"])
+        .with_context(|| format!("reading deployment/{name} spec.replicas"))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(1);
+    }
+    raw.parse().with_context(|| format!("deployment/{name} spec.replicas is not a number: {raw:?}"))
 }
 
 /// Restarts `deployment/<name>` and waits for the restart to be both ready
@@ -602,28 +621,27 @@ pub fn restart_deployment_and_wait_stable(name: &str, label_selector: &str) -> R
     )
 }
 
-/// Waits until exactly one pod matches `label_selector` -- see
-/// `wait_for_rollout_stable`'s own doc comment for why "the rollout
-/// reported success" is not the same guarantee as "only one generation is
-/// currently answering".
-fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<()> {
+/// Waits until the pods matching `label_selector` have settled for a Deployment of `replicas` (`rollout_settled`: one replica, exactly
+/// one pod; several, exactly `replicas` not terminating) -- see `wait_for_rollout_stable`'s own doc comment for why "the rollout
+/// reported success" is not the same guarantee as "only one generation is currently answering".
+fn wait_for_settled_pods(label_selector: &str, replicas: usize, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let names = kubectl(&[
-            "-n",
-            NAMESPACE,
-            "get",
-            "pods",
-            "-l",
-            label_selector,
-            "-o",
-            "jsonpath={.items[*].metadata.name}",
-        ])?;
-        if names.split_whitespace().count() == 1 {
+        let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", label_selector, "-o", "json"])?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parsing the pods matching '{label_selector}'"))?;
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+        if rollout_settled(items.len(), terminating, replicas) {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!("still more than one pod matching '{label_selector}' after {timeout:?}: {names}");
+            let names: Vec<&str> = items.iter().filter_map(|p| p["metadata"]["name"].as_str()).collect();
+            bail!(
+                "the pods matching '{label_selector}' never settled for {replicas} replica(s) after {timeout:?}: {} pods, {terminating} \
+                 terminating: {names:?}",
+                items.len()
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
