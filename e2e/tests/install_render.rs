@@ -4471,6 +4471,11 @@ const ENVOY_PIN: &str = "envoyproxy/envoy:distroless-v1.40.2";
 /// afterwards; its `../../` resource paths are repointed at `deploy/`. The component sits in the SAME kustomization as the
 /// overlay's `images:`, exactly as an operator would write it.
 fn envoy_overlay_render(overlay: &str) -> String {
+    // The e2e overlay already layers the component itself and is rendered where it lives: its `../manifests` and
+    // `../../deploy/...` paths are correct from there, so no scratch copy (and no rewrite) is needed.
+    if overlay == "e2e-envoy" {
+        return kustomize("e2e/manifests-envoy");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     static N: AtomicUsize = AtomicUsize::new(0);
     let root = repo_root();
@@ -4928,4 +4933,157 @@ fn envoy_roots_follows_the_broker_image_when_the_component_shares_the_images_kus
         prod.contains("name: kubeclaw-broker"),
         "production images: block is the one under test"
     );
+}
+
+// ---------------------------------------------------------------------------
+// N4 task 4: the e2e overlay `e2e/manifests-envoy` (selected by KUBECLAW_E2E_DATA_PLANE=envoy).
+// ---------------------------------------------------------------------------
+
+fn e2e_envoy_docs() -> Vec<serde_yaml::Value> {
+    yaml_docs(&envoy_overlay_render("e2e-envoy"))
+}
+
+fn e2e_envoy_broker() -> serde_yaml::Value {
+    pod_spec(&find_obj(&e2e_envoy_docs(), "Deployment", "broker"))
+}
+
+fn object_keys(docs: &[serde_yaml::Value]) -> std::collections::BTreeSet<String> {
+    docs.iter()
+        .map(|d| {
+            format!(
+                "{}/{}",
+                d["kind"].as_str().unwrap_or(""),
+                d["metadata"]["name"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn envoy_overlay_renders_one_broker_pod_with_the_port_plan() {
+    let docs = e2e_envoy_docs();
+    for d in &docs {
+        let kind = d["kind"].as_str().unwrap_or("");
+        if ["Namespace", "ClusterRole", "ClusterRoleBinding"].contains(&kind) {
+            continue;
+        }
+        assert_eq!(
+            d["metadata"]["namespace"].as_str(),
+            Some("kubeclaw-e2e"),
+            "{kind}/{} is namespaced into the e2e namespace",
+            d["metadata"]["name"].as_str().unwrap_or("")
+        );
+    }
+    for (kind, name) in [
+        ("ConfigMap", "envoy-config"),
+        ("NetworkPolicy", "envoy-stats-ingress"),
+    ] {
+        find_obj(&docs, kind, name);
+    }
+    assert_eq!(
+        docs.iter()
+            .filter(|d| d["kind"].as_str() == Some("Deployment")
+                && d["metadata"]["name"].as_str() == Some("broker"))
+            .count(),
+        1
+    );
+    let spec = e2e_envoy_broker();
+    let broker = named(&spec["containers"], "broker");
+    let envoy = named(&spec["containers"], "envoy");
+    assert_eq!(
+        sorted(port_pairs(broker)),
+        sorted(vec![
+            ("internal".to_string(), 8444),
+            ("metrics".to_string(), 9005),
+            ("broker-health".to_string(), 9008)
+        ])
+    );
+    assert_eq!(
+        sorted(port_pairs(envoy)),
+        sorted(vec![
+            ("http".to_string(), 8443),
+            ("envoy-stats".to_string(), 9006),
+            ("envoy-health".to_string(), 9007)
+        ])
+    );
+    let mut names = Vec::new();
+    for c in spec["containers"].as_sequence().unwrap() {
+        names.extend(port_pairs(c).into_iter().map(|(n, _)| n));
+    }
+    assert_eq!(
+        names.len(),
+        sorted(names.clone())
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
+    assert_eq!(probe(broker, "readinessProbe"), ("/healthz".into(), 9008));
+    assert_eq!(probe(envoy, "readinessProbe"), ("/ready".into(), 9007));
+}
+
+#[test]
+fn envoy_overlay_keeps_never_pull_policy_on_every_image_it_adds() {
+    let spec = e2e_envoy_broker();
+    for (list, name) in [("containers", "envoy"), ("initContainers", "envoy-roots")] {
+        assert_eq!(
+            named(&spec[list], name)["imagePullPolicy"].as_str(),
+            Some("Never"),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        named(&spec["containers"], "envoy")["image"].as_str(),
+        Some(ENVOY_PIN)
+    );
+    assert_eq!(
+        named(&spec["initContainers"], "envoy-roots")["image"],
+        named(&spec["containers"], "broker")["image"]
+    );
+}
+
+fn env_value<'a>(c: &'a serde_yaml::Value, name: &str) -> Option<&'a serde_yaml::Value> {
+    c["env"]
+        .as_sequence()?
+        .iter()
+        .find(|e| e["name"].as_str() == Some(name))
+}
+
+#[test]
+fn envoy_overlay_mirrors_the_dynamic_ca_bundle_onto_the_roots_init_container() {
+    let spec = e2e_envoy_broker();
+    let broker = named(&spec["containers"], "broker");
+    let init = named(&spec["initContainers"], "envoy-roots");
+    let want =
+        env_value(broker, "KUBECLAW_DYNAMIC_CA_BUNDLE").expect("the e2e broker sets the bundle");
+    assert_eq!(
+        want["value"].as_str(),
+        Some("/etc/kubeclaw-dynamic-ca/ca.pem")
+    );
+    assert_eq!(env_value(init, "KUBECLAW_DYNAMIC_CA_BUNDLE"), Some(want));
+    let mount_want = mount(broker, "dynamic-ca");
+    assert_eq!(mount_want["readOnly"].as_bool(), Some(true));
+    assert_eq!(mount(init, "dynamic-ca"), mount_want);
+    named(&spec["volumes"], "dynamic-ca");
+}
+
+#[test]
+fn envoy_overlay_differs_from_the_rust_overlay_only_in_the_broker_pod_and_the_two_new_objects() {
+    let rust = yaml_docs(&kustomize("e2e/manifests"));
+    let envoy = e2e_envoy_docs();
+    let mut want = object_keys(&rust);
+    want.insert("ConfigMap/envoy-config".into());
+    want.insert("NetworkPolicy/envoy-stats-ingress".into());
+    assert_eq!(object_keys(&envoy), want);
+    for d in &rust {
+        let kind = d["kind"].as_str().unwrap_or("");
+        let name = d["metadata"]["name"].as_str().unwrap_or("");
+        if (kind, name) == ("Deployment", "broker") {
+            continue;
+        }
+        assert_eq!(
+            &find_obj(&envoy, kind, name),
+            d,
+            "{kind}/{name} must be equal in both overlays"
+        );
+    }
 }

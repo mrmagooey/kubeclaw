@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: envoy-roots
+          imagePullPolicy: Never
+          # Mirrors the broker container's env and mount of e2e/manifests/kustomization.yaml (the `dynamic-ca` volume is already there).
+          env:
+            - name: KUBECLAW_DYNAMIC_CA_BUNDLE
+              value: /etc/kubeclaw-dynamic-ca/ca.pem
+          volumeMounts:
+            - name: dynamic-ca
+              mountPath: /etc/kubeclaw-dynamic-ca
+              readOnly: true
+      containers:
+        - name: broker
+          # The component's `$patch: delete` of the broker's `http` 8443 port does not take effect over e2e/manifests (kustomize 5.8 /
+          # kubectl 1.37: once a sibling port in the list carries an explicit `protocol: TCP`, as the broker `metrics` port added by
+          # e2e/manifests does, a delete entry keyed on containerPort alone matches nothing), so the broker would still declare 8443
+          # next to Envoy's `http`. The list is therefore replaced here with the component's plan: the render test pins the result.
+          ports:
+            - $patch: replace
+            - name: broker-health
+              containerPort: 9008
+            - name: metrics
+              containerPort: 9005
+              protocol: TCP
+            - name: internal
+              containerPort: 8444
+        - name: envoy
+          imagePullPolicy: Never

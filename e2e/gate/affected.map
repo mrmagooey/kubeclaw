@@ -313,6 +313,7 @@ crates/coordinator/src/turn/claim_gate.rs restart_recovery replica_recovery
 crates/coordinator/src/replica.rs restart_recovery replica_recovery
 crates/store/src/coordinator_instance.rs restart_recovery replica_recovery
 e2e/manifests-replicas/* install_render replica_recovery
+e2e/manifests-envoy/* install_render harness_safety
 crates/coordinator/src/task/supervision.rs replica_singletons
 crates/store/src/schedule.rs replica_singletons
 crates/store/src/task.rs replica_singletons

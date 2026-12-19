@@ -75,12 +75,26 @@ pub fn kube_context() -> String {
 /// Every test that re-applies the overlay (or layers a component over it) must use this one: applying `e2e/manifests` over the HA
 /// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
 pub fn profile_overlay_dir() -> Result<&'static str> {
-    overlay_dir_for(std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref())
+    overlay_dir_for(
+        std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref(),
+        std::env::var("KUBECLAW_E2E_DATA_PLANE").ok().as_deref(),
+    )
 }
 
-/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty is 1.
-pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
-    Ok(match replicas.filter(|v| !v.is_empty()).unwrap_or("1") {
+/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty replicas is 1;
+/// unset or empty `data_plane` is `rust`. `envoy` selects `e2e/manifests-envoy` and only runs on the single-replica profile.
+pub fn overlay_dir_for(replicas: Option<&str>, data_plane: Option<&str>) -> Result<&'static str> {
+    let envoy = match data_plane.filter(|v| !v.is_empty()).unwrap_or("rust") {
+        "rust" => false,
+        "envoy" => true,
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE={other:?} must be rust or envoy"),
+    };
+    let replicas = replicas.filter(|v| !v.is_empty()).unwrap_or("1");
+    if envoy && replicas != "1" {
+        bail!("HARNESS_BROKEN: KUBECLAW_E2E_DATA_PLANE=envoy runs on the single-replica profile only");
+    }
+    Ok(match replicas {
+        "1" if envoy => "e2e/manifests-envoy",
         "1" => "e2e/manifests",
         "2" => "e2e/manifests-replicas",
         "3" => "e2e/manifests-ha",
@@ -90,7 +104,7 @@ pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
 
 /// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
 pub fn overlay_mode_of(dir: &str) -> &'static str {
-    if dir == "e2e/manifests" {
+    if dir == "e2e/manifests" || dir == "e2e/manifests-envoy" {
         "single"
     } else {
         "active"
