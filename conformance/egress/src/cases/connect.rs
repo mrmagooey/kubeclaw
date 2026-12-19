@@ -14,7 +14,7 @@ use crate::fixtures::{
 };
 use crate::plane::{wait_audit, wait_event_matching, DataPlane, Observe, WAIT};
 use crate::runner::{Area, Case, Scope};
-use crate::upstream::{closed_port, spawn_tcp_echo};
+use crate::upstream::{closed_port, spawn_tcp_echo, Blackhole};
 
 macro_rules! case {
     ($name:ident) => {
@@ -37,6 +37,7 @@ pub fn cases() -> Vec<Case> {
         case!(connect_tcp_literal_ip_cidr),
         case!(connect_caps_and_release),
         case!(connect_idle_timeout_closes_both_kinds),
+        case!(connect_slow_dial_failure_is_dial_failed),
     ]
 }
 
@@ -599,6 +600,56 @@ fn connect_idle_timeout_closes_both_kinds(plane: &dyn DataPlane) -> BoxFuture<'_
             }
             echo_roundtrip(&mut busy.stream).await;
         }
+    }
+    .boxed()
+}
+
+/// How long a dial hangs before it is refused: past the 2 s access-log flush of the Envoy plane, which must not take
+/// the unfinished dial for an established tunnel.
+pub(super) const SLOW_DIAL: Duration = Duration::from_millis(2400);
+
+/// A tunnel whose dial hangs for more than the flush interval and then fails is one `denied dial_failed` audit line,
+/// one event and one `upstream_error` request: never an `allowed` line or an `ok` request.
+fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let mut hole = Blackhole::new().await;
+        let (mut fx, id) = tunnel_fixtures("connect_slow_dial_failure_is_dial_failed", hole.port());
+        let echo = spawn_tcp_echo().await;
+        let ok_id = format!("{id}-ok");
+        fx.entries.push(tunnel_entry(&ok_id, "ok.test", echo.port()));
+        fx.resolver.set("ok.test", &[local()]);
+        let token = fx.tunnel_token("job-1", "user:alice", &[&id]);
+        let ok_token = fx.tunnel_token("job-1", "user:alice", &[&ok_id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (w, obs) = (handle.workload, handle.obs.clone());
+        // Control: the same shape of request, to a reachable echo, is a 200.
+        let control = connect_via(w, &format!("ok.test:{}", echo.port()), &[(TOKEN, &ok_token)])
+            .await
+            .expect("control connect");
+        assert_eq!(control.status, 200, "control");
+        let started = std::time::Instant::now();
+        let auth = format!("tun.test:{}", hole.port());
+        let client = tokio::spawn(async move { connect_via(w, &auth, &[(TOKEN, &token)]).await });
+        tokio::time::sleep(SLOW_DIAL).await;
+        hole.release();
+        let reply = client.await.expect("join").expect("connect answered");
+        assert!(started.elapsed() >= Duration::from_secs(2), "the dial was not slow");
+        assert_eq!(reply.status, 502, "slow dial refused");
+        let line = wait_audit(obs.as_ref(), &id, "decision=denied reason=dial_failed").await;
+        assert!(line.is_some(), "{:?}", obs.audit_lines(&id));
+        let lines = obs.audit_lines(&id);
+        assert!(
+            !lines.iter().any(|l| l.contains("decision=allowed")),
+            "an unfinished dial was audited as established: {lines:?}"
+        );
+        let event = wait_event_matching(obs.as_ref(), &id, |e| e.reason == "dial_failed").await;
+        assert!(event.is_some(), "{:?}", obs.events(&id));
+        let series = |outcome: &str| {
+            let s = format!("kubeclaw_broker_requests_total{{entry=\"{id}\",outcome=\"{outcome}\"}}");
+            super::observe::metric(&obs.metrics(), &s)
+        };
+        assert_eq!(series("upstream_error"), 1.0, "{}", obs.metrics());
+        assert_eq!(series("ok"), 0.0, "counted as established");
     }
     .boxed()
 }

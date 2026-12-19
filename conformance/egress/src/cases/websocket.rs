@@ -15,7 +15,7 @@ use crate::contract::WS_CAP;
 use crate::fixtures::{local_ip, slug, tunnel_entry, ws_entry, Fixtures};
 use crate::plane::{wait_audit, wait_event_matching, DataPlane, WAIT};
 use crate::runner::{Area, Case, Scope};
-use crate::upstream::{spawn_ws_echo, Upstream};
+use crate::upstream::{spawn_ws_echo, Blackhole, Upstream};
 
 macro_rules! case {
     ($name:ident) => {
@@ -40,6 +40,7 @@ pub fn cases() -> Vec<Case> {
         case!(ws_idle_and_close_audit),
         case!(websocket_today_101_carries_date),
         case!(websocket_today_cluster_local_loopback_dialled),
+        case!(ws_slow_dial_failure_is_dial_failed),
     ]
 }
 
@@ -547,6 +548,54 @@ fn ws_idle_and_close_audit(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         );
         assert!(ws_line("allowed"), "{:?}", obs.audit_lines(&id));
         assert!(ws_line("denied"), "{:?}", obs.audit_lines(&id));
+    }
+    .boxed()
+}
+
+/// A WebSocket whose dial hangs for more than the access-log flush of the Envoy plane and then fails is one
+/// `denied dial_failed` line, one event and one `upstream_error` request: never an `allowed` line or an `ok` request.
+fn ws_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let mut hole = Blackhole::new().await;
+        let up = spawn_ws_echo(None).await;
+        let (mut fx, id) = ws_fixtures("ws_slow_dial_failure_is_dial_failed", &up);
+        let slow_id = format!("{id}-slow");
+        let mut slow = ws_entry(&slow_id, &up, Some("up-secret"));
+        slow.destination = Destination::Host {
+            host: local_ip().to_string(),
+            port: hole.port(),
+        };
+        fx.entries.push(slow);
+        let token = fx.token("job-1", "user:alice", &[&id, &slow_id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let (w, obs) = (handle.workload, handle.obs.clone());
+        drop(open(w, &id, &token, "control").await);
+        let started = std::time::Instant::now();
+        let target = format!("/{slow_id}/chat");
+        let client = tokio::spawn(async move { ws_handshake(w, &target, &[(TOKEN, &token)]).await });
+        tokio::time::sleep(super::connect::SLOW_DIAL).await;
+        hole.release();
+        let (resp, stream) = client.await.expect("join").expect("handshake answered");
+        assert!(started.elapsed() >= Duration::from_secs(2), "the dial was not slow");
+        assert!(stream.is_none());
+        assert_eq!(resp.status, 502, "{}", resp.text());
+        let line = wait_audit(obs.as_ref(), &slow_id, "decision=denied reason=dial_failed").await;
+        assert!(line.is_some(), "{:?}", obs.audit_lines(&slow_id));
+        let lines = obs.audit_lines(&slow_id);
+        assert!(
+            !lines.iter().any(|l| l.contains("decision=allowed")),
+            "an unfinished dial was audited as established: {lines:?}"
+        );
+        let event = wait_event_matching(obs.as_ref(), &slow_id, |e| e.reason == "dial_failed").await;
+        assert!(event.is_some(), "{:?}", obs.events(&slow_id));
+        let series = |outcome: &str| {
+            let s = format!(
+                "kubeclaw_broker_requests_total{{entry=\"{slow_id}\",outcome=\"{outcome}\"}}"
+            );
+            super::observe::metric(&obs.metrics(), &s)
+        };
+        assert_eq!(series("upstream_error"), 1.0, "{}", obs.metrics());
+        assert_eq!(series("ok"), 0.0, "counted as established");
     }
     .boxed()
 }

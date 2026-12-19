@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -69,6 +70,61 @@ async fn bind() -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind upstream");
     let port = listener.local_addr().unwrap().port();
     (listener, SocketAddr::new(local_ip().into(), port))
+}
+
+/// A listener that never accepts and whose accept queue is full, so a SYN to it is dropped and a dial hangs. While it
+/// is held the dial stays pending; `release` closes it, and the dialler's next SYN retransmit (at about 3 s) is
+/// answered with a reset, so the dial then fails as a refused connection.
+pub struct Blackhole {
+    port: u16,
+    listener: Option<TcpListener>,
+    queued: Vec<std::net::TcpStream>,
+}
+
+impl Blackhole {
+    pub async fn new() -> Blackhole {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket
+            .bind("0.0.0.0:0".parse().unwrap())
+            .expect("bind blackhole");
+        let port = socket.local_addr().unwrap().port();
+        let listener = socket.listen(0).expect("listen blackhole");
+        let target = SocketAddr::new(local_ip().into(), port);
+        let mut queued = Vec::new();
+        for _ in 0..6 {
+            let t = target;
+            let attempt = tokio::task::spawn_blocking(move || {
+                std::net::TcpStream::connect_timeout(&t, Duration::from_millis(300))
+            })
+            .await
+            .expect("join");
+            match attempt {
+                Ok(c) => queued.push(c),
+                Err(_) => break,
+            }
+        }
+        let full = tokio::task::spawn_blocking(move || {
+            std::net::TcpStream::connect_timeout(&target, Duration::from_millis(300)).is_err()
+        })
+        .await
+        .expect("join");
+        assert!(full, "the blackhole's accept queue did not fill");
+        Blackhole {
+            port,
+            listener: Some(listener),
+            queued,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Closes the listener: the pending dial fails at its next SYN retransmit.
+    pub fn release(&mut self) {
+        self.listener = None;
+        self.queued.clear();
+    }
 }
 
 /// A port nothing listens on.
