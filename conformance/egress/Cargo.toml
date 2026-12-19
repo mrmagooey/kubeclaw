@@ -28,4 +28,6 @@ uuid = { workspace = true }
 zeroize = "1"
 base64 = "0.22"
 serde_json = { workspace = true }
-tower = { version = "0.4", default-features = false, features = ["make"] }
+tower = { version = "0.4", default-features = false, features = ["make", "util"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }

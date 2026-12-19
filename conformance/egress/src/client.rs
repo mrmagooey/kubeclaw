@@ -144,7 +144,10 @@ fn serialize(req: &RawReq) -> Vec<u8> {
     for (k, v) in &req.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    if !req.body.is_empty() || req.method == "POST" || req.method == "PUT" {
+    let framed = req.headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
+    });
+    if !framed && (!req.body.is_empty() || req.method == "POST" || req.method == "PUT") {
         head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
     }
     head.push_str("\r\n");
@@ -296,4 +299,41 @@ pub async fn ws_echo_roundtrip(stream: &mut TcpStream, text: &str) -> anyhow::Re
     tokio::time::timeout(WAIT, read)
         .await
         .context("frame timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(req: &RawReq) -> String {
+        String::from_utf8(serialize(req)).unwrap()
+    }
+
+    #[test]
+    fn content_length_added_for_a_body() {
+        let t = text(&RawReq::get("/x").method("POST").body("abc"));
+        assert_eq!(t.matches("Content-Length: 3\r\n").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn caller_framing_headers_are_not_doubled() {
+        let t = text(
+            &RawReq::get("/x")
+                .method("POST")
+                .header("content-length", "3")
+                .body("abc"),
+        );
+        assert_eq!(
+            t.to_ascii_lowercase().matches("content-length").count(),
+            1,
+            "{t}"
+        );
+        let t = text(
+            &RawReq::get("/x")
+                .method("POST")
+                .header("Transfer-Encoding", "chunked")
+                .body("3\r\nabc\r\n0\r\n\r\n"),
+        );
+        assert!(!t.to_ascii_lowercase().contains("content-length"), "{t}");
+    }
 }

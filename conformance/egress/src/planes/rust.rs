@@ -133,11 +133,40 @@ impl Observe for RustObs {
     }
 }
 
+/// Aborting the accept task drops the `JoinSet` it owns, which aborts every connection task, so no pipe outlives the
+/// case that opened it.
 struct Guard(tokio::task::JoinHandle<()>);
 
 impl Drop for Guard {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// An HTTP/1.1 accept loop that owns its connection tasks (axum's `serve` detaches them).
+async fn serve_tracked(listener: tokio::net::TcpListener, svc: kubeclaw_broker::BrokerService) {
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tower::Service;
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((tcp, _)) = accepted else { continue };
+                let svc = svc.clone();
+                conns.spawn(async move {
+                    let hyper_svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let mut svc = svc.clone();
+                        async move { svc.call(req.map(axum::body::Body::new)).await }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), hyper_svc)
+                        .with_upgrades()
+                        .await;
+                });
+            }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        }
     }
 }
 
@@ -189,13 +218,7 @@ impl DataPlane for RustPlane {
         let router = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(
-                listener,
-                tower::make::Shared::new(broker_service(state, router)),
-            )
-            .await;
-        });
+        let task = tokio::spawn(serve_tracked(listener, broker_service(state, router)));
         Ok(PlaneHandle::new(addr, obs, Guard(task)))
     }
 }

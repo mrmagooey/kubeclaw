@@ -240,14 +240,22 @@ pub fn host_entry(
     e
 }
 
-pub fn range_entry(id: &str, cidr: &str, ports: &[u16]) -> CatalogEntry {
-    entry(
+/// A `Range` entry allowing exactly `up`'s address and port (`<local_ip>/32`).
+pub fn range_entry(id: &str, up: &Upstream, position: CredentialPosition) -> CatalogEntry {
+    let mut e = entry(
         id,
         Destination::Range {
-            cidr: cidr.to_string(),
-            ports: ports.to_vec(),
+            cidr: format!("{}/32", local_ip()),
+            ports: vec![up.port()],
         },
-    )
+    );
+    e.position = position;
+    e.credential_ref = Some(SecretRef {
+        kind: "Secret".to_string(),
+        name: "up-secret".to_string(),
+        key: "token".to_string(),
+    });
+    e
 }
 
 /// A public entry; `open_local` lets it dial this host's address (`<local>/32` in `allow_private_cidrs`).
