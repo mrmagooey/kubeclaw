@@ -258,9 +258,13 @@ pub fn range_entry(id: &str, up: &Upstream, position: CredentialPosition) -> Cat
     e
 }
 
-/// A public entry; `open_local` lets it dial this host's address (`<local>/32` in `allow_private_cidrs`).
+/// A public entry; `open_local` lets it dial this host's address (`<local>/32` in `allow_private_cidrs`), which is
+/// needed, and so set, only when that address is in private or shared space.
 pub fn public_entry(id: &str, hosts: &[&str], ports: &[u16], open_local: bool) -> CatalogEntry {
-    let allow = if open_local {
+    let local_is_private = kubeclaw_broker::dynamic::private_shared_space()
+        .iter()
+        .any(|n| n.contains(&local_ip()));
+    let allow = if open_local && local_is_private {
         vec![format!("{}/32", local_ip()).parse().unwrap()]
     } else {
         vec![]

@@ -91,6 +91,10 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Option<Seen> {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
+        // A TLS record, not a request line: refuse it as a real HTTP server does, so a TLS client fails fast.
+        if buf[0] == 0x16 {
+            return None;
+        }
     };
     let head = String::from_utf8_lossy(&buf[..end]).to_string();
     let mut lines = head.split("\r\n");

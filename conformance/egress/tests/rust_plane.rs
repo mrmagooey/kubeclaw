@@ -7,3 +7,11 @@ async fn rust_plane_path() {
     assert!(r.failed.is_empty(), "{:#?}", r.failed);
     assert!(!r.passed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_public() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::Public).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}
