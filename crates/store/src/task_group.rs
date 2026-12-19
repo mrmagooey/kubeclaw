@@ -212,14 +212,18 @@ pub async fn mark_ready_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<
     Ok(made_ready)
 }
 
-/// Ready groups whose lease or backoff has run out, oldest ready first.
-pub async fn due_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<GroupRow>> {
+/// Ready groups whose lease or backoff has run out, oldest ready first. `me` filters as `task::pending_deliveries` does (active mode:
+/// only groups whose instance's current session is on `me` or nowhere; `None`: every due group).
+pub async fn due_groups(pool: &PgPool, limit: i64, me: Option<uuid::Uuid>) -> anyhow::Result<Vec<GroupRow>> {
+    let current = crate::channel_session::effective_sql("cs.instance", "task_group.channel_instance_id", "NULL::uuid");
     Ok(sqlx::query_as(&format!(
         "SELECT {GROUP_COLS} FROM task_group \
          WHERE status = 'open' AND ready_at IS NOT NULL AND next_attempt_at <= now() \
+           AND ($2::uuid IS NULL OR COALESCE({current}, $2) = $2) \
          ORDER BY ready_at, id LIMIT $1"
     ))
     .bind(limit)
+    .bind(me)
     .fetch_all(pool)
     .await?)
 }

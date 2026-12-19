@@ -41,12 +41,13 @@ fn deps_for(pool: &PgPool, sink: Arc<dyn OutboundSink>) -> Arc<TurnDeps> {
 }
 
 /// [`deps_for`] in active mode: a fire first claims its schedule row (HA-D7), which the single-mode deps never do.
-fn active_deps_for(pool: &PgPool, sink: Arc<dyn OutboundSink>) -> Arc<TurnDeps> {
+/// The replica's own id is the background instance id, as in production (`server/wiring.rs`): the delivery batch filters by it.
+fn active_deps_for(pool: &PgPool, replica: &outbound_world::Replica) -> Arc<TurnDeps> {
     Arc::new(TurnDeps {
-        outbound: sink,
+        outbound: replica.sink.clone(),
         background: Arc::new(
             BackgroundJobs::new(BackgroundConfig::default())
-                .with_instance_id(Uuid::new_v4())
+                .with_instance_id(replica.id)
                 .with_singletons(Singletons::new(
                     LeaderGate::always(),
                     CoordinatorMode::Active,
@@ -167,7 +168,7 @@ async fn a_replica_that_may_not_fire_consumes_no_quota_and_takes_no_claim() {
         .execute(&mut *held)
         .await
         .unwrap();
-    let da = active_deps_for(&w.pool, a.sink.clone());
+    let da = active_deps_for(&w.pool, a);
     let from_a = tokio::time::timeout(HANG, fire(&da))
         .await
         .expect("A's fire did not block");
@@ -176,7 +177,7 @@ async fn a_replica_that_may_not_fire_consumes_no_quota_and_takes_no_claim() {
         "A neither claimed nor deferred: {from_a:?}"
     );
     // Control: the replica that holds the session does reach the claim, and meets the held lock.
-    let db = active_deps_for(&w.pool, b.sink.clone());
+    let db = active_deps_for(&w.pool, b);
     let from_b = tokio::time::timeout(HANG, fire(&db))
         .await
         .expect("B's fire did not block");
@@ -300,17 +301,15 @@ async fn a_replica_without_the_session_leaves_a_due_task_untouched_and_the_holde
     let before = delivery_state(&w.pool, row.id).await;
     assert_eq!(before.0, 0);
 
-    // A holds no session of chan-1 and B does: A leaves the row exactly as it was (no attempt, no backoff, no write).
-    let (da, db) = (
-        active_deps_for(&w.pool, a.sink.clone()),
-        active_deps_for(&w.pool, b.sink.clone()),
-    );
+    // A holds no session of chan-1 and B does: A does not even read the row (its batch holds only rows whose session is here or
+    // nowhere), so the row stays exactly as it was (no attempt, no backoff, no write).
+    let (da, db) = (active_deps_for(&w.pool, a), active_deps_for(&w.pool, b));
     for _ in 0..3 {
         assert_eq!(
             tokio::time::timeout(HANG, task_tick_and_wait(&da))
                 .await
                 .unwrap(),
-            vec![(row.id, DeliveryOutcome::NotHere)]
+            vec![]
         );
     }
     assert_eq!(
@@ -369,21 +368,18 @@ async fn a_replica_without_the_session_leaves_a_due_task_group_untouched_and_the
         .await
         .unwrap()
     };
-    let (da, db) = (
-        active_deps_for(&w.pool, a.sink.clone()),
-        active_deps_for(&w.pool, b.sink.clone()),
-    );
-    // The first pass marks the group ready (a write any replica may make); from then on A leaves it alone.
+    let (da, db) = (active_deps_for(&w.pool, a), active_deps_for(&w.pool, b));
+    // The first pass marks the group ready (a write any replica may make); A never reads the group itself.
     let (_, groups) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&da))
         .await
         .unwrap();
-    assert_eq!(groups, vec![(group, DeliveryOutcome::NotHere)]);
+    assert_eq!(groups, vec![]);
     let before = state(w.pool.clone()).await;
     assert_eq!(before.0, 0);
     let (_, groups) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&da))
         .await
         .unwrap();
-    assert_eq!(groups, vec![(group, DeliveryOutcome::NotHere)]);
+    assert_eq!(groups, vec![]);
     assert_eq!(
         state(w.pool.clone()).await,
         before,
@@ -416,7 +412,7 @@ async fn with_no_session_anywhere_a_task_defers_without_an_escape_and_the_sessio
     // No session anywhere: it defers (one counted attempt), with no 10 s escape however old it is.
     make_due().await;
     assert_eq!(
-        task_tick_and_wait(&active_deps_for(&w.pool, a.sink.clone())).await,
+        task_tick_and_wait(&active_deps_for(&w.pool, a)).await,
         vec![(row.id, DeliveryOutcome::Deferred)]
     );
     assert_eq!(delivery_state(&w.pool, row.id).await.0, 1);
@@ -424,7 +420,7 @@ async fn with_no_session_anywhere_a_task_defers_without_an_escape_and_the_sessio
     let _s = b.attach("chan-1", Features::default()).await;
     make_due().await;
     assert_eq!(
-        task_tick_and_wait(&active_deps_for(&w.pool, b.sink.clone())).await,
+        task_tick_and_wait(&active_deps_for(&w.pool, b)).await,
         vec![(row.id, DeliveryOutcome::Started)]
     );
 }
@@ -434,10 +430,7 @@ async fn with_no_session_anywhere_two_replicas_that_both_read_the_due_row_count_
     let w = halted(2).await;
     let (a, b) = (&w.replicas[0], &w.replicas[1]);
     let (row, _) = task_on_chan1(&w).await;
-    let (da, db) = (
-        active_deps_for(&w.pool, a.sink.clone()),
-        active_deps_for(&w.pool, b.sink.clone()),
-    );
+    let (da, db) = (active_deps_for(&w.pool, a), active_deps_for(&w.pool, b));
     // The test holds the row lock, so both replicas read the row as due and then wait at the deferral's row lock: the order of two
     // ticks that start together, forced.
     let mut blocker = w.pool.begin().await.unwrap();
@@ -614,4 +607,145 @@ async fn a_session_moving_to_another_replica_moves_the_firing_with_it() {
         "A kept its session but is no longer current"
     );
     assert!(ran(&fire(&db).await, id));
+}
+
+/// Moves `ids` (task rows) to channel instance `c1` (no foreign key: the 0008 precedent) and makes them the oldest results.
+async fn retarget_old(pool: &PgPool, table: &str, ids: &[Uuid]) {
+    let when = if table == "task" {
+        "ended_at"
+    } else {
+        "ready_at"
+    };
+    sqlx::query(&format!(
+        "UPDATE {table} SET channel_instance_id = 'c1', {when} = now() - interval '1 hour' WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rows_left_to_another_holder_never_hide_a_due_row_of_this_replica_from_its_batch() {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (mine, _) = task_on_chan1(&w).await;
+    // More than a batch of older due rows on c1, whose current session is on B (a holder that does not process them: draining or wedged).
+    let mut theirs = Vec::new();
+    for i in 0..(kubeclaw_coordinator::task::delivery::DELIVERY_BATCH + 1) {
+        let row = completed_task(
+            &w.pool,
+            mine.principal,
+            "c1",
+            &format!("old-{i}"),
+            serde_json::json!([{"type": "text", "text": "o"}]),
+            false,
+        )
+        .await;
+        theirs.push(row.id.0);
+    }
+    retarget_old(&w.pool, "task", &theirs).await;
+    let _sb = b.attach("c1", Features::default()).await;
+    let _sa = a.attach("chan-1", Features::default()).await;
+    let out = tokio::time::timeout(HANG, task_tick_and_wait(&active_deps_for(&w.pool, a)))
+        .await
+        .unwrap();
+    assert!(
+        out.contains(&(mine.id, DeliveryOutcome::Started)),
+        "A's own due row is in its batch and starts: {out:?}"
+    );
+    assert!(
+        out.iter().all(|(id, _)| !theirs.contains(&id.0)),
+        "rows whose session is on B are not read by A at all: {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn groups_left_to_another_holder_never_hide_a_due_group_of_this_replica_from_its_batch() {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (first, conv) = task_on_chan1(&w).await;
+    let mut n = 0;
+    let mut group_of = |w: &World| {
+        n += 1;
+        let k = n;
+        let principal = first.principal;
+        let pool = w.pool.clone();
+        async move {
+            let mut ids = Vec::new();
+            for e in ["x", "y"] {
+                ids.push(
+                    completed_task(
+                        &pool,
+                        principal,
+                        "c1",
+                        &format!("g{k}-{e}"),
+                        serde_json::json!([{"type": "text", "text": e}]),
+                        false,
+                    )
+                    .await
+                    .id,
+                );
+            }
+            match kubeclaw_store::task_group::join_group(
+                &pool, principal, "chan-1", "c1", conv, &ids, 3600,
+            )
+            .await
+            .unwrap()
+            {
+                kubeclaw_store::task_group::JoinOutcome::Joined { group } => group,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let mut theirs = Vec::new();
+    for _ in 0..(kubeclaw_coordinator::task::delivery::GROUP_BATCH + 1) {
+        theirs.push(group_of(&w).await);
+    }
+    let mine = group_of(&w).await;
+    kubeclaw_store::task_group::mark_ready_groups(&w.pool, 100)
+        .await
+        .unwrap();
+    retarget_old(&w.pool, "task_group", &theirs).await;
+    let _sb = b.attach("c1", Features::default()).await;
+    let _sa = a.attach("chan-1", Features::default()).await;
+    let (_, groups) = tokio::time::timeout(
+        HANG,
+        task_tick_groups_and_wait(&active_deps_for(&w.pool, a)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        groups.contains(&(mine, DeliveryOutcome::Started)),
+        "A's own due group is in its batch and starts: {groups:?}"
+    );
+    assert!(
+        groups.iter().all(|(id, _)| !theirs.contains(id)),
+        "{groups:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_in_attempt_place_check_leaves_a_row_it_read_before_the_session_moved_untouched() {
+    // The batch filter and the attempt read the place in two statements; a session that moves between them leaves the row with a replica
+    // that no longer holds it. A replica whose batch is unfiltered (single-mode deps over the active sink) stands for that race: the
+    // attempt itself answers `NotHere` and writes nothing.
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (row, _) = task_on_chan1(&w).await;
+    let _s = b.attach("chan-1", Features::default()).await;
+    let before = delivery_state(&w.pool, row.id).await;
+    assert_eq!(
+        tokio::time::timeout(HANG, task_tick_and_wait(&deps_for(&w.pool, a.sink.clone())))
+            .await
+            .unwrap(),
+        vec![(row.id, DeliveryOutcome::NotHere)]
+    );
+    assert_eq!(delivery_state(&w.pool, row.id).await, before, "no write");
+    assert_eq!(
+        tokio::time::timeout(HANG, task_tick_and_wait(&active_deps_for(&w.pool, b)))
+            .await
+            .unwrap(),
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
 }

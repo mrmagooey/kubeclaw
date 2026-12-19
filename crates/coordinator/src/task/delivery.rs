@@ -445,7 +445,10 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         Ok(_) => {}
         Err(e) => tracing::warn!(error = ?e, "marking task groups ready failed; continuing with the delivery pass"),
     }
-    let due = task_group::due_groups(&deps.pool, GROUP_BATCH).await.unwrap_or_else(|e| {
+    // Active mode reads only the rows whose current session is here or nowhere (HA R11): rows a peer holds the session for are its own to
+    // deliver and must not fill this replica's batch. `attempt` re-checks the place for the race.
+    let me = deps.background.singletons().is_active().then(|| deps.background.instance_id());
+    let due = task_group::due_groups(&deps.pool, GROUP_BATCH, me).await.unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "listing due task groups failed; continuing with the delivery pass");
         Vec::new()
     });
@@ -472,7 +475,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         }
     }
     // A failed read is an Err (logged by the tick), never "no rows".
-    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH).await?;
+    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH, me).await?;
     for row in due {
         let id = row.id;
         // One bad row must never stop the rest of the batch; every failure is logged with its task id.

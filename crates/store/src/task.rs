@@ -1402,14 +1402,21 @@ pub(crate) fn cols_without_content() -> String {
 /// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
 /// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
 /// injects with `load_result_content`. A grouped row is delivered by its group (task_group), never alone: D5.
-pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+///
+/// `me` (active mode, HA R11): only rows whose instance's current adapter session is on replica `me` or on no alive replica, so rows
+/// another replica's session holder will deliver never fill this replica's batch and hide its own due rows. `None` (single mode): every
+/// due row.
+pub async fn pending_deliveries(pool: &PgPool, limit: i64, me: Option<uuid::Uuid>) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {} FROM task \
          WHERE delivery_status = 'pending' AND next_attempt_at <= now() AND group_id IS NULL \
+           AND ($2::uuid IS NULL OR COALESCE({}, $2) = $2) \
          ORDER BY ended_at, id LIMIT $1",
-        cols_without_content()
+        cols_without_content(),
+        crate::channel_session::effective_sql("cs.instance", "task.channel_instance_id", "NULL::uuid"),
     ))
     .bind(limit)
+    .bind(me)
     .fetch_all(pool)
     .await?;
     rows(raw)

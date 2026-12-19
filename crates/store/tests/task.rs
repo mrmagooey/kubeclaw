@@ -745,7 +745,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
         .await
         .unwrap();
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .iter()
@@ -754,7 +754,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
     );
     assert!(task::lease_delivery(&w.pool, t.id, 600).await.unwrap());
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .iter()
@@ -938,7 +938,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         other => panic!("{other:?}"),
     };
     assert_eq!(
-        task::pending_deliveries(&w.pool, 10).await.unwrap().len(),
+        task::pending_deliveries(&w.pool, 10, None).await.unwrap().len(),
         1,
         "due immediately"
     );
@@ -947,7 +947,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         Some(1)
     );
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .is_empty(),
@@ -971,7 +971,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         .await
         .unwrap();
     assert_eq!(
-        task::pending_deliveries(&w.pool, 10).await.unwrap().len(),
+        task::pending_deliveries(&w.pool, 10, None).await.unwrap().len(),
         1
     );
     // Terminal delivery states leave the queue; each records why.
@@ -994,7 +994,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         (end.delivery, end.delivery_reason.as_deref()),
         (DeliveryStatus::Undeliverable, Some("conversation_gone"))
     );
-    assert!(task::pending_deliveries(&w.pool, 10)
+    assert!(task::pending_deliveries(&w.pool, 10, None)
         .await
         .unwrap()
         .is_empty());
@@ -1275,7 +1275,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
         CompleteOutcome::Completed(r) => r,
         other => panic!("{other:?}"),
     };
-    let due = task::pending_deliveries(&w.pool, 10).await.unwrap();
+    let due = task::pending_deliveries(&w.pool, 10, None).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].id, row.id);
     assert!(
