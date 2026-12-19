@@ -182,13 +182,11 @@ fn connect_tunnel_refusals_are_empty_bodies(plane: &dyn DataPlane) -> BoxFuture<
         let loop_id = format!("{id}-loop");
         fx.entries
             .push(tunnel_entry(&loop_id, "loop.test", up.port()));
-        fx.resolver
-            .set("loop.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        fx.resolver.set("loop.test", &[local()]);
         let mixed_id = format!("{id}-mixed");
         fx.entries
             .push(tunnel_entry(&mixed_id, "mixed.test", up.port()));
-        fx.resolver
-            .set("mixed.test", &[local(), IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        fx.resolver.set("mixed.test", &[local()]);
         let dead_id = format!("{id}-dead");
         fx.entries.push(tunnel_entry(&dead_id, "tun.test", closed));
         let good = fx.tunnel_token("job-1", "user:alice", &[&id]);
@@ -196,9 +194,23 @@ fn connect_tunnel_refusals_are_empty_bodies(plane: &dyn DataPlane) -> BoxFuture<
         let loop_tok = fx.tunnel_token("job-1", "user:alice", &[&loop_id]);
         let mixed_tok = fx.tunnel_token("job-1", "user:alice", &[&mixed_id]);
         let dead_tok = fx.tunnel_token("job-1", "user:alice", &[&dead_id]);
+        let resolver = fx.resolver.clone();
         let handle = plane.start(fx).await.expect("plane starts");
         let w = handle.workload;
         let auth = format!("tun.test:{}", up.port());
+        for (authority, token) in [
+            (auth.clone(), &good),
+            (format!("loop.test:{}", up.port()), &loop_tok),
+            (format!("mixed.test:{}", up.port()), &mixed_tok),
+        ] {
+            let mut reply = connect_via(w, &authority, &[(TOKEN, token)])
+                .await
+                .expect("control connect");
+            assert_eq!(reply.status, 200, "control {authority}");
+            echo_roundtrip(&mut reply.stream).await;
+        }
+        resolver.set("loop.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.set("mixed.test", &[local(), IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let cases: Vec<Check> = vec![
             ("no token", auth.clone(), vec![], 401),
             (
@@ -319,8 +331,7 @@ fn connect_public_407_and_refusals(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             &[up.port()],
             true,
         ));
-        fx.resolver
-            .set("loop.pub.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        fx.resolver.set("loop.pub.test", &[local()]);
         let dead_id = format!("{id}-dead");
         let closed = closed_port();
         fx.entries
@@ -328,9 +339,19 @@ fn connect_public_407_and_refusals(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         fx.resolver.set("dead.pub.test", &[local()]);
         let token = fx.token("job-1", "user:alice", &[&id, &loop_id, &dead_id]);
         let tunnel_token = fx.tunnel_token("job-1", "user:alice", &[&id]);
+        let resolver = fx.resolver.clone();
         let handle = plane.start(fx).await.expect("plane starts");
         let w = handle.workload;
         let authority = format!("{PUB_HOST}:{}", up.port());
+        for host in [PUB_HOST, "loop.pub.test"] {
+            let control = format!("{host}:{}", up.port());
+            let mut reply = connect_via(w, &control, &[(TOKEN, &token)])
+                .await
+                .expect("control connect");
+            assert_eq!(reply.status, 200, "control {control}");
+            echo_roundtrip(&mut reply.stream).await;
+        }
+        resolver.set("loop.pub.test", &[IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let reply = connect_via(w, &authority, &[]).await.expect("connect");
         assert_eq!(reply.status, 407);
         let challenge = reply
@@ -393,7 +414,11 @@ fn connect_public_407_and_refusals(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
                 "{what}"
             );
         }
-        assert_eq!(up.hits(), 0, "a refused CONNECT reached the upstream");
+        assert_eq!(
+            up.hits(),
+            2,
+            "only the two control CONNECTs reached the upstream"
+        );
     }
     .boxed()
 }
@@ -533,7 +558,7 @@ fn connect_caps_and_release(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
 }
 
 /// With a 1 s idle timeout an idle pipe is closed (EOF within `WAIT`), tunnel and public/tcp alike; a pipe that moves a
-/// byte every 400 ms stays open past the timeout (idle resets, there is no maximum lifetime).
+/// byte every 250 ms stays open past the timeout (idle resets, there is no maximum lifetime).
 fn connect_idle_timeout_closes_both_kinds(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         assert_eq!((IDLE_SECS, PUBLIC_CONNECT_DIAL_SECS), (300, 10));
@@ -570,7 +595,7 @@ fn connect_idle_timeout_closes_both_kinds(plane: &dyn DataPlane) -> BoxFuture<'_
             let start = tokio::time::Instant::now();
             while start.elapsed() < Duration::from_secs(3) {
                 echo_roundtrip(&mut busy.stream).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
             echo_roundtrip(&mut busy.stream).await;
         }
