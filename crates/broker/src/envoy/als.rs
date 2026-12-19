@@ -113,6 +113,22 @@ fn slot_value(common: &AccessLogCommon) -> Option<&str> {
     }
 }
 
+/// `/<first segment>` of a request target (`/s/` for the dynamic prefix), cut before any query: the only part of the
+/// path this consumer ever looks at, and it is dropped after the label is derived.
+fn first_segment_probe(path: &str) -> String {
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let (seg, more) = match trimmed.split_once('/') {
+        Some((seg, _)) => (seg, true),
+        None => (trimmed, false),
+    };
+    if seg == "s" && more {
+        "/s/".to_string()
+    } else {
+        format!("/{seg}")
+    }
+}
+
 fn who_of(info: &SlotInfo) -> Who<'_> {
     Who {
         principal: &info.principal,
@@ -367,6 +383,11 @@ impl AlsService {
             return;
         }
         let Some(raw) = slot_value(common) else {
+            // No slot: an Allow always carries one, so a final entry without it is a reply Envoy made itself (the
+            // 413 of the buffer filter, an ext_authz error or timeout, an overload 503).
+            if kind == EntryKind::Close {
+                self.local_reply(e);
+            }
             return;
         };
         let info = match SlotInfo::decode(raw) {
@@ -382,6 +403,25 @@ impl AlsService {
         }
     }
 
+    /// Counts a reply Envoy made itself, as the Rust plane counts the same refusal, under the label of the FIRST path
+    /// segment only (the rule of `decision::path_entry_label`). Nothing else of the path or query is kept.
+    fn local_reply(&self, e: &HttpAccessLogEntry) {
+        let code = e
+            .response
+            .as_ref()
+            .and_then(|r| r.response_code)
+            .unwrap_or(0);
+        let Some(status) = u16::try_from(code)
+            .ok()
+            .and_then(|c| StatusCode::from_u16(c).ok())
+        else {
+            return;
+        };
+        let path = e.request.as_ref().map_or("", |r| r.path.as_str());
+        let label = crate::decision::path_entry_label(&self.state, &first_segment_probe(path));
+        crate::metrics::record_request(&label, Outcome::classify(status, false));
+    }
+
     /// An entry of a stream that is open: extend the slot, or re-adopt it when the gate allows.
     fn seen(&self, info: &SlotInfo, stream: u64, started: Instant) {
         if info.kind.is_none() {
@@ -395,6 +435,8 @@ impl AlsService {
         // An adopted slot was audited by the process that took it; only a slot this process took is announced.
         if first && known {
             audit_established(info);
+            // The Rust plane counts a tunnel when it is established, so an Envoy kill (no Close) still counts it.
+            crate::metrics::record_request(metrics_label(info), Outcome::Ok);
         }
     }
 
@@ -462,10 +504,18 @@ impl AlsService {
                 .unwrap_or(StatusCode::BAD_GATEWAY),
         };
         let replied = flags_empty(flags);
-        crate::metrics::record_request(metrics_label(info), Outcome::classify(status, replied));
+        // A stream that was established is already counted (at its first Open); the rest are counted here.
+        if !(capped && was_announced) {
+            crate::metrics::record_request(metrics_label(info), Outcome::classify(status, replied));
+        }
         match (capped, reason, was_announced) {
             // The upstream never accepted: the Rust handler writes a refusal line and no close line.
             (true, Some(reason), false) => audit_failure(info, reason),
+            // A websocket upgrade the upstream answered normally (not 101): Rust writes `relayed`, no close line.
+            (true, None, false) if info.route == Route::WebSocket && code != 101 => {
+                let (who, entry) = (who_of(info), info.entry.as_str());
+                audit_tunnel("ws", who, entry, &info.audit.dest, "relayed", None);
+            }
             (true, _, announced) => {
                 if !announced {
                     audit_established(info);

@@ -880,3 +880,110 @@ fn entries_of_other_log_types_and_slotless_entries_are_ignored() {
     r.feed(1, &[start, not_set, empty]);
     assert_eq!(r.book.open_count(), 0);
 }
+
+#[test]
+fn a_tunnel_is_counted_when_established_so_an_envoy_kill_still_counts_it() {
+    let r = rig();
+    let info = tunnel("t-killed", 101);
+    r.take(&info, 8);
+    r.feed(
+        1,
+        &[ev(
+            AccessLogType::DownstreamTunnelSuccessfullyEstablished,
+            &info,
+        )],
+    );
+    assert_eq!(requests("t-killed", "ok"), 1);
+    r.feed(1, &[ev(AccessLogType::DownstreamPeriodic, &info)]);
+    assert_eq!(
+        requests("t-killed", "ok"),
+        1,
+        "counted once, at the first Open"
+    );
+    r.als.stream_ended(1);
+    assert_eq!(r.book.open_count(), 0);
+    assert_eq!(requests("t-killed", "ok"), 1);
+    // A tunnel that closes normally is not counted a second time.
+    let done = tunnel("t-done", 102);
+    r.take(&done, 8);
+    r.feed(2, &[ev(AccessLogType::DownstreamPeriodic, &done)]);
+    r.feed(2, &[ev(AccessLogType::DownstreamEnd, &done)]);
+    assert_eq!(requests("t-done", "ok"), 1);
+}
+
+#[test]
+fn a_websocket_the_upstream_answered_without_101_is_relayed_with_no_close_line() {
+    let r = rig();
+    let ws = who_info("w-relayed", Some(CapKind::WebSocket), Route::WebSocket, 103);
+    r.take(&ws, 8);
+    let end = log_entry(&Shape {
+        slot: Some(&ws.encode()),
+        code: 200,
+        ..Default::default()
+    });
+    r.feed(1, &[end]);
+    let l = lines_with("entry=w-relayed ");
+    assert_eq!(
+        l,
+        vec!["kubeclaw-broker: tunnel_audit event=ws principal=user:alice workload=job-9 entry=w-relayed dest=10.1.2.3:5432 decision=relayed reason=-".to_string()]
+    );
+    assert_eq!(r.book.open_count(), 0);
+    assert_eq!(requests("w-relayed", "ok"), 1);
+}
+
+#[test]
+fn a_local_reply_is_counted_once_under_the_first_path_segment_label() {
+    let r = rig();
+    let local = |flags: &[&str], code, path: &str| {
+        log_entry(&Shape {
+            slot: None,
+            flags,
+            code,
+            path,
+            ..Default::default()
+        })
+    };
+    let before = requests("t-11", "bad_request");
+    let path = format!("/t-11/deep/er?key={PATH_SECRET}");
+    r.feed(1, &[local(&[], 413, &path)]);
+    assert_eq!(requests("t-11", "bad_request"), before + 1);
+    // An authz-denied entry (UAEX) was counted by the adapter: not again.
+    r.feed(1, &[local(&["UAEX"], 403, &path)]);
+    r.feed(1, &[local(&["UAEX"], 413, &path)]);
+    assert_eq!(requests("t-11", "bad_request"), before + 1);
+    // Labels: dynamic prefix and unknown ids.
+    let dyn_before = requests("dynamic", "bad_request");
+    let none_before = requests("none", "bad_request");
+    r.feed(
+        1,
+        &[local(&[], 413, &format!("/s/{}/x", uuid::Uuid::new_v4()))],
+    );
+    r.feed(1, &[local(&[], 413, &format!("/nope/x?key={PATH_SECRET}"))]);
+    assert!(requests("dynamic", "bad_request") > dyn_before);
+    assert!(requests("none", "bad_request") > none_before);
+    // Nothing of the path or query is kept anywhere.
+    for line in crate::proxy::LOG_LINES
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .iter()
+    {
+        assert!(!line.contains(PATH_SECRET), "{line}");
+    }
+    for event in crate::egress_report::installed().unwrap().snapshot() {
+        assert!(!format!("{event:?}").contains(PATH_SECRET));
+    }
+    assert!(!crate::metrics::render_all().contains(PATH_SECRET));
+    assert!(!crate::metrics::render_all().contains("deep"));
+}
+
+#[test]
+fn the_probe_keeps_only_the_first_segment() {
+    assert_eq!(first_segment_probe("/a/b?x=1"), "/a");
+    assert_eq!(first_segment_probe("/a?x=1"), "/a");
+    assert_eq!(first_segment_probe("a/b"), "/a");
+    assert_eq!(first_segment_probe("/s/uuid/x?q"), "/s/");
+    assert_eq!(first_segment_probe("/s"), "/s");
+    assert_eq!(first_segment_probe(""), "/");
+}
