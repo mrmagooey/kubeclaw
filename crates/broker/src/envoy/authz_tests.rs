@@ -1019,7 +1019,9 @@ async fn body_position_denied_before_secret_read() {
         let events: Vec<_> = reporter
             .snapshot()
             .into_iter()
-            .filter(|e| e.entry == id)
+            .filter(|e| {
+                e.entry == id && e.principal.as_deref() == Some(format!("user:{id}").as_str())
+            })
             .collect();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(

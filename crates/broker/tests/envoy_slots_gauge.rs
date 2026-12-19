@@ -27,6 +27,7 @@ fn info(n: u8, kind: CapKind, route: Route) -> SlotInfo {
         principal: "p".into(),
         workload: "w".into(),
         turn: None,
+        audit: Default::default(),
     }
 }
 

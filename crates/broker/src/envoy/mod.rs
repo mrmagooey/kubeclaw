@@ -60,6 +60,7 @@ pub mod api {
     }
 }
 
+pub mod als;
 pub mod authz;
 pub mod slots;
 

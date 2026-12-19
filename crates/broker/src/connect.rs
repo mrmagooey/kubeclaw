@@ -152,6 +152,11 @@ impl TunnelConcurrency {
         }
     }
 
+    /// How many permits (taken or adopted) `key` holds now.
+    pub(crate) fn held(&self, key: &str) -> usize {
+        self.counts.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_keys(&self) -> usize {
         self.counts.lock().unwrap().len()

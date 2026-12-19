@@ -25,7 +25,7 @@ use super::api::envoy::service::auth::v3::{
     CheckRequest, CheckResponse, DeniedHttpResponse, OkHttpResponse,
 };
 use super::api::google::rpc::Status as RpcStatus;
-use super::slots::{SlotBook, SlotInfo};
+use super::slots::{SlotAudit, SlotBook, SlotInfo};
 use crate::decision::{
     decide, is_websocket_handshake, metrics_entry, Allow, Cluster, DecisionCtx, Deny, DenyBody,
     Mode, RequestMeta, Route, Scheme, Verdict,
@@ -231,6 +231,22 @@ fn slot_of(allow: &Allow) -> SlotInfo {
         principal: who.principal.to_string(),
         workload: who.workload.to_string(),
         turn: (!who.turn.is_empty()).then(|| who.turn.to_string()),
+        audit: SlotAudit {
+            dest: allow.audit.dest.clone(),
+            kind: allow.audit.kind.clone(),
+            authority: if allow.route == Route::PublicConnect {
+                allow.authority.clone()
+            } else {
+                String::new()
+            },
+            pri: allow.audit.dynamic.as_ref().map(|d| d.pri.clone()),
+            owner: allow
+                .audit
+                .dynamic
+                .as_ref()
+                .and_then(|d| d.owner)
+                .map(|o| o.to_string()),
+        },
     }
 }
 

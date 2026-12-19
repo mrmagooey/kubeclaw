@@ -4,7 +4,7 @@
 //! metadata. The access-log stream reports it back, so the book can refresh it, release it at close and, after a
 //! broker-only restart, re-adopt it. Slots are keyed by a decision-minted random id, never the client's request id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,25 @@ pub enum SlotError {
     KeyShape,
 }
 
+/// How many released ids `SlotBook` remembers so that a late access-log entry cannot resurrect them.
+pub const RECENT_RELEASED: usize = 4096;
+
+/// What the Rust handlers print in their audit lines besides who and which entry, carried so the access-log
+/// consumer can print the same lines. All of it is operator or decision data, never request path, query or header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotAudit {
+    /// `AuditCtx::dest`: the dialled address, or the host of a public request.
+    pub dest: String,
+    /// `AuditCtx::kind`: `static`, `tunnel`, `ws`, `dynamic`, `public:<port>`, or `public` / `tcp` for CONNECT.
+    pub kind: String,
+    /// The requested `host:port` of a public or tcp CONNECT (the audit line's `host=`); empty otherwise.
+    pub authority: String,
+    /// The token's `pri` claim of a dynamic request.
+    pub pri: Option<String>,
+    /// The owner of a dynamic service.
+    pub owner: Option<String>,
+}
+
 /// What the access-log consumer needs to know about one Allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotInfo {
@@ -49,6 +68,7 @@ pub struct SlotInfo {
     pub principal: String,
     pub workload: String,
     pub turn: Option<String>,
+    pub audit: SlotAudit,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +82,16 @@ struct Wire {
     workload: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    dest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    akind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    hp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 fn route_word(r: Route) -> &'static str {
@@ -128,7 +158,9 @@ impl SlotInfo {
         matches!(self.route, Route::Tunnel | Route::PublicConnect)
     }
 
-    fn wire(&self, with_turn: bool, with_workload: bool) -> Wire {
+    fn wire(&self, with_turn: bool, with_workload: bool, with_audit: bool) -> Wire {
+        let a = &self.audit;
+        let keep = |on: bool, s: &str| if on { s.to_string() } else { String::new() };
         Wire {
             id: URL_SAFE_NO_PAD.encode(self.id),
             entry: self.entry.clone(),
@@ -142,14 +174,24 @@ impl SlotInfo {
                 String::new()
             },
             turn: if with_turn { self.turn.clone() } else { None },
+            dest: keep(with_audit, &a.dest),
+            akind: keep(with_audit, &a.kind),
+            hp: keep(with_audit, &a.authority),
+            pri: a.pri.clone().filter(|_| with_audit),
+            owner: a.owner.clone().filter(|_| with_audit),
         }
     }
 
     /// Base64url (no padding) of JSON: ASCII, at most `MAX_SLOT_BYTES`, no secret. When the full form would be
-    /// longer, the turn and then the workload are dropped (they only label audit lines).
+    /// longer, the turn, then the workload, then the audit facts are dropped (they only label audit lines).
     pub fn encode(&self) -> String {
-        for (turn, workload) in [(true, true), (false, true), (false, false)] {
-            let json = serde_json::to_vec(&self.wire(turn, workload)).unwrap_or_default();
+        for (turn, workload, audit) in [
+            (true, true, true),
+            (false, true, true),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let json = serde_json::to_vec(&self.wire(turn, workload, audit)).unwrap_or_default();
             let text = URL_SAFE_NO_PAD.encode(json);
             if text.len() <= MAX_SLOT_BYTES {
                 return text;
@@ -197,11 +239,19 @@ impl SlotInfo {
             principal: w.principal,
             workload: w.workload,
             turn: w.turn,
+            audit: SlotAudit {
+                dest: w.dest,
+                kind: w.akind,
+                authority: w.hp,
+                pri: w.pri,
+                owner: w.owner,
+            },
         })
     }
 }
 
 struct Slot {
+    opened: Instant,
     last_seen: Instant,
     stream: Option<u64>,
     // Held only for their Drop.
@@ -213,7 +263,37 @@ struct Slot {
 pub struct SlotBook {
     clock: Box<dyn Fn() -> Instant + Send + Sync>,
     ttl: Duration,
-    slots: Mutex<HashMap<[u8; 16], Slot>>,
+    state: Mutex<BookState>,
+}
+
+#[derive(Default)]
+struct BookState {
+    slots: HashMap<[u8; 16], Slot>,
+    /// Ids freed in this process (closed, expired or stream-released), newest last, bounded by `RECENT_RELEASED`.
+    recent: VecDeque<[u8; 16]>,
+    recent_set: HashSet<[u8; 16]>,
+}
+
+impl BookState {
+    fn remember(&mut self, id: [u8; 16]) {
+        if self.recent_set.insert(id) {
+            self.recent.push_back(id);
+            while self.recent.len() > RECENT_RELEASED {
+                if let Some(old) = self.recent.pop_front() {
+                    self.recent_set.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Removes `ids` and remembers them as released.
+    fn free(&mut self, ids: &[[u8; 16]]) -> Vec<Slot> {
+        let freed: Vec<Slot> = ids.iter().filter_map(|id| self.slots.remove(id)).collect();
+        for id in ids {
+            self.remember(*id);
+        }
+        freed
+    }
 }
 
 impl SlotBook {
@@ -222,21 +302,27 @@ impl SlotBook {
         SlotBook {
             clock: Box::new(clock),
             ttl,
-            slots: Mutex::new(HashMap::new()),
+            state: Mutex::new(BookState::default()),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BookState> {
+        self.state.lock().unwrap()
     }
 
     /// Holds the decision's permit until release, expiry or stream end. `None` (a route without a cap) is a no-op.
     pub fn take(&self, info: &SlotInfo, slot: Option<CapSlot>) {
         let Some(slot) = slot else { return };
         let gauge = info.counts_in_gauge().then(TunnelGauge::open);
+        let now = (self.clock)();
         let entry = Slot {
-            last_seen: (self.clock)(),
+            opened: now,
+            last_seen: now,
             stream: None,
             _permit: slot.permit,
             _gauge: gauge,
         };
-        let old = self.slots.lock().unwrap().insert(info.id, entry);
+        let old = self.lock().slots.insert(info.id, entry);
         drop(old);
     }
 
@@ -244,7 +330,7 @@ impl SlotBook {
     /// slot is unknown (never taken, expired or released).
     pub fn refresh(&self, id: &[u8; 16], stream: u64) -> bool {
         let now = (self.clock)();
-        match self.slots.lock().unwrap().get_mut(id) {
+        match self.lock().slots.get_mut(id) {
             Some(s) => {
                 s.last_seen = now;
                 s.stream = Some(stream);
@@ -256,46 +342,80 @@ impl SlotBook {
 
     /// The stream closed (final log entry): frees the slot. True when it was held.
     pub fn release(&self, id: &[u8; 16]) -> bool {
-        let old = self.slots.lock().unwrap().remove(id);
-        old.is_some()
+        self.close(id).is_some()
+    }
+
+    /// Like `release`, and says how long the slot was open. `None` when it was not held. The id is remembered as
+    /// released either way, so a late entry cannot re-adopt it.
+    pub fn close(&self, id: &[u8; 16]) -> Option<Duration> {
+        let now = (self.clock)();
+        let old = self.lock().free(&[*id]).pop();
+        old.map(|s| now.saturating_duration_since(s.opened))
+    }
+
+    /// Whether `id` is held now.
+    pub fn holds(&self, id: &[u8; 16]) -> bool {
+        self.lock().slots.contains_key(id)
     }
 
     /// The log stream broke with Envoy dead: frees every slot last reported on `stream`.
     pub fn release_stream(&self, stream: u64) -> usize {
         let freed: Vec<Slot> = {
-            let mut slots = self.slots.lock().unwrap();
-            let ids: Vec<[u8; 16]> = slots
+            let mut st = self.lock();
+            let ids: Vec<[u8; 16]> = st
+                .slots
                 .iter()
                 .filter(|(_, s)| s.stream == Some(stream))
                 .map(|(id, _)| *id)
                 .collect();
-            ids.iter().filter_map(|id| slots.remove(id)).collect()
+            st.free(&ids)
         };
         freed.len()
     }
 
     /// Re-adoption after a broker-only restart: an entry for an unknown slot rebuilds its count (no cap check, so
     /// the count may exceed the cap) and binds it to `stream`. A known id is only refreshed. True when newly
-    /// adopted. A slot without a cap kind is not adopted.
+    /// adopted. A slot without a cap kind is not adopted. The access-log consumer gates this call (`als.rs`).
     pub fn adopt(
         &self,
         info: &SlotInfo,
         concurrency: &Arc<TunnelConcurrency>,
         stream: u64,
     ) -> bool {
+        self.adopt_bounded(info, concurrency, stream, usize::MAX, usize::MAX)
+    }
+
+    /// `adopt` with two bounds checked under the book's lock: at most `max_total` slots in the book, and at most
+    /// `key_cap` permits already held for the slot's key. An id released in this process is never adopted.
+    pub fn adopt_bounded(
+        &self,
+        info: &SlotInfo,
+        concurrency: &Arc<TunnelConcurrency>,
+        stream: u64,
+        max_total: usize,
+        key_cap: usize,
+    ) -> bool {
         if info.kind.is_none() {
             return false;
         }
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(s) = slots.get_mut(&info.id) {
-            s.last_seen = (self.clock)();
+        let now = (self.clock)();
+        let mut st = self.lock();
+        if let Some(s) = st.slots.get_mut(&info.id) {
+            s.last_seen = now;
             s.stream = Some(stream);
             return false;
         }
-        slots.insert(
+        if st.recent_set.contains(&info.id)
+            || st.slots.len() >= max_total
+            || concurrency.held(&info.key) >= key_cap
+        {
+            return false;
+        }
+        st.slots.insert(
             info.id,
             Slot {
-                last_seen: (self.clock)(),
+                opened: now,
+                last_seen: now,
                 stream: Some(stream),
                 _permit: TunnelConcurrency::adopt(concurrency, &info.key),
                 _gauge: info.counts_in_gauge().then(TunnelGauge::open),
@@ -308,19 +428,20 @@ impl SlotBook {
     pub fn expire(&self) -> usize {
         let now = (self.clock)();
         let dead: Vec<Slot> = {
-            let mut slots = self.slots.lock().unwrap();
-            let ids: Vec<[u8; 16]> = slots
+            let mut st = self.lock();
+            let ids: Vec<[u8; 16]> = st
+                .slots
                 .iter()
                 .filter(|(_, s)| now.saturating_duration_since(s.last_seen) >= self.ttl)
                 .map(|(id, _)| *id)
                 .collect();
-            ids.iter().filter_map(|id| slots.remove(id)).collect()
+            st.free(&ids)
         };
         dead.len()
     }
 
     pub fn open_count(&self) -> usize {
-        self.slots.lock().unwrap().len()
+        self.lock().slots.len()
     }
 }
 
@@ -359,6 +480,13 @@ mod tests {
             principal,
             workload: "wl".into(),
             turn: Some("turn-1".into()),
+            audit: SlotAudit {
+                dest: "10.1.2.3:5432".into(),
+                kind: "tunnel".into(),
+                authority: String::new(),
+                pri: Some("pri-1".into()),
+                owner: None,
+            },
         }
     }
 
@@ -528,5 +656,31 @@ mod tests {
         advance(&clock, 6);
         assert_eq!(b.expire(), 1);
         assert_eq!(c.tracked_keys(), 0);
+    }
+
+    #[test]
+    fn a_released_id_is_never_adopted_and_bounds_hold() {
+        let (b, clock) = book(6);
+        let c = Arc::new(TunnelConcurrency::default());
+        let held = tunnel(1);
+        b.take(&held, Some(slot_for(&held, &c, 4)));
+        advance(&clock, 3);
+        assert_eq!(b.close(&held.id), Some(Duration::from_secs(3)));
+        assert_eq!(b.close(&held.id), None);
+        assert!(!b.adopt(&held, &c, 1), "closed id is not resurrected");
+        // Total and per-key bounds.
+        assert!(b.adopt_bounded(&tunnel(2), &c, 1, 2, 8));
+        assert!(!b.adopt_bounded(&tunnel(2), &c, 1, 2, 8), "already held");
+        assert!(b.adopt_bounded(&tunnel(3), &c, 1, 2, 8));
+        assert!(!b.adopt_bounded(&tunnel(4), &c, 1, 2, 8), "total reached");
+        assert!(
+            !b.adopt_bounded(&tunnel(5), &c, 1, 9, 2),
+            "key already holds 2"
+        );
+        // The recently-released set is bounded.
+        for n in 0..=255u8 {
+            b.close(&[n; 16]);
+        }
+        assert!(b.lock().recent.len() <= RECENT_RELEASED);
     }
 }
