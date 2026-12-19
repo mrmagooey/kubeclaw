@@ -41,7 +41,7 @@ use axum::{
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::decision::{decide, DecisionCtx, Deny, Mode, RequestMeta, Scheme, Verdict};
+use crate::decision::{decide, DecisionCtx, Deny, Mode, RequestMeta, Route, Scheme, Verdict};
 use crate::catalog::{CatalogEntry, Destination, SecretRef, ServableCatalog};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::decision::stamp::read_static_secret;
@@ -592,13 +592,6 @@ pub(crate) fn public_audit_line(
     }
 }
 
-/// A `Proxy-Authorization` header is meant for a proxy hop, never for the third party behind a public entry: stripped on
-/// top of `strip_inbound_auth_headers` (which already removes Host, the token and Authorization). Every other
-/// tool-supplied header -- Cookie, X-Forwarded-*, Forwarded, Referer, custom ones -- passes through unchanged.
-pub(crate) fn drop_proxy_authorization(headers: &mut HeaderMap) {
-    headers.remove(header::PROXY_AUTHORIZATION);
-}
-
 /// What `verify_capability_token` hands back on refusal: the exact
 /// `Response` to return (unchanged from what `proxy_handler` and
 /// `websocket::handle` each built inline before this helper existed), plus
@@ -844,12 +837,6 @@ async fn proxy_inner(
     if crate::dynamic::is_dynamic_path(uri.path()) {
         return crate::dynamic::handle(state, method, uri, headers, body).await;
     }
-    // A public entry keeps its pre-decision route until Task 3 migrates it.
-    if let Some((entry, upstream_path)) = state.catalog.route(uri.path()) {
-        if matches!(entry.destination, Destination::Public { .. }) {
-            return legacy_public(&state, entry, upstream_path, method, &uri, headers, body).await;
-        }
-    }
     let meta = RequestMeta {
         mode: Mode::Path,
         method: method.clone(),
@@ -862,54 +849,11 @@ async fn proxy_inner(
     };
     match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Deny(deny) => deny.into_response(),
+        Verdict::Allow(allow) if allow.route == Route::Public => {
+            crate::public::handle(&state, method, headers, body, *allow).await
+        }
         Verdict::Allow(allow) => send_static(&state, method, headers, body, *allow).await,
     }
-}
-
-/// The pre-decision public route: traversal, strip, token (with the public audit line), then `public::handle`.
-async fn legacy_public(
-    state: &Arc<AppState>,
-    entry: &CatalogEntry,
-    upstream_path: String,
-    method: Method,
-    uri: &Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if has_dotdot_segment(&upstream_path) {
-        return (StatusCode::BAD_REQUEST, "path traversal is not allowed").into_response();
-    }
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-    for name in strip_hop_by_hop_and_ws_header_names(&out_headers) {
-        out_headers.remove(&name);
-    }
-    let actor = match verify_capability_token(&headers, &state.keyring, &entry.id) {
-        Ok(claims) => Some(Actor::of(&claims)),
-        Err(refusal) => {
-            // Never parsed before auth (an unauthenticated caller must not probe the host list): host=- port=-.
-            public_audit_line(
-                Actor::who(&refusal.actor),
-                &entry.id,
-                "-",
-                None,
-                PublicDecision::Denied,
-                None,
-                Some(refusal.reason),
-            );
-            return refusal.response;
-        }
-    };
-    crate::public::handle(
-        state,
-        entry,
-        actor,
-        method,
-        uri.query(),
-        &upstream_path,
-        out_headers,
-        body,
-    )
-    .await
 }
 
 /// The data plane of a static decision: pin the checked addresses on the client, send, relay, audit the outcome.
@@ -1283,32 +1227,6 @@ mod tests {
         let logged = LOG_LINES.get().unwrap().lock().unwrap().clone();
         let line = logged.iter().find(|l| l.contains("principal=entry-esc ")).unwrap();
         assert!(line.contains(" entry=e\\ x\\=1\\nfake dest="), "{line}");
-    }
-
-    #[test]
-    fn public_requests_strip_proxy_authorization_and_keep_cookie() {
-        let mut headers = HeaderMap::new();
-        for (name, value) in [
-            ("host", "broker"),
-            ("x-kubeclaw-token", "tok"),
-            ("authorization", "Bearer client"),
-            ("proxy-authorization", "Basic abc"),
-            ("cookie", "a=b"),
-            ("x-forwarded-for", "1.2.3.4"),
-            ("forwarded", "for=1.2.3.4"),
-            ("referer", "http://internal/"),
-            ("x-custom", "c"),
-        ] {
-            headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
-        }
-        let mut out = strip_inbound_auth_headers(&headers);
-        drop_proxy_authorization(&mut out);
-        for gone in ["host", "x-kubeclaw-token", "authorization", "proxy-authorization"] {
-            assert!(!out.contains_key(gone), "{gone} must not reach a public host");
-        }
-        for kept in ["cookie", "x-forwarded-for", "forwarded", "referer", "x-custom"] {
-            assert!(out.contains_key(kept), "{kept} passes through unchanged (spec 4.4)");
-        }
     }
 }
 

@@ -1,16 +1,17 @@
 //! The decision module: every per-request decision of the Rust plane behind one `decide` function returning a
-//! `Verdict`. Task 1 introduces only the types; no handler calls `decide` yet.
+//! `Verdict`. Static and public path routes are migrated; the other modes answer an internal error until their task.
 
 use axum::http::StatusCode;
 
 use crate::egress_report::Reason;
 use crate::proxy::AppState;
 
-mod address;
+pub(crate) mod address;
 mod headers;
 mod meta;
 mod path;
 mod pinned;
+mod public;
 pub(crate) mod stamp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testkit;
@@ -63,7 +64,9 @@ async fn decide_path(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Verdict {
         ));
     };
     match entry.destination {
-        crate::catalog::Destination::Public { .. } => internal_error(),
+        crate::catalog::Destination::Public { .. } => {
+            public::decide_public(ctx, meta, entry, upstream_path).await
+        }
         _ => path::decide_static(ctx, meta, entry, upstream_path).await,
     }
 }

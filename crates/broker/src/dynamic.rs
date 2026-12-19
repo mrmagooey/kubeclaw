@@ -494,7 +494,7 @@ pub(crate) fn join_upstream_path(path_prefix: &str, rest: &str) -> String {
 // Logging helpers (no secret value ever reaches them)
 // ---------------------------------------------------------------------------
 
-fn log_line(line: String) {
+pub(crate) fn log_line(line: String) {
     if let Some(sink) = LOG_LINES.get() {
         sink.lock().unwrap().push(line.clone());
     }
@@ -688,13 +688,14 @@ impl DynamicResolver {
 /// The hardened client both dynamic services and public entries dial with. `hardened_client_builder` (no redirect, no proxy
 /// environment: E14) with its DNS resolver replaced by `resolver`, `https_only(true)`, a 10 s connect timeout, a
 /// `DYNAMIC_READ_TIMEOUT` gap between reads, and (private CAs / tests) the roots in `extra_roots_pem` on top of reqwest's
-/// webpki roots. Extracted unchanged from `DynamicEgress::new`.
-pub(crate) fn build_dynamic_client(
-    resolver: DynamicResolver,
+/// webpki roots. `dns` is the client's only name resolution: a `PinnedResolver` for public entries, `DynamicResolver` until
+/// the dynamic route migrates to `decide`. Extracted unchanged from `DynamicEgress::new`.
+pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
+    dns: Arc<R>,
     extra_roots_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = crate::proxy::hardened_client_builder(&resolver.internal_ranges, resolver.api_server)
-        .dns_resolver(Arc::new(resolver))
+    let mut builder = crate::proxy::hardened_client_builder(&[], None)
+        .dns_resolver(dns)
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
@@ -757,7 +758,7 @@ impl DynamicEgress {
         validate_allow_private_cidrs(&allow_private, internal_ranges, api_server)?;
         let resolver = DynamicResolver::new(lookup, internal_ranges, api_server, &allow_private);
         Ok(DynamicEgress {
-            client: build_dynamic_client(resolver, extra_roots_pem)?,
+            client: build_dynamic_client(Arc::new(resolver), extra_roots_pem)?,
             policy,
         })
     }
@@ -2205,7 +2206,7 @@ mod resolver_tests {
             None,
             allow,
         );
-        build_dynamic_client(resolver, None).unwrap()
+        build_dynamic_client(Arc::new(resolver), None).unwrap()
     }
 
     async fn client_denies(c: &reqwest::Client, host: &str) -> bool {
@@ -2268,8 +2269,8 @@ mod resolver_tests {
     #[test]
     fn build_dynamic_client_refuses_a_bad_or_empty_ca_bundle_and_accepts_none() {
         let resolver = || DynamicResolver::new(Arc::new(HostMapResolver(HashMap::new())), &[], None, &[]);
-        assert!(build_dynamic_client(resolver(), Some(b"this is not a pem bundle")).is_err());
-        assert!(build_dynamic_client(resolver(), Some(b"")).is_err());
-        assert!(build_dynamic_client(resolver(), None).is_ok());
+        assert!(build_dynamic_client(Arc::new(resolver()), Some(b"this is not a pem bundle")).is_err());
+        assert!(build_dynamic_client(Arc::new(resolver()), Some(b"")).is_err());
+        assert!(build_dynamic_client(Arc::new(resolver()), None).is_ok());
     }
 }

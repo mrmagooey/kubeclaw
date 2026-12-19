@@ -1,17 +1,30 @@
 //! The address policies behind one function: resolve a name (through the injectable resolver) and filter the answer.
-//! Only the static HTTP policy exists so far; the others are added with their modes.
+//! The static and public HTTP policies exist so far; the others are added with their modes.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use super::DecisionCtx;
+use crate::connect::Resolver;
+
+/// What a policy that does not use the static resolver reads: the lookup, internal ranges and API server the egress
+/// object was built with (`PublicEgress::address_inputs`).
+pub(crate) struct AddressInputs<'a> {
+    pub lookup: &'a Arc<dyn Resolver>,
+    pub internal_ranges: &'a [ipnet::Ipv4Net],
+    pub api_server: Option<Ipv4Addr>,
+}
 
 /// Which policy applies to the name being dialled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AddressPolicy {
+pub(crate) enum AddressPolicy<'a> {
     /// A static Host or Range entry: the internal-range deny-list, IPv4 only, `.svc.cluster.local` exempt from the
     /// IPv4 deny-list but never from the IPv6 refusal.
     StaticHttp,
+    /// A public entry's request: the entry's own lookup, IPv4 only, the internal-range deny-list and the private/shared
+    /// space (re-allowed only by the entry's `allow_private_cidrs`). Never moves `dns_denied`.
+    PublicHttp { allow_private: &'a [ipnet::Ipv4Net] },
 }
 
 /// Why no address came back.
@@ -26,13 +39,55 @@ pub(crate) enum AddrRefusal {
 /// The addresses to dial for `host:port`, in answer order, each carrying `port`.
 pub(crate) async fn check(
     ctx: &DecisionCtx<'_>,
-    policy: AddressPolicy,
+    policy: AddressPolicy<'_>,
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, AddrRefusal> {
     match policy {
         AddressPolicy::StaticHttp => static_http(ctx, host, port).await,
+        AddressPolicy::PublicHttp { allow_private } => {
+            let Some(public) = ctx.0.public.as_ref() else {
+                return Err(AddrRefusal::Resolution(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no public egress",
+                )));
+            };
+            public_http(public.address_inputs(), allow_private, host, port).await
+        }
     }
+}
+
+async fn public_http(
+    inputs: AddressInputs<'_>,
+    allow_private: &[ipnet::Ipv4Net],
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, AddrRefusal> {
+    let answer = inputs
+        .lookup
+        .lookup(host, port)
+        .await
+        .map_err(AddrRefusal::Resolution)?;
+    let not_ipv4 = crate::dns_filter::all_ipv6(&answer);
+    let (survivors, discarded) = crate::dynamic::filter_dynamic_addrs(
+        answer,
+        inputs.internal_ranges,
+        inputs.api_server,
+        allow_private,
+    );
+    if discarded > 0 {
+        crate::dynamic::log_line(format!(
+            "kubeclaw-broker: WARN dynamic dns host={} discarded_denied_addresses={discarded}",
+            crate::proxy::escape_for_audit_line(host)
+        ));
+    }
+    if survivors.is_empty() {
+        return Err(AddrRefusal::Denied { not_ipv4 });
+    }
+    Ok(survivors
+        .into_iter()
+        .map(|a| SocketAddr::new(a.ip(), port))
+        .collect())
 }
 
 async fn static_http(
