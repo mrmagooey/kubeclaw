@@ -7,8 +7,9 @@
 // listed at `GET /admin/egress-events` with the call's turn and job, and the failed call is tagged `egress_denied` (E2) in the
 // activity view and in the persisted transcript. A call through the broker (admitted) is not tagged.
 //
-// The component is NOT part of the e2e overlay. The test renders a temporary layer ABOVE `e2e/manifests` (the layer that sets
-// `namespace:`) that lists the component last, applies it as a cluster admin, and on Drop re-applies the plain overlay (the
+// The component is NOT part of the e2e overlay. The test renders a temporary layer ABOVE the active profile's overlay
+// (`support::profile_overlay_dir`: `e2e/manifests`, or `e2e/manifests-ha` on the HA profile; both sit at or above the layer that sets
+// `namespace:`) that lists the component last, applies it as a cluster admin, and on Drop re-applies that same overlay (the
 // coordinator env and NetworkPolicy peer go back), deletes the reader namespace and the Role/RoleBinding the component put in
 // the KubeClaw namespace, and waits for the coordinator rollout both ways.
 //
@@ -91,17 +92,28 @@ fn apply_rendered(yaml: &str) -> Result<()> {
     Ok(())
 }
 
-/// The temporary layer: the e2e overlay plus the component (listed last), the reader image pointed at the e2e build.
-fn layer_with_component() -> Result<String> {
+/// The temporary layer: the ACTIVE PROFILE's e2e overlay (`support::profile_overlay_dir`: `e2e/manifests-ha` on the HA profile)
+/// plus the component (listed last), the reader image pointed at the e2e build.
+fn layer_with_component(overlay: &str) -> Result<String> {
     let id = format!("egress-cni-layer-{}", std::process::id());
     let dir = repo_root().join("e2e/target").join(&id);
     std::fs::create_dir_all(&dir)?;
-    let kustomization = "resources:\n  - ../../manifests\ncomponents:\n  - ../../../deploy/components/hubble-egress\nimages:\n  - name: REGISTRY/kubeclaw-flow-reader\n    newName: kubeclaw-flow-reader\n    newTag: e2e\n";
+    let kustomization = layer_kustomization(overlay);
     std::fs::write(dir.join("kustomization.yaml"), kustomization)?;
     let rendered = render(&format!("e2e/target/{id}"));
     let _ = std::fs::remove_file(dir.join("kustomization.yaml"));
     let _ = std::fs::remove_dir(&dir);
     rendered
+}
+
+/// The layer's kustomization (it lives in `e2e/target/<id>/`): `overlay` (repo-relative, `e2e/...`) as its one resource.
+fn layer_kustomization(overlay: &str) -> String {
+    let rel = overlay
+        .strip_prefix("e2e/")
+        .expect("the profile overlay lives under e2e/");
+    format!(
+        "resources:\n  - ../../{rel}\ncomponents:\n  - ../../../deploy/components/hubble-egress\nimages:\n  - name: REGISTRY/kubeclaw-flow-reader\n    newName: kubeclaw-flow-reader\n    newTag: e2e\n"
+    )
 }
 
 fn wait_coordinator() -> Result<()> {
@@ -113,15 +125,19 @@ fn wait_coordinator() -> Result<()> {
     )
 }
 
-/// Applies the component on top of the overlay; restores the cluster on Drop.
-struct ReaderComponent;
+/// Applies the component on top of the profile's overlay (`overlay`, from `support::ensure_overlay_matches_live_mode`); restores
+/// the cluster on Drop by re-applying that SAME overlay, never the plain `e2e/manifests` (which would turn the HA profile's three
+/// active coordinators into one single-mode replica).
+struct ReaderComponent {
+    overlay: &'static str,
+}
 
 impl ReaderComponent {
     fn apply(&self) -> Result<()> {
         if kubectl(&["get", "namespace", READER_NS, "-o", "name"]).is_ok() {
             eprintln!("egress_cni: namespace {READER_NS} already exists (a crashed run?); applying over it, Drop cleans up");
         }
-        let rendered = layer_with_component()?;
+        let rendered = layer_with_component(self.overlay)?;
         ensure!(
             rendered.contains("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT"),
             "the render lacks the coordinator patch"
@@ -190,8 +206,8 @@ impl ReaderComponent {
             );
         }
         step(
-            "re-apply the plain overlay",
-            render("e2e/manifests").and_then(|y| apply_rendered(&y)),
+            "re-apply the profile overlay",
+            render(self.overlay).and_then(|y| apply_rendered(&y)),
         );
         step("wait for the coordinator rollout", wait_coordinator());
         ensure!(errors.is_empty(), "{}", errors.join("; "));
@@ -414,7 +430,9 @@ fn a_cni_drop_is_read_from_hubble_listed_and_tags_the_failed_call() -> Result<()
     ensure_control_plane()?;
     let _ring = shared_ring();
     // Declared first, so it drops LAST: the adapter and port-forward below are gone before the coordinator rolls back.
-    let component = ReaderComponent;
+    let component = ReaderComponent {
+        overlay: ensure_overlay_matches_live_mode()?,
+    };
     let _restore = Restore;
     Restore::sweep();
     component.apply()?;

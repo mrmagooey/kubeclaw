@@ -31,7 +31,7 @@ fn install_documents_the_singleton_lock_and_what_a_second_pod_does() {
             "about 25 s",
             "within about 8 s of the loss",
             "at most about 8 s",
-            "A future change between one replica and several is a full stop",
+            "A change between single and active mode is a full stop",
         ],
     );
 }
@@ -95,10 +95,10 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         assert_risk_exists(n);
     }
     let raw = read_raw("docs/PROJECT-STATE.md");
-    // The highest accepted risk moves with every new risk: risk 502 (the privileged Cilium flow reader) is the last (docs_governance.rs pins it).
+    // The highest accepted risk moves with every new risk: risk 512 (usage budgets across coordinators, the last of the coordinator HA residual risks 503 to 512) is the last (docs_governance.rs pins it).
     assert_eq!(
         highest_risk(&raw),
-        502,
+        512,
         "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
     );
     assert_table_row(

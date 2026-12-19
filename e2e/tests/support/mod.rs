@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 
 pub mod device;
+/// Shared pieces of the three-replica HA suite (`ha_*.rs`).
+pub mod ha;
 /// Active coordinator replicas for the 2-replica HA smoke tests.
 pub mod replicas;
 /// The overlay's test-only coordinator tick knobs and the e2e waits derived from them.
@@ -41,7 +43,9 @@ pub(crate) fn pg_url_host(local_port: u16) -> String {
 #[allow(unused_imports)]
 pub use seed_host::{credential_from_logs, forward_needs_recreate, host_seed_argv};
 #[allow(unused_imports)]
-pub use adoption::{adopt_needs_settle, keyring_adoption, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER};
+pub use adoption::{
+    adopt_needs_settle, keyring_adoption, rollout_settled, rollout_timeout_for, BringUpReason, KeyringDecision, RolloutStatus, KEYRING_MARKER,
+};
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -63,6 +67,78 @@ pub fn kube_context() -> String {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| DEFAULT_KUBE_CONTEXT.to_string())
+}
+
+/// The e2e overlay (repo-relative) of the active profile, as `harness-lib.sh`'s `harness_overlay_dir` picks it from
+/// `KUBECLAW_E2E_COORDINATOR_REPLICAS`: `e2e/manifests` for 1 (or unset), `e2e/manifests-replicas` for 2, `e2e/manifests-ha` for 3
+/// (the HA profile); any other value is refused, as the harness refuses it.
+/// Every test that re-applies the overlay (or layers a component over it) must use this one: applying `e2e/manifests` over the HA
+/// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
+pub fn profile_overlay_dir() -> Result<&'static str> {
+    overlay_dir_for(std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref())
+}
+
+/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty is 1.
+pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
+    Ok(match replicas.filter(|v| !v.is_empty()).unwrap_or("1") {
+        "1" => "e2e/manifests",
+        "2" => "e2e/manifests-replicas",
+        "3" => "e2e/manifests-ha",
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_COORDINATOR_REPLICAS={other:?} must be 1, 2 or 3"),
+    })
+}
+
+/// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
+pub fn overlay_mode_of(dir: &str) -> &'static str {
+    if dir == "e2e/manifests" {
+        "single"
+    } else {
+        "active"
+    }
+}
+
+/// What `dir`'s overlay declares for the coordinator Deployment: `(spec.replicas, spec.strategy.type)`. The 2-replica overlay keeps
+/// the base's `Recreate`; only the HA overlay (`deploy/components/coordinator-ha`) rolls.
+pub fn overlay_shape_of(dir: &str) -> (u32, &'static str) {
+    match dir {
+        "e2e/manifests-replicas" => (2, "Recreate"),
+        "e2e/manifests-ha" => (3, "RollingUpdate"),
+        _ => (1, "Recreate"),
+    }
+}
+
+/// Refuses (HARNESS_BROKEN) when the live coordinator is not the one [`profile_overlay_dir`] runs: its mode, its replica count or its
+/// rollout strategy differ. A re-apply of the overlay would then flip them mid-test (a mode switch needs a full stop,
+/// `harness_full_stop_on_mode_switch`; a 2-replica run against the HA cluster would silently turn it into 2 replicas with
+/// `Recreate`); it usually means the test runs with the wrong `KUBECLAW_E2E_COORDINATOR_REPLICAS` for this cluster.
+pub fn ensure_overlay_matches_live_mode() -> Result<&'static str> {
+    let dir = profile_overlay_dir()?;
+    let live = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "deployment/coordinator",
+        "-o",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_COORDINATOR_MODE\")].value}|{.spec.replicas}|{.spec.strategy.type}",
+    ])?;
+    let mut f = live.trim().splitn(3, '|');
+    let mode = match f.next().unwrap_or("") {
+        "" => "single",
+        m => m,
+    };
+    let replicas = f.next().unwrap_or("");
+    let strategy = f.next().unwrap_or("");
+    let (want_replicas, want_strategy) = overlay_shape_of(dir);
+    if mode != overlay_mode_of(dir) || replicas != want_replicas.to_string() || strategy != want_strategy {
+        bail!(
+            "HARNESS_BROKEN: the live coordinator runs mode `{mode}`, {replicas} replica(s), strategy `{strategy}` but the profile overlay \
+             {dir} (KUBECLAW_E2E_COORDINATOR_REPLICAS={:?}) declares mode `{}`, {want_replicas} replica(s), `{want_strategy}`; \
+             re-applying it would change them mid-test. Run with the profile's KUBECLAW_E2E_COORDINATOR_REPLICAS.",
+            std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok(),
+            overlay_mode_of(dir)
+        );
+    }
+    Ok(dir)
 }
 
 /// The directory holding the port-forward PID file: `KUBECLAW_E2E_RUN_DIR`, else
@@ -558,12 +634,18 @@ fn with_housekeeping<T>(ready: impl FnOnce() -> Result<T>) -> Result<T> {
 /// it (or to something that caches state fetched from it, e.g. a
 /// capability's verify-key cache) needs this, not just a bare `rollout
 /// restart` + `rollout status`.
+///
+/// A Deployment of several replicas (the HA profile's coordinator, HA R11) waits for exactly `spec.replicas` pods that are not
+/// terminating instead (`rollout_settled`), and its `rollout status` timeout is `rollout_timeout` per replica (`rollout_timeout_for`).
+/// One replica behaves exactly as before.
 pub fn wait_for_rollout_stable(
     name: &str,
     label_selector: &str,
     rollout_timeout: Duration,
     stable_timeout: Duration,
 ) -> Result<()> {
+    let replicas = deployment_spec_replicas(name)?;
+    let rollout_timeout = rollout_timeout_for(rollout_timeout, replicas);
     kubectl(&[
         "-n",
         NAMESPACE,
@@ -573,9 +655,20 @@ pub fn wait_for_rollout_stable(
         &format!("--timeout={}s", rollout_timeout.as_secs()),
     ])
     .with_context(|| format!("deployment/{name} never became ready"))?;
-    wait_for_exactly_one_pod(label_selector, stable_timeout).with_context(|| {
+    wait_for_settled_pods(label_selector, replicas, stable_timeout).with_context(|| {
         format!("the old deployment/{name} pod never finished terminating after the rollout")
     })
+}
+
+/// `spec.replicas` of `deployment/<name>` (a missing field is Kubernetes' default, 1).
+fn deployment_spec_replicas(name: &str) -> Result<usize> {
+    let raw = kubectl(&["-n", NAMESPACE, "get", &format!("deployment/{name}"), "-o", "jsonpath={.spec.replicas}"])
+        .with_context(|| format!("reading deployment/{name} spec.replicas"))?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(1);
+    }
+    raw.parse().with_context(|| format!("deployment/{name} spec.replicas is not a number: {raw:?}"))
 }
 
 /// Restarts `deployment/<name>` and waits for the restart to be both ready
@@ -600,28 +693,27 @@ pub fn restart_deployment_and_wait_stable(name: &str, label_selector: &str) -> R
     )
 }
 
-/// Waits until exactly one pod matches `label_selector` -- see
-/// `wait_for_rollout_stable`'s own doc comment for why "the rollout
-/// reported success" is not the same guarantee as "only one generation is
-/// currently answering".
-fn wait_for_exactly_one_pod(label_selector: &str, timeout: Duration) -> Result<()> {
+/// Waits until the pods matching `label_selector` have settled for a Deployment of `replicas` (`rollout_settled`: one replica, exactly
+/// one pod; several, exactly `replicas` not terminating) -- see `wait_for_rollout_stable`'s own doc comment for why "the rollout
+/// reported success" is not the same guarantee as "only one generation is currently answering".
+fn wait_for_settled_pods(label_selector: &str, replicas: usize, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let names = kubectl(&[
-            "-n",
-            NAMESPACE,
-            "get",
-            "pods",
-            "-l",
-            label_selector,
-            "-o",
-            "jsonpath={.items[*].metadata.name}",
-        ])?;
-        if names.split_whitespace().count() == 1 {
+        let raw = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", label_selector, "-o", "json"])?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parsing the pods matching '{label_selector}'"))?;
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        let terminating = items.iter().filter(|p| !p["metadata"]["deletionTimestamp"].is_null()).count();
+        if rollout_settled(items.len(), terminating, replicas) {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            bail!("still more than one pod matching '{label_selector}' after {timeout:?}: {names}");
+            let names: Vec<&str> = items.iter().filter_map(|p| p["metadata"]["name"].as_str()).collect();
+            bail!(
+                "the pods matching '{label_selector}' never settled for {replicas} replica(s) after {timeout:?}: {} pods, {terminating} \
+                 terminating: {names:?}",
+                items.len()
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -765,6 +857,156 @@ pub fn psql_scalar(sql: &str) -> Result<String> {
 /// failure, so the only genuine evidence of "this ran" lives here.
 pub fn deployment_logs(name: &str) -> Result<String> {
     kubectl(&["-n", NAMESPACE, "logs", &format!("deployment/{name}")])
+}
+
+/// The current logs of EVERY coordinator pod, concatenated (`kubectl logs -l app=coordinator`, all lines). On the HA profile a turn
+/// runs on whichever of the three replicas admitted it, so `deployment_logs("coordinator")` (one pod) can miss its lines.
+pub fn coordinator_logs_all() -> Result<String> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "-l",
+        "app=coordinator",
+        "-c",
+        "coordinator",
+        "--tail=-1",
+        "--max-log-requests=10",
+    ])
+}
+
+/// `(name, podIP)` of every coordinator pod that is not terminating, sorted by name.
+pub fn coordinator_pods() -> Result<Vec<(String, String)>> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=coordinator",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.status.podIP}{\"|\"}{.metadata.deletionTimestamp}{\"\\n\"}{end}",
+    ])?;
+    let mut pods: Vec<(String, String)> = out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('|');
+            let (name, ip, deleting) = (f.next()?, f.next()?, f.next()?);
+            (!name.is_empty() && deleting.is_empty()).then(|| (name.to_string(), ip.to_string()))
+        })
+        .collect();
+    pods.sort();
+    Ok(pods)
+}
+
+/// One coordinator pod's own `/metrics` (9004) through a port-forward to the pod (the NetworkPolicy does not see a port-forward).
+pub fn coordinator_pod_metrics(pod: &str) -> Result<String> {
+    let pf = PortForward::start_target(NAMESPACE, &format!("pod/{pod}"), 9004)?;
+    reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .with_context(|| format!("scraping {pod}'s /metrics through a port-forward"))
+}
+
+/// How long a coordinator that is not the leader may keep serving stale capability health after the leader wrote it: about 2x the
+/// documented follower reload of "about 5 s" (docs/INSTALL.md, "Per-coordinator limits": caches derived from the registry, capability
+/// health among them, follow a registry write made on another coordinator within about 5 s), so a regression from 5 s to 15 s fails.
+pub const FOLLOWER_HEALTH_LAG: Duration = Duration::from_secs(10);
+
+/// `spec.replicas` of the coordinator Deployment.
+pub fn coordinator_replicas() -> Result<u32> {
+    kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.replicas}"])?
+        .trim()
+        .parse()
+        .context("the coordinator Deployment's spec.replicas was not a number")
+}
+
+/// Runs `attempt` until `stale` no longer holds for its answer, and returns that answer; the caller then asserts the exact answer it
+/// wants. `stale` names the ONE interim answer a coordinator that has not yet reloaded the leader's capability health gives (see
+/// [`FOLLOWER_HEALTH_LAG`]); any other answer ends the wait at once, so it is asserted by the caller and never retried over. With
+/// one replica there is no follower: `attempt` runs exactly once, as a plain single-shot assertion. On timeout the error names the lag
+/// bound and the last answer.
+pub fn settle_follower_health<T: std::fmt::Debug>(
+    what: &str,
+    mut attempt: impl FnMut() -> Result<T>,
+    stale: impl Fn(&T) -> bool,
+) -> Result<T> {
+    if coordinator_replicas()? <= 1 {
+        return attempt();
+    }
+    let last = std::cell::RefCell::new(String::new());
+    wait_until(
+        &format!("{what} (follower health lag bound {FOLLOWER_HEALTH_LAG:?}, INSTALL \"Per-coordinator limits\")"),
+        FOLLOWER_HEALTH_LAG,
+        Duration::from_secs(1),
+        || {
+            let v = attempt()?;
+            if stale(&v) {
+                *last.borrow_mut() = format!("{v:?}");
+                return Ok(None);
+            }
+            Ok(Some(v))
+        },
+        || last.borrow().clone(),
+    )
+}
+
+/// The podIP of a coordinator whose own `/metrics` has `series` (a name with its exact label set) at `min` or more. The metrics
+/// are per process: on the HA profile a turn is counted by whichever of the three replicas ran it, so a test that probes the
+/// metrics listener over the network must probe that replica. One replica: that pod (or an error naming the values seen).
+pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
+    // A series that is absent reads 0.0, so a `min` of 0 or less would match any pod.
+    ensure!(min > 0.0, "coordinator_ip_counting needs min > 0 (an absent series reads 0): {min}");
+    // The counter is bumped at turn end, which can be just after the End frame reached the client: wait for it. The pod found may
+    // have counted an earlier file's turn too; callers assert `>=` on a cumulative counter, as they did with one replica.
+    let seen = std::cell::RefCell::new(Vec::new());
+    wait_until(
+        &format!("a coordinator pod with `{series}` >= {min}"),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+        || {
+            let mut values = Vec::new();
+            for (name, ip) in coordinator_pods()? {
+                let body = coordinator_pod_metrics(&name)?;
+                let value = body
+                    .lines()
+                    .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                if value >= min && !ip.is_empty() {
+                    return Ok(Some(ip));
+                }
+                values.push(format!("{name}={value}"));
+            }
+            *seen.borrow_mut() = values;
+            Ok(None)
+        },
+        || format!("values seen: {:?}", seen.borrow()),
+    )
+}
+
+/// `GET <path>` (an admin list route answering `{items, next_cursor}`) on EVERY coordinator pod's admin listener with `token`: one
+/// `(pod, items)` entry per pod, in pod-name order. In active mode every replica lists every coordinator's live turns from rows
+/// (`/admin/turns`, HA R11 P2), so a test can compare the replicas' views one by one. Sessions live in Postgres: one token works on
+/// all of them.
+pub fn admin_list_per_coordinator(token: &str, path: &str) -> Result<Vec<(String, Vec<serde_json::Value>)>> {
+    let mut lists = Vec::new();
+    for (name, _) in coordinator_pods()? {
+        let pf = PortForward::start_target(NAMESPACE, &format!("pod/{name}"), 9002)?;
+        let body: serde_json::Value = reqwest::blocking::Client::new()
+            .get(format!("http://127.0.0.1:{}{path}", pf.local_port))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .with_context(|| format!("GET {path} on {name}"))?;
+        lists.push((name, body["items"].as_array().cloned().unwrap_or_default()));
+    }
+    Ok(lists)
 }
 
 /// Counts `deployment_logs(deployment)`'s lines matching `matches` right
@@ -1586,7 +1828,7 @@ impl PortForward {
 /// Marks every inherited fd >= 3 close-on-exec in the child. A long-lived child (a port-forward) otherwise inherits the
 /// `flock(1)` fd that `scripts/test.sh` / `flock /tmp/kubeclaw-test.lock cargo test` holds, and an orphaned one (the test
 /// binary killed or panicking past its Drop) keeps `/tmp/kubeclaw-test.lock` locked for every later run.
-fn close_inherited_fds_on_exec(cmd: &mut Command) {
+pub(crate) fn close_inherited_fds_on_exec(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
     // SAFETY: the closure only makes one async-signal-safe syscall between fork and exec. An unsupported kernel
@@ -3159,6 +3401,15 @@ pub struct AdminSession {
     pub token: String,
     _admin_pf: PortForward,
     _pg_pf: PortForward,
+}
+
+/// Forgets the login limiter's per-address failures of the loopback address (`login_attempt` key `ip:127.0.0.1`). Every login a test
+/// makes arrives through a kubectl port-forward, so that ONE key counts the failed logins of every file on the cluster, survives
+/// coordinator restarts (HA R5 moved the limiter into Postgres) and is never reset by a success; once it passes the five free
+/// failures, a later file's right credentials get `429 login_throttled`. A file whose assertions need exact login answers (a 401
+/// for a wrong password, a 200 for the right one) calls this first. It touches no `user:` key and no other address.
+pub fn forget_loopback_login_failures() -> Result<()> {
+    psql_scalar("DELETE FROM login_attempt WHERE key = 'ip:127.0.0.1'").map(|_| ())
 }
 
 /// `kubeclaw-admin login` with the right password, waiting out the login limiter. The limiter's per-address backoff is shared by

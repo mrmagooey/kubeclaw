@@ -237,17 +237,17 @@ pub struct CoordinatorConfig {
     /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
     #[doc(hidden)]
     pub singleton_lock: bool,
-    /// `KUBECLAW_COORDINATOR_MODE` (`single` default | `active`; `active` needs the hidden `KUBECLAW_UNSTABLE_ALLOW_ACTIVE=1`).
+    /// `KUBECLAW_COORDINATOR_MODE` (`single` default | `active`).
     pub mode: CoordinatorMode,
     /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
     pub leader_poll: std::time::Duration,
     /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook; default 2000, `500..=10000`): the poll period of the signal bus consumers that poll at 2 s.
     pub signal_poll: std::time::Duration,
-    /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with the active-mode gate; `100..=60000`): how often the
+    /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with `KUBECLAW_UNSTABLE_TEST_HOOKS=1`; `100..=60000`): how often the
     /// `turn_recovery` loop ticks. Default 30000 in single mode and 5000 in active mode (HA R3); a tick shorter than 30 s runs a
     /// claim-only pass, the full pass (claim plus orphan sweep) staying at 30 s.
     pub recovery_tick: std::time::Duration,
-    /// `KUBECLAW_UNSTABLE_BINARY_VERSION` (hidden; honoured only with the active-mode gate): replaces the crate version in the replica
+    /// `KUBECLAW_UNSTABLE_BINARY_VERSION` (hidden; honoured only with `KUBECLAW_UNSTABLE_TEST_HOOKS=1`): replaces the crate version in the replica
     /// row, so a process test can run an "old" binary.
     pub binary_version: Option<String>,
 
@@ -1136,18 +1136,12 @@ impl CoordinatorMode {
     }
 }
 
-/// The hidden gate for `active` mode: honoured only when exactly `1`. Not documented in INSTALL until R11 (HA-D27).
-pub const ALLOW_ACTIVE_VAR: &str = "KUBECLAW_UNSTABLE_ALLOW_ACTIVE";
-
-/// `KUBECLAW_COORDINATOR_MODE`: unset or empty = `single`; exactly `single` or `active` (case-sensitive); `active` needs `allow_active`.
-pub fn parse_mode(raw: Option<&std::ffi::OsStr>, allow_active: bool) -> anyhow::Result<CoordinatorMode> {
+/// `KUBECLAW_COORDINATOR_MODE`: unset or empty = `single`; exactly `single` or `active` (case-sensitive).
+pub fn parse_mode(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<CoordinatorMode> {
     let Some(raw) = raw else { return Ok(CoordinatorMode::Single) };
     match raw.to_str() {
         Some("") | Some("single") => Ok(CoordinatorMode::Single),
-        Some("active") if allow_active => Ok(CoordinatorMode::Active),
-        Some("active") => Err(anyhow::anyhow!(
-            "KUBECLAW_COORDINATOR_MODE=active is not enabled: it needs {ALLOW_ACTIVE_VAR}=1"
-        )),
+        Some("active") => Ok(CoordinatorMode::Active),
         _ => Err(anyhow::anyhow!("KUBECLAW_COORDINATOR_MODE must be `single` or `active`, got {raw:?}")),
     }
 }
@@ -1184,9 +1178,11 @@ pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::t
     parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
 }
 
-/// Hidden override of the recovery loop's tick (HA R3), honoured only with [`ALLOW_ACTIVE_VAR`]=1. R11 removes it with the gate.
+/// Hidden switch for the two test hooks below: honoured only when exactly `1`. Never documented for operators.
+pub const TEST_HOOKS_VAR: &str = "KUBECLAW_UNSTABLE_TEST_HOOKS";
+/// Hidden override of the recovery loop's tick (HA R3), honoured only with [`TEST_HOOKS_VAR`]=1.
 pub const RECOVERY_TICK_VAR: &str = "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS";
-/// Hidden override of the binary version written to the replica row (HA R3), honoured only with [`ALLOW_ACTIVE_VAR`]=1.
+/// Hidden override of the binary version written to the replica row (HA R3), honoured only with [`TEST_HOOKS_VAR`]=1.
 pub const BINARY_VERSION_VAR: &str = "KUBECLAW_UNSTABLE_BINARY_VERSION";
 
 /// The recovery tick: `raw` (milliseconds, `100..=60000`) or the mode's default, 30 s in single mode and 5 s in active mode.
@@ -1199,7 +1195,7 @@ pub fn parse_recovery_tick(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode)
     parse_bounded_seconds(RECOVERY_TICK_VAR, raw, default_ms, 100, 60000).map(std::time::Duration::from_millis)
 }
 
-/// The replica-identity settings (mode, gate, leader poll), read together so `CoordinatorConfig::from_lookup` stays short. Active mode's
+/// The replica-identity settings (mode, test hooks, leader poll), read together so `CoordinatorConfig::from_lookup` stays short. Active mode's
 /// listener-TLS refusal runs here, right after the mode is known.
 pub struct ReplicaSettings;
 
@@ -1207,15 +1203,18 @@ impl ReplicaSettings {
     pub fn from_lookup(
         lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>, std::time::Duration)> {
-        let allow_active = lookup(ALLOW_ACTIVE_VAR).is_some_and(|v| v == "1");
-        let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref(), allow_active)?;
+        let test_hooks = lookup(TEST_HOOKS_VAR).is_some_and(|v| v == "1");
+        if test_hooks {
+            tracing::warn!("{TEST_HOOKS_VAR}=1: test hooks are enabled; never set this in production");
+        }
+        let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref())?;
         // Before `ListenerTlsFiles::from_lookup` checks the pair and the files are loaded: active mode refuses either variable (exit 70).
         crate::replica::refuse_listener_tls(mode, |k| lookup(k).and_then(|v| v.into_string().ok()))?;
         let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
-        let tick_override = lookup(RECOVERY_TICK_VAR).filter(|_| allow_active);
+        let tick_override = lookup(RECOVERY_TICK_VAR).filter(|_| test_hooks);
         let recovery_tick = parse_recovery_tick(tick_override.as_deref(), mode)?;
         let binary_version = lookup(BINARY_VERSION_VAR)
-            .filter(|_| allow_active)
+            .filter(|_| test_hooks)
             .and_then(|v| v.into_string().ok())
             .filter(|v| !v.is_empty());
         let signal_poll = parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?;
@@ -1694,6 +1693,7 @@ mod tests {
         "KUBECLAW_JOB_RUNNER",
         "KUBECLAW_COORDINATOR_MODE",
         "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
+        "KUBECLAW_UNSTABLE_TEST_HOOKS",
         "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
         "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
         "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
@@ -1798,32 +1798,41 @@ mod tests {
 
     #[test]
     fn mode_defaults_to_single_and_empty_is_single() {
-        assert_eq!(parse_mode(None, false).unwrap(), CoordinatorMode::Single);
-        assert_eq!(parse_mode(Some(&os("")), false).unwrap(), CoordinatorMode::Single);
+        assert_eq!(parse_mode(None).unwrap(), CoordinatorMode::Single);
+        assert_eq!(parse_mode(Some(&os(""))).unwrap(), CoordinatorMode::Single);
         assert_eq!(CoordinatorMode::Single.as_str(), "single");
         assert_eq!(CoordinatorMode::Active.as_str(), "active");
     }
 
     #[test]
-    fn active_needs_the_gate_and_the_error_names_both_variables() {
-        let e = parse_mode(Some(&os("active")), false).unwrap_err().to_string();
-        assert!(e.contains("KUBECLAW_COORDINATOR_MODE") && e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{e}");
-        assert_eq!(parse_mode(Some(&os("active")), true).unwrap(), CoordinatorMode::Active);
+    fn active_is_accepted_without_any_other_variable() {
+        assert_eq!(parse_mode(Some(&os("active"))).unwrap(), CoordinatorMode::Active);
+        let lookup = |k: &str| -> Option<std::ffi::OsString> { (k == "KUBECLAW_COORDINATOR_MODE").then(|| os("active")) };
+        let (m, ..) = ReplicaSettings::from_lookup(&lookup).unwrap();
+        assert_eq!(m, CoordinatorMode::Active);
     }
 
     #[test]
     fn any_other_value_is_refused_naming_the_variable() {
         for bad in ["Active", "ha", "true", " active", "ACTIVE"] {
-            for gate in [false, true] {
-                let e = parse_mode(Some(&os(bad)), gate).unwrap_err().to_string();
-                assert!(e.contains("KUBECLAW_COORDINATOR_MODE"), "{bad}: {e}");
-            }
+            let e = parse_mode(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_MODE"), "{bad}: {e}");
         }
     }
 
     #[test]
-    fn the_gate_alone_changes_nothing() {
-        assert_eq!(parse_mode(None, true).unwrap(), CoordinatorMode::Single);
+    fn the_old_gate_variable_is_ignored() {
+        assert_eq!(parse_mode(None).unwrap(), CoordinatorMode::Single);
+        let lookup = |k: &str| -> Option<std::ffi::OsString> {
+            match k {
+                "KUBECLAW_UNSTABLE_ALLOW_ACTIVE" => Some(os("1")),
+                RECOVERY_TICK_VAR => Some(os("250")),
+                _ => None,
+            }
+        };
+        let (m, _, tick, ..) = ReplicaSettings::from_lookup(&lookup).unwrap();
+        assert_eq!(m, CoordinatorMode::Single);
+        assert_eq!(tick, std::time::Duration::from_secs(30), "the old gate no longer unlocks the hooks");
     }
 
     #[derive(Clone, Default)]
@@ -1904,7 +1913,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_tick_defaults_per_mode_is_bounded_and_needs_the_gate() {
+    fn recovery_tick_defaults_per_mode_and_is_bounded() {
         use std::time::Duration;
         assert_eq!(parse_recovery_tick(None, CoordinatorMode::Single).unwrap(), Duration::from_secs(30));
         assert_eq!(parse_recovery_tick(None, CoordinatorMode::Active).unwrap(), Duration::from_secs(5));
@@ -1914,39 +1923,33 @@ mod tests {
             let e = parse_recovery_tick(Some(&os(bad)), CoordinatorMode::Active).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_UNSTABLE_RECOVERY_TICK_MS"), "{bad}: {e}");
         }
-        let lookup = |gate: Option<&'static str>| {
-            move |k: &str| -> Option<std::ffi::OsString> {
-                match k {
-                    ALLOW_ACTIVE_VAR => gate.map(os),
-                    RECOVERY_TICK_VAR => Some(os("250")),
-                    BINARY_VERSION_VAR => Some(os("0.0.1")),
-                    _ => None,
-                }
+    }
+
+    fn hooks_lookup(hooks: Option<&'static str>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |k: &str| -> Option<std::ffi::OsString> {
+            match k {
+                TEST_HOOKS_VAR => hooks.map(os),
+                RECOVERY_TICK_VAR => Some(os("250")),
+                BINARY_VERSION_VAR => Some(os("0.0.1")),
+                _ => None,
             }
-        };
-        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(None)).unwrap();
-        assert_eq!((tick, version), (Duration::from_secs(30), None), "ignored without the gate");
-        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
-        assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
+        }
     }
 
     #[test]
-    fn from_lookup_reads_the_gate_only_as_exactly_1() {
-        let lookup = |gate: Option<&'static str>| {
-            move |k: &str| -> Option<std::ffi::OsString> {
-                match k {
-                    "KUBECLAW_COORDINATOR_MODE" => Some(os("active")),
-                    ALLOW_ACTIVE_VAR => gate.map(os),
-                    _ => None,
-                }
-            }
-        };
-        for g in [None, Some("0"), Some("true"), Some("")] {
-            let e = ReplicaSettings::from_lookup(&lookup(g)).unwrap_err().to_string();
-            assert!(e.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"), "{g:?}: {e}");
+    fn the_hooks_are_ignored_without_test_hooks() {
+        use std::time::Duration;
+        for hooks in [None, Some("0"), Some("true"), Some("")] {
+            let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&hooks_lookup(hooks)).unwrap();
+            assert_eq!((tick, version), (Duration::from_secs(30), None), "{hooks:?}");
         }
-        let (m, ..) = ReplicaSettings::from_lookup(&lookup(Some("1"))).unwrap();
-        assert_eq!(m, CoordinatorMode::Active);
+    }
+
+    #[test]
+    fn the_hooks_apply_with_test_hooks() {
+        use std::time::Duration;
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&hooks_lookup(Some("1"))).unwrap();
+        assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
     }
 
     pub(crate) fn clear_all() {

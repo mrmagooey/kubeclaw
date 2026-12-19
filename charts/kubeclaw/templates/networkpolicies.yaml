@@ -153,6 +153,17 @@ spec:
     - podSelector:
         matchLabels:
           app: restricted-dns
+{{- if .Values.coordinator.ha.enabled }}
+  - ports:
+    - port: 9002
+      protocol: TCP
+    - port: 9003
+      protocol: TCP
+    to:
+    - podSelector:
+        matchLabels:
+          app: coordinator
+{{- end }}
   podSelector:
     matchLabels:
       app: coordinator
@@ -192,6 +203,17 @@ spec:
     ports:
     - port: 9003
       protocol: TCP
+{{- if .Values.coordinator.ha.enabled }}
+  - from:
+    - podSelector:
+        matchLabels:
+          app: coordinator
+    ports:
+    - port: 9002
+      protocol: TCP
+    - port: 9003
+      protocol: TCP
+{{- end }}
   podSelector:
     matchLabels:
       app: coordinator

@@ -721,3 +721,151 @@ async fn three_replicas_under_load_stay_within_pool_plus_five_and_never_starve()
         c.kill9();
     }
 }
+
+// ---- Postgres not accepting connections yet at an active start (R11b fix wave, I2) ----
+
+/// The WARN line an active replica logs while Postgres answers `57P03` (the same cadence as single mode's singleton-lock wait).
+const NOT_YET_LINE: &str = "cannot connect to the database yet; retrying";
+
+/// A Postgres stand-in on its own port: while `starting` is set it answers every startup with `57P03 cannot_connect_now` ("the
+/// database system is starting up", what a restarting or recovering Postgres says) and counts it; once cleared it forwards every
+/// new connection to the real database. The test flips it, so the order is forced, not timed.
+struct StartingPostgres {
+    url: String,
+    starting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StartingPostgres {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl StartingPostgres {
+    async fn new(real_url: &str) -> StartingPostgres {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let real: sqlx::postgres::PgConnectOptions = real_url.parse().unwrap();
+        let real_addr = format!("{}:{}", real.get_host(), real.get_port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = real_url.replace(&real_addr, &format!("127.0.0.1:{port}"));
+        let starting = Arc::new(AtomicBool::new(true));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let (s, n) = (starting.clone(), refused.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((mut a, _)) = listener.accept().await {
+                let (s, n, to) = (s.clone(), n.clone(), real_addr.clone());
+                tokio::spawn(async move {
+                    if s.load(Ordering::SeqCst) {
+                        if answer_starting_up(&mut a).await.is_ok() {
+                            n.fetch_add(1, Ordering::SeqCst);
+                        }
+                    } else if let Ok(mut b) = tokio::net::TcpStream::connect(to).await {
+                        let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                    }
+                });
+            }
+        });
+        StartingPostgres {
+            url,
+            starting,
+            refused,
+            task,
+        }
+    }
+
+    fn refused(&self) -> usize {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn accept_connections(&self) {
+        self.starting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Reads the client's startup (answering an SSL or GSS request with `N` first), then sends a FATAL `57P03` ErrorResponse and closes.
+async fn answer_starting_up(s: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    loop {
+        let len = s.read_u32().await? as usize;
+        let mut body = vec![0u8; len.saturating_sub(4)];
+        s.read_exact(&mut body).await?;
+        let code = body
+            .get(..4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap()));
+        // 80877103: SSLRequest, 80877104: GSSENCRequest. Anything else is the StartupMessage.
+        if matches!(code, Some(80877103 | 80877104)) {
+            s.write_all(b"N").await?;
+            continue;
+        }
+        break;
+    }
+    let mut fields = Vec::new();
+    for (tag, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "57P03"),
+        (b'M', "the database system is starting up"),
+    ] {
+        fields.push(tag);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut msg = vec![b'E'];
+    msg.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+    msg.extend_from_slice(&fields);
+    s.write_all(&msg).await?;
+    s.shutdown().await
+}
+
+/// Waits until `c` has been refused at least `n` times and logged the WARN line; panics with the log if the process exits first.
+async fn wait_refused(pg: &StartingPostgres, c: &mut Coordinator, n: usize) {
+    until("the replica retried a refused start", || {
+        if let Some(st) = c.exited() {
+            panic!(
+                "the replica exited while Postgres was starting up: {st}\n{}",
+                c.log()
+            );
+        }
+        std::future::ready((pg.refused() >= n && c.log().contains(NOT_YET_LINE)).then_some(()))
+    })
+    .await;
+}
+
+/// Like single mode's singleton-lock wait: an active replica whose Postgres is still starting up (`57P03`) waits on the poll with a WARN
+/// line instead of exiting 1, and starts once Postgres accepts connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_replica_waits_for_a_starting_postgres_and_then_starts() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let pg = StartingPostgres::new(&url).await;
+    let mut c = Coordinator::launch_active(&pg.url);
+    // Two refusals: the second is a retry on the poll, so the first did not end the process.
+    wait_refused(&pg, &mut c, 2).await;
+    pg.accept_connections();
+    c.wait_ready(START);
+    let log = c.log();
+    assert_eq!(
+        log.matches(NOT_YET_LINE).count(),
+        1,
+        "one WARN line per 30 s\n{log}"
+    );
+}
+
+/// A signal while an active replica waits for a starting Postgres exits 0, as single mode does while it waits for the singleton lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_while_an_active_replica_waits_for_postgres_exits_0() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let pg = StartingPostgres::new(&url).await;
+    let mut c = Coordinator::launch_active(&pg.url);
+    wait_refused(&pg, &mut c, 1).await;
+    c.sigterm();
+    let st = c.wait_exit(START);
+    assert_eq!(st.code(), Some(0), "{st}\n{}", c.log());
+}

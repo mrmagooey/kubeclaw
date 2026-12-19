@@ -755,3 +755,51 @@ async fn the_execution_epoch_increases_on_every_takeover() {
     renew_leases(&w.pool, ME, LEASE).await.unwrap();
     assert_eq!(get_row().await.execution, 2);
 }
+
+#[tokio::test]
+async fn live_rows_lists_running_and_queued_rows_of_every_owner_in_queue_order_never_ended_ones() {
+    let w = world().await;
+    let bob = insert_user(&w.pool, "bob", None, "active").await;
+    let (run, queued, theirs, done) = (
+        new_turn(&w, ME),
+        new_turn(&w, OTHER),
+        NewTurn {
+            principal_id: bob,
+            ..new_turn(&w, OTHER)
+        },
+        new_turn(&w, ME),
+    );
+    admit(&w, None, &run, true).await;
+    admit(&w, None, &queued, false).await;
+    admit(&w, None, &theirs, true).await;
+    admit(&w, None, &done, true).await;
+    end(&w.pool, &fx(&done), EndReason::Completed)
+        .await
+        .unwrap();
+    // The queue order wins over the admission time (`created_at` is the admitting transaction's start, which can precede a later
+    // `queue_seq` taken under the admission lock): the first row gets the latest time and is still listed first.
+    sqlx::query("UPDATE turn SET created_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(run.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let all = live_rows(&w.pool, None, 100).await.unwrap();
+    assert_eq!(
+        all.iter().map(|r| (r.id, r.state)).collect::<Vec<_>>(),
+        vec![
+            (run.id, TurnState::Running),
+            (queued.id, TurnState::Queued),
+            (theirs.id, TurnState::Running)
+        ]
+    );
+    let bobs = live_rows(&w.pool, Some(bob), 100).await.unwrap();
+    assert_eq!(
+        bobs.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![theirs.id]
+    );
+    assert_eq!(
+        live_rows(&w.pool, None, 1).await.unwrap().len(),
+        1,
+        "the limit applies"
+    );
+}

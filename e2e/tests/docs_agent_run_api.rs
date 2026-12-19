@@ -64,7 +64,7 @@ fn install_has_the_agent_runs_api_section_with_the_two_operator_steps() {
             "Set `conversation_retention_days` on `kubeclaw-api`",
             "`KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS`",
             "at most 16000 characters",
-            "**Limits.** One coordinator replica",
+            "**Limits.** One coordinator replica is enforced by the singleton lock in single mode",
             "Accepted risks 434 to 440",
             // The upgrade note.
             "**Upgrading to the agent runs API (migration 0096).**",

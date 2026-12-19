@@ -181,11 +181,24 @@ impl SessionPresence {
         registry: &ConnectionRegistry,
         instance_id: &str,
     ) -> anyhow::Result<Option<SessionId>> {
+        Ok(match self.try_current_place(registry, instance_id).await? {
+            CurrentPlace::Here(local) => Some(local),
+            CurrentPlace::Elsewhere | CurrentPlace::Nowhere => None,
+        })
+    }
+
+    /// Where the instance's current session is, from one read of the table: on this replica and still attached here, on another alive
+    /// replica, or nowhere (no alive session, or the current row is this replica's but its session is no longer attached here).
+    pub async fn try_current_place(
+        &self,
+        registry: &ConnectionRegistry,
+        instance_id: &str,
+    ) -> anyhow::Result<CurrentPlace> {
         let Some(row) = channel_session::current(&self.pool, instance_id).await? else {
-            return Ok(None);
+            return Ok(CurrentPlace::Nowhere);
         };
         if row.instance != self.me {
-            return Ok(None);
+            return Ok(CurrentPlace::Elsewhere);
         }
         let local = self
             .sessions
@@ -194,7 +207,12 @@ impl SessionPresence {
             .iter()
             .find(|(_, (uuid, _))| *uuid == row.session_id)
             .map(|(local, _)| *local);
-        Ok(local.filter(|l| registry.session_ids(instance_id).contains(l)))
+        Ok(
+            match local.filter(|l| registry.session_ids(instance_id).contains(l)) {
+                Some(local) => CurrentPlace::Here(local),
+                None => CurrentPlace::Nowhere,
+            },
+        )
     }
 
     /// [`try_current_local`](Self::try_current_local) with an error logged and read as "none".
@@ -211,6 +229,17 @@ impl SessionPresence {
             }
         }
     }
+}
+
+/// Where an instance's current session is ([`SessionPresence::try_current_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentPlace {
+    /// On this replica, attached here: the local session.
+    Here(SessionId),
+    /// On another alive replica.
+    Elsewhere,
+    /// No alive session (or only this replica's stale row).
+    Nowhere,
 }
 
 /// Why [`SessionPresence::register_checked`] wrote no row.

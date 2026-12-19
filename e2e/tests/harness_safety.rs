@@ -47,6 +47,10 @@ case "$name" in
       "apply -f - "*|"apply -f -") cat > "$SHIM_APPLIED" ;;
       "apply -k "*) ;;
       "set env "*) ;;
+      # The live coordinator Deployment as "name|mode" (empty: none), the full stop's scale, and its pod listing (always empty).
+      "get deployment coordinator "*) printf '%s' "$SHIM_COORD_DEPLOY" ;;
+      "scale deployment/coordinator "*) ;;
+      "get pods -l "*) ;;
       *) unexpected "$@" ;;
     esac ;;
   docker)
@@ -1059,6 +1063,20 @@ fn the_shard_plan_is_lpt_from_shard_one_s_pinned_load_with_the_median_for_unknow
 }
 
 #[test]
+fn the_shard_plan_selects_with_the_host_fixtures_whatever_the_shell_exported() {
+    // An HA run exports KUBECLAW_E2E_HOST_FIXTURES=0 in the controller's shell; a later sharded plan must still pin the fixture files.
+    let sb = Sandbox::new();
+    let plain = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[]);
+    let exported = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[("KUBECLAW_E2E_HOST_FIXTURES", "0")]);
+    assert!(plain.status.success() && exported.status.success(), "{}{}", stderr(&plain), stderr(&exported));
+    assert_eq!(stdout(&exported), stdout(&plain));
+    let (shards, _) = parse_shard_plan(&stdout(&exported));
+    for stem in gate_list("gate/shard1-only.txt") {
+        assert!(shards[0].2.contains(&stem), "{stem} is not on shard 1 with KUBECLAW_E2E_HOST_FIXTURES=0 exported");
+    }
+}
+
+#[test]
 fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_exactly_once() {
     let sb = Sandbox::new();
     let out = shards_cmd(&sb, &["--dry-run", "--tier", "full"], &[]);
@@ -1080,8 +1098,14 @@ fn every_fixture_file_and_every_no_cluster_file_runs_on_shard_one_and_each_file_
     all.sort();
     all.dedup();
     assert_eq!(all.len(), n, "a file is planned twice");
-    let stems = std::fs::read_dir(e2e_root().join("tests")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")).count();
-    assert_eq!(n, stems, "the full tier plans every test file once");
+    // the ha_* files run only on the HA profile (gate.sh), which replaces shard 2 while it runs: the shard plan never has them
+    let stems = std::fs::read_dir(e2e_root().join("tests"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with("ha_"))
+        .count();
+    assert_eq!(n, stems, "the full tier plans every test file except the HA-profile ha_* files once");
     // LPT keeps the shards within the longest single file of each other.
     let longest = std::fs::read_to_string(e2e_root().join("gate/baseline-durations.txt"))
         .unwrap()
@@ -1423,16 +1447,24 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(sb.log().matches("apply -k").count(), 2, "{}", sb.log());
     assert!(!sb.log().contains("kustomize"), "{}", sb.log());
-    // A single-replica apply clears the 2-replica test's leftover env (an idempotent unset) after the last apply.
-    let unset = "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator KUBECLAW_COORDINATOR_MODE- KUBECLAW_UNSTABLE_ALLOW_ACTIVE-";
+    // A single-replica apply clears the test hooks and the 2-replica test's leftover env (an idempotent unset) after the last apply.
+    let hooks = "KUBECLAW_UNSTABLE_TEST_HOOKS- KUBECLAW_UNSTABLE_BINARY_VERSION-";
+    let unset = format!(
+        "kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator {hooks} KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-"
+    );
     let log = sb.log();
-    assert_eq!(log.matches(unset).count(), 1, "{log}");
-    assert!(log.rfind("apply -k").unwrap() < log.find(unset).unwrap(), "{log}");
-    // The 2-replica overlay sets that env itself and is left alone.
-    let sb2 = Sandbox::new();
-    let out = lib_bash(&sb2, "KUBECLAW_E2E_COORDINATOR_REPLICAS=2; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!sb2.log().contains("set env"), "{}", sb2.log());
+    assert_eq!(log.matches(&unset).count(), 1, "{log}");
+    assert_eq!(log.matches("set env").count(), 1, "{log}");
+    assert!(log.rfind("apply -k").unwrap() < log.find(&unset).unwrap(), "{log}");
+    // The 2- and 3-replica overlays set mode and drain themselves: only the test hooks are unset there.
+    for n in ["2", "3"] {
+        let sb2 = Sandbox::new();
+        let out = lib_bash(&sb2, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null"));
+        assert!(out.status.success(), "{}", stderr(&out));
+        let want = format!("kubectl --context kubeclaw-e2e set env -n kubeclaw-e2e deployment/coordinator {hooks}\n");
+        assert_eq!(sb2.log().matches("set env").count(), 1, "{}", sb2.log());
+        assert!(sb2.log().contains(&want), "{n}: {}", sb2.log());
+    }
 
     // The rewrite on the real manifests leaves no fixture-subnet address behind and changes nothing else.
     let mut text = String::new();
@@ -1535,6 +1567,7 @@ case "$name" in
       *"get svc registry"*) printf 10.96.0.9 ;;
       "apply -k "*) touch "$RS/applied"; [[ "$a" == *secret-namespaces* ]] || cat "$RS/applyout" ;;
       *"get pods -l "*) sel="${a#*-l }"; sel="${sel%% *}"; cat "$RS/pods.${sel#app=}" 2>/dev/null ;;
+      *"get deployment coordinator "*) cat "$RS/coordinator.mode" 2>/dev/null ;;
       "set env "*) ;;
       *"rollout restart "*) [ -z "$RS_RESTART_FAIL" ] || exit 1; echo "$a" >> "$RS/restarted" ;;
       *"rollout status "*) echo "$a" >> "$RS/waited" ;;
@@ -1798,4 +1831,197 @@ fn a_background_step_that_fails_during_a_foreground_wait_ends_the_script_early()
     assert!(!out.status.success());
     assert!(stdout(&out).contains("[bad] early-fail") && !stdout(&out).contains("not-reached"), "{}", stdout(&out));
     assert!(t0.elapsed() < Duration::from_secs(20), "noticed only after the wait: {:?}", t0.elapsed());
+}
+
+#[test]
+fn a_mode_switch_is_a_full_stop_before_the_apply() {
+    const SCALE: &str = "kubectl --context kubeclaw-e2e scale deployment/coordinator -n kubeclaw-e2e --replicas=0";
+    // (replicas, live Deployment as "name|mode", whether the apply is preceded by a full stop)
+    let cases: [(&str, &str, bool); 7] = [
+        ("3", "coordinator|", true),
+        ("3", "coordinator|single", true),
+        ("2", "coordinator|", true),
+        ("1", "coordinator|active", true),
+        ("3", "coordinator|active", false),
+        ("1", "coordinator|", false),
+        ("3", "", false),
+    ];
+    for (replicas, live, stop) in cases {
+        let sb = Sandbox::new();
+        let out = Command::new("bash")
+            .args(["-c", "set -euo pipefail; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null", "_"])
+            .arg(e2e_root())
+            .env_clear()
+            .env("PATH", sb.path())
+            .env("SHIM_LOG", sb.dir.join("shim.log"))
+            .env("SHIM_APPLIED", sb.dir.join("applied.yaml"))
+            .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir())
+            .env("KUBECLAW_E2E_COORDINATOR_REPLICAS", replicas)
+            .env("SHIM_COORD_DEPLOY", live)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{replicas} {live:?}: {}", stderr(&out));
+        let log = sb.log();
+        assert!(!log.contains("UNEXPECTED"), "{log}");
+        assert_eq!(log.contains(SCALE), stop, "{replicas} {live:?}\n{log}");
+        if stop {
+            let (scaled, listed) = (log.find(SCALE).unwrap(), log.find("get pods -l app=coordinator").expect("waits for no pod"));
+            let applied = log.find("apply -k").unwrap();
+            assert!(scaled < listed && listed < applied, "scale, wait for no pod, then apply:\n{log}");
+        }
+    }
+    let lib = std::fs::read_to_string(e2e_root().join("harness-lib.sh")).unwrap();
+    assert!(lib.contains("harness_full_stop_on_mode_switch || return 1"), "a failed full stop ends the apply");
+}
+
+#[test]
+fn replicas_3_applies_manifests_ha() {
+    let sb = Sandbox::new();
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_HOST_FIXTURES=0; source \"$1/harness-lib.sh\"; harness_check_shard_config; harness_overlay_dir");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "manifests-ha");
+    // The HA profile is fixture-less: three replicas with the host fixtures are refused, on any subnet.
+    for subnet in ["192.168.58.0/24", "192.168.60.0/24"] {
+        let out = lib_bash(
+            &sb,
+            &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS=3 KUBECLAW_E2E_HOST_FIXTURES=1 KUBECLAW_E2E_SUBNET={subnet}; source \"$1/harness-lib.sh\"; harness_check_shard_config"),
+        );
+        assert!(!out.status.success(), "{subnet}");
+        assert!(stderr(&out).contains("KUBECLAW_E2E_COORDINATOR_REPLICAS=3 is the HA profile, which is fixture-less"), "{}", stderr(&out));
+    }
+    for (n, dir) in [("1", "manifests"), ("2", "manifests-replicas")] {
+        let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; harness_overlay_dir"));
+        assert_eq!(stdout(&out).trim(), dir);
+    }
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=4; source \"$1/harness-lib.sh\"; harness_check_shard_config");
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("must be 1, 2 or 3"), "{}", stderr(&out));
+    let out = lib_bash(&sb, "KUBECLAW_E2E_COORDINATOR_REPLICAS=3; source \"$1/harness-lib.sh\"; harness_apply_overlay >/dev/null");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(sb.log().contains("manifests-ha"), "{}", sb.log());
+}
+
+#[test]
+fn the_restore_runs_only_for_one_replica_and_unsets_mode_and_drain() {
+    let lib = std::fs::read_to_string(e2e_root().join("harness-lib.sh")).unwrap();
+    assert!(lib.contains("if [ \"${HARNESS_COORDINATOR_REPLICAS}\" = 1 ]; then"), "restore must run for one replica only");
+    assert!(!lib.contains("COORDINATOR_REPLICAS}\" != 2"), "the old `!= 2` restore condition is back");
+    assert!(lib.contains("unset_env+=(KUBECLAW_COORDINATOR_MODE- KUBECLAW_COORDINATOR_DRAIN_SECONDS-)"), "restore must unset mode and drain");
+    assert!(lib.contains("local unset_env=(KUBECLAW_UNSTABLE_TEST_HOOKS- KUBECLAW_UNSTABLE_BINARY_VERSION-)"), "every profile unsets the hooks");
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    assert!(replicas.contains("for a raised liveness failureThreshold"), "ensure_ha_profile names the liveness restore");
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    assert!(replicas.contains("&format!(\"{DRAIN_VAR}=0\")") && replicas.contains("&format!(\"{DRAIN_VAR}-\")"), "the switch helper sets drain 0 and removes it");
+    assert!(!replicas.contains("UNSTABLE_ALLOW_ACTIVE"), "the gate variable is gone (Task 15)");
+}
+
+#[test]
+fn pause_and_unpause_take_hex_ids_only() {
+    let replicas = std::fs::read_to_string(e2e_root().join("tests/support/replicas.rs")).unwrap();
+    let start = replicas.find("fn container_cmd").expect("container_cmd");
+    let body = replicas.get(start..(start + 400).min(replicas.len())).unwrap_or(&replicas[start..]);
+    assert!(body.contains("is_ascii_hexdigit"), "{body}");
+    assert!(body.find("is_ascii_hexdigit").unwrap() < replicas[start..].find("Command::new").unwrap(), "the id is checked before the command is built");
+    assert!(replicas.contains("pub fn pause_container") && replicas.contains("pub fn unpause_container"));
+    assert!(replicas.contains("\"pause\"") && replicas.contains("\"unpause\""));
+}
+
+#[test]
+fn refresh_waits_900_seconds_for_three_replicas() {
+    let refresh = std::fs::read_to_string(e2e_root().join("cluster-refresh.sh")).unwrap();
+    assert!(refresh.contains("rollout_timeout=900"), "{refresh}");
+    assert!(refresh.contains("HARNESS_COORDINATOR_REPLICAS}\" = 3"));
+    assert!(refresh.contains("--timeout=\"${rollout_timeout}s\""));
+    // The 900 s applies to the coordinator only, and the header says so.
+    assert!(refresh.contains("[ \"${d}\" = coordinator ]"));
+    assert!(refresh.contains("900 s instead of 300 s"));
+}
+
+#[test]
+fn the_strategy_probe_namespaces_are_scratch_and_only_a_deployment_is_applied() {
+    let src = std::fs::read_to_string(e2e_root().join("tests/ha_strategy_switch.rs")).unwrap();
+    // Every probe namespace is its own name, never the e2e namespace, and is deleted (waited for) before it is created.
+    let names: Vec<&str> = src.match_indices("\"kc-ha-strategy-probe").map(|(i, _)| src[i + 1..].split('"').next().unwrap()).collect();
+    assert!(!names.is_empty());
+    for n in &names {
+        assert_ne!(*n, "kubeclaw-e2e");
+        assert!(n.starts_with("kc-ha-strategy-probe"), "{n}");
+    }
+    assert!(src.contains("\"--wait=true\""), "the leftover namespace is deleted with --wait=true before create");
+    assert!(src.find("\"--wait=true\"").unwrap() < src.find("\"create\", \"namespace\"").unwrap());
+    // Only the coordinator Deployment is applied by the test, and no cluster-scoped kind appears in it.
+    assert!(src.contains("fn apply_coordinator"));
+    assert_eq!(src.matches("kubectl_apply_in(").count(), 1, "one apply site");
+    for kind in ["ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition", "PersistentVolume", "StorageClass"] {
+        assert!(!src.contains(&format!("kind\": \"{kind}")), "{kind}");
+    }
+    // The header owns up to the scratch namespace.
+    assert!(!src.contains("Nothing here changes the cluster"));
+    assert!(src.contains("CREATE a scratch namespace"));
+}
+
+/// R11b triage: egress_cni re-applied `e2e/manifests` mid-gate and turned the HA profile (three active replicas, RollingUpdate)
+/// back into one single-mode replica with Recreate, so every later `ha_*` file failed at `ensure_ha_profile`. Every test that
+/// applies an e2e overlay to the live cluster must take it from `support::profile_overlay_dir` (the same choice as
+/// harness-lib.sh's `harness_overlay_dir`), never from a literal `e2e/manifests` path.
+#[test]
+fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
+    // The Rust mapping is harness-lib's.
+    for (n, want) in [(None, "manifests"), (Some("1"), "manifests"), (Some("2"), "manifests-replicas"), (Some("3"), "manifests-ha")] {
+        let sb = Sandbox::new();
+        let set = n.map(|n| format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={n}; source \"$1/harness-lib.sh\"; ")).unwrap_or_default();
+        let out = lib_bash(&sb, &format!("{set}harness_overlay_dir"));
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).trim(), want, "{n:?}");
+        assert_eq!(support::overlay_dir_for(n).unwrap(), format!("e2e/{want}"), "{n:?}");
+        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n).unwrap()), if want == "manifests" { "single" } else { "active" });
+    }
+    // Odd values are refused by both mappings, never silently mapped (4 was `manifests` in Rust and `active` in the shell).
+    for odd in ["0", "4", "x", "03"] {
+        let sb = Sandbox::new();
+        for func in ["harness_overlay_dir", "harness_overlay_mode"] {
+            let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={odd}; source \"$1/harness-lib.sh\"; {func}"));
+            assert!(!out.status.success() && stderr(&out).contains("must be 1, 2 or 3"), "{func} {odd:?}: {}", stderr(&out));
+        }
+        assert!(support::overlay_dir_for(Some(odd)).is_err(), "{odd:?}");
+    }
+    assert_eq!(support::overlay_shape_of("e2e/manifests-ha"), (3, "RollingUpdate"));
+    assert_eq!(support::overlay_shape_of("e2e/manifests-replicas"), (2, "Recreate"));
+    assert_eq!(support::overlay_shape_of("e2e/manifests"), (1, "Recreate"));
+    // Files that render a literal overlay but never apply it to the live e2e namespace: offline renders, a server-side dry-run, a
+    // scratch namespace (ha_strategy_switch applies ONLY the coordinator Deployment into `kc-ha-strategy-probe-*`).
+    const RENDER_ONLY: [&str; 6] =
+        ["deploy_ops_render", "ha_strategy_switch", "install_e2e", "install_render", "secret_manifests_internal", "secret_manifests_k8s"];
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(e2e_root().join("tests")).unwrap() {
+        let path = entry.unwrap().path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") || RENDER_ONLY.contains(&stem.as_str()) || stem == "harness_safety" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for literal in [
+            "\"e2e/manifests\"",
+            "\"e2e/manifests-ha\"",
+            "\"e2e/manifests-replicas\"",
+            "../../manifests\\n",
+            "../../manifests-ha\\n",
+            "apply -k e2e/manifests\"",
+        ] {
+            // A literal path in an apply/render call (not in a comment or a precondition message, which name the command for a human).
+            for line in text.lines().filter(|l| l.contains(literal)) {
+                let code = line.trim_start();
+                if code.starts_with("//") || code.starts_with("///") {
+                    continue;
+                }
+                if code.contains("render(") || code.contains("kustomize(") || code.contains("resources:") || code.contains("apply") && !code.contains('`') {
+                    offenders.push(format!("{stem}: {code}"));
+                }
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "apply or layer the profile overlay via support::profile_overlay_dir: {offenders:#?}");
+    let cni = std::fs::read_to_string(e2e_root().join("tests/egress_cni.rs")).unwrap();
+    assert!(cni.contains("ensure_overlay_matches_live_mode()"), "egress_cni must layer over the live profile's overlay");
+    assert!(cni.contains("render(self.overlay)"), "egress_cni must restore the overlay it layered over");
 }

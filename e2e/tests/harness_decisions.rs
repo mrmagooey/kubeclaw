@@ -1,6 +1,6 @@
 //! Pure decision functions of the e2e support code, tested without a cluster (docs/specs/2026-10-27-v2-test-speed.md section 8).
 use support::{
-    adopt_needs_settle, credential_from_logs, parse_dex_lifetime, current_exe_stem, exe_stem_of, forward_needs_recreate, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
+    adopt_needs_settle, rollout_settled, rollout_timeout_for, credential_from_logs, parse_dex_lifetime, current_exe_stem, exe_stem_of, forward_needs_recreate, host_seed_argv, is_backend_owner, keyring_adoption, should_heal, BringUpReason, KeyringDecision, RolloutStatus,
     BACKEND_OWNER_BINARIES,
 };
 
@@ -84,6 +84,27 @@ fn lingering_pods_mean_settle_before_adopting() {
     assert!(adopt_needs_settle(1, 1, 1), "complete but a pod is terminating");
     assert!(adopt_needs_settle(2, 0, 1), "more pods than replicas");
     assert!(adopt_needs_settle(2, 1, 1));
+}
+
+#[test]
+fn a_single_replica_rollout_settles_on_exactly_one_pod_as_before() {
+    assert!(rollout_settled(1, 0, 1));
+    assert!(!rollout_settled(2, 1, 1), "the old pod still terminating");
+    assert!(rollout_settled(1, 1, 1), "unchanged from the one-pod wait: one pod of any state settles");
+    assert!(!rollout_settled(0, 0, 1));
+    assert_eq!(rollout_timeout_for(std::time::Duration::from_secs(120), 1), std::time::Duration::from_secs(120));
+}
+
+#[test]
+fn several_replicas_settle_on_spec_replicas_pods_not_terminating() {
+    // The HA profile's three active coordinators (HA R11): a replaced pod drains while it terminates and is not waited for.
+    assert!(rollout_settled(3, 0, 3));
+    assert!(rollout_settled(4, 1, 3), "three new pods, one old pod still draining");
+    assert!(rollout_settled(6, 3, 3));
+    assert!(!rollout_settled(1, 0, 3), "the bring-up's one-pod rule never holds for three replicas");
+    assert!(!rollout_settled(4, 0, 3), "a surge pod not yet terminated");
+    assert!(!rollout_settled(3, 1, 3));
+    assert_eq!(rollout_timeout_for(std::time::Duration::from_secs(120), 3), std::time::Duration::from_secs(360));
 }
 
 #[test]

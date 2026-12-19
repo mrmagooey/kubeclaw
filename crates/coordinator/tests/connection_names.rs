@@ -36,6 +36,22 @@ async fn names(pool: &PgPool) -> Vec<String> {
     .unwrap()
 }
 
+/// Polls the connection names every 100 ms until they equal `expected` exactly (a connection can open just after readiness, and a
+/// subset or an extra name never passes); on the 20 s deadline asserts with the last set seen and the coordinator log.
+async fn names_settle_to(pool: &PgPool, expected: &[&str], what: &str, log: impl Fn() -> String) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let seen = names(pool).await;
+        if seen == expected {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            assert_eq!(seen, expected, "{what}: {}", log());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_coordinator_connection_carries_its_application_name() {
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
@@ -46,19 +62,19 @@ async fn every_coordinator_connection_carries_its_application_name() {
 
     let mut active = Coordinator::launch_active_with(&url, &env);
     active.wait_ready(START);
-    let seen = names(&pool).await;
-    assert_eq!(
-        seen,
-        [
+    names_settle_to(
+        &pool,
+        &[
             "kubeclaw-coordinator",
             "kubeclaw-instance-lock",
             "kubeclaw-leader",
             "kubeclaw-readiness",
-            "kubeclaw-signal-bus"
+            "kubeclaw-signal-bus",
         ],
-        "active mode: {}",
-        active.log()
-    );
+        "active mode",
+        || active.log(),
+    )
+    .await;
     active.sigterm();
     active.wait_exit(START);
 
@@ -66,19 +82,19 @@ async fn every_coordinator_connection_carries_its_application_name() {
     let pool = observer(&url).await;
     let mut single = Coordinator::launch(&url, &env);
     single.wait_ready(START);
-    let seen = names(&pool).await;
-    assert_eq!(
-        seen,
-        [
+    names_settle_to(
+        &pool,
+        &[
             "kubeclaw-coordinator",
             "kubeclaw-instance-lock",
             "kubeclaw-readiness",
             "kubeclaw-signal-bus",
-            "kubeclaw-singleton"
+            "kubeclaw-singleton",
         ],
-        "single mode: {}",
-        single.log()
-    );
+        "single mode",
+        || single.log(),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -88,5 +104,5 @@ async fn the_lock_probe_connection_is_named() {
     let probe = PgLockProbe::new(&url);
     // No instance holds this lock, so the owner is takeable (dead); the probe connected to find out.
     assert!(probe.takeable(Uuid::new_v4()).await.unwrap());
-    assert_eq!(names(&pool).await, ["kubeclaw-lock-probe"]);
+    names_settle_to(&pool, &["kubeclaw-lock-probe"], "lock probe", String::new).await;
 }

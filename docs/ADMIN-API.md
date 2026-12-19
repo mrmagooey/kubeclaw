@@ -292,7 +292,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `workload_taken` | 409 | - | the workload `(namespace, service_account)` is declared by another capability |
 | `body_too_large` | 413 | - | the request body is over the 2 MiB limit |
 | `unsupported_media_type` | 415 | - | the request body has a media type the route does not read |
-| `not_owner` | 421 | - | the request names another coordinator instance than this one (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events`, `GET /v1/delegated/activity/events`); a forwarded call that reached the wrong address |
+| `not_owner` | 421 | - | active mode only: the request names another coordinator instance than this one in the header a coordinator adds when it forwards a call (`x-kubeclaw-forward-to`; only on the three forwarded admin routes `GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events` and `GET /v1/delegated/activity/events`, answered before authentication); a forwarded call that reached the wrong address |
 | `erase_not_allowed` | 422 | - | the user may not be erased |
 | `invalid_registration_policy` | 422 | - | the registration policy does not validate |
 | `owner_not_allowed` | 422 | - | the user may not own the conversation |
@@ -313,7 +313,7 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `broker_refused` | 502 | - | the secret broker refused the write |
 | `agent_run_api_unavailable` | 503 | 5 s | the `kubeclaw-api` instance is missing |
 | `kubernetes_unavailable` | 503 | 5 s | the PVC listing failed |
-| `owner_unavailable` | 503 | 2 s | the coordinator that runs the turn could not be reached (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events?turn=`, `GET /v1/delegated/activity/events?turn=`) |
+| `owner_unavailable` | 503 | 2 s | active mode only: the coordinator that runs the turn could not be reached (`GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events?turn=`, `GET /v1/delegated/activity/events?turn=`) |
 | `not_healthy` | 503 | - | `GET /healthz`: a background loop of the coordinator has ended (`loops` names them); the kubelet restarts the pod |
 | `secret_store_unavailable` | 503 | 5 s | the secret store cannot be reached |
 | `service_unavailable` | 503 | 5 s | a layer answered 503 without a code of its own |
@@ -397,7 +397,7 @@ Not every `GET` is a collection. These answer one object or a computed report an
 `GET /admin/audit/authz/export` is a stream (NDJSON, oldest first, one audit row per line, resumed with `after_id`), not a
 collection. The event streams are SSE. `GET /v1/activity/turns` and `GET /v1/delegated/activity/turns` page over the live
 entries of the coordinator's memory (a snapshot, keyset on live first, then newest first, then turn id) and carry the hub's
-`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns the same way. A list computed in
+`epoch` next to `items` and `next_cursor`; `GET /admin/turns` pages over the live turns as a whole list: in single mode from memory, keyed on the enqueue time then the turn id; in active mode from the unfinished `turn` rows, keyed on `queue_seq` (admission order) then the turn id, the same on every coordinator. A cursor does not carry across a change of mode. A list computed in
 memory or from a small configuration table pages by its unique name or id exactly as the others do: nothing is cut off.
 
 ### Time and durations
@@ -555,11 +555,11 @@ Three unprefixed routes are for orchestrators and monitoring, not for API client
 | Route | Listener | Answer |
 | --- | --- | --- |
 | `GET /healthz` | the admin listener (9002) and the blob listener (9001) | liveness: `200` `text/plain` `ok`, or `503` JSON `not_healthy` ([above](#get-healthz)) |
-| `GET /readyz` | the blob listener (9001) only | readiness: `200` `text/plain` `ok`, or `503` `text/plain` `database unavailable` |
+| `GET /readyz` | the blob listener (9001) only | readiness: `200` `text/plain` `ok`, or `503` `text/plain`: `database unavailable`, `starting: <phase>`, `starting: waiting for a full stop: ...` or `draining` |
 | `GET /metrics` | its own opt-in listener, `KUBECLAW_METRICS_BIND` (plain HTTP, unset by default) | Prometheus text exposition, `200` `text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store` |
 
 - **`/healthz`** is merged outside the request timeout and concurrency limits, so a busy server still answers. The gateway listener's own `/healthz` is a constant `200 ok` and is not a kubelet probe. A wrong method on the admin listener's `/healthz` is the error envelope (`405 method_not_allowed`).
-- **`/readyz`** answers from state a background checker maintains (a `SELECT 1` every 3 seconds on its own one-connection pool; unready until the first success, after 3 consecutive failures, or when the last check is older than 3 intervals), so it never touches the database itself and a saturated pool never makes the pod unready. It is on the blob listener only. The plain-text bodies are not the error envelope (see "Not built" in the programme spec).
+- **`/readyz`** answers from state a background checker maintains (a `SELECT 1` every 3 seconds on its own one-connection pool; unready until the first success, after 3 consecutive failures, or when the last check is older than 3 intervals), so it never touches the database itself and a saturated pool never makes the pod unready. It is on the blob listener only. The plain-text bodies are not the error envelope (see "Not built" in the programme spec). The `503` bodies: `database unavailable` (the checker's last results); `starting: migrating` and `starting: starting` while the coordinator starts; `draining` once an active-mode coordinator has received its stop signal and is draining (INSTALL, "Running several coordinators (active mode)"; it wins over every other state); and, in place of the phase, one of three texts while a release or mode gate holds the coordinator not ready: `starting: waiting for a full stop: this release carries a migration; scale the coordinator to 0, apply, scale up` (a release whose migrations the running coordinators do not have), `starting: waiting for a full stop: a single-mode coordinator is running; scale to 0 before switching modes` (an active-mode coordinator beside a single-mode one) and `starting: waiting for a full stop: active-mode coordinators are running; scale to 0 before switching modes`. The last is seen only in a narrow case: a single-mode coordinator started beside an active fleet normally blocks on the singleton lock (the active leader holds it) before any listener is bound, so it answers no `/readyz` or `/healthz` at all and the startupProbe restarts it; only a single-mode coordinator that wins the lock during a leader change lets go of it and waits with that text. A coordinator whose database is newer than its binary does not wait: it exits with code 70 and says so in its log.
 - **`/metrics`** serves every `kubeclaw_*` family (the catalogue is in INSTALL, "Metrics"). Only `GET` is allowed: any other method is `405` with `Allow: GET`; any other path on that listener is `404`. It is a separate listener so that the metrics port can be exposed to a scraper without exposing the admin API; do not publish it beyond the monitoring network.
 - **Timeouts.** The admin listener cancels a request that has not completed in **30 seconds** (not configurable; `408 request_timeout`, the error envelope; the event streams and the audit export are exempt). The blob listener's whole-request timeout is **120 seconds** (not configurable); its `408` for a stalled upload is plain text (`request did not complete in time`), one of the blob listener's two plain-text refusals. A method a route does not take is `405 method_not_allowed` with `Allow`, answered before authentication.
 
@@ -1549,11 +1549,11 @@ Grant `admin:tasks`, admin. Cancels a running task and answers `200` with the ta
 
 ### GET /admin/turns
 
-Grant `admin:turns`, read. List of live turns (running or queued) of the coordinator that serves the request. Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
+Grant `admin:turns`, read. List of live turns (running or queued), oldest first. In single mode these are the turns of the coordinator that serves the request (its in-memory table). In active mode (several coordinators) every coordinator answers the same list: the unfinished turns of all of them, read from their `turn` rows, including turns that wait queued in their row (a queued turn enters a coordinator's memory only when it starts). A queued entry has `status` `queued`, `started_at` `null` and `created_at` its admission time; within one conversation the queued entries are in queue order. `cancelling` is `true` once a cancel is recorded on the turn's row (an admin cancel through any coordinator records one) or the serving coordinator is cancelling the turn itself. Filter: `user=<username>`. A page: `limit` and `cursor` as on every list ([Pagination](#pagination)).
 
 ### GET /admin/turns/:turn_id
 
-Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_ref, user, status, created_at, started_at, cancelling}`: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued; `404` when unknown or already ended.
+Grant `admin:turns`, read. One live turn `{id, channel_instance, conversation_ref, user, status, created_at, started_at, cancelling}`: `id` is the turn id, `status` is `running` or `queued`, `created_at` is when the turn was enqueued; `404` when unknown or already ended. In active mode any coordinator answers for a turn of any coordinator (from its row).
 
 ### POST /admin/turns/:turn_id/cancel
 
@@ -1670,7 +1670,7 @@ data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","status":"approved","resoluti
 
 Routes under `/v1/activity` let a signed-in user watch what an agent is doing: which turns are running or recently ended, their model calls, tool calls, approvals, subagent runs and background tasks
 (`docs/specs/2026-11-27-v2-activity.md`). They are served on the admin listener (port 9002) beside `/v1/approvals`, need **no** `admin:*` grant, and use the same JSON error shape. The view is built
-in memory by an activity hub inside the coordinator process: it is per process (one replica) and a restart loses every buffer (PROJECT-STATE risk 390). It is not an audit log; the durable record
+in memory by an activity hub inside the coordinator process: its buffers are per process and a restart loses them (PROJECT-STATE risk 390). With several coordinators (active mode) the list is read from the database rows on every coordinator, a turn's detail and per-turn stream are answered by the coordinator that runs it, and only the unfiltered stream stays local (see each route below). It is not an audit log; the durable record
 is the message store and `authz_audit`.
 
 - **Credentials.** The user's own session token (from `POST /v1/session`, local or OIDC). An API key is refused `403 session_required`; a missing, unknown or anonymous credential is `401`.
@@ -1699,7 +1699,7 @@ is the message store and `authz_audit`.
 ### GET /v1/activity/turns
 
 `?conversation=<uuid>&limit=<1..500>&cursor=` (limit default 100). Answers `{"epoch", "items": [summary...], "next_cursor"}`: the caller's visible entries, live turns first, then newest first, then turn id. `conversation` filters by the
-conversation id. The keyset is a snapshot of the in-memory hub: an entry that ends between two pages can repeat or be missed (owner and delegated lists alike); follow `next_cursor` until it is `null`. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..500), `400 invalid_cursor`, `400 unknown_parameter` (an unknown parameter) or `invalid_<name>` (a malformed one).
+conversation id. The keyset is a snapshot of the in-memory hub: an entry that ends between two pages can repeat or be missed (owner and delegated lists alike); follow `next_cursor` until it is `null`. With several coordinators (active mode) every coordinator answers the list from the stored turn rows, so it shows every live and recently ended turn of the deployment whichever coordinator serves it, and the fields that need the live event buffer are `null` on a coordinator that does not buffer the entry (above). In active mode ended entries are ordered by `ended_at`; in single mode by `started_at`; when consecutive pages are served by different coordinators an entry whose live and stored times differ by a few milliseconds can repeat or be skipped. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..500), `400 invalid_cursor`, `400 unknown_parameter` (an unknown parameter) or `invalid_<name>` (a malformed one).
 
 The summary: `id` (the turn id), `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
 `conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `user` (the owner as a user reference), `model`, `status` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
@@ -1709,13 +1709,14 @@ The summary: `id` (the turn id), `kind` (`inbound`, `scheduled`, `task_result`, 
 ### GET /v1/activity/turns/:turn_id
 
 Answers `{"epoch", "turn": summary, "events": [event...], "dropped"}`: the buffered events, oldest first, projected to the caller's level. A turn the caller cannot see and a turn that does not exist both
-answer `404 {"code":"not_found"}` with identical bodies. A background run has its own entry (kind `agent_run`, `parent_turn_id` set); a foreground run's events are in its parent turn's entry.
+answer `404 {"code":"not_found"}` with identical bodies. A background run has its own entry (kind `agent_run`, `parent_turn_id` set); a foreground run's events are in its parent turn's entry. With several coordinators (active mode) a request that reaches a coordinator other than the one that runs the turn is sent on to it with the caller's own credential (one extra hop on the admin listener), so the answer is the same from any coordinator; an ended turn or a finished background run is answered by its last owner while that coordinator's buffer retains it, and otherwise (its owner stopped, the entry expired, or a background run parked on an approval, whose owner is cleared until it resumes) answers `404 not_found` although the list still shows the turn. A forward that cannot reach the owner answers `503 owner_unavailable` (retry); a forwarded request that names another instance than the one it reached answers `421 not_owner`, which a client does not normally see.
 
 ### GET /v1/activity/events
 
 A server-sent event stream (merged outside the request timeout). `?turn=<turn_id>` limits it to one turn; an invisible or unknown `turn` still opens the stream, with an empty snapshot (no existence
 leak). Errors before the stream opens: `401`, `403 session_required`, `404 activity_disabled`, `400 unknown_parameter`, `429 too_many_streams` with `Retry-After: 5` (at most 64 streams per process and 4 per principal, counted
 apart from the approvals streams).
+With several coordinators (active mode) `?turn=<turn_id>` is sent on to the coordinator that runs the turn (the same forwarding rule as the detail, with the caller's `Last-Event-ID` and the extra answers `503 owner_unavailable` and `421 not_owner`), so one turn can be followed from any coordinator. The **unfiltered** stream (no `turn`) shows only the events of the coordinator that served it: there is no merge across coordinators, so follow a turn with the per-turn stream and use the list for the whole deployment. The same holds for `GET /v1/delegated/activity/events`.
 
 1. **Snapshot or replay.** The [stream protocol](#streams) applies. The `id` is `<epoch>-<seq>` of the hub: `seq` is unique and increasing per process, a `snapshot` carries the hub's newest seq, and replay is bounded by each visible turn's own event buffer (a turn whose ring dropped events the client has not seen is `reset` with `expired`). A replayed event is projected for the caller's level NOW. The `snapshot` is `{"epoch", "items": [summary...]}`.
 2. **Live events.** Each event of a visible turn is sent with `id:` `<epoch>-<seq>`, `event:` the kind and `data:` the projected JSON.

@@ -143,13 +143,22 @@ fn answers_through_forward(target: &str, remote_port: u16, probe: &[u8]) -> Resu
 /// (Postgres or a gRPC port given an HTTP/1 request), i.e. a leak. A response body or status, a resolver error (the
 /// target is a literal IP) or ANY TLS error (a certificate or handshake failure means the TCP connect SUCCEEDED, so for
 /// the https API server it would be a leak, not a block) is the wrong failure.
+///
+/// Two 10 s connect timers race (reqwest 0.12): reqwest's connector wrapper, started first, around the lookup, the TCP connect
+/// and (for https) the TLS handshake, reads `client error (Connect): operation timed out`; hyper's TCP-only timer reads `tcp
+/// connect error: deadline has elapsed`. For a host name the wrapper nearly always wins (it also covers the lookup); for a
+/// literal IP either can win by a timer tick (both were observed: 10.96.0.1:443 read the wrapper's in the R11b full run). Both
+/// are accepted. For https the wrapper also spans the handshake, but a TCP connect that succeeded to the API server is answered at
+/// once (a certificate or handshake error, refused below), never by a 10 s silence, so the wrapper's timeout still means no
+/// connection. The 30 s total timeout reads without `(Connect)` and stays refused.
 fn ensure_blocked_at_connect(label: &str, text: &str) -> Result<()> {
     ensure!(
         text.contains("request failed"),
         "{label}: the tool did not fail in its own request: {text}"
     );
     ensure!(
-        text.contains("client error (Connect)") && text.contains("tcp connect error"),
+        text.contains("client error (Connect): tcp connect error")
+            || text.contains("client error (Connect): operation timed out"),
         "{label}: expected a failure in the TCP connect phase, got: {text}"
     );
     let lower = text.to_lowercase();

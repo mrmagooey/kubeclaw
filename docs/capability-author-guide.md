@@ -973,6 +973,13 @@ turn's start) passes. Spec: `docs/specs/2026-10-05-v2-turn-control.md`.
   with the same bearer identity token and `Mcp-Session-Id` and no delegation header. It may arrive
   while your handler is still mid-call. You MAY stop the work. You are NOT guaranteed to receive it
   (a timeout, a restart, a network failure), and you cannot rely on it to release resources.
+- **A coordinator failover looks like a restart.** An operator may run several coordinators (INSTALL, "Running several coordinators
+  (active mode)"). When one stops or fails (a rolling update, a drain, a node loss, a Postgres restart), what you see is what a
+  coordinator restart shows: your connection is dropped, a `notifications/cancelled` may or may not arrive, and the turn is resumed by
+  another coordinator from its stored transcript (at most `KUBECLAW_TURN_MAX_RESUMES` times, default 3), so the model can ask for your
+  tool again. What a coordinator did before it failed is not undone. Design every tool that has a side effect to tolerate a repeated call
+  (an idempotency key of your own, or a check that the effect already happened), exactly as you would against a restart. Nothing in the
+  contract changes.
 - **Gateway LLM calls end with the turn.** A `/v1/messages`, `/v1/embeddings` or `/v1/chat/completions` call in flight when the
   turn (or, with a task token, the background task) ends is cut: before any answer it returns 401 `turn_ended` (`task_ended`); a
   stream you were already reading stops and ends with one terminal error event (Anthropic `event: error`, chat

@@ -38,6 +38,18 @@ coordinator:
   extraEnv: []
   #  - name: KUBECLAW_AGENT_RUN_API
   #    value: "true"
+  # Active/active coordinators (KUBECLAW_COORDINATOR_MODE=active). Off renders the single-replica, Recreate Deployment unchanged.
+  # On renders `replicas` coordinators with a RollingUpdate strategy (maxSurge 1, maxUnavailable 0), the drain window, the pod IP
+  # (KUBECLAW_POD_IP), topology spread across nodes (ScheduleAnyway), a PodDisruptionBudget (maxUnavailable 1) and the peer rules in
+  # coordinator-gateway-ingress and coordinator-egress (TCP 9002 and 9003 between app=coordinator pods). Needs a CNI that enforces
+  # NetworkPolicy. Do not set KUBECLAW_COORDINATOR_MODE, KUBECLAW_COORDINATOR_DRAIN_SECONDS or KUBECLAW_POD_IP in extraEnv.
+  ha:
+    enabled: false
+    # At least 2 (checked only when enabled).
+    replicas: 3
+    # KUBECLAW_COORDINATOR_DRAIN_SECONDS, 0 to 600: the window a stopping replica spends handing its work to its peers.
+    # terminationGracePeriodSeconds is drainSeconds + 45, computed from this value.
+    drainSeconds: 120
 
 broker:
   # The whole catalog.json of the broker-catalog ConfigMap as a string. Empty keeps the rendered fixture catalog (only the

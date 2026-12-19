@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::binary::{http_get, Coordinator};
 use kubeclaw_coordinator::server::release_gate::{
-    FULL_STOP_PHASE, GATE_READ_RETRY, MODE_SWITCH_PHASE,
+    ACTIVE_RUNNING_PHASE, FULL_STOP_PHASE, GATE_READ_RETRY, MODE_SWITCH_PHASE,
 };
 use kubeclaw_store::coordinator_instance::{self as ci, NewInstance};
 use sqlx::PgPool;
@@ -277,6 +277,102 @@ async fn a_single_replica_started_after_an_active_leader_blocks_on_the_singleton
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_single_replica_waits_while_an_active_replica_is_alive() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let peer = Peer::start(&pool, 119, "active").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    waiting_with(&mut c, ACTIVE_RUNNING_PHASE).await;
+    assert_eq!(live_rows(&pool).await, 1, "the waiting binary has no row");
+    assert!(!c.grpc_accepts(), "gRPC listened while waiting");
+    peer.stop(&pool).await;
+    c.wait_ready(START);
+    assert_eq!(live_rows(&pool).await, 1);
+}
+
+/// The leader gauge of a replica (1 while it holds the leader lock).
+fn leads(c: &Coordinator) -> bool {
+    c.metric("kubeclaw_coordinator_leader") == Some(1.0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_single_replica_does_not_hold_the_leader_lock() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let fast = [("KUBECLAW_COORDINATOR_LEADER_POLL_MS", "500")];
+    let mut a = Coordinator::launch_active_with(&url, &fast);
+    let mut b = Coordinator::launch_active_with(&url, &fast);
+    a.wait_ready(START);
+    b.wait_ready(START);
+    let (a_ref, b_ref) = (&a, &b);
+    let a_leads = until(START, "one leader", || async {
+        match (leads(a_ref), leads(b_ref)) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    })
+    .await;
+    let (mut leader, follower) = if a_leads { (a, b) } else { (b, a) };
+    // A fake active row keeps the single replica's gate closed whatever the real replicas do.
+    let _fake = Peer::start(&pool, 119, "active").await;
+    let mut s = Coordinator::launch(&url, &[]);
+    until(START, "S queues on the singleton lock", || {
+        std::future::ready(
+            s.log()
+                .contains("holds the singleton lock; waiting")
+                .then_some(()),
+        )
+    })
+    .await;
+    // Order the race without timing: the follower cannot poll while stopped, so S wins the lock the leader frees.
+    follower.sigstop();
+    leader.kill9();
+    waiting_with(&mut s, ACTIVE_RUNNING_PHASE).await;
+    follower.sigcont();
+    let f_ref = &follower;
+    until(
+        START,
+        "the surviving active replica takes the leader lock",
+        || async { leads(f_ref).then_some(()) },
+    )
+    .await;
+    assert!(
+        matches!(http_get(&s.blob, "/readyz"), Some((503, b)) if b == format!("starting: {ACTIVE_RUNNING_PHASE}")),
+        "the single replica still waits"
+    );
+    assert!(s.exited().is_none(), "{}", s.log());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_replica_with_no_active_row_alive_starts_unchanged() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    // A stopped active row and a live single row do not hold a single replica back.
+    let stopped = Peer::start(&pool, 119, "active").await;
+    stopped.stop(&pool).await;
+    let _single = Peer::start(&pool, 119, "single").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    c.wait_ready(START);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_while_a_single_replica_waits_for_active_replicas_exits_0() {
+    let _s = SERIAL.lock().await;
+    let (url, g) = kubeclaw_test_support::fresh_db_url().await;
+    let pool = g.connect(sqlx::postgres::PgPoolOptions::new()).await;
+    let _peer = Peer::start(&pool, 119, "active").await;
+    let mut c = Coordinator::launch(&url, &[]);
+    waiting_with(&mut c, ACTIVE_RUNNING_PHASE).await;
+    c.sigterm();
+    let st = c.wait_exit(Duration::from_secs(30));
+    assert_eq!(st.code(), Some(0), "{st}\n{}", c.log());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_database_newer_than_the_binary_exits_70_naming_both_versions() {
     let _s = SERIAL.lock().await;
     let (url, g) = kubeclaw_test_support::fresh_db_url().await;
@@ -292,7 +388,6 @@ async fn a_database_newer_than_the_binary_exits_70_naming_both_versions() {
         &[][..],
         &[
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
             ("KUBECLAW_POD_IP", "127.0.0.1"),
         ][..],
     ] {

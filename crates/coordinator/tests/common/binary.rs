@@ -43,7 +43,7 @@ impl Drop for Coordinator {
 }
 
 impl Coordinator {
-    /// Starts the binary without waiting for it. `extra_env` is applied last, so it can override.
+    /// Starts the binary without waiting for it, with the test hooks on (`KUBECLAW_UNSTABLE_TEST_HOOKS=1`). `extra_env` is applied last, so it can override.
     pub fn launch(db_url: &str, extra_env: &[(&str, &str)]) -> Coordinator {
         let ring = kubeclaw_broker::KeyRing::generate("k1").to_json().unwrap();
         Self::launch_sharing(db_url, extra_env, &ring)
@@ -72,6 +72,7 @@ impl Coordinator {
             .env_clear()
             .env("HOME", dir.path())
             .env("KUBECLAW_JOB_RUNNER", "none")
+            .env("KUBECLAW_UNSTABLE_TEST_HOOKS", "1")
             .env("KUBECLAW_DATABASE_URL", db_url)
             .env("KUBECLAW_CATALOG_PATH", &catalog)
             .env("KUBECLAW_KEYRING_PATH", &keyring)
@@ -102,13 +103,12 @@ impl Coordinator {
         }
     }
 
-    /// Starts an active-mode replica (the mode variable and the gate).
+    /// Starts an active-mode replica (the mode variable and the pod IP).
     pub fn launch_active(db_url: &str) -> Coordinator {
         Self::launch(
             db_url,
             &[
                 ("KUBECLAW_COORDINATOR_MODE", "active"),
-                ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
                 ("KUBECLAW_POD_IP", "127.0.0.1"),
             ],
         )
@@ -118,7 +118,6 @@ impl Coordinator {
     pub fn launch_active_with(db_url: &str, extra_env: &[(&str, &str)]) -> Coordinator {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
             ("KUBECLAW_POD_IP", "127.0.0.1"),
         ];
         env.extend_from_slice(extra_env);
@@ -133,7 +132,6 @@ impl Coordinator {
     ) -> Coordinator {
         let mut env = vec![
             ("KUBECLAW_COORDINATOR_MODE", "active"),
-            ("KUBECLAW_UNSTABLE_ALLOW_ACTIVE", "1"),
             ("KUBECLAW_POD_IP", "127.0.0.1"),
         ];
         env.extend_from_slice(extra_env);

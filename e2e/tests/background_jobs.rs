@@ -192,6 +192,10 @@ fn a_background_tool_completes_end_to_end_and_the_reaper_deletes_the_job() -> Re
     assert!(end["text"].as_str().unwrap().contains("hello"), "{end}");
     assert!(end["error"].is_null(), "{end}");
     assert_eq!(env.column(&id, "status")?, "completed");
+    // The adapter was attached and the conversation idle, so the first delivery attempt started the follow-up: no attempt was spent.
+    // With several coordinators this is the proof that the replicas that do not hold the adapter session left the row to the one
+    // that does (HA R11 P1: they used to defer it, counting attempts and doubling the backoff).
+    assert_eq!(env.column(&id, "delivery_attempts")?, "0", "{}", env.describe(&id));
     // The reaper deletes the Job; the token Secret goes with it (ownerRef garbage collection).
     wait_for("the Job to be deleted by the reaper", || env.describe(&id), || Ok((!env.job_exists(&id)?).then_some(())))?;
     wait_for("the token Secret to be garbage-collected", || format!("{:?}", secret_names()), || {

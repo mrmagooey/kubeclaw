@@ -292,3 +292,69 @@ async fn deleting_a_running_turn_ends_it_turn_cancelled_with_an_admin_audit_row(
     assert!(sink2.last_end().code.is_none() && sink2.last_end().error.is_none());
     assert_eq!(audit(id2).await, 0);
 }
+
+#[tokio::test]
+async fn single_mode_lists_only_this_coordinators_turns_and_never_reads_turn_rows() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice", None, "active").await;
+    seed_admin(&pool, "root", "pw-root-admin-1").await.unwrap();
+    // An unfinished row of another process (a durable single-mode row, or a leftover): the single-mode list is the in-memory table.
+    kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-x", "none").await;
+    let foreign = uuid::Uuid::new_v4();
+    let mut conn = pool.acquire().await.unwrap();
+    kubeclaw_store::turn::insert_running(
+        &mut conn,
+        &kubeclaw_store::turn::NewTurn {
+            id: foreign,
+            kind: kubeclaw_store::turn::TurnKind::Inbound,
+            channel_instance_id: "chan-x".into(),
+            conversation_ref: "conv-x".into(),
+            principal_id: alice,
+            conversation_id: None,
+            source_ref: None,
+            payload: None,
+            owner: uuid::Uuid::new_v4(),
+            lease: Duration::from_secs(60),
+            resume: None,
+            admitted_by: None,
+            owner_subject: None,
+        },
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let turns = Arc::new(TurnControl::default());
+    let addr = spawn_admin_server_with_turns(pool.clone(), turns.clone()).await;
+    let t = http_login(addr, "root", "pw-root-admin-1").await;
+    let c = reqwest::Client::new();
+    let key = SlotKey::new("chan-a", "conv-1");
+    let local = uuid::Uuid::new_v4().to_string();
+    let _run = running(&turns, &key, &local, PrincipalId(alice));
+    let body: Value = c
+        .get(format!("http://{addr}/admin/turns"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![local.as_str()], "{body}");
+    let one = c
+        .get(format!("http://{addr}/admin/turns/{foreign}"))
+        .bearer_auth(&t)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        one.status(),
+        404,
+        "a row this coordinator does not hold is not one of its live turns"
+    );
+}

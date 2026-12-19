@@ -150,6 +150,17 @@ pub struct TurnContext {
     pub started_via: Option<std::sync::Arc<str>>,
 }
 
+/// Where an instance's current adapter session is, as a task delivery sees it ([`OutboundSink::session_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPlace {
+    /// On this replica: this replica delivers.
+    Here,
+    /// On another alive replica, this replica is draining, or the place could not be read: this replica leaves the row untouched.
+    Elsewhere,
+    /// No live session anywhere: the delivery waits, counted and backed off.
+    Nowhere,
+}
+
 /// Routes `OutboundStart`/`OutboundChunk`/`OutboundEnd` to wherever the
 /// conversation's channel actually is. Task 1's live gRPC connection
 /// registry implements this over the real `ChannelService` stream; the
@@ -185,6 +196,16 @@ pub trait OutboundSink: Send + Sync {
     /// follow-ups, the notice loops) asks this instead of [`Self::has_session`]. The default is `has_session`; an active sink reads the table.
     async fn session_here(&self, instance_id: &str) -> bool {
         self.has_session(instance_id)
+    }
+    /// Where the CURRENT session of `instance_id` is, for a task delivery (HA-D17, HA R11): here, on another replica (which delivers, so
+    /// this one leaves the row alone), or nowhere. The default is [`Self::session_here`] read as here or nowhere, so a single-mode sink
+    /// never answers elsewhere.
+    async fn session_place(&self, instance_id: &str) -> SessionPlace {
+        if self.session_here(instance_id).await {
+            SessionPlace::Here
+        } else {
+            SessionPlace::Nowhere
+        }
     }
     /// The `instances` whose current session is here, in order (the notice loops' per-instance selection).
     async fn filter_session_here(&self, instances: Vec<String>) -> Vec<String> {

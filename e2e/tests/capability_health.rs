@@ -339,7 +339,13 @@ fn i2_scaled_back_becomes_healthy_and_tools_return() -> Result<()> {
     // <= one jittered tick + the probe + start-up (documented bound, risk 227); two probes for a recovery racing a tick.
     let h = wait_status(&env, "healthy", within_probes(2))?;
     ensure!(h["consecutive_failures"] == 0, "{h}");
-    let (text, _) = turn(&env, &call_tool_text())?;
+    // The admin view reads the leader's probe; another coordinator's breaker follows within about 5 s (FOLLOWER_HEALTH_LAG), and
+    // until then a turn it runs omits the tool ("unknown tool"). On one replica this is a single turn.
+    let (text, _) = settle_follower_health(
+        "the recovered tool listed by the coordinator that ran the turn",
+        || turn(&env, &call_tool_text()),
+        |(text, _)| text.contains("unknown tool"),
+    )?;
     ensure!(text.contains("reset_cache ok"), "its tool returns after recovery: {text}");
     Ok(())
 }

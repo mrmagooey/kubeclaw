@@ -23,8 +23,8 @@ const GATE_LINE: &str = "leaving resumable running rows to a newer ready replica
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Replica environment: the stub as the model and a 500 ms recovery tick (honoured only with the active gate, which
-/// `launch_active_with` sets).
+/// Replica environment: the stub as the model and a 500 ms recovery tick (honoured only with `KUBECLAW_UNSTABLE_TEST_HOOKS=1`, which
+/// the launcher sets).
 fn env(stub: &LlmStub, extra: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
     let mut e = vec![
         ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", stub.base_url()),

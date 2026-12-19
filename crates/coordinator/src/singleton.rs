@@ -110,6 +110,11 @@ fn connect_error_is_retryable(e: &sqlx::Error) -> bool {
     }
 }
 
+/// Whether `e` is a connect failure that may clear by itself ([`ConnectRetry`]): the active lock stage waits on it like [`acquire`].
+pub(crate) fn is_connect_retry(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ConnectRetry>().is_some()
+}
+
 fn is_timeout(e: &anyhow::Error) -> bool {
     e.downcast_ref::<TimedOut>().is_some()
 }

@@ -364,13 +364,13 @@ async fn a_group_is_ready_only_when_every_member_is_terminal_and_cancelled_count
     assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "two running members: not ready");
     end_with(&w, a, "completed").await;
     assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "one still running: not ready");
-    assert!(task_group::due_groups(&w.pool, 20).await.unwrap().is_empty(), "an unready group is never due");
+    assert!(task_group::due_groups(&w.pool, 20, None).await.unwrap().is_empty(), "an unready group is never due");
     end_with(&w, b, "cancelled").await;
     assert_eq!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap(), vec![g], "completed + cancelled: ready");
     let row = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
     assert!(row.ready_at.is_some() && row.next_attempt_at.is_some() && row.status == "open");
     assert!(task_group::mark_ready_groups(&w.pool, 20).await.unwrap().is_empty(), "ready once");
-    let due = task_group::due_groups(&w.pool, 20).await.unwrap();
+    let due = task_group::due_groups(&w.pool, 20, None).await.unwrap();
     assert_eq!(due.iter().map(|d| d.id).collect::<Vec<_>>(), vec![g]);
     // both members stay grouped (a cancelled one keeps its group id for the header's `cancelled:` list)
     assert_eq!(task::get_task(&w.pool, b).await.unwrap().unwrap().group_id, Some(g));
@@ -389,7 +389,7 @@ async fn wait_expiry_makes_the_group_ready_and_detaches_only_the_running_members
     assert_eq!(task::get_task(&w.pool, running).await.unwrap().unwrap().group_id, None, "the running member leaves");
     // the detached member is an ordinary row again: it completes into the per-row queue
     end_with(&w, running, "completed").await;
-    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20).await.unwrap().into_iter().map(|r| r.id).collect();
+    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20, None).await.unwrap().into_iter().map(|r| r.id).collect();
     assert_eq!(queue, vec![running], "only the detached row is in the per-row queue; the grouped one waits for its group");
 }
 
@@ -427,7 +427,7 @@ async fn detach_never_leaves_a_running_member_grouped_whatever_the_interleaving(
         //  - completion committed first: b is terminal, keeps group_id = g and is NOT in the per-row queue (it waits for its group).
         let rb = task::get_task(&w.pool, b).await.unwrap().unwrap();
         let ra = task::get_task(&w.pool, a).await.unwrap().unwrap();
-        let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 100).await.unwrap().into_iter().map(|r| r.id).collect();
+        let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 100, None).await.unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(ra.group_id, Some(g), "round {round}: the member that was terminal at readiness keeps the group id");
         assert!(!queue.contains(&a), "round {round}: a terminal grouped member never appears in the per-row queue");
         match rb.group_id {
@@ -446,7 +446,7 @@ async fn a_grouped_row_never_delivers_alone_and_its_stale_lease_fails() {
     let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
     let free = pending_job(&w, "scan").await;
     let _g = joined(&w, &[a, b]).await;
-    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20).await.unwrap().into_iter().map(|r| r.id).collect();
+    let queue: Vec<TaskId> = task::pending_deliveries(&w.pool, 20, None).await.unwrap().into_iter().map(|r| r.id).collect();
     assert_eq!(queue, vec![free], "positive control: the ungrouped row is queued, the grouped ones are not");
     assert!(!task::lease_delivery(&w.pool, a, 600).await.unwrap(), "a stale batch cannot lease a grouped row");
     assert!(task::lease_delivery(&w.pool, free, 600).await.unwrap(), "positive control: the ungrouped row leases");
@@ -491,7 +491,7 @@ async fn defer_lease_and_end_are_conditional_cas_steps() {
     let leased = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
     assert_eq!(leased.delivery_attempts, 1, "a lease is not an attempt");
     assert!(leased.next_attempt_at.unwrap() > chrono::Utc::now() + chrono::Duration::seconds(590));
-    assert!(task_group::due_groups(&w.pool, 20).await.unwrap().is_empty(), "a leased group is not due");
+    assert!(task_group::due_groups(&w.pool, 20, None).await.unwrap().is_empty(), "a leased group is not due");
     // backoff doubles: 5 s, then 10 s
     assert_eq!(task_group::defer_group(&w.pool, g).await.unwrap(), Some(2));
     let d = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
@@ -1044,4 +1044,28 @@ async fn group_injection_rows_are_never_retraction_targets() {
     assert_eq!(bound, 1, "the output blob stays bound to the assistant row");
     let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1").bind(w.conv.0).fetch_one(&w.pool).await.unwrap();
     assert_eq!(epoch, 0, "nothing was tombstoned, so the epoch did not move");
+}
+
+#[tokio::test]
+async fn a_due_only_group_deferral_counts_once_per_due_window() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(g)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), Some(1));
+    let first = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), None, "not due: a peer already deferred it");
+    let again = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!((again.delivery_attempts, again.next_attempt_at), (1, first.next_attempt_at));
+    // Due again: the second step of the backoff (the open-only condition is the one `defer_group` shares, tested above).
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(g)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), Some(2));
 }

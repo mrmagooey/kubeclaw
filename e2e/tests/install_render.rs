@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("503. **")),
-        "unexpected risk 503: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-502 in docs_governance.rs)"
+        !doc.lines().any(|l| l.starts_with("513. **")),
+        "unexpected risk 513: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476-480 in docs_scenario_review.rs, 481-512 in docs_governance.rs)"
     );
 }
 
@@ -4068,8 +4068,8 @@ fn the_replicas_overlay_renders_two_active_replicas_and_the_default_overlay_is_u
     assert!(dep.contains("replicas: 2"), "two replicas:\n{dep}");
     assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
     assert!(
-        dep.contains("name: KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
-        "{dep}"
+        !dep.contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
+        "the gate is gone:\n{dep}"
     );
     assert!(
         dep.contains("type: Recreate"),
@@ -4205,4 +4205,257 @@ fn the_e2e_replicas_overlay_includes_the_peer_rules_and_the_downward_api_env() {
     let dep = coordinator_deployment(&kustomize("e2e/manifests-replicas"));
     assert!(dep.contains("replicas: 2"), "{dep}");
     assert!(dep.contains("name: KUBECLAW_COORDINATOR_MODE"), "{dep}");
+    // Drain 0 under the base grace of 30 s (harness-lib.sh's restore comment relies on the overlay setting it).
+    let env = coordinator_env(&docs);
+    assert!(
+        env.contains(&(
+            "KUBECLAW_COORDINATOR_DRAIN_SECONDS".to_string(),
+            "0".to_string()
+        )),
+        "{env:?}"
+    );
+}
+
+// ---- HA R11, Task 16: the coordinator-ha component (deploy/components/coordinator-ha) ----
+
+/// The component laid over the production overlay, optionally with more components.
+fn render_ha(name: &str, extra: &[&str]) -> String {
+    let mut components = vec!["coordinator-ha"];
+    components.extend_from_slice(extra);
+    render_metrics_overlay(name, &components)
+}
+
+fn coordinator_env(docs: &[Value]) -> Vec<(String, String)> {
+    find(docs, "Deployment", "coordinator")["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_sequence()
+        .expect("an env list")
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e["name"].as_str()?.to_string(),
+                e["value"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn the_coordinator_ha_component_renders_three_active_replicas_rolling_with_grace_165() {
+    let docs = yaml_docs(&render_ha("ha", &[]));
+    let dep = find(&docs, "Deployment", "coordinator");
+    assert_eq!(dep["spec"]["replicas"], 3);
+    let strategy = &dep["spec"]["strategy"];
+    assert_eq!(strategy["type"], "RollingUpdate", "{strategy:?}");
+    assert_eq!(strategy["rollingUpdate"]["maxSurge"], 1, "{strategy:?}");
+    assert_eq!(
+        strategy["rollingUpdate"]["maxUnavailable"], 0,
+        "{strategy:?}"
+    );
+    assert_eq!(strategy.as_mapping().unwrap().len(), 2, "{strategy:?}");
+    let pod = &dep["spec"]["template"]["spec"];
+    assert_eq!(pod["terminationGracePeriodSeconds"], 165);
+    let env = coordinator_env(&docs);
+    let value = |n: &str| {
+        let hits: Vec<_> = env.iter().filter(|(k, _)| k == n).collect();
+        assert_eq!(hits.len(), 1, "{n} exactly once: {env:?}");
+        hits[0].1.clone()
+    };
+    assert_eq!(value("KUBECLAW_COORDINATOR_MODE"), "active");
+    let drain: u64 = value("KUBECLAW_COORDINATOR_DRAIN_SECONDS").parse().unwrap();
+    assert_eq!(drain, 120);
+    assert_eq!(
+        pod["terminationGracePeriodSeconds"].as_u64().unwrap(),
+        drain + 45,
+        "grace = drain + 45"
+    );
+    let spread = pod["topologySpreadConstraints"]
+        .as_sequence()
+        .expect("a spread");
+    assert_eq!(spread.len(), 1, "{spread:?}");
+    assert_eq!(spread[0]["maxSkew"], 1);
+    assert_eq!(spread[0]["topologyKey"], "kubernetes.io/hostname");
+    assert_eq!(spread[0]["whenUnsatisfiable"], "ScheduleAnyway");
+    assert_eq!(
+        spread[0]["labelSelector"]["matchLabels"]["app"],
+        "coordinator"
+    );
+    assert!(
+        !render_ha("ha-gate", &[]).contains("KUBECLAW_UNSTABLE_ALLOW_ACTIVE"),
+        "no hidden gate"
+    );
+}
+
+#[test]
+fn the_component_includes_the_peer_rules_and_the_pod_ip() {
+    let docs = yaml_docs(&render_ha("ha-peers", &[]));
+    let ingress = find(&docs, "NetworkPolicy", "coordinator-gateway-ingress")["spec"]["ingress"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    assert_peer_rule(ingress.last().unwrap(), "from");
+    let egress = find(&docs, "NetworkPolicy", "coordinator-egress")["spec"]["egress"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    assert_peer_rule(egress.last().unwrap(), "to");
+    let env = pod_ip_env(&docs);
+    assert_eq!(env.len(), 1, "{env:?}");
+    assert_eq!(env[0]["valueFrom"]["fieldRef"]["fieldPath"], "status.podIP");
+}
+
+#[test]
+fn the_component_adds_a_pdb_with_max_unavailable_one() {
+    // The component listed in the kustomization that sets `namespace:` (INSTALL): the PDB gets that namespace.
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("render-ha-pdb-ns-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    std::fs::write(
+        dir.join("kustomization.yaml"),
+        "namespace: kubeclaw\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n  - ../../../deploy/components/coordinator-ha\n",
+    )
+    .expect("write fixture");
+    let docs = yaml_docs(&kustomize(&format!(
+        "e2e/target/render-ha-pdb-ns-{}",
+        std::process::id()
+    )));
+    let pdb = find(&docs, "PodDisruptionBudget", "coordinator");
+    assert_eq!(pdb["metadata"]["namespace"], "kubeclaw", "{pdb:?}");
+    // Attached one level above the kustomization that sets the namespace, the PDB has none: hence the INSTALL rule.
+    let docs = yaml_docs(&render_ha("ha-pdb", &[]));
+    assert!(
+        find(&docs, "PodDisruptionBudget", "coordinator")["metadata"]
+            .get("namespace")
+            .is_none(),
+        "the rule INSTALL states is no longer needed: update it"
+    );
+    let pdbs: Vec<_> = docs
+        .iter()
+        .filter(|d| d["kind"] == "PodDisruptionBudget")
+        .collect();
+    assert_eq!(pdbs.len(), 1, "{pdbs:?}");
+    assert_eq!(pdbs[0]["apiVersion"], "policy/v1");
+    assert_eq!(pdbs[0]["metadata"]["name"], "coordinator");
+    assert_eq!(pdbs[0]["spec"]["maxUnavailable"], 1);
+    assert_eq!(
+        pdbs[0]["spec"]["selector"]["matchLabels"]["app"],
+        "coordinator"
+    );
+    assert_eq!(pdbs[0]["spec"].as_mapping().unwrap().len(), 2, "{pdbs:?}");
+}
+
+#[test]
+fn the_component_renders_with_single_namespace() {
+    let rendered = render_ha("ha-sn", &["single-namespace"]);
+    assert!(
+        !rendered.contains("\nkind: ClusterRole\n"),
+        "single-namespace still applies"
+    );
+    let docs = yaml_docs(&rendered);
+    find(&docs, "PodDisruptionBudget", "coordinator");
+    assert_eq!(
+        find(&docs, "Deployment", "coordinator")["spec"]["replicas"],
+        3
+    );
+    assert_eq!(pod_ip_env(&docs).len(), 1);
+}
+
+#[test]
+fn the_base_and_production_stay_one_replica_recreate_single_mode() {
+    for path in ["deploy/base", "deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(path);
+        let dep = coordinator_deployment(&rendered);
+        assert!(dep.contains("\n  replicas: 1\n"), "{path}:\n{dep}");
+        assert!(
+            dep.contains("\n  strategy:\n    type: Recreate\n"),
+            "{path}:\n{dep}"
+        );
+        for absent in [
+            "KUBECLAW_COORDINATOR_MODE",
+            "KUBECLAW_COORDINATOR_DRAIN_SECONDS",
+            "topologySpreadConstraints",
+            "terminationGracePeriodSeconds: 165",
+            "rollingUpdate",
+        ] {
+            assert!(!dep.contains(absent), "{path}: {absent}:\n{dep}");
+        }
+        assert!(!rendered.contains("PodDisruptionBudget"), "{path}: no PDB");
+    }
+    assert_eq!(
+        kustomize("deploy/base"),
+        kustomize("deploy/base"),
+        "render is deterministic"
+    );
+}
+
+#[test]
+fn the_deployer_role_can_create_and_patch_the_pdb() {
+    let docs = yaml_docs(&kustomize("deploy/reference/deployer"));
+    let role = find(&docs, "Role", "kubeclaw-deployer");
+    let rule = role["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|r| r["resources"][0] == "poddisruptionbudgets")
+        .expect("a PDB rule");
+    assert_eq!(rule["apiGroups"][0], "policy");
+    assert_eq!(
+        rule["resources"].as_sequence().unwrap().len(),
+        1,
+        "{rule:?}"
+    );
+    let verbs: Vec<&str> = rule["verbs"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(verbs, ["get", "create", "patch"]);
+    assert!(
+        rule.get("resourceNames").is_none(),
+        "create cannot be limited by name"
+    );
+}
+
+#[test]
+fn e2e_manifests_ha_is_manifests_plus_the_component() {
+    let k = std::fs::read_to_string(repo_root().join("e2e/manifests-ha/kustomization.yaml"))
+        .expect("read");
+    let v: Value = serde_yaml::from_str(&k).expect("yaml");
+    assert_eq!(
+        v["resources"].as_sequence().unwrap(),
+        &[Value::from("../manifests")]
+    );
+    assert_eq!(
+        v["components"].as_sequence().unwrap(),
+        &[Value::from("../../deploy/components/coordinator-ha")]
+    );
+    // One patch of its own: the PDB's namespace (the namespace is set in e2e/manifests, below the component).
+    let patches = v["patches"].as_sequence().expect("patches");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert_eq!(patches[0]["target"]["kind"], "PodDisruptionBudget");
+    let docs = yaml_docs(&kustomize("e2e/manifests-ha"));
+    let dep = find(&docs, "Deployment", "coordinator");
+    assert_eq!(dep["spec"]["replicas"], 3);
+    assert_eq!(
+        dep["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
+        165
+    );
+    let pdb = find(&docs, "PodDisruptionBudget", "coordinator");
+    assert_eq!(pdb["metadata"]["namespace"], "kubeclaw-e2e", "{pdb:?}");
+    // Every namespaced object of the render has a namespace: none lands in the kubectl context's namespace.
+    for d in &docs {
+        if d["kind"] == "PodDisruptionBudget"
+            || d["kind"] == "Deployment"
+            || d["kind"] == "NetworkPolicy"
+        {
+            assert!(
+                d["metadata"]["namespace"].is_string(),
+                "{} {:?} has no namespace",
+                d["kind"].as_str().unwrap_or(""),
+                d["metadata"]["name"]
+            );
+        }
+    }
 }

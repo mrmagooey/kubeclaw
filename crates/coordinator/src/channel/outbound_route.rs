@@ -430,6 +430,31 @@ impl ActiveOutbound {
             .is_some()
     }
 
+    /// Where the instance's current session is for a task delivery (HA-D17, HA R11), from one read of the table. A draining replica answers
+    /// elsewhere: it starts no unsolicited work (HA-D22) and must not count attempts for a peer. An error reads as elsewhere too, as
+    /// `may_fire_schedule` reads an error as "may not fire": the row is left untouched (no attempt without a delivery failure behind it),
+    /// and the 24 h age cap still bounds it on any replica.
+    pub async fn session_place(&self, instance: &str) -> crate::turn::SessionPlace {
+        use super::presence::CurrentPlace;
+        use crate::turn::SessionPlace;
+        if self.is_draining() {
+            return SessionPlace::Elsewhere;
+        }
+        match self
+            .presence
+            .try_current_place(&self.registry, instance)
+            .await
+        {
+            Ok(CurrentPlace::Here(_)) => SessionPlace::Here,
+            Ok(CurrentPlace::Elsewhere) => SessionPlace::Elsewhere,
+            Ok(CurrentPlace::Nowhere) => SessionPlace::Nowhere,
+            Err(e) => {
+                tracing::warn!(error = ?e, instance_id = instance, "reading the current channel session failed");
+                SessionPlace::Elsewhere
+            }
+        }
+    }
+
     /// The schedule firing rule (HA-D17), decided on the database clock in one statement; an error reads as "may not fire".
     pub async fn may_fire_schedule(&self, instance: &str, due_since: DateTime<Utc>) -> bool {
         if self.is_draining() {

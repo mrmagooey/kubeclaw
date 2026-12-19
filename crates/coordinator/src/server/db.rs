@@ -15,7 +15,9 @@ use uuid::Uuid;
 use super::{release_gate, EarlyHealth};
 use crate::config::CoordinatorMode;
 use crate::readiness::Readiness;
-use crate::replica::{open_instance_session, InstanceLockHeld, Replica, StartupRefused};
+use crate::replica::{
+    open_instance_session, InstanceLockHeld, InstanceSession, Replica, StartupRefused,
+};
 use crate::singleton::{self, Acquired, SingletonLock};
 use crate::CoordinatorConfig;
 
@@ -38,7 +40,8 @@ pub struct Database {
 /// What stage 2 ended in.
 pub enum Opened {
     Ready(Box<Database>),
-    /// The shutdown signal arrived while waiting for the singleton lock: nothing was started, the caller exits 0.
+    /// The shutdown signal arrived while waiting for the singleton lock (or, in active mode, for Postgres to accept connections): nothing
+    /// was started, the caller exits 0.
     Shutdown,
 }
 
@@ -56,8 +59,8 @@ fn url_host(url: &str) -> String {
         .unwrap_or_else(|_| "the database".to_string())
 }
 
-/// HA-D4 steps 1 to 3. `None`: the shutdown signal arrived while waiting for the singleton lock. In single mode the blocking singleton
-/// lock comes first (a newer pod never migrates or sweeps under a live coordinator, docs/specs/2026-12-02-v2-runtime-safety.md S13); in
+/// HA-D4 steps 1 to 3. `None`: the shutdown signal arrived while waiting for the singleton lock (active mode: for Postgres). In single
+/// mode the blocking singleton lock comes first (a newer pod never migrates or sweeps under a live coordinator, docs/specs/2026-12-02-v2-runtime-safety.md S13); in
 /// active mode there is none. The pooler self-check refuses in active mode (exit 70) and only warns in single mode.
 async fn lock_stage(
     config: &CoordinatorConfig,
@@ -71,15 +74,22 @@ async fn lock_stage(
     }
     let mut singleton = None;
     if config.mode == CoordinatorMode::Single {
-        match singleton::acquire(&config.database_url, shutdown, None).await? {
+        match singleton::acquire(&config.database_url, shutdown.clone(), None).await? {
             Acquired::Held(l) => singleton = Some(l),
             Acquired::Shutdown => return Ok(None),
         }
     }
-    let mut session = open_instance_session(&config.database_url, Uuid::new_v4()).await?;
-    if config.mode == CoordinatorMode::Active {
-        session = session.open_leader(&config.database_url).await?;
-    }
+    let session = match config.mode {
+        CoordinatorMode::Single => {
+            open_instance_session(&config.database_url, Uuid::new_v4()).await?
+        }
+        CoordinatorMode::Active => {
+            match open_active_sessions(&config.database_url, shutdown).await? {
+                Some(s) => s,
+                None => return Ok(None),
+            }
+        }
+    };
     let pooler = match session.pooler_ok().await {
         Ok(ok) => ok,
         // Single mode only warns on a failed check, so an erroring check (statement timeout, connection error) warns too.
@@ -106,6 +116,39 @@ async fn lock_stage(
     }))
 }
 
+/// Active mode's HA-D4 step 1: the instance and leader sessions. Active mode has no singleton-lock wait, so a connect that may clear by
+/// itself (Postgres still starting up or recovering, `57P03`; shutting down; too many connections) is waited for here the way
+/// [`singleton::acquire`] waits in single mode: retried every [`singleton::POLL_EVERY`], with a WARN line every [`singleton::WARN_EVERY`].
+/// Any other error stays fatal. `None`: the shutdown signal arrived while waiting (the caller exits 0).
+async fn open_active_sessions(
+    url: &str,
+    shutdown: Shutdown,
+) -> anyhow::Result<Option<InstanceSession>> {
+    let started = tokio::time::Instant::now();
+    let mut last_warn: Option<tokio::time::Instant> = None;
+    loop {
+        let attempt = tokio::select! {
+            biased;
+            _ = shutdown.clone().wait() => return Ok(None),
+            r = async { open_instance_session(url, Uuid::new_v4()).await?.open_leader(url).await } => r,
+        };
+        match attempt {
+            Ok(session) => return Ok(Some(session)),
+            Err(e) if singleton::is_connect_retry(&e) => {
+                if last_warn.is_none_or(|t| t.elapsed() >= singleton::WARN_EVERY) {
+                    tracing::warn!(error = %format!("{e:#}"), waited = ?started.elapsed(), "active mode: cannot connect to the database yet; retrying");
+                    last_warn = Some(tokio::time::Instant::now());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        tokio::select! {
+            _ = shutdown.clone().wait() => return Ok(None),
+            _ = tokio::time::sleep(singleton::POLL_EVERY) => {}
+        }
+    }
+}
+
 /// The listener TLS acceptor `open_database` loads itself when its caller has none (a failed load is logged and means no early listener:
 /// the real listener will fail on the same files).
 fn load_tls(config: &CoordinatorConfig) -> Result<Option<tokio_rustls::TlsAcceptor>, ()> {
@@ -118,6 +161,37 @@ fn load_tls(config: &CoordinatorConfig) -> Result<Option<tokio_rustls::TlsAccept
                 Err(())
             }
         },
+    }
+}
+
+/// Runs the gates. A single-mode replica that finds active replicas alive gives up the singleton lock (its key is the active leader
+/// lock's, so holding it would stop every leader-only loop of the fleet), waits for them to stop, takes the lock again and re-checks.
+/// `None`: the shutdown signal arrived.
+async fn gate_stage(
+    pool: &sqlx::PgPool,
+    config: &CoordinatorConfig,
+    mut locks: Locks,
+    readiness: &Readiness,
+    shutdown: Shutdown,
+) -> anyhow::Result<Option<Locks>> {
+    loop {
+        match release_gate::wait(pool, config, readiness, shutdown.clone()).await? {
+            release_gate::Waited::Proceed => return Ok(Some(locks)),
+            release_gate::Waited::Shutdown => return Ok(None),
+            release_gate::Waited::ActiveRunning => {}
+        }
+        if let Some(held) = locks.singleton.take() {
+            held.release().await;
+        }
+        if !release_gate::wait_for_active_stop(pool, readiness, shutdown.clone()).await {
+            return Ok(None);
+        }
+        if config.singleton_lock {
+            match singleton::acquire(&config.database_url, shutdown.clone(), None).await? {
+                Acquired::Held(l) => locks.singleton = Some(l),
+                Acquired::Shutdown => return Ok(None),
+            }
+        }
     }
 }
 
@@ -146,9 +220,9 @@ async fn database_stage(
         kubeclaw_store::known_schema_version(),
     )?;
     // The release gate and the mode gate (HA-D6): before the replica row exists, so a waiting binary shows no row.
-    if !release_gate::wait(&pool, config, &readiness, shutdown).await? {
+    let Some(locks) = gate_stage(&pool, config, locks, &readiness, shutdown).await? else {
         return Ok(None);
-    }
+    };
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;

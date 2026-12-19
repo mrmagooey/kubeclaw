@@ -16,7 +16,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{
-    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
+    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, SessionPlace, TaskInjection, TurnContext, TurnDeps,
 };
 use kubeclaw_proto::channel::AttachmentRef;
 use chrono::{DateTime, Utc};
@@ -44,6 +44,9 @@ pub enum DeliveryOutcome {
     Started,
     /// Not now: slot busy, `llm_turn` quota exhausted or a transient error. Retried with backoff.
     Deferred,
+    /// Active mode: another replica holds the instance's current adapter session (or this one is draining), so this replica left the
+    /// row as it was (no attempt counted, no backoff) for the holder's next tick (HA-D17).
+    NotHere,
     /// Terminal, audited, silent: the conversation or channel is gone.
     Undeliverable(&'static str),
     /// Terminal, audited, NO notice: access was lost.
@@ -442,7 +445,10 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         Ok(_) => {}
         Err(e) => tracing::warn!(error = ?e, "marking task groups ready failed; continuing with the delivery pass"),
     }
-    let due = task_group::due_groups(&deps.pool, GROUP_BATCH).await.unwrap_or_else(|e| {
+    // Active mode reads only the rows whose current session is here or nowhere (HA R11): rows a peer holds the session for are its own to
+    // deliver and must not fill this replica's batch. `attempt` re-checks the place for the race.
+    let me = deps.background.singletons().is_active().then(|| deps.background.instance_id());
+    let due = task_group::due_groups(&deps.pool, GROUP_BATCH, me).await.unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "listing due task groups failed; continuing with the delivery pass");
         Vec::new()
     });
@@ -451,7 +457,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         // One bad group must never stop the rest of the batch; every failure is logged with its group id and COUNTS as an attempt.
         match attempt_group(deps, group, now).await {
             Ok(GroupAttempt::Done(outcome)) => {
-                if outcome != DeliveryOutcome::Deferred {
+                if !matches!(outcome, DeliveryOutcome::Deferred | DeliveryOutcome::NotHere) {
                     tracing::info!(group = %gid, outcome = ?outcome, "task group delivery");
                 }
                 pass.groups.push((gid, outcome));
@@ -469,7 +475,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         }
     }
     // A failed read is an Err (logged by the tick), never "no rows".
-    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH).await?;
+    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH, me).await?;
     for row in due {
         let id = row.id;
         // One bad row must never stop the rest of the batch; every failure is logged with its task id.
@@ -531,6 +537,15 @@ async fn defer(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<Attempt> {
                 "task result delivery deferred (conversation busy or quota); retrying with backoff"
             );
         }
+    }
+    Ok(Attempt::Done(DeliveryOutcome::Deferred))
+}
+
+/// [`defer`] in active mode with no adapter session anywhere: only a row that is still due is deferred, so several replicas that read
+/// the same due row count one attempt (a row a peer already deferred is reported deferred and left as it is).
+async fn defer_if_due(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<Attempt> {
+    if task::defer_delivery_if_due(&deps.pool, row.id).await? == Some(1) {
+        tracing::info!(task = %row.id.0, "task result delivery deferred (no adapter session); retrying with backoff");
     }
     Ok(Attempt::Done(DeliveryOutcome::Deferred))
 }
@@ -638,8 +653,14 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     // 3. A live adapter session? After a coordinator restart the 5 s tick routinely beats the adapters re-attaching; a
     //    follow-up started now would spend an LLM call and an `llm_turn` token on a reply nobody receives and the
     //    row would end `delivered`. Defer (counted, with backoff) BEFORE the quota peek, the slot and the lease.
-    if !deps.outbound.session_here(&row.channel_instance).await {
-        return defer(deps, &row).await;
+    //    Active mode (HA-D17, HA R11): only the replica holding the current session delivers; every other replica leaves the row
+    //    untouched (no attempt, no backoff), so the holder's next tick finds it due. With no session anywhere, any replica may defer
+    //    it, but only while it is still due, so the replicas together count one attempt per due window, as one replica would.
+    match deps.outbound.session_place(&row.channel_instance).await {
+        SessionPlace::Here => {}
+        SessionPlace::Elsewhere => return Ok(Attempt::Done(DeliveryOutcome::NotHere)),
+        SessionPlace::Nowhere if deps.background.singletons().is_active() => return defer_if_due(deps, &row).await,
+        SessionPlace::Nowhere => return defer(deps, &row).await,
     }
     // 4. Quota peek (R8): never send a Start for a turn that cannot pay. A failed read defers.
     match quota::would_allow(
@@ -932,8 +953,17 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         return Ok(GroupAttempt::Done(DeliveryOutcome::Undeliverable("channel_gone")));
     }
     // 5. A live adapter session, then the llm_turn quota peek (one turn for the whole group).
-    if !deps.outbound.session_here(&group.channel_instance_id).await {
-        return defer_group_attempt(deps, &group).await;
+    //    Active mode: as for a single task (step 3 of `attempt`), a replica without the session leaves the group untouched.
+    match deps.outbound.session_place(&group.channel_instance_id).await {
+        SessionPlace::Here => {}
+        SessionPlace::Elsewhere => return Ok(GroupAttempt::Done(DeliveryOutcome::NotHere)),
+        SessionPlace::Nowhere if deps.background.singletons().is_active() => {
+            if task_group::defer_group_if_due(&deps.pool, group.id).await? == Some(1) {
+                tracing::info!(group = %group.id, "task group delivery deferred (no adapter session); retrying with backoff");
+            }
+            return Ok(GroupAttempt::Done(DeliveryOutcome::Deferred));
+        }
+        SessionPlace::Nowhere => return defer_group_attempt(deps, &group).await,
     }
     match quota::would_allow(&deps.pool, &principal, Some(&group.channel_instance_id), QuotaKind::LlmTurn).await {
         Ok(QuotaDecision::Allow) => {}
