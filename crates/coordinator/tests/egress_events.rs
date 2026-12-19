@@ -1339,6 +1339,29 @@ async fn an_egress_report_token_cannot_post_cni_and_the_reader_cannot_post_broke
 }
 
 #[tokio::test]
+async fn unsupported_position_is_a_broker_reason_and_the_cni_source_refuses_it() {
+    let (gw, _) = world_cni().await;
+    let mut up = ev("a.example:443");
+    up["reason"] = json!("unsupported_position");
+    let got = post(&gw, &json!({"events": [up.clone()]})).await;
+    assert_eq!(got.status, 200, "{}", got.text);
+    assert_eq!(got.json()["accepted"], json!(1));
+    let mut cni = cni_ev("10.244.0.1:80", None);
+    cni["reason"] = json!("unsupported_position");
+    assert_eq!(
+        send(&gw, &[reader_bearer()], cni_batch(vec![cni]))
+            .await
+            .status,
+        400
+    );
+    let stored = rows_with_source(&gw.pool).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(stored
+        .iter()
+        .all(|r| r.0 == "broker" && r.4 == "unsupported_position"));
+}
+
+#[tokio::test]
 async fn cni_events_require_reason_network_policy_and_broker_events_refuse_it() {
     let (gw, _) = world_cni().await;
     // From the reader: a broker reason is skipped and counted, the valid one is stored.
