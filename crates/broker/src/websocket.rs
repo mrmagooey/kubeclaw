@@ -17,16 +17,11 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-use crate::catalog::{Destination, UpstreamScheme};
-use crate::connect::{
-    audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit, resolve_and_check,
-    TunnelConcurrency,
-};
-use crate::egress_report::{Actor, Reason, Who};
-use crate::proxy::{
-    opaque_error, stamp_credential, strip_hop_by_hop_and_ws_header_names,
-    strip_inbound_auth_headers, verify_capability_token, AppState,
-};
+use crate::catalog::UpstreamScheme;
+use crate::connect::{audit_tunnel, audit_tunnel_close, copy_with_idle_timeout, emit};
+use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Scheme, Verdict};
+use crate::egress_report::{Actor, Reason};
+use crate::proxy::{opaque_error, strip_hop_by_hop_and_ws_header_names, AppState};
 
 /// D3 W13: the `Host[:port]` header value rebuilt from the catalog
 /// entry's own configured hostname -- never from the workload's request,
@@ -286,6 +281,28 @@ pub(crate) fn is_websocket_upgrade(req: &Request) -> bool {
     upgrade_is_websocket && connection_has_upgrade && version_is_13 && has_key
 }
 
+/// What the decision reads from the handshake.
+fn request_meta(req: &Request) -> RequestMeta {
+    RequestMeta {
+        mode: Mode::WebSocket,
+        method: req.method().clone(),
+        target: req
+            .uri()
+            .path_and_query()
+            .map_or_else(|| req.uri().path().to_string(), |pq| pq.to_string()),
+        headers: req.headers().clone(),
+        body: None,
+        peer: None,
+    }
+}
+
+fn upstream_scheme(scheme: Scheme) -> UpstreamScheme {
+    match scheme {
+        Scheme::Tls => UpstreamScheme::Https,
+        _ => UpstreamScheme::Http,
+    }
+}
+
 fn plain_response(status: StatusCode, msg: &'static str) -> Response {
     (status, msg).into_response()
 }
@@ -299,6 +316,59 @@ pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
     let resp = handle_inner(state, req).await;
     crate::metrics::record_response(&entry, &resp);
     resp
+}
+
+/// W6: relays a non-101 upstream reply to the workload as an ordinary response, filtered like `proxy_handler`'s
+/// response leg. The body is re-collected into `Body::from(bytes)`, which gets its own framing, so the upstream's
+/// `Content-Length` is skipped (Transfer-Encoding is part of the hop-by-hop set).
+async fn relay_non_101(upstream_resp: hyper::Response<hyper::body::Incoming>) -> Response {
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+    let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
+    let mut resp_builder = Response::builder().status(status);
+    for (name, value) in resp_headers.iter() {
+        if strip.contains(name) || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        resp_builder = resp_builder.header(name, value);
+    }
+    let body_bytes = http_body_util::BodyExt::collect(upstream_resp.into_body())
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
+    resp_builder
+        .body(Body::from(body_bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// W7: pass ONLY the upstream's handshake-confirmation headers
+/// through, by an explicit allow-list -- never the full header set.
+/// An upstream's `101` reply could carry anything alongside the WS
+/// handshake fields it's actually required to (a `Set-Cookie`, a
+/// `Server` banner, a stray custom header a misconfigured route
+/// reflects back) and none of that is meant to reach the workload:
+/// W6/W7 together only ever promise the handshake-confirmation
+/// headers themselves, byte-for-byte, never "whatever else the
+/// upstream happened to send". Case-insensitive by construction --
+/// `HeaderName` equality already normalizes case, so this list matches
+/// regardless of how the upstream capitalized its reply.
+fn switching_protocols_response(
+    upstream_resp: &hyper::Response<hyper::body::Incoming>,
+) -> axum::http::response::Builder {
+    const ALLOWED_101_RESPONSE_HEADERS: [HeaderName; 5] = [
+        header::UPGRADE,
+        header::CONNECTION,
+        HeaderName::from_static("sec-websocket-accept"),
+        HeaderName::from_static("sec-websocket-protocol"),
+        HeaderName::from_static("sec-websocket-extensions"),
+    ];
+    let mut resp101 = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (name, value) in upstream_resp.headers().iter() {
+        if ALLOWED_101_RESPONSE_HEADERS.contains(name) {
+            resp101 = resp101.header(name, value);
+        }
+    }
+    resp101
 }
 
 async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
@@ -318,199 +388,43 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         );
     }
 
-    let uri = req.uri().clone();
-    let headers = req.headers().clone();
-
-    let Some((entry, upstream_path)) = state.catalog.route(uri.path()) else {
-        return plain_response(StatusCode::NOT_FOUND, "no catalog entry for this path");
+    let allow = match decide(&DecisionCtx::new(&state), request_meta(&req)).await {
+        Verdict::Allow(allow) => allow,
+        Verdict::Deny(deny) => return deny.into_response(),
     };
-    let entry_id = entry.id.clone();
-
-    // Spec delta 1: defense in depth alongside the schema-level Host-only
-    // gate (W3) -- refuses even a directly-constructed, non-schema-validated
-    // Catalog carrying websocket: true on a non-Host entry.
-    let Destination::Host {
-        host: dial_host,
-        port: dial_port,
-    } = &entry.destination
-    else {
-        audit_tunnel(
-            "ws",
-            Who::ANON,
-            &entry_id,
-            uri.path(),
-            "denied",
-            Some(Reason::NotAdmitted),
-        );
-        return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!(
-                "entry '{entry_id}' is not a Host destination; websocket upgrades are Host-only"
-            ),
-            "destination not allowed",
-        );
-    };
-    let dial_host = dial_host.clone();
-    let dial_port = *dial_port;
-    let dial_host_port = format!("{dial_host}:{dial_port}");
-
-    if !entry.websocket {
-        audit_tunnel(
-            "ws",
-            Who::ANON,
-            &entry_id,
-            &dial_host_port,
-            "denied",
-            Some(Reason::NotAdmitted),
-        );
-        return opaque_error(
-            StatusCode::FORBIDDEN,
-            format!("entry '{entry_id}' has not opted into websocket upgrades"),
-            "destination not allowed",
-        );
-    }
-
-    // Token verification -- same shape as proxy_handler's (proxy.rs),
-    // scoped down here since websocket entries always require auth_required()
-    // to be checked the identical way (a websocket entry may still have no
-    // credential_ref -- auth_required() is credential_ref.is_some(), exactly
-    // as for an ordinary Host entry).
-    let mut actor: Option<Actor> = None;
-    if entry.auth_required() {
-        match verify_capability_token(&headers, &state.keyring, &entry_id) {
-            Ok(claims) => actor = Some(Actor::of(&claims)),
-            Err(refusal) => {
-                audit_tunnel(
-                    "ws",
-                    Actor::who(&refusal.actor),
-                    &entry_id,
-                    &dial_host_port,
-                    "denied",
-                    Some(refusal.reason),
-                );
-                return refusal.response;
-            }
-        }
-    }
-    let who = Actor::who(&actor);
-
-    // I10/T4/T5 parity: resolve + deny-list check, reusing the exact
-    // Tunnel pattern rather than reqwest's FilteringResolver (reqwest is
-    // not in the loop on this path at all).
-    //
-    // D3 fix round 2 (Task 5's spec review, finding #1): a WS upgrade on
-    // a `Host` entry must resolve under EXACTLY the same address policy
-    // as that entry's ordinary HTTP requests (spec W1) -- which already
-    // exempts a `.svc.cluster.local` name from the deny-list via
-    // `dns_filter::FilteringResolver`. Reuses `dns_filter`'s own
-    // `is_cluster_local_exempt` (the single definition of that exemption)
-    // rather than a second copy, so the WS and ordinary HTTP paths cannot
-    // independently drift. Tunnel's own call site (`connect::handle`)
-    // always passes `false` here -- its stricter, unexempted policy is
-    // unchanged.
-    let dial_addr = match resolve_and_check(
-        state.resolver.as_ref(),
-        &dial_host,
-        dial_port,
-        &state.internal_ranges,
-        state.api_server,
-        crate::dns_filter::is_cluster_local_exempt(&dial_host),
-    )
-    .await
-    {
-        Ok(addr) => addr,
-        Err(err) => {
-            audit_tunnel(
-                "ws",
-                who,
-                &entry_id,
-                &dial_host_port,
-                "denied",
-                Some(err.reason()),
-            );
-            return opaque_error(
-                StatusCode::FORBIDDEN,
-                format!("entry '{entry_id}': destination rejected"),
-                "destination not allowed",
-            );
-        }
-    };
-
-    let Some(permit) = TunnelConcurrency::try_acquire(&state.ws_concurrency, &entry_id) else {
-        audit_tunnel(
-            "ws",
-            who,
-            &entry_id,
-            &dial_addr.to_string(),
-            "denied",
-            Some(Reason::CapReached),
-        );
-        return plain_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many open websocket pipes for this entry",
-        );
-    };
-
-    // Credential stamping -- reuses proxy_handler's stamp_credential
-    // A WS handshake has no body; the positions W5 allows for a websocket entry (header, named header, query)
-    // never touch it.
-    let mut out_headers = strip_inbound_auth_headers(&headers);
-    let mut query: Option<String> = uri.query().map(str::to_owned);
-    if let Some(secret_ref) = &entry.credential_ref {
-        let mut empty_body = axum::body::Bytes::new();
-        if let Err(resp) = stamp_credential(
-            entry,
-            secret_ref,
-            &*state.secrets,
-            &mut query,
-            &mut empty_body,
-            &mut out_headers,
-        )
-        .await
-        {
-            audit_tunnel(
-                "ws",
-                who,
-                &entry_id,
-                &dial_addr.to_string(),
-                "denied",
-                Some(Reason::NoCredential),
-            );
-            return resp;
-        }
-    }
+    let who = Actor::who(&allow.actor);
+    let dial_addr = allow.dial[0];
+    let entry_id = allow.entry_id.clone();
+    let dial_host = allow.dial_host().to_string();
+    let dial_port = allow.dial[0].port();
+    let scheme = upstream_scheme(allow.scheme);
+    let mut out_headers = allow.apply_headers(req.headers());
     out_headers.insert(
         header::HOST,
-        HeaderValue::from_str(&host_header_value(&dial_host, dial_port, entry.scheme)).expect(
+        HeaderValue::from_str(&host_header_value(&dial_host, dial_port, scheme)).expect(
             "host[:port] built from validated catalog/dial data is always a valid header value",
         ),
     );
 
-    let stream = match dial_upstream(
-        dial_addr,
-        &dial_host,
-        entry.scheme,
-        state.ws_tls_config.clone(),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            audit_tunnel(
-                "ws",
-                who,
-                &entry_id,
-                &dial_addr.to_string(),
-                "denied",
-                Some(crate::egress_report::io_reason(&e)),
-            );
-            return opaque_error(
-                StatusCode::BAD_GATEWAY,
-                format!("dialing entry '{entry_id}' failed: {e:?}"),
-                "upstream request failed",
-            );
-        }
-    };
+    let stream =
+        match dial_upstream(dial_addr, &dial_host, scheme, state.ws_tls_config.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                audit_tunnel(
+                    "ws",
+                    who,
+                    &entry_id,
+                    &dial_addr.to_string(),
+                    "denied",
+                    Some(crate::egress_report::io_reason(&e)),
+                );
+                return opaque_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("dialing entry '{entry_id}' failed: {e:?}"),
+                    "upstream request failed",
+                );
+            }
+        };
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
         .handshake::<_, Empty<axum::body::Bytes>>(io)
@@ -551,14 +465,9 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         }
     });
 
-    let mut path_and_query = upstream_path.clone();
-    if let Some(q) = query.as_deref() {
-        path_and_query.push('?');
-        path_and_query.push_str(q);
-    }
     let mut builder = hyper::Request::builder()
         .method(Method::GET)
-        .uri(path_and_query);
+        .uri(allow.path_and_query.as_str());
     for (name, value) in out_headers.iter() {
         builder = builder.header(name, value);
     }
@@ -607,49 +516,10 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
             "relayed",
             None,
         );
-        let status = upstream_resp.status();
-        let resp_headers = upstream_resp.headers().clone();
-        let strip = strip_hop_by_hop_and_ws_header_names(&resp_headers);
-        let mut resp_builder = Response::builder().status(status);
-        for (name, value) in resp_headers.iter() {
-            if strip.contains(name) || name == header::CONTENT_LENGTH {
-                continue;
-            }
-            resp_builder = resp_builder.header(name, value);
-        }
-        let body_bytes = http_body_util::BodyExt::collect(upstream_resp.into_body())
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        return resp_builder
-            .body(Body::from(body_bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return relay_non_101(upstream_resp).await;
     }
 
-    // W7: pass ONLY the upstream's handshake-confirmation headers
-    // through, by an explicit allow-list -- never the full header set.
-    // An upstream's `101` reply could carry anything alongside the WS
-    // handshake fields it's actually required to (a `Set-Cookie`, a
-    // `Server` banner, a stray custom header a misconfigured route
-    // reflects back) and none of that is meant to reach the workload:
-    // W6/W7 together only ever promise the handshake-confirmation
-    // headers themselves, byte-for-byte, never "whatever else the
-    // upstream happened to send". Case-insensitive by construction --
-    // `HeaderName` equality already normalizes case, so this list matches
-    // regardless of how the upstream capitalized its reply.
-    const ALLOWED_101_RESPONSE_HEADERS: [HeaderName; 5] = [
-        header::UPGRADE,
-        header::CONNECTION,
-        HeaderName::from_static("sec-websocket-accept"),
-        HeaderName::from_static("sec-websocket-protocol"),
-        HeaderName::from_static("sec-websocket-extensions"),
-    ];
-    let mut resp101 = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
-    for (name, value) in upstream_resp.headers().iter() {
-        if ALLOWED_101_RESPONSE_HEADERS.contains(name) {
-            resp101 = resp101.header(name, value);
-        }
-    }
+    let resp101 = switching_protocols_response(&upstream_resp);
 
     audit_tunnel(
         "ws",
@@ -659,7 +529,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         "allowed",
         None,
     );
-    let pipe_actor = actor.clone();
+    let pipe_actor = allow.actor.clone();
 
     let workload_upgrade = hyper::upgrade::on(req);
     let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
@@ -684,7 +554,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         let mut upstream_io = hyper_util::rt::TokioIo::new(upstream_upgraded);
         let (sent, received) =
             copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout).await;
-        drop(permit);
+        drop(allow);
         audit_tunnel_close(
             Actor::who(&pipe_actor),
             &entry_id,
@@ -699,20 +569,6 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
-
-// Note: the credential-position match at stamp time deliberately does not
-// special-case `CredentialPosition::Body`/`Basic` here beyond what
-// `stamp_credential` itself does -- Task 2's catalog-load validation (W5)
-// already guarantees a `websocket: true` entry can never carry
-// `position: body`/`basic` for anything that reached `from_json`; the
-// defense-in-depth case (a directly-constructed `Catalog`) would still
-// route through `stamp_credential`'s existing `Body`/`Basic` branches
-// correctly (they just wouldn't have a meaningful `body` to stamp into,
-// since `empty_body` is always empty on this path) -- not a security gap,
-// since `Header` is the only position this path is specified to support,
-// and a body-less `Body`-position stamp just produces an oddly-empty form
-// body forwarded to an upstream that will reject it as malformed, the
-// same opaque-to-the-workload outcome as any other misconfiguration.
 
 #[cfg(test)]
 mod tests {

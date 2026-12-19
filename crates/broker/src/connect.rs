@@ -441,8 +441,9 @@ impl CheckError {
     /// `audit_tunnel`'s own doc comment for why every OTHER call site in
     /// this file just passes the literal `"-"` instead.
     ///
-    /// `pub(crate)`: D3 Task 4's `websocket::handle` logs this on its own
-    /// denial audit line the same way `connect::handle` does.
+    /// Test-only since the WebSocket handler decides in `decision/`; the
+    /// `egress_report` tests pin the mapping.
+    #[cfg(test)]
     pub(crate) fn reason(&self) -> Reason {
         match self {
             CheckError::Resolution(_) => Reason::DnsFailed,

@@ -100,8 +100,7 @@ pub(crate) async fn stamp_static(
     Ok(())
 }
 
-/// The stamping core, taking the store directly: `proxy::stamp_credential` (still used by the WebSocket handler until
-/// it migrates) wraps this.
+/// The stamping core, taking the store directly.
 pub(crate) async fn stamp_with(
     secrets: &dyn SecretStore,
     entry: &CatalogEntry,

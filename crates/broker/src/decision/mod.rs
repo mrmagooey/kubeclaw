@@ -1,5 +1,5 @@
 //! The decision module: every per-request decision of the Rust plane behind one `decide` function returning a
-//! `Verdict`. Static, public and dynamic path routes and every CONNECT kind are migrated; the other modes answer an internal error until their task.
+//! `Verdict`. Every request mode is migrated: the static, public and dynamic path routes, every CONNECT kind and WebSocket.
 
 use axum::http::StatusCode;
 
@@ -19,6 +19,7 @@ pub(crate) mod stamp;
 pub mod testkit;
 pub(crate) mod token;
 mod verdict;
+mod websocket;
 
 pub use headers::removal_list;
 pub use meta::{Mode, RequestMeta};
@@ -37,7 +38,7 @@ impl<'a> DecisionCtx<'a> {
     }
 }
 
-/// The single entry point. WebSocket is not migrated yet and answers an internal error.
+/// The single entry point.
 pub async fn decide(ctx: &DecisionCtx<'_>, meta: RequestMeta) -> Verdict {
     match meta.mode {
         Mode::Path => decide_path(ctx, &meta).await,
@@ -45,16 +46,8 @@ pub async fn decide(ctx: &DecisionCtx<'_>, meta: RequestMeta) -> Verdict {
             connect::tunnel(ctx, &meta).await
         }
         Mode::Connect => connect::public_or_tcp(ctx, &meta).await,
-        Mode::WebSocket => internal_error(),
+        Mode::WebSocket => websocket::decide_websocket(ctx, &meta).await,
     }
-}
-
-fn internal_error() -> Verdict {
-    Verdict::Deny(Deny::text(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal error",
-        Reason::UpstreamError,
-    ))
 }
 
 /// `Mode::Path`: the catalog route, then the entry's destination kind.

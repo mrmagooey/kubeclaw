@@ -41,12 +41,13 @@ use axum::{
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::decision::{decide, DecisionCtx, Deny, Mode, RequestMeta, Route, Scheme, Verdict};
-use crate::catalog::{CatalogEntry, Destination, SecretRef, ServableCatalog};
+use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Route, Scheme, Verdict};
+use crate::catalog::{Destination, ServableCatalog};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::decision::stamp::read_static_secret;
 use crate::secrets::SecretError;
 use crate::token::{Claims, KeyRing, VerifyingKeyRing};
+#[cfg(test)]
 use kubeclaw_proto::TOKEN_HEADER;
 
 pub use crate::secrets::{FileSecretStore, SecretStore};
@@ -636,7 +637,7 @@ impl TokenRefusal {
 /// instead (a structurally different, non-interchangeable `typ`) and does
 /// NOT call this helper, so a tunnel token can never be accepted here and
 /// a capability token can never open a tunnel through it.
-// Same tradeoff as `stamp_credential` above: this runs once per
+// This runs once per
 // auth-required request, and `TokenRefusal`'s `Response` is already ~128
 // bytes on the happy path's stack regardless -- boxing it would move that
 // cost to the heap for every call, not just the already-rare refusal path.
@@ -655,28 +656,6 @@ pub(crate) fn verify_capability_token(
             reason,
         }
     })
-}
-
-/// Stamps `entry`'s credential onto `body`/`out_headers` per `entry.position` (spec section 5); the client-facing
-/// `Response` on failure. A wrapper over `decision::stamp::stamp_with`, kept for `websocket::handle` until that
-/// handler migrates to `decide`.
-///
-/// `pub(crate)`: `websocket::handle` reuses this for its own (always-empty-body) credential stamping; a websocket
-/// entry is limited at catalog load to header, named header and query, so the body positions never run there.
-/// `query` is the caller's raw query on entry and the query to send upstream on exit.
-// `Response` is ~128 bytes; this runs once per credentialled request and returns `Err` only on a rare failure path.
-#[allow(clippy::result_large_err)]
-pub(crate) async fn stamp_credential(
-    entry: &CatalogEntry,
-    secret_ref: &SecretRef,
-    secrets: &dyn SecretStore,
-    query: &mut Option<String>,
-    body: &mut Bytes,
-    out_headers: &mut HeaderMap,
-) -> Result<(), Response> {
-    crate::decision::stamp::stamp_with(secrets, entry, secret_ref, query, body, out_headers)
-        .await
-        .map_err(Deny::into_response)
 }
 
 /// RFC 9110 §7.6.1's hop-by-hop request headers, plus every
@@ -728,20 +707,8 @@ pub(crate) fn strip_hop_by_hop_and_ws_header_names(
     names
 }
 
-/// The request-leg header prep shared, byte-for-byte, by `proxy_handler`
-/// (this file) and `websocket::handle` (websocket.rs): a clone of the
-/// inbound headers with `Host`, `TOKEN_HEADER` (never meant for an
-/// upstream wire), and any client-supplied `Authorization` removed
-/// unconditionally -- see this module's doc comment for why the workload's
-/// own `Authorization` must never reach the upstream, let alone coexist
-/// with the broker's stamped one.
-///
-/// Each caller applies its own further changes afterward. `proxy_handler`
-/// additionally strips the hop-by-hop/`Sec-WebSocket-*` set via
-/// `strip_hop_by_hop_and_ws_header_names` (W15); `websocket::handle` does
-/// not call that at this point -- it is building a fresh handshake to the
-/// upstream rather than relaying one transparently, so `Connection`/
-/// `Upgrade`/`Sec-WebSocket-*` need to survive here.
+/// Test helper: a clone of `headers` without `Host`, the token header and `Authorization`.
+#[cfg(test)]
 pub(crate) fn strip_inbound_auth_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out_headers = headers.clone();
     out_headers.remove(header::HOST);
