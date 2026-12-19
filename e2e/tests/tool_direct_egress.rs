@@ -157,7 +157,8 @@ fn ensure_blocked_at_connect(label: &str, text: &str, by_name: bool) -> Result<(
     let connect_timer = text.contains("client error (Connect): operation timed out");
     ensure!(
         text.contains("client error (Connect)")
-            && (text.contains("tcp connect error") || (by_name && label.starts_with("http://") && connect_timer)),
+            && (text.contains("tcp connect error")
+                || (by_name && label.starts_with("http://") && connect_timer)),
         "{label}: expected a failure in the TCP connect phase, got: {text}"
     );
     let lower = text.to_lowercase();

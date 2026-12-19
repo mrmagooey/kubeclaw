@@ -108,7 +108,9 @@ fn layer_with_component(overlay: &str) -> Result<String> {
 
 /// The layer's kustomization (it lives in `e2e/target/<id>/`): `overlay` (repo-relative, `e2e/...`) as its one resource.
 fn layer_kustomization(overlay: &str) -> String {
-    let rel = overlay.strip_prefix("e2e/").expect("the profile overlay lives under e2e/");
+    let rel = overlay
+        .strip_prefix("e2e/")
+        .expect("the profile overlay lives under e2e/");
     format!(
         "resources:\n  - ../../{rel}\ncomponents:\n  - ../../../deploy/components/hubble-egress\nimages:\n  - name: REGISTRY/kubeclaw-flow-reader\n    newName: kubeclaw-flow-reader\n    newTag: e2e\n"
     )
