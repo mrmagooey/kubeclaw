@@ -841,6 +841,22 @@ pub fn deployment_logs(name: &str) -> Result<String> {
     kubectl(&["-n", NAMESPACE, "logs", &format!("deployment/{name}")])
 }
 
+/// The current logs of EVERY coordinator pod, concatenated (`kubectl logs -l app=coordinator`, all lines). On the HA profile a turn
+/// runs on whichever of the three replicas admitted it, so `deployment_logs("coordinator")` (one pod) can miss its lines.
+pub fn coordinator_logs_all() -> Result<String> {
+    kubectl(&[
+        "-n",
+        NAMESPACE,
+        "logs",
+        "-l",
+        "app=coordinator",
+        "-c",
+        "coordinator",
+        "--tail=-1",
+        "--max-log-requests=10",
+    ])
+}
+
 /// Counts `deployment_logs(deployment)`'s lines matching `matches` right
 /// now. Paired with `wait_for_a_new_matching_log_line` below for the
 /// standard "assert a log line appeared as a result of THIS test's own

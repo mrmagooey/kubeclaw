@@ -533,8 +533,8 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     );
 
     // Issue #71: the coordinator's default-level log shows the accepted turn's lifecycle (ids only) and never the ID token.
-    let coordinator_log = kubectl(&["-n", NAMESPACE, "logs", "deployment/coordinator"])
-        .context("reading the coordinator log")?;
+    // Every coordinator pod: on the HA profile the turn ran on whichever replica admitted it.
+    let coordinator_log = coordinator_logs_all().context("reading the coordinator logs")?;
     assert!(
         coordinator_log.lines().any(|l| l.contains("turn finished")
             && l.contains("outcome=\"completed\"")
