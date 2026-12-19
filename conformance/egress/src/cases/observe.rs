@@ -49,7 +49,7 @@ const TOKEN: &str = "x-kubeclaw-token";
 const PUB_HOST: &str = "api.pub.test";
 
 /// The closed set of `reason=` words an audit line may carry.
-const REASONS: [&str; 10] = [
+const REASONS: [&str; 11] = [
     "not_admitted",
     "invalid_token",
     "no_credential",
@@ -60,6 +60,7 @@ const REASONS: [&str; 10] = [
     "upstream_error",
     "tls_failed",
     "not_ipv4",
+    "unsupported_position",
 ];
 
 /// The value of the sample whose line is `series` followed by a space and a number; 0.0 when absent. The families are

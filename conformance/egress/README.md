@@ -38,8 +38,11 @@ place where today's behaviour differs from the spec; each sits in a `_today_` ca
 
 ## CI
 
-The Rust-plane suite runs inside `scripts/ci.sh test-core` (it is a workspace member). N3 adds a `conformance-envoy` job
-to `scripts/ci.sh` that runs the same cases against the Envoy plane; N1 adds no job.
+The Rust-plane suite runs inside `scripts/ci.sh test-core` (it is a workspace member). The `conformance-envoy` job
+(`scripts/ci.sh conformance-envoy`, needs docker and the pre-pulled `envoyproxy/envoy:distroless-v1.40.2`) runs the same
+cases against the Envoy plane (`planes/envoy.rs`, tests `tests/envoy_plane.rs`, all `#[ignore]`): the decision service
+runs in the test process, Envoy in a `kc-n3-*` container on free loopback ports, and the plane is ready only when Envoy
+`/ready` is 200 and the gRPC port accepts. A missing docker fails the job, it never skips.
 
 ## Add a case
 
