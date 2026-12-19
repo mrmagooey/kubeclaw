@@ -284,6 +284,29 @@ fn response_side_follows_task_10() {
         mappers[1..].iter().all(|m| m.get("body").is_some()),
         "a mapper after the pass-through has no body"
     );
+    // The overload answer is the last mapper and matches by status (the HCM's shed reply carries no OM flag), so
+    // the upstream-failure flags must be answered 502 before it.
+    let pos = |needle: &str| {
+        mappers
+            .iter()
+            .position(|m| format!("{m:?}").contains(needle))
+            .unwrap_or_else(|| panic!("no mapper with {needle}"))
+    };
+    let (reset, overload) = (pos("\"URX\""), pos("overloaded"));
+    assert!(
+        reset < overload,
+        "the upstream-reset mapper must precede the overload one"
+    );
+    assert_eq!(
+        overload,
+        mappers.len() - 1,
+        "the overload mapper is the last"
+    );
+    assert_eq!(
+        path(&mappers[reset], "status_code").as_u64(),
+        Some(502),
+        "upstream reset answers 502"
+    );
     let log = &seq(at(h, "access_log"))[0];
     assert_eq!(
         path(log, "typed_config.common_config.buffer_size_bytes").as_u64(),

@@ -27,6 +27,8 @@ pub enum Reply {
     Ok,
     Status(u16, &'static str),
     Redirect(&'static str),
+    /// Reads the request, then closes the connection without answering.
+    Close,
     Custom {
         status: u16,
         headers: Vec<(String, String)>,
@@ -131,6 +133,7 @@ fn render(reply: &Reply) -> Vec<u8> {
     let (status, mut headers, body) = match reply {
         Reply::Ok => (200, vec![], b"up-ok".to_vec()),
         Reply::Status(s, b) => (*s, vec![], b.as_bytes().to_vec()),
+        Reply::Close => unreachable!("Close is handled before render"),
         Reply::Redirect(l) => (
             302,
             vec![("Location".to_string(), (*l).to_string())],
@@ -162,6 +165,10 @@ async fn serve_conn<S: AsyncRead + AsyncWrite + Unpin>(
     if let Some(req) = read_request(&mut s).await {
         seen.lock().unwrap().push(req);
         hits.fetch_add(1, Ordering::SeqCst);
+        if matches!(reply, Reply::Close) {
+            let _ = s.shutdown().await;
+            return;
+        }
         let _ = s.write_all(&render(reply)).await;
         let _ = s.shutdown().await;
     }

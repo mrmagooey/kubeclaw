@@ -43,6 +43,10 @@ pub trait Observe: Send + Sync {
     fn open_permits(&self) -> Option<usize> {
         None
     }
+    /// The data plane's own statistics as `name: value` lines (the Envoy plane's admin `/stats`; `None` elsewhere).
+    fn data_plane_stats(&self) -> Option<String> {
+        None
+    }
     /// Acts on the running data plane's process (the Envoy plane); false when the plane cannot.
     fn signal_data_plane(&self, _signal: DataPlaneSignal) -> bool {
         false
@@ -92,6 +96,10 @@ pub trait DataPlane: Send + Sync {
     /// Restarts the decision service of the running start on the same ports and state (the Envoy plane).
     async fn restart_decision(&self) -> anyhow::Result<()> {
         anyhow::bail!("{}: the decision service cannot be restarted", self.name())
+    }
+    /// Stops the decision service of the running start and leaves it stopped (the Envoy plane).
+    async fn stop_decision(&self) -> anyhow::Result<()> {
+        anyhow::bail!("{}: the decision service cannot be stopped", self.name())
     }
 }
 

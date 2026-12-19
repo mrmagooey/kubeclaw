@@ -130,6 +130,9 @@ impl Observe for EnvoyObs {
     fn open_permits(&self) -> Option<usize> {
         Some(kubeclaw_broker::envoy::testkit::held_permits(&self.state))
     }
+    fn data_plane_stats(&self) -> Option<String> {
+        Some(self.container.exec_stats())
+    }
     fn signal_data_plane(&self, signal: DataPlaneSignal) -> bool {
         match signal {
             DataPlaneSignal::Kill => self.container.kill(),
@@ -174,7 +177,21 @@ impl EnvoyPlane {
 
     /// Stops the decision service of the most recent live start and starts it again on the same ports with the same
     /// state.
+    ///
+    /// The old service is ended as a process exit would end it (abort and runtime shutdown); the shutdown trigger's
+    /// graceful path is deliberately not exercised here.
     pub async fn restart_decision(&self) -> anyhow::Result<()> {
+        let (shared, state, binds) = self.stop_latest().await?;
+        *shared.lock().unwrap() = Some(Services::spawn(state, binds));
+        wait_port(binds.authz, READY_WAIT).await
+    }
+
+    /// Stops the decision service of the most recent live start and leaves it stopped.
+    pub async fn stop_decision(&self) -> anyhow::Result<()> {
+        self.stop_latest().await.map(|_| ())
+    }
+
+    async fn stop_latest(&self) -> anyhow::Result<(Shared, Arc<AppState>, EnvoyBinds)> {
         let shared = {
             let mut starts = self.starts.lock().unwrap();
             starts.retain(|w| w.strong_count() > 0);
@@ -187,8 +204,7 @@ impl EnvoyPlane {
             .take()
             .ok_or_else(|| anyhow::anyhow!("the Envoy plane's decision service is stopped"))?;
         let (state, binds) = old.stop().await;
-        *shared.lock().unwrap() = Some(Services::spawn(state, binds));
-        wait_port(binds.authz, READY_WAIT).await
+        Ok((shared, state, binds))
     }
 }
 
@@ -319,6 +335,10 @@ impl DataPlane for EnvoyPlane {
 
     async fn restart_decision(&self) -> anyhow::Result<()> {
         EnvoyPlane::restart_decision(self).await
+    }
+
+    async fn stop_decision(&self) -> anyhow::Result<()> {
+        EnvoyPlane::stop_decision(self).await
     }
 }
 

@@ -11,10 +11,10 @@ use super::connect::{assert_empty_body, open_n as open_tunnels, tunnel_fixtures}
 use super::websocket::{open_n as open_pipes, refused, ws_fixtures};
 use crate::client::{connect_via, send, RawReq};
 use crate::contract::{PUBLIC_CONNECT_CAP, TUNNEL_CAP, WS_CAP};
-use crate::fixtures::{local_ip, slug, tcp_entry, Fixtures};
+use crate::fixtures::{host_entry, local_ip, slug, tcp_entry, Fixtures};
 use crate::plane::{DataPlane, DataPlaneSignal, Observe, WAIT};
 use crate::runner::{Area, Case, Scope};
-use crate::upstream::{spawn_tcp_echo, spawn_ws_echo};
+use crate::upstream::{spawn_http, spawn_tcp_echo, spawn_ws_echo, Reply};
 
 macro_rules! case {
     ($name:ident) => {
@@ -33,6 +33,7 @@ pub fn cases() -> Vec<Case> {
         case!(caps_release_on_close_and_on_envoy_death),
         case!(overload_sheds_with_503_overloaded),
         case!(public_connect_cap_32_per_principal),
+        case!(decision_down_is_an_empty_503),
     ];
     if kubeclaw_broker::envoy::testkit::WS_REFRESH {
         v.push(case!(ws_cap_refresh_and_expiry));
@@ -207,6 +208,23 @@ fn overload_sheds_with_503_overloaded(plane: &dyn DataPlane) -> BoxFuture<'_, ()
         }
         assert_eq!(r.status, 503, "{}", r.text());
         assert_eq!(r.text(), "overloaded");
+        // Proof that the overload manager shed it, not some other 503 (the stats port is shed too, so read the admin).
+        let stats = handle
+            .obs
+            .data_plane_stats()
+            .expect("the data plane's stats");
+        assert_eq!(
+            stat(
+                &stats,
+                "overload.envoy.overload_actions.stop_accepting_requests.active"
+            ),
+            1,
+            "the stop_accepting_requests action is not active"
+        );
+        assert!(
+            stat(&stats, "http.http.downstream_rq_overload_close") >= 1,
+            "no request was counted as shed by the overload manager"
+        );
         for _ in 0..3 {
             let again = send(handle.workload, RawReq::get(&target))
                 .await
@@ -255,4 +273,51 @@ fn public_connect_cap_32_per_principal(plane: &dyn DataPlane) -> BoxFuture<'_, (
         drop((mine, other, again));
     }
     .boxed()
+}
+
+/// With the decision service down ext_authz fails (`status_on_error` 503) and the answer is an empty 503: not the
+/// overload answer, and the upstream sees nothing.
+fn decision_down_is_an_empty_503(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let up = spawn_http(Reply::Ok).await;
+        let mut fx = Fixtures::new();
+        let id = format!("up-{}", slug("decision_down_is_an_empty_503"));
+        fx.secrets.put_file("up-secret", "token", "s3cret-down");
+        fx.entries.push(host_entry(
+            &id,
+            &up,
+            Some("up-secret"),
+            kubeclaw_broker::CredentialPosition::Header,
+        ));
+        let token = fx.token("job-1", "user:alice", &[&id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        let target = format!("/{id}/x");
+        let r = send(handle.workload, RawReq::get(&target).token(&token))
+            .await
+            .expect("response");
+        assert_eq!(r.status, 200, "positive control: {}", r.text());
+        plane
+            .stop_decision()
+            .await
+            .expect("stop the decision service");
+        let r = send(handle.workload, RawReq::get(&target).token(&token))
+            .await
+            .expect("response");
+        assert_eq!(r.status, 503, "{}", r.text());
+        assert_eq!(r.text(), "", "the decision-down answer has no body");
+        assert_eq!(
+            up.hits(),
+            1,
+            "a request reached the upstream without a decision"
+        );
+    }
+    .boxed()
+}
+
+/// One `name: value` stat of Envoy's admin text (0 when absent).
+fn stat(text: &str, name: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
 }

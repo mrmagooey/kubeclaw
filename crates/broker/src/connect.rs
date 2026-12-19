@@ -158,6 +158,7 @@ impl TunnelConcurrency {
     }
 
     /// Every permit held across all keys.
+    #[cfg(feature = "test-support")]
     pub(crate) fn total_held(&self) -> usize {
         self.counts.lock().unwrap().values().sum()
     }

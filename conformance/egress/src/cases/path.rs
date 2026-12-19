@@ -37,6 +37,7 @@ pub fn cases() -> Vec<Case> {
         case!(path_status_and_redirect_relayed_verbatim),
         case!(path_response_headers_stripped),
         case!(path_upstream_101_becomes_502),
+        case!(path_upstream_closing_before_headers_becomes_502),
         case!(path_upstream_101_with_upgrade_headers_becomes_502),
         case!(path_upstream_101_with_bare_websocket_upgrade_becomes_502),
         case!(path_upstream_unreachable_502),
@@ -509,6 +510,27 @@ fn path_response_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             resp.headers
         );
         assert_eq!(resp.text(), "abcd");
+    }
+    .boxed()
+}
+
+/// An upstream that reads the request and closes without answering is a 502 `upstream request failed` (never the
+/// overload answer).
+fn path_upstream_closing_before_headers_becomes_502(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let s = setup(
+            "path_upstream_closing_before_headers_becomes_502",
+            Reply::Close,
+            CredentialPosition::Header,
+            "s3cret-close",
+        )
+        .await;
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/{}/x", s.id)).token(&s.token);
+        let resp = send(handle.workload, req).await.expect("response");
+        assert_eq!(resp.status, 502, "{}", resp.text());
+        assert_eq!(resp.text(), "upstream request failed");
+        assert_eq!(s.up.hits(), 1, "the request reached the upstream");
     }
     .boxed()
 }
