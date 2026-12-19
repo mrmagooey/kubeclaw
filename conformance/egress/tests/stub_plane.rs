@@ -1,0 +1,9 @@
+use conformance_egress::{run_area, serial, AcceptAllPlane, Area};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stub_fails_every_path_case() {
+    let _serial = serial().await;
+    let r = run_area(&AcceptAllPlane, Area::Path).await;
+    assert!(r.passed.is_empty(), "{:?}", r.passed);
+    assert!(!r.failed.is_empty());
+}

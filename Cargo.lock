@@ -2155,6 +2155,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-conformance-egress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "ipnet",
+ "kubeclaw-broker",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tower 0.4.13",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "kubeclaw-conformance-tool"
 version = "0.1.0"
 dependencies = [

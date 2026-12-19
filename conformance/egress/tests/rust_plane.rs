@@ -1,0 +1,9 @@
+use conformance_egress::{run_area, serial, Area, RustPlane};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_path() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::Path).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}
