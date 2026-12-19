@@ -195,9 +195,15 @@ fn header_option(name: &str, value: &HeaderValue, action: HeaderAppendAction) ->
     }
 }
 
-fn overwrite(name: &str, value: &str) -> HeaderValueOption {
-    let value = HeaderValue::from_str(value).unwrap_or_else(|_| HeaderValue::from_static(""));
-    header_option(name, &value, HeaderAppendAction::OverwriteIfExistsOrAdd)
+/// A header that overwrites; `None` when the value cannot be a header value (the response must then fail closed,
+/// never carry an empty or altered routing header).
+fn overwrite(name: &str, value: &str) -> Option<HeaderValueOption> {
+    let value = HeaderValue::from_str(value).ok()?;
+    Some(header_option(
+        name,
+        &value,
+        HeaderAppendAction::OverwriteIfExistsOrAdd,
+    ))
 }
 
 fn rpc_status(code: i32, message: &str) -> Option<RpcStatus> {
@@ -241,18 +247,21 @@ fn slot_metadata(encoded: &str) -> prost_types::Struct {
 
 /// The headers an Allow sets, in order: routing first, then the decision's own. The first value of a name overwrites
 /// whatever the client sent; further values of the same name append.
-fn allow_headers(allow: &Allow) -> Vec<HeaderValueOption> {
+fn allow_headers(allow: &Allow) -> Option<Vec<HeaderValueOption>> {
     let mut out = Vec::new();
     if allow.scheme != Scheme::Tcp {
-        out.push(overwrite(":path", &allow.path_and_query));
-        out.push(overwrite(":authority", &allow.host_header()));
+        out.push(overwrite(":path", &allow.path_and_query)?);
+        out.push(overwrite(":authority", &allow.host_header())?);
     }
     let dial = allow.dial.first().map(ToString::to_string);
     out.push(overwrite(
         "x-envoy-original-dst-host",
         dial.as_deref().unwrap_or(""),
-    ));
-    out.push(overwrite("x-kubeclaw-cluster", Cluster::of(allow).as_str()));
+    )?);
+    out.push(overwrite(
+        "x-kubeclaw-cluster",
+        Cluster::of(allow).as_str(),
+    )?);
     let mut seen: HashSet<&HeaderName> = HashSet::new();
     for (name, value) in &allow.set_headers {
         let action = if seen.insert(name) {
@@ -262,7 +271,7 @@ fn allow_headers(allow: &Allow) -> Vec<HeaderValueOption> {
         };
         out.push(header_option(name.as_str(), value, action));
     }
-    out
+    Some(out)
 }
 
 /// `remove_headers` minus every name this response sets. `host` is the same header as `:authority` in Envoy, so it
@@ -281,20 +290,32 @@ fn removals(allow: &Allow) -> Vec<String> {
 
 /// An Allow becomes the routing and stamping headers, plus the slot in dynamic metadata. A concurrency permit moves
 /// into the book here, so it lives until the access log reports the stream closed (or the slot expires).
-fn allow_response(mut allow: Box<Allow>, book: &SlotBook) -> CheckResponse {
+fn allow_response(mut allow: Box<Allow>, book: &SlotBook) -> Result<CheckResponse, Deny> {
+    let Some(headers) = allow_headers(&allow) else {
+        // A routing value that cannot be a header value: refuse, never send an empty or altered header.
+        return Err(Deny::opaque(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "entry '{}': a routing value is not a valid header value",
+                allow.entry_id
+            ),
+            UPSTREAM_FAILED_BODY,
+            Reason::UpstreamError,
+        ));
+    };
     let info = slot_of(&allow);
     let encoded = info.encode();
     let response = CheckResponse {
         status: rpc_status(0, ""),
         dynamic_metadata: Some(slot_metadata(&encoded)),
         http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
-            headers: allow_headers(&allow),
+            headers,
             headers_to_remove: removals(&allow),
             ..Default::default()
         })),
     };
     book.take(&info, allow.cap.take());
-    response
+    Ok(response)
 }
 
 /// A Deny becomes the refusal the Rust plane sends: status, body and the headers its `into_response` sets.
@@ -433,7 +454,13 @@ fn respond(verdict: Verdict, book: &SlotBook) -> (CheckResponse, Option<StatusCo
                 let (r, status) = deny_response(deny);
                 (r, Some(status))
             }
-            None => (allow_response(allow, book), None),
+            None => match allow_response(allow, book) {
+                Ok(response) => (response, None),
+                Err(deny) => {
+                    let (r, status) = deny_response(deny);
+                    (r, Some(status))
+                }
+            },
         },
     }
 }

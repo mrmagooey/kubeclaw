@@ -1134,6 +1134,22 @@ fn deny_after_cap_drops_permit() {
 }
 
 #[test]
+fn a_routing_value_that_is_not_a_header_value_fails_closed() {
+    let conc = Arc::new(TunnelConcurrency::default());
+    let book = new_book();
+    let mut a = capped_allow(&conc, "e");
+    a.scheme = Scheme::Tls;
+    a.path_and_query = "/x\u{1}y".into();
+    let resp = to_check_response(Verdict::Allow(Box::new(a)), &book);
+    assert_eq!(
+        deny_status(&resp),
+        (500, "upstream request failed".to_string())
+    );
+    assert!(resp.dynamic_metadata.is_none());
+    assert_eq!((book.open_count(), conc.tracked_keys()), (0, 0));
+}
+
+#[test]
 fn empty_dial_without_needs_body_is_a_500_never_a_dial() {
     let mut a = base_allow();
     a.dial = vec![];
