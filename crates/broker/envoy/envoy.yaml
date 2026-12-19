@@ -77,6 +77,11 @@ static_resources:
           generate_request_id: false
           preserve_external_request_id: true
           max_request_headers_kb: 496
+          # HTTP/1.0 is served as on the Rust plane (errors_codec_refusals_match); the default host stands in for the
+          # `Host` an HTTP/1.0 request need not carry (the decision never reads the host of a path request).
+          http_protocol_options:
+            accept_http_10: true
+            default_host_for_http_10: broker
           access_log_options:
             access_log_flush_interval: 2s
             flush_log_on_tunnel_successfully_established: true
@@ -107,9 +112,18 @@ static_resources:
               body: {inline_string: ""}
               body_format_override:
                 text_format_source: {inline_string: ""}
+            # path_upstream_101_with_upgrade_headers_becomes_502 (I1): Envoy itself refuses (403) a request whose
+            # `Upgrade` it has no upgrade type for (`foo`) before ext_authz; the Rust plane dials, gets the upstream's
+            # 101 and answers 502. The nearest equal answer is that 502. The decision's own 403s are UAEX (above).
+            - filter:
+                status_code_filter: {comparison: {op: EQ, value: {default_value: 403, runtime_key: kc.local_reply_403}}}
+              status_code: 502
+              body: {inline_string: "upstream request failed"}
+              body_format_override:
+                text_format_source: {inline_string: "upstream request failed"}
+                content_type: text/plain
             # errors_codec_refusals_match (C5): a Transfer-Encoding Envoy does not implement (501) and an HTTP version
-            # it does not speak (426: HTTP/1.0 and unknown versions) are the 400 hyper answers on the Rust plane
-            # (except HTTP/1.0, which hyper serves: errors_codec_laxity_differences).
+            # it does not speak are the 400 hyper answers on the Rust plane.
             - filter:
                 or_filter:
                   filters:
@@ -175,7 +189,15 @@ static_resources:
                     end
                     -- remembered for the response flow
                     local meta = handle:streamInfo():dynamicMetadata()
-                    meta:set("kc", "upgrade", headers:get("upgrade") ~= nil)
+                    -- a legitimate upgrade is exactly the handshake shape the decision accepts (`is_websocket_handshake`)
+                    local up = headers:get("upgrade")
+                    local conn = headers:get("connection")
+                    local handshake = headers:get(":method") == "GET"
+                      and up ~= nil and string.lower(up) == "websocket"
+                      and headers:get("sec-websocket-version") == "13"
+                      and headers:get("sec-websocket-key") ~= nil
+                      and conn ~= nil and string.find(string.lower(conn), "upgrade", 1, true) ~= nil
+                    meta:set("kc", "upgrade", handshake)
                     meta:set("kc", "head", headers:get(":method") == "HEAD")
                   end
                   function envoy_on_response(handle)
@@ -289,6 +311,13 @@ static_resources:
                     string_match: {exact: websocket, ignore_case: true}
                   - name: x-kubeclaw-cluster
                     string_match: {safe_regex: {regex: "^(plain|tls)$"}}
+                  # The handshake shape the decision accepts (`is_websocket_handshake`): only that is an upgrade.
+                  - name: sec-websocket-version
+                    string_match: {exact: "13"}
+                  - name: sec-websocket-key
+                    present_match: true
+                  - name: connection
+                    string_match: {safe_regex: {regex: "(?i).*upgrade.*"}}
                 route:
                   cluster_header: x-kubeclaw-cluster
                   timeout: 0s
@@ -297,6 +326,23 @@ static_resources:
                   envoy.filters.http.buffer:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
                     disabled: true
+              # (3b) an upgrade-looking request before ext_authz has chosen a cluster (so (3) cannot match yet): the only
+              #      request Envoy lets upgrade. Every other route refuses an upgrade type of websocket, and Envoy
+              #      refuses any other `Upgrade` itself (`foo`) with a 403 that the local-reply mapper answers 502, as
+              #      the Rust plane answers an upstream 101 to a path request. A request here that is not handshake
+              #      shaped (error_post_with_upgrade_over_8_mib_is_413) is decided as a path request by ext_authz;
+              #      the Lua filter keeps its upstream 101 from being an upgrade (see the known limit in the README).
+              - match:
+                  prefix: /
+                  headers:
+                  - name: upgrade
+                    string_match: {exact: websocket, ignore_case: true}
+                  - name: connection
+                    string_match: {safe_regex: {regex: "(?i).*upgrade.*"}}
+                route:
+                  cluster_header: x-kubeclaw-cluster
+                  timeout: 0s
+                  idle_timeout: 0s
               # (4) public classes: idle 60 s.
               - match:
                   prefix: /
@@ -313,6 +359,9 @@ static_resources:
                   cluster_header: x-kubeclaw-cluster
                   timeout: 0s
                   idle_timeout: 0s
+                  upgrade_configs:
+                  - upgrade_type: websocket
+                    enabled: false
   # ---------------- 9006: stats ----------------
   - name: stats
     address:

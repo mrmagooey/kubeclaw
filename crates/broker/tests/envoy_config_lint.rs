@@ -364,6 +364,57 @@ fn route_timeouts_follow_decision_5() {
     assert_eq!(dur(path(last, "route.timeout")), 0);
 }
 
+/// Task 10 fix 1 and 2: only a handshake-shaped request (route 3b, before ext_authz) may upgrade; the last route refuses
+/// every other websocket upgrade; HTTP/1.0 is accepted with a default host.
+#[test]
+fn only_handshake_shaped_requests_may_upgrade_and_http_10_is_served() {
+    let d = doc();
+    let rs = routes(&d);
+    let last = rs.last().unwrap();
+    assert_eq!(
+        path(last, "route.upgrade_configs.0.upgrade_type"),
+        &Value::String("websocket".into())
+    );
+    assert_eq!(
+        path(last, "route.upgrade_configs.0.enabled"),
+        &Value::Bool(false)
+    );
+    let shaped = |r: &&Value| {
+        let names: Vec<&str> = seq(path(r, "match.headers"))
+            .iter()
+            .map(|h| s(at(h, "name")))
+            .collect();
+        [
+            "upgrade",
+            "sec-websocket-version",
+            "sec-websocket-key",
+            "connection",
+            ":method",
+        ]
+        .iter()
+        .all(|n| names.contains(n))
+    };
+    // Route 3 (static cluster) carries the whole handshake shape; route 3b (no cluster yet) is the only other route
+    // that matches an upgrade.
+    assert_eq!(rs.iter().filter(shaped).count(), 1);
+    assert_eq!(
+        rs.iter()
+            .filter(|r| seq(path(r, "match.headers"))
+                .iter()
+                .any(|h| s(at(h, "name")) == "upgrade"))
+            .count(),
+        2
+    );
+    let h = hcm(listener(&d, "http"));
+    assert_eq!(
+        path(h, "http_protocol_options.accept_http_10"),
+        &Value::Bool(true)
+    );
+    assert!(path(h, "http_protocol_options.default_host_for_http_10")
+        .as_str()
+        .is_some());
+}
+
 #[test]
 fn cluster_matrix() {
     let d = doc();

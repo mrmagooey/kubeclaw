@@ -125,8 +125,11 @@ needs review. The list for `envoy` as it stands:
 |---|---|
 | `path_body_form_stamped`, `path_basic_stamped`, `path_json_body_stamped`, `dynamic_positions_stamped` | body credential positions: ext_authz never sees the body, so the request is refused 403 `unsupported_position` (spec 6.3, D4; pre-approved) |
 | `error_request_header_limit_recorded` | `max_request_headers_kb: 496` measures 507 828 bytes on Envoy against hyper's 507 904 (pre-approved ruling: fail closed) |
-| `errors_codec_laxity_differences` | Envoy's codec reads missing/odd `Host`, `content-length` with `chunked`, HTTP/1.0, double spaces, broken chunks and asterisk-form differently from hyper; pinned by `envoy_codec_answers_are_pinned` (NEW-DIVERGENCE) |
+| `path_upstream_101_with_bare_websocket_upgrade_becomes_502` | a non-handshake `Upgrade: websocket` cannot be refused before ext_authz; its upstream 101 is answered 502 only when the upstream stream ends (NEW-DIVERGENCE) |
+| `errors_codec_laxity_differences` | Envoy's codec reads missing/odd `Host`, `content-length` with `chunked`, `HTTP/2.0` (served as 1.0), double spaces, broken chunks and asterisk-form differently from hyper; pinned by `envoy_codec_answers_are_pinned` (NEW-DIVERGENCE) |
 | `websocket_handshake_chunked_body_is_refused` | the codec hides `transfer-encoding: chunked` from ext_authz and ext_authz does not buffer an upgrade's body (NEW-DIVERGENCE) |
 | `envoy_query_stamped_value_absent_from_access_log_wire` | Envoy puts the request path as it ends (the query-stamped one) into the access-log entry it sends to the decision service on loopback; no setting omits it (NEW-DIVERGENCE) |
+
+Known limit: an upstream 101 to a request that is not a WebSocket handshake is answered 502 on both planes, but on Envoy the 502 arrives when the upstream stream ends (Lua cannot answer from the response flow), so an upstream that answers 101 and keeps the socket open delays it up to the 300 s HCM stream idle timeout (Rust: at once). A request with an `Upgrade` Envoy has no type for (`foo`) is refused 403 by Envoy itself (no dial) and mapped to the same 502 body. A bare `Upgrade: websocket` (no key or version) must be let through to ext_authz, so its upstream 101 is the delayed case above (allow-listed: `path_upstream_101_with_bare_websocket_upgrade_becomes_502`).
 
 The multi-address fallback, 503 `overloaded` and cap-restart cases of Task 11 are the other pre-approved lines.

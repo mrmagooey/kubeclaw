@@ -37,6 +37,8 @@ pub fn cases() -> Vec<Case> {
         case!(path_status_and_redirect_relayed_verbatim),
         case!(path_response_headers_stripped),
         case!(path_upstream_101_becomes_502),
+        case!(path_upstream_101_with_upgrade_headers_becomes_502),
+        case!(path_upstream_101_with_bare_websocket_upgrade_becomes_502),
         case!(path_upstream_unreachable_502),
     ]
 }
@@ -528,6 +530,65 @@ fn path_upstream_101_becomes_502(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         .await;
         let handle = plane.start(s.fx).await.expect("plane starts");
         let req = RawReq::get(&format!("/{}/x", s.id)).token(&s.token);
+        let resp = send(handle.workload, req).await.expect("response");
+        assert_eq!(resp.status, 502, "{}", resp.text());
+        assert_eq!(resp.text(), "upstream request failed");
+    }
+    .boxed()
+}
+
+/// An upstream 101 is not relayed on a path request even when the client sent upgrade headers: only the WebSocket route
+/// relays one. `foo` and `h2c` are no handshake.
+fn path_upstream_101_with_upgrade_headers_becomes_502(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let reply = Reply::Custom {
+            status: 101,
+            headers: vec![],
+            body: vec![],
+        };
+        let s = setup(
+            "path_upstream_101_with_upgrade_headers_becomes_502",
+            reply,
+            CredentialPosition::Header,
+            "s3cret-101u",
+        )
+        .await;
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        for upgrade in ["foo", "h2c"] {
+            let req = RawReq::get(&format!("/{}/x", s.id))
+                .token(&s.token)
+                .header("upgrade", upgrade)
+                .header("connection", "upgrade");
+            let resp = send(handle.workload, req).await.expect(upgrade);
+            assert_eq!(resp.status, 502, "upgrade: {upgrade}: {}", resp.text());
+            assert_eq!(resp.text(), "upstream request failed", "upgrade: {upgrade}");
+        }
+    }
+    .boxed()
+}
+
+/// A bare `Upgrade: websocket` (no version or key: not a handshake, so a path request) is not relayed either.
+fn path_upstream_101_with_bare_websocket_upgrade_becomes_502(
+    plane: &dyn DataPlane,
+) -> BoxFuture<'_, ()> {
+    async move {
+        let reply = Reply::Custom {
+            status: 101,
+            headers: vec![],
+            body: vec![],
+        };
+        let s = setup(
+            "path_upstream_101_with_bare_websocket_upgrade_becomes_502",
+            reply,
+            CredentialPosition::Header,
+            "s3cret-101w",
+        )
+        .await;
+        let handle = plane.start(s.fx).await.expect("plane starts");
+        let req = RawReq::get(&format!("/{}/x", s.id))
+            .token(&s.token)
+            .header("upgrade", "websocket")
+            .header("connection", "upgrade");
         let resp = send(handle.workload, req).await.expect("response");
         assert_eq!(resp.status, 502, "{}", resp.text());
         assert_eq!(resp.text(), "upstream request failed");

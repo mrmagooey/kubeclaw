@@ -292,6 +292,24 @@ pub fn leaks(obs: &dyn Observe, needles: &[&str]) -> Vec<String> {
     found
 }
 
+/// An `Observe` whose log text is fixed: the positive control of the log scan.
+struct Planted(String);
+
+impl Observe for Planted {
+    fn audit_lines(&self, _entry: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn events(&self, _entry: &str) -> Vec<crate::plane::EgressEvent> {
+        Vec::new()
+    }
+    fn metrics(&self) -> String {
+        String::new()
+    }
+    fn log_text(&self) -> String {
+        self.0.clone()
+    }
+}
+
 /// The header-stamped secret, the query-stamped value and the token are in no log text; and the header secret and the
 /// token are in no access-log entry that crossed to the decision service (the TLS failure included). The query value in
 /// the entries is `envoy_query_stamped_value_absent_from_access_log_wire`. Control: the scan sees the request path
@@ -313,6 +331,18 @@ fn envoy_no_stamped_credential_in_logs_or_access_log_wire(
             "positive control: the scan does not see the request path in the access-log entries"
         );
         let log = obs.log_text();
+        assert!(
+            !log.trim().is_empty(),
+            "the log text is empty: the scan would see nothing"
+        );
+        // Positive control of the log scan: a secret planted in a log text is found by `leaks`.
+        let planted = Planted(format!("{log}\nplanted {}", s.hdr_secret));
+        assert!(
+            leaks(&planted, &[s.hdr_secret])
+                .iter()
+                .any(|l| l.starts_with("log text")),
+            "positive control: the scan does not find a secret planted in the log text"
+        );
         for secret in [s.hdr_secret, s.query_secret, s.token.as_str()] {
             assert!(
                 !log.contains(secret),
@@ -458,10 +488,10 @@ fn envoy_codec_answers_are_pinned(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
                 body: "",
             },
             Probe {
-                what: "HTTP/1.0: 400",
-                bytes: b"GET /x HTTP/1.0\r\n\r\n",
-                status: 400,
-                body: "",
+                what: "an HTTP version that does not exist (2.0) is read as 1.0 and served",
+                bytes: b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n",
+                status: 404,
+                body: NOT_FOUND,
             },
             Probe {
                 what: "two spaces in the request line are normalised and served",

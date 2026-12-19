@@ -45,12 +45,17 @@ pub const DIVERGENCES: &[Divergence] = &[
     Divergence {
         plane: "envoy",
         case: "websocket_handshake_chunked_body_is_refused",
-        reason: "[NEW-DIVERGENCE] Envoy's HTTP/1 codec removes `transfer-encoding: chunked` from the headers ext_authz is shown, and ext_authz does not buffer the body of an upgrade request, so a handshake with a chunked body cannot be refused: it is upgraded (101) and the body bytes are tunnel data. A handshake with a content-length is refused as on the Rust plane (`ws_refusals`). No exposure: the upstream sees what the client sends on a tunnel it was entitled to open.",
+        reason: "[NEW-DIVERGENCE] Envoy's HTTP/1 codec removes `transfer-encoding: chunked` from the headers ext_authz is shown, and ext_authz does not buffer the body of an upgrade request, so a handshake with a chunked body cannot be refused: it is upgraded (101) and the body bytes are tunnel data. When the upstream answers anything but 101, Envoy closes the upstream connection after that answer (`c4b_non_101_answer_to_a_chunked_handshake_closes_the_upstream`), so the pipelined body bytes are never parsed there as a further request. A handshake with a content-length is refused as on the Rust plane (`ws_refusals`). No exposure: the upstream sees what the client sends on a tunnel it was entitled to open.",
+    },
+    Divergence {
+        plane: "envoy",
+        case: "path_upstream_101_with_bare_websocket_upgrade_becomes_502",
+        reason: "[NEW-DIVERGENCE] A request with `Upgrade: websocket` and `Connection: upgrade` that is not handshake shaped is a path request on the Rust plane (upstream 101: 502 at once). Envoy must let every such request upgrade before ext_authz can classify it (the 413 of `error_post_with_upgrade_over_8_mib_is_413` depends on it), and cannot answer from the response flow, so an upstream 101 to it holds the stream until the upstream ends or the 300 s stream idle timeout. Needs an operator-configured hostile upstream; the client harms only its own connection.",
     },
     Divergence {
         plane: "envoy",
         case: "errors_codec_laxity_differences",
-        reason: "[NEW-DIVERGENCE] Envoy's HTTP/1 codec reads these bytes differently from hyper, none of them reaching a handler: a missing or malformed `Host`, `content-length` with `chunked` and HTTP/1.0 are refused 400 (stricter than hyper, which serves them); a request line with two spaces is normalised and served (hyper refuses 400); a broken chunk header is an empty 400 (hyper: `bad request body`); an asterisk-form target is an empty 404/400 (hyper: the catalog's 404). The Envoy answers are pinned by `envoy_codec_answers_are_pinned`. No config option aligns them and every one fails closed or is harmless to the egress boundary.",
+        reason: "[NEW-DIVERGENCE] Envoy's HTTP/1 codec reads these bytes differently from hyper, none of them reaching a handler: a missing or malformed `Host`, and `content-length` with `chunked` are refused 400 (stricter than hyper, which serves them); an HTTP version that does not exist (`HTTP/2.0`) is read as HTTP/1.0 and served (hyper refuses 400; with `accept_http_10` on, as the controller ruled, Envoy has no way to refuse it; HTTP/1.0 itself, with or without `Host`, now matches); a request line with two spaces is normalised and served (hyper refuses 400); a broken chunk header is an empty 400 (hyper: `bad request body`); an asterisk-form target is an empty 404/400 (hyper: the catalog's 404). The Envoy answers are pinned by `envoy_codec_answers_are_pinned`. No config option aligns them and every one fails closed or is harmless to the egress boundary.",
     },
     Divergence {
         plane: "envoy",

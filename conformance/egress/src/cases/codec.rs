@@ -95,10 +95,10 @@ pub const MATCHING: &[Probe] = &[
         body: "",
     },
     Probe {
-        what: "an HTTP version that does not exist",
-        bytes: b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n",
-        status: 400,
-        body: "",
+        what: "HTTP/1.0 without a host header is served",
+        bytes: b"GET /x HTTP/1.0\r\n\r\n",
+        status: 404,
+        body: NOT_FOUND,
     },
     Probe {
         what: "non-ASCII header value is accepted",
@@ -141,10 +141,10 @@ pub const DIFFERENCES: &[Probe] = &[
         body: NOT_FOUND,
     },
     Probe {
-        what: "HTTP/1.0 is served",
-        bytes: b"GET /x HTTP/1.0\r\n\r\n",
-        status: 404,
-        body: NOT_FOUND,
+        what: "an HTTP version that does not exist",
+        bytes: b"GET /x HTTP/2.0\r\nhost: a\r\n\r\n",
+        status: 400,
+        body: "",
     },
     Probe {
         what: "two spaces in the request line are refused",

@@ -283,3 +283,75 @@ async fn c10_websocket_handshake_with_a_body_is_refused_whatever_its_size() {
     }
     assert_eq!(up.hits(), 0, "a refused handshake reached the upstream");
 }
+
+/// M2 of the Task 10 review: when the upstream answers a chunked-body handshake with anything but 101, Envoy closes the
+/// upstream connection after that answer, so the pipelined body bytes are never parsed there as a further request.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker and the pinned Envoy image"]
+async fn c4b_non_101_answer_to_a_chunked_handshake_closes_the_upstream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    docker_available().expect("docker and the pinned Envoy image");
+    let _serial = serial().await;
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(usize, bool)>();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut got = Vec::new();
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        // A keep-alive 200: a parser still reading would take the rest as the next request.
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .await;
+        let mut extra = 0usize;
+        let closed = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => break true,
+                Ok(Ok(n)) => extra += n,
+                Err(_) => break false,
+            }
+        };
+        let _ = tx.send((extra, closed));
+    });
+    let mut fx = Fixtures::new();
+    let id = "ws-c4b".to_string();
+    let mut e = host_entry(
+        &id,
+        &conformance_egress::upstream::spawn_http(Reply::Ok).await,
+        None,
+        CredentialPosition::Header,
+    );
+    e.websocket = true;
+    e.destination = Destination::Host {
+        host: local_ip().to_string(),
+        port,
+    };
+    fx.entries.push(e);
+    fx.resolver
+        .set(&local_ip().to_string(), &[IpAddr::V4(local_ip())]);
+    let token = fx.token("job-1", "user:alice", &[&id]);
+    let handle = EnvoyPlane::new().start(fx).await.expect("plane starts");
+    let raw = format!(
+        "GET /{id}/chat HTTP/1.1\r\nhost: broker\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nx-kubeclaw-token: {token}\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    );
+    let r = send_raw(handle.workload, raw.as_bytes())
+        .await
+        .expect("response");
+    eprintln!("c4b: client saw {}", r.status);
+    let (extra, closed) = tokio::time::timeout(std::time::Duration::from_secs(15), rx)
+        .await
+        .expect("the upstream was dialled")
+        .expect("the upstream task");
+    eprintln!("c4b: upstream read {extra} bytes after its answer; closed by Envoy: {closed}");
+    assert!(
+        closed,
+        "Envoy kept the upstream connection open after a non-101 answer"
+    );
+}
