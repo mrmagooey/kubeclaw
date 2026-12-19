@@ -259,7 +259,20 @@ pub async fn ws_handshake(
         ));
     }
     let mut body = Vec::new();
-    let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut body)).await;
+    let declared: Option<usize> = resp_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok());
+    match declared {
+        // The connection is kept alive after a refusal: read exactly the declared body, not to EOF.
+        Some(n) => {
+            body.resize(n, 0);
+            let _ = tokio::time::timeout(WAIT, stream.read_exact(&mut body)).await;
+        }
+        None => {
+            let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut body)).await;
+        }
+    }
     let mut resp = RawResp {
         status,
         headers: resp_headers,

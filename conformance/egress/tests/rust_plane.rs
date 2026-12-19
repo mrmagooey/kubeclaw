@@ -31,3 +31,11 @@ async fn rust_plane_connect() {
     assert!(r.failed.is_empty(), "{:#?}", r.failed);
     assert!(!r.passed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_websocket() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::WebSocket).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}

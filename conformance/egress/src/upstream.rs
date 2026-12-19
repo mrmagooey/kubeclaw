@@ -255,36 +255,55 @@ pub async fn spawn_ws_echo(extra_101_header: Option<(&'static str, &'static str)
     let (listener, addr) = bind().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits2 = hits.clone();
-    let app = axum::Router::new().fallback(move |ws: WebSocketUpgrade| {
-        let hits = hits2.clone();
-        async move {
-            hits.fetch_add(1, Ordering::SeqCst);
-            let mut resp = ws
-                .on_upgrade(|mut socket: WebSocket| async move {
-                    while let Some(Ok(msg)) = socket.recv().await {
-                        if let Message::Text(t) = msg {
-                            if socket.send(Message::Text(t)).await.is_err() {
-                                return;
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let seen2 = seen.clone();
+    let app = axum::Router::new().fallback(
+        move |ws: WebSocketUpgrade, req: axum::http::request::Parts| {
+            let (hits, seen) = (hits2.clone(), seen2.clone());
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().push(Seen {
+                    method: req.method.to_string(),
+                    target: req.uri.to_string(),
+                    headers: req
+                        .headers
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.as_str().to_ascii_lowercase(),
+                                String::from_utf8_lossy(v.as_bytes()).to_string(),
+                            )
+                        })
+                        .collect(),
+                    body: Vec::new(),
+                });
+                let mut resp = ws
+                    .on_upgrade(|mut socket: WebSocket| async move {
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if let Message::Text(t) = msg {
+                                if socket.send(Message::Text(t)).await.is_err() {
+                                    return;
+                                }
                             }
                         }
-                    }
-                })
-                .into_response();
-            if let Some((k, v)) = extra_101_header {
-                resp.headers_mut().insert(
-                    axum::http::HeaderName::from_static(k),
-                    axum::http::HeaderValue::from_static(v),
-                );
+                    })
+                    .into_response();
+                if let Some((k, v)) = extra_101_header {
+                    resp.headers_mut().insert(
+                        axum::http::HeaderName::from_static(k),
+                        axum::http::HeaderValue::from_static(v),
+                    );
+                }
+                resp
             }
-            resp
-        }
-    });
+        },
+    );
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     Upstream {
         addr,
-        seen: Arc::default(),
+        seen,
         hits,
         task,
     }
