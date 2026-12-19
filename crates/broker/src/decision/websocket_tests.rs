@@ -517,3 +517,15 @@ async fn ws_metrics_entry_matches_the_handlers_label() {
         assert_eq!(super::super::metrics_entry(&ctx, &m, &v), want, "{target}");
     }
 }
+
+#[tokio::test]
+async fn ws_non_ascii_path_stays_as_received() {
+    let r = rig(
+        vec![ws_entry("w-raw", "ws.t.test", "header".into(), true)],
+        good(),
+        false,
+    );
+    let t = token_for(&r, &["w-raw"]);
+    let a = allow(run(&r, meta("/w-raw/caf\u{e9}/%c3%a9?q=\u{e9}", Some(&t))).await);
+    assert_eq!(a.path_and_query, "/caf\u{e9}/%c3%a9?q=\u{e9}");
+}

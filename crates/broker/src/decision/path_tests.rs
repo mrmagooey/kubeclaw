@@ -870,3 +870,61 @@ async fn metrics_entry_matches_the_handlers_label() {
     let v = super::super::decide(&ctx, m.clone()).await;
     assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "dynamic");
 }
+
+#[tokio::test]
+async fn static_and_range_path_equals_what_the_url_parser_sends() {
+    let r = rig(
+        vec![
+            host_entry("s-ser", "api.test", 443, "header".into(), false),
+            range_entry("s-rser"),
+        ],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let token = token_for(&r, &["s-rser"]);
+    let rests = [
+        "/a/é/b",
+        "/a/%c3%a9",
+        "/a//b",
+        "/a%2Fb",
+        "/a%2fb",
+        "/a%252Fb",
+        "/a/b/",
+        "/a/./b",
+        "/a/%2e/b",
+        "/a/b/.",
+        "/a b/\"<>",
+        "/q?x=a+b&y=%2F&z=é",
+        "/q?k=./",
+    ];
+    for rest in rests {
+        let a = allow(run(&r, meta(&format!("/s-ser{rest}"), None, None)).await);
+        let url = reqwest::Url::parse(&format!("https://api.test:443{rest}")).unwrap();
+        let mut sent = url.path().to_string();
+        if let Some(q) = url.query() {
+            sent.push('?');
+            sent.push_str(q);
+        }
+        assert_eq!(a.path_and_query, sent, "{rest}");
+        let a = allow(
+            run(
+                &r,
+                meta(
+                    &format!("/s-rser/203.0.113.5:8080{rest}"),
+                    Some(&token),
+                    Some(b""),
+                ),
+            )
+            .await,
+        );
+        let url = reqwest::Url::parse(&format!("https://203.0.113.5:8080{rest}")).unwrap();
+        let mut sent = url.path().to_string();
+        if let Some(q) = url.query() {
+            sent.push('?');
+            sent.push_str(q);
+        }
+        assert_eq!(a.path_and_query, sent, "range {rest}");
+    }
+    let a = allow(run(&r, meta("/s-ser/a/é/b", None, None)).await);
+    assert_eq!(a.path_and_query, "/a/%C3%A9/b");
+}

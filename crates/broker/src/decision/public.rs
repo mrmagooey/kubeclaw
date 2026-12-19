@@ -226,12 +226,7 @@ fn checked_url(
             "destination not allowed",
         ));
     }
-    let mut normalised = parsed.path().to_string();
-    if let Some(q) = parsed.query() {
-        normalised.push('?');
-        normalised.push_str(q);
-    }
-    Ok(normalised)
+    Ok(super::path::path_and_query_of(&parsed))
 }
 
 /// The step that replaces the old dial: resolve through the egress's lookup and filter with THIS entry's

@@ -48,7 +48,6 @@ async fn run(
     }
     let actor = authenticate(ctx, meta, entry, &upstream_path)?;
     let (dial_host, dial_port, rest) = destination(entry, upstream_path, &actor)?;
-    let rest = remove_dot_segments(&rest);
     refuse_literal(ctx, entry, &actor, &dial_host, dial_port)?;
     let stamped = stamp(ctx, meta, entry, &actor, &dial_host, dial_port).await?;
     let dest = format!("{dial_host}:{dial_port}");
@@ -62,6 +61,11 @@ async fn run(
         path_and_query.push('?');
         path_and_query.push_str(query);
     }
+    let url_scheme = match entry.scheme {
+        UpstreamScheme::Http => "http",
+        UpstreamScheme::Https => "https",
+    };
+    let path_and_query = url_serialised(url_scheme, &dest, &path_and_query);
     Ok(Allow {
         route: Route::Static,
         entry_id: entry.id.clone(),
@@ -87,6 +91,26 @@ async fn run(
         cap: None,
         timeout: TimeoutClass::None,
     })
+}
+
+/// The path and query of a parsed URL exactly as the `url` crate serialises them: what reqwest puts on the wire (dot and
+/// `%2e` segments removed, non-ASCII and other unsafe bytes percent-encoded, existing escapes kept).
+pub(super) fn path_and_query_of(url: &reqwest::Url) -> String {
+    let mut out = url.path().to_string();
+    if let Some(q) = url.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+/// `path_and_query` as the Rust handler's reqwest sends it for `<scheme>://<authority><path_and_query>`. A string the
+/// URL parser refuses is returned as it came (the handler's send then fails exactly as it always did).
+pub(super) fn url_serialised(scheme: &str, authority: &str, path_and_query: &str) -> String {
+    match reqwest::Url::parse(&format!("{scheme}://{authority}{path_and_query}")) {
+        Ok(url) => path_and_query_of(&url),
+        Err(_) => path_and_query.to_string(),
+    }
 }
 
 /// RFC 3986 `remove_dot_segments` limited to `.`: drops every `.` segment (also `%2e` and `%2E`, decoded once), so the
