@@ -155,7 +155,7 @@ fn ws_upgrade_echo_and_stamping(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     .boxed()
 }
 
-/// R10: the upstream handshake carries none of the client's `x-kubeclaw-*` / `x-envoy-*` headers nor a header its
+/// R10: the upstream handshake carries none of the client's `x-envoy-*`, `x-kubeclaw-cluster` or `x-kubeclaw-slot` headers nor a header its
 /// `Connection` value names; the upgrade still works and a control header passes.
 fn websocket_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
@@ -169,6 +169,7 @@ fn websocket_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()
             &[
                 (TOKEN, &token),
                 ("x-kubeclaw-cluster", "other"),
+                ("x-kubeclaw-slot", "x"),
                 ("x-envoy-original-dst-host", "127.0.0.1:1"),
                 ("x-kubeclaw-anything", "1"),
                 ("x-envoy-foo", "1"),
@@ -187,13 +188,19 @@ fn websocket_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()
         let s = &seen[0];
         for name in [
             "x-kubeclaw-cluster",
+            "x-kubeclaw-slot",
             "x-envoy-original-dst-host",
-            "x-kubeclaw-anything",
             "x-envoy-foo",
             "x-nominated",
         ] {
             assert!(header_of(s, name).is_empty(), "{name}: {:?}", s.headers);
         }
+        assert_eq!(
+            header_of(s, "x-kubeclaw-anything"),
+            vec!["1"],
+            "{:?}",
+            s.headers
+        );
         assert_eq!(header_of(s, "x-keep"), vec!["1"], "{:?}", s.headers);
     }
     .boxed()

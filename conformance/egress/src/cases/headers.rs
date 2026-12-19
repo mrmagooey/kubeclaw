@@ -218,7 +218,8 @@ fn headers_client_sent_internal_headers_no_effect(plane: &dyn DataPlane) -> BoxF
     .boxed()
 }
 
-/// R10: client `x-kubeclaw-*` / `x-envoy-*` headers never reach the upstream; `x-request-id` does.
+/// R10: client `x-envoy-*`, `x-kubeclaw-cluster` and `x-kubeclaw-slot` never reach the upstream; other
+/// `x-kubeclaw-*` headers and `x-request-id` do.
 fn headers_client_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("headers_client_routing_headers_stripped");
@@ -245,7 +246,6 @@ fn headers_client_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'
             "x-envoy-original-dst-host",
             "x-kubeclaw-slot",
             "x-envoy-foo",
-            "x-kubeclaw-anything",
         ] {
             assert_eq!(
                 values(seen, name),
@@ -254,6 +254,12 @@ fn headers_client_routing_headers_stripped(plane: &dyn DataPlane) -> BoxFuture<'
                 seen.headers
             );
         }
+        assert_eq!(
+            values(seen, "x-kubeclaw-anything"),
+            vec!["1"],
+            "{:?}",
+            seen.headers
+        );
         assert_eq!(
             values(seen, "x-request-id"),
             vec!["abc"],
@@ -412,7 +418,6 @@ fn headers_routing_headers_stripped_on_public_and_dynamic(
             for name in [
                 "x-kubeclaw-cluster",
                 "x-envoy-original-dst-host",
-                "x-kubeclaw-anything",
                 "x-envoy-foo",
             ] {
                 assert_eq!(
@@ -422,6 +427,12 @@ fn headers_routing_headers_stripped_on_public_and_dynamic(
                     seen.headers
                 );
             }
+            assert_eq!(
+                values(seen, "x-kubeclaw-anything"),
+                vec!["1"],
+                "{route}: {:?}",
+                seen.headers
+            );
             assert_eq!(
                 values(seen, "x-keep"),
                 vec!["1"],

@@ -316,7 +316,7 @@ fn path_client_authorization_never_reaches_upstream(plane: &dyn DataPlane) -> Bo
     .boxed()
 }
 
-/// An entry without `credential_ref` needs no token and relays the caller's other headers untouched (but for `x-kubeclaw-*`, R10).
+/// An entry without `credential_ref` needs no token and relays the caller's other headers untouched.
 fn path_passthrough_entry_needs_no_token(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = format!("up-{}", slug("path_passthrough_entry_needs_no_token"));
@@ -332,12 +332,7 @@ fn path_passthrough_entry_needs_no_token(plane: &dyn DataPlane) -> BoxFuture<'_,
         assert_eq!(resp.status, 200, "{}", resp.text());
         let seen = &up.seen()[0];
         assert_eq!(header_values(seen, "x-api-key"), vec!["k"]);
-        // R10: a client `x-kubeclaw-*` header is not relayed, unlike the other caller headers.
-        assert!(
-            header_values(seen, "x-kubeclaw-delegation").is_empty(),
-            "{:?}",
-            seen.headers
-        );
+        assert_eq!(header_values(seen, "x-kubeclaw-delegation"), vec!["d"]);
     }
     .boxed()
 }

@@ -29,8 +29,8 @@ log sinks are process-global.
 | `Headers` | `cases/headers.rs` | request-target forms, the exact upstream header set, internal-looking client headers, strips |
 | `Observability` | `cases/observe.rs` | audit line formats, egress events, metric deltas, no secret or token in any log, event or audit line |
 
-Client `x-kubeclaw-*`, `x-envoy-*` and `Connection`-nominated request headers are stripped on every route (R10);
-`x-request-id` is forwarded.
+Client `x-envoy-*`, `x-kubeclaw-cluster`, `x-kubeclaw-slot` and `Connection`-nominated request headers are stripped on
+every route (R10); other `x-kubeclaw-*` headers (such as `x-kubeclaw-delegation`) and `x-request-id` are forwarded.
 
 Measured constants live in `contract.rs` (`REQUEST_HEAD_LIMIT_BYTES`, the limits and timeouts, checked against the
 broker by a unit test) and `cases/headers.rs` (`EXPECTED_STATIC_UPSTREAM_HEADERS`). `grep -rn SPEC-DELTA` lists every

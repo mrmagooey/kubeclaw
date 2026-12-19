@@ -8,8 +8,9 @@ use kubeclaw_proto::TOKEN_HEADER;
 use super::Mode;
 
 /// The names to remove from the client's request headers: `Host`, the capability token and any client
-/// `Authorization` always; every header whose name starts with `x-kubeclaw-` or `x-envoy-` (R10; `x-request-id` is
-/// untouched); every name listed in ANY `Connection` value (R10). For every mode but WebSocket also the hop-by-hop
+/// `Authorization` always; every header whose name starts with `x-envoy-` and the internal routing names
+/// `x-kubeclaw-cluster` and `x-kubeclaw-slot` (R10; every other `x-kubeclaw-*` header and `x-request-id` are
+/// forwarded); every name listed in ANY `Connection` value (R10). For every mode but WebSocket also the hop-by-hop
 /// set and every `Sec-WebSocket-*` header (a WebSocket handshake to the upstream is built fresh and needs them, so
 /// there the `Connection` rule never names `Upgrade`, `Connection` or `Sec-WebSocket-*`). CONNECT forwards no client
 /// headers, so it has no list. Order is stable: the fixed names, then the computed ones sorted by name.
@@ -39,11 +40,14 @@ pub(crate) fn removal_list(headers: &HeaderMap, mode: Mode) -> Vec<HeaderName> {
     names
 }
 
-/// Every client header named `x-kubeclaw-*` or `x-envoy-*` (header names are already lowercase).
+/// Client headers the plane routes on: removed so a workload cannot steer a request.
+const INTERNAL_ROUTING: [&str; 2] = ["x-kubeclaw-cluster", "x-kubeclaw-slot"];
+
+/// Every client header named `x-envoy-*`, plus the internal routing names (header names are already lowercase).
 fn routing_prefixed(headers: &HeaderMap) -> HashSet<HeaderName> {
     headers
         .keys()
-        .filter(|n| n.as_str().starts_with("x-kubeclaw-") || n.as_str().starts_with("x-envoy-"))
+        .filter(|n| n.as_str().starts_with("x-envoy-") || INTERNAL_ROUTING.contains(&n.as_str()))
         .cloned()
         .collect()
 }
@@ -139,10 +143,11 @@ mod tests {
     }
 
     #[test]
-    fn removal_strips_x_kubeclaw_and_x_envoy_prefixes_case_insensitively() {
+    fn removal_strips_x_envoy_prefix_and_internal_routing_names() {
         let mut h = HeaderMap::new();
         for k in [
             "X-Kubeclaw-Cluster",
+            "X-Kubeclaw-Slot",
             "X-ENVOY-Foo",
             "x-envoy-original-dst-host",
         ] {
@@ -159,12 +164,23 @@ mod tests {
             let w = words(&h, mode);
             for want in [
                 "x-kubeclaw-cluster",
+                "x-kubeclaw-slot",
                 "x-envoy-foo",
                 "x-envoy-original-dst-host",
             ] {
                 assert!(w.contains(&want.to_string()), "{want} in {w:?}");
             }
             assert!(!w.contains(&"x-kubeclawx".to_string()), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn removal_keeps_application_x_kubeclaw_headers() {
+        let h = map(&[("x-kubeclaw-delegation", "d"), ("x-kubeclaw-anything", "1")]);
+        for mode in [Mode::Path, Mode::WebSocket] {
+            let w = words(&h, mode);
+            assert!(!w.contains(&"x-kubeclaw-delegation".to_string()), "{w:?}");
+            assert!(!w.contains(&"x-kubeclaw-anything".to_string()), "{w:?}");
         }
     }
 
