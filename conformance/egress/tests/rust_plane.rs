@@ -55,3 +55,11 @@ async fn rust_plane_headers() {
     assert!(r.failed.is_empty(), "{:#?}", r.failed);
     assert!(!r.passed.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_plane_observability() {
+    let _serial = serial().await;
+    let r = run_area(&RustPlane::new(), Area::Observability).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}

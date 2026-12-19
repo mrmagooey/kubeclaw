@@ -6,6 +6,7 @@ pub mod connect;
 pub mod dynamic;
 pub mod errors;
 pub mod headers;
+pub mod observe;
 pub mod path;
 pub mod public;
 pub mod websocket;
@@ -20,5 +21,6 @@ pub fn all() -> Vec<Case> {
     v.extend(websocket::cases());
     v.extend(errors::cases());
     v.extend(headers::cases());
+    v.extend(observe::cases());
     v
 }

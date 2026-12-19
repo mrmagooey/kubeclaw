@@ -44,8 +44,8 @@ pub fn cases() -> Vec<Case> {
 /// client's (`cookie`, `x-forwarded-for`, `x-api-key`, `accept`, `user-agent`, `content-type`, `proxy-authorization`)
 /// or the stamped `authorization`. The order on the wire is not stable, so the case compares sorted names.
 ///
-/// SPEC-DELTA: spec 4.7 strips `Proxy-Authorization` on public only, which is what holds here too: it passes through on
-/// the static path today; N3 must match.
+/// SPEC-DELTA: spec assumed `Proxy-Authorization` is stripped on every route; today it passes through on the static
+/// path (and on the dynamic one) and is stripped only on the public route; N3 must match.
 pub const EXPECTED_STATIC_UPSTREAM_HEADERS: &[&str] = &[
     "cookie",
     "x-forwarded-for",
@@ -91,8 +91,8 @@ async fn one(id: &str) -> (Upstream, Fixtures, String) {
     (up, fx, token)
 }
 
-/// Dot segments, double slashes, encoded slashes, double encoding, a trailing slash and the query reach the upstream
-/// byte for byte (for every form the plane does not refuse).
+/// Double slashes, encoded slashes, double encoding, a trailing slash and the query reach the upstream byte for byte;
+/// a dot segment is removed (see the delta noted below). Every form is accepted today.
 fn headers_path_forms_reach_upstream_byte_identical(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("headers_path_forms_reach_upstream_byte_identical");
@@ -104,8 +104,9 @@ fn headers_path_forms_reach_upstream_byte_identical(plane: &dyn DataPlane) -> Bo
             .expect("response");
         assert_eq!(control.status, 200, "control: {}", control.text());
         assert_eq!(up.seen()[0].target, "/plain");
-        // (raw tail, tail the upstream sees)
-        // SPEC-DELTA: `/a/./b` reaches the upstream untouched vs the broker's URL join removes the dot segment.
+        // (raw tail, tail the upstream sees): today every form is accepted (200) and reaches the upstream.
+        // SPEC-DELTA: spec assumed `/a/./b` reaches the upstream byte-identical; today the broker's URL join removes
+        // the dot segment (`/a/b`).
         let tails = [
             ("/a/./b", "/a/b"),
             ("/a//b", "/a//b"),
@@ -120,10 +121,8 @@ fn headers_path_forms_reach_upstream_byte_identical(plane: &dyn DataPlane) -> Bo
             let r = send(w, RawReq::get(&format!("/{id}{tail}")).token(&token))
                 .await
                 .expect("response");
-            if r.status != 200 {
-                assert_eq!(up.hits(), before, "{tail}: refused but dialled");
-                continue;
-            }
+            assert_eq!(r.status, 200, "{tail}: {}", r.text());
+            assert_eq!(up.hits(), before + 1, "{tail}: not dialled exactly once");
             let seen = up.seen();
             let got = &seen.last().expect("seen").target;
             assert_eq!(got, want, "{tail}: the upstream saw {got}");
@@ -147,7 +146,7 @@ fn headers_upstream_sees_exact_set(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             .header("user-agent", "conformance/1")
             .header("content-type", "application/json")
             .header("proxy-authorization", "Basic Zm9vOmJhcg==")
-            .header("host", "evil.example")
+            .header("Host", "evil.example")
             .header("authorization", "Bearer c")
             .token(&token);
         let r = send(w, req).await.expect("response");
@@ -219,8 +218,8 @@ fn headers_client_sent_internal_headers_no_effect(plane: &dyn DataPlane) -> BoxF
         );
         assert_eq!(decoy.hits(), 0, "a client header steered the request");
         let seen = &up.seen()[1];
-        // SPEC-DELTA: spec 5.5 strips every client x-kubeclaw-* and x-envoy-* header vs the Rust plane forwards them
-        // verbatim (N3 must hold the "no client-sent routing header influences routing" assertion on both planes).
+        // SPEC-DELTA: spec 5.5 assumed every client x-kubeclaw-* and x-envoy-* header is stripped; today the Rust
+        // plane forwards them verbatim (N3 must hold the "no client-sent routing header influences routing" assertion on both planes).
         for (name, value) in [
             ("x-kubeclaw-cluster", "other"),
             ("x-envoy-original-dst-host", decoy_addr.as_str()),
@@ -313,8 +312,8 @@ fn headers_public_and_dynamic_strip_set(plane: &dyn DataPlane) -> BoxFuture<'_, 
             .expect("response");
         assert_eq!(r.status, 200, "dynamic: {}", r.text());
         let seen = &up.seen()[1];
-        // SPEC-DELTA: `proxy-authorization` stripped on `/s/` as on public vs passed through (only the path-entry and
-        // dynamic forms keep it today; N3 must match).
+        // SPEC-DELTA: spec assumed `proxy-authorization` is stripped on `/s/` as on public; today it passes through on
+        // static and dynamic routes and is stripped only on the public route (N3 must match).
         assert_only_keep(seen, "dynamic", &["proxy-authorization", "authorization"]);
         assert_eq!(
             values(seen, "authorization"),
@@ -366,8 +365,8 @@ fn headers_non_authz_routes_not_steerable(plane: &dyn DataPlane) -> BoxFuture<'_
             .header("content-type", "application/json")
             .body(r#"{"message":"x","signature":"y"}"#);
         let r = send(w, steer(verify)).await.expect("response");
-        // SPEC-DELTA: 404 for an unknown entry vs 401 `missing capability token` (the token check precedes the entry
-        // lookup on `/verify`); pinned as observed.
+        // SPEC-DELTA: spec assumed 404 for an unknown entry; today 401 `missing capability token` (the token check
+        // precedes the entry lookup on `/verify`); pinned as observed.
         assert_eq!(
             (r.status, r.text().as_str()),
             (401, "missing capability token"),

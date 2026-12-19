@@ -137,8 +137,13 @@ fn build_response(raw: &[u8]) -> anyhow::Result<RawResp> {
 }
 
 fn serialize(req: &RawReq) -> Vec<u8> {
+    let has_host = req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let default_host = if has_host { "" } else { "Host: broker\r\n" };
     let mut head = format!(
-        "{} {} HTTP/1.1\r\nHost: broker\r\nConnection: close\r\n",
+        "{} {} HTTP/1.1\r\n{default_host}Connection: close\r\n",
         req.method, req.target
     );
     for (k, v) in &req.headers {
@@ -331,6 +336,15 @@ mod tests {
     fn content_length_added_for_a_body() {
         let t = text(&RawReq::get("/x").method("POST").body("abc"));
         assert_eq!(t.matches("Content-Length: 3\r\n").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn caller_host_replaces_the_default_host() {
+        let t = text(&RawReq::get("/x").header("Host", "evil.example"));
+        assert_eq!(t.to_ascii_lowercase().matches("host:").count(), 1, "{t}");
+        assert!(t.contains("Host: evil.example\r\n"), "{t}");
+        let t = text(&RawReq::get("/x"));
+        assert_eq!(t.matches("Host: broker\r\n").count(), 1, "{t}");
     }
 
     #[test]

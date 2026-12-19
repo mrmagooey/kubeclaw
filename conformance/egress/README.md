@@ -15,6 +15,28 @@ N1 characterizes: where today's behaviour differs from the spec the case pins to
 Needs one outbound-routable non-loopback IPv4 interface. Tests hold `plane::serial()` because the broker's metrics and
 log sinks are process-global.
 
+## Case areas
+
+| Area | Module | What it pins |
+|---|---|---|
+| `Path` | `cases/path.rs` | the `/<entry>/<tail>` form on static and range entries: stamping positions, deny-list, redirects, 101, unreachable upstream |
+| `Public` | `cases/public.rs` | `/<entry>/<host>:<port>/..`: admitted hosts, TLS per name, address policy, no plaintext fallback |
+| `Dynamic` | `cases/dynamic.rs` | `/s/<uuid>`: per-user services, stamping, prefix, coded errors |
+| `Connect` | `cases/connect.rs` | CONNECT for tunnel, public and tcp entries: credentials, 407, caps, idle timeout |
+| `WebSocket` | `cases/websocket.rs` | upgrades: stamping, 101 header allow-list, refusals, cap, idle |
+| `Errors` | `cases/errors.rs` | statuses and bodies of every refusal, token reading, body and head limits, hop-by-hop |
+| `Headers` | `cases/headers.rs` | request-target forms, the exact upstream header set, internal-looking client headers, strips |
+| `Observability` | `cases/observe.rs` | audit line formats, egress events, metric deltas, no secret or token in any log, event or audit line |
+
+Measured constants live in `contract.rs` (`REQUEST_HEAD_LIMIT_BYTES`, the limits and timeouts, checked against the
+broker by a unit test) and `cases/headers.rs` (`EXPECTED_STATIC_UPSTREAM_HEADERS`). `grep -rn SPEC-DELTA` lists every
+place where today's behaviour differs from the spec; the case pins today's.
+
+## CI
+
+The Rust-plane suite runs inside `scripts/ci.sh test-core` (it is a workspace member). N3 adds a `conformance-envoy` job
+to `scripts/ci.sh` that runs the same cases against the Envoy plane; N1 adds no job.
+
 ## Add a case
 
 1. Write `fn name(plane: &dyn DataPlane) -> BoxFuture<'_, ()>` in the area's module under `src/cases/`.
