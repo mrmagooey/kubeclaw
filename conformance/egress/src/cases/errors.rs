@@ -7,10 +7,10 @@ use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
 use kubeclaw_broker::CredentialPosition;
 
-use crate::client::{send, ws_handshake, RawReq, RawResp};
+use crate::client::{head_len, send, ws_handshake, RawReq, RawResp};
 use crate::contract::{
     BODY_LIMIT_BYTES, INVALID_TOKEN, MISSING_TOKEN, NOT_AUTHORIZED, NOT_FOUND,
-    REQUEST_HEADER_LIMIT_BYTES, TOO_LARGE, TRAVERSAL,
+    REQUEST_HEAD_LIMIT_BYTES, TOO_LARGE, TRAVERSAL,
 };
 use crate::fixtures::{host_entry, slug, ws_entry, Fixtures};
 use crate::plane::DataPlane;
@@ -301,21 +301,45 @@ fn error_413_is_seen_while_client_still_writing(plane: &dyn DataPlane) -> BoxFut
     .boxed()
 }
 
-async fn accepts_header(w: SocketAddr, id: &str, token: &str, n: usize) -> bool {
+/// A GET whose total request head is exactly `head` bytes (padding in the `x-pad` header value).
+fn request_with_head(id: &str, token: &str, head: usize) -> RawReq {
+    let base = head_len(
+        &RawReq::get(&format!("/{id}/x"))
+            .token(token)
+            .header("x-pad", ""),
+    );
+    assert!(
+        head >= base,
+        "head {head} is smaller than the bare request {base}"
+    );
     let req = RawReq::get(&format!("/{id}/x"))
         .token(token)
-        .header("x-pad", &"a".repeat(n));
-    matches!(send(w, req).await, Ok(r) if r.status == 200)
+        .header("x-pad", &"a".repeat(head - base));
+    assert_eq!(head_len(&req), head);
+    req
 }
 
-/// The largest `x-pad` value the plane answers 200, searched between 8 KiB and 1 MiB to 1-byte resolution.
-pub async fn bisect_header_limit(w: SocketAddr, id: &str, token: &str) -> usize {
+/// True for a 200, false for an explicit other status or a connection the plane closed. A probe that times out is a
+/// failure of the case, never a refusal.
+async fn accepts_head(w: SocketAddr, id: &str, token: &str, head: usize) -> bool {
+    match send(w, request_with_head(id, token, head)).await {
+        Ok(r) => r.status == 200,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            assert!(!msg.contains("timed out"), "probe of {head} bytes: {msg}");
+            false
+        }
+    }
+}
+
+/// The largest total request head the plane answers 200, searched between 8 KiB and 1 MiB to 1-byte resolution.
+pub async fn bisect_head_limit(w: SocketAddr, id: &str, token: &str) -> usize {
     let (mut lo, mut hi) = (8 * 1024, 1024 * 1024);
-    assert!(accepts_header(w, id, token, lo).await, "8 KiB refused");
-    assert!(!accepts_header(w, id, token, hi).await, "1 MiB accepted");
+    assert!(accepts_head(w, id, token, lo).await, "8 KiB refused");
+    assert!(!accepts_head(w, id, token, hi).await, "1 MiB accepted");
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        if accepts_header(w, id, token, mid).await {
+        if accepts_head(w, id, token, mid).await {
             lo = mid;
         } else {
             hi = mid;
@@ -324,17 +348,17 @@ pub async fn bisect_header_limit(w: SocketAddr, id: &str, token: &str) -> usize 
     lo
 }
 
-/// The measured request-header limit equals the recorded value; one byte more is refused.
+/// The measured total request-head limit equals the recorded value; one byte more is refused.
 fn error_request_header_limit_recorded(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let id = entry_id("error_request_header_limit_recorded");
         let s = one(&id).await;
         let handle = plane.start(s.fx).await.expect("plane starts");
         let w = handle.workload;
-        let limit = bisect_header_limit(w, &id, &s.token).await;
-        assert_eq!(limit, REQUEST_HEADER_LIMIT_BYTES, "measured {limit}");
-        assert!(accepts_header(w, &id, &s.token, REQUEST_HEADER_LIMIT_BYTES).await);
-        assert!(!accepts_header(w, &id, &s.token, REQUEST_HEADER_LIMIT_BYTES + 1).await);
+        let limit = bisect_head_limit(w, &id, &s.token).await;
+        assert_eq!(limit, REQUEST_HEAD_LIMIT_BYTES, "measured {limit}");
+        assert!(accepts_head(w, &id, &s.token, REQUEST_HEAD_LIMIT_BYTES).await);
+        assert!(!accepts_head(w, &id, &s.token, REQUEST_HEAD_LIMIT_BYTES + 1).await);
     }
     .boxed()
 }

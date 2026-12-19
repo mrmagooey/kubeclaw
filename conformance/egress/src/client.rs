@@ -156,6 +156,11 @@ fn serialize(req: &RawReq) -> Vec<u8> {
     out
 }
 
+/// Bytes of the request head as `send` writes it: request line, every header line and the blank line.
+pub fn head_len(req: &RawReq) -> usize {
+    serialize(req).len() - req.body.len()
+}
+
 /// Sends one request and reads the whole response (until close). The writer runs concurrently with the reader, so an
 /// early answer to a large body is observed rather than lost to a reset.
 pub async fn send(addr: SocketAddr, req: RawReq) -> anyhow::Result<RawResp> {
