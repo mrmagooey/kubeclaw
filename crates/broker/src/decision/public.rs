@@ -180,7 +180,8 @@ fn require_client(
 }
 
 /// Builds the https URL (scheme hardcoded: a public entry is https only) and re-checks that it still names exactly
-/// the validated scheme, host and port. Returns the path and query to send.
+/// the validated scheme, host and port. Returns the path and query exactly as the parsed URL serialises them: the bytes
+/// the Rust plane's reqwest sends (dot segments removed, the URL parser's own percent-encoding).
 fn checked_url(
     entry: &CatalogEntry,
     actor: &Option<Actor>,
@@ -225,7 +226,12 @@ fn checked_url(
             "destination not allowed",
         ));
     }
-    Ok(path_and_query)
+    let mut normalised = parsed.path().to_string();
+    if let Some(q) = parsed.query() {
+        normalised.push('?');
+        normalised.push_str(q);
+    }
+    Ok(normalised)
 }
 
 /// The step that replaces the old dial: resolve through the egress's lookup and filter with THIS entry's

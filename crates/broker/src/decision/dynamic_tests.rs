@@ -658,3 +658,26 @@ async fn dynamic_cluster_is_tls_public_and_json_body_without_a_body_asks_for_it(
     assert!(a.set_headers.is_empty() && a.body.is_none());
     assert_eq!(r.store.reads(), reads);
 }
+
+#[tokio::test]
+async fn dynamic_path_equals_what_the_url_parser_sends() {
+    let r = rig(GOOD, None, Outcome::Value("sk-9", None));
+    let id = Uuid::new_v4();
+    let t = token(&r, "", vec![operator_desc(id, ServicePosition::Bearer)]);
+    for rest in [
+        "/a/./b",
+        "/a/%2e/b",
+        "/a/b/.",
+        "/a%20b/c?q=1&r=x y",
+        "/caf%c3%a9/%7e/x?z=%41",
+    ] {
+        let a = allow(run(&r, meta(&format!("/s/{id}{rest}"), Some(&t), None)).await);
+        let url = reqwest::Url::parse(&format!("https://api.acme.test:443/v1{rest}")).unwrap();
+        let mut sent = url.path().to_string();
+        if let Some(q) = url.query() {
+            sent.push('?');
+            sent.push_str(q);
+        }
+        assert_eq!(a.path_and_query, sent, "{rest}");
+    }
+}

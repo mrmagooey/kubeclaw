@@ -499,3 +499,36 @@ async fn public_cluster_is_tls_public_and_host_header_drops_443() {
     );
     assert_eq!(a.host_header(), "api.pub.test");
 }
+
+#[tokio::test]
+async fn public_path_equals_what_the_url_parser_sends() {
+    let r = one_entry(
+        "p-dot",
+        MapResolver::with(&[("api.pub.test", &["93.184.216.34"])]),
+    );
+    let token = token_for(&r, &["p-dot"]);
+    for (rest, want) in [
+        ("/a/./b", "/a/b"),
+        ("/a/%2e/b", "/a/b"),
+        ("/a/%2E/b?x=1", "/a/b?x=1"),
+        ("/a/b/.", "/a/b/"),
+        ("/a/./b?k=./", "/a/b?k=./"),
+    ] {
+        let a = allow(
+            run(
+                &r,
+                meta(&format!("/p-dot/api.pub.test{rest}"), Some(&token)),
+            )
+            .await,
+        );
+        assert_eq!(a.path_and_query, want, "{rest}");
+        // The same bytes reqwest's URL parsing (what the handler sends through) yields.
+        let url = reqwest::Url::parse(&format!("https://api.pub.test:443{rest}")).unwrap();
+        let mut sent = url.path().to_string();
+        if let Some(q) = url.query() {
+            sent.push('?');
+            sent.push_str(q);
+        }
+        assert_eq!(a.path_and_query, sent, "{rest}");
+    }
+}
