@@ -636,7 +636,12 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     };
     let mut allow = match decide(&DecisionCtx::new(&state), meta).await {
         Verdict::Allow(allow) => allow,
-        Verdict::Deny(deny) => return deny.into_response(),
+        Verdict::Deny(deny) => {
+            if let Some(entry) = &deny.entry_label {
+                label.clone_from(entry);
+            }
+            return deny.into_response();
+        }
     };
     if allow.route == Route::PublicConnect {
         label.clone_from(&allow.audit.entry_label);

@@ -174,6 +174,9 @@ pub struct Deny {
     pub body: DenyBody,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub reason: Reason,
+    /// The metrics `entry` label when the refusal came after the entry was chosen (a capped public or tcp CONNECT);
+    /// `None` keeps the handler's own label.
+    pub entry_label: Option<String>,
 }
 
 impl fmt::Debug for Deny {
@@ -216,6 +219,7 @@ impl Deny {
             body: DenyBody::Text(public),
             headers: Vec::new(),
             reason,
+            entry_label: None,
         }
     }
 
@@ -233,6 +237,7 @@ impl Deny {
             body: DenyBody::Coded { code, text },
             headers: Vec::new(),
             reason,
+            entry_label: None,
         }
     }
 
@@ -243,7 +248,14 @@ impl Deny {
             body: DenyBody::Empty,
             headers: Vec::new(),
             reason,
+            entry_label: None,
         }
+    }
+
+    /// Names the chosen entry for the metrics label.
+    pub fn with_entry_label(mut self, entry: &str) -> Deny {
+        self.entry_label = Some(entry.to_string());
+        self
     }
 
     /// The response the handler sends.

@@ -226,10 +226,9 @@ async fn public_run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, 
             &addr.to_string(),
             Reason::CapReached,
         );
-        return Err(Deny::empty(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Reason::CapReached,
-        ));
+        // The old handler had set the metrics label to the chosen entry before the cap check.
+        let deny = Deny::empty(StatusCode::SERVICE_UNAVAILABLE, Reason::CapReached);
+        return Err(deny.with_entry_label(&entry.id));
     };
     Ok(pc_allow(
         entry,
