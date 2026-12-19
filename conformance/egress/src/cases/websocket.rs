@@ -166,6 +166,13 @@ fn ws_101_response_headers_allow_list(plane: &dyn DataPlane) -> BoxFuture<'_, ()
                 .expect("handshake");
         assert_eq!(resp.status, 101, "{}", resp.text());
         assert!(stream.is_some());
+        // Control: the upstream really sent `x-leak: 1` on its own 101, so its absence below is not vacuous.
+        let (direct, direct_stream) = ws_handshake(up.addr, "/chat", &[])
+            .await
+            .expect("direct handshake");
+        assert_eq!(direct.status, 101, "{}", direct.text());
+        assert!(direct_stream.is_some());
+        assert_eq!(direct.header("x-leak"), Some("1"), "{:?}", direct.headers);
         assert!(
             resp.header("x-leak").is_none(),
             "x-leak leaked: {:?}",
@@ -296,6 +303,7 @@ fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         resolver.set("x.ns.svc.cluster.local", &[lo]);
         resolver.set("mixed.test", &[local(), lo]);
 
+        let hits = up.hits();
         let r = refused(
             w,
             &format!("/{loop_id}/chat"),
@@ -307,6 +315,7 @@ fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             (r.status, r.text().as_str()),
             (403, "destination not allowed")
         );
+        assert_eq!(up.hits(), hits, "a refused dial reached the upstream");
         let r = refused(
             w,
             &format!("/{mixed_id}/chat"),
@@ -318,10 +327,10 @@ fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             (r.status, r.text().as_str()),
             (403, "destination not allowed")
         );
+        assert_eq!(up.hits(), hits, "a refused dial reached the upstream");
 
         // SPEC-DELTA: 403 destination not allowed (spec 4.5 variant 3: every denied address fails the attempt) vs 101
         // (the `.svc.cluster.local` exemption skips the IPv4 deny-list, so loopback is dialled).
-        let hits = up.hits();
         let mut s = open(
             w,
             &cluster_id,

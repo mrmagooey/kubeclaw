@@ -1,4 +1,4 @@
-//! The numeric limits of the egress contract (spec section 4), pinned by value. Task 7 adds the message strings.
+//! The numeric limits of the egress contract (spec section 4), pinned by value. and the message strings.
 
 /// Largest request body the proxy accepts: 8 MiB (`proxy::PROXY_MAX_BODY_BYTES`).
 pub const BODY_LIMIT_BYTES: usize = 8_388_608;
@@ -16,3 +16,37 @@ pub const PUBLIC_CONNECT_DIAL_SECS: u64 = 10;
 pub const PUBLIC_CLIENT_CONNECT_SECS: u64 = 10;
 /// Public and dynamic client read gap (`dynamic::DYNAMIC_READ_TIMEOUT`).
 pub const PUBLIC_READ_GAP_SECS: u64 = 60;
+/// Largest single request-header value the plane accepts (measured by `error_request_header_limit_recorded`).
+pub const REQUEST_HEADER_LIMIT_BYTES: usize = 507_482;
+
+pub const MISSING_TOKEN: &str = "missing capability token";
+pub const INVALID_TOKEN: &str = "invalid token";
+pub const NOT_AUTHORIZED: &str = "credential not authorized";
+pub const DEST_NOT_ALLOWED: &str = "destination not allowed";
+pub const NOT_FOUND: &str = "no catalog entry for this path";
+pub const TOO_LARGE: &str = "request too large";
+pub const TRAVERSAL: &str = "path traversal is not allowed";
+pub const UPSTREAM_FAILED: &str = "upstream request failed";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kubeclaw_broker::{connect, dynamic, proxy};
+
+    #[test]
+    fn constants_match_the_broker() {
+        assert_eq!(BODY_LIMIT_BYTES, proxy::PROXY_MAX_BODY_BYTES);
+        assert_eq!(BODY_LIMIT_BYTES, 8 * 1024 * 1024);
+        assert_eq!(TUNNEL_CAP, connect::MAX_TUNNELS_PER_ENTRY);
+        assert_eq!(WS_CAP, connect::MAX_TUNNELS_PER_ENTRY);
+        assert_eq!(
+            PUBLIC_CONNECT_CAP,
+            connect::MAX_PUBLIC_CONNECTS_PER_PRINCIPAL
+        );
+        assert_eq!(IDLE_SECS, connect::DEFAULT_IDLE_TIMEOUT.as_secs());
+        assert_eq!(
+            PUBLIC_READ_GAP_SECS,
+            dynamic::DYNAMIC_READ_TIMEOUT.as_secs()
+        );
+    }
+}
