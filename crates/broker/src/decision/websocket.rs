@@ -49,7 +49,7 @@ async fn run(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Result<Allow, Deny> {
     let addr = resolve(ctx, entry, who, host, port).await?;
     let slot = take_slot(ctx, entry, who, addr)?;
     let stamped = stamp(ctx, meta, entry, who, addr).await?;
-    let mut path_and_query = upstream_path;
+    let mut path_and_query = super::path::remove_dot_segments(&upstream_path);
     if let Some(query) = stamped.query.as_deref() {
         path_and_query.push('?');
         path_and_query.push_str(query);

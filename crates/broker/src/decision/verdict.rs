@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+use crate::catalog::UpstreamScheme;
 use crate::connect::TunnelPermit;
 use crate::egress_report::{Actor, Reason};
 
@@ -157,6 +158,23 @@ impl Allow {
         out
     }
 
+    /// The `Host` / `:authority` the upstream must see: the entry's own host, with `:port` unless it is the scheme's
+    /// default (443 for TLS, 80 for plain). Never the client's `Host`, never the dialled address. A `Tcp` verdict
+    /// has no default port and keeps it.
+    pub fn host_header(&self) -> String {
+        let Some((host, port)) = self.authority.rsplit_once(':') else {
+            return self.authority.clone();
+        };
+        let Ok(port) = port.parse::<u16>() else {
+            return self.authority.clone();
+        };
+        match self.scheme {
+            Scheme::Tls => crate::websocket::host_header_value(host, port, UpstreamScheme::Https),
+            Scheme::Plain => crate::websocket::host_header_value(host, port, UpstreamScheme::Http),
+            Scheme::Tcp => self.authority.clone(),
+        }
+    }
+
     /// The host part of `authority` (the name the client resolves, the key of its pin).
     pub fn dial_host(&self) -> &str {
         self.authority
@@ -280,35 +298,63 @@ impl Deny {
     }
 }
 
+/// A fixture Allow for the unit tests of this module and its siblings.
+#[cfg(test)]
+pub(super) fn sample_allow() -> Allow {
+    let secret = HeaderValue::from_static("Bearer sk-secret");
+    Allow {
+        route: Route::Static,
+        entry_id: "e".into(),
+        actor: None,
+        dial: vec![],
+        scheme: Scheme::Tls,
+        authority: "example.test:443".into(),
+        path_and_query: "/".into(),
+        set_headers: vec![(axum::http::header::AUTHORIZATION, secret)],
+        remove_headers: vec![],
+        body: Some(Bytes::from_static(b"{\"k\":\"sk-secret\"}")),
+        needs_body: false,
+        cap: None,
+        timeout: TimeoutClass::None,
+        audit: AuditCtx {
+            who: None,
+            entry_label: "e".into(),
+            dest: "d".into(),
+            kind: "k".into(),
+            dynamic: None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::header;
 
-    fn sample_allow() -> Allow {
-        let secret = HeaderValue::from_static("Bearer sk-secret");
-        Allow {
-            route: Route::Static,
-            entry_id: "e".into(),
-            actor: None,
-            dial: vec![],
-            scheme: Scheme::Tls,
-            authority: "example.test:443".into(),
-            path_and_query: "/".into(),
-            set_headers: vec![(header::AUTHORIZATION, secret)],
-            remove_headers: vec![],
-            body: Some(Bytes::from_static(b"{\"k\":\"sk-secret\"}")),
-            needs_body: false,
-            cap: None,
-            timeout: TimeoutClass::None,
-            audit: AuditCtx {
-                who: None,
-                entry_label: "e".into(),
-                dest: "d".into(),
-                kind: "k".into(),
-                dynamic: None,
-            },
-        }
+    #[test]
+    fn host_header_drops_the_scheme_default_port_and_keeps_others() {
+        let with = |scheme, authority: &str| Allow {
+            scheme,
+            authority: authority.into(),
+            ..sample_allow()
+        };
+        assert_eq!(with(Scheme::Tls, "a.test:443").host_header(), "a.test");
+        assert_eq!(with(Scheme::Plain, "a.test:80").host_header(), "a.test");
+        assert_eq!(
+            with(Scheme::Tls, "a.test:8443").host_header(),
+            "a.test:8443"
+        );
+        assert_eq!(
+            with(Scheme::Plain, "a.test:443").host_header(),
+            "a.test:443"
+        );
+        assert_eq!(with(Scheme::Tls, "a.test:80").host_header(), "a.test:80");
+        assert_eq!(
+            with(Scheme::Plain, "svc.ns:8080").host_header(),
+            "svc.ns:8080"
+        );
+        assert_eq!(with(Scheme::Tcp, "a.test:443").host_header(), "a.test:443");
+        assert_eq!(with(Scheme::Tls, "[::1]:443").host_header(), "[::1]");
     }
 
     #[test]

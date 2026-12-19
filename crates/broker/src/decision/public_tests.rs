@@ -484,3 +484,18 @@ async fn two_entries_same_host_never_dial_each_others_addresses() {
     assert!(accepted.is_ok(), "the open client never dialled its pin");
     send.abort();
 }
+
+#[tokio::test]
+async fn public_cluster_is_tls_public_and_host_header_drops_443() {
+    let r = one_entry(
+        "p-cl",
+        MapResolver::with(&[("api.pub.test", &["93.184.216.34"])]),
+    );
+    let token = token_for(&r, &["p-cl"]);
+    let a = allow(run(&r, meta("/p-cl/api.pub.test/v1/x", Some(&token))).await);
+    assert_eq!(
+        super::super::Cluster::of(&a),
+        super::super::Cluster::TlsPublic
+    );
+    assert_eq!(a.host_header(), "api.pub.test");
+}

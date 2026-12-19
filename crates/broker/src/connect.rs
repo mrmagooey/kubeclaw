@@ -69,7 +69,7 @@ impl Resolver for FixedResolver {
 /// T8: no operator has asked this to vary; overridable only because a real
 /// Signal/iMessage keepalive cadence is unknown at design time. Read once
 /// at broker startup, not per-connection.
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = crate::decision::timeouts::PIPE_IDLE;
 /// T8: fixed, not configurable.
 /// ponytail: a single global constant, not a per-entry catalog field --
 /// nothing has asked for per-entry tuning yet. Upgrade path: add an
@@ -79,7 +79,7 @@ pub const MAX_TUNNELS_PER_ENTRY: usize = 8;
 /// H9: concurrent public CONNECT pipes per `<entry-id>\n<sub>` (the token's principal). Fixed, not configurable.
 pub const MAX_PUBLIC_CONNECTS_PER_PRINCIPAL: usize = 32;
 /// H10: how long the pinned dial may take.
-const PUBLIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PUBLIC_CONNECT_TIMEOUT: Duration = crate::decision::timeouts::PUBLIC_CONNECT;
 
 /// Per-entry concurrency counters, guarding `MAX_TUNNELS_PER_ENTRY`. A
 /// `Mutex<HashMap<..>>` rather than a concurrent map crate: this broker has

@@ -742,13 +742,7 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
 /// The metrics label for the entry a path resolves to: a catalog entry id (static `Catalog::route`), `dynamic` for a
 /// `/s/<uuid>` request, else `none`. Never request-supplied text.
 pub(crate) fn entry_label(state: &AppState, path: &str) -> String {
-    if crate::dynamic::is_dynamic_path(path) {
-        return crate::metrics::ENTRY_DYNAMIC.to_string();
-    }
-    state
-        .catalog
-        .route(path)
-        .map_or_else(|| crate::metrics::ENTRY_NONE.to_string(), |(entry, _)| entry.id.clone())
+    crate::decision::path_entry_label(state, path)
 }
 
 /// The request-counting front door of the fallback proxy route; the decision logic is `proxy_inner`.

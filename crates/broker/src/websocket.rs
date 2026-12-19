@@ -258,27 +258,7 @@ pub mod test_support {
 /// which Task 1 (W15) independently hardened against exactly this kind
 /// of request, so there is no unguarded middle ground between the two.
 pub(crate) fn is_websocket_upgrade(req: &Request) -> bool {
-    if req.method() != Method::GET {
-        return false;
-    }
-    let headers = req.headers();
-    let upgrade_is_websocket = headers
-        .get(header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let connection_has_upgrade = headers
-        .get(header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-        });
-    let version_is_13 = headers
-        .get("sec-websocket-version")
-        .and_then(|v| v.to_str().ok())
-        == Some("13");
-    let has_key = headers.get("sec-websocket-key").is_some();
-    upgrade_is_websocket && connection_has_upgrade && version_is_13 && has_key
+    crate::decision::is_websocket_handshake(req.method(), req.headers())
 }
 
 /// What the decision reads from the handshake.
@@ -396,12 +376,11 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     let dial_addr = allow.dial[0];
     let entry_id = allow.entry_id.clone();
     let dial_host = allow.dial_host().to_string();
-    let dial_port = allow.dial[0].port();
     let scheme = upstream_scheme(allow.scheme);
     let mut out_headers = allow.apply_headers(req.headers());
     out_headers.insert(
         header::HOST,
-        HeaderValue::from_str(&host_header_value(&dial_host, dial_port, scheme)).expect(
+        HeaderValue::from_str(&allow.host_header()).expect(
             "host[:port] built from validated catalog/dial data is always a valid header value",
         ),
     );

@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::http::{HeaderMap, Method};
+use axum::http::{header, HeaderMap, Method};
 
 /// Which request shape `decide` is looking at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,32 @@ impl std::fmt::Debug for RequestMeta {
     }
 }
 
+/// D3 W14: whether a request is a WebSocket upgrade handshake: `GET` plus all four headers (`Upgrade: websocket`, a
+/// `Connection` list naming `upgrade`, `Sec-WebSocket-Version: 13` and a key). Deliberately strict: anything failing
+/// this gate takes the ordinary path route, which refuses it the way it refuses any other request. Both planes use it.
+pub fn is_websocket_handshake(method: &Method, headers: &HeaderMap) -> bool {
+    if method != Method::GET {
+        return false;
+    }
+    let upgrade_is_websocket = headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let connection_has_upgrade = headers
+        .get(header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+    let version_is_13 = headers
+        .get("sec-websocket-version")
+        .and_then(|v| v.to_str().ok())
+        == Some("13");
+    let has_key = headers.get("sec-websocket-key").is_some();
+    upgrade_is_websocket && connection_has_upgrade && version_is_13 && has_key
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +106,31 @@ mod tests {
             assert!(!text.contains(hidden), "{text}");
         }
         assert!(text.contains("x-kubeclaw-token"), "{text}");
+    }
+
+    #[test]
+    fn websocket_handshake_gate_needs_get_and_all_four_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("upgrade", HeaderValue::from_static("WebSocket"));
+        headers.insert(
+            "connection",
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
+        headers.insert("sec-websocket-key", HeaderValue::from_static("k"));
+        assert!(is_websocket_handshake(&Method::GET, &headers));
+        assert!(!is_websocket_handshake(&Method::POST, &headers));
+        for gone in [
+            "upgrade",
+            "connection",
+            "sec-websocket-version",
+            "sec-websocket-key",
+        ] {
+            let mut h = headers.clone();
+            h.remove(gone);
+            assert!(!is_websocket_handshake(&Method::GET, &h), "{gone}");
+        }
+        headers.insert("sec-websocket-version", HeaderValue::from_static("8"));
+        assert!(!is_websocket_handshake(&Method::GET, &headers));
     }
 }

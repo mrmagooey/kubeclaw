@@ -333,3 +333,26 @@ async fn non_tunnel_authority_goes_to_the_public_path_and_asks_for_credentials()
     let d = deny(run(&r, meta("elsewhere.test:5432", None)).await);
     assert_eq!(d.status, StatusCode::PROXY_AUTHENTICATION_REQUIRED);
 }
+
+#[tokio::test]
+async fn tunnel_cluster_is_tcp_and_deny_labels_name_the_tunnel_entry() {
+    let r = rig("t-cl", "db.t.test", GOOD);
+    let ctx = DecisionCtx::new(&r.state);
+    let t = tunnel_token(&r, &["t-cl"]);
+    let m = meta("db.t.test:5432", Some(&t));
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "t-cl");
+    assert_eq!(
+        super::super::Cluster::of(&allow(v)),
+        super::super::Cluster::Tcp
+    );
+    // A refusal before any token: still labelled with the tunnel entry the authority names.
+    let m = meta("db.t.test:5432", None);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert!(matches!(v, Verdict::Deny(_)));
+    assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "t-cl");
+    // An authority naming no entry has no label.
+    let m = meta("elsewhere.test:5432", None);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "none");
+}

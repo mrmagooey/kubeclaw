@@ -48,6 +48,7 @@ async fn run(
     }
     let actor = authenticate(ctx, meta, entry, &upstream_path)?;
     let (dial_host, dial_port, rest) = destination(entry, upstream_path, &actor)?;
+    let rest = remove_dot_segments(&rest);
     refuse_literal(ctx, entry, &actor, &dial_host, dial_port)?;
     let stamped = stamp(ctx, meta, entry, &actor, &dial_host, dial_port).await?;
     let dest = format!("{dial_host}:{dial_port}");
@@ -86,6 +87,28 @@ async fn run(
         cap: None,
         timeout: TimeoutClass::None,
     })
+}
+
+/// RFC 3986 `remove_dot_segments` limited to `.`: drops every `.` segment (also `%2e` and `%2E`, decoded once), so the
+/// plane that sends the path and the plane that parses it first (reqwest's URL parser) agree on the same bytes. A
+/// trailing `.` leaves the trailing slash (`/a/.` is `/a/`); empty segments stay. `..` never reaches this: the
+/// traversal check refused it. Takes the path only, no query.
+pub(super) fn remove_dot_segments(path: &str) -> String {
+    let is_dot = |seg: &str| seg == "." || seg.eq_ignore_ascii_case("%2e");
+    if !path.split('/').any(is_dot) {
+        return path.to_string();
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len() - 1;
+    let mut kept: Vec<&str> = Vec::with_capacity(segments.len());
+    for (i, seg) in segments.into_iter().enumerate() {
+        if !is_dot(seg) {
+            kept.push(seg);
+        } else if i == last {
+            kept.push("");
+        }
+    }
+    kept.join("/")
 }
 
 /// Token verification, gated by `auth_required()` (not by `credential_ref`). A refusal is audited here.

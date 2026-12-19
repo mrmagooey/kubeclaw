@@ -12,7 +12,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode}
 use zeroize::Zeroizing;
 
 use super::super::{
-    testkit, DecisionCtx, Deny, DenyBody, Mode, RequestMeta, Route, Scheme, Verdict,
+    testkit, Cluster, DecisionCtx, Deny, DenyBody, Mode, RequestMeta, Route, Scheme, Verdict,
 };
 use crate::catalog::{Catalog, CredentialId};
 use crate::connect::Resolver;
@@ -685,4 +685,188 @@ async fn allow_and_deny_debug_never_contain_the_secret() {
         run(&down, meta("/s-debug2/x", Some(&token), Some(b""))).await
     );
     assert!(!text.contains(SECRET), "{text}");
+}
+
+#[test]
+fn remove_dot_segments_table() {
+    use super::remove_dot_segments as rm;
+    for (input, want) in [
+        ("/a/./b", "/a/b"),
+        ("/a/%2e/b", "/a/b"),
+        ("/a/%2E/b", "/a/b"),
+        ("/./a", "/a"),
+        ("/a/.", "/a/"),
+        ("/a/b/%2e", "/a/b/"),
+        ("/.", "/"),
+        ("/a/./././b", "/a/b"),
+        ("/a//b", "/a//b"),
+        ("/a/b.c/.d/e.", "/a/b.c/.d/e."),
+        ("/a/%2e%2ex/b", "/a/%2e%2ex/b"),
+        ("/", "/"),
+        ("", ""),
+    ] {
+        assert_eq!(rm(input), want, "{input}");
+    }
+}
+
+#[tokio::test]
+async fn static_dot_segments_are_removed_from_the_upstream_path() {
+    let r = rig(
+        vec![host_entry("s-dot", "api.test", 443, "header".into(), false)],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    for (target, want) in [
+        ("/s-dot/a/./b", "/a/b"),
+        ("/s-dot/a/%2e/b", "/a/b"),
+        ("/s-dot/a/%2E/b?x=1", "/a/b?x=1"),
+        ("/s-dot/a/b/.", "/a/b/"),
+        ("/s-dot/./a?x=./", "/a?x=./"),
+    ] {
+        let a = allow(run(&r, meta(target, None, None)).await);
+        assert_eq!(a.path_and_query, want, "{target}");
+    }
+    // `..` is still the traversal refusal, however spelled.
+    for target in ["/s-dot/a/../b", "/s-dot/a/%2e%2e/b", "/s-dot/a/.%2e/b"] {
+        let d = deny(run(&r, meta(target, None, None)).await);
+        assert_eq!(d.status, StatusCode::BAD_REQUEST, "{target}");
+    }
+}
+
+#[tokio::test]
+async fn range_dot_segments_are_removed_after_the_destination() {
+    let r = rig(
+        vec![range_entry("s-rdot")],
+        MapResolver::with("x.test", &["93.184.216.34"]),
+        false,
+    );
+    let token = token_for(&r, &["s-rdot"]);
+    let a = allow(
+        run(
+            &r,
+            meta("/s-rdot/203.0.113.5:8080/db/./x", Some(&token), Some(b"")),
+        )
+        .await,
+    );
+    assert_eq!(a.authority, "203.0.113.5:8080");
+    assert_eq!(a.path_and_query, "/db/x");
+}
+
+#[tokio::test]
+async fn static_cluster_and_host_header() {
+    let mut plain = host_entry("s-plain", "svc.ns", 80, "header".into(), false);
+    plain["scheme"] = serde_json::json!("http");
+    let mut odd = host_entry("s-odd", "svc.ns", 8080, "header".into(), false);
+    odd["scheme"] = serde_json::json!("http");
+    let r = rig(
+        vec![
+            host_entry("s-tls", "api.test", 443, "header".into(), false),
+            host_entry("s-tls-odd", "api.test", 8443, "header".into(), false),
+            plain,
+            odd,
+        ],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    r.resolver
+        .map
+        .lock()
+        .unwrap()
+        .insert("svc.ns".into(), vec!["93.184.216.35".parse().unwrap()]);
+    for (target, cluster, host) in [
+        ("/s-tls/x", Cluster::Tls, "api.test"),
+        ("/s-tls-odd/x", Cluster::Tls, "api.test:8443"),
+        ("/s-plain/x", Cluster::Plain, "svc.ns"),
+        ("/s-odd/x", Cluster::Plain, "svc.ns:8080"),
+    ] {
+        let a = allow(run(&r, meta(target, None, None)).await);
+        assert_eq!(Cluster::of(&a), cluster, "{target}");
+        assert_eq!(a.host_header(), host, "{target}");
+    }
+}
+
+#[tokio::test]
+async fn static_needs_body_for_basic_and_json_body_reads_no_secret() {
+    let r = rig(
+        vec![
+            host_entry(
+                "s-basic",
+                "api.test",
+                443,
+                serde_json::json!({"type": "basic", "username_field": "user"}),
+                true,
+            ),
+            host_entry(
+                "s-json",
+                "api.test",
+                443,
+                serde_json::json!({"type": "json_body", "field": "key"}),
+                true,
+            ),
+        ],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    for id in ["s-basic", "s-json"] {
+        let token = token_for(&r, &[id]);
+        let a = allow(run(&r, meta(&format!("/{id}/x"), Some(&token), None)).await);
+        assert!(a.needs_body && a.dial.is_empty() && a.cap.is_none(), "{id}");
+        assert!(a.body.is_none() && a.set_headers.is_empty(), "{id}");
+    }
+    assert_eq!(r.store.reads(), 0);
+    assert_eq!(r.resolver.lookups.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn needs_body_still_checks_the_token_and_path_first() {
+    let r = rig(
+        vec![host_entry(
+            "s-nb",
+            "api.test",
+            443,
+            serde_json::json!({"type": "body", "field": "f"}),
+            true,
+        )],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let d = deny(run(&r, meta("/s-nb/x", None, None)).await);
+    assert_eq!(d.status, StatusCode::UNAUTHORIZED);
+    let token = token_for(&r, &["s-nb"]);
+    let d = deny(run(&r, meta("/s-nb/a/../x", Some(&token), None)).await);
+    assert_eq!(d.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.store.reads(), 0);
+}
+
+#[tokio::test]
+async fn metrics_entry_matches_the_handlers_label() {
+    let r = rig(
+        vec![host_entry("s-met", "api.test", 443, "header".into(), true)],
+        MapResolver::with("api.test", &["93.184.216.34"]),
+        false,
+    );
+    let ctx = DecisionCtx::new(&r.state);
+    let token = token_for(&r, &["s-met"]);
+    let id = uuid::Uuid::new_v4();
+    let targets = [
+        ("/s-met/x", Some(token.as_str())),
+        ("/s-met/x", None),
+        ("/s-met/a/../x", Some(token.as_str())),
+        ("/nothing/x", None),
+        (&format!("/s/{id}/x"), None),
+        ("/s-met/x?k=1", None),
+    ];
+    for (target, tok) in targets {
+        let m = meta(target, tok, Some(b""));
+        let path = target.split('?').next().unwrap();
+        let want = crate::proxy::entry_label(&r.state, path);
+        let v = super::super::decide(&ctx, m.clone()).await;
+        assert_eq!(super::super::metrics_entry(&ctx, &m, &v), want, "{target}");
+    }
+    let m = meta("/nothing/x", None, None);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "none");
+    let m = meta(&format!("/s/{id}/x"), None, None);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(super::super::metrics_entry(&ctx, &m, &v), "dynamic");
 }

@@ -633,3 +633,28 @@ fn dynamic_coded_refusal_texts_are_exact() {
         }
     );
 }
+
+#[tokio::test]
+async fn dynamic_cluster_is_tls_public_and_json_body_without_a_body_asks_for_it() {
+    use super::super::Cluster;
+    let r = rig(GOOD, None, Outcome::Value("sk-9", None));
+    let id = Uuid::new_v4();
+    let t = token(&r, "", vec![operator_desc(id, ServicePosition::Bearer)]);
+    let a = allow(run(&r, meta(&format!("/s/{id}/p"), Some(&t), None)).await);
+    assert_eq!(Cluster::of(&a), Cluster::TlsPublic);
+    assert_eq!(a.host_header(), "api.acme.test");
+    let id = Uuid::new_v4();
+    let t = token(
+        &r,
+        "",
+        vec![operator_desc(
+            id,
+            ServicePosition::JsonBody { field: "k".into() },
+        )],
+    );
+    let reads = r.store.reads();
+    let a = allow(run(&r, meta(&format!("/s/{id}/p"), Some(&t), None)).await);
+    assert!(a.needs_body && a.dial.is_empty() && a.cap.is_none());
+    assert!(a.set_headers.is_empty() && a.body.is_none());
+    assert_eq!(r.store.reads(), reads);
+}

@@ -68,7 +68,7 @@ pub(crate) const MAX_SVC_ON_VERIFY: usize = 16;
 // ---------------------------------------------------------------------------
 
 /// Maximum silence between reads from a dynamic upstream (M6).
-pub const DYNAMIC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DYNAMIC_READ_TIMEOUT: Duration = crate::decision::timeouts::PUBLIC_READ_GAP;
 
 const PRIVATE_SHARED_SPACE: [&str; 7] = [
     "10.0.0.0/8",
@@ -544,7 +544,7 @@ pub(crate) fn build_dynamic_client<R: Resolve + 'static>(
         .0
         .dns_resolver(dns)
         .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(crate::decision::timeouts::PUBLIC_CONNECT)
         // Upstreams are user-chosen: a server that accepts and then stalls must not hold a broker task forever. This bounds the
         // gap between reads, not the whole response, so a long stream that keeps sending is unaffected.
         .read_timeout(DYNAMIC_READ_TIMEOUT);

@@ -456,3 +456,64 @@ async fn ws_permit_released_when_stamp_fails() {
     assert!(audit_lines("w-fail")[0]
         .ends_with("dest=93.184.216.34:443 decision=denied reason=no_credential"));
 }
+
+#[tokio::test]
+async fn ws_cluster_host_header_and_dot_segments() {
+    use super::super::Cluster;
+    let mut plain = ws_entry("w-plain", "ws.t.test", "header".into(), true);
+    plain["scheme"] = serde_json::json!("http");
+    plain["port"] = serde_json::json!(80);
+    let mut odd = ws_entry("w-odd", "ws.t.test", "header".into(), true);
+    odd["port"] = serde_json::json!(8443);
+    let r = rig(
+        vec![
+            ws_entry("w-tls", "ws.t.test", "header".into(), true),
+            plain,
+            odd,
+        ],
+        good(),
+        false,
+    );
+    let t = token_for(&r, &["w-tls", "w-plain", "w-odd"]);
+    for (target, cluster, host, path) in [
+        ("/w-tls/a/./b", Cluster::Tls, "ws.t.test", "/a/b"),
+        (
+            "/w-plain/a/%2e/b?q=1",
+            Cluster::Plain,
+            "ws.t.test",
+            "/a/b?q=1",
+        ),
+        ("/w-odd/chat", Cluster::Tls, "ws.t.test:8443", "/chat"),
+    ] {
+        let a = allow(run(&r, meta(target, Some(&t))).await);
+        assert_eq!(Cluster::of(&a), cluster, "{target}");
+        assert_eq!(a.host_header(), host, "{target}");
+        assert_eq!(a.path_and_query, path, "{target}");
+        // What the handler built before the verdict carried it: dial host plus the dialled port, default dropped.
+        let scheme = if a.scheme == Scheme::Tls {
+            crate::catalog::UpstreamScheme::Https
+        } else {
+            crate::catalog::UpstreamScheme::Http
+        };
+        assert_eq!(
+            a.host_header(),
+            crate::websocket::host_header_value(a.dial_host(), a.dial[0].port(), scheme)
+        );
+    }
+}
+
+#[tokio::test]
+async fn ws_metrics_entry_matches_the_handlers_label() {
+    let r = rig(
+        vec![ws_entry("w-met", "ws.t.test", "header".into(), true)],
+        good(),
+        false,
+    );
+    let ctx = DecisionCtx::new(&r.state);
+    for target in ["/w-met/chat", "/nothing/x", "/w-met/chat?k=1"] {
+        let m = meta(target, None);
+        let want = crate::proxy::entry_label(&r.state, target.split('?').next().unwrap());
+        let v = super::super::decide(&ctx, m.clone()).await;
+        assert_eq!(super::super::metrics_entry(&ctx, &m, &v), want, "{target}");
+    }
+}

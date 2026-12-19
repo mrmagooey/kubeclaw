@@ -3,7 +3,6 @@
 //! resolver.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::catalog::{Catalog, CatalogEntry};
 use crate::connect::{Resolver, TunnelConcurrency};
@@ -47,7 +46,7 @@ pub fn state_with_ranges(
         api_server: None,
         resolver,
         tunnel_concurrency: Arc::new(TunnelConcurrency::default()),
-        tunnel_idle_timeout: Duration::from_secs(300),
+        tunnel_idle_timeout: super::timeouts::PIPE_IDLE,
         ws_concurrency: Arc::new(TunnelConcurrency::default()),
         public_connect_concurrency: Arc::new(TunnelConcurrency::default()),
         ws_tls_config: crate::websocket::production_client_config(),

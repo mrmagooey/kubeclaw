@@ -26,6 +26,12 @@ pub(crate) fn names_tunnel_entry(ctx: &DecisionCtx<'_>, target: &str) -> bool {
         .is_some_and(|(host, port)| find_tunnel_entry(&ctx.0.catalog, &host, port).is_some())
 }
 
+/// The id of the tunnel entry a CONNECT authority names, if any (the metrics label of its refusals).
+pub(crate) fn tunnel_entry_id(ctx: &DecisionCtx<'_>, target: &str) -> Option<String> {
+    let (host, port) = normalize_authority(target)?;
+    find_tunnel_entry(&ctx.0.catalog, &host, port).map(|e| e.id.clone())
+}
+
 /// Decides a CONNECT whose authority names a tunnel entry (see [`names_tunnel_entry`]).
 pub(crate) async fn tunnel(ctx: &DecisionCtx<'_>, meta: &RequestMeta) -> Verdict {
     match run(ctx, meta).await {

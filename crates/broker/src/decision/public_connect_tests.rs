@@ -508,3 +508,36 @@ async fn pc_permit_released_when_verdict_dropped() {
     drop(a);
     assert_eq!(r.state.public_connect_concurrency.tracked_keys(), 0);
 }
+
+#[tokio::test]
+async fn pc_cluster_is_tcp_public_and_the_capped_503_is_labelled_with_the_entry() {
+    use super::super::{metrics_entry, Cluster};
+    let r = rig(vec![public("pc-mc", &["api.pc.test"], &[])], GOOD);
+    let ctx = DecisionCtx::new(&r.state);
+    let t = tok(&r, "pc-metrics", &["pc-mc"]);
+    let headers = [token_header(&t)];
+    let mut held = Vec::new();
+    for _ in 0..MAX_PUBLIC_CONNECTS_PER_PRINCIPAL {
+        let m = meta("api.pc.test:443", &headers);
+        let v = super::super::decide(&ctx, m.clone()).await;
+        assert_eq!(metrics_entry(&ctx, &m, &v), "pc-mc");
+        let a = allow(v);
+        assert_eq!(Cluster::of(&a), Cluster::TcpPublic);
+        held.push(a);
+    }
+    let m = meta("api.pc.test:443", &headers);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(deny_status(&v), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(metrics_entry(&ctx, &m, &v), "pc-mc");
+    // A refusal that chose no entry (no token) is `none`.
+    let m = meta("api.pc.test:443", &[]);
+    let v = super::super::decide(&ctx, m.clone()).await;
+    assert_eq!(metrics_entry(&ctx, &m, &v), "none");
+}
+
+fn deny_status(v: &Verdict) -> StatusCode {
+    match v {
+        Verdict::Deny(d) => d.status,
+        Verdict::Allow(a) => panic!("expected a Deny, got {a:?}"),
+    }
+}
