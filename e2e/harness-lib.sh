@@ -650,16 +650,27 @@ harness_apply_kustomization() {
 # The overlay directory (under e2e/) the coordinator replica count selects.
 harness_overlay_dir() {
   case "${HARNESS_COORDINATOR_REPLICAS}" in
+    1) echo manifests ;;
     2) echo manifests-replicas ;;
     3) echo manifests-ha ;;
-    *) echo manifests ;;
+    *)
+      echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1, 2 or 3." >&2
+      return 1
+      ;;
   esac
 }
 
 # The coordinator mode the selected overlay runs: the 2- and 3-replica overlays set KUBECLAW_COORDINATOR_MODE=active, the
 # single-replica one leaves the default (single).
 harness_overlay_mode() {
-  if [ "${HARNESS_COORDINATOR_REPLICAS}" = 1 ]; then echo single; else echo active; fi
+  case "${HARNESS_COORDINATOR_REPLICAS}" in
+    1) echo single ;;
+    2 | 3) echo active ;;
+    *)
+      echo "REFUSING: KUBECLAW_E2E_COORDINATOR_REPLICAS='${HARNESS_COORDINATOR_REPLICAS}' must be 1, 2 or 3." >&2
+      return 1
+      ;;
+  esac
 }
 
 # A mode switch is a full stop (docs/INSTALL.md, "Running several coordinators (active mode)"), and the product enforces it: new

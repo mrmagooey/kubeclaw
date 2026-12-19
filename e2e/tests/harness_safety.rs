@@ -1973,9 +1973,21 @@ fn tests_apply_the_active_profile_s_overlay_never_a_literal_one() {
         let out = lib_bash(&sb, &format!("{set}harness_overlay_dir"));
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(stdout(&out).trim(), want, "{n:?}");
-        assert_eq!(support::overlay_dir_for(n), format!("e2e/{want}"), "{n:?}");
-        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n)), if want == "manifests" { "single" } else { "active" });
+        assert_eq!(support::overlay_dir_for(n).unwrap(), format!("e2e/{want}"), "{n:?}");
+        assert_eq!(support::overlay_mode_of(support::overlay_dir_for(n).unwrap()), if want == "manifests" { "single" } else { "active" });
     }
+    // Odd values are refused by both mappings, never silently mapped (4 was `manifests` in Rust and `active` in the shell).
+    for odd in ["0", "4", "x", "03"] {
+        let sb = Sandbox::new();
+        for func in ["harness_overlay_dir", "harness_overlay_mode"] {
+            let out = lib_bash(&sb, &format!("KUBECLAW_E2E_COORDINATOR_REPLICAS={odd}; source \"$1/harness-lib.sh\"; {func}"));
+            assert!(!out.status.success() && stderr(&out).contains("must be 1, 2 or 3"), "{func} {odd:?}: {}", stderr(&out));
+        }
+        assert!(support::overlay_dir_for(Some(odd)).is_err(), "{odd:?}");
+    }
+    assert_eq!(support::overlay_shape_of("e2e/manifests-ha"), (3, "RollingUpdate"));
+    assert_eq!(support::overlay_shape_of("e2e/manifests-replicas"), (2, "Recreate"));
+    assert_eq!(support::overlay_shape_of("e2e/manifests"), (1, "Recreate"));
     // Files that render a literal overlay but never apply it to the live e2e namespace: offline renders, a server-side dry-run, a
     // scratch namespace (ha_strategy_switch applies ONLY the coordinator Deployment into `kc-ha-strategy-probe-*`).
     const RENDER_ONLY: [&str; 6] =

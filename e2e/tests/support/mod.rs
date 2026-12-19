@@ -70,20 +70,22 @@ pub fn kube_context() -> String {
 }
 
 /// The e2e overlay (repo-relative) of the active profile, as `harness-lib.sh`'s `harness_overlay_dir` picks it from
-/// `KUBECLAW_E2E_COORDINATOR_REPLICAS`: `e2e/manifests-replicas` for 2, `e2e/manifests-ha` for 3 (the HA profile), else `e2e/manifests`.
+/// `KUBECLAW_E2E_COORDINATOR_REPLICAS`: `e2e/manifests` for 1 (or unset), `e2e/manifests-replicas` for 2, `e2e/manifests-ha` for 3
+/// (the HA profile); any other value is refused, as the harness refuses it.
 /// Every test that re-applies the overlay (or layers a component over it) must use this one: applying `e2e/manifests` over the HA
 /// profile turns its coordinator back into one single-mode replica with `Recreate` (R11b triage: egress_cni did, mid-gate).
-pub fn profile_overlay_dir() -> &'static str {
+pub fn profile_overlay_dir() -> Result<&'static str> {
     overlay_dir_for(std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok().as_deref())
 }
 
-/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety).
-pub fn overlay_dir_for(replicas: Option<&str>) -> &'static str {
-    match replicas {
-        Some("2") => "e2e/manifests-replicas",
-        Some("3") => "e2e/manifests-ha",
-        _ => "e2e/manifests",
-    }
+/// The mapping behind [`profile_overlay_dir`] (pinned against `harness_overlay_dir` by harness_safety). Unset or empty is 1.
+pub fn overlay_dir_for(replicas: Option<&str>) -> Result<&'static str> {
+    Ok(match replicas.filter(|v| !v.is_empty()).unwrap_or("1") {
+        "1" => "e2e/manifests",
+        "2" => "e2e/manifests-replicas",
+        "3" => "e2e/manifests-ha",
+        other => bail!("HARNESS_BROKEN: KUBECLAW_E2E_COORDINATOR_REPLICAS={other:?} must be 1, 2 or 3"),
+    })
 }
 
 /// The coordinator mode `dir`'s overlay runs (`harness_overlay_mode`): `single` for `e2e/manifests`, `active` for the others.
@@ -95,27 +97,43 @@ pub fn overlay_mode_of(dir: &str) -> &'static str {
     }
 }
 
-/// Refuses (HARNESS_BROKEN) when the live coordinator's mode is not the one [`profile_overlay_dir`] runs: a re-apply of the overlay
-/// would then be a mode switch, which needs a full stop (`harness_full_stop_on_mode_switch`), and usually means the test runs with
-/// the wrong `KUBECLAW_E2E_COORDINATOR_REPLICAS` for this cluster.
+/// What `dir`'s overlay declares for the coordinator Deployment: `(spec.replicas, spec.strategy.type)`. The 2-replica overlay keeps
+/// the base's `Recreate`; only the HA overlay (`deploy/components/coordinator-ha`) rolls.
+pub fn overlay_shape_of(dir: &str) -> (u32, &'static str) {
+    match dir {
+        "e2e/manifests-replicas" => (2, "Recreate"),
+        "e2e/manifests-ha" => (3, "RollingUpdate"),
+        _ => (1, "Recreate"),
+    }
+}
+
+/// Refuses (HARNESS_BROKEN) when the live coordinator is not the one [`profile_overlay_dir`] runs: its mode, its replica count or its
+/// rollout strategy differ. A re-apply of the overlay would then flip them mid-test (a mode switch needs a full stop,
+/// `harness_full_stop_on_mode_switch`; a 2-replica run against the HA cluster would silently turn it into 2 replicas with
+/// `Recreate`); it usually means the test runs with the wrong `KUBECLAW_E2E_COORDINATOR_REPLICAS` for this cluster.
 pub fn ensure_overlay_matches_live_mode() -> Result<&'static str> {
-    let dir = profile_overlay_dir();
+    let dir = profile_overlay_dir()?;
     let live = kubectl(&[
         "-n",
         NAMESPACE,
         "get",
         "deployment/coordinator",
         "-o",
-        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_COORDINATOR_MODE\")].value}",
+        "jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"KUBECLAW_COORDINATOR_MODE\")].value}|{.spec.replicas}|{.spec.strategy.type}",
     ])?;
-    let live = match live.trim() {
+    let mut f = live.trim().splitn(3, '|');
+    let mode = match f.next().unwrap_or("") {
         "" => "single",
         m => m,
     };
-    if live != overlay_mode_of(dir) {
+    let replicas = f.next().unwrap_or("");
+    let strategy = f.next().unwrap_or("");
+    let (want_replicas, want_strategy) = overlay_shape_of(dir);
+    if mode != overlay_mode_of(dir) || replicas != want_replicas.to_string() || strategy != want_strategy {
         bail!(
-            "HARNESS_BROKEN: the live coordinator runs mode `{live}` but the profile overlay {dir} (KUBECLAW_E2E_COORDINATOR_REPLICAS={:?}) \
-             runs `{}`; re-applying it would switch modes mid-test. Run with the profile's KUBECLAW_E2E_COORDINATOR_REPLICAS.",
+            "HARNESS_BROKEN: the live coordinator runs mode `{mode}`, {replicas} replica(s), strategy `{strategy}` but the profile overlay \
+             {dir} (KUBECLAW_E2E_COORDINATOR_REPLICAS={:?}) declares mode `{}`, {want_replicas} replica(s), `{want_strategy}`; \
+             re-applying it would change them mid-test. Run with the profile's KUBECLAW_E2E_COORDINATOR_REPLICAS.",
             std::env::var("KUBECLAW_E2E_COORDINATOR_REPLICAS").ok(),
             overlay_mode_of(dir)
         );

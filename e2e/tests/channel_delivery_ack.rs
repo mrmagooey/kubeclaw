@@ -54,8 +54,8 @@ impl Drop for ScheduleGuard {
 }
 
 /// True on the active-mode (HA) profiles, where an acked End is kept as a tombstone instead of deleted.
-fn active_mode() -> bool {
-    overlay_mode_of(profile_overlay_dir()) == "active"
+fn active_mode() -> Result<bool> {
+    Ok(overlay_mode_of(profile_overlay_dir()?) == "active")
 }
 
 /// SQL for an acked End tombstone (`channel_outbound::ack_keep`): state `sent`, frame nulled, and `done_at` set by the ack's own
@@ -73,13 +73,13 @@ const SENT_START: &str = "kind = 'start' AND state = 'sent'";
 fn outbound_rows(pending_only: bool) -> Result<usize> {
     let filter = if pending_only {
         // Active mode also holds pending Start rows; the stored End is the pending `end`. Single mode: the old check, every pending row.
-        if active_mode() {
+        if active_mode()? {
             " AND state = 'pending' AND kind = 'end'"
         } else {
             " AND state = 'pending'"
         }
         .to_string()
-    } else if active_mode() {
+    } else if active_mode()? {
         format!(" AND NOT ({ACKED_END}) AND NOT ({SENT_START})")
     } else {
         String::new()
@@ -163,7 +163,7 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
         || format!("pending rows = {:?}", outbound_rows(true)),
     )?;
 
-    let acked_before = if active_mode() { acked_end_rows()? } else { 0 };
+    let acked_before = if active_mode()? { acked_end_rows()? } else { 0 };
 
     // 3. Restart the coordinator: the stored End must survive it.
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
@@ -189,7 +189,7 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
         },
     )?;
 
-    if active_mode() {
+    if active_mode()? {
         // The scheduled End was acked (a tombstone with done_at after sent_at), not merely claimed.
         assert!(
             acked_end_rows()? > acked_before,
