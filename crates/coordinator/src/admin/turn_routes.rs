@@ -49,7 +49,7 @@ strict_page!(ListTurnsQuery);
 
 /// One live turn before it is rendered: a `turn` row (with its `cancelling`) or an in-memory turn.
 enum Live {
-    Row(kubeclaw_store::turn::TurnRow, bool),
+    Row(Box<kubeclaw_store::turn::TurnRow>, bool),
     Local(TurnInfo),
 }
 
@@ -119,7 +119,7 @@ async fn cluster_entries(state: &AdminState, principal: Option<uuid::Uuid>) -> R
         .map(|r| {
             let id = r.id.to_string();
             let cancelling = r.cancel_requested_at.is_some() || local.remove(&id).is_some_and(|t| t.cancelling);
-            (seq_key(Some(r.queue_seq), &id), Live::Row(r, cancelling))
+            (seq_key(Some(r.queue_seq), &id), Live::Row(Box::new(r), cancelling))
         })
         .collect();
     out.extend(local.into_values().map(|t| (seq_key(None, &t.turn_id), Live::Local(t))));
