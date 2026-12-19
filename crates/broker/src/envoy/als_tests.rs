@@ -252,6 +252,7 @@ fn log_entry(s: &Shape<'_>) -> HttpAccessLogEntry {
         response: Some(HttpResponseProperties {
             response_code: Some(s.code),
             response_body_bytes: s.received,
+            response_code_details: s.details.to_string(),
             ..Default::default()
         }),
         ..Default::default()
@@ -940,6 +941,7 @@ fn a_local_reply_is_counted_once_under_the_first_path_segment_label() {
             flags,
             code,
             path,
+            details: "request_payload_too_large",
             ..Default::default()
         })
     };
@@ -986,4 +988,66 @@ fn the_probe_keeps_only_the_first_segment() {
     assert_eq!(first_segment_probe("/s/uuid/x?q"), "/s/");
     assert_eq!(first_segment_probe("/s"), "/s");
     assert_eq!(first_segment_probe(""), "/");
+}
+
+#[test]
+fn control_routes_and_upstream_answers_without_a_slot_are_not_metered() {
+    let r = rig();
+    let none_before = requests("none", "ok");
+    for path in ["/healthz", "/keys", "/keys.jwks", "/verify/abc"] {
+        let mut e = log_entry(&Shape {
+            code: 200,
+            details: "via_upstream",
+            path,
+            ..Default::default()
+        });
+        e.common_properties.as_mut().unwrap().route_name = CONTROL_ROUTE.into();
+        r.feed(1, &[e]);
+        // Even a control-route entry that claims a local-reply detail is not metered.
+        let mut e = log_entry(&Shape {
+            code: 503,
+            details: "upstream_reset_before_response_started",
+            path,
+            ..Default::default()
+        });
+        e.common_properties.as_mut().unwrap().route_name = CONTROL_ROUTE.into();
+        r.feed(1, &[e]);
+    }
+    // No details at all, or via_upstream on another route: nothing proves Envoy answered.
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            code: 200,
+            details: "",
+            ..Default::default()
+        })],
+    );
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            code: 200,
+            details: "via_upstream",
+            ..Default::default()
+        })],
+    );
+    assert_eq!(requests("none", "ok"), none_before);
+}
+
+#[test]
+fn a_websocket_that_ended_with_no_response_is_not_audited_relayed() {
+    let r = rig();
+    let ws = who_info("w-gone", Some(CapKind::WebSocket), Route::WebSocket, 104);
+    r.take(&ws, 8);
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            slot: Some(&ws.encode()),
+            code: 0,
+            ..Default::default()
+        })],
+    );
+    assert!(lines_with("entry=w-gone ")
+        .iter()
+        .all(|l| !l.contains("relayed")));
+    assert_eq!(r.book.open_count(), 0);
 }

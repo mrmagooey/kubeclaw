@@ -35,6 +35,9 @@ use crate::proxy::{audit_line, public_audit_line, AppState, PublicDecision};
 
 /// The dynamic-metadata namespace ext_authz files `CheckResponse.dynamic_metadata` under
 /// (`testkit::SLOT_METADATA_NAMESPACE`, with `SLOT_CARRIER == DynamicMetadata`).
+/// The `name:` of the control routes in `envoy.yaml` (ext_authz disabled, never metered).
+pub const CONTROL_ROUTE: &str = "control";
+
 pub const SLOT_NAMESPACE: &str = "envoy.filters.http.ext_authz";
 
 /// Re-adoption is allowed only this long after the process started or after an access-log stream (re)connected.
@@ -386,7 +389,7 @@ impl AlsService {
             // No slot: an Allow always carries one, so a final entry without it is a reply Envoy made itself (the
             // 413 of the buffer filter, an ext_authz error or timeout, an overload 503).
             if kind == EntryKind::Close {
-                self.local_reply(e);
+                self.local_reply(e, common);
             }
             return;
         };
@@ -405,7 +408,17 @@ impl AlsService {
 
     /// Counts a reply Envoy made itself, as the Rust plane counts the same refusal, under the label of the FIRST path
     /// segment only (the rule of `decision::path_entry_label`). Nothing else of the path or query is kept.
-    fn local_reply(&self, e: &HttpAccessLogEntry) {
+    fn local_reply(&self, e: &HttpAccessLogEntry, common: &AccessLogCommon) {
+        // Only a reply Envoy itself generated: its response code details name the local reply (`via_upstream` is an
+        // upstream answer). The control routes (`/keys`, `/healthz`, ...; route name `control`) are never metered,
+        // as on the Rust plane.
+        let details = e
+            .response
+            .as_ref()
+            .map_or("", |r| r.response_code_details.as_str());
+        if common.route_name == CONTROL_ROUTE || details.is_empty() || details == "via_upstream" {
+            return;
+        }
         let code = e
             .response
             .as_ref()
@@ -512,7 +525,7 @@ impl AlsService {
             // The upstream never accepted: the Rust handler writes a refusal line and no close line.
             (true, Some(reason), false) => audit_failure(info, reason),
             // A websocket upgrade the upstream answered normally (not 101): Rust writes `relayed`, no close line.
-            (true, None, false) if info.route == Route::WebSocket && code != 101 => {
+            (true, None, false) if info.route == Route::WebSocket && code != 0 && code != 101 => {
                 let (who, entry) = (who_of(info), info.entry.as_str());
                 audit_tunnel("ws", who, entry, &info.audit.dest, "relayed", None);
             }

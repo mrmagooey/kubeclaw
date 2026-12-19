@@ -167,19 +167,23 @@ static_resources:
               domains: ["*"]
               routes:
               # (1) control routes: FIXED cluster, no ext_authz (spike R2-1 case b).
-              - match: {path: /keys}
+              - name: control
+                match: {path: /keys}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: &control
                   envoy.filters.http.ext_authz:
                     "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                     disabled: true
-              - match: {path: /keys.jwks}
+              - name: control
+                match: {path: /keys.jwks}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: *control
-              - match: {path: /healthz}
+              - name: control
+                match: {path: /healthz}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: *control
-              - match: {prefix: /verify/}
+              - name: control
+                match: {prefix: /verify/}
                 route: {cluster: broker_router, timeout: 0s}
                 typed_per_filter_config: *control
               # (2) CONNECT: tunnel idle 300 s (Rust truth, Decision 5), no buffer.
