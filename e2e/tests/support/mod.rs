@@ -857,6 +857,82 @@ pub fn coordinator_logs_all() -> Result<String> {
     ])
 }
 
+/// `(name, podIP)` of every coordinator pod that is not terminating, sorted by name.
+pub fn coordinator_pods() -> Result<Vec<(String, String)>> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        "app=coordinator",
+        "-o",
+        "jsonpath={range .items[*]}{.metadata.name}{\"|\"}{.status.podIP}{\"|\"}{.metadata.deletionTimestamp}{\"\\n\"}{end}",
+    ])?;
+    let mut pods: Vec<(String, String)> = out
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('|');
+            let (name, ip, deleting) = (f.next()?, f.next()?, f.next()?);
+            (!name.is_empty() && deleting.is_empty()).then(|| (name.to_string(), ip.to_string()))
+        })
+        .collect();
+    pods.sort();
+    Ok(pods)
+}
+
+/// One coordinator pod's own `/metrics` (9004) through a port-forward to the pod (the NetworkPolicy does not see a port-forward).
+pub fn coordinator_pod_metrics(pod: &str) -> Result<String> {
+    let pf = PortForward::start_target(NAMESPACE, &format!("pod/{pod}"), 9004)?;
+    reqwest::blocking::Client::new()
+        .get(format!("http://127.0.0.1:{}/metrics", pf.local_port))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .with_context(|| format!("scraping {pod}'s /metrics through a port-forward"))
+}
+
+/// The podIP of a coordinator whose own `/metrics` has `series` (a name with its exact label set) at `min` or more. The metrics
+/// are per process: on the HA profile a turn is counted by whichever of the three replicas ran it, so a test that probes the
+/// metrics listener over the network must probe that replica. One replica: that pod (or an error naming the values seen).
+pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
+    let mut seen = Vec::new();
+    for (name, ip) in coordinator_pods()? {
+        let body = coordinator_pod_metrics(&name)?;
+        let value = body
+            .lines()
+            .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if value >= min && !ip.is_empty() {
+            return Ok(ip);
+        }
+        seen.push(format!("{name}={value}"));
+    }
+    bail!("no coordinator pod has `{series}` >= {min}: {seen:?}")
+}
+
+/// `GET <path>` (an admin list route answering `{items, next_cursor}`) on EVERY coordinator pod's admin listener with `token`, the
+/// items concatenated. Lists of live, in-process state (`/admin/turns`) show only the serving coordinator's entries (ADMIN-API),
+/// so a test that must see a turn wherever it runs asks every replica. Sessions live in Postgres: one token works on all of them.
+pub fn admin_list_on_every_coordinator(token: &str, path: &str) -> Result<Vec<serde_json::Value>> {
+    let mut items = Vec::new();
+    for (name, _) in coordinator_pods()? {
+        let pf = PortForward::start_target(NAMESPACE, &format!("pod/{name}"), 9002)?;
+        let body: serde_json::Value = reqwest::blocking::Client::new()
+            .get(format!("http://127.0.0.1:{}{path}", pf.local_port))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .with_context(|| format!("GET {path} on {name}"))?;
+        items.extend(body["items"].as_array().cloned().unwrap_or_default());
+    }
+    Ok(items)
+}
+
 /// Counts `deployment_logs(deployment)`'s lines matching `matches` right
 /// now. Paired with `wait_for_a_new_matching_log_line` below for the
 /// standard "assert a log line appeared as a result of THIS test's own
