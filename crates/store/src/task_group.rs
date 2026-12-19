@@ -227,11 +227,23 @@ pub async fn due_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<GroupRo
 /// One failed attempt: `delivery_attempts += 1`, `next_attempt_at` backs off exactly like a row (`task::delivery_backoff_secs`).
 /// `None` = the group is no longer open (someone else finished it).
 pub async fn defer_group(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<i32>> {
+    defer_group_where(pool, id, false).await
+}
+
+/// [`defer_group`] of a group that is STILL due (`next_attempt_at <= now()`), a compare-and-set (see `task::defer_delivery_if_due`):
+/// several replicas reading one due group count one attempt. `None` = not open or not due any more.
+pub async fn defer_group_if_due(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<i32>> {
+    defer_group_where(pool, id, true).await
+}
+
+async fn defer_group_where(pool: &PgPool, id: uuid::Uuid, only_due: bool) -> anyhow::Result<Option<i32>> {
     let mut tx = pool.begin().await?;
     let attempts: Option<i32> = sqlx::query_scalar(
-        "SELECT delivery_attempts FROM task_group WHERE id = $1 AND status = 'open' FOR UPDATE",
+        "SELECT delivery_attempts FROM task_group WHERE id = $1 AND status = 'open' \
+         AND (NOT $2 OR next_attempt_at <= now()) FOR UPDATE",
     )
     .bind(id)
+    .bind(only_due)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(before) = attempts else {

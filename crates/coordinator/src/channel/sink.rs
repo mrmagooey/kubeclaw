@@ -408,6 +408,14 @@ impl OutboundSink for RegistryOutboundSink {
         }
     }
 
+    async fn session_place(&self, instance_id: &str) -> crate::turn::SessionPlace {
+        match self.active.get() {
+            Some(active) => active.session_place(instance_id).await,
+            None if self.registry.has_session(instance_id) => crate::turn::SessionPlace::Here,
+            None => crate::turn::SessionPlace::Nowhere,
+        }
+    }
+
     async fn may_fire_schedule(&self, instance_id: &str, due_since: chrono::DateTime<chrono::Utc>) -> bool {
         match self.active.get() {
             Some(active) => active.may_fire_schedule(instance_id, due_since).await,

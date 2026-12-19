@@ -19,7 +19,7 @@ use kubeclaw_coordinator::secrets::notice::run_notice_pass;
 use kubeclaw_coordinator::singletons::Singletons;
 use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
-use kubeclaw_coordinator::task::task_tick_and_wait;
+use kubeclaw_coordinator::task::{task_tick_and_wait, task_tick_groups_and_wait};
 use kubeclaw_coordinator::turn::dead_owner::NoProbe;
 use kubeclaw_coordinator::turn::{OutboundSink, TurnDeps};
 use kubeclaw_coordinator::ConnectionRegistry;
@@ -252,11 +252,20 @@ async fn single_mode_schedules_fire_without_a_session_as_before() {
     );
 }
 
-#[tokio::test]
-async fn task_deliveries_fire_on_the_session_holder_only_and_defer_without_a_session() {
-    let w = halted(2).await;
-    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+/// The task world on `w`'s database: one completed task of conversation `c1` on `chan-1`, whose stored credential is the fixture hash (a
+/// session registers only after the credential re-check).
+async fn task_on_chan1(
+    w: &World,
+) -> (
+    kubeclaw_store::task::TaskRow,
+    kubeclaw_store::conversation::ConversationId,
+) {
     let t = task_world(&w.pool, serde_json::json!({"tasks": true}), true).await;
+    sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
+        .bind(outbound_world::HASH)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let row = completed_task(
         &w.pool,
         t.principal,
@@ -266,44 +275,205 @@ async fn task_deliveries_fire_on_the_session_holder_only_and_defer_without_a_ses
         false,
     )
     .await;
-    let attempts = |pool: PgPool| async move {
-        sqlx::query_scalar::<_, i32>("SELECT delivery_attempts FROM task WHERE id = $1")
-            .bind(row.id.0)
-            .fetch_one(&pool)
+    (row, t.conv)
+}
+
+/// `(delivery_attempts, next_attempt_at, xmin)` of a task row: the xmin changes with any write.
+async fn delivery_state(
+    pool: &PgPool,
+    id: kubeclaw_store::task::TaskId,
+) -> (i32, Option<chrono::DateTime<Utc>>, String) {
+    sqlx::query_as("SELECT delivery_attempts, next_attempt_at, xmin::text FROM task WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_replica_without_the_session_leaves_a_due_task_untouched_and_the_holder_delivers_it_on_its_next_tick(
+) {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (row, _) = task_on_chan1(&w).await;
+    let _s = b.attach("chan-1", Features::default()).await;
+    let before = delivery_state(&w.pool, row.id).await;
+    assert_eq!(before.0, 0);
+
+    // A holds no session of chan-1 and B does: A leaves the row exactly as it was (no attempt, no backoff, no write).
+    let (da, db) = (
+        active_deps_for(&w.pool, a.sink.clone()),
+        active_deps_for(&w.pool, b.sink.clone()),
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            tokio::time::timeout(HANG, task_tick_and_wait(&da))
+                .await
+                .unwrap(),
+            vec![(row.id, DeliveryOutcome::NotHere)]
+        );
+    }
+    assert_eq!(
+        delivery_state(&w.pool, row.id).await,
+        before,
+        "A wrote nothing to the row"
+    );
+    // B's very next tick delivers it: nothing pushed the row out of the due window.
+    assert_eq!(
+        tokio::time::timeout(HANG, task_tick_and_wait(&db))
             .await
-            .unwrap()
+            .unwrap(),
+        vec![(row.id, DeliveryOutcome::Started)]
+    );
+    let (attempts, _, _) = delivery_state(&w.pool, row.id).await;
+    assert_eq!(attempts, 0, "delivered with no attempt spent");
+}
+
+#[tokio::test]
+async fn a_replica_without_the_session_leaves_a_due_task_group_untouched_and_the_holder_delivers_it(
+) {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (first, conv) = task_on_chan1(&w).await;
+    let second = completed_task(
+        &w.pool,
+        first.principal,
+        "c1",
+        "x2",
+        serde_json::json!([{"type": "text", "text": "s"}]),
+        false,
+    )
+    .await;
+    let group = match kubeclaw_store::task_group::join_group(
+        &w.pool,
+        first.principal,
+        "chan-1",
+        "c1",
+        conv,
+        &[first.id, second.id],
+        3600,
+    )
+    .await
+    .unwrap()
+    {
+        kubeclaw_store::task_group::JoinOutcome::Joined { group } => group,
+        other => panic!("{other:?}"),
     };
+    let _s = b.attach("chan-1", Features::default()).await;
+    let state = |pool: PgPool| async move {
+        sqlx::query_as::<_, (i32, Option<chrono::DateTime<Utc>>, String)>(
+            "SELECT delivery_attempts, next_attempt_at, xmin::text FROM task_group WHERE id = $1",
+        )
+        .bind(group)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (da, db) = (
+        active_deps_for(&w.pool, a.sink.clone()),
+        active_deps_for(&w.pool, b.sink.clone()),
+    );
+    // The first pass marks the group ready (a write any replica may make); from then on A leaves it alone.
+    let (_, groups) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&da))
+        .await
+        .unwrap();
+    assert_eq!(groups, vec![(group, DeliveryOutcome::NotHere)]);
+    let before = state(w.pool.clone()).await;
+    assert_eq!(before.0, 0);
+    let (_, groups) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&da))
+        .await
+        .unwrap();
+    assert_eq!(groups, vec![(group, DeliveryOutcome::NotHere)]);
+    assert_eq!(
+        state(w.pool.clone()).await,
+        before,
+        "A wrote nothing to the group"
+    );
+    let (_, groups) = tokio::time::timeout(HANG, task_tick_groups_and_wait(&db))
+        .await
+        .unwrap();
+    assert_eq!(groups, vec![(group, DeliveryOutcome::Started)]);
+    assert_eq!(
+        state(w.pool.clone()).await.0,
+        0,
+        "delivered with no attempt spent"
+    );
+}
+
+#[tokio::test]
+async fn with_no_session_anywhere_a_task_defers_without_an_escape_and_the_session_holder_then_delivers(
+) {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (row, _) = task_on_chan1(&w).await;
     let make_due = || async {
-        sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 hour' WHERE id = $1")
             .bind(row.id.0)
             .execute(&w.pool)
             .await
             .unwrap();
     };
-
     // No session anywhere: it defers (one counted attempt), with no 10 s escape however old it is.
+    make_due().await;
     assert_eq!(
-        task_tick_and_wait(&deps_for(&w.pool, a.sink.clone())).await,
+        task_tick_and_wait(&active_deps_for(&w.pool, a.sink.clone())).await,
         vec![(row.id, DeliveryOutcome::Deferred)]
     );
-    assert_eq!(attempts(w.pool.clone()).await, 1);
-    // A session on B: A still defers, B starts the follow-up. The session proves the instance's stored credential (it registers only
-    // after the credential re-check).
-    sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
-        .bind(outbound_world::HASH)
-        .execute(&w.pool)
-        .await
-        .unwrap();
+    assert_eq!(delivery_state(&w.pool, row.id).await.0, 1);
+    // A session on B: B starts the follow-up once the row is due again.
     let _s = b.attach("chan-1", Features::default()).await;
     make_due().await;
     assert_eq!(
-        task_tick_and_wait(&deps_for(&w.pool, a.sink.clone())).await,
-        vec![(row.id, DeliveryOutcome::Deferred)]
-    );
-    make_due().await;
-    assert_eq!(
-        task_tick_and_wait(&deps_for(&w.pool, b.sink.clone())).await,
+        task_tick_and_wait(&active_deps_for(&w.pool, b.sink.clone())).await,
         vec![(row.id, DeliveryOutcome::Started)]
+    );
+}
+
+#[tokio::test]
+async fn with_no_session_anywhere_two_replicas_that_both_read_the_due_row_count_one_attempt() {
+    let w = halted(2).await;
+    let (a, b) = (&w.replicas[0], &w.replicas[1]);
+    let (row, _) = task_on_chan1(&w).await;
+    let (da, db) = (
+        active_deps_for(&w.pool, a.sink.clone()),
+        active_deps_for(&w.pool, b.sink.clone()),
+    );
+    // The test holds the row lock, so both replicas read the row as due and then wait at the deferral's row lock: the order of two
+    // ticks that start together, forced.
+    let mut blocker = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM task WHERE id = $1 FOR UPDATE")
+        .bind(row.id.0)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let both = async { tokio::join!(task_tick_and_wait(&da), task_tick_and_wait(&db)) };
+    let release = async {
+        outbound_world::until("both deferrals to wait on the row lock", || async {
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%FROM task WHERE id = $1%FOR UPDATE%'",
+            )
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+            n >= 2
+        })
+        .await;
+        blocker.commit().await.unwrap();
+    };
+    let ((one, two), ()) = tokio::time::timeout(HANG, async { tokio::join!(both, release) })
+        .await
+        .unwrap();
+    assert_eq!(one, vec![(row.id, DeliveryOutcome::Deferred)]);
+    assert_eq!(two, vec![(row.id, DeliveryOutcome::Deferred)]);
+    let (attempts, next, _) = delivery_state(&w.pool, row.id).await;
+    assert_eq!(
+        attempts, 1,
+        "one attempt per due window, as one replica would count"
+    );
+    let backoff = next.unwrap() - Utc::now();
+    assert!(
+        backoff <= chrono::Duration::seconds(5),
+        "the first backoff step, not a doubled one: {backoff}"
     );
 }
 

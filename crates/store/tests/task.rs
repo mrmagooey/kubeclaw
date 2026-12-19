@@ -2939,3 +2939,40 @@ async fn tool_of_returns_origin_tool() {
     assert_eq!(task::tool_of(&w.pool, "capability", "echo", "t-2").await.unwrap(), Some(None));
     assert_eq!(task::tool_of(&w.pool, "capability", "echo", "nope").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn a_due_only_deferral_counts_once_per_due_window_and_never_touches_a_row_that_is_not_due() {
+    let w = world().await;
+    created(&w, "echo", "due-only").await;
+    let row = match task::complete_task(&w.pool, "capability", "echo", "due-only", &json!([]), false, task::ResultFiltered::None)
+        .await
+        .unwrap()
+    {
+        CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // Due: it counts one attempt and backs off exactly like `defer_delivery`.
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), Some(1));
+    let deferred = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    let wait = (deferred.next_attempt_at.unwrap() - Utc::now()).num_seconds();
+    assert!((3..=6).contains(&wait), "first backoff is about 5 s, got {wait}");
+    // Not due any more (a peer deferred it): no attempt, no new backoff.
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), None);
+    let again = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!((again.delivery_attempts, again.next_attempt_at), (1, deferred.next_attempt_at));
+    // Due again: the second step of the backoff.
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), Some(2));
+    // A row that is no longer pending is never touched.
+    assert!(task::mark_undeliverable(&w.pool, row.id, "conversation_gone").await.unwrap());
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), None);
+}

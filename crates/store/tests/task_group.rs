@@ -1045,3 +1045,27 @@ async fn group_injection_rows_are_never_retraction_targets() {
     let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1").bind(w.conv.0).fetch_one(&w.pool).await.unwrap();
     assert_eq!(epoch, 0, "nothing was tombstoned, so the epoch did not move");
 }
+
+#[tokio::test]
+async fn a_due_only_group_deferral_counts_once_per_due_window() {
+    let w = world().await;
+    let (a, b) = (pending_job(&w, "scan").await, pending_job(&w, "scan").await);
+    let g = joined(&w, &[a, b]).await;
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(g)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), Some(1));
+    let first = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), None, "not due: a peer already deferred it");
+    let again = task_group::get_group(&w.pool, g).await.unwrap().unwrap();
+    assert_eq!((again.delivery_attempts, again.next_attempt_at), (1, first.next_attempt_at));
+    // Due again: the second step of the backoff (the open-only condition is the one `defer_group` shares, tested above).
+    sqlx::query("UPDATE task_group SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(g)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task_group::defer_group_if_due(&w.pool, g).await.unwrap(), Some(2));
+}

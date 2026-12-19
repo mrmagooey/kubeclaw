@@ -1438,11 +1438,24 @@ pub async fn load_result_content(
 /// One failed attempt: `attempts += 1` and `next_attempt_at` backs off (R7). `None` = the row is no
 /// longer pending (someone else finished it).
 pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
+    defer_delivery_where(pool, id, false).await
+}
+
+/// [`defer_delivery`] of a row that is STILL due (`next_attempt_at <= now()`), a compare-and-set: in active mode every replica may read
+/// the same due row while no adapter session exists anywhere, and only the first of them counts the attempt and backs the row off, so
+/// the row spends attempts at the rate one replica would (HA R11). `None` = not pending or not due any more (a peer deferred it).
+pub async fn defer_delivery_if_due(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
+    defer_delivery_where(pool, id, true).await
+}
+
+async fn defer_delivery_where(pool: &PgPool, id: TaskId, only_due: bool) -> anyhow::Result<Option<i32>> {
     let mut tx = pool.begin().await?;
     let attempts: Option<i32> = sqlx::query_scalar(
-        "SELECT delivery_attempts FROM task WHERE id = $1 AND delivery_status = 'pending' FOR UPDATE",
+        "SELECT delivery_attempts FROM task WHERE id = $1 AND delivery_status = 'pending' \
+         AND (NOT $2 OR next_attempt_at <= now()) FOR UPDATE",
     )
     .bind(id.0)
+    .bind(only_due)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(before) = attempts else {
