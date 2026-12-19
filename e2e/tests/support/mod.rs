@@ -940,20 +940,34 @@ pub fn settle_follower_health<T: std::fmt::Debug>(
 /// are per process: on the HA profile a turn is counted by whichever of the three replicas ran it, so a test that probes the
 /// metrics listener over the network must probe that replica. One replica: that pod (or an error naming the values seen).
 pub fn coordinator_ip_counting(series: &str, min: f64) -> Result<String> {
-    let mut seen = Vec::new();
-    for (name, ip) in coordinator_pods()? {
-        let body = coordinator_pod_metrics(&name)?;
-        let value = body
-            .lines()
-            .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
-        if value >= min && !ip.is_empty() {
-            return Ok(ip);
-        }
-        seen.push(format!("{name}={value}"));
-    }
-    bail!("no coordinator pod has `{series}` >= {min}: {seen:?}")
+    // A series that is absent reads 0.0, so a `min` of 0 or less would match any pod.
+    ensure!(min > 0.0, "coordinator_ip_counting needs min > 0 (an absent series reads 0): {min}");
+    // The counter is bumped at turn end, which can be just after the End frame reached the client: wait for it. The pod found may
+    // have counted an earlier file's turn too; callers assert `>=` on a cumulative counter, as they did with one replica.
+    let seen = std::cell::RefCell::new(Vec::new());
+    wait_until(
+        &format!("a coordinator pod with `{series}` >= {min}"),
+        Duration::from_secs(30),
+        Duration::from_secs(2),
+        || {
+            let mut values = Vec::new();
+            for (name, ip) in coordinator_pods()? {
+                let body = coordinator_pod_metrics(&name)?;
+                let value = body
+                    .lines()
+                    .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                if value >= min && !ip.is_empty() {
+                    return Ok(Some(ip));
+                }
+                values.push(format!("{name}={value}"));
+            }
+            *seen.borrow_mut() = values;
+            Ok(None)
+        },
+        || format!("values seen: {:?}", seen.borrow()),
+    )
 }
 
 /// `GET <path>` (an admin list route answering `{items, next_cursor}`) on EVERY coordinator pod's admin listener with `token`, the
