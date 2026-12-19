@@ -53,13 +53,15 @@ impl Drop for ScheduleGuard {
     }
 }
 
-/// Rows of this instance; `pending_only` restricts to undelivered ones. The final "deleted" poll counts ALL rows so a
-/// failed or expired row cannot satisfy it.
+/// Rows of this instance that are not DONE: `pending_only` counts the undelivered Ends. Otherwise every row except a `sent` one,
+/// so a failed or expired row cannot satisfy the "acked" polls. Done is "deleted" in single mode and a `sent` tombstone in active
+/// mode (HA profile): there an acked End is kept with its frame nulled so a second End of the turn still dedupes
+/// (`channel_outbound::ack_keep`), and a Start row is claimed `sent` when it goes out; both are pruned later, not at the ack.
 fn outbound_rows(pending_only: bool) -> Result<usize> {
     let filter = if pending_only {
-        " AND state = 'pending'"
+        " AND state = 'pending' AND kind = 'end'"
     } else {
-        ""
+        " AND state <> 'sent'"
     };
     psql_scalar(&format!(
         "SELECT count(*) FROM channel_outbound WHERE channel_instance_id = '{CHANNEL}'{filter}"
