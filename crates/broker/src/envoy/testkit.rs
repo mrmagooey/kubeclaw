@@ -887,6 +887,32 @@ pub fn als_summaries() -> Vec<AlsSummary> {
         .collect()
 }
 
+/// How many recorded periodic access-log entries belong to a request whose authority contains `needle` and
+/// carry no response code yet: a stream still dialling (the flush fires before the tunnel is up).
+pub fn pending_periodic_count(wire: &[Vec<u8>], needle: &str) -> usize {
+    use super::api::envoy::data::accesslog::v3::{AccessLogType, HttpAccessLogEntry};
+    use prost::Message;
+    wire.iter()
+        .filter_map(|b| HttpAccessLogEntry::decode(b.as_slice()).ok())
+        .filter(|e| {
+            let periodic = e
+                .common_properties
+                .as_ref()
+                .is_some_and(|c| c.access_log_type == AccessLogType::DownstreamPeriodic as i32);
+            let no_code = e
+                .response
+                .as_ref()
+                .and_then(|r| r.response_code)
+                .is_none_or(|c| c == 0);
+            let named = e
+                .request
+                .as_ref()
+                .is_some_and(|r| r.authority.contains(needle));
+            periodic && no_code && named
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

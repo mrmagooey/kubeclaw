@@ -70,6 +70,11 @@ pub mod slots;
 #[cfg(feature = "test-support")]
 pub mod testkit;
 
+/// Serialises the tests that assert exact counts on the process-global `requests_total{entry="none"}` series (and
+/// the ones that write to it on purpose): the registry is shared by every test of the binary.
+#[cfg(test)]
+pub(crate) static NONE_SERIES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::api::envoy::data::accesslog::v3::{AccessLogType, HttpAccessLogEntry};

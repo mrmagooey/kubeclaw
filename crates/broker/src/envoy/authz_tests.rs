@@ -1355,6 +1355,7 @@ fn counted(entry: &str, outcome: &str) -> f64 {
 /// refuses before any handler is counted nowhere.
 #[tokio::test]
 async fn adapter_level_400s_are_counted_as_the_rust_plane_counts_them() {
+    let _series = super::super::NONE_SERIES.lock().await;
     let r = rig();
     let before = counted("none", "bad_request");
     let resp = r.check(check_req("CONNECT", "", "no-port", &[])).await;

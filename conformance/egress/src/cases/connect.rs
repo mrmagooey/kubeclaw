@@ -604,10 +604,34 @@ fn connect_idle_timeout_closes_both_kinds(plane: &dyn DataPlane) -> BoxFuture<'_
     .boxed()
 }
 
-/// How long a dial hangs before it is refused: long enough that the 2 s access-log flush of the Envoy plane fires while
-/// the dial is unfinished (it must not take it for an established tunnel), short enough to sit about 1 s clear of the
-/// 3 s SYN retransmit on both sides.
-pub(super) const SLOW_DIAL: Duration = Duration::from_millis(2000);
+/// How long a dial hangs before it is refused: past the 2 s access-log flush of the Envoy plane, so the flush fires
+/// while the dial is unfinished (it must not take it for an established tunnel; the Envoy cases assert the entry was
+/// seen), and still 0.5 s short of the 3 s SYN retransmit.
+pub(super) const SLOW_DIAL: Duration = Duration::from_millis(2500);
+
+/// On the Envoy plane (the Rust plane records no access-log wire), the decision service must have received at least one
+/// periodic entry without a response code for the request whose authority contains `needle` (the dial's host:port;
+/// the path is rewritten upstream). The defect these cases guard is taking such an entry for an established tunnel,
+/// which is untested if none arrived.
+pub(super) async fn assert_pending_periodic_seen(obs: &dyn Observe, needle: &str) {
+    if obs.data_plane_stats().is_none() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let wire = obs.wire_entries();
+        if kubeclaw_broker::envoy::testkit::pending_periodic_count(&wire, needle) > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no pre-establishment periodic access-log entry (no response code) was seen for '{needle}' before the dial \
+             was refused; the slow-dial case did not exercise the unfinished-dial path ({} entries recorded)",
+            wire.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 /// A tunnel whose dial hangs for more than the flush interval and then fails is one `denied dial_failed` audit line,
 /// one event and one `upstream_error` request: never an `allowed` line or an `ok` request.
@@ -634,7 +658,8 @@ fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<
         .expect("control connect");
         assert_eq!(control.status, 200, "control");
         let started = std::time::Instant::now();
-        let auth = format!("tun.test:{}", hole.port());
+        let hole_port = hole.port();
+        let auth = format!("tun.test:{hole_port}");
         let client = tokio::spawn(async move { connect_via(w, &auth, &[(TOKEN, &token)]).await });
         tokio::time::sleep(SLOW_DIAL).await;
         hole.release();
@@ -644,6 +669,7 @@ fn connect_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<
             "the dial was not slow"
         );
         assert_eq!(reply.status, 502, "slow dial refused");
+        assert_pending_periodic_seen(obs.as_ref(), &format!(":{hole_port}")).await;
         let line = wait_audit(obs.as_ref(), &id, "decision=denied reason=dial_failed").await;
         assert!(line.is_some(), "{:?}", obs.audit_lines(&id));
         let lines = obs.audit_lines(&id);

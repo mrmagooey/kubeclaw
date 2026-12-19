@@ -557,13 +557,14 @@ fn ws_idle_and_close_audit(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
 fn ws_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
     async move {
         let mut hole = Blackhole::new().await;
+        let hole_port = hole.port();
         let up = spawn_ws_echo(None).await;
         let (mut fx, id) = ws_fixtures("ws_slow_dial_failure_is_dial_failed", &up);
         let slow_id = format!("{id}-slow");
         let mut slow = ws_entry(&slow_id, &up, Some("up-secret"));
         slow.destination = Destination::Host {
             host: local_ip().to_string(),
-            port: hole.port(),
+            port: hole_port,
         };
         fx.entries.push(slow);
         let token = fx.token("job-1", "user:alice", &[&id, &slow_id]);
@@ -583,6 +584,7 @@ fn ws_slow_dial_failure_is_dial_failed(plane: &dyn DataPlane) -> BoxFuture<'_, (
         );
         assert!(stream.is_none());
         assert_eq!(resp.status, 502, "{}", resp.text());
+        super::connect::assert_pending_periodic_seen(obs.as_ref(), &format!(":{hole_port}")).await;
         let line = wait_audit(obs.as_ref(), &slow_id, "decision=denied reason=dial_failed").await;
         assert!(line.is_some(), "{:?}", obs.audit_lines(&slow_id));
         let lines = obs.audit_lines(&slow_id);

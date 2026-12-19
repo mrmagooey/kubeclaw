@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn anything_else_is_an_error_naming_the_variable() {
-        for bad in ["bogus", "Envoy", "envoy "] {
+        for bad in ["bogus", " ", "Envoy", "envoy "] {
             let e = DataPlane::parse(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_BROKER_DATA_PLANE"), "{e}");
         }

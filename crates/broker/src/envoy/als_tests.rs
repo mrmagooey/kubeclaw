@@ -1061,6 +1061,7 @@ fn a_local_reply_is_counted_once_under_the_first_path_segment_label() {
     r.feed(1, &[local(&["UAEX"], 413, &path)]);
     assert_eq!(requests("t-11", "bad_request"), before + 1);
     // Labels: dynamic prefix and unknown ids.
+    let _series = super::super::NONE_SERIES.blocking_lock();
     let dyn_before = requests("dynamic", "bad_request");
     let none_before = requests("none", "bad_request");
     r.feed(
@@ -1099,6 +1100,7 @@ fn the_probe_keeps_only_the_first_segment() {
 
 #[test]
 fn control_routes_and_upstream_answers_without_a_slot_are_not_metered() {
+    let _series = super::super::NONE_SERIES.blocking_lock();
     let r = rig();
     let none_before = requests("none", "ok");
     for path in ["/healthz", "/keys", "/keys.jwks", "/verify/abc"] {
