@@ -4846,3 +4846,66 @@ fn rust_render_is_unchanged_without_the_component() {
         "positive control"
     );
 }
+
+/// Renders a scratch kustomization under `<repo>/target/` (INSTALL section 2's layered operator overlay), then removes it.
+fn render_scratch_kustomization(text: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
+        "envoy-layered-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    );
+    let dir = repo_root().join("target").join(&name);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    std::fs::write(dir.join("kustomization.yaml"), text).expect("write scratch kustomization");
+    let out = std::panic::catch_unwind(|| kustomize(&format!("target/{name}")));
+    let _ = std::fs::remove_dir_all(&dir);
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+#[test]
+fn envoy_roots_follows_the_broker_image_in_a_layered_operator_overlay_with_its_own_images_block() {
+    // Both spellings an operator might put in `images:`: the production overlay's already-retargeted name, and the base name.
+    for name in ["REGISTRY/kubeclaw-broker", "kubeclaw-broker"] {
+        let text = format!(
+            "resources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {{name: {name}, newName: reg.example/b, newTag: v9}}\n"
+        );
+        let spec = pod_spec(&find_obj(
+            &yaml_docs(&render_scratch_kustomization(&text)),
+            "Deployment",
+            "broker",
+        ));
+        let broker = named(&spec["containers"], "broker")["image"].clone();
+        let init = named(&spec["initContainers"], "envoy-roots")["image"].clone();
+        assert_eq!(broker, init, "images diverge for images: name {name}");
+    }
+    // The retarget is real (not vacuously equal) for the spelling that matches.
+    let text = "resources: [../../deploy/overlays/production]\ncomponents: [../../deploy/components/envoy-egress]\nimages:\n  - {name: REGISTRY/kubeclaw-broker, newName: reg.example/b, newTag: v9}\n";
+    let spec = pod_spec(&find_obj(
+        &yaml_docs(&render_scratch_kustomization(text)),
+        "Deployment",
+        "broker",
+    ));
+    assert_eq!(
+        named(&spec["initContainers"], "envoy-roots")["image"].as_str(),
+        Some("reg.example/b:v9")
+    );
+}
+
+#[test]
+fn envoy_roots_follows_the_broker_image_when_the_component_shares_the_images_kustomization() {
+    let root = repo_root();
+    let prod = std::fs::read_to_string(root.join("deploy/overlays/production/kustomization.yaml"))
+        .unwrap();
+    let rendered = envoy_overlay_render("production");
+    let spec = pod_spec(&find_obj(&yaml_docs(&rendered), "Deployment", "broker"));
+    assert_eq!(
+        named(&spec["containers"], "broker")["image"],
+        named(&spec["initContainers"], "envoy-roots")["image"]
+    );
+    assert!(
+        prod.contains("name: kubeclaw-broker"),
+        "production images: block is the one under test"
+    );
+}

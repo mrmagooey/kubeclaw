@@ -39,6 +39,19 @@ images:
   - name: envoyproxy/envoy
     newName: envoyproxy/envoy
     newTag: distroless-v1.40.2
+replacements:
+  # envoy-roots must run the broker's image, whatever an overlay's `images:` does to it afterwards: copy the broker container's
+  # image string onto it here, so the two stay equal and any later `images:` entry retargets both.
+  - source:
+      kind: Deployment
+      name: broker
+      fieldPath: spec.template.spec.containers.[name=broker].image
+    targets:
+      - select:
+          kind: Deployment
+          name: broker
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=envoy-roots].image
 patches:
   - path: broker-patch.yaml
     target:
