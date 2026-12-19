@@ -106,7 +106,7 @@ pub struct TunnelConcurrency {
 /// strictly-private type (E0446). Callers outside this module still never
 /// construct one directly; they only ever hold and eventually `drop` the
 /// value `try_acquire` hands back.
-pub(crate) struct TunnelPermit {
+pub struct TunnelPermit {
     concurrency: Arc<TunnelConcurrency>,
     entry_id: String,
 }

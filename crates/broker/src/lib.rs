@@ -14,6 +14,7 @@ use tower::{Service, ServiceExt};
 
 pub mod catalog;
 pub mod connect;
+pub mod decision;
 pub mod dns_filter;
 pub mod dynamic;
 pub mod egress_report;
