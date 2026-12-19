@@ -26,10 +26,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::catalog::{ipv4_is_denied, CatalogEntry, Destination, ServableCatalog};
+use crate::decision::{decide, DecisionCtx, Mode, RequestMeta, Verdict};
 use crate::egress_report::{reason_word, Actor, Reason, Who};
 use crate::proxy::{escape_for_audit_line, AppState};
 use crate::public::{connect_candidates, connect_credential, parse_ipv4_literal, pick_connect_dial};
-use kubeclaw_proto::TOKEN_HEADER;
 
 /// T4 fix round 1, item 3: the seam that makes `resolve_and_check`'s DNS
 /// lookup swappable for a test double. `#[async_trait]` (not a plain
@@ -143,7 +143,7 @@ impl TunnelConcurrency {
     }
 
     #[cfg(test)]
-    fn tracked_keys(&self) -> usize {
+    pub(crate) fn tracked_keys(&self) -> usize {
         self.counts.lock().unwrap().len()
     }
 }
@@ -193,14 +193,14 @@ fn strip_one_trailing_dot(s: &str) -> &str {
 /// explicit port (RFC 7230 §5.3.3) -- no default-port inference is
 /// attempted or needed; an authority with no `:` (and therefore no parsed
 /// port) is refused (`None`), not treated as a default port.
-fn normalize_authority(authority: &str) -> Option<(String, u16)> {
+pub(crate) fn normalize_authority(authority: &str) -> Option<(String, u16)> {
     let (host, port) = authority.rsplit_once(':')?;
     let host = strip_one_trailing_dot(host).to_ascii_lowercase();
     let port: u16 = port.parse().ok()?;
     Some((host, port))
 }
 
-fn find_tunnel_entry<'a>(
+pub(crate) fn find_tunnel_entry<'a>(
     catalog: &'a ServableCatalog,
     host: &str,
     port: u16,
@@ -619,129 +619,33 @@ async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) ->
     let entry_id = entry.id.clone();
     label.clone_from(&entry_id);
 
-    // T3/T13(ii)/T19: a tunnel requires a capability token naming the
-    // entry, verified with `verify_tunnel` -- never `verify` -- so a
-    // TYP_BROKER token is structurally unable to open a tunnel no matter
-    // what credentials it names.
-    let Some(token) = req
-        .headers()
-        .get(TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-    else {
-        audit_tunnel(
-            "connect",
-            Who::ANON,
-            &entry_id,
-            &format!("{host}:{port}"),
-            "denied",
-            Some(Reason::NoCredential),
-        );
-        return plain_response(StatusCode::UNAUTHORIZED);
+    // The decision owns the token, address and cap steps (`decision/connect.rs`) and writes every refusal line.
+    let meta = RequestMeta {
+        mode: Mode::Connect,
+        method: Method::CONNECT,
+        target: authority,
+        headers: req.headers().clone(),
+        body: None,
+        peer: None,
     };
-    let claims = match state.keyring.verify_tunnel(&token) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::metrics::token_rejected(&e);
-            audit_tunnel(
-                "connect",
-                Who::ANON,
-                &entry_id,
-                &format!("{host}:{port}"),
-                "denied",
-                Some(Reason::InvalidToken),
-            );
-            return plain_response(StatusCode::FORBIDDEN);
-        }
+    let mut allow = match decide(&DecisionCtx::new(&state), meta).await {
+        Verdict::Allow(allow) => allow,
+        Verdict::Deny(deny) => return deny.into_response(),
     };
-    if !claims.creds.iter().any(|c| c == &entry_id) {
-        crate::metrics::token_rejected_with("not_authorized");
-        audit_tunnel(
-            "connect",
-            Who::of(&claims),
-            &entry_id,
-            &format!("{host}:{port}"),
-            "denied",
-            Some(Reason::NotAdmitted),
-        );
-        return plain_response(StatusCode::FORBIDDEN);
-    }
-
-    // T4/T5: resolve at connect time, check every resolved address, dial
-    // exactly the address that was checked.
-    //
-    // Task 11 fix round 1 (T7): `err.reason()` and the resolved `addr`
-    // (when `err` carries one) go straight onto the audit line -- see
-    // `CheckError`'s own doc comment for why a plain `String` error used
-    // to make a deny-list hit and a DNS failure indistinguishable on this
-    // exact path.
-    //
-    // D3 fix round 2: `exempt` is always `false` here -- Tunnel's
-    // stricter, unexempted policy is unchanged (see `resolve_and_check`'s
-    // own doc comment for why `websocket::handle`'s call site differs).
-    let dial_addr = match resolve_and_check(
-        state.resolver.as_ref(),
-        &host,
-        port,
-        &state.internal_ranges,
-        state.api_server,
-        false,
-    )
-    .await
-    {
-        Ok(addr) => addr,
-        Err(err) => {
-            let reason = err.reason();
-            let dest = match &err {
-                // The detail string is operator-diagnostic only (e.g. the
-                // resolver's own I/O error) -- it never leaves this
-                // process (never on the audit line, never in the 403 the
-                // caller gets), but is worth a plain eprintln so a real
-                // resolver failure is debuggable, not just visible as
-                // `reason=dns_failed` with no further context.
-                CheckError::Resolution(detail) => {
-                    eprintln!("kubeclaw-broker: tunnel resolve_and_check failed: {detail}");
-                    format!("{host}:{port}")
-                }
-                CheckError::Denied { addr } | CheckError::NotIpv4 { addr } => addr.to_string(),
-            };
-            audit_tunnel("connect", Who::of(&claims), &entry_id, &dest, "denied", Some(reason));
-            return plain_response(StatusCode::FORBIDDEN);
-        }
-    };
-
-    // T8: per-entry concurrency cap, checked after the token and the
-    // deny-list so a capped-out entry never leaks whether an unauthorized
-    // or denied attempt would otherwise have succeeded.
-    let Some(permit) = TunnelConcurrency::try_acquire(&state.tunnel_concurrency, &entry_id) else {
-        audit_tunnel(
-            "connect",
-            Who::of(&claims),
-            &entry_id,
-            &dial_addr.to_string(),
-            "denied",
-            Some(Reason::CapReached),
-        );
-        return plain_response(StatusCode::SERVICE_UNAVAILABLE);
-    };
-
+    let dial_addr = allow.dial[0];
+    let who = Actor::who(&allow.actor);
     let upstream = match TcpStream::connect(dial_addr).await {
         Ok(s) => s,
         Err(_) => {
-            audit_tunnel(
-                "connect",
-                Who::of(&claims),
-                &entry_id,
-                &dial_addr.to_string(),
-                "denied",
-                Some(Reason::DialFailed),
-            );
+            // `allow` (and its slot) drops here, returning the permit.
+            audit_tunnel("connect", who, &entry_id, &dial_addr.to_string(), "denied", Some(Reason::DialFailed));
             return plain_response(StatusCode::BAD_GATEWAY);
         }
     };
 
-    audit_tunnel("connect", Who::of(&claims), &entry_id, &dial_addr.to_string(), "allowed", None);
-    let actor = Actor::of(&claims);
+    audit_tunnel("connect", who, &entry_id, &dial_addr.to_string(), "allowed", None);
+    let permit = allow.cap.take().map(|slot| slot.permit);
+    let actor = allow.actor.take().unwrap_or_default();
     let idle_timeout = state.tunnel_idle_timeout;
     let open = crate::metrics::TunnelGauge::open();
 

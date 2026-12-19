@@ -270,7 +270,7 @@ async fn resolve(
                 Reason::DnsFailed,
             ))
         }
-        Err(AddrRefusal::Denied { not_ipv4 }) => {
+        Err(AddrRefusal::Denied { not_ipv4, .. }) => {
             let reason = if not_ipv4 {
                 Reason::NotIpv4
             } else {

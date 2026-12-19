@@ -1,5 +1,5 @@
 //! The decision module: every per-request decision of the Rust plane behind one `decide` function returning a
-//! `Verdict`. Static, public and dynamic path routes are migrated; the other modes answer an internal error until their task.
+//! `Verdict`. Static, public and dynamic path routes and tunnel CONNECT are migrated; the other modes answer an internal error until their task.
 
 use axum::http::StatusCode;
 
@@ -7,6 +7,7 @@ use crate::egress_report::Reason;
 use crate::proxy::AppState;
 
 pub(crate) mod address;
+mod connect;
 mod dynamic;
 mod headers;
 mod meta;
@@ -40,6 +41,9 @@ impl<'a> DecisionCtx<'a> {
 pub async fn decide(ctx: &DecisionCtx<'_>, meta: RequestMeta) -> Verdict {
     match meta.mode {
         Mode::Path => decide_path(ctx, &meta).await,
+        Mode::Connect if connect::names_tunnel_entry(ctx, &meta.target) => {
+            connect::tunnel(ctx, &meta).await
+        }
         Mode::Connect | Mode::WebSocket => internal_error(),
     }
 }

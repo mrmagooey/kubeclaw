@@ -1881,7 +1881,7 @@ mod resolver_tests {
     async fn refusal(e: &DynamicEgress, host: &str) -> Option<bool> {
         use crate::decision::address::{resolve_filtered, AddrRefusal};
         match resolve_filtered(e.address_inputs(), e.allow_private(), host, 1).await {
-            Err(AddrRefusal::Denied { not_ipv4 }) => Some(not_ipv4),
+            Err(AddrRefusal::Denied { not_ipv4, .. }) => Some(not_ipv4),
             Err(AddrRefusal::Resolution(_)) => None,
             Ok(addrs) => panic!("{host} must not be reachable in this test: {addrs:?}"),
         }

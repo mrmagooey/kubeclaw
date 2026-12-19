@@ -350,7 +350,7 @@ async fn resolve(
                 Reason::DnsFailed,
             ))
         }
-        Err(AddrRefusal::Denied { not_ipv4 }) => {
+        Err(AddrRefusal::Denied { not_ipv4, .. }) => {
             crate::metrics::dns_denied();
             let reason = if not_ipv4 {
                 Reason::NotIpv4

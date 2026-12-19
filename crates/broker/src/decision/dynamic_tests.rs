@@ -605,3 +605,31 @@ async fn dynamic_mixed_answer_survivor_order() {
     let a = allow(run(&r, meta(&format!("/s/{id}/x"), Some(&t), None)).await);
     assert_eq!(a.dial, sock(&["93.184.216.34", "93.184.216.35"], 443));
 }
+
+/// Pins the client-visible text of every dynamic coded refusal (the old `coded_refusal` test no longer does).
+#[test]
+fn dynamic_coded_refusal_texts_are_exact() {
+    let cases = [
+        (CODE_SECRET_MISSING, "secret missing"),
+        (CODE_BINDING_MISMATCH, "secret binding mismatch"),
+        (CODE_SECRET_STORE_UNAVAILABLE, "secret store unavailable"),
+        (CODE_DESTINATION_DENIED, "destination not allowed"),
+    ];
+    for (code, text) in cases {
+        let d = super::coded(StatusCode::FORBIDDEN, code, "detail", Reason::NoCredential);
+        assert_eq!(d.body, DenyBody::Coded { code, text }, "{code}");
+    }
+    let d = super::coded(
+        StatusCode::FORBIDDEN,
+        "unmapped_code",
+        "detail",
+        Reason::NoCredential,
+    );
+    assert_eq!(
+        d.body,
+        DenyBody::Coded {
+            code: "unmapped_code",
+            text: "refused"
+        }
+    );
+}
