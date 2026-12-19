@@ -62,7 +62,7 @@ async fn echo_roundtrip(stream: &mut tokio::net::TcpStream) {
 }
 
 /// Non-200 CONNECT replies carry no body: no bytes follow the head (EOF, or silence), and a `content-length` is 0.
-async fn assert_empty_body(mut reply: ConnectReply, what: &str) {
+pub(super) async fn assert_empty_body(mut reply: ConnectReply, what: &str) {
     if let Some((_, v)) = reply
         .headers
         .iter()
@@ -116,7 +116,7 @@ async fn wait_tunnels_active(obs: &dyn Observe, want: i64) -> bool {
 }
 
 /// One tunnel entry dialling `tun.test` (mapped to this host) on the echo's port.
-fn tunnel_fixtures(case: &str, port: u16) -> (Fixtures, String) {
+pub(super) fn tunnel_fixtures(case: &str, port: u16) -> (Fixtures, String) {
     let mut fx = Fixtures::new();
     let id = format!("tun-{}", slug(case));
     fx.entries.push(tunnel_entry(&id, "tun.test", port));
@@ -464,7 +464,7 @@ fn connect_tcp_literal_ip_cidr(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
 }
 
 /// Opens `n` CONNECTs, all expected 200; the streams are returned so they stay open.
-async fn open_n(
+pub(super) async fn open_n(
     w: SocketAddr,
     authority: &str,
     token: &str,

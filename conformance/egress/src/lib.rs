@@ -13,7 +13,7 @@ pub mod upstream;
 
 pub use allowlist::{check_allowlist, divergence, Divergence, DIVERGENCES, KNOWN_PLANES};
 pub use fixtures::{local_ip, slug, Fixtures};
-pub use plane::{serial, DataPlane, EgressEvent, Observe, PlaneHandle, WAIT};
+pub use plane::{serial, DataPlane, DataPlaneSignal, EgressEvent, Observe, PlaneHandle, WAIT};
 pub use planes::rust::RustPlane;
 pub use planes::stub::AcceptAllPlane;
 pub use runner::{run_area, Area, Case, CaseFn, Report, Scope};

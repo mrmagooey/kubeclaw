@@ -61,7 +61,7 @@ fn named_ws_entry(id: &str, host: &str, up: &Upstream, secret: Option<&str>) -> 
 }
 
 /// One WebSocket entry with a stamped secret, and its id.
-fn ws_fixtures(case: &str, up: &Upstream) -> (Fixtures, String) {
+pub(super) fn ws_fixtures(case: &str, up: &Upstream) -> (Fixtures, String) {
     let mut fx = Fixtures::new();
     let id = format!("ws-{}", slug(case));
     fx.secrets.put_file("up-secret", "token", SECRET);
@@ -72,7 +72,7 @@ fn ws_fixtures(case: &str, up: &Upstream) -> (Fixtures, String) {
 }
 
 /// A handshake that must be answered 101; the stream is returned.
-async fn open(w: SocketAddr, id: &str, token: &str, what: &str) -> TcpStream {
+pub(super) async fn open(w: SocketAddr, id: &str, token: &str, what: &str) -> TcpStream {
     let (resp, stream) = ws_handshake(w, &format!("/{id}/chat"), &[(TOKEN, token)])
         .await
         .unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -81,7 +81,12 @@ async fn open(w: SocketAddr, id: &str, token: &str, what: &str) -> TcpStream {
 }
 
 /// A handshake that must NOT be upgraded; returns the refusal.
-async fn refused(w: SocketAddr, target: &str, headers: &[(&str, &str)], what: &str) -> RawResp {
+pub(super) async fn refused(
+    w: SocketAddr,
+    target: &str,
+    headers: &[(&str, &str)],
+    what: &str,
+) -> RawResp {
     let (resp, stream) = ws_handshake(w, target, headers)
         .await
         .unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -464,7 +469,7 @@ fn websocket_today_cluster_local_loopback_dialled(plane: &dyn DataPlane) -> BoxF
 }
 
 /// Opens `n` pipes on `id`.
-async fn open_n(w: SocketAddr, id: &str, token: &str, n: usize) -> Vec<TcpStream> {
+pub(super) async fn open_n(w: SocketAddr, id: &str, token: &str, n: usize) -> Vec<TcpStream> {
     let mut v = Vec::new();
     for i in 0..n {
         v.push(open(w, id, token, &format!("pipe {i}")).await);

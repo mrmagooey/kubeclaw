@@ -6,6 +6,7 @@ pub mod codec;
 pub mod connect;
 pub mod dynamic;
 pub mod envoy;
+pub mod envoy_caps;
 pub mod errors;
 pub mod headers;
 pub mod observe;
@@ -24,6 +25,7 @@ pub fn all() -> Vec<Case> {
     v.extend(errors::cases());
     v.extend(codec::cases());
     v.extend(envoy::cases());
+    v.extend(envoy_caps::cases());
     v.extend(headers::cases());
     v.extend(observe::cases());
     v

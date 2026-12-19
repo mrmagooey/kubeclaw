@@ -408,6 +408,18 @@ impl EnvoyContainer {
         self.admin_get("/stats").unwrap_or_default()
     }
 
+    /// `docker pause`: Envoy stops running (no flush, no stream error) while its sockets stay open.
+    pub fn pause(&self) {
+        let _ = Command::new("docker").args(["pause", &self.name]).output();
+    }
+
+    /// `docker unpause`.
+    pub fn unpause(&self) {
+        let _ = Command::new("docker")
+            .args(["unpause", &self.name])
+            .output();
+    }
+
     /// `docker kill` (an abrupt Envoy death: no closing access-log entries).
     pub fn kill(&self) {
         let _ = Command::new("docker").args(["kill", &self.name]).output();
@@ -761,6 +773,13 @@ static ALS_WIRE: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new
 pub fn record_als_entry(entry: &super::api::envoy::data::accesslog::v3::HttpAccessLogEntry) {
     use prost::Message;
     ALS_WIRE.lock().unwrap().push(entry.encode_to_vec());
+}
+
+/// Every permit the broker holds now across the tunnel, WebSocket and public CONNECT caps (one per open slot).
+pub fn held_permits(state: &crate::proxy::AppState) -> usize {
+    state.tunnel_concurrency.total_held()
+        + state.ws_concurrency.total_held()
+        + state.public_connect_concurrency.total_held()
 }
 
 /// Forgets every recorded entry (a plane start does this).

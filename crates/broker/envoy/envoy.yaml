@@ -156,8 +156,16 @@ static_resources:
               body_format_override:
                 text_format_source: {inline_string: "request too large"}
                 content_type: text/plain
+            # overload_sheds_with_503_overloaded: with `stop_accepting_requests` active the HCM answers 503
+            # "envoy overloaded" itself, before any filter and WITHOUT setting the OM response flag (measured on
+            # v1.40.2), so the flag alone never matches. The 503 status of a local reply does: every other 503 local
+            # reply is flagged and answered by a mapper above (UAEX, UF), or is a no-healthy-upstream/overflow
+            # answer a static cluster set never gives; an upstream's own 503 is not a local reply.
             - filter:
-                response_flag_filter: {flags: ["OM"]}
+                or_filter:
+                  filters:
+                  - response_flag_filter: {flags: ["OM"]}
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 503, runtime_key: kc.local_reply_503}}}
               status_code: 503
               body: {inline_string: "overloaded"}
               body_format_override:

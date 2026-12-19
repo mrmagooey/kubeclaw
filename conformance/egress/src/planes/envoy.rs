@@ -19,41 +19,50 @@ use kubeclaw_broker::shutdown::{Shutdown, Trigger};
 
 use super::state::{build_state, init_process, ProcessObs};
 use crate::fixtures::Fixtures;
-use crate::plane::{DataPlane, EgressEvent, Observe, PlaneHandle};
+use crate::plane::{DataPlane, DataPlaneSignal, EgressEvent, Observe, PlaneHandle};
 
 /// How long a start waits for Envoy `/ready` and the decision service's gRPC port.
 const READY_WAIT: Duration = Duration::from_secs(60);
 /// How long a stopping decision service may take to release its ports.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// The decision service of one running plane.
+/// The decision service of one running plane. It runs on a runtime of its own so that stopping it ends EVERY task it
+/// spawned, the per-connection ones included, as a process exit does: tonic's connection tasks outlive their server
+/// future, and an old access-log stream left serving would keep the old slot book (and its permits) alive across a
+/// restart.
 struct Services {
     state: Arc<AppState>,
     binds: EnvoyBinds,
     trigger: Trigger,
+    rt: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
 impl Services {
     fn spawn(state: Arc<AppState>, binds: EnvoyBinds) -> Services {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("kc-decision")
+            .build()
+            .expect("decision runtime");
         let (trigger, shutdown): (Trigger, Shutdown) = Shutdown::channel();
-        let task = tokio::spawn(serve::run(state.clone(), shutdown, binds));
+        let task = rt.spawn(serve::run(state.clone(), shutdown, binds));
         Services {
             state,
             binds,
             trigger,
+            rt,
             task,
         }
     }
 
-    /// Fires shutdown and waits (bounded) for the listeners to go away.
+    /// Ends the service like a process exit (every listener, connection and task) and waits (bounded) until its
+    /// ports are free again.
     async fn stop(self) -> (Arc<AppState>, EnvoyBinds) {
-        self.trigger.fire();
-        let mut task = self.task;
-        if tokio::time::timeout(STOP_WAIT, &mut task).await.is_err() {
-            task.abort();
-            let _ = task.await;
-        }
+        self.task.abort();
+        let rt = self.rt;
+        let _ = tokio::task::spawn_blocking(move || rt.shutdown_timeout(STOP_WAIT)).await;
         (self.state, self.binds)
     }
 }
@@ -75,6 +84,7 @@ impl Drop for Guard {
         if let Some(s) = self.services.lock().unwrap().take() {
             s.trigger.fire();
             s.task.abort();
+            s.rt.shutdown_background();
         }
     }
 }
@@ -83,6 +93,7 @@ struct EnvoyObs {
     process: ProcessObs,
     container: Arc<EnvoyContainer>,
     stats: SocketAddr,
+    state: Arc<AppState>,
 }
 
 impl Observe for EnvoyObs {
@@ -115,6 +126,17 @@ impl Observe for EnvoyObs {
     }
     fn wire_entries(&self) -> Vec<Vec<u8>> {
         kubeclaw_broker::envoy::testkit::als_wire()
+    }
+    fn open_permits(&self) -> Option<usize> {
+        Some(kubeclaw_broker::envoy::testkit::held_permits(&self.state))
+    }
+    fn signal_data_plane(&self, signal: DataPlaneSignal) -> bool {
+        match signal {
+            DataPlaneSignal::Kill => self.container.kill(),
+            DataPlaneSignal::Freeze => self.container.pause(),
+            DataPlaneSignal::Thaw => self.container.unpause(),
+        }
+        true
     }
 }
 
@@ -288,6 +310,21 @@ impl DataPlane for EnvoyPlane {
     }
 
     async fn start(&self, fx: Fixtures) -> anyhow::Result<PlaneHandle> {
+        self.start_with(fx, self.heap).await
+    }
+
+    async fn start_with_heap(&self, fx: Fixtures, bytes: u64) -> anyhow::Result<PlaneHandle> {
+        self.start_with(fx, Some(bytes)).await
+    }
+
+    async fn restart_decision(&self) -> anyhow::Result<()> {
+        EnvoyPlane::restart_decision(self).await
+    }
+}
+
+impl EnvoyPlane {
+    /// One start; `heap` is the rendered `max_heap_size_bytes` (None: the production value).
+    async fn start_with(&self, fx: Fixtures, heap: Option<u64>) -> anyhow::Result<PlaneHandle> {
         init_process();
         kubeclaw_broker::envoy::testkit::clear_als_wire();
         let ports = Ports::new();
@@ -306,10 +343,11 @@ impl DataPlane for EnvoyPlane {
             .unwrap_or_else(placeholder_ca);
         let idle = idle_secs(fx.idle_timeout);
         let state = build_state(fx)?;
+        let obs_state = state.clone();
 
         let mut overrides = Overrides::for_ports(&ports);
         overrides.secs_idle = Some(idle);
-        overrides.bytes_heap = self.heap;
+        overrides.bytes_heap = heap;
         let cfg = render(ENVOY_YAML, &overrides);
 
         let services: Shared = Arc::new(Mutex::new(Some(Services::spawn(state, binds))));
@@ -330,6 +368,7 @@ impl DataPlane for EnvoyPlane {
             process: ProcessObs,
             container,
             stats: loopback(ports.stats),
+            state: obs_state,
         });
         Ok(PlaneHandle::new(loopback(ports.http), obs, guard))
     }

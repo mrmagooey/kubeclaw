@@ -157,6 +157,11 @@ impl TunnelConcurrency {
         self.counts.lock().unwrap().get(key).copied().unwrap_or(0)
     }
 
+    /// Every permit held across all keys.
+    pub(crate) fn total_held(&self) -> usize {
+        self.counts.lock().unwrap().values().sum()
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_keys(&self) -> usize {
         self.counts.lock().unwrap().len()

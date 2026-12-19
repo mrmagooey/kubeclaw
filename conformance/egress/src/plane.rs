@@ -39,6 +39,24 @@ pub trait Observe: Send + Sync {
     fn wire_entries(&self) -> Vec<Vec<u8>> {
         Vec::new()
     }
+    /// How many cap permits the decision service holds now (the Envoy plane; `None` elsewhere).
+    fn open_permits(&self) -> Option<usize> {
+        None
+    }
+    /// Acts on the running data plane's process (the Envoy plane); false when the plane cannot.
+    fn signal_data_plane(&self, _signal: DataPlaneSignal) -> bool {
+        false
+    }
+}
+
+/// What a case may do to the process that moves the bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataPlaneSignal {
+    /// An abrupt death: no closing access-log entries, the access-log stream breaks.
+    Kill,
+    /// Frozen with its sockets open: no flushes, no stream error.
+    Freeze,
+    Thaw,
 }
 
 /// A running plane. Dropping it tears the plane down.
@@ -67,6 +85,14 @@ impl PlaneHandle {
 pub trait DataPlane: Send + Sync {
     fn name(&self) -> &'static str;
     async fn start(&self, fx: Fixtures) -> anyhow::Result<PlaneHandle>;
+    /// `start` with the data plane's memory budget cut to `bytes` (the Envoy plane's overload manager).
+    async fn start_with_heap(&self, _fx: Fixtures, _bytes: u64) -> anyhow::Result<PlaneHandle> {
+        anyhow::bail!("{}: a memory budget cannot be set", self.name())
+    }
+    /// Restarts the decision service of the running start on the same ports and state (the Envoy plane).
+    async fn restart_decision(&self) -> anyhow::Result<()> {
+        anyhow::bail!("{}: the decision service cannot be restarted", self.name())
+    }
 }
 
 /// Process-wide guard: the broker's metrics gauges and log sinks are process-global, so every test that starts a plane
