@@ -14,10 +14,10 @@ pub enum DataPlane {
 }
 
 impl DataPlane {
-    /// `None` and `rust` select the Rust plane, `envoy` the Envoy plane, anything else is an error naming the variable.
+    /// `None`, the empty string and `rust` select the Rust plane, `envoy` the Envoy plane, anything else is an error naming the variable.
     pub fn parse(raw: Option<&str>) -> anyhow::Result<DataPlane> {
         match raw {
-            None | Some("rust") => Ok(DataPlane::Rust),
+            None | Some("") | Some("rust") => Ok(DataPlane::Rust),
             Some("envoy") => Ok(DataPlane::Envoy),
             Some(other) => anyhow::bail!(
                 "KUBECLAW_BROKER_DATA_PLANE is '{other}'; it must be 'rust' (default) or 'envoy'"
@@ -110,6 +110,10 @@ mod tests {
         assert_eq!(DataPlane::parse(None).unwrap(), DataPlane::Rust);
         assert_eq!(DataPlane::parse(Some("rust")).unwrap(), DataPlane::Rust);
         assert_eq!(DataPlane::parse(Some("envoy")).unwrap(), DataPlane::Envoy);
+        assert_eq!(DataPlane::parse(Some("")).unwrap(), DataPlane::Rust);
+        assert!(resolve(&lookup(&[("KUBECLAW_BROKER_DATA_PLANE", "")]))
+            .unwrap()
+            .is_none());
         assert!(resolve(&lookup(&[])).unwrap().is_none());
         assert!(resolve(&lookup(&[("KUBECLAW_BROKER_DATA_PLANE", "rust")]))
             .unwrap()
@@ -118,7 +122,7 @@ mod tests {
 
     #[test]
     fn anything_else_is_an_error_naming_the_variable() {
-        for bad in ["bogus", "", "Envoy", "envoy "] {
+        for bad in ["bogus", "Envoy", "envoy "] {
             let e = DataPlane::parse(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_BROKER_DATA_PLANE"), "{e}");
         }

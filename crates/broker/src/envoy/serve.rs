@@ -1,9 +1,11 @@
 //! The broker's Envoy-mode listeners (spec 5.9): ext_authz, access-log and `grpc.health.v1` on loopback, the control
 //! router on loopback, and a health-only listener. The Rust plane's 8443 is NOT bound; Envoy owns it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use tonic::{Request, Response, Status, Streaming};
@@ -68,9 +70,23 @@ pub fn warn_body_positions(entries: &[CatalogEntry]) {
     }
 }
 
-/// The health-only listener's router: `GET /healthz` and nothing else.
-pub fn health_router() -> Router {
-    Router::new().route("/healthz", get(|| async { "ok" }))
+/// The health-only listener's router: `GET /healthz` and nothing else. It answers 200 `ok` once `ready` is set (the
+/// gRPC listener accepts and reports SERVING) and 503 `not ready` before, so the pod is not Ready while Envoy's
+/// ext_authz cluster would still fail its health check.
+pub fn health_router(ready: Arc<AtomicBool>) -> Router {
+    Router::new().route(
+        "/healthz",
+        get(move || {
+            let ready = ready.clone();
+            async move {
+                if ready.load(Ordering::Acquire) {
+                    (StatusCode::OK, "ok")
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                }
+            }
+        }),
+    )
 }
 
 async fn bind(name: &str, addr: std::net::SocketAddr) -> anyhow::Result<tokio::net::TcpListener> {
@@ -79,12 +95,18 @@ async fn bind(name: &str, addr: std::net::SocketAddr) -> anyhow::Result<tokio::n
         .map_err(|e| anyhow::anyhow!("binding the {name} listener on {addr}: {e}"))
 }
 
-/// Runs the gRPC server until `shutdown`, then gives open streams [`GRPC_SHUTDOWN_GRACE`].
+/// Serves gRPC from the already-bound `listener` until `shutdown`, then gives open streams [`GRPC_SHUTDOWN_GRACE`].
+/// Sets `ready` once every service reports SERVING; the listener is bound, so a check made at once is queued, not
+/// refused.
 async fn serve_grpc(
     state: Arc<AppState>,
-    addr: std::net::SocketAddr,
+    listener: tokio::net::TcpListener,
     shutdown: Shutdown,
+    ready: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .map_err(|e| anyhow::anyhow!("the gRPC listener on {addr}: {e}"))?;
     let book = Arc::new(SlotBook::new(Instant::now, SLOT_TTL));
     let als = Arc::new(AlsService::new(state.clone(), book.clone()));
     let expiry = als.spawn_expiry(EXPIRY_TICK);
@@ -98,7 +120,8 @@ async fn serve_grpc(
         .add_service(health)
         .add_service(AuthorizationServer::new(AuthzService::new(state, book)))
         .add_service(AccessLogServiceServer::new(SharedAls(als)))
-        .serve_with_shutdown(addr, shutdown.clone().wait());
+        .serve_with_incoming_shutdown(incoming, shutdown.clone().wait());
+    ready.store(true, Ordering::Release);
     let grace = async {
         shutdown.wait().await;
         tokio::time::sleep(GRPC_SHUTDOWN_GRACE).await;
@@ -132,17 +155,17 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let router = bind("control router", binds.router).await?;
     let health = bind("health", binds.health).await?;
-    // The gRPC bind happens inside tonic; probe it first so a clash fails here with a clear message.
-    drop(bind("authz", binds.authz).await?);
+    let authz = bind("authz", binds.authz).await?;
+    let ready = Arc::new(AtomicBool::new(false));
     println!(
         "kubeclaw-broker: envoy data plane; authz on {}, router on {}, health on {}",
         binds.authz, binds.router, binds.health
     );
     let control = build_control_router(state.clone());
     tokio::try_join!(
-        serve_grpc(state, binds.authz, shutdown.clone()),
+        serve_grpc(state, authz, shutdown.clone(), ready.clone()),
         serve_http(router, control, shutdown.clone()),
-        serve_http(health, health_router(), shutdown),
+        serve_http(health, health_router(ready), shutdown),
     )
     .map(|_| ())
 }
@@ -150,6 +173,29 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
+
+    async fn healthz(ready: bool) -> (StatusCode, String) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let app = health_router(flag.clone());
+        flag.store(ready, Ordering::Release);
+        let req = axum::http::Request::get("/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn healthz_is_503_until_the_ready_flag_is_set() {
+        assert_eq!(
+            healthz(false).await,
+            (StatusCode::SERVICE_UNAVAILABLE, "not ready".into())
+        );
+        assert_eq!(healthz(true).await, (StatusCode::OK, "ok".into()));
+    }
 
     fn entries() -> Vec<CatalogEntry> {
         let cred = serde_json::json!({"kind": "Secret", "name": "s", "key": "k"});

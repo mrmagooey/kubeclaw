@@ -502,6 +502,109 @@ fn cluster_matrix() {
 }
 
 #[test]
+fn no_virtual_host_carries_per_filter_config_and_ext_authz_has_no_filter_enabled() {
+    let d = doc();
+    let mut vhosts = 0;
+    for l in seq(path(&d, "static_resources.listeners")) {
+        for fc in seq(at(l, "filter_chains")) {
+            for f in seq(at(fc, "filters")) {
+                for vh in seq(path(f, "typed_config.route_config.virtual_hosts")) {
+                    vhosts += 1;
+                    assert!(
+                        vh.get("typed_per_filter_config").is_none(),
+                        "virtual host {} carries typed_per_filter_config",
+                        s(at(vh, "name"))
+                    );
+                }
+            }
+        }
+    }
+    assert!(vhosts >= 3, "visited only {vhosts} virtual hosts");
+    let c = at(http_filter(&d, AUTHZ), "typed_config");
+    for k in [
+        "filter_enabled",
+        "filter_enabled_metadata",
+        "deny_at_disable",
+    ] {
+        assert!(c.get(k).is_none(), "ext_authz must not set {k}");
+    }
+    let mut per_route = 0;
+    for r in all_routes(&d) {
+        let Some(cfg) = path(r, "typed_per_filter_config").get(AUTHZ) else {
+            continue;
+        };
+        per_route += 1;
+        assert!(
+            s(at(cfg, "@type")).ends_with(".ExtAuthzPerRoute"),
+            "{cfg:?}"
+        );
+        assert_eq!(s(at(r, "name")), "control");
+        assert_eq!(s(path(r, "route.cluster")), "broker_router");
+    }
+    assert_eq!(
+        per_route, 4,
+        "ExtAuthzPerRoute only on the four control routes"
+    );
+}
+
+#[test]
+fn authz_cluster_has_explicit_breakers() {
+    let d = doc();
+    let t = path(cluster(&d, "authz"), "circuit_breakers.thresholds.0");
+    assert_eq!(at(t, "max_connections").as_u64(), Some(1024));
+    assert_eq!(at(t, "max_requests").as_u64(), Some(4096));
+    assert_eq!(at(t, "max_pending_requests").as_u64(), Some(4096));
+}
+
+#[test]
+fn health_and_stats_listeners_exclude_the_global_connection_limit_and_http_does_not() {
+    let d = doc();
+    for n in ["stats", "health"] {
+        assert_eq!(
+            at(listener(&d, n), "ignore_global_conn_limit"),
+            &Value::Bool(true),
+            "listener {n}"
+        );
+    }
+    let http = listener(&d, "http");
+    assert!(
+        http.get("ignore_global_conn_limit").is_none()
+            || at(http, "ignore_global_conn_limit") == &Value::Bool(false)
+    );
+}
+
+#[test]
+fn connection_limit_line_is_tagged() {
+    let out = render(
+        ENVOY_YAML,
+        &Overrides {
+            conn_limit: Some(8),
+            ..Overrides::default()
+        },
+    );
+    let v: Value = serde_yaml::from_str(&out).expect("rendered file parses");
+    assert_eq!(
+        path(
+            &v,
+            "overload_manager.resource_monitors.1.typed_config.max_active_downstream_connections"
+        )
+        .as_u64(),
+        Some(8)
+    );
+    assert!(ENVOY_YAML.contains("max_active_downstream_connections: 1024 # @n:conn_limit"));
+    let p = std::panic::catch_unwind(|| {
+        render(
+            "a: 1024\n",
+            &Overrides {
+                conn_limit: Some(8),
+                ..Overrides::default()
+            },
+        )
+    });
+    assert!(p.is_err(), "render must panic when the tag is missing");
+}
+
+#[test]
 fn overload_manager() {
     let d = doc();
     let o = at(&d, "overload_manager");
@@ -618,6 +721,7 @@ fn every_tag_renders_and_a_missing_tag_panics() {
         secs_public_idle: Some("2s".into()),
         secs_stream_idle: Some("3s".into()),
         bytes_heap: Some(7),
+        conn_limit: Some(9),
         ..Overrides::default()
     };
     let out = render(ENVOY_YAML, &o);
@@ -646,6 +750,7 @@ fn every_tag_renders_and_a_missing_tag_panics() {
         "secs:public_idle",
         "secs:stream_idle",
         "bytes:heap",
+        "n:conn_limit",
     ];
     for line in ENVOY_YAML.lines().filter(|l| l.contains(" # @")) {
         let tag = line.rsplit(" # @").next().unwrap();

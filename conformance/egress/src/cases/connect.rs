@@ -604,9 +604,10 @@ fn connect_idle_timeout_closes_both_kinds(plane: &dyn DataPlane) -> BoxFuture<'_
     .boxed()
 }
 
-/// How long a dial hangs before it is refused: past the 2 s access-log flush of the Envoy plane, which must not take
-/// the unfinished dial for an established tunnel.
-pub(super) const SLOW_DIAL: Duration = Duration::from_millis(2400);
+/// How long a dial hangs before it is refused: long enough that the 2 s access-log flush of the Envoy plane fires while
+/// the dial is unfinished (it must not take it for an established tunnel), short enough to sit about 1 s clear of the
+/// 3 s SYN retransmit on both sides.
+pub(super) const SLOW_DIAL: Duration = Duration::from_millis(2000);
 
 /// A tunnel whose dial hangs for more than the flush interval and then fails is one `denied dial_failed` audit line,
 /// one event and one `upstream_error` request: never an `allowed` line or an `ok` request.

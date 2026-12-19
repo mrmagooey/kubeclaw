@@ -530,6 +530,36 @@ fn a_slow_dial_that_succeeds_is_announced_at_its_first_periodic_with_a_code() {
     assert_eq!(requests("slow-ok", "ok"), 1);
 }
 
+/// A WebSocket route is established by 101 only; a 200 with a held-open body keeps the slot alive and is announced
+/// by nothing until the close says `relayed`. A CONNECT route is established by 200 only.
+#[test]
+fn a_periodic_entry_establishes_a_websocket_only_with_101_and_a_connect_only_with_200() {
+    let r = rig();
+    let ws = who_info("ws-est", Some(CapKind::WebSocket), Route::WebSocket, 110);
+    r.take(&ws, 8);
+    let periodic = |info: &SlotInfo, code: u32| {
+        log_entry(&Shape {
+            kind: AccessLogType::DownstreamPeriodic,
+            slot: Some(&info.encode()),
+            code,
+            ..Default::default()
+        })
+    };
+    r.feed(1, &[periodic(&ws, 200)]);
+    assert!(lines_with("entry=ws-est ").is_empty());
+    assert_eq!(requests("ws-est", "ok"), 0);
+    r.feed(1, &[periodic(&ws, 101)]);
+    let l = lines_with("entry=ws-est ");
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert!(l[0].ends_with("decision=allowed reason=-"), "{l:?}");
+    let cn = tunnel("conn-est", 111);
+    r.take(&cn, 8);
+    r.feed(1, &[periodic(&cn, 101)]);
+    assert!(lines_with("entry=conn-est ").is_empty());
+    r.feed(1, &[periodic(&cn, 200)]);
+    assert_eq!(lines_with("entry=conn-est ").len(), 1);
+}
+
 #[test]
 fn static_failure_and_success_use_the_static_audit_format() {
     let r = rig();

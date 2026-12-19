@@ -67,6 +67,12 @@ fn prepare() -> tempfile::TempDir {
 }
 
 async fn start() -> Broker {
+    start_with(Duration::from_millis(50), false).await
+}
+
+/// Spawns the broker and polls `/healthz` every `poll`; with `check_grpc`, the first 200 must be followed at once by a
+/// SERVING `grpc.health.v1` answer on the authz port.
+async fn start_with(poll: Duration, check_grpc: bool) -> Broker {
     let dir = prepare();
     let (authz, router, health, main) = (free_port(), free_port(), free_port(), free_port());
     let child = command(dir.path())
@@ -97,13 +103,24 @@ async fn start() -> Broker {
             .await
             .is_some_and(|r| r.starts_with("HTTP/1.1 200"))
         {
+            if check_grpc {
+                let mut health = HealthClient::new(channel(b.authz).await);
+                let r = health
+                    .check(HealthCheckRequest {
+                        service: String::new(),
+                    })
+                    .await
+                    .expect("grpc health answers at the first healthz 200")
+                    .into_inner();
+                assert_eq!(r.status, ServingStatus::Serving as i32);
+            }
             return b;
         }
         if let Some(st) = b.child.try_wait().unwrap() {
             panic!("broker exited during startup: {st}");
         }
         assert!(Instant::now() < deadline, "broker never served /healthz");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -317,4 +334,13 @@ fn write_roots_subcommand_writes_the_bundle() {
         .output()
         .unwrap();
     assert!(!none.status.success());
+}
+
+/// `/healthz` on the health port is 200 only once the gRPC listener accepts: the first 200 of a tight poll is followed
+/// at once by a SERVING check on the authz port (the pod is not Ready while Envoy's authz health check would fail).
+#[tokio::test]
+async fn healthz_is_200_only_after_the_grpc_listener_accepts() {
+    for _ in 0..10 {
+        let _b = start_with(Duration::from_millis(1), true).await;
+    }
 }

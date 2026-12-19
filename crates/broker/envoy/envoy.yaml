@@ -33,7 +33,7 @@ overload_manager:
   - name: envoy.resource_monitors.global_downstream_max_connections
     typed_config:
       "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
-      max_active_downstream_connections: 1024
+      max_active_downstream_connections: 1024 # @n:conn_limit
   actions:
   - name: envoy.overload_actions.stop_accepting_requests
     triggers:
@@ -385,6 +385,7 @@ static_resources:
                     enabled: false
   # ---------------- 9006: stats ----------------
   - name: stats
+    ignore_global_conn_limit: true
     address:
       socket_address:
         address: 0.0.0.0 # @addr:bind
@@ -418,6 +419,7 @@ static_resources:
                 direct_response: {status: 404, body: {inline_string: "not found"}}
   # ---------------- 9007: health ----------------
   - name: health
+    ignore_global_conn_limit: true
     address:
       socket_address:
         address: 0.0.0.0 # @addr:bind
@@ -459,9 +461,12 @@ static_resources:
   - name: authz
     type: STATIC
     connect_timeout: 1s
+    # Explicit: the defaults (1024 requests, 1024 pending) would answer UO under 1100 concurrent clients.
     circuit_breakers:
       thresholds:
       - max_connections: 1024
+        max_requests: 4096
+        max_pending_requests: 4096
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

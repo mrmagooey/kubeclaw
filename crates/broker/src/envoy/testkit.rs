@@ -177,6 +177,7 @@ pub struct Overrides {
     pub secs_public_idle: Option<String>,
     pub secs_stream_idle: Option<String>,
     pub bytes_heap: Option<u64>,
+    pub conn_limit: Option<u32>,
 }
 
 impl Overrides {
@@ -216,6 +217,7 @@ impl Overrides {
             ("secs:public_idle", self.secs_public_idle.clone()),
             ("secs:stream_idle", self.secs_stream_idle.clone()),
             ("bytes:heap", self.bytes_heap.map(|v| v.to_string())),
+            ("n:conn_limit", self.conn_limit.map(|v| v.to_string())),
         ]
     }
 }
@@ -528,6 +530,10 @@ pub type CheckHandler = Arc<dyn Fn(&CheckRequest) -> CheckResponse + Send + Sync
 
 struct Shared {
     handler: CheckHandler,
+    /// Each `Check` waits this long (asynchronously) before it answers.
+    delay: Duration,
+    inflight: AtomicUsize,
+    peak: AtomicUsize,
     requests: Mutex<Vec<CheckRequest>>,
     records: Mutex<Vec<AlsRecord>>,
     streams: AtomicU64,
@@ -541,8 +547,14 @@ struct AuthzSvc(Arc<Shared>);
 impl Authorization for AuthzSvc {
     async fn check(&self, r: Request<CheckRequest>) -> Result<Response<CheckResponse>, Status> {
         let req = r.into_inner();
+        let now = self.0.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        if !self.0.delay.is_zero() {
+            tokio::time::sleep(self.0.delay).await;
+        }
         let resp = (self.0.handler)(&req);
         self.0.requests.lock().unwrap().push(req);
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
         Ok(Response::new(resp))
     }
 }
@@ -639,8 +651,17 @@ pub struct ScriptedAuthz {
 
 impl ScriptedAuthz {
     pub fn new(port: u16, handler: CheckHandler) -> ScriptedAuthz {
+        Self::with_delay(port, handler, Duration::ZERO)
+    }
+
+    /// Like [`ScriptedAuthz::new`], but every `Check` waits `delay` (without blocking a worker thread) before it
+    /// answers; [`ScriptedAuthz::peak_inflight`] reads the highest number of `Check`s waiting at once.
+    pub fn with_delay(port: u16, handler: CheckHandler, delay: Duration) -> ScriptedAuthz {
         let shared = Arc::new(Shared {
             handler,
+            delay,
+            inflight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
             streams: AtomicU64::new(0),
@@ -677,6 +698,11 @@ impl ScriptedAuthz {
             shared,
             rt: Some(rt),
         }
+    }
+
+    /// The highest number of `Check` calls in progress at once.
+    pub fn peak_inflight(&self) -> usize {
+        self.shared.peak.load(Ordering::SeqCst)
     }
 
     pub fn als(&self) -> Vec<AlsRecord> {

@@ -1848,3 +1848,125 @@ async fn probe_periodic_entries_before_and_after_establishment() {
         "{per:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// N4 task 1: listener limits and authz breakers
+// ---------------------------------------------------------------------------
+
+/// The value of one admin `/stats` line (`name: value`).
+fn admin_stat(stats: &str, name: &str) -> Option<u64> {
+    let prefix = format!("{name}: ");
+    stats
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker; run by scripts/ci.sh conformance-envoy"]
+async fn health_and_stats_listeners_ignore_the_global_connection_limit() {
+    require_docker();
+    let plain = spawn_http(None, None).await;
+    let pki = pki(&["a.test"]);
+    let tls = spawn_http(Some(pki.server.clone()), None).await;
+    let (echo, _e) = spawn_echo().await;
+    let t = targets(&plain, &tls, 0, echo);
+    let env = start_env(
+        token_handler(t),
+        |o| o.conn_limit = Some(8),
+        pki.ca_pem.clone(),
+        2,
+    )
+    .await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            TcpStream::connect(("127.0.0.1", env.ports.http))
+                .await
+                .expect("connect"),
+        );
+    }
+    // The overload manager samples every 0.25 s; a 9th connection is refused or reset once it has seen 8.
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let refused = send(
+            env.ports.http,
+            req("GET", "/x", &[("x-kubeclaw-token", "plain")], None),
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err();
+        if refused {
+            break;
+        }
+        assert!(Instant::now() < end, "the 9th connection was never refused");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(get(env.ports.health, "/live", &[]).await.status, 200);
+    assert_eq!(
+        get(env.ports.stats, "/stats/prometheus", &[]).await.status,
+        200
+    );
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "docker; run by scripts/ci.sh conformance-envoy"]
+async fn authz_cluster_breakers_do_not_open_under_1100_concurrent_clients() {
+    require_docker();
+    ensure_provider();
+    let plain = spawn_http(None, None).await;
+    let pki = pki(&["a.test"]);
+    let tls = spawn_http(Some(pki.server.clone()), None).await;
+    let (echo, _e) = spawn_echo().await;
+    let handler = token_handler(targets(&plain, &tls, 0, echo));
+    require_docker();
+    let ports = Ports::new();
+    let router = spawn_http(None, Some(ports.router)).await;
+    let authz = ScriptedAuthz::with_delay(ports.authz, handler, Duration::from_secs(1));
+    let o = Overrides::for_ports(&ports);
+    let envoy = start_envoy(&o, pki.ca_pem.clone(), 2);
+    wait_listening(&envoy, ports.health).await;
+    wait_listening(&envoy, ports.http).await;
+    let end = Instant::now() + Duration::from_secs(30);
+    while get(ports.health, "/ready", &[]).await.status != 200 {
+        assert!(Instant::now() < end, "never ready:\n{}", envoy.logs());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let mut clients = Vec::new();
+    for _ in 0..1100 {
+        let port = ports.http;
+        clients.push(tokio::spawn(async move {
+            send(
+                port,
+                req("GET", "/x", &[("x-kubeclaw-token", "plain")], None),
+                Duration::from_secs(60),
+            )
+            .await
+        }));
+    }
+    let (mut answered, mut overloaded, mut failed) = (0, 0, 0);
+    for c in clients {
+        match c.await.unwrap() {
+            Ok(r) if r.text().contains("overloaded") => overloaded += 1,
+            Ok(_) => answered += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    let peak = authz.peak_inflight();
+    println!("N4 measured: peak concurrent ext_authz calls = {peak}; answered {answered}, overloaded {overloaded}, connection failures {failed}");
+    let stats = envoy.exec_stats();
+    assert_eq!(overloaded, 0, "no answer may carry the overloaded body");
+    assert!(peak >= 1000, "peak concurrent authz calls {peak}");
+    assert_eq!(
+        admin_stat(&stats, "cluster.authz.upstream_rq_pending_overflow"),
+        Some(0),
+        "{stats}"
+    );
+    assert_eq!(
+        admin_stat(&stats, "cluster.authz.circuit_breakers.default.rq_open"),
+        Some(0),
+        "{stats}"
+    );
+    drop(router);
+}
