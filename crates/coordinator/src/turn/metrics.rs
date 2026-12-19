@@ -250,6 +250,8 @@ pub enum TurnOutcome {
     Cancelled,
     TimedOut,
     Aborted,
+    /// Stopped locally because another process holds the turn row or the lease clock went stale (HA-D2); nothing was written or sent.
+    Fenced,
 }
 
 impl TurnOutcome {
@@ -261,6 +263,7 @@ impl TurnOutcome {
             TurnOutcome::Cancelled => "cancelled",
             TurnOutcome::TimedOut => "timed_out",
             TurnOutcome::Aborted => "aborted",
+            TurnOutcome::Fenced => "fenced",
         }
     }
 
@@ -293,7 +296,7 @@ const AUDIO_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0,
 
 static TURNS: CounterVec = CounterVec::new(
     "kubeclaw_turns_total",
-    "Turn executions by kind (inbound, scheduled, task_result, agent_run) and outcome (completed, refused, failed, cancelled, timed_out, aborted).",
+    "Turn executions by kind (inbound, scheduled, task_result, agent_run) and outcome (completed, refused, failed, cancelled, timed_out, aborted, fenced).",
     &["kind", "outcome"],
 );
 static TURNS_RECOVERED: CounterVec = CounterVec::new(
@@ -673,6 +676,7 @@ mod runtime_tests {
             (TurnOutcome::Cancelled, "cancelled"),
             (TurnOutcome::TimedOut, "timed_out"),
             (TurnOutcome::Aborted, "aborted"),
+            (TurnOutcome::Fenced, "fenced"),
         ];
         for (o, w) in outcomes {
             assert_eq!(o.as_str(), w);

@@ -6,6 +6,7 @@ use kubeclaw_store::conversation::{
     load_or_create_conversation, message_state, messages_after, ConversationId, MessageState,
     NewUserRow, Role,
 };
+use kubeclaw_store::fence::Fence;
 use kubeclaw_store::schedule::{create_schedule, resume_view, ScheduleId, Trigger};
 use kubeclaw_store::turn::*;
 use kubeclaw_store::PrincipalId;
@@ -42,11 +43,13 @@ async fn world() -> World {
 }
 
 fn new_turn(w: &World, owner: Uuid, kind: TurnKind) -> NewTurn {
+    let id = Uuid::new_v4();
     NewTurn {
-        id: Uuid::new_v4(),
+        id,
         kind,
         channel_instance_id: "c1".into(),
-        conversation_ref: "room".into(),
+        // One running row per conversation key (migration 0114).
+        conversation_ref: format!("room-{id}"),
         principal_id: w.user,
         conversation_id: Some(w.conv.0),
         source_ref: None,
@@ -54,7 +57,14 @@ fn new_turn(w: &World, owner: Uuid, kind: TurnKind) -> NewTurn {
         owner,
         lease: LEASE,
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     }
+}
+
+/// The fence of a row as inserted: its owner at execution 0.
+fn fx(t: &NewTurn) -> Fence {
+    Fence::fresh(t.id, t.owner)
 }
 
 async fn insert_running_row(w: &World, row: &NewTurn) {
@@ -71,6 +81,8 @@ fn link(id: Uuid, kind: TurnKind) -> TurnLink {
         id,
         kind,
         started_via: None,
+        owner: ME,
+        execution: 0,
     }
 }
 
@@ -181,7 +193,7 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
         input_last_id: Some(7),
         ..Default::default()
     };
-    assert!(merge_resume(&w.pool, t.id, &patch).await.unwrap());
+    assert!(merge_resume(&w.pool, &fx(&t), &patch).await.unwrap());
     let rec = get(&w.pool, t.id)
         .await
         .unwrap()
@@ -196,7 +208,7 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
     // A NULL record starts as {"v": 1}.
     let bare = new_turn(&w, ME, TurnKind::Inbound);
     insert_running_row(&w, &bare).await;
-    assert!(merge_resume(&w.pool, bare.id, &patch).await.unwrap());
+    assert!(merge_resume(&w.pool, &fx(&bare), &patch).await.unwrap());
     assert_eq!(
         get(&w.pool, bare.id)
             .await
@@ -208,20 +220,24 @@ async fn merge_resume_merges_ignores_a_missing_row_and_an_ended_row() {
         Some(7)
     );
     // No row, queued row and ended row change nothing.
-    assert!(!merge_resume(&w.pool, Uuid::new_v4(), &patch).await.unwrap());
+    assert!(
+        !merge_resume(&w.pool, &Fence::fresh(Uuid::new_v4(), ME), &patch)
+            .await
+            .unwrap()
+    );
     let queued = new_turn(&w, ME, TurnKind::Inbound);
     let mut tx = w.pool.begin().await.unwrap();
     admit_inbound_turn(&mut tx, "c1", None, &queued, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert!(!merge_resume(&w.pool, queued.id, &patch).await.unwrap());
-    assert!(end(&w.pool, t.id, EndReason::Completed).await.unwrap());
+    assert!(!merge_resume(&w.pool, &fx(&queued), &patch).await.unwrap());
+    assert!(end(&w.pool, &fx(&t), EndReason::Completed).await.unwrap());
     let other = ResumePatch {
         input_last_id: Some(99),
         ..Default::default()
     };
-    assert!(!merge_resume(&w.pool, t.id, &other).await.unwrap());
+    assert!(!merge_resume(&w.pool, &fx(&t), &other).await.unwrap());
     assert_eq!(
         get(&w.pool, t.id)
             .await
@@ -380,8 +396,24 @@ async fn a_turn_id_with_no_row_or_a_queued_row_records_nothing() {
     assert!(resume_of(&w, q.id).await.is_none());
 }
 
+/// The claim of recovery with `dead` named a dead owner: its rows whatever their lease, never the rows of `me`.
+async fn claim_dead(
+    conn: &mut sqlx::PgConnection,
+    me: Uuid,
+    dead: Uuid,
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let scope = ClaimScope {
+        me,
+        dead_owners: &[dead],
+        hold_resumable: false,
+        claimable_queued: None,
+    };
+    claim_recoverable_excluding(conn, &scope, limit, &[]).await
+}
+
 #[tokio::test]
-async fn claim_all_foreign_unfinished_ignores_the_lease_excludes_own_rows_and_orders_by_creation() {
+async fn claiming_a_dead_owners_rows_ignores_the_lease_excludes_own_rows_and_orders_by_creation() {
     let w = world().await;
     let (a, b, own, ended) = (
         new_turn(&w, OTHER, TurnKind::TaskResult),
@@ -392,17 +424,19 @@ async fn claim_all_foreign_unfinished_ignores_the_lease_excludes_own_rows_and_or
     for t in [&a, &b, &own, &ended] {
         insert_running_row(&w, t).await;
     }
-    end(&w.pool, ended.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&ended), EndReason::Completed)
+        .await
+        .unwrap();
     let queued = new_turn(&w, OTHER, TurnKind::Inbound);
     let mut tx = w.pool.begin().await.unwrap();
     admit_inbound_turn(&mut tx, "c1", None, &queued, false)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    // Every lease is fresh: claim_lapsed finds nothing, claim_all finds the foreign unfinished rows (running and queued).
+    // Every lease is fresh: claim_lapsed finds nothing, a claim naming the owner dead finds its unfinished rows (running and queued).
     let mut tx = w.pool.begin().await.unwrap();
     assert!(claim_lapsed(&mut tx, ME, 100).await.unwrap().is_empty());
-    let got: Vec<Uuid> = claim_all_foreign_unfinished(&mut tx, ME, 100)
+    let got: Vec<Uuid> = claim_dead(&mut tx, ME, OTHER, 100)
         .await
         .unwrap()
         .iter()
@@ -415,7 +449,7 @@ async fn claim_all_foreign_unfinished_ignores_the_lease_excludes_own_rows_and_or
     );
     // SKIP LOCKED: a second claimer sees none of the locked rows.
     let mut tx2 = w.pool.begin().await.unwrap();
-    assert!(claim_all_foreign_unfinished(&mut tx2, ME, 100)
+    assert!(claim_dead(&mut tx2, ME, OTHER, 100)
         .await
         .unwrap()
         .is_empty());
@@ -423,18 +457,12 @@ async fn claim_all_foreign_unfinished_ignores_the_lease_excludes_own_rows_and_or
     tx.rollback().await.unwrap();
     // The limit applies.
     let mut tx = w.pool.begin().await.unwrap();
-    assert_eq!(
-        claim_all_foreign_unfinished(&mut tx, ME, 1)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(claim_dead(&mut tx, ME, OTHER, 1).await.unwrap().len(), 1);
     tx.rollback().await.unwrap();
-    // A row of a third owner is foreign too; the claiming owner itself is not.
+    // Naming ME dead from OTHER's side claims ME's rows; the claiming owner itself is never claimed.
     let mut tx = w.pool.begin().await.unwrap();
     assert_eq!(
-        claim_all_foreign_unfinished(&mut tx, OTHER, 100)
+        claim_dead(&mut tx, OTHER, ME, 100)
             .await
             .unwrap()
             .iter()
@@ -492,7 +520,8 @@ async fn take_over_for_resume_increments_and_stops_at_the_bound() {
     assert!(!take_over_for_resume(&w.pool, Uuid::new_v4(), ME, LEASE, 5)
         .await
         .unwrap());
-    end(&w.pool, t.id, EndReason::Interrupted).await.unwrap();
+    let held = Fence::of(&get(&w.pool, t.id).await.unwrap().unwrap());
+    end(&w.pool, &held, EndReason::Interrupted).await.unwrap();
     assert!(!take_over_for_resume(&w.pool, t.id, ME, LEASE, 9)
         .await
         .unwrap());
@@ -660,6 +689,8 @@ async fn restart_cancelled_approvals_are_listed_by_turn() {
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let (a, b, c) = (mk("t1", "tool_a"), mk("t1", "tool_b"), mk("t2", "tool_c"));
     for x in [&a, &b, &c] {
@@ -710,7 +741,13 @@ async fn the_claims_can_leave_out_rows_and_release_for_reclaim_parks_a_row_for_c
     }
     // The excluding forms skip the listed rows, in both claims.
     let mut tx = w.pool.begin().await.unwrap();
-    let got = claim_all_foreign_unfinished_excluding(&mut tx, ME, 10, &[a.id])
+    let scope = ClaimScope {
+        me: ME,
+        dead_owners: &[OTHER],
+        hold_resumable: false,
+        claimable_queued: None,
+    };
+    let got = claim_recoverable_excluding(&mut tx, &scope, 10, &[a.id])
         .await
         .unwrap();
     assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![b.id]);
@@ -742,7 +779,7 @@ async fn the_claims_can_leave_out_rows_and_release_for_reclaim_parks_a_row_for_c
     assert!(got.iter().any(|r| r.id == mine.id), "{got:?}");
     tx.rollback().await.unwrap();
     // An ended row is not parked.
-    end(&w.pool, a.id, EndReason::Completed).await.unwrap();
+    end(&w.pool, &fx(&a), EndReason::Completed).await.unwrap();
     assert!(!release_for_reclaim(&w.pool, a.id, OTHER).await.unwrap());
 }
 

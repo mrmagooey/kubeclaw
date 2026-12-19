@@ -75,7 +75,11 @@ async fn probe_one(
             // A capability whose upstream cannot be resolved is unusable, deterministically: record it so the admin view shows
             // why, rather than leaving it `unknown` for ever.
             tracing::warn!(error = ?e, capability = ?row.name, "resolving the capability transport failed");
-            health.record(&row.name, epoch, Observation::Failure(ErrorClass::Unclassified, None));
+            health.record(
+                &row.name,
+                epoch,
+                Observation::Failure(ErrorClass::Unclassified, None),
+            );
             return true;
         }
     };
@@ -91,7 +95,8 @@ async fn probe_one(
             }
         }
     };
-    let outcome = tokio::time::timeout(cfg.timeout, client.list_tools_report_at(&target, &token)).await;
+    let outcome =
+        tokio::time::timeout(cfg.timeout, client.list_tools_report_at(&target, &token)).await;
     let observation = match &outcome {
         Ok(result) => observe(result, Source::Probe),
         Err(_) => Some(Observation::Failure(ErrorClass::Timeout, None)),
@@ -111,7 +116,12 @@ async fn probe_one(
 
 /// Stores the surface and, when the row changed, audits drift of pinned tools. Failures only log: the surface is advisory.
 async fn record_surface(pool: &PgPool, row: &CapabilityRow, report: &ListReport) {
-    let surface = build_surface(&row.name, row.tools.as_ref(), &report.tools, report.complete);
+    let surface = build_surface(
+        &row.name,
+        row.tools.as_ref(),
+        &report.tools,
+        report.complete,
+    );
     let value = match serde_json::to_value(&surface) {
         Ok(v) => v,
         Err(e) => {
@@ -119,7 +129,9 @@ async fn record_surface(pool: &PgPool, row: &CapabilityRow, report: &ListReport)
             return;
         }
     };
-    let prior = match kubeclaw_store::capability_health::write_tool_surface(pool, &row.name, &value).await {
+    let prior = match kubeclaw_store::capability_health::write_tool_surface(pool, &row.name, &value)
+        .await
+    {
         Ok(None) => return, // identical, or no health row yet: nothing changed
         Ok(Some(prior)) => prior,
         Err(e) => {
@@ -136,7 +148,9 @@ async fn record_surface(pool: &PgPool, row: &CapabilityRow, report: &ListReport)
             d.seen
         );
         let resource = format!("capability:{}", row.name);
-        if let Err(e) = kubeclaw_store::audit::insert_system_audit(pool, &resource, &reason, None).await {
+        if let Err(e) =
+            kubeclaw_store::audit::insert_system_audit(pool, &resource, &reason, None).await
+        {
             tracing::warn!(error = ?e, capability = ?row.name, "writing the tool drift audit row failed");
         }
     }
@@ -167,33 +181,57 @@ pub async fn probe_once(
 /// scheduled from the tick START, so a tick that overruns starts the next immediately. Stops on `shutdown`.
 ///
 /// Reports to the `capability_prober` loop (registered when this is called): a pass is a tick, `failed` when the manifest list could
-/// not be read (a single capability's failed probe is the health tracker's business, not the loop's).
+/// not be read (a single capability's failed probe is the health tracker's business, not the loop's). Leader duty (HA-D7): the pass runs
+/// through `gate.pass`, so a follower reports `ok` and dials nothing.
 pub fn run_capability_prober(
     pool: PgPool,
     health: CapabilityHealth,
     client: Arc<dyn CapabilityClient>,
     keyring: KeyRing,
     cfg: ProbeConfig,
+    gate: crate::leader::LeaderGate,
     shutdown: Shutdown,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    // Subscribed now, so a promotion between the spawn and the first tick is seen.
+    let mut promotions = gate.promotions();
     crate::supervise::guarded("capability_prober", move |handle| async move {
         let mut wait = first_delay(&cfg, rand::random::<f64>());
+        // The in-memory health is stale whenever this process takes the lead (the old leader wrote the rows): reload as the leader, inside
+        // the pass and before its first probe, and retry each tick until the read succeeds (a failed reload skips that pass's probe).
+        // Already leader at start reloads once too: the rows may have changed since the load at startup. Single mode does the same,
+        // one harmless extra read of rows it loaded moments earlier.
+        let mut reload_due = gate.is_leader();
         loop {
             tokio::select! {
                 _ = shutdown.clone().wait() => { handle.finish(); return; }
                 _ = tokio::time::sleep(wait) => {}
             }
             let started = tokio::time::Instant::now();
+            if promotions.has_changed().unwrap_or(false) {
+                promotions.mark_unchanged();
+                reload_due = true;
+            }
             tokio::select! {
                 _ = shutdown.clone().wait() => { handle.finish(); return; }
-                res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
-                    if let Err(e) = res {
-                        handle.pass(crate::supervise::PassResult::Failed);
-                        tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
-                    } else {
-                        handle.pass(crate::supervise::PassResult::Ok);
+                // A follower's tick dials nothing and reports an `ok` pass (HA-D7: the leader alone probes).
+                _ = gate.pass(&handle, || async {
+                    if reload_due {
+                        match health.reload().await {
+                            Ok(()) => reload_due = false,
+                            Err(e) => {
+                                tracing::warn!(error = ?e, "reloading capability health on taking the lead failed; no probe this tick, retried next tick");
+                                return crate::supervise::PassResult::Failed;
+                            }
+                        }
                     }
-                }
+                    match probe_once(&pool, &health, client.as_ref(), &keyring, &cfg).await {
+                        Ok(_) => crate::supervise::PassResult::Ok,
+                        Err(e) => {
+                            tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
+                            crate::supervise::PassResult::Failed
+                        }
+                    }
+                }) => {}
             }
             wait = wait_after_tick(&cfg, rand::random::<f64>(), started.elapsed());
         }

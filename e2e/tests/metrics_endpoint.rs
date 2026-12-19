@@ -8,7 +8,7 @@ mod support;
 
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::json;
 use support::*;
 
@@ -155,11 +155,10 @@ fn metrics_endpoint_is_reachable_only_by_labelled_scrapers() -> Result<()> {
     ))?;
     assert_eq!(done, "1", "one completed run recorded");
 
-    let ip = kubectl(&["-n", NAMESPACE, "get", "pod", "-l", "app=coordinator", "-o", "jsonpath={.items[0].status.podIP}"])?;
-    let ip = ip.trim().to_string();
-    if ip.is_empty() {
-        return Err(anyhow!("coordinator pod has no IP"));
-    }
+    // The counter is per process: on the HA profile the run was counted by whichever of the three replicas ran the turn. Probe the
+    // IP of a pod that counted it (read through a port-forward to each pod, which the NetworkPolicy does not see); one replica is
+    // simply that pod.
+    let ip = coordinator_ip_counting("kubeclaw_agent_runs_total{profile=\"general\",mode=\"foreground\",status=\"completed\"}", 1.0)?;
 
     let id = unique("mx").replace('_', "-");
     let scrape_ns = format!("{id}-scrape");

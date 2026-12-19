@@ -14,8 +14,10 @@ pub mod egress_events;
 pub mod embeddings;
 pub mod error;
 pub mod exchange;
+mod forward_step;
+mod peer_routes;
 pub(crate) mod inflight;
-pub(crate) mod listing;
+pub mod listing;
 pub mod mcp;
 pub(crate) mod nested_rules;
 pub mod metrics;
@@ -486,7 +488,7 @@ pub struct GatewayState {
     /// G6c: the capability health handle; `disabled()` unless `main` wires the live one.
     pub health: crate::capability::health::CapabilityHealth,
     /// Capability listings `/mcp tools/call` resolves its tool against (N1 step 7); 10 s, single-flight, bounded.
-    pub(crate) listing_cache: listing::ListingCache,
+    pub listing_cache: Arc<listing::ListingCache>,
     /// The pre-auth pool (C4): taken first on every route but agent runs, dropped once the route permit is taken.
     pub(crate) pre_auth: Arc<Semaphore>,
     /// The route pools (C4), each with a per-`via` cap.
@@ -509,6 +511,8 @@ pub struct GatewayState {
     pub(crate) task_poll_interval: std::time::Duration,
     /// C10 D7: the in-flight `/mcp tools/call`s a `notifications/cancelled` can end.
     pub(crate) inflight: Arc<inflight::Inflight>,
+    /// Whether a `/mcp` cancel that finds no local call is broadcast on `kc_mcp_cancel`: only when a peer can hear it.
+    pub(crate) broadcast_cancel: bool,
     /// The workload-identity exchange's in-memory state (limiters, review cache, TokenReview client).
     pub exchange: exchange::ExchangeState,
     /// `POST /v1/egress-events` ingest rate limits (per principal, and per source for events without a principal).
@@ -535,6 +539,12 @@ pub struct GatewayState {
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
     /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
     output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
+    /// Active mode only (HA R10): the forwarder the forward step sends a call for a turn another replica owns through. Never set in
+    /// single mode, where the forward step passes every request on.
+    forwarder: std::sync::OnceLock<Arc<crate::forward::Forwarder>>,
+    /// The turn control whose approval registry `POST /v1/peer/live-approvals` answers from, set once at startup; unset: that route
+    /// answers no entries.
+    turn_control: std::sync::OnceLock<Arc<crate::turn::control::TurnControl>>,
     /// `KUBECLAW_GATEWAY_SERVICE_GUARDS` (C8), read once at construction: whether a service-mode `/mcp` call runs the `on_tool_call`
     /// guards (default on). Off: no guard is dialled for a service call and no `guard_hops_required`; the `guard_chain_too_deep` limit still applies.
     pub(crate) service_guards: bool,
@@ -546,6 +556,26 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
+    /// Sets the forwarder once (active mode); a second call is ignored.
+    pub fn set_forwarder(&self, forwarder: Arc<crate::forward::Forwarder>) {
+        let _ = self.forwarder.set(forwarder);
+    }
+
+    /// The forwarder; `None` in single mode.
+    pub fn forwarder(&self) -> Option<&Arc<crate::forward::Forwarder>> {
+        self.forwarder.get()
+    }
+
+    /// Sets the turn control the peer live-approval route reads once; a second call is ignored.
+    pub fn set_turn_control(&self, turn_control: Arc<crate::turn::control::TurnControl>) {
+        let _ = self.turn_control.set(turn_control);
+    }
+
+    /// The approval registry of this process, as the peer live-approval route reads it.
+    pub(crate) fn approvals(&self) -> Option<&crate::turn::approval::ApprovalRegistry> {
+        self.turn_control.get().map(|t| t.approvals())
+    }
+
     /// Sets the activity hub once; a second call is ignored.
     pub fn set_activity(&self, hub: Arc<crate::activity::ActivityHub>) {
         let _ = self.activity.set(hub);
@@ -640,7 +670,7 @@ impl GatewayState {
                 crate::capability::CAPABILITY_CALL_TIMEOUT,
             )),
             health: crate::capability::health::CapabilityHealth::disabled(),
-            listing_cache: listing::ListingCache::default(),
+            listing_cache: Arc::new(listing::ListingCache::default()),
             pre_auth,
             pools,
             completion_permits: Arc::new(Semaphore::new(tasks::MAX_CONCURRENT_COMPLETIONS)),
@@ -654,6 +684,7 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             task_poll_interval: std::time::Duration::from_secs(5),
             inflight: Arc::default(),
+            broadcast_cancel: false,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             egress_limits: egress_events::EgressLimits::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
@@ -669,6 +700,8 @@ impl GatewayState {
             ),
             activity: std::sync::OnceLock::new(),
             output_rules: std::sync::OnceLock::new(),
+            forwarder: std::sync::OnceLock::new(),
+            turn_control: std::sync::OnceLock::new(),
             service_guards,
             flow_reader: crate::config::parse_flow_reader_service_account(std::env::var("KUBECLAW_FLOW_READER_SERVICE_ACCOUNT").ok().as_deref())?,
             service_window: service_window::ServiceWindow::new(exchange::system_clock()),
@@ -823,6 +856,17 @@ impl GatewayState {
     pub fn with_mcp_deadline(mut self, d: std::time::Duration) -> Self {
         self.mcp_deadline = d;
         self
+    }
+
+    /// Whether a cancel that finds no local call is sent to the other coordinators (set from the process mode at wiring).
+    pub fn with_cancel_broadcast(mut self, on: bool) -> Self {
+        self.broadcast_cancel = on;
+        self
+    }
+
+    /// Starts the task that applies a peer's `kc_mcp_cancel` to this gateway's in-flight `/mcp` calls (HA R6).
+    pub fn spawn_mcp_cancel_listener(&self, bus: &crate::signal_bus::SignalBus, shutdown: kubeclaw_broker::shutdown::Shutdown) {
+        inflight::spawn_cancel_listener(self.inflight.clone(), bus, shutdown);
     }
 
     /// Test hook (the production value is 5 s).
@@ -1096,7 +1140,8 @@ pub(crate) async fn admit_session(
             let turn_id = claims.turn_id.as_deref().unwrap_or_default();
             // The claim's epoch is the execution the token was minted under (S3-1): a token of a cut earlier attempt of a resumed turn
             // is refused like an ended turn's.
-            if !state.live_turns.is_live_at(turn_id, claims.epoch) {
+            // HA-D11 rule 0b: owner admission. A fenced turn, or a stale lease clock, refuses like an ended turn (R10 maps it to 421).
+            if state.live_turns.admit(turn_id, claims.epoch) != crate::turn::live::Admission::Admitted {
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
@@ -1473,6 +1518,13 @@ async fn not_found() -> Response {
 async fn method_not_allowed() -> Response {
     Reason::MethodNotAllowed.into_response()
 }
+/// The peer route's other methods: the route does not exist without a forwarder (single mode keeps answering 404).
+async fn peer_method_fallback(axum::extract::State(state): axum::extract::State<Arc<GatewayState>>) -> Response {
+    if state.forwarder().is_none() {
+        return Reason::NotFound.into_response();
+    }
+    Reason::MethodNotAllowed.into_response()
+}
 
 /// Routes exactly `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/chat/completions`,
 /// `GET /healthz`, `POST /mcp`, `POST /v1/agent-runs`, `POST /v1/tasks/:external_id/complete` and
@@ -1537,11 +1589,16 @@ pub fn router(state: Arc<GatewayState>) -> Router {
             post(egress_events::handler).fallback(method_not_allowed),
         )
         .route(
+            crate::forward::LIVE_APPROVALS_PATH,
+            post(peer_routes::live_approvals).fallback(peer_method_fallback),
+        )
+        .route(
             "/v1/service-token",
             post(exchange::handler).fallback(method_not_allowed),
         )
         .route("/healthz", get(healthz).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), forward_step::layer))
         .layer(axum::middleware::from_fn(metrics::middleware))
         .with_state(state)
 }

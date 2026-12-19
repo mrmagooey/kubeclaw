@@ -218,7 +218,8 @@ fn coordinator_metrics_show_turn_llm_loop_pool_and_outbox_families() -> Result<(
     let reply = adapter.say(NATIVE_USER, &unique("rv-conv"), "hello runtime visibility", &unique("rv-key"))?;
     assert!(!reply.trim().is_empty(), "the turn produced a reply");
 
-    let ip = pod_ip("coordinator")?;
+    // Per-process counters: probe the replica that ran (and counted) the turn; on one replica that is the pod.
+    let ip = coordinator_ip_counting("kubeclaw_turns_total{kind=\"inbound\",outcome=\"completed\"}", 1.0)?;
     let ns = format!("{}-scrape", unique("rv").replace('_', "-"));
     let _g = create_namespace(&ns, true)?;
     kubectl_apply_in(NAMESPACE, &policy_file(COORDINATOR_POLICY)?)?;

@@ -153,7 +153,7 @@ async fn erase_cascades_the_transcript_summary_and_attachment_links_and_counts_t
         "summary",
         first,
         10,
-        &[first], 0,
+        &[first], 0, None,
     )
     .await
     .unwrap();
@@ -937,8 +937,8 @@ async fn conversation_erase_scrubs_approval_and_run_and_turn_keyed_rationale_and
         async move {
             sqlx::query(
                 "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
-                     state, expires_at, decided_at, rationale) \
-                 VALUES (gen_random_uuid(), $1, $2, 'c1', $3, 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), $4)",
+                     state, expires_at, decided_at, rationale, owner_subject) \
+                 VALUES (gen_random_uuid(), $1, $2, 'c1', $3, 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), $4, 'phone-' || $3)",
             )
             .bind(user).bind(turn).bind(conv_ref).bind(rationale)
             .execute(&pool).await.unwrap();
@@ -949,8 +949,8 @@ async fn conversation_erase_scrubs_approval_and_run_and_turn_keyed_rationale_and
     approval("turn-other", "other", Some("other conv")).await;
     // A pending, non-parked request of the conversation is a live request: it keeps its real ref.
     sqlx::query(
-        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, state, expires_at) \
-         VALUES (gen_random_uuid(), $1, 'turn-pending', 'c1', 'doomed', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'pending', now() + interval '1 hour')",
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, state, expires_at, owner_subject) \
+         VALUES (gen_random_uuid(), $1, 'turn-pending', 'c1', 'doomed', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'pending', now() + interval '1 hour', 'phone-doomed')",
     )
     .bind(user)
     .execute(&pool)
@@ -971,6 +971,10 @@ async fn conversation_erase_scrubs_approval_and_run_and_turn_keyed_rationale_and
     assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND state <> 'pending'").await, 0);
     assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND state = 'pending'").await, 1);
     assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND rationale IS NOT NULL").await, 0);
+    // The anonymous owner's channel-native id goes with the decided rows; the live pending row keeps it (a decision needs it).
+    assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref LIKE 'erased:%' AND owner_subject IS NOT NULL").await, 0);
+    assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND state = 'pending' AND owner_subject = 'phone-doomed'").await, 1);
+    assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'other' AND owner_subject = 'phone-other'").await, 1);
     assert_eq!(kept("SELECT count(*) FROM authz_audit WHERE resource IN ('run:doomed', 'approval:doomed') AND rationale IS NOT NULL").await, 0);
     assert_eq!(
         kept("SELECT count(*) FROM authz_audit WHERE resource IN ('run:doomed', 'approval:doomed')").await,

@@ -546,7 +546,8 @@ async fn self_erase_and_admin_erase_audit_their_actor() {
 /// by (instance, ref) (a queued inbound row has no conversation id yet); an ended row and another conversation's row are not.
 #[tokio::test]
 async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
-    use kubeclaw_store::turn::{end, insert_running, EndReason, NewTurn, TurnKind};
+    use kubeclaw_store::fence::Fence;
+    use kubeclaw_store::turn::{end, get, insert_running, EndReason, NewTurn, TurnKind};
     let (pool, _g) = db().await;
     insert_channel(&pool, "dev", "none").await;
     let user = insert_user(&pool, "u", None, "active").await;
@@ -564,6 +565,8 @@ async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
         owner: Uuid::new_v4(),
         lease: std::time::Duration::from_secs(60),
         resume: None,
+        admitted_by: None,
+        owner_subject: None,
     };
     let put = |row: NewTurn| {
         let pool = pool.clone();
@@ -586,7 +589,10 @@ async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
         has_open_work(&pool, c).await.unwrap(),
         "an unfinished turn found by (instance, ref)"
     );
-    assert!(end(&pool, by_ref, EndReason::Completed).await.unwrap());
+    let row = get(&pool, by_ref).await.unwrap().unwrap();
+    assert!(end(&pool, &Fence::of(&row), EndReason::Completed)
+        .await
+        .unwrap());
     assert!(
         !has_open_work(&pool, c).await.unwrap(),
         "an ended turn is finished work"
@@ -597,7 +603,10 @@ async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
         has_open_work(&pool, c).await.unwrap(),
         "an unfinished turn found by conversation id"
     );
-    assert!(end(&pool, by_id, EndReason::Failed).await.unwrap());
+    let row = get(&pool, by_id).await.unwrap().unwrap();
+    assert!(end(&pool, &Fence::of(&row), EndReason::Failed)
+        .await
+        .unwrap());
     assert!(!has_open_work(&pool, c).await.unwrap());
 }
 

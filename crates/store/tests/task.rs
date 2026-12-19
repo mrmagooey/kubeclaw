@@ -745,7 +745,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
         .await
         .unwrap();
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .iter()
@@ -754,7 +754,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
     );
     assert!(task::lease_delivery(&w.pool, t.id, 600).await.unwrap());
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .iter()
@@ -785,7 +785,8 @@ async fn inject_result_records_the_resume_state_in_its_transaction_and_nothing_o
             id,
             kind: TurnKind::TaskResult,
             channel_instance_id: "chan-1".into(),
-            conversation_ref: "c1".into(),
+            // One running row per conversation key (migration 0114).
+            conversation_ref: format!("c1-{id}"),
             principal_id: w.principal.0,
             conversation_id: Some(w.conv.0),
             source_ref: None,
@@ -793,6 +794,8 @@ async fn inject_result_records_the_resume_state_in_its_transaction_and_nothing_o
             owner: uuid::Uuid::from_u128(1),
             lease: std::time::Duration::from_secs(60),
             resume: None,
+            admitted_by: None,
+            owner_subject: None,
         };
         insert_running(&mut conn, &row).await.unwrap();
         turns.push(id);
@@ -816,7 +819,7 @@ async fn inject_result_records_the_resume_state_in_its_transaction_and_nothing_o
     };
     let asst = json!([{"type":"tool_use","id":"toolu_task_r","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);
     let tool = json!([{"type":"tool_result","tool_use_id":"toolu_task_r","content":"framed","is_error":false}]);
-    let link = |id| TurnLink { id, kind: TurnKind::TaskResult, started_via: None };
+    let link = |id| TurnLink { id, kind: TurnKind::TaskResult, started_via: None, owner: uuid::Uuid::from_u128(1), execution: 0 };
     let InjectOutcome::Injected { tool_id, .. } =
         task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, Some(link(turns[0])))
             .await
@@ -935,7 +938,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         other => panic!("{other:?}"),
     };
     assert_eq!(
-        task::pending_deliveries(&w.pool, 10).await.unwrap().len(),
+        task::pending_deliveries(&w.pool, 10, None).await.unwrap().len(),
         1,
         "due immediately"
     );
@@ -944,7 +947,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         Some(1)
     );
     assert!(
-        task::pending_deliveries(&w.pool, 10)
+        task::pending_deliveries(&w.pool, 10, None)
             .await
             .unwrap()
             .is_empty(),
@@ -968,7 +971,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         .await
         .unwrap();
     assert_eq!(
-        task::pending_deliveries(&w.pool, 10).await.unwrap().len(),
+        task::pending_deliveries(&w.pool, 10, None).await.unwrap().len(),
         1
     );
     // Terminal delivery states leave the queue; each records why.
@@ -991,7 +994,7 @@ async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
         (end.delivery, end.delivery_reason.as_deref()),
         (DeliveryStatus::Undeliverable, Some("conversation_gone"))
     );
-    assert!(task::pending_deliveries(&w.pool, 10)
+    assert!(task::pending_deliveries(&w.pool, 10, None)
         .await
         .unwrap()
         .is_empty());
@@ -1272,7 +1275,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
         CompleteOutcome::Completed(r) => r,
         other => panic!("{other:?}"),
     };
-    let due = task::pending_deliveries(&w.pool, 10).await.unwrap();
+    let due = task::pending_deliveries(&w.pool, 10, None).await.unwrap();
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].id, row.id);
     assert!(
@@ -2731,7 +2734,7 @@ async fn task_and_run_chain_depth_default_0() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -2771,7 +2774,7 @@ async fn negative_chain_depth_is_refused_on_task_and_agent_run() {
             effective_tools: serde_json::json!([]),
             model: None,
             task_text: "x".into(),
-        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60)
+        }, uuid::Uuid::from_u128(1), std::time::Duration::from_secs(60), None
     )
     .await
     .unwrap();
@@ -2935,4 +2938,41 @@ async fn tool_of_returns_origin_tool() {
     assert_eq!(task::tool_of(&w.pool, "capability", "echo", "t-1").await.unwrap(), Some(Some("x".to_string())));
     assert_eq!(task::tool_of(&w.pool, "capability", "echo", "t-2").await.unwrap(), Some(None));
     assert_eq!(task::tool_of(&w.pool, "capability", "echo", "nope").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_due_only_deferral_counts_once_per_due_window_and_never_touches_a_row_that_is_not_due() {
+    let w = world().await;
+    created(&w, "echo", "due-only").await;
+    let row = match task::complete_task(&w.pool, "capability", "echo", "due-only", &json!([]), false, task::ResultFiltered::None)
+        .await
+        .unwrap()
+    {
+        CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    };
+    // Due: it counts one attempt and backs off exactly like `defer_delivery`.
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), Some(1));
+    let deferred = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    let wait = (deferred.next_attempt_at.unwrap() - Utc::now()).num_seconds();
+    assert!((3..=6).contains(&wait), "first backoff is about 5 s, got {wait}");
+    // Not due any more (a peer deferred it): no attempt, no new backoff.
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), None);
+    let again = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!((again.delivery_attempts, again.next_attempt_at), (1, deferred.next_attempt_at));
+    // Due again: the second step of the backoff.
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), Some(2));
+    // A row that is no longer pending is never touched.
+    assert!(task::mark_undeliverable(&w.pool, row.id, "conversation_gone").await.unwrap());
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(task::defer_delivery_if_due(&w.pool, row.id).await.unwrap(), None);
 }

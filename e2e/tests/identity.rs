@@ -49,6 +49,8 @@ fn broker_and_coordinator() -> &'static KeyRing {
 #[test]
 fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> {
     let _ring = broker_and_coordinator();
+    // Exact login answers below (200 / 401): earlier files' deliberate failures must not have this address backed off.
+    forget_loopback_login_failures()?;
 
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
@@ -194,6 +196,8 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
 #[test]
 fn the_kubeclaw_admin_cli_drives_the_live_admin_rest_surface() -> Result<()> {
     let _ring = broker_and_coordinator();
+    // Exact login answers below (200 / 401): earlier files' deliberate failures must not have this address backed off.
+    forget_loopback_login_failures()?;
 
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
@@ -305,6 +309,8 @@ fn grant_capability_to_oidc_principal(user_id: &str) -> Result<()> {
 #[test]
 fn admin_oidc_login_accepts_only_the_admin_audience() -> Result<()> {
     let _ring = broker_and_coordinator();
+    // Exact login answers below (200 / 401): earlier files' deliberate failures must not have this address backed off.
+    forget_loopback_login_failures()?;
     wait_for_ready("dex")?;
 
     let dex_pf = PortForward::start("dex", 5556)?;
@@ -527,8 +533,8 @@ fn an_oidc_login_through_the_web_adapter_completes_a_verified_turn() -> Result<(
     );
 
     // Issue #71: the coordinator's default-level log shows the accepted turn's lifecycle (ids only) and never the ID token.
-    let coordinator_log = kubectl(&["-n", NAMESPACE, "logs", "deployment/coordinator"])
-        .context("reading the coordinator log")?;
+    // Every coordinator pod: on the HA profile the turn ran on whichever replica admitted it.
+    let coordinator_log = coordinator_logs_all().context("reading the coordinator logs")?;
     assert!(
         coordinator_log.lines().any(|l| l.contains("turn finished")
             && l.contains("outcome=\"completed\"")

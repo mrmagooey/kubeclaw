@@ -7,6 +7,11 @@
 # started (recorded in the ConfigMap kubeclaw-e2e-refresh-state), and wait for them. Both decisions are made from cluster
 # state, not from what this run changed, so re-running after a failed refresh still rolls what it left stale. About 3.5 min cheaper per cycle than cluster-up.sh (no profile delete/create, no Cilium init).
 #
+# On the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3) the coordinator rolls one replica at a time (RollingUpdate, drain 120 s,
+# grace 165 s) and its rollout wait is 900 s instead of 300 s. A refresh runs on an idle cluster, so each drain ends at once.
+# Refreshing a profile into the other coordinator mode (single <-> active, e.g. kubeclaw-e2e-2 with REPLICAS=3) is a full stop:
+# harness_apply_overlay scales the coordinator to 0 and waits until no coordinator pod is left before it applies the overlay.
+#
 # When to use which (docs/specs/2026-10-27-v2-test-speed.md):
 #   refresh   between code changes while iterating on the affected or smoke tier (gate.sh --tier affected|smoke|files).
 #   recreate  (cluster-up.sh) for the full gate, after a change to Cilium/minikube/the host fixtures/the Ergo or acme TLS
@@ -95,7 +100,7 @@ fi
 if dry_run; then
   echo "DRY-RUN would: build the e2e images and load them into ${PROFILE}"
   echo "DRY-RUN would: push tool-http-get:e2e and tool-http-request:e2e to the registry addon"
-  echo "DRY-RUN would: kubectl apply -k e2e/manifests and e2e/secret-namespaces"
+  echo "DRY-RUN would: kubectl apply -k e2e/$(harness_overlay_dir) and e2e/secret-namespaces"
   echo "DRY-RUN would: roll the :e2e Deployments in ${NAMESPACE} ($([ "${RESTART_ALL}" = 1 ] && echo all || echo 'those with a changed image'))"
   [ "${RESET_DB}" = 0 ] || echo "DRY-RUN would: delete the postgres pod and secret/broker-signing-key in ${NAMESPACE}"
   echo "== dry run: checks passed, exiting before any change =="
@@ -305,7 +310,10 @@ else
       echo "== not waiting for ${d}: it references a Secret that does not exist yet (${missing% }) =="
       continue
     fi
-    kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout=300s
+    # Three coordinator replicas roll one at a time; the refresh runs on an idle cluster, so each drain ends at once.
+    rollout_timeout=300
+    if [ "${d}" = coordinator ] && [ "${HARNESS_COORDINATOR_REPLICAS}" = 3 ]; then rollout_timeout=900; fi
+    kubectl -n "${NAMESPACE}" rollout status "deployment/${d}" --timeout="${rollout_timeout}s"
   done
 fi
 

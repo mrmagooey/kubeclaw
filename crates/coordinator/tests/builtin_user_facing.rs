@@ -22,13 +22,14 @@ fn count(src: &str) -> usize {
 
 #[test]
 fn builtin_files_mark_every_model_facing_error() {
-    let files: [(&str, &str, usize); 7] = [
+    let files: [(&str, &str, usize); 8] = [
         ("turn/read_message.rs", include_str!("../src/turn/read_message.rs"), 0),
         // the one internal error: "dispatched with the turn's media context" (a wiring bug, never for the model)
         ("turn/attachment_tools.rs", include_str!("../src/turn/attachment_tools.rs"), 1),
         ("task/tools.rs", include_str!("../src/task/tools.rs"), 0),
         // the one internal error: "schedule N vanished while firing" (the fire loop, not the tool)
-        ("schedule/mod.rs", include_str!("../src/schedule/mod.rs"), 1),
+        ("schedule/fire.rs", include_str!("../src/schedule/fire.rs"), 1),
+        ("schedule/mod.rs", include_str!("../src/schedule/mod.rs"), 0),
         ("schedule/lifecycle.rs", include_str!("../src/schedule/lifecycle.rs"), 0),
         ("secrets/user_services.rs", include_str!("../src/secrets/user_services.rs"), 0),
         ("identity_link.rs", include_str!("../src/identity_link.rs"), 0),

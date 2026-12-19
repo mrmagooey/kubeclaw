@@ -648,7 +648,7 @@ async fn graceful_shutdown_releases_leases() {
     let w = world(Duration::from_secs(60), Script::Never).await;
     // A foreground row of A, renewed by the same heartbeat statement (it renews by owner).
     let conv: Uuid = sqlx::query_scalar("SELECT conversation_id FROM agent_run").fetch_one(&w.pool).await.unwrap();
-    let fg = agent_run::insert(&w.pool, &new_run(&w, conv, "foreground", None, RunStatus::Running), w.a.background.instance_id(), Duration::from_secs(1)).await.unwrap();
+    let fg = agent_run::insert(&w.pool, &new_run(&w, conv, "foreground", None, RunStatus::Running), w.a.background.instance_id(), Duration::from_secs(1), None).await.unwrap();
     let before = lease_of(&w.pool, fg).await;
     w.a.background.heartbeat_once(&w.pool).await.unwrap();
     assert!(lease_of(&w.pool, fg).await > before + chrono::Duration::seconds(30), "the heartbeat renewed the foreground row too");
@@ -818,7 +818,7 @@ async fn background_run_with(w: &World, owner: Uuid, name: &str, status: RunStat
     let mut row = new_run(w, conv, "background", Some(task.id.0), status);
     row.id = Some(run);
     row.conversation_ref = name.into();
-    agent_run::insert(&w.pool, &row, owner, Duration::from_secs(60)).await.unwrap();
+    agent_run::insert(&w.pool, &row, owner, Duration::from_secs(60), None).await.unwrap();
     (run, task.id.0)
 }
 

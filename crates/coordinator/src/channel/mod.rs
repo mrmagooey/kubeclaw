@@ -1,3 +1,5 @@
+mod admit;
+pub mod approval_cmd;
 pub mod auth;
 pub mod delete;
 mod device;
@@ -6,9 +8,12 @@ pub mod gate;
 pub mod history;
 mod inbound_prep;
 mod inflight;
+pub mod outbound_route;
 pub mod outbox;
 pub mod output;
+pub mod presence;
 pub mod registry;
+pub mod session_watch;
 pub mod sink;
 
 use std::panic::AssertUnwindSafe;
@@ -32,7 +37,7 @@ use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::ids::TurnId;
-use crate::turn::control::{Admission, Canceller, Denied, Entered, Owner, SlotGuard, SlotKey};
+use crate::turn::control::{Canceller, Denied, Owner, SlotGuard, SlotKey};
 use crate::turn::{
     audit_turn_cancel, run_turn, OutboundRich, OutboundSink, TurnContext, TurnDeps,
     TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE,
@@ -319,6 +324,7 @@ impl ChannelServiceImpl {
     ) -> Self {
         // #155: ends of `acks` instances are stored through this pool and redelivered when an `acks` session attaches.
         sink.set_pool(deps.pool.clone());
+        sink.set_live_turns(deps.live_turns.clone());
         outbox::wire(&registry, deps.pool.clone());
         ChannelServiceImpl {
             registry,
@@ -357,6 +363,10 @@ impl ChannelService for ChannelServiceImpl {
         &self,
         request: Request<Streaming<ChannelMsg>>,
     ) -> Result<Response<Self::SessionStream>, Status> {
+        // A draining replica takes no new stream (HA-D22): the adapter reconnects elsewhere.
+        if self.deps.turn_control.is_draining() {
+            return Err(Status::unavailable("draining"));
+        }
         // Presence-only check here; the per-instance *value* check
         // (`auth::verify_channel_credential`) happens once the first
         // frame names an instance_id, inside `handle_connection` below.
@@ -470,11 +480,15 @@ struct SessionGuard {
     registry: Arc<ConnectionRegistry>,
     instance_id: String,
     token: Arc<tokio_util::sync::CancellationToken>,
+    local: registry::SessionId,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.registry.disconnect(&self.instance_id, &self.token);
+        if let Some(presence) = self.registry.presence() {
+            presence.unregister(self.local);
+        }
     }
 }
 
@@ -723,12 +737,11 @@ async fn handle_connection_body(
             // A peer that already hung up is not an error here: it still attaches, then its
             // session ends on the next read, exactly as before `Registered` existed.
             let _ = tx.send(Ok(registered)).await;
-            let (token, session_id) = registry.attach_session(
-                register.instance_id.clone(),
-                features,
-                tx.clone(),
-                verified_hash.clone(),
-            );
+            let Some((token, session_id)) =
+                presence::attach_registered(&registry, &tx, &register.instance_id, features, &verified_hash).await
+            else {
+                return;
+            };
             (register.instance_id, token, verified_hash, session_id)
         }
         _ => {
@@ -748,6 +761,7 @@ async fn handle_connection_body(
         registry: registry.clone(),
         instance_id: instance_id.clone(),
         token: cancel.clone(),
+        local: session_id,
     };
 
     // W2 fix round 2 (review follow-up): closes the ordering gap where
@@ -920,7 +934,7 @@ async fn handle_connection_body(
                                     tokio::spawn(async move {
                                         let _permit = permit;
                                         if let Err(e) =
-                                            outbox::handle_ack(&pool, &registry, &instance_id, ack)
+                                            outbox::handle_ack(&pool, &registry, &instance_id, ack, registry.presence().is_some())
                                                 .await
                                         {
                                             tracing::warn!(error = %e, instance_id = %instance_id, "recording a channel ack failed");
@@ -1529,26 +1543,8 @@ fn approval_owner(verified: &Verified, inbound: &Inbound) -> Owner {
 
 /// The shared admission of `/approve` text and APPROVE/DENY controls: a replayed key gets `duplicate_delivery`, a dedupe-store
 /// failure `identity_unavailable`, and otherwise `decide` produces the reply.
-async fn approval_reply(
-    deps: &TurnDeps,
-    instance_id: &str,
-    idem: &Option<String>,
-    decide: impl FnOnce() -> Reply<'static>,
-) -> Reply<'static> {
-    match record_seen(deps, instance_id, idem).await {
-        Seen::Duplicate => Reply::Error {
-            code: DUPLICATE_DELIVERY_CODE,
-            message: DUPLICATE_DELIVERY_MESSAGE,
-        },
-        Seen::Failed => Reply::Error {
-            code: IDENTITY_UNAVAILABLE_CODE,
-            message: IDENTITY_UNAVAILABLE_MESSAGE,
-        },
-        Seen::Proceed => decide(),
-    }
-}
-
-/// [`approval_reply`] for a decision that awaits (the parked fallback): the same dedupe record, written once, before `decide` is polled.
+///
+/// The dedupe record, written once, before `decide` (which awaits the row) is polled.
 ///
 /// The idempotency record is written BEFORE the registry or parked work runs. A transient database error on the parked path therefore
 /// burns the key: an adapter retry of the same delivery is answered `duplicate_delivery` and the user has to retype the command.
@@ -1571,108 +1567,17 @@ async fn approval_reply_async(
     }
 }
 
-/// What `/approve` answers for a parked request whose notice did not show the full arguments (A5): the owner is told where to approve.
-const APPROVE_IN_UI_TEXT: &str = "Approve this request in the approval UI.";
-
-/// A5, A12: the parked fallback of `/approve CODE` and `/deny CODE` when the registry did not know the code. The request must be pending,
-/// unexpired, of exactly this instance and conversation and owned by exactly this (verified) principal; native identity is ignored, as a
-/// background run has none. `/deny` always decides; `/approve` only when the notice showed the full arguments (`channel_approve`), and it
-/// decides with the STORED digest of exactly the arguments that were shown. One transaction with the API (`decide_parked`); a lost race or any
-/// other failure is the one failure text. Failed lookups are counted per (instance, conversation, principal); a blocked key is answered
-/// without a lookup. Nothing here logs the code.
-async fn parked_decision_reply(
-    deps: &TurnDeps,
-    instance_id: &str,
-    conversation_ref: &str,
-    owner: &Owner,
-    code: &str,
-    decision: crate::turn::approval::Decision,
-) -> Reply<'static> {
-    use crate::turn::approval::{Decision, Surface};
-    use kubeclaw_store::approval_request::{self, DecideOutcome, Decider, ParkedDecision};
-    let failure = || Reply::Error { code: NO_PENDING_APPROVAL_CODE, message: NO_PENDING_APPROVAL_MESSAGE };
-    let principal = owner.principal();
-    // Defensive: an unresolved (anonymous) principal owns no parked request; never look one up or count it.
-    if principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL {
-        return failure();
-    }
-    let limiter = deps.turn_control.code_limiter();
-    let now = std::time::Instant::now();
-    if limiter.blocked(instance_id, conversation_ref, principal.0, now) {
-        return failure();
-    }
-    let hash = crate::turn::approval::code_hash(code);
-    let found = match kubeclaw_store::approval_notice::find_parked_by_code(&deps.pool, &hash, instance_id, conversation_ref, principal.0).await {
-        Ok(f) => f,
-        Err(error) => {
-            tracing::warn!(?error, instance_id = %instance_id, "looking up a parked approval by code failed");
-            return failure();
-        }
-    };
-    let Some(found) = found else {
-        limiter.record_failure(instance_id, conversation_ref, principal.0, now);
-        return failure();
-    };
-    if decision == Decision::Approve && !found.channel_approve {
-        return Reply::Ack(APPROVE_IN_UI_TEXT);
-    }
-    let (parked_decision, outcome) = match decision {
-        Decision::Approve => (ParkedDecision::Approve, "approved"),
-        Decision::Deny => (ParkedDecision::Deny, "denied"),
-    };
-    let surface = Surface::Channel;
-    let via = surface.via(instance_id);
-    match approval_request::decide_parked(&deps.pool, found.id, parked_decision, Decider::Owner(principal.0), &found.arguments_sha256, surface.resolution().as_str(), &via).await {
-        Ok(DecideOutcome::Decided { .. }) => {
-            // SSE `Resolved` and the run-approvals metric, from the stored row (the same helper the API route uses).
-            crate::turn::approval_row::announce_parked_resolution_or(&deps.pool, &deps.turn_control, found.id, outcome, None).await;
-            decision_reply::<()>(Ok(()), decision)
-        }
-        Ok(_) => failure(),
-        Err(error) => {
-            tracing::warn!(?error, "deciding a parked approval from the channel failed");
-            failure()
-        }
-    }
-}
-
 /// Success is `Approved.` / `Denied.`; every failure is the one `no_pending_approval` reply, so a mismatch is never an oracle.
-fn decision_reply<E>(decided: Result<(), E>, decision: crate::turn::approval::Decision) -> Reply<'static> {
+fn decision_reply(decided: bool, decision: crate::turn::approval::Decision) -> Reply<'static> {
     use crate::turn::approval::Decision;
     match (decided, decision) {
-        (Ok(()), Decision::Approve) => Reply::Ack(APPROVED_ACK),
-        (Ok(()), Decision::Deny) => Reply::Ack(DENIED_ACK),
-        (Err(_), _) => Reply::Error {
+        (true, Decision::Approve) => Reply::Ack(APPROVED_ACK),
+        (true, Decision::Deny) => Reply::Ack(DENIED_ACK),
+        (false, _) => Reply::Error {
             code: NO_PENDING_APPROVAL_CODE,
             message: NO_PENDING_APPROVAL_MESSAGE,
         },
     }
-}
-
-/// Decides a structured control. A malformed id or an empty digest can never match, so they are refused here as a mismatch.
-fn decide_control(
-    approvals: &crate::turn::approval::ApprovalRegistry,
-    slot: &SlotKey,
-    owner: &Owner,
-    approval_id: &str,
-    arguments_sha256: &str,
-    decision: crate::turn::approval::Decision,
-) -> Result<(), crate::turn::approval::NoMatch> {
-    use crate::turn::approval::{IdCheck, NoMatch, Surface};
-    let id = uuid::Uuid::parse_str(approval_id).map_err(|_| NoMatch)?;
-    if arguments_sha256.is_empty() {
-        return Err(NoMatch);
-    }
-    approvals
-        .decide_by_id(
-            id,
-            IdCheck::Channel { owner, slot, arguments_sha256 },
-            decision,
-            false,
-            Surface::Channel,
-            None,
-        )
-        .map_err(|_| NoMatch)
 }
 
 /// Spec R6 step: records the dedupe key as seen. `Proceed` also when there is no key.
@@ -1821,7 +1726,7 @@ async fn handle_inbound(
     );
     sink.pin_turn(&turn_id, origin.session_id);
 
-    let pool_for_panic = deps.pool.clone();
+    let deps_for_panic = deps.clone();
     let result = AssertUnwindSafe(handle_inbound_body(
         deps,
         sink.clone(),
@@ -1843,7 +1748,7 @@ async fn handle_inbound(
             "PANIC in handle_inbound -- recovered; this is an operational emergency: investigate the root cause."
         );
         // A panic between admission and the turn leaves its row unfinished (this process keeps renewing its lease): end it.
-        crate::turn::durable::end_row(&pool_for_panic, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps_for_panic, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
         if bound.load(Ordering::SeqCst) {
             // Generic on the wire, detail in the log above (a panic payload is arbitrary
             // internal text). A second End for a turn that already ended is unroutable.
@@ -1875,14 +1780,14 @@ async fn handle_inbound_body(
         secret_chat,
         self_erase,
         session_id: _,
-        mut admitted,
+        admitted,
     } = origin;
     // PREPARE (parallel): no registry or wire effect.
     // Bounded: this runs while this message holds its session ordering slot, so a stuck
     // verifier or database call must not block every later message of the session forever.
     let admit = match tokio::time::timeout(
         deps.turn_control.prepare_timeout(),
-        inbound_prep::prepare_admit(&deps, &instance_id, &mut inbound),
+        inbound_prep::prepare_admit(&deps, &instance_id, &verified_hash, &mut inbound),
     )
     .await
     {
@@ -1952,7 +1857,10 @@ async fn handle_inbound_body(
                         &owner,
                         Canceller::Principal(owner.principal()),
                     );
-                    if report.any() {
+                    // The same cancel as row flags, for the owner's turns on every replica (running and queued): bounded, and the
+                    // local cancel above stands whatever it does.
+                    let flagged = admit::flag_owner_turns(&deps, &instance_id, &conversation_ref, &owner).await;
+                    if report.any() || flagged > 0 {
                         Reply::Ack(CANCEL_ACK_TEXT)
                     } else {
                         nothing
@@ -1971,46 +1879,15 @@ async fn handle_inbound_body(
             return;
         }
         Admit::Approval { command, owner, idem } => {
-            use crate::turn::approval::{Command, NoMatch};
-            // Does not wait on the running turn (the sequence gate orders admission only); writes nothing to history.
-            let reply = approval_reply_async(&deps, &instance_id, &idem, async {
-                match command {
-                    Command::Usage => Reply::Error {
-                        code: APPROVAL_USAGE_CODE,
-                        message: APPROVAL_USAGE_MESSAGE,
-                    },
-                    Command::Decide { decision, code } => {
-                        let key = SlotKey::new(&instance_id, &conversation_ref);
-                        let decided = match &code {
-                            Some(code) => deps.turn_control.approvals().decide(&key, &owner, code, decision),
-                            None => Err(NoMatch),
-                        };
-                        // A5: the registry first (a live main-turn code always wins); on no match, a parked request by its code.
-                        match (decided, code) {
-                            (Err(NoMatch), Some(code)) => parked_decision_reply(&deps, &instance_id, &conversation_ref, &owner, &code, decision).await,
-                            (decided, _) => decision_reply(decided, decision),
-                        }
-                    }
-                }
-            })
-            .await;
+            let at = (instance_id.as_str(), conversation_ref.as_str());
+            let reply = approval_cmd::command_reply(&deps, at, &idem, &owner, command).await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }
         Admit::ApprovalControl { approval_id, arguments_sha256, decision, owner, idem } => {
-            let reply = approval_reply(&deps, &instance_id, &idem, || {
-                let key = SlotKey::new(&instance_id, &conversation_ref);
-                let decided = decide_control(
-                    deps.turn_control.approvals(),
-                    &key,
-                    &owner,
-                    &approval_id,
-                    &arguments_sha256,
-                    decision,
-                );
-                decision_reply(decided, decision)
-            })
-            .await;
+            let at = (instance_id.as_str(), conversation_ref.as_str());
+            let control = (approval_id.as_str(), arguments_sha256.as_str(), decision);
+            let reply = approval_cmd::control_reply(&deps, at, &idem, &owner, control).await;
             respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, reply).await;
             return;
         }
@@ -2101,9 +1978,9 @@ async fn handle_inbound_body(
                 }
             }
             // Spec 5.3: best-effort, declared-only, and it never gates storage.
-            let declared = sink.redaction_declared_for_turn(&turn_id, &instance_id);
+            let declared = sink.redaction_declared_for_turn_for(&turn_id, &instance_id).await;
             if let Some(native_id) = attempt.native_message_id() {
-                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id);
+                let _ = sink.send_redact(&turn_id, &instance_id, &conversation_ref, native_id).await;
             }
             let reply = crate::secrets::chat::handle_attempt(
                 secret_chat.as_deref(),
@@ -2200,134 +2077,19 @@ async fn handle_inbound_body(
         }
         Admit::Message(m) => m,
     };
-    let key = SlotKey::new(&instance_id, &conversation_ref);
-    let admission = Admission {
-        turn_id: turn_id.clone(),
-        owner: m.owner.clone(),
-        idempotency_key: m.idem.clone(),
-    };
-    match deps.turn_control.enter(key, admission) {
-        // Dropped before any turn exists (spec D3), but answered: Start (with the replay's key) + End `duplicate_delivery`.
-        Entered::Duplicate => {
-            tracing::debug!(
-                instance_id = %instance_id,
-                conversation_ref = ?conversation_ref,
-                "dropping an inbound whose idempotency key is already running or queued"
-            );
-            respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-        }
-        Entered::Shutdown => {
-            // The coordinator is shutting down: nothing new is admitted (generic wire text).
-            respond(
-                &sink,
-                &instance_id,
-                &turn_id,
-                &conversation_ref,
-                &bound,
-                Reply::Error {
-                    code: crate::turn::TURN_ERROR_CODE,
-                    message: crate::turn::TURN_ERROR_MESSAGE,
-                },
-            )
-            .await;
-        }
-        Entered::Busy(reason) => {
-            // One wire text for every cause; the cause goes to the log only.
-            tracing::info!(
-                instance_id = %instance_id,
-                conversation_ref = ?conversation_ref,
-                reason = ?reason,
-                "refusing an inbound: conversation busy"
-            );
-            respond(
-                &sink,
-                &instance_id,
-                &turn_id,
-                &conversation_ref,
-                &bound,
-                Reply::Error {
-                    code: CONVERSATION_BUSY_CODE,
-                    message: CONVERSATION_BUSY_MESSAGE,
-                },
-            )
-            .await;
-        }
-        Entered::Running(guard) => match admit_turn(&deps, &instance_id, &turn_id, &conversation_ref, &m, &verified_hash, true).await {
-            // The key was recorded by an earlier delivery (spec R6): answered with Start + End `duplicate_delivery`.
-            Seen::Duplicate => {
-                respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-            }
-            Seen::Failed => {
-                respond(
-                    &sink,
-                    &instance_id,
-                    &turn_id,
-                    &conversation_ref,
-                    &bound,
-                    Reply::Error {
-                        code: IDENTITY_UNAVAILABLE_CODE,
-                        message: IDENTITY_UNAVAILABLE_MESSAGE,
-                    },
-                )
-                .await;
-            }
-            Seen::Proceed => {
-                accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-                admitted.fire();
-                // E16: a roster behind this Inbound waits for `run_accepted` to ensure the conversation row.
-                let ensure = slot.begin_ensure();
-                drop(slot);
-                run_accepted(
-                    &deps,
-                    &sink,
-                    &instance_id,
-                    &turn_id,
-                    conversation_ref,
-                    m,
-                    guard,
-                    Some(ensure),
-                )
-                .await;
-            }
-        },
-        Entered::Queued(waiter) => {
-            // #171: the key is recorded BEFORE the queued Start goes out, so a Start (queued or running) always
-            // means the dedupe key is durable. Whatever ends the wait without the turn running releases it again
-            // (a cancel keeps it: R5). The waiter is dropped first on a duplicate/failure, which removes its queue entry.
-            match admit_turn(&deps, &instance_id, &turn_id, &conversation_ref, &m, &verified_hash, false).await {
-                Seen::Duplicate => {
-                    drop(waiter);
-                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound)
-                        .await;
-                    return;
-                }
-                Seen::Failed => {
-                    drop(waiter);
-                    respond(
-                        &sink,
-                        &instance_id,
-                        &turn_id,
-                        &conversation_ref,
-                        &bound,
-                        Reply::Error {
-                            code: IDENTITY_UNAVAILABLE_CODE,
-                            message: IDENTITY_UNAVAILABLE_MESSAGE,
-                        },
-                    )
-                    .await;
-                    return;
-                }
-                Seen::Proceed => {}
-            }
-            sink.mark_queued(&turn_id);
-            accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
-            admitted.fire();
-            drop(slot);
-            // DEQUEUE: wait for the slot (FIFO), then the same gates and run as a recovered row (`run_dequeued`).
-            let grant = waiter.wait().await;
-            run_dequeued(&deps, &sink, &instance_id, &turn_id, conversation_ref, m, &verified_hash, grant).await;
-        }
-    }
+    admit::admit_and_run(admit::Entering {
+        deps,
+        sink,
+        instance_id,
+        turn_id,
+        conversation_ref,
+        bound,
+        m,
+        verified_hash,
+        admitted,
+        slot,
+    })
+    .await;
 }
 
 /// How [`run_dequeued`] settled a queued turn.
@@ -2344,6 +2106,8 @@ pub(crate) enum Dequeued {
     /// The process is shutting down and the queued message was left `queued` with its dedupe key and NO End, for the next process's
     /// startup recovery to run under its original turn id (docs/specs/2026-12-02-v2-runtime-safety.md section 2).
     LeftForRecovery,
+    /// Another replica took the row over while this one waited: nothing was written and no End was sent (the new holder settles it).
+    Fenced,
 }
 
 /// What happens to a queued inbound turn once its wait ended (docs/specs/2026-11-30-v2-durable-turns.md T6): the ONE function the
@@ -2403,17 +2167,21 @@ async fn run_dequeued(
         Ok(guard) => {
             // A queued message ran behind a live turn of its conversation: the conversation row exists already. The turn row
             // goes `queued -> running` now that the slot is held and the dequeue gates passed (T4).
-            crate::turn::durable::mark_running(&deps.pool, deps.background.instance_id(), turn_id).await;
+            crate::turn::durable::mark_running(deps, turn_id).await;
             run_accepted(deps, sink, instance_id, turn_id, conversation_ref, m, guard, None).await;
             Dequeued::Ran
         }
         Err(Denied::Cancelled(by)) => {
             // An explicitly cancelled message must not be resurrected by an adapter
             // replay (spec R5): its key stays recorded (it was recorded at admission).
-            crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Cancelled).await;
+            crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Cancelled).await;
             audit_turn_cancel(&deps.pool, turn_id, &by).await;
             end_coded(sink, turn_id, TURN_CANCELLED_CODE, TURN_CANCELLED_MESSAGE).await;
             Dequeued::Cancelled
+        }
+        Err(Denied::Fenced) => {
+            tracing::info!(instance_id = %instance_id, turn_id = %turn_id, "a queued message's row is held elsewhere; not running it here");
+            Dequeued::Fenced
         }
         Err(Denied::Shutdown) => {
             if queued_left_for_recovery(deps, turn_id).await {
@@ -2445,7 +2213,7 @@ pub(crate) async fn run_recovered_inbound(
         tracing::error!(turn_id = %turn_id, "a recovered queued turn has no readable payload; ending it");
         // Defence in depth only (recovery checks the payload before it resumes a row): the row ends `failed`, not `cancelled`.
         drop(grant);
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
         return Dequeued::Failed;
     };
     let (m, verified_hash) = Accepted::from_payload(payload);
@@ -2488,8 +2256,11 @@ async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str
     match (idem, crate::turn::durable::turn_uuid(turn_id)) {
         (Some(key), Some(id)) => {
             let released = async {
+                let f = crate::turn::durable::fence_of(deps, turn_id).unwrap_or_else(|| kubeclaw_store::fence::Fence::fresh(id, deps.background.instance_id()));
                 let mut tx = deps.pool.begin().await?;
-                kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, id).await?;
+                kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, &f)
+                    .await
+                    .map_err(kubeclaw_store::fence::FenceError::into_sqlx)?;
                 tx.commit().await
             }
             .await;
@@ -2503,7 +2274,7 @@ async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str
                 tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
             }
         }
-        (None, _) => crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Released).await,
+        (None, _) => crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Released).await,
     }
 }
 
@@ -2516,7 +2287,7 @@ async fn fail_before_turn(deps: &TurnDeps, instance_id: &str, turn_id: &str, ide
         // No key to free, so there is nothing a replay could duplicate: the turn simply failed before it started (`failed`), where
         // `release_turn_and_seen` (a gate refusal or a shutdown of a QUEUED message, keyless too) says `released`: the message was
         // never run and is to be resent.
-        crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(deps, turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }
 
@@ -2590,7 +2361,7 @@ async fn run_accepted(
         }
     };
     drop(ensure.take());
-    crate::turn::durable::set_conversation(&deps.pool, turn_id, conversation.0).await;
+    crate::turn::durable::set_conversation(deps, turn_id, conversation.0).await;
     let ctx = TurnContext {
         started_via: None,
         kind: crate::turn::TurnKind::Inbound,
@@ -2604,6 +2375,11 @@ async fn run_accepted(
         native_message_id: storable_native_message_id(m.native_message_id),
     };
     if let Err(e) = run_turn(deps, ctx, Some(m.text), m.attachments).await {
+        if kubeclaw_store::fence::is_fenced(&e) {
+            // HA-D2: another process holds the turn's row; it wrote and sent nothing more and the new owner settles it.
+            tracing::info!(turn_id = %turn_id, "the turn was fenced: another process holds its row");
+            return;
+        }
         // `run_turn` only returns Err if its own terminal `send_end` failed to send.
         tracing::error!(error = %e, "run_turn's own terminal delivery failed");
     }
@@ -3202,11 +2978,13 @@ mod session_guard_tests {
         let (tx, _rx) = mpsc::channel(4);
         let r2 = registry.clone();
         let result = AssertUnwindSafe(async move {
-            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let (token, local) =
+                r2.attach_session("chan-1".to_string(), Features::default(), tx, "h".into());
             let _guard = SessionGuard {
                 registry: r2.clone(),
                 instance_id: "chan-1".to_string(),
                 token,
+                local,
             };
             assert_eq!(r2.live_session_count("chan-1"), 1);
             panic!("boom after attach");
@@ -3228,6 +3006,61 @@ mod session_guard_tests {
         assert_eq!(outcome, RouteOutcome::Buffered);
     }
 
+    /// Dropping the guard of a registered session removes its `channel_session` row (HA R9).
+    #[tokio::test]
+    async fn a_dropped_session_unregisters_its_row() {
+        let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+        kubeclaw_test_support::fixtures::insert_channel(&pool, "chan-1", "none").await;
+        // The session proves this credential, which it must still match when it registers.
+        let hash = "ab".repeat(32);
+        sqlx::query("UPDATE channel_instance SET credential_ref = $1 WHERE id = 'chan-1'")
+            .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let me = uuid::Uuid::new_v4();
+        kubeclaw_store::coordinator_instance::register(
+            &pool,
+            &kubeclaw_store::coordinator_instance::NewInstance {
+                id: me,
+                pod_name: "p".into(),
+                pod_ip: "10.0.0.7".into(),
+                gateway_port: 1,
+                admin_port: 2,
+                grpc_port: 3,
+                tls: false,
+                binary_version: "0.1.0".into(),
+                schema_version: 117,
+                mode: "active".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let registry = Arc::new(ConnectionRegistry::new());
+        let presence = presence::SessionPresence::new(pool.clone(), me);
+        registry.set_presence(presence.clone());
+        let (tx, _rx) = mpsc::channel(4);
+        let (token, local) =
+            presence::attach_registered(&registry, &tx, "chan-1", Features::default(), &hash)
+                .await
+                .unwrap();
+        let row = presence.uuid_of(local).unwrap();
+        assert!(kubeclaw_store::channel_session::exists(&pool, row).await.unwrap());
+        drop(SessionGuard {
+            registry: registry.clone(),
+            instance_id: "chan-1".to_string(),
+            token,
+            local,
+        });
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kubeclaw_store::channel_session::exists(&pool, row).await.unwrap() {
+            assert!(tokio::time::Instant::now() < end, "the row was not removed");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(registry.live_session_count("chan-1"), 0);
+        assert!(presence.uuid_of(local).is_none());
+    }
+
     /// The session future being dropped mid-await (aborted task) also cleans up.
     #[tokio::test]
     async fn dropping_the_session_future_disconnects_the_session() {
@@ -3235,11 +3068,13 @@ mod session_guard_tests {
         let (tx, _rx) = mpsc::channel(4);
         let r2 = registry.clone();
         let handle = tokio::spawn(async move {
-            let token = r2.attach("chan-1".to_string(), Features::default(), tx, "h".into());
+            let (token, local) =
+                r2.attach_session("chan-1".to_string(), Features::default(), tx, "h".into());
             let _guard = SessionGuard {
                 registry: r2.clone(),
                 instance_id: "chan-1".to_string(),
                 token,
+                local,
             };
             std::future::pending::<()>().await;
         });

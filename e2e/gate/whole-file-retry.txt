@@ -2,6 +2,7 @@
 # One stem per line. A file belongs here when its tests depend on each other or on a teardown that must run after the others:
 #   - a `zz_*` test that restores or deletes shared state (name order at --test-threads=1 makes it run last);
 #   - ordered tests (capability_health: i2 scales back what i1 scaled to zero).
+#   - every ha_* file (restarts, scale and rollout changes leave state the next test of the file starts from; gate_selection.rs pins it).
 # gate_selection.rs pins that every file declaring `fn zz_` is listed and that every name here is a file in e2e/tests.
 secret_backends
 capability_user_credentials
@@ -9,3 +10,8 @@ capability_health
 capability_auth_proxy
 capability_credentials
 workload_identity
+ha_strategy_switch
+ha_failover
+ha_rolling
+ha_cross
+ha_adapters

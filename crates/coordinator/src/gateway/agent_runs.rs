@@ -63,11 +63,11 @@ impl AgentRunPermits {
         AgentRunPermits { total: Arc::new(Semaphore::new(total)), per_capability: ViaCounter::new(sub_cap) }
     }
 
-    fn take_total(&self) -> Result<OwnedSemaphorePermit, Reason> {
+    pub(crate) fn take_total(&self) -> Result<OwnedSemaphorePermit, Reason> {
         self.total.clone().try_acquire_owned().map_err(|_| Reason::ConcurrencyCap)
     }
 
-    fn take_capability(&self, via: &str) -> Result<CapabilityPermit, Reason> {
+    pub(crate) fn take_capability(&self, via: &str) -> Result<CapabilityPermit, Reason> {
         self.per_capability.take(via)
     }
 }

@@ -15,6 +15,11 @@ const NOT_OPERATOR_CONFIG: &[&str] = &[
     "KUBECLAW_SERVICE_URL",
     "KUBECLAW_PROXY_TOKEN",
     "KUBECLAW_PROXY_HOSTPORT",
+    // Permanently hidden test hooks (plan rulings 4 and 6): never documented for operators.
+    "KUBECLAW_UNSTABLE_TEST_HOOKS",
+    "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
+    "KUBECLAW_UNSTABLE_BINARY_VERSION",
+    "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
 ];
 
 fn repo_root() -> PathBuf {

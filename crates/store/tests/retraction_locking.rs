@@ -236,7 +236,7 @@ async fn concurrent_summary_insert_and_retraction_never_leave_a_covering_summary
         let (p1, p2) = (pool.clone(), pool.clone());
         let covers = rows[2];
         let nid = format!("r{i}-1");
-        let insert = tokio::spawn(async move { insert_summary_if_newer(&p1, conv, "S", covers, 1, &[], 0).await });
+        let insert = tokio::spawn(async move { insert_summary_if_newer(&p1, conv, "S", covers, 1, &[], 0, None).await });
         let retract = tokio::spawn(async move { retract_message(&p2, "chan", &format!("round-{i}"), &nid).await });
         let (ins, ret) = timeout(Duration::from_secs(20), async { (insert.await, retract.await) }).await.expect("no deadlock, no hang");
         let landed = ins.unwrap().unwrap();

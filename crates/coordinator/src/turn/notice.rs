@@ -102,6 +102,11 @@ pub async fn enqueue_buffered(deps: &TurnDeps, ctx: &TurnContext, buf: &NoticeBu
     if batch.is_empty() || ctx.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
         return;
     }
+    // W28: owner admission before the enqueue; a fenced turn queues nothing (its successor's own notices are the ones to show).
+    if super::durable::admit(deps, ctx).is_err() {
+        tracing::info!(turn_id = %ctx.turn_id.0, notices = batch.len(), "hook notices dropped: the turn is fenced");
+        return;
+    }
     if let Err(e) = store::enqueue(&deps.pool, &batch).await {
         tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, notices = batch.len(), "queueing hook notices failed; they are lost");
     }

@@ -34,7 +34,7 @@ async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
 /// session so an offline adapter's backlog cannot crowd a healthy one out of the batch.
 pub async fn run_hook_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
     store::prune(pool).await?;
-    let live: Vec<String> = store::pending_instances(pool).await?.into_iter().filter(|i| outbound.has_session(i)).collect();
+    let live = outbound.filter_session_here(store::pending_instances(pool).await?).await;
     if live.is_empty() {
         return Ok(0);
     }
@@ -66,7 +66,7 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice)
         tx.commit().await?;
         return Ok(false);
     }
-    if !outbound.has_session(&n.channel_instance) {
+    if !outbound.session_here(&n.channel_instance).await {
         return Ok(false); // went offline since the selection; the transaction rolls back and the row waits
     }
     let turn_id = uuid::Uuid::new_v4().to_string();

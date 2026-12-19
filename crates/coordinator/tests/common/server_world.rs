@@ -55,6 +55,7 @@ pub fn params(config: CoordinatorConfig) -> StartupParams {
         thinking_budget: None,
         large_attachment_max_bytes: kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES,
         default_system_prompt: None,
+        drain: std::time::Duration::ZERO,
     }
 }
 
@@ -91,6 +92,8 @@ pub async fn wiring_with_llm(
                 kubeclaw_coordinator::readiness::CHECK_INTERVAL,
             ),
             singleton: None,
+            replica: None,
+            early_health: None,
             catalog,
             keyring: KeyRing::generate("k1"),
             egress_profiles: Arc::new(kubeclaw_coordinator::egress::EgressProfiles::default()),

@@ -10,6 +10,10 @@
 //!   `failed` or `expired`). Unlike the gauge it never falls when retention prunes old dead letters, so
 //!   `increase(...[1h]) > 0` reliably alerts on a new dead letter. Incremented by the workers right after the row is marked.
 //!
+//! * `kubeclaw_channel_frames_waiting{kind}` and `kubeclaw_channel_frames_oldest_age_seconds{kind}`: the channel outbox's frames other
+//!   than the final reply (`start`, `approval_request`, `approval_resolved`, `redact`) that are stored and not yet sent. The three
+//!   series above see `end` rows only, so a stuck Start or approval prompt shows here.
+//!
 //! A failed query keeps that outbox's previous values and fails the pass.
 
 use crate::supervise::{self, FailureEpisode, PassResult, Transition};
@@ -54,8 +58,22 @@ static GAVE_UP_TOTAL: CounterVec = CounterVec::new(
     &["outbox"],
 );
 
-/// The outboxes that have a give-up state.
-const GAVE_UP_OUTBOXES: &[&str] = &["channel_outbound", "lifecycle", "task_event"];
+static FRAMES_WAITING: GaugeVec = GaugeVec::new(
+    "kubeclaw_channel_frames_waiting",
+    "Channel frames other than the final reply that are stored and not yet sent, by kind (0 when none).",
+    &["kind"],
+);
+static FRAMES_OLDEST: GaugeVec = GaugeVec::new(
+    "kubeclaw_channel_frames_oldest_age_seconds",
+    "Age in seconds of the oldest stored, unsent channel frame of a kind other than the final reply (0 when none).",
+    &["kind"],
+);
+
+/// The frame kinds the waiting gauges report (every kind except `end`).
+const FRAME_KINDS: &[&str] = &["start", "approval_request", "approval_resolved", "redact"];
+
+/// The outboxes that have a give-up state. `channel_frame` counts the frames other than the final reply that expired unsent.
+const GAVE_UP_OUTBOXES: &[&str] = &["channel_outbound", "channel_frame", "lifecycle", "task_event"];
 
 /// Counts `n` rows that just entered the give-up state of `outbox` (one of [`GAVE_UP_OUTBOXES`]).
 pub fn note_gave_up(outbox: &'static str, n: u64) {
@@ -68,10 +86,19 @@ pub fn gave_up_total(outbox: &str) -> u64 {
     GAVE_UP_TOTAL.with(&[outbox]).get()
 }
 
-/// Creates the three series at 0 so the family is visible before the first give-up. Idempotent.
+/// Creates the give-up series at 0 so the family is visible before the first give-up. Idempotent.
 pub fn init_metrics() {
     for o in GAVE_UP_OUTBOXES {
         GAVE_UP_TOTAL.with(&[o]);
+    }
+}
+
+/// Sets the waiting-frame gauges from the store's per-kind counts; a kind with no waiting row reads 0.
+fn record_frames(waiting: &[kubeclaw_store::channel_outbound::WaitingKind]) {
+    for kind in FRAME_KINDS {
+        let row = waiting.iter().find(|w| w.kind == *kind);
+        FRAMES_WAITING.set(&[kind], row.map_or(0, |w| w.waiting) as f64);
+        FRAMES_OLDEST.set(&[kind], row.and_then(|w| w.oldest_age_secs).unwrap_or(0.0).max(0.0));
     }
 }
 
@@ -101,6 +128,11 @@ pub async fn sample_once(pool: &PgPool) -> Vec<(&'static str, String)> {
             Ok(b) => record(name, &b),
             Err(e) => failed.push((name, e.to_string())),
         }
+    }
+    // The channel outbox's non-final frames ride the `channel_outbound` pass: their failure is that outbox's.
+    match s::channel_outbound::waiting_frames(pool).await {
+        Ok(w) => record_frames(&w),
+        Err(e) => failed.push(("channel_outbound", e.to_string())),
     }
     // T13: the unfinished durable turn rows ride this sampler (a bounded count over the partial index).
     match s::turn::count_unfinished(pool).await {
@@ -159,6 +191,8 @@ pub fn render(out: &mut String) {
     GAVE_UP.render(out);
     init_metrics();
     GAVE_UP_TOTAL.render(out);
+    FRAMES_WAITING.render(out);
+    FRAMES_OLDEST.render(out);
 }
 
 #[cfg(test)]
@@ -220,11 +254,41 @@ mod tests {
         );
     }
 
+    /// The waiting-frame gauges report every non-end kind (0 for a kind with nothing waiting) and never touch the `end` series.
+    #[test]
+    fn waiting_frames_are_reported_per_kind_and_leave_the_end_series_alone() {
+        use kubeclaw_store::channel_outbound::WaitingKind;
+        record(
+            "channel_outbound",
+            &Backlog { pending: 2, oldest_age_secs: Some(4.0), gave_up: Some(1) },
+        );
+        record_frames(&[
+            WaitingKind { kind: "start".into(), waiting: 3, oldest_age_secs: Some(9.5) },
+            WaitingKind { kind: "redact".into(), waiting: 1, oldest_age_secs: None },
+        ]);
+        let mut out = String::new();
+        render(&mut out);
+        for (series, value) in [
+            ("kubeclaw_channel_frames_waiting{kind=\"start\"}", "3"),
+            ("kubeclaw_channel_frames_waiting{kind=\"approval_request\"}", "0"),
+            ("kubeclaw_channel_frames_waiting{kind=\"approval_resolved\"}", "0"),
+            ("kubeclaw_channel_frames_waiting{kind=\"redact\"}", "1"),
+            ("kubeclaw_channel_frames_oldest_age_seconds{kind=\"start\"}", "9.5"),
+            ("kubeclaw_channel_frames_oldest_age_seconds{kind=\"redact\"}", "0"),
+            ("kubeclaw_outbox_backlog{outbox=\"channel_outbound\"}", "2"),
+            ("kubeclaw_outbox_oldest_age_seconds{outbox=\"channel_outbound\"}", "4"),
+            ("kubeclaw_outbox_gave_up{outbox=\"channel_outbound\"}", "1"),
+        ] {
+            assert!(out.contains(&format!("{series} {value}\n")), "{series}: {out}");
+        }
+        assert!(!out.contains("kind=\"end\""), "{out}");
+    }
+
     #[test]
     fn gave_up_total_series_start_at_zero_and_count() {
         let mut out = String::new();
         render(&mut out);
-        for o in ["channel_outbound", "lifecycle", "task_event"] {
+        for o in ["channel_outbound", "channel_frame", "lifecycle", "task_event"] {
             assert!(out.contains(&format!("kubeclaw_outbox_gave_up_total{{outbox=\"{o}\"}} ")), "{out}");
         }
         assert!(!out.contains("kubeclaw_outbox_gave_up_total{outbox=\"hook_notice\"}"), "{out}");

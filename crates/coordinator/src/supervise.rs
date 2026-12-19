@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 /// The loops started unconditionally by `kubeclaw-coordinator`.
 pub const LOOP_NAMES: &[&str] = &[
+    "admin_state_prune",
     "channel_outbox",
     "service_notice",
     "hook_notice",
@@ -36,14 +37,83 @@ pub const LOOP_NAMES: &[&str] = &[
     "task_event_worker",
     "readiness_checker",
     "outbox_sampler",
+    "replica_prune",
     "retention",
+    "signal_bus",
+    "turn_cancel_poll",
     "turn_lease",
     "turn_recovery",
 ];
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
-/// `singleton_lock` (the singleton lock hook, on in production).
-pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper", "singleton_lock"];
+/// `singleton_lock` (the singleton lock hook, on in production), `instance_heartbeat`, `instance_lock`, `leader_lock` and `leader_try` (the replica loops, which
+/// exist only when a `Replica` does), `registry_sync`, `channel_session_watch`, `channel_outbox_drain` and `peer_check` (active mode only).
+pub const CONDITIONAL_LOOP_NAMES: &[&str] = &[
+    "parked_notice",
+    "activity_sweeper",
+    "singleton_lock",
+    "instance_lock",
+    "leader_lock",
+    "instance_heartbeat",
+    "leader_try",
+    "registry_sync",
+    "channel_session_watch",
+    "channel_outbox_drain",
+    "peer_check",
+];
+
+/// How a loop behaves when several coordinators run active/active (HA-D7), pinned by [`LOOP_CLASSES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopClass {
+    /// Acts outside a transaction: every pass goes through the leader gate (`LeaderGate::pass` / `verify`).
+    Leader,
+    /// Safe on every replica through a compare-and-set, an owner or lease predicate (some duties inside are leader-gated).
+    Cas,
+    /// A `SKIP LOCKED` worker: nothing needed.
+    SkipLocked,
+    /// An idempotent delete or write, safe on every replica.
+    Idempotent,
+    /// Per-process memory, metric or connection: nothing to do.
+    PerReplica,
+}
+
+/// The class of every loop in [`LOOP_NAMES`] and [`CONDITIONAL_LOOP_NAMES`] (a unit test pins the two to each other). A new loop must be
+/// classified here, which forces the question "what happens when two replicas run it".
+pub const LOOP_CLASSES: &[(&str, LoopClass)] = &[
+    ("activity_sweeper", LoopClass::PerReplica),
+    ("admin_state_prune", LoopClass::Leader),
+    ("approval_pruner", LoopClass::Idempotent),
+    ("background_heartbeat", LoopClass::Cas),
+    ("capability_prober", LoopClass::Leader),
+    ("channel_outbox", LoopClass::SkipLocked),
+    ("channel_outbox_drain", LoopClass::Cas),
+    ("channel_session_watch", LoopClass::PerReplica),
+    ("hook_notice", LoopClass::SkipLocked),
+    ("inbound_pruner", LoopClass::Idempotent),
+    ("instance_heartbeat", LoopClass::Idempotent),
+    ("instance_lock", LoopClass::PerReplica),
+    ("leader_lock", LoopClass::PerReplica),
+    ("leader_try", LoopClass::PerReplica),
+    ("lifecycle_worker", LoopClass::SkipLocked),
+    ("link_code_pruner", LoopClass::Idempotent),
+    ("outbox_sampler", LoopClass::PerReplica),
+    ("output_rules_refresher", LoopClass::PerReplica),
+    ("parked_notice", LoopClass::SkipLocked),
+    ("peer_check", LoopClass::PerReplica),
+    ("readiness_checker", LoopClass::PerReplica),
+    ("registry_sync", LoopClass::PerReplica),
+    ("replica_prune", LoopClass::Leader),
+    ("retention", LoopClass::Idempotent),
+    ("scheduler", LoopClass::Cas),
+    ("service_notice", LoopClass::SkipLocked),
+    ("service_reaper", LoopClass::Leader),
+    ("signal_bus", LoopClass::PerReplica),
+    ("singleton_lock", LoopClass::PerReplica),
+    ("task_event_worker", LoopClass::SkipLocked),
+    ("turn_cancel_poll", LoopClass::PerReplica),
+    ("turn_lease", LoopClass::Cas),
+    ("turn_recovery", LoopClass::Cas),
+];
 
 /// The outcome of one pass of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,5 +580,30 @@ mod tests {
         listed.dedup();
         assert_eq!(listed.len(), n, "a name is listed twice");
         assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), listed);
+    }
+
+    #[test]
+    fn every_loop_name_has_exactly_one_class() {
+        let mut named: Vec<&str> = LOOP_NAMES.iter().chain(CONDITIONAL_LOOP_NAMES).copied().collect();
+        named.sort_unstable();
+        let classed: Vec<&str> = LOOP_CLASSES.iter().map(|(n, _)| *n).collect();
+        let mut sorted = classed.clone();
+        sorted.sort_unstable();
+        assert_eq!(classed, sorted, "LOOP_CLASSES is kept sorted by name");
+        sorted.dedup();
+        assert_eq!(sorted.len(), classed.len(), "a loop is classified twice");
+        assert_eq!(classed, named);
+        let leaders: Vec<&str> = LOOP_CLASSES.iter().filter(|(_, c)| *c == LoopClass::Leader).map(|(n, _)| *n).collect();
+        assert_eq!(leaders, ["admin_state_prune", "capability_prober", "replica_prune", "service_reaper"]);
+    }
+
+    #[test]
+    fn loop_classes_pin_the_session_loops() {
+        let class = |n: &str| LOOP_CLASSES.iter().find(|(x, _)| *x == n).map(|(_, c)| *c);
+        assert_eq!(class("channel_session_watch"), Some(LoopClass::PerReplica));
+        assert_eq!(class("replica_prune"), Some(LoopClass::Leader));
+        assert!(CONDITIONAL_LOOP_NAMES.contains(&"channel_session_watch"));
+        // The prune also runs in single mode (`LeaderGate::always`), so it is started unconditionally.
+        assert!(LOOP_NAMES.contains(&"replica_prune"));
     }
 }

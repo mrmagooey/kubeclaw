@@ -14,9 +14,12 @@ mod seed;
 mod text;
 
 pub mod access_grant;
+pub mod admin_session;
 pub mod agent_profile;
 pub mod agent_run;
 pub mod api_key;
+pub mod approval_event;
+pub mod approval_live;
 pub mod approval_notice;
 pub mod approval_request;
 pub mod attachment;
@@ -26,9 +29,13 @@ pub mod authz_grants;
 pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;
+pub mod channel_session;
+pub mod code_attempt;
 pub mod conversation;
+pub mod coordinator_instance;
 pub mod db;
 pub mod egress;
+pub mod fence;
 #[doc(hidden)]
 pub mod fixture;
 pub mod hook_config;
@@ -38,6 +45,7 @@ pub mod identity;
 pub mod inbound;
 pub mod lifecycle_outbox;
 pub mod link_code;
+pub mod login_attempt;
 pub mod outbox_backlog;
 pub mod output;
 pub mod principal_erase;
@@ -47,6 +55,7 @@ pub mod roster;
 pub mod sandbox;
 pub mod registration_policy;
 pub mod registry;
+pub mod registry_generation;
 pub mod retention;
 pub mod schedule;
 pub mod secret_meta;
@@ -54,12 +63,14 @@ pub mod singleton;
 pub mod self_erase;
 pub mod service;
 pub mod service_notice;
+pub mod signal;
 pub mod task;
 pub mod task_group;
 pub mod task_output;
 pub mod task_event_outbox;
 pub mod tool_output_rule;
 pub mod turn;
+pub mod turn_slot;
 pub mod usage;
 pub mod volume;
 pub mod warm_sandbox;
@@ -87,6 +98,55 @@ pub const ANONYMOUS_PRINCIPAL: uuid::Uuid = uuid::uuid!("00000000-0000-0000-0000
 /// the schema is current.
 pub async fn run_migrations(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(pool).await?;
+    Ok(())
+}
+
+/// The highest migration version this binary embeds.
+pub fn known_schema_version() -> i64 {
+    sqlx::migrate!("./migrations")
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The highest successfully applied migration version, or `None` when `_sqlx_migrations` does not exist (an empty database). Safe to call
+/// before migrations.
+pub async fn applied_schema_version_or_none(pool: &PgPool) -> anyhow::Result<Option<i64>> {
+    let present: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !present {
+        return Ok(None);
+    }
+    Ok(Some(
+        sqlx::query_scalar("SELECT COALESCE(max(version), 0)::bigint FROM _sqlx_migrations WHERE success")
+            .fetch_one(pool)
+            .await?,
+    ))
+}
+
+/// Whether this binary embeds a migration the database has not applied (true on an empty database).
+pub async fn pending_migrations(pool: &PgPool) -> anyhow::Result<bool> {
+    let Some(applied) = applied_schema_version_or_none(pool).await? else {
+        return Ok(true);
+    };
+    Ok(applied < known_schema_version())
+}
+
+/// Applies only the migrations up to `max` (tests that need an older schema).
+#[doc(hidden)]
+pub async fn run_migrations_through(pool: &PgPool, max: i64) -> anyhow::Result<()> {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version <= max)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into();
+    migrator.run(pool).await?;
     Ok(())
 }
 

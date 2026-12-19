@@ -698,6 +698,7 @@ pub async fn put_tool_guarded(
     .bind(&volumes_json)
     .execute(&mut *tx)
     .await?;
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(match existing {
         Some((old_credentials, old_claims)) => PutOutcome::Updated {
@@ -858,10 +859,15 @@ pub async fn list_tools(pool: &PgPool) -> anyhow::Result<Vec<ToolManifest>> {
 /// never by a foreign key (R7) -- a dangling grant grants nothing, so this
 /// delete is always safe and never returns `InUse`.
 pub async fn delete_tool(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("DELETE FROM tool_manifest WHERE name = $1")
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    if res.rows_affected() == 1 {
+        crate::registry_generation::bump(&mut tx).await?;
+    }
+    tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }
 
@@ -1006,6 +1012,7 @@ pub async fn put_capability_with_principal(
             .await?,
         );
     }
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     let outcome = match existing {
         Some((old_credentials, old_user_credentials, old_claims, _, _, old_hook_config)) => {
@@ -1210,10 +1217,15 @@ pub async fn longest_registered_capability(
 /// Same R7 reasoning as `delete_tool`: capabilities are referenced only by
 /// allow-only `capability:<name>` grant strings, never by a foreign key.
 pub async fn delete_capability(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let res = sqlx::query("DELETE FROM capability_manifest WHERE name = $1")
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    if res.rows_affected() == 1 {
+        crate::registry_generation::bump(&mut tx).await?;
+    }
+    tx.commit().await?;
     Ok(res.rows_affected() == 1)
 }
 
@@ -1258,6 +1270,7 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     .bind(&m.verification_config)
     .execute(&mut *tx)
     .await?;
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(match existing {
         Some((old_credential_mode, old_verification)) => ChannelPutOutcome::Updated {
@@ -1333,6 +1346,9 @@ pub async fn ensure_api_channel(pool: &PgPool) -> anyhow::Result<EnsureOutcome> 
     if !others.is_empty() {
         tracing::warn!(instances = ?others, "other channel instances of type {API_CHANNEL_TYPE} exist (operator-created before the reservation); left as is");
     }
+    if manifest_created || instance_created {
+        crate::registry_generation::bump(&mut tx).await?;
+    }
     tx.commit().await?;
     Ok(EnsureOutcome { manifest_created, instance_created })
 }
@@ -1397,12 +1413,19 @@ pub async fn list_channels(pool: &PgPool) -> anyhow::Result<Vec<ChannelManifest>
 /// are simply never applied; no explicit rollback needed for a single
 /// auto-committed statement).
 pub async fn delete_channel(pool: &PgPool, type_: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let result = sqlx::query("DELETE FROM channel_manifest WHERE type = $1")
         .bind(type_)
-        .execute(pool)
+        .execute(&mut *tx)
         .await;
     match result {
-        Ok(res) => Ok(res.rows_affected() == 1),
+        Ok(res) => {
+            if res.rows_affected() == 1 {
+                crate::registry_generation::bump(&mut tx).await?;
+            }
+            tx.commit().await?;
+            Ok(res.rows_affected() == 1)
+        }
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23503") => {
             Err(InUse(type_.to_string()).into())
         }
@@ -1629,6 +1652,7 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
                 Ok(ChannelInstancePutOutcome::Updated {
                     previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
@@ -1659,6 +1683,7 @@ pub async fn put_channel_instance(
                 .bind(conversation_retention_days)
                 .execute(&mut *tx)
                 .await?;
+                crate::registry_generation::bump(&mut tx).await?;
                 tx.commit().await?;
                 Ok(ChannelInstancePutOutcome::Created { credential })
             }
@@ -1831,11 +1856,15 @@ pub async fn rotate_channel_instance_credential(
 
     let credential = generate_credential();
     let hashed = hash_credential(&credential);
-    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
-        .bind(id)
-        .bind(&hashed)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE channel_instance SET credential_ref = $2, credential_generation = credential_generation + 1 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&hashed)
+    .execute(&mut *tx)
+    .await?;
+    crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(Some(credential))
 }
@@ -1904,39 +1933,54 @@ pub async fn delete_channel_instance(pool: &PgPool, id: &str) -> anyhow::Result<
         .execute(&mut *tx)
         .await?;
 
+    // The cascade removed the instance's sessions and outbound rows; replicas drop their streams on the signal.
+    crate::signal::notify(&mut tx, crate::signal::Channel::Revoke, id).await?;
+    crate::registry_generation::bump(&mut tx).await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// `(id, credential_ref, credential_generation)` of each of `instances` that exists, in one query, ordered by id.
+pub async fn credential_states(
+    pool: &PgPool,
+    instances: &[String],
+) -> anyhow::Result<Vec<(String, Option<String>, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, credential_ref, credential_generation FROM channel_instance WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(instances)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// `set_acks` that also returns the value the column held before the write (`None`: no such instance), read and
 /// replaced in one statement so concurrent Registers each see the other's value.
 pub async fn set_acks_returning_previous(
-    db: impl sqlx::PgExecutor<'_>,
+    pool: &PgPool,
     instance: &str,
     acks: bool,
 ) -> anyhow::Result<Option<bool>> {
-    Ok(sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    let previous: Option<bool> = sqlx::query_scalar(
         "WITH old AS (SELECT acks FROM channel_instance WHERE id = $1 FOR UPDATE) \
          UPDATE channel_instance SET acks = $2 FROM old WHERE id = $1 RETURNING old.acks",
     )
     .bind(instance)
     .bind(acks)
-    .fetch_optional(db)
-    .await?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // Only a changed flag is a registry change: a reconnect storm re-declaring the same value must not bump or notify.
+    if previous.is_some_and(|p| p != acks) {
+        crate::registry_generation::bump(&mut tx).await?;
+    }
+    tx.commit().await?;
+    Ok(previous)
 }
 
-/// #155: records the `Features.acks` the instance's latest Register declared. `true` iff the instance exists.
-pub async fn set_acks(
-    db: impl sqlx::PgExecutor<'_>,
-    instance: &str,
-    acks: bool,
-) -> anyhow::Result<bool> {
-    let res = sqlx::query("UPDATE channel_instance SET acks = $2 WHERE id = $1")
-        .bind(instance)
-        .bind(acks)
-        .execute(db)
-        .await?;
-    Ok(res.rows_affected() == 1)
+/// #155: records the `Features.acks` the instance's latest Register declared. `true` iff the instance exists. Bumps the registry
+/// generation only when the stored value changed (through `set_acks_returning_previous`).
+pub async fn set_acks(pool: &PgPool, instance: &str, acks: bool) -> anyhow::Result<bool> {
+    Ok(set_acks_returning_previous(pool, instance, acks).await?.is_some())
 }
 
 /// #155: every instance's `acks` flag, for the coordinator's startup cache.

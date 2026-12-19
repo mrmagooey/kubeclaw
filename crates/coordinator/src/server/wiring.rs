@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
+use crate::replica::Replica;
 use kubeclaw_broker::{Catalog, KeyRing};
 use sqlx::PgPool;
 
@@ -39,6 +40,10 @@ pub struct Base {
     pub readiness: crate::readiness::Readiness,
     /// The singleton lock `open_database` took (carried to the end of `serve`).
     pub singleton: Option<crate::singleton::SingletonLock>,
+    /// This process's replica identity (instance lock, row, leader gate); `None` only with the singleton-lock test hook off.
+    pub replica: Option<crate::replica::Replica>,
+    /// The health-only listener `open_database` bound; `serve_blob` hands it over to the blob router.
+    pub early_health: Option<super::EarlyHealth>,
     pub catalog: Catalog,
     pub keyring: KeyRing,
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
@@ -59,6 +64,10 @@ pub struct Wiring {
     pub readiness: crate::readiness::Readiness,
     /// Released LAST by `serve`; dropping it without that closes its connection.
     pub singleton: Option<crate::singleton::SingletonLock>,
+    /// Stopped by `shutdown_sequence` (row marked stopped, instance lock released) before the singleton lock; `None` in tests that build a `Wiring` directly.
+    pub replica: Option<crate::replica::Replica>,
+    /// `None` in tests that build a `Wiring` directly; `serve` hands it to the blob listener.
+    pub early_health: Option<super::EarlyHealth>,
     pub keyring: KeyRing,
     pub registry: Arc<ConnectionRegistry>,
     pub sink: Arc<RegistryOutboundSink>,
@@ -76,6 +85,10 @@ pub struct Wiring {
     /// The ONLY strong reference to the agent launcher: the gateway holds a `Weak` (G6), so the launcher lives exactly as long as
     /// this `Wiring` (which `serve` keeps until it returns). Dropping it makes gateway agent runs answer `agent_runs_unavailable`.
     pub agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    /// The signal bus (HA R6): no connection until `spawn_background_loops` starts it, so a test `Wiring` runs on polls alone.
+    pub signal_bus: Arc<crate::signal_bus::SignalBus>,
+    /// The drain window after a stop signal (zero in single mode); read by `serve`.
+    pub drain: std::time::Duration,
 }
 
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
@@ -103,7 +116,7 @@ struct RegistryParts {
     policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
 }
 
-async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
+async fn build_registry_parts(pool: PgPool, active: bool) -> anyhow::Result<RegistryParts> {
     let registry = Arc::new(ConnectionRegistry::new());
 
     // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
@@ -138,14 +151,18 @@ async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
     // #155: the cached per-instance `acks` flags, so the end path never queries the database to decide whether to
     // store an end. Loaded before anything can send one.
     registry.load_acks_flags(kubeclaw_store::registry::load_acks_flags(&pool).await?);
-    crate::channel::outbox::wire(&registry, pool.clone());
-    // #155: the resend worker (a sweep at once, then every tick) resends unacknowledged stored channel ends, expires old ones
-    // and prunes finished rows.
-    let _channel_outbox_worker = crate::channel::outbox::spawn_worker(
-        pool.clone(),
-        registry.clone(),
-        crate::channel::outbox::WORKER_TICK,
-    );
+    // Active mode (HA R9) delivers through the outbox drain instead: its attach/promote redelivery and its resend worker are started with the
+    // session presence (`spawn_session_presence`), because they need it.
+    if !active {
+        crate::channel::outbox::wire(&registry, pool.clone());
+        // #155: the resend worker (a sweep at once, then every tick) resends unacknowledged stored channel ends, expires old ones
+        // and prunes finished rows.
+        let _channel_outbox_worker = crate::channel::outbox::spawn_worker(
+            pool.clone(),
+            registry.clone(),
+            crate::channel::outbox::WORKER_TICK,
+        );
+    }
 
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     sink.set_pool(pool.clone());
@@ -153,6 +170,20 @@ async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
     Ok(RegistryParts { registry, sink, policy })
+}
+
+/// Active mode: the sink takes the outbox path from the start, before recovery, a listener or a schedule can produce a frame (a frame sent
+/// before `set_active` would take the in-memory path).
+fn install_active_outbound(
+    pool: &PgPool,
+    registry: &Arc<ConnectionRegistry>,
+    sink: &RegistryOutboundSink,
+    config: &CoordinatorConfig,
+    replica: Option<&Replica>,
+) {
+    if let (true, Some(r)) = (config.mode == crate::config::CoordinatorMode::Active, replica) {
+        crate::channel::outbound_route::install_active(pool, registry, sink, r.id());
+    }
 }
 
 /// The channel and admin credential verifiers (sub-phase: verifiers).
@@ -279,6 +310,8 @@ async fn build_control_parts(
     config: &CoordinatorConfig,
     cancel_task_tool: &CancelTaskBuiltin,
     stt: Option<Arc<crate::turn::stt::Stt>>,
+    replica: Option<&Replica>,
+    bus: &Arc<crate::signal_bus::SignalBus>,
 ) -> anyhow::Result<ControlParts> {
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(crate::turn::live::LiveTurns::default());
@@ -295,9 +328,16 @@ async fn build_control_parts(
     let output_rules = crate::output_rules::OutputRules::load(pool, config.tool_output_scan_budget)
         .await
         .context("loading tool output rules")?;
-    let turn_control = Arc::new(
-        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()).with_stt(stt),
-    );
+    let turn_control = Arc::new(with_db_slots(
+        crate::turn::control::TurnControl::from_config(config)
+            .with_output_rules(output_rules.clone())
+            .with_stt(stt)
+            .with_approval_waits(crate::turn::approval_wait::ApprovalWaits::unstarted(pool.clone(), bus, config.signal_poll)),
+        pool,
+        config,
+        replica,
+        bus,
+    ));
     crate::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
@@ -306,7 +346,32 @@ async fn build_control_parts(
     let health = crate::capability::health::CapabilityHealth::load(pool.clone())
         .await
         .context("loading capability health")?;
+    // HA-D7: a replica stamps its writes so two replicas' health rows are ordered by arrival, not by unrelated seq counters.
+    let health = match replica {
+        Some(r) => health.with_writer(r.id()),
+        None => health,
+    };
     Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
+}
+
+/// Active mode only: queued turns wait in their database rows, so the turn control gets the slot waiter (R7). Single mode keeps its
+/// in-memory queue and no waiter.
+fn with_db_slots(
+    control: crate::turn::control::TurnControl,
+    pool: &PgPool,
+    config: &CoordinatorConfig,
+    replica: Option<&Replica>,
+    bus: &Arc<crate::signal_bus::SignalBus>,
+) -> crate::turn::control::TurnControl {
+    match replica {
+        Some(r) if r.mode() == crate::config::CoordinatorMode::Active => {
+            control.with_db_slots(
+                crate::turn::db_slots::DbSlots::unstarted(pool.clone(), bus, config.signal_poll),
+                r.id(),
+            )
+        }
+        _ => control,
+    }
 }
 
 /// The secret backend, the service boundary policy and the user service tools (sub-phase: secrets and services).
@@ -519,14 +584,179 @@ fn wire_launcher(gateway_state: &crate::gateway::GatewayState, launcher: &Arc<cr
     gateway_state.set_approver(approver).context("wiring the nested-call approver into the gateway")
 }
 
+/// Hands the gateway what it needs from the rest of the wiring: the launcher and approver, the activity hub and the output rules.
+fn wire_gateway(
+    gateway_state: &crate::gateway::GatewayState,
+    launcher: &Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
+    turn_control: &Arc<crate::turn::control::TurnControl>,
+    output_rules: &Arc<crate::output_rules::OutputRules>,
+) -> anyhow::Result<()> {
+    wire_launcher(gateway_state, launcher)?;
+    gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_turn_control(turn_control.clone());
+    gateway_state.set_output_rules(output_rules.clone());
+    Ok(())
+}
+
+/// Active mode only (HA R10): the gateway forwards a call for a turn another replica owns, and the admin surface fetches the live
+/// arguments of an approval another replica holds (`LivePeer`, over the same forwarder). Single mode builds nothing, so the gateway's
+/// forward step never runs. The peer connect timeout is read here (a bad value fails startup, in single mode too: `config::parse_peer_connect`).
+fn wire_forwarder(
+    gateway_state: &crate::gateway::GatewayState,
+    pool: &sqlx::PgPool,
+    keyring: &kubeclaw_broker::KeyRing,
+    replica: Option<&Replica>,
+) -> anyhow::Result<Option<(Arc<crate::forward::Forwarder>, Arc<crate::admin::live_peer::LivePeer>)>> {
+    let raw = std::env::var_os(crate::forward::PEER_CONNECT_VAR);
+    let connect = crate::config::parse_peer_connect(raw.as_deref())?;
+    if let Some(r) = replica.filter(|r| r.mode() == crate::config::CoordinatorMode::Active) {
+        let source = Arc::new(crate::forward::PgOwners(pool.clone()));
+        let forwarder = crate::forward::Forwarder::new(source, r.id(), connect);
+        gateway_state.set_forwarder(forwarder.clone());
+        let live_peer = crate::admin::live_peer::LivePeer::new(forwarder.clone(), pool.clone(), keyring.clone());
+        return Ok(Some((forwarder, live_peer)));
+    }
+    Ok(None)
+}
+
+/// The background-job registry; its instance id is the replica row's id when there is a replica (so the turn and agent-run owner id
+/// equals the row id), a fresh one otherwise.
+fn background_jobs(
+    config: &CoordinatorConfig,
+    output_rules: &Arc<crate::output_rules::OutputRules>,
+    replica: Option<&crate::replica::Replica>,
+) -> Arc<BackgroundJobs> {
+    // One probe per process (lazily connected), shared with turn recovery through `Singletons`.
+    let probe: Arc<dyn crate::turn::dead_owner::LockProbe> = Arc::new(crate::turn::dead_owner::PgLockProbe::new(&config.database_url));
+    let gate = replica.map(|r| r.gate()).unwrap_or_else(crate::leader::LeaderGate::always);
+    let jobs = BackgroundJobs::new(config.background.clone())
+        .with_output_rules(output_rules.clone())
+        .with_singletons(crate::singletons::Singletons::new(gate, config.mode, probe));
+    Arc::new(match replica {
+        Some(r) => jobs.with_instance_id(r.id()),
+        None => jobs,
+    })
+}
+
+/// The state of the attachment blob upload server (spec A3), the listener `CoordinatorConfig::blob_bind` declares.
+fn build_blob_state(
+    pool: &PgPool,
+    config: &CoordinatorConfig,
+    large_reads: &Arc<tokio::sync::Semaphore>,
+    keyring: &KeyRing,
+    catalog: &Catalog,
+    large_attachment_max_bytes: usize,
+) -> Arc<BlobState> {
+    Arc::new(
+        BlobState::new(pool.clone())
+            .with_large_attachment_max_bytes(large_attachment_max_bytes)
+            .with_large_reads(large_reads.clone())
+            .with_channel_token_minting(keyring.clone(), Arc::new(catalog.clone()), config.channel_token_max_ttl_secs),
+    )
+}
+
 /// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
 /// listener binds. Binds nothing.
-pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+///
+/// The replica and the early health listener travel through unchanged; when any step fails, the replica is stopped (its row marked
+/// stopped, its locks released) before the error returns.
+pub async fn build_wiring(mut base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+    let (replica, early_health) = (base.replica.take(), base.early_health.take());
+    let pool = base.pool.clone();
+    match build_components(base, externals, replica.as_ref()).await {
+        Ok(mut wiring) => {
+            wiring.replica = replica;
+            wiring.early_health = early_health;
+            Ok(wiring)
+        }
+        Err(e) => {
+            if let Some(r) = replica {
+                r.stop(&pool).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The external agent-run API's system channel (see the comment at the call site): ensured when `KUBECLAW_AGENT_RUN_API` is on.
+async fn ensure_agent_run_api_channel(config: &CoordinatorConfig, pool: &PgPool) -> anyhow::Result<()> {
+    if config.agent_run_api {
+        let ensured = kubeclaw_store::registry::ensure_api_channel(pool)
+            .await
+            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
+        tracing::info!(
+            manifest_created = ensured.manifest_created,
+            instance_created = ensured.instance_created,
+            "agent runs API enabled; system channel ensured"
+        );
+    }
+    Ok(())
+}
+
+/// The task and identity builtins every coordinator offers; the cancel-task tool is returned by name because its activity hub is set
+/// once the turn control exists.
+fn base_builtins(
+    pool: &PgPool,
+    policy: &Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
+    context_window_tokens: u32,
+) -> (Vec<Arc<dyn crate::turn::tools::BuiltinTool>>, Arc<CancelTaskBuiltin>) {
+    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
+    let builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
+        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+        Arc::new(ListTasksBuiltin::new(pool.clone())),
+        cancel_task_tool.clone(),
+        Arc::new(JoinTasksBuiltin::new(pool.clone())),
+        Arc::new(ReadMessageBuiltin::new(pool.clone(), policy.clone(), context_window_tokens)),
+        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
+        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
+        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(pool.clone(), policy.clone())),
+    ];
+    (builtins, cancel_task_tool)
+}
+
+/// The workload gateway's state (spec §4.4) over what `deps` already holds. `try_new` fails closed without a keyring or broker URL; the
+/// live-turn set is the SAME Arc the turn loop registers into.
+fn build_gateway_state(
+    deps: &Arc<TurnDeps>,
+    config: &CoordinatorConfig,
+    broker_bare_base_url: &str,
+    catalog: &Catalog,
+    large_reads: &Arc<tokio::sync::Semaphore>,
+    token_reviewer: Arc<dyn crate::gateway::token_review::TokenReviewer>,
+) -> anyhow::Result<Arc<crate::gateway::GatewayState>> {
+    Ok(Arc::new(
+        crate::gateway::GatewayState::try_new(
+            deps.pool.clone(),
+            deps.policy.clone(),
+            deps.keyring.clone(),
+            deps.live_turns.clone(),
+            config.gateway.clone().with_default_model(&deps.model),
+            broker_bare_base_url,
+        )?
+        .with_capabilities(deps.capabilities.clone())
+        .with_health(deps.health.clone())
+        .with_catalog(Arc::new(catalog.clone()))
+        .with_services(deps.services.clone())
+        .with_usage(deps.usage.clone())
+        .with_pending_attachments(deps.pending_attachments.clone())
+        .with_large_reads(large_reads.clone())
+        .with_task_output_max_bytes(config.background.task_output_max_bytes)
+        .with_token_reviewer(token_reviewer)
+        .with_cancel_broadcast(deps.background.singletons().is_active()),
+    ))
+}
+
+/// The body of [`build_wiring`]; `Wiring::replica` and `early_health` are `None` in its result.
+async fn build_components(base: Base, externals: Externals, replica: Option<&Replica>) -> anyhow::Result<Wiring> {
     let Base {
         params,
         pool,
         readiness,
         singleton,
+        replica: _,
+        early_health: _,
         catalog,
         keyring,
         egress_profiles,
@@ -540,6 +770,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         thinking_budget,
         large_attachment_max_bytes,
         default_system_prompt,
+        drain,
     } = params;
     let Externals {
         jobs,
@@ -551,40 +782,14 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
     // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
     // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
-    if config.agent_run_api {
-        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
-            .await
-            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
-        tracing::info!(
-            manifest_created = ensured.manifest_created,
-            instance_created = ensured.instance_created,
-            "agent runs API enabled; system channel ensured"
-        );
-    }
+    ensure_agent_run_api_channel(&config, &pool).await?;
 
-    let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
+    let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone(), config.mode == crate::config::CoordinatorMode::Active).await?;
+    install_active_outbound(&pool, &registry, &sink, &config, replica);
 
-    // Kept by name: its activity hub is set once the turn control exists (below).
-    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
-    let mut builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
-        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
-        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
-        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
-        Arc::new(ListTasksBuiltin::new(pool.clone())),
-        cancel_task_tool.clone(),
-        Arc::new(JoinTasksBuiltin::new(pool.clone())),
-        Arc::new(ReadMessageBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-            context_window_tokens,
-        )),
-        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
-        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
-        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-        )),
-    ];
+    // Created before the turn control: the database slot waiter subscribes to it (R7).
+    let signal_bus = crate::signal_bus::SignalBus::new();
+    let (mut builtins, cancel_task_tool) = base_builtins(&pool, &policy, context_window_tokens);
 
     let capabilities: Arc<dyn CapabilityClient> = Arc::new(
         HttpMcpClient::with_extra_roots(
@@ -599,7 +804,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         build_verifiers(&config, &keyring, &pool);
     let audio = build_audio(&keyring, &broker_bare_base_url, &catalog, sink.clone(), &mut builtins)?;
     let ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health } =
-        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone()).await?;
+        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone(), replica, &signal_bus).await?;
     let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
         build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
     spawn_notice_workers(&pool, &sink, &config);
@@ -610,7 +815,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         services: service_ctx.clone(),
         usage: usage.clone(),
         egress_tag_grace: config.egress_tag_grace,
-        background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
+        background: background_jobs(&config, &output_rules, replica),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -644,28 +849,9 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
 
     // Spec §4.4: the workload gateway. `try_new` fails closed without a keyring
     // or broker URL; the live-turn set is the SAME Arc the turn loop registers into.
-    let gateway_state = Arc::new(
-        crate::gateway::GatewayState::try_new(
-            pool.clone(),
-            policy.clone(),
-            deps.keyring.clone(),
-            live_turns.clone(),
-            config.gateway.clone().with_default_model(&deps.model),
-            &broker_bare_base_url,
-        )?
-        .with_capabilities(capabilities.clone())
-        .with_health(health.clone())
-        .with_catalog(Arc::new(catalog.clone()))
-        .with_services(service_ctx.clone())
-        .with_usage(usage.clone())
-        .with_pending_attachments(pending_attachments.clone())
-        .with_large_reads(large_reads.clone())
-        .with_task_output_max_bytes(config.background.task_output_max_bytes)
-        .with_token_reviewer(token_reviewer),
-    );
-    wire_launcher(&gateway_state, &agent_launcher)?;
-    gateway_state.set_activity(turn_control.activity().clone());
-    gateway_state.set_output_rules(output_rules.clone());
+    let gateway_state = build_gateway_state(&deps, &config, &broker_bare_base_url, &catalog, &large_reads, token_reviewer)?;
+    wire_gateway(&gateway_state, &agent_launcher, &turn_control, &output_rules)?;
+    let forwarder = wire_forwarder(&gateway_state, &pool, &keyring, replica)?;
     // (W2, review follow-up) The admin state is built here and `serve` builds the service from the registry,
     // the admin surface needs the SAME registry the gRPC service uses, so
     // a credential rotation/instance delete can revoke a live session.
@@ -689,6 +875,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
                 thinking_budget_tokens: thinking_budget,
             },
         )
+        .with_signal_bus(signal_bus.clone(), config.signal_poll)
         .with_agent_run_api_enabled(config.agent_run_api)
         .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)
@@ -710,23 +897,12 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
-        .with_usage(usage.clone()),
+        .with_usage(usage.clone())
+        .with_peers(forwarder),
     );
 
-    // The attachment blob upload server (spec A3) -- a third listener,
-    // alongside admin REST above and gRPC ChannelService below, on the
-    // bind address `CoordinatorConfig::blob_bind` has declared since M2a
-    // with nothing behind it until now.
-    let blob_state = Arc::new(
-        BlobState::new(pool.clone())
-            .with_large_attachment_max_bytes(large_attachment_max_bytes)
-            .with_large_reads(large_reads.clone())
-            .with_channel_token_minting(
-                keyring.clone(),
-                Arc::new(catalog.clone()),
-                config.channel_token_max_ttl_secs,
-            ),
-    );
+    // The attachment blob upload server's state (spec A3).
+    let blob_state = build_blob_state(&pool, &config, &large_reads, &keyring, &catalog, large_attachment_max_bytes);
 
     Ok(Wiring {
         config,
@@ -734,6 +910,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         pool,
         readiness,
         singleton,
+        replica: None,
+        early_health: None,
         keyring,
         registry,
         sink,
@@ -749,6 +927,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         live_turns,
         large_reads,
         agent_launcher,
+        signal_bus,
+        drain,
     })
 }
 

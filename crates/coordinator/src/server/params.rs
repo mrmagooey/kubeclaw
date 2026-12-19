@@ -14,6 +14,8 @@ pub struct StartupParams {
     pub thinking_budget: Option<u32>,
     pub large_attachment_max_bytes: usize,
     pub default_system_prompt: Option<String>,
+    /// The active-mode drain window (`KUBECLAW_COORDINATOR_DRAIN_SECONDS`); zero in single mode.
+    pub drain: std::time::Duration,
 }
 
 impl StartupParams {
@@ -86,6 +88,11 @@ impl StartupParams {
             None => Vec::new(),
         };
 
+        let drain = crate::config::parse_drain(
+            std::env::var_os("KUBECLAW_COORDINATOR_DRAIN_SECONDS").as_deref(),
+            config.mode,
+        )?;
+
         Ok(Self {
             config,
             listener_tls,
@@ -95,6 +102,7 @@ impl StartupParams {
             thinking_budget,
             large_attachment_max_bytes,
             default_system_prompt,
+            drain,
         })
     }
 }
@@ -111,6 +119,7 @@ mod tests {
         "KUBECLAW_THINKING_BUDGET_TOKENS",
         "KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES",
         "KUBECLAW_DEFAULT_SYSTEM_PROMPT",
+        "KUBECLAW_COORDINATOR_DRAIN_SECONDS",
         "KUBECLAW_LISTENER_TLS_CERT_FILE",
         "KUBECLAW_LISTENER_TLS_KEY_FILE",
         crate::capability::CA_BUNDLE_ENV,
@@ -151,6 +160,26 @@ mod tests {
             Ok(_) => panic!("{extra:?} should stop startup"),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn active_mode_starts_params_without_any_other_variable() {
+        assert!(from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")]).is_ok());
+    }
+
+    #[test]
+    fn startup_params_carry_the_drain() {
+        let p = from_env_with(&[("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "30")]).unwrap();
+        assert_eq!(p.drain, std::time::Duration::ZERO, "single mode ignores a valid value");
+        let p = from_env_with(&[
+            ("KUBECLAW_COORDINATOR_MODE", "active"),
+            ("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "30"),
+        ])
+        .unwrap();
+        assert_eq!(p.drain, std::time::Duration::from_secs(30));
+        let p = from_env_with(&[("KUBECLAW_COORDINATOR_MODE", "active")]).unwrap();
+        assert_eq!(p.drain, std::time::Duration::from_secs(120));
+        assert!(err_of(&[("KUBECLAW_COORDINATOR_DRAIN_SECONDS", "601")]).contains("KUBECLAW_COORDINATOR_DRAIN_SECONDS"));
     }
 
     #[test]

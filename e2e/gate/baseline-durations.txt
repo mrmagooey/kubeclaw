@@ -29,6 +29,8 @@
 43.00 egress_profiles 5
 42.00 tool_approval 9
 41.00 tunnel 6
+40.00 replica_recovery 1
+40.00 replica_singletons 1
 37.00 range_egress 10
 33.00 conversation_ownership 4
 32.00 capability_upstream 3
@@ -169,3 +171,15 @@
 0.00 docs_scenario_review 4
 40.00 voice 4
 8.00 gateway_gaps 1
+40.00 replica_admin_state 1
+40.00 replica_signal_bus 1
+40.00 replica_conversation_slots 1
+61.00 replica_approvals 1
+45.00 replica_outbound 1
+60.00 replica_forwarding 1
+240.00 ha_strategy_switch 2 estimate
+1100.00 ha_failover 3 estimate
+1900.00 ha_rolling 6 estimate
+780.00 ha_cross 6 estimate
+300.00 ha_adapters 2 estimate
+0.00 docs_coordinator_ha 8

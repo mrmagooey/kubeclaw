@@ -105,6 +105,8 @@ fn request(w: &World, id: Uuid) -> NewParkedApproval {
         rationale: None,
         expires_at: Utc::now() + Dur::minutes(30),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     }
 }
 
@@ -124,7 +126,7 @@ async fn parked(w: &World) -> (Uuid, Uuid) {
     .await
     .unwrap();
     let owner = Uuid::new_v4();
-    let run = agent_run::insert(&w.pool, &new_run(w, task), owner, LEASE)
+    let run = agent_run::insert(&w.pool, &new_run(w, task), owner, LEASE, None)
         .await
         .unwrap();
     agent_run::claim_pending(&w.pool, 10, owner, LEASE)
@@ -349,6 +351,8 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
             rationale: None,
             expires_at: Utc::now() + Dur::minutes(5),
             required_resources: None,
+            channel_code_hash: None,
+            owner_subject: None,
         },
     )
     .await
@@ -368,7 +372,7 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
         grant_id: g,
     };
     assert!(
-        ar::resolve_with_audit_by(&w.pool, id, "approved", "delegate", &audit, Some(by))
+        ar::resolve_with_audit_by(&w.pool, id, "approved", "delegate", &audit, Some(by), None)
             .await
             .unwrap()
     );
@@ -382,7 +386,7 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
         )
     );
     assert!(
-        !ar::resolve_with_audit_by(&w.pool, id, "denied", "delegate", &audit, Some(by))
+        !ar::resolve_with_audit_by(&w.pool, id, "denied", "delegate", &audit, Some(by), None)
             .await
             .unwrap(),
         "not pending any more"

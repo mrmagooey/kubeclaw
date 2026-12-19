@@ -281,17 +281,8 @@ async fn prompt(w: &W, n: usize) -> String {
     .unwrap_or_else(|_| panic!("prompt {n} never arrived"))
 }
 
-fn decide(w: &W, conv: &str, code: &str, d: Decision) {
-    w.deps
-        .turn_control
-        .approvals()
-        .decide(
-            &SlotKey::new(CHAN, conv),
-            &Owner::new(w.alice, NATIVE),
-            code,
-            d,
-        )
-        .expect("decide");
+async fn decide(w: &W, conv: &str, code: &str, d: Decision) {
+    common::decide_code(&w.deps, &SlotKey::new(CHAN, conv), &Owner::new(w.alice, NATIVE), code, d).await.expect("decide");
 }
 
 fn prompts(w: &W) -> usize {
@@ -1310,13 +1301,13 @@ async fn first_use_gates_once_per_command_per_row_and_a_denied_call_records_noth
     // Denied: nothing recorded, no row.
     let r = spawn_turn(&w, "c1").await;
     let code = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Deny);
+    decide(&w, "c1", &code, Decision::Deny).await;
     finish(r).await;
     assert!(rows(&w, "w_fu").await.is_empty());
     // Approved: runs and records the resolved command.
     let r = spawn_turn(&w, "c1").await;
     let code = prompt(&w, 2).await;
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(seen(&w, "c2"), ("/bin/cat b".to_string(), false));
     assert_eq!(rows(&w, "w_fu").await[0].3, vec!["/bin/cat".to_string()]);
@@ -1329,7 +1320,7 @@ async fn first_use_gates_once_per_command_per_row_and_a_denied_call_records_noth
     // Another command: gated again.
     let r = spawn_turn(&w, "c1").await;
     let code = prompt(&w, 3).await;
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(
         rows(&w, "w_fu").await[0].3,
@@ -1358,7 +1349,7 @@ async fn first_use_with_the_switch_off_is_always() {
     for (n, id) in [(1, "c1"), (2, "c2")] {
         let r = spawn_turn(&w, "c1").await;
         let code = prompt(&w, n).await;
-        decide(&w, "c1", &code, Decision::Approve);
+        decide(&w, "c1", &code, Decision::Approve).await;
         finish(r).await;
         assert_eq!(seen(&w, id), ("per-call-out".to_string(), false));
     }
@@ -1546,7 +1537,7 @@ async fn an_approved_call_that_dispatches_after_replacement_seeds_only_the_row_i
     // `ls` is not in the old row's list: gated, approved, then the row is replaced before the dispatch claims.
     let r = spawn_turn(&w, "c1").await;
     let code = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -1591,7 +1582,7 @@ async fn a_replacement_row_starts_with_an_empty_approved_list() {
     sqlx::query("UPDATE sandbox_manifest SET limits = jsonb_set(limits, '{cpu}', '\"2\"') WHERE name = 'w_fu_reset'").execute(&w.pool).await.unwrap();
     let r = spawn_turn(&w, "c1").await;
     let code = prompt(&w, 1).await;
-    decide(&w, "c1", &code, Decision::Approve);
+    decide(&w, "c1", &code, Decision::Approve).await;
     finish(r).await;
     assert_eq!(seen(&w, "c2").0, format!("{NOTE}\n/bin/cat b"));
     let live: Vec<_> = rows(&w, "w_fu_reset")

@@ -218,8 +218,10 @@ spec:
           # database is unreachable); httpGet needs no Kubernetes beyond 1.22. With
           # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to all three probes (docs/INSTALL.md). The gRPC
           # listener also answers grpc.health.v1 for clients that want it.
-          # #57: nothing answers on 9001 until first-boot migrations finish (listeners bind after
-          # run_migrations). Liveness/readiness are held off until this succeeds; 60 x 5 s = 5 min
+          # #57: once the coordinator holds its locks, a health-only listener binds 9001 BEFORE the first-boot
+          # migrations (/healthz 200, /readyz 503 `starting: <phase>`); the full listeners take it over when
+          # serving starts. A second pod waiting for the singleton lock binds nothing. Liveness/readiness are
+          # held off until this succeeds; 60 x 5 s = 5 min
           # budget so a slow disk or a long migration is not killed at ~30 s. Add `scheme: HTTPS`
           # here too when listener TLS is on.
           startupProbe:

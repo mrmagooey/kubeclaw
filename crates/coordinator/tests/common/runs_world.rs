@@ -93,7 +93,7 @@ pub async fn insert_run(
         parent_run_id: None,
         api_key: None,
     };
-    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
+    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60), None)
         .await
         .unwrap();
     if let Some((id, name)) = key {
@@ -152,9 +152,11 @@ pub async fn park(pool: &PgPool, run: Uuid, owner: &str, tool: &str, marker: &st
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let mut conn = pool.acquire().await.unwrap();
-    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true)
+    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true, None)
         .await
         .unwrap();
     approval

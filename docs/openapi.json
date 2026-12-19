@@ -890,7 +890,14 @@
             "type": "string"
           },
           "context_window_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "conversation_id": {
             "format": "uuid",
@@ -908,7 +915,14 @@
             "type": "string"
           },
           "dropped": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "ended_at": {
             "oneOf": [
@@ -924,7 +938,14 @@
             "type": "string"
           },
           "input_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "kind": {
             "enum": [
@@ -953,13 +974,34 @@
             "type": "string"
           },
           "model": {
-            "type": "string"
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "model_calls": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "open_tools": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "outcome": {
             "oneOf": [
@@ -979,7 +1021,14 @@
             ]
           },
           "output_tokens": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "parent_turn_id": {
             "oneOf": [
@@ -992,7 +1041,14 @@
             ]
           },
           "pending_approvals": {
-            "type": "integer"
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run": {
             "oneOf": [
@@ -13716,7 +13772,7 @@
             "bearer": []
           }
         ],
-        "summary": "Refuse a pending approval as an operator (200 recorded, 202 when the gate has not acknowledged yet).",
+        "summary": "Refuse a pending approval as an operator (200 with the recorded approval; 202 is declared but no longer produced).",
         "tags": [
           "approvals"
         ],
@@ -29094,7 +29150,7 @@
             "bearer": []
           }
         ],
-        "summary": "List the live turns (running and queued) of this replica, oldest first.",
+        "summary": "List the live turns (running and queued), oldest first: those of this coordinator in single mode, those of every coordinator in active mode.",
         "tags": [
           "turns"
         ],
@@ -29252,7 +29308,7 @@
             "bearer": []
           }
         ],
-        "summary": "One live turn.",
+        "summary": "One live turn (in active mode, of any coordinator).",
         "tags": [
           "turns"
         ],
@@ -29420,7 +29476,7 @@
             "bearer": []
           }
         ],
-        "summary": "Cancel a live turn (202 requested, 200 when it is already cancelling).",
+        "summary": "Cancel a turn. A turn running here is cancelled at once; any other unfinished turn is cancelled through its row (202; 200 if already requested; 404 when unknown or ended) and stops within about 2 s.",
         "tags": [
           "turns"
         ],
@@ -35578,6 +35634,16 @@
             },
             "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_owner` (meanings: the error table of docs/ADMIN-API.md)."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -35616,7 +35682,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -36063,6 +36129,16 @@
             },
             "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_owner` (meanings: the error table of docs/ADMIN-API.md)."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -36101,7 +36177,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {
@@ -39468,6 +39544,16 @@
             },
             "description": "The error envelope; codes: `unexpected_conflict` (meanings: the error table of docs/ADMIN-API.md)."
           },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error envelope; codes: `not_owner` (meanings: the error table of docs/ADMIN-API.md)."
+          },
           "429": {
             "content": {
               "application/json": {
@@ -39506,7 +39592,7 @@
                 }
               }
             },
-            "description": "The error envelope; codes: `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
+            "description": "The error envelope; codes: `owner_unavailable`, `service_unavailable` (meanings: the error table of docs/ADMIN-API.md)."
           },
           "504": {
             "content": {

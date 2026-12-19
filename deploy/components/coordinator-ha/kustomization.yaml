@@ -1,0 +1,70 @@
+# Active/active coordinator: three replicas in KUBECLAW_COORDINATOR_MODE=active (docs/specs/2026-12-11-v2-coordinator-ha.md, HA R11).
+# NOT part of the base or the production overlay, which stay one replica, Recreate, single mode. Enable from an overlay:
+#
+#   components:
+#     - ../../components/coordinator-ha
+#
+# List it in the kustomization that sets `namespace:` (as the production overlay does): attached to an overlay built on that one
+# without its own `namespace:`, its PodDisruptionBudget renders with no namespace and lands in the kubectl context's namespace.
+#
+# Settings it makes, and nothing else:
+#   - replicas: 3 and strategy RollingUpdate (maxSurge 1, maxUnavailable 0), so a rollout never drops below three ready pods;
+#   - KUBECLAW_COORDINATOR_MODE=active and KUBECLAW_COORDINATOR_DRAIN_SECONDS=120 (the window a stopping replica spends handing its
+#     work to its peers; 0..=600);
+#   - terminationGracePeriodSeconds 165 = drain (120) + 45 (the fixed shutdown tail is 28 s). Raise it with the drain: grace must
+#     stay at least drain + 45, or the kubelet kills the pod mid-drain;
+#   - topologySpreadConstraints: spread across nodes (maxSkew 1, ScheduleAnyway; a one-node cluster still schedules all three);
+#   - a PodDisruptionBudget, maxUnavailable 1, so a node drain evicts one coordinator at a time;
+#   - it includes ../coordinator-peers (peer NetworkPolicy rules on 9002 and 9003, KUBECLAW_POD_IP from status.podIP). Do not list
+#     coordinator-peers again beside this component.
+#
+# Requires a CNI that enforces NetworkPolicy: the peer rules are what lets replicas reach each other, and the base policies are
+# what keeps everything else out; without enforcement the peer listeners are open to the whole cluster.
+#
+# The `strategy` patch replaces the whole block, so removing this component later makes `kubectl apply` drop `rollingUpdate` and
+# return the Deployment to Recreate (client-side apply deletes fields it applied before and no longer sends).
+#
+# The deployer needs `poddisruptionbudgets` get/create/patch in policy (deploy/reference/deployer/deployer-rbac.yaml).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+components:
+  - ../coordinator-peers
+resources:
+  - pdb.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+      - op: replace
+        path: /spec/strategy
+        value:
+          type: RollingUpdate
+          rollingUpdate:
+            maxSurge: 1
+            maxUnavailable: 0
+      - op: add
+        path: /spec/template/spec/terminationGracePeriodSeconds
+        value: 165
+      - op: add
+        path: /spec/template/spec/topologySpreadConstraints
+        value:
+          - maxSkew: 1
+            topologyKey: kubernetes.io/hostname
+            whenUnsatisfiable: ScheduleAnyway
+            labelSelector:
+              matchLabels:
+                app: coordinator
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_COORDINATOR_MODE
+          value: active
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_COORDINATOR_DRAIN_SECONDS
+          value: "120"

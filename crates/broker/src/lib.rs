@@ -19,6 +19,7 @@ pub mod dynamic;
 pub mod egress_report;
 pub mod internal;
 pub mod metrics;
+pub mod peer_token;
 pub mod position;
 pub mod proxy;
 pub mod public;

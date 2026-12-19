@@ -8,6 +8,7 @@ use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
 use crate::PrincipalId;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 pub const MAX_EXTERNAL_ID_LEN: usize = 128;
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
@@ -431,6 +432,27 @@ fn stored_origin_tool<'a>(new: &NewTask<'a>) -> Option<&'a str> {
 /// concurrent turns): cap check, then `INSERT … ON CONFLICT DO NOTHING`, then — on a conflict — the
 /// existing row decides `Existing` or `InUse`.
 pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<CreateOutcome> {
+    create_task_for_turn(pool, new, None).await
+}
+
+/// [`create_task`] for a task created by a turn: with `Some(fence)` the transaction starts with [`fence`](crate::fence::fence), so a
+/// turn another process took over creates no task row and fails `Fenced` (`is_fenced`). `None` is the old behaviour.
+pub async fn create_task_for_turn(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    fence: Option<&crate::fence::Fence>,
+) -> anyhow::Result<CreateOutcome> {
+    create_task_supervised(pool, new, fence, None).await
+}
+
+/// [`create_task_for_turn`] that also records `supervisor` (the coordinator instance whose process supervises a background Job) in
+/// `task.supervisor_instance` at insert. `None` stores NULL (every other source, and tests).
+pub async fn create_task_supervised(
+    pool: &PgPool,
+    new: &NewTask<'_>,
+    fence: Option<&crate::fence::Fence>,
+    supervisor: Option<Uuid>,
+) -> anyhow::Result<CreateOutcome> {
     anyhow::ensure!(
         matches!(new.source, "capability" | "job" | "agent"),
         "invalid task source"
@@ -458,7 +480,7 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     if !valid_description(description.as_ref()) {
         return Err(TaskInputError::InvalidDescription.into());
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     // Lock order is FIXED: the per-principal lock first, then (jobs and agent runs only) the one global lock. No path takes
     // them in the other order, and capability creates never take the global lock (spec §5.4).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -497,14 +519,14 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     let inserted: Option<TaskRowRaw> = sqlx::query_as(&format!(
         "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
             conversation_ref, conversation_id, origin_turn_id, description, deadline_at, \
-            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth) \
+            status, ended_at, cancelled_by, cancel_reason, job_reaped_at, origin_tool, chain_depth, supervisor_instance) \
          VALUES (COALESCE($12::uuid, gen_random_uuid()), $13::text, $1, $2, $11, $3, $4, $5, $6, $7, $8, \
             now() + $9::bigint * interval '1 second', \
             CASE WHEN $10::text IS NULL THEN 'running' ELSE 'cancelled' END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE now() END, \
             CASE WHEN $10::text IS NULL THEN NULL ELSE 'system:' || $10::text END, \
             $10::text, \
-            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int) \
+            CASE WHEN $13::text = 'job' AND $10::text IS NOT NULL THEN now() END, $14::text, $15::int, $16::uuid) \
          ON CONFLICT (source, capability, external_key) DO NOTHING \
          RETURNING {COLS}"
     ))
@@ -523,6 +545,7 @@ pub async fn create_task(pool: &PgPool, new: &NewTask<'_>) -> anyhow::Result<Cre
     .bind(new.source)
     .bind(stored_origin_tool(new))
     .bind(i32::try_from(new.chain_depth).unwrap_or(i32::MAX))
+    .bind(supervisor)
     .fetch_optional(&mut *tx)
     .await?;
     let outcome = match inserted {
@@ -1093,6 +1116,122 @@ pub async fn unreaped_job_rows(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<
     rows(raw)
 }
 
+/// A Job row with the coordinator instance that supervises it (`None`: a row from before migration 0111, or one never claimed).
+#[derive(Debug, Clone)]
+pub struct SupervisedJob {
+    pub row: TaskRow,
+    pub supervisor: Option<Uuid>,
+}
+
+/// Pairs `rows` with their supervisors (one extra query by id; a row whose supervisor changed in between is settled by the CAS).
+async fn with_supervisors(pool: &PgPool, rows: Vec<TaskRow>) -> anyhow::Result<Vec<SupervisedJob>> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id.0).collect();
+    let found: Vec<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("SELECT id, supervisor_instance FROM task WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await?;
+    let map: std::collections::HashMap<Uuid, Option<Uuid>> = found.into_iter().collect();
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let supervisor = map.get(&row.id.0).copied().flatten();
+            SupervisedJob { row, supervisor }
+        })
+        .collect())
+}
+
+/// The rows a replica `me` may act on: its own and, when `adoptable` (the replica is the leader, the only one that adopts), the
+/// unsupervised ones, those of a supervisor that is not a live instance, and those of a supervisor in `dead` (a live-looking instance
+/// whose lock the caller found free). A live peer's rows are left out IN the query so that a batch of them cannot fill the `LIMIT` and
+/// starve a dead peer's rows behind them; with `adoptable` false the dead and unsupervised rows are left out too, so a non-leader's
+/// batch holds only its own rows.
+fn supervisor_filter(me_param: &str, dead_param: &str, adoptable_param: &str) -> String {
+    format!(
+        "(supervisor_instance = {me_param} OR ({adoptable_param} AND (supervisor_instance IS NULL OR supervisor_instance = ANY({dead_param}) OR NOT EXISTS ( \
+           SELECT 1 FROM coordinator_instance c WHERE c.id = task.supervisor_instance AND {}))))",
+        crate::coordinator_instance::ALIVE_SQL
+    )
+}
+
+/// [`running_job_rows`] with each row's supervisor, without the rows of live peers of `me` (see [`supervisor_filter`]; `dead` are the
+/// live-looking supervisors known to be dead; `adoptable` says whether the dead and unsupervised rows are wanted).
+pub async fn running_job_rows_supervised(pool: &PgPool, me: Uuid, dead: &[Uuid], adoptable: bool, limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND status = 'running' AND {} ORDER BY created_at, id LIMIT $1",
+        cols_without_content(),
+        supervisor_filter("$2", "$3", "$4")
+    ))
+    .bind(limit)
+    .bind(me)
+    .bind(dead)
+    .bind(adoptable)
+    .fetch_all(pool)
+    .await?;
+    with_supervisors(pool, rows(raw)?).await
+}
+
+/// [`unreaped_job_rows`] with each row's supervisor, without the rows of live peers of `me` (see [`supervisor_filter`]).
+pub async fn unreaped_job_rows_supervised(pool: &PgPool, me: Uuid, dead: &[Uuid], adoptable: bool, limit: i64) -> anyhow::Result<Vec<SupervisedJob>> {
+    let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
+        "SELECT {} FROM task WHERE source = 'job' AND job_reaped_at IS NULL AND status <> 'running' AND {} \
+         ORDER BY ended_at, id LIMIT $1",
+        cols_without_content(),
+        supervisor_filter("$2", "$3", "$4")
+    ))
+    .bind(limit)
+    .bind(me)
+    .bind(dead)
+    .bind(adoptable)
+    .fetch_all(pool)
+    .await?;
+    with_supervisors(pool, rows(raw)?).await
+}
+
+/// Takes the supervision of a running Job row from the supervisor the caller SAW (`None`: NULL) for `me`. `true` when this call won;
+/// two claimants with the same `seen` cannot both win.
+pub async fn claim_job_supervision(
+    pool: &PgPool,
+    id: TaskId,
+    seen: Option<Uuid>,
+    me: Uuid,
+) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "UPDATE task SET supervisor_instance = $3 \
+         WHERE id = $1 AND source = 'job' AND status = 'running' AND supervisor_instance IS NOT DISTINCT FROM $2",
+    )
+    .bind(id.0)
+    .bind(seen)
+    .bind(me)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}
+
+/// The distinct supervisors other than `me` of Job rows that are `running` or unreaped, each with its instance-row liveness (the same
+/// shape and predicates as [`crate::turn::foreign_owners`]).
+pub async fn foreign_supervisors(
+    exec: impl sqlx::PgExecutor<'_>,
+    me: Uuid,
+) -> Result<Vec<crate::turn::ForeignOwner>, sqlx::Error> {
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(&format!(
+        "SELECT o.owner, EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND {0}), \
+                EXISTS(SELECT 1 FROM coordinator_instance c WHERE c.id = o.owner AND c.stopped_at IS NULL AND NOT ({0})) FROM ( \
+           SELECT DISTINCT supervisor_instance AS owner FROM task WHERE source = 'job' AND supervisor_instance IS NOT NULL \
+             AND supervisor_instance <> $1 AND (status = 'running' OR job_reaped_at IS NULL) \
+         ) o ORDER BY 1",
+        crate::coordinator_instance::ALIVE_SQL
+    ))
+    .bind(me)
+    .fetch_all(exec)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, row_alive, heartbeat_aged)| crate::turn::ForeignOwner { owner, row_alive, heartbeat_aged })
+        .collect())
+}
+
 /// `true` when this call marked the row (the table CHECK refuses a running or capability row).
 pub async fn mark_job_reaped(pool: &PgPool, id: TaskId) -> anyhow::Result<bool> {
     let n = sqlx::query(
@@ -1263,14 +1402,21 @@ pub(crate) fn cols_without_content() -> String {
 /// Rows whose delivery is due: `pending AND next_attempt_at <= now()`, oldest result first. METADATA ONLY:
 /// `result_content` is `None` on every returned row (spec G5b final B); the worker loads it for the one row it
 /// injects with `load_result_content`. A grouped row is delivered by its group (task_group), never alone: D5.
-pub async fn pending_deliveries(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+///
+/// `me` (active mode, HA R11): only rows whose instance's current adapter session is on replica `me` or on no alive replica, so rows
+/// another replica's session holder will deliver never fill this replica's batch and hide its own due rows. `None` (single mode): every
+/// due row.
+pub async fn pending_deliveries(pool: &PgPool, limit: i64, me: Option<uuid::Uuid>) -> anyhow::Result<Vec<TaskRow>> {
     let raw: Vec<TaskRowRaw> = sqlx::query_as(&format!(
         "SELECT {} FROM task \
          WHERE delivery_status = 'pending' AND next_attempt_at <= now() AND group_id IS NULL \
+           AND ($2::uuid IS NULL OR COALESCE({}, $2) = $2) \
          ORDER BY ended_at, id LIMIT $1",
-        cols_without_content()
+        cols_without_content(),
+        crate::channel_session::effective_sql("cs.instance", "task.channel_instance_id", "NULL::uuid"),
     ))
     .bind(limit)
+    .bind(me)
     .fetch_all(pool)
     .await?;
     rows(raw)
@@ -1299,11 +1445,24 @@ pub async fn load_result_content(
 /// One failed attempt: `attempts += 1` and `next_attempt_at` backs off (R7). `None` = the row is no
 /// longer pending (someone else finished it).
 pub async fn defer_delivery(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
+    defer_delivery_where(pool, id, false).await
+}
+
+/// [`defer_delivery`] of a row that is STILL due (`next_attempt_at <= now()`), a compare-and-set: in active mode every replica may read
+/// the same due row while no adapter session exists anywhere, and only the first of them counts the attempt and backs the row off, so
+/// the row spends attempts at the rate one replica would (HA R11). `None` = not pending or not due any more (a peer deferred it).
+pub async fn defer_delivery_if_due(pool: &PgPool, id: TaskId) -> anyhow::Result<Option<i32>> {
+    defer_delivery_where(pool, id, true).await
+}
+
+async fn defer_delivery_where(pool: &PgPool, id: TaskId, only_due: bool) -> anyhow::Result<Option<i32>> {
     let mut tx = pool.begin().await?;
     let attempts: Option<i32> = sqlx::query_scalar(
-        "SELECT delivery_attempts FROM task WHERE id = $1 AND delivery_status = 'pending' FOR UPDATE",
+        "SELECT delivery_attempts FROM task WHERE id = $1 AND delivery_status = 'pending' \
+         AND (NOT $2 OR next_attempt_at <= now()) FOR UPDATE",
     )
     .bind(id.0)
+    .bind(only_due)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(before) = attempts else {
@@ -1464,9 +1623,10 @@ pub async fn inject_result(
     }
     // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
     if let Some(turn) = turn {
+        let fence = turn.fence();
         crate::turn::merge_resume(
             &mut *tx,
-            turn.id,
+            &fence,
             &crate::turn::ResumePatch {
                 phase: Some(crate::turn::ResumePhase::Input),
                 input_last_id: Some(ids[1]),

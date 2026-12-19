@@ -24,20 +24,16 @@ crates/broker/src/proxy.rs::proxy_inner 372
 crates/broker/src/websocket.rs::handle_inner 398
 crates/coordinator/src/channel/inbound_prep.rs::prepare 261
 crates/coordinator/src/channel/mod.rs::handle_connection_body 332
-crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
+crates/coordinator/src/channel/mod.rs::handle_inbound_body 326
 crates/coordinator/src/channel/mod.rs::verify_inbound 210
 # reason: egress visibility E1 (V7) adds KUBECLAW_EGRESS_EVENT_RETENTION_DAYS; E2 (V8) adds KUBECLAW_EGRESS_TAG_GRACE_MS
-crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 252
+crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 236
 crates/coordinator/src/gateway/error.rs::Reason::parts 206
 crates/coordinator/src/gateway/exchange.rs::run 235
 crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 406
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
-crates/coordinator/src/schedule/mod.rs::prepare_fire 246
-# reason: egress visibility E2 (V8) wires the tag grace into TurnDeps
-crates/coordinator/src/server/wiring.rs::build_wiring 230
 crates/coordinator/src/task/agent.rs::execute 208
-crates/coordinator/src/turn/agent/mod.rs::admit_core 208
 crates/coordinator/src/turn/agent/run.rs::drive 256
 crates/coordinator/src/turn/body.rs::run_turn_body 367
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
@@ -46,5 +42,5 @@ crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
 crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 414
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 213
 crates/store/src/conversation.rs::erase_attempt 390
-crates/store/src/fixture.rs::seed_e2e_fixture 212
+crates/store/src/fixture.rs::seed_e2e_fixture 210
 crates/store/src/principal_erase.rs::erase_principal_rows_once 214

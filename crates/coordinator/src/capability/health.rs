@@ -10,6 +10,7 @@ use std::collections::hash_map::Entry::{Occupied, Vacant};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 pub const DEGRADED_AFTER: u32 = 1;
 pub const UNREACHABLE_AFTER: u32 = 3;
@@ -252,7 +253,13 @@ impl HealthView {
     }
 }
 
-fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRow {
+fn row_of(
+    name: &str,
+    s: &HealthState,
+    seq: i64,
+    writer: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> HealthRow {
     HealthRow {
         name: name.to_string(),
         status: s.status.as_str().to_string(),
@@ -261,6 +268,7 @@ fn row_of(name: &str, s: &HealthState, seq: i64, now: DateTime<Utc>) -> HealthRo
         last_checked_at: s.last_checked_at,
         last_error: s.last_error.clone(),
         seq,
+        writer,
         updated_at: now,
     }
 }
@@ -274,6 +282,8 @@ struct Inner {
     /// Write ordering (Correction C2): handed out under the `entries` lock, so seq order == state order. Seeded from the
     /// table's `max(seq)` on `load`, so a restarted process never issues a seq the table already refuses.
     last_seq: AtomicI64,
+    /// This replica's identity, stamped on every write (HA-D7); `None` stores NULL.
+    writer: Option<Uuid>,
     /// Epoch source (review I4): globally monotonic across `reset`/`forget`, so a deleted-then-re-registered name can never
     /// reuse an epoch an in-flight observation still carries.
     next_epoch: AtomicU64,
@@ -305,9 +315,26 @@ impl CapabilityHealth {
                 writes: AtomicU64::new(0),
                 pending: AtomicU64::new(0),
                 last_seq: AtomicI64::new(last_seq),
+                writer: None,
                 next_epoch: AtomicU64::new(0),
             })),
         }
+    }
+
+    /// Stamps every later write with this replica's id, so two replicas' writes are ordered by arrival rather than by their
+    /// unrelated `seq` counters (HA-D7). Call before the handle is cloned.
+    pub fn with_writer(mut self, writer: Uuid) -> Self {
+        let disabled = self.inner.is_none();
+        let inner = self.inner.as_mut().and_then(Arc::get_mut);
+        // A cloned handle would drop the writer silently; the caller stamps before cloning.
+        debug_assert!(
+            inner.is_some() || disabled,
+            "with_writer called on a shared or disabled handle"
+        );
+        if let Some(inner) = inner {
+            inner.writer = Some(writer);
+        }
+        self
     }
 
     pub fn new(pool: PgPool) -> Self {
@@ -332,6 +359,60 @@ impl CapabilityHealth {
             entries.insert(row.name.clone(), Entry::from_row(&row));
         }
         Ok(Self::build(Some(pool), system_clock(), entries, last_seq))
+    }
+
+    /// Re-reads every persisted row into memory (HA-D7): a replica promoted to leader starts its probing from what the old leader
+    /// wrote, not from the rows it loaded at its own start. A row replaces its entry's state and keeps the entry's epoch (a `reset`
+    /// in flight stays effective); an entry without a row (a capability that has none) is left alone. The sequence counter only moves
+    /// forward.
+    pub async fn reload(&self) -> anyhow::Result<()> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let Some(pool) = &inner.pool else {
+            return Ok(());
+        };
+        let rows = store::load_all(pool).await?;
+        let mut map = inner.entries.lock().unwrap_or_else(|p| p.into_inner());
+        for row in &rows {
+            inner.last_seq.fetch_max(row.seq, Ordering::Relaxed);
+            let mut fresh = Entry::from_row(row);
+            if let Some(old) = map.get(&row.name) {
+                fresh.epoch = old.epoch;
+            }
+            map.insert(row.name.clone(), fresh);
+        }
+        Ok(())
+    }
+
+    /// The registry generation moved (HA R5): resets every entry that is not `unknown` and has no row any more. A manifest PUT or a
+    /// delete removes the row in its own transaction, and the replica that wrote it called `reset`/`forget` itself; this is that
+    /// effect on every other replica. `reset` bumps the entry's epoch, which is part of the listing cache key. Entries with a row
+    /// are left alone (`reload` owns them). A no-op without a pool.
+    pub async fn sync_deleted(&self) -> anyhow::Result<()> {
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
+        let Some(pool) = &inner.pool else {
+            return Ok(());
+        };
+        let rows = store::load_all(pool).await?;
+        let with_row: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.name.as_str()).collect();
+        let stale: Vec<String> = self
+            .with_entries(|m| {
+                m.iter()
+                    .filter(|(n, e)| {
+                        e.state.status != Status::Unknown && !with_row.contains(n.as_str())
+                    })
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in stale {
+            self.reset(&name);
+        }
+        Ok(())
     }
 
     fn with_entries<R>(&self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> Option<R> {
@@ -408,7 +489,7 @@ impl CapabilityHealth {
                 });
                 // Under the lock: seq order is state order, whatever order the spawned writes run in.
                 let seq = inner.last_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                Some(row_of(name, &entry.state, seq, now))
+                Some(row_of(name, &entry.state, seq, inner.writer, now))
             } else {
                 None
             }
@@ -981,6 +1062,7 @@ mod tests {
             last_checked_at: None,
             last_error: None,
             seq: 1,
+            writer: None,
             updated_at: t,
         };
         let e = Entry::from_row(&row);
@@ -1021,6 +1103,7 @@ mod tests {
             last_checked_at: Some(t + chrono::Duration::seconds(28)),
             last_error: Some("connect_refused".into()),
             seq: 1,
+            writer: None,
             updated_at: t,
         };
         assert_eq!(
@@ -1028,6 +1111,73 @@ mod tests {
             serde_json::json!({"status": "unreachable", "consecutive_failures": 7, "last_ok_at": "2026-10-08T14:02:11.000Z",
                                "last_checked_at": "2026-10-08T14:02:39.000Z", "last_error": "connect_refused"})
         );
+    }
+
+    // `sync_deleted` (HA R5), real Postgres.
+    async fn put_cap(pool: &PgPool, name: &str) {
+        kubeclaw_store::registry::put_capability(
+            pool,
+            &kubeclaw_store::registry::CapabilityManifest {
+                upstream: None,
+                tools: None,
+                approval_tools: Vec::new(),
+                parallel_tools: Vec::new(),
+                name: name.to_string(),
+                image: format!("registry.example/{name}@sha256:{}", "0".repeat(64)),
+                endpoint: format!("http://{name}.acme.svc.cluster.local:8080/mcp"),
+                credentials: vec![],
+                user_credentials: Vec::new(),
+                hooks: vec![],
+                hook_config: Default::default(),
+                uses: Default::default(),
+                identity_claims: None,
+                workload: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_deleted_resets_an_entry_whose_row_vanished_and_bumps_its_epoch() {
+        let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
+        put_cap(&pool, "docs").await;
+        let h = CapabilityHealth::new(pool.clone());
+        let e = h.epoch("docs");
+        h.record("docs", e, fail(ErrorClass::ConnectRefused, None));
+        h.wait_for_writes().await;
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Degraded);
+        // Another replica's PUT with a changed manifest deleted the row.
+        store::delete(&pool, "docs").await.unwrap();
+        let before = h.epoch("docs");
+        h.sync_deleted().await.unwrap();
+        assert_eq!(h.snapshot("docs").unwrap().status, Status::Unknown);
+        assert!(
+            h.epoch("docs") > before,
+            "the epoch moves, so an old observation and listing key are dead"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_deleted_leaves_unknown_entries_and_entries_with_rows_alone() {
+        let (pool, _guard) = kubeclaw_test_support::fresh_db().await;
+        put_cap(&pool, "kept").await;
+        put_cap(&pool, "fresh").await;
+        let h = CapabilityHealth::new(pool.clone());
+        let e = h.epoch("kept");
+        h.record("kept", e, fail(ErrorClass::ConnectRefused, None));
+        h.wait_for_writes().await;
+        h.reset("fresh");
+        let (kept_epoch, fresh_epoch) = (h.epoch("kept"), h.epoch("fresh"));
+        h.sync_deleted().await.unwrap();
+        assert_eq!(h.epoch("kept"), kept_epoch);
+        assert_eq!(h.epoch("fresh"), fresh_epoch);
+        assert_eq!(h.snapshot("kept").unwrap().status, Status::Degraded);
+        // No pool: a no-op.
+        CapabilityHealth::in_memory(system_clock())
+            .sync_deleted()
+            .await
+            .unwrap();
     }
 }
 

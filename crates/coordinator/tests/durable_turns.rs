@@ -695,7 +695,7 @@ async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_origi
     let (tx2, mut rx2) = mpsc::channel(64);
     registry2.attach("chan-sd".to_string(), Default::default(), tx2, "h".into());
     let recovery = Recovery::new(deps2.clone(), sink2.clone(), Duration::from_secs(900))
-        .with_resume(3, Duration::from_secs(3600), true);
+        .with_resume(3, Duration::from_secs(3600));
     recover_startup(&recovery, Phase1Gate::new().signal())
         .await
         .unwrap();
@@ -966,8 +966,12 @@ async fn the_turn_lease_loop_renews_this_owners_unfinished_rows_and_stops_on_shu
     };
     let before = db_now().await;
     let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
-    let handle =
-        kubeclaw_coordinator::turn::durable::spawn_lease_loop(pool.clone(), owner, shutdown);
+    let handle = kubeclaw_coordinator::turn::durable::spawn_lease_loop(
+        pool.clone(),
+        owner,
+        shutdown,
+        std::sync::Arc::new(kubeclaw_coordinator::turn::live::LiveTurns::default()),
+    );
     let renewed = until_row(&pool, &mine.to_string(), |r| {
         r.lease_until > before + chrono::Duration::seconds(30)
     })
@@ -1003,7 +1007,8 @@ async fn insert_running(pool: &PgPool, owner: Uuid) -> Uuid {
             id,
             kind: TurnKind::TaskResult,
             channel_instance_id: "chan-lease".into(),
-            conversation_ref: "c".into(),
+            // One running row per conversation key (migration 0114).
+            conversation_ref: format!("c-{id}"),
             principal_id: principal.0,
             conversation_id: None,
             source_ref: Some("t".into()),
@@ -1011,6 +1016,8 @@ async fn insert_running(pool: &PgPool, owner: Uuid) -> Uuid {
             owner,
             lease: Duration::from_secs(60),
             resume: None,
+            admitted_by: None,
+            owner_subject: None,
         },
     )
     .await
@@ -1029,12 +1036,20 @@ async fn the_turn_retention_class_deletes_old_ended_rows_only() {
         insert_running(&pool, owner).await,
         insert_running(&pool, owner).await,
     );
-    turn_store::end(&pool, old_ended, EndReason::Completed)
-        .await
-        .unwrap();
-    turn_store::end(&pool, new_ended, EndReason::Completed)
-        .await
-        .unwrap();
+    turn_store::end(
+        &pool,
+        &kubeclaw_store::fence::Fence::fresh(old_ended, owner),
+        EndReason::Completed,
+    )
+    .await
+    .unwrap();
+    turn_store::end(
+        &pool,
+        &kubeclaw_store::fence::Fence::fresh(new_ended, owner),
+        EndReason::Completed,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE turn SET ended_at = now() - interval '10 days' WHERE id = $1")
         .bind(old_ended)
         .execute(&pool)

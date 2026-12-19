@@ -87,7 +87,7 @@ crates/coordinator/src/secrets* secret_backends capability_user_credentials type
 crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals voice
 crates/coordinator/src/audio_config.rs voice
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a small_interface_items
-crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures
+crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures replica_singletons
 reference/channel-http/* @full structured_approvals
 reference/channel-irc/* irc
 reference/channel-matrix/* matrix
@@ -114,10 +114,10 @@ crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
-crates/coordinator/src/server/* metrics_endpoint
+crates/coordinator/src/server/* metrics_endpoint replica_recovery
 crates/metrics/* runtime_visibility metrics_endpoint
 crates/coordinator/src/supervise.rs runtime_visibility singleton_lock
-crates/coordinator/src/singleton.rs singleton_lock restart_recovery
+crates/coordinator/src/singleton.rs singleton_lock restart_recovery replica_recovery
 crates/coordinator/src/readiness.rs runtime_visibility
 crates/coordinator/src/db_metrics.rs runtime_visibility
 crates/coordinator/src/outbox_metrics.rs runtime_visibility
@@ -143,7 +143,7 @@ e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes
 crates/coordinator/src/task/mod.rs warm_sandboxes managed_volumes
-crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes
+crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes replica_singletons
 crates/coordinator/src/admin/user_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/admin/conversation_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/channel/delete.rs warm_sandboxes managed_volumes
@@ -196,11 +196,11 @@ crates/coordinator/src/turn/control.rs activity tool_output_rules
 crates/coordinator/src/retention.rs retention
 crates/store/src/retention.rs retention
 crates/store/migrations/0090_retention.sql retention
-crates/coordinator/src/turn/recovery.rs restart_recovery
+crates/coordinator/src/turn/recovery.rs restart_recovery replica_recovery
 crates/coordinator/src/turn/durable.rs restart_recovery
 crates/coordinator/src/channel/sink.rs restart_recovery
 crates/coordinator/src/server/* restart_recovery singleton_lock
-crates/store/src/turn.rs restart_recovery
+crates/store/src/turn.rs restart_recovery replica_recovery
 crates/store/migrations/0091_turn.sql restart_recovery
 crates/coordinator/src/turn/resume.rs restart_recovery
 crates/coordinator/src/turn/resume_decide.rs restart_recovery
@@ -308,3 +308,105 @@ crates/coordinator/src/turn/tools.rs egress_cni
 crates/coordinator/src/egress.rs egress_cni
 crates/store/src/egress.rs egress_cni
 crates/broker/src/egress_report.rs egress_cni
+crates/coordinator/src/turn/dead_owner.rs restart_recovery replica_recovery
+crates/coordinator/src/turn/claim_gate.rs restart_recovery replica_recovery
+crates/coordinator/src/replica.rs restart_recovery replica_recovery
+crates/store/src/coordinator_instance.rs restart_recovery replica_recovery
+e2e/manifests-replicas/* install_render replica_recovery
+crates/coordinator/src/task/supervision.rs replica_singletons
+crates/store/src/schedule.rs replica_singletons
+crates/store/src/task.rs replica_singletons
+crates/store/src/admin_session.rs replica_admin_state
+crates/store/src/login_attempt.rs replica_admin_state
+crates/store/src/registry_generation.rs replica_admin_state
+crates/coordinator/src/admin/login_limiter.rs replica_admin_state
+crates/coordinator/src/admin/session_routes.rs replica_admin_state
+crates/coordinator/src/admin_prune.rs replica_admin_state
+crates/coordinator/src/registry_sync.rs replica_admin_state
+crates/coordinator/src/admin/mod.rs replica_admin_state
+crates/store/src/registry.rs replica_admin_state
+crates/coordinator/src/turn/approval.rs replica_admin_state
+crates/coordinator/src/channel/registry.rs replica_admin_state
+crates/coordinator/src/gateway/listing.rs replica_admin_state
+crates/coordinator/src/capability/health.rs replica_admin_state
+crates/coordinator/src/server/loops.rs replica_admin_state
+crates/coordinator/src/signal_bus.rs replica_signal_bus
+crates/coordinator/src/turn/cancel_poll.rs replica_signal_bus
+crates/store/src/signal.rs replica_signal_bus
+crates/coordinator/src/admin/turn_routes.rs replica_signal_bus
+crates/coordinator/src/registry_sync.rs replica_signal_bus
+crates/coordinator/src/gateway/mcp.rs replica_signal_bus
+crates/store/src/turn_slot.rs replica_conversation_slots
+crates/coordinator/src/turn/db_slots.rs replica_conversation_slots
+crates/coordinator/src/channel/admit.rs replica_conversation_slots
+crates/coordinator/src/turn/maintenance.rs replica_conversation_slots
+crates/coordinator/src/turn/recovery.rs replica_conversation_slots
+crates/coordinator/src/schedule/claim.rs replica_conversation_slots
+crates/coordinator/src/task/delivery.rs replica_conversation_slots
+crates/store/src/approval_request.rs replica_approvals
+crates/store/src/approval_event.rs replica_approvals
+crates/store/src/approval_notice.rs replica_approvals
+crates/store/src/code_attempt.rs replica_approvals
+crates/coordinator/src/turn/approval.rs replica_approvals
+crates/coordinator/src/turn/approval_row.rs replica_approvals
+crates/coordinator/src/turn/approval_wait.rs replica_approvals
+crates/coordinator/src/turn/mod.rs replica_approvals
+crates/coordinator/src/server/wiring.rs replica_approvals
+crates/coordinator/src/server/loops.rs replica_approvals
+crates/coordinator/src/admin/approval_api.rs replica_approvals
+crates/coordinator/src/admin/approval_routes.rs replica_approvals
+crates/coordinator/src/admin/approval_stream.rs replica_approvals
+crates/coordinator/src/signal_bus.rs replica_approvals
+crates/coordinator/src/channel/presence.rs replica_outbound
+crates/coordinator/src/channel/session_watch.rs replica_outbound
+crates/coordinator/src/channel/outbound_route.rs replica_outbound
+crates/coordinator/src/channel/outbox.rs replica_outbound
+crates/coordinator/src/channel/sink.rs replica_outbound
+crates/coordinator/src/channel/registry.rs replica_outbound
+crates/coordinator/src/replica_prune.rs replica_outbound
+crates/coordinator/src/schedule/* replica_outbound
+crates/store/src/channel_session.rs replica_outbound
+crates/store/src/channel_outbound.rs replica_outbound
+crates/coordinator/src/forward.rs replica_forwarding
+crates/coordinator/src/gateway/forward_step.rs replica_forwarding
+crates/coordinator/src/gateway/peer_routes.rs replica_forwarding
+crates/coordinator/src/admin/activity_forward.rs replica_forwarding
+crates/coordinator/src/admin/live_peer.rs replica_forwarding
+crates/coordinator/src/peer_check.rs replica_forwarding
+crates/store/src/coordinator_instance.rs replica_forwarding
+crates/broker/src/peer_token.rs replica_forwarding
+deploy/components/coordinator-peers/* replica_forwarding
+e2e/manifests-replicas/* replica_forwarding
+e2e/manifests-ha/* install_render ha_strategy_switch
+deploy/components/coordinator-ha/* install_render ha_strategy_switch
+crates/coordinator/src/server/* ha_failover ha_rolling ha_cross ha_adapters
+crates/coordinator/src/turn/recovery.rs ha_failover ha_rolling
+crates/coordinator/src/turn/dead_owner.rs ha_failover ha_rolling
+crates/coordinator/src/turn/claim_gate.rs ha_rolling
+crates/coordinator/src/turn/durable.rs ha_failover
+crates/coordinator/src/replica.rs ha_failover ha_rolling ha_cross ha_adapters
+crates/store/src/coordinator_instance.rs ha_failover ha_rolling
+crates/coordinator/src/singleton.rs ha_rolling
+crates/coordinator/src/schedule/* ha_rolling
+crates/coordinator/src/task/background.rs ha_rolling
+crates/coordinator/src/channel/* ha_rolling ha_cross ha_adapters
+crates/store/src/turn_slot.rs ha_rolling
+crates/store/src/channel_session.rs ha_rolling ha_cross ha_adapters
+e2e/manifests-ha/* ha_failover ha_rolling ha_cross ha_adapters
+deploy/components/coordinator-ha/* ha_failover ha_rolling ha_cross ha_adapters
+crates/coordinator/src/forward.rs ha_cross
+crates/coordinator/src/signal_bus.rs ha_cross
+crates/coordinator/src/signal_keyed.rs ha_cross
+crates/coordinator/src/admin/approval_* ha_cross
+crates/coordinator/src/admin/activity_* ha_cross
+crates/coordinator/src/admin/delegated_* ha_cross
+crates/coordinator/src/admin/sse.rs ha_cross
+crates/coordinator/src/activity/* ha_cross
+crates/coordinator/src/turn/approval* ha_cross
+crates/coordinator/src/turn/mod.rs ha_cross
+crates/coordinator/src/turn/control.rs ha_cross
+crates/coordinator/src/outbox_metrics.rs ha_adapters
+crates/store/src/approval_* ha_cross
+crates/store/src/channel_outbound.rs ha_cross ha_adapters
+crates/store/src/turn_slot.rs ha_cross ha_adapters
+crates/store/src/access_grant.rs ha_cross

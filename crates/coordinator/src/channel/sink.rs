@@ -19,6 +19,7 @@ use kubeclaw_proto::prost::Message;
 use kubeclaw_store::channel_outbound::EnqueueOutcome;
 use sqlx::PgPool;
 
+use super::outbound_route::{ActiveOutbound, StreamTarget};
 use super::registry::{ConnectionRegistry, RouteOutcome, SessionId};
 use crate::turn::{rich::no_attachments_note, OutboundRich, OutboundSink};
 
@@ -54,7 +55,7 @@ impl StartMeta {
 }
 
 pub struct RegistryOutboundSink {
-    registry: Arc<ConnectionRegistry>,
+    pub(super) registry: Arc<ConnectionRegistry>,
     turn_instances: Mutex<HashMap<String, String>>,
     /// Per-turn Start correlation fields, set by the Inbound path before its Start. A turn with none
     /// recorded (a scheduled or background one) starts UNSOLICITED.
@@ -68,20 +69,39 @@ pub struct RegistryOutboundSink {
     turn_sessions: Mutex<HashMap<String, SessionId>>,
     /// #155: where ends of `acks` instances are stored. Unset (tests, or before wiring) = every end takes the in-memory path.
     pool: std::sync::OnceLock<PgPool>,
+    /// HA-D11 rule 0b (W32): the live-turn set whose owner admission gates the stored End. Unset (tests, or before wiring) = no gate.
+    live: std::sync::OnceLock<Arc<crate::turn::live::LiveTurns>>,
+    /// Row ends staged by `stage_end` for `acks` instances: `finish` writes the fenced `end` and the stored End in ONE transaction.
+    staged_ends: Mutex<HashMap<String, (kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>>,
+    /// Turns whose staged end or admission was refused as fenced (read once by `take_end_fenced`).
+    pub(super) fenced_ends: Mutex<HashSet<String>>,
+    /// Active mode only (HA R9): every must-deliver frame goes through the outbox. Unset (single mode, tests) = today's paths, taken first.
+    active: std::sync::OnceLock<Arc<ActiveOutbound>>,
+}
+
+/// Why `store_end` stored nothing.
+pub(super) enum StoreEndError {
+    /// The staged fence is stale: another owner or execution holds the row.
+    Fenced,
+    Other(anyhow::Error),
 }
 
 /// What `take_end_parts` releases about a turn at its terminal message.
-struct EndParts {
-    instance_id: String,
-    conversation_ref: String,
+pub(super) struct EndParts {
+    pub(super) instance_id: String,
+    pub(super) conversation_ref: String,
     consumed_secret: bool,
-    target: Option<SessionId>,
+    pub(super) target: Option<SessionId>,
 }
 
 impl RegistryOutboundSink {
     pub fn new(registry: Arc<ConnectionRegistry>) -> Self {
         RegistryOutboundSink {
             pool: std::sync::OnceLock::new(),
+            live: std::sync::OnceLock::new(),
+            staged_ends: Mutex::new(HashMap::new()),
+            fenced_ends: Mutex::new(HashSet::new()),
+            active: std::sync::OnceLock::new(),
             registry,
             turn_instances: Mutex::new(HashMap::new()),
             start_meta: Mutex::new(HashMap::new()),
@@ -94,6 +114,78 @@ impl RegistryOutboundSink {
     /// Gives the sink the pool it stores `acks` instances' ends in. The first call wins; later ones are ignored.
     pub fn set_pool(&self, pool: PgPool) {
         let _ = self.pool.set(pool);
+    }
+
+    /// The outbox path, in active mode.
+    pub fn active(&self) -> Option<&Arc<ActiveOutbound>> {
+        self.active.get()
+    }
+
+    /// Switches the sink to the outbox delivery path (active mode, once at wiring); the first call wins.
+    pub fn set_active(&self, active: Arc<ActiveOutbound>) {
+        let _ = self.active.set(active);
+    }
+
+    /// Gives the sink the live-turn set whose owner admission gates a live turn's stored End (W32). The first call wins.
+    pub fn set_live_turns(&self, live: Arc<crate::turn::live::LiveTurns>) {
+        let _ = self.live.set(live);
+    }
+
+    /// Owner admission immediately before the End is enqueued: `false` when the live turn was fenced or its lease clock is stale. A turn
+    /// with no live registration (recovery's End of a row it took over, W32b) passes.
+    fn admits_end(&self, turn_id: &str) -> bool {
+        let Some(live) = self.live.get() else { return true };
+        live.admit(turn_id, Some(live.announced_epoch(turn_id))) != crate::turn::live::Admission::Fenced
+    }
+
+    /// Writes the stored End. With a staged row end (`stage_end`) the fenced `end` and the `enqueue` are ONE transaction: both commit or
+    /// neither does (a crash leaves the row `running` for recovery, which resends nothing it could lose), and a stale fence stores no End.
+    async fn store_end(
+        &self,
+        pool: &PgPool,
+        instance_id: &str,
+        turn_id: &str,
+        conversation_ref: &str,
+        frame: &[u8],
+        staged: Option<(kubeclaw_store::fence::Fence, kubeclaw_store::turn::EndReason)>,
+    ) -> Result<EnqueueOutcome, StoreEndError> {
+        let Some((fence, reason)) = staged else {
+            return kubeclaw_store::channel_outbound::enqueue(pool, instance_id, turn_id, conversation_ref, frame)
+                .await
+                .map_err(StoreEndError::Other);
+        };
+        let mut tx = self.fenced_end_tx(pool, &fence, reason).await?;
+        let outcome = kubeclaw_store::channel_outbound::enqueue(&mut *tx, instance_id, turn_id, conversation_ref, frame)
+            .await
+            .map_err(StoreEndError::Other)?;
+        if outcome == EnqueueOutcome::Stored {
+            tx.commit().await.map_err(|e| StoreEndError::Other(e.into()))?;
+        }
+        // Not stored (no conversation): the transaction rolls back on drop and the row ends through the turn's own fallback.
+        Ok(outcome)
+    }
+
+    /// Opens a transaction holding the turn row's fenced `end`: the caller stores the End in it and commits, or drops it (a rollback).
+    pub(super) async fn fenced_end_tx(
+        &self,
+        pool: &PgPool,
+        fence: &kubeclaw_store::fence::Fence,
+        reason: kubeclaw_store::turn::EndReason,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StoreEndError> {
+        let mut tx = pool.begin().await.map_err(|e| StoreEndError::Other(e.into()))?;
+        match kubeclaw_store::turn::end(&mut *tx, fence, reason).await {
+            Ok(_) => Ok(tx),
+            Err(kubeclaw_store::fence::FenceError::Fenced) => Err(StoreEndError::Fenced),
+            // A timeout is only fenced when the row says so; the transaction is dropped (rolled back) either way.
+            Err(e @ kubeclaw_store::fence::FenceError::TimedOut(_)) => {
+                drop(tx);
+                Err(match kubeclaw_store::fence::settle_timeout(pool, fence, e).await {
+                    kubeclaw_store::fence::FenceError::Db(e) => StoreEndError::Other(e.into()),
+                    _ => StoreEndError::Fenced,
+                })
+            }
+            Err(kubeclaw_store::fence::FenceError::Db(e)) => Err(StoreEndError::Other(e.into())),
+        }
     }
 
     /// Records how `turn_id`'s Start is to be correlated; read (not consumed) by `send_start`, so a repeated Start
@@ -122,6 +214,11 @@ impl RegistryOutboundSink {
         }
     }
 
+    /// Whether this process holds a live session of the channel instance (the claim preference of dead-owner recovery).
+    pub fn has_session(&self, instance_id: &str) -> bool {
+        self.registry.has_session(instance_id)
+    }
+
     /// Whether the instance's adapter declared `acks` (its Ends are stored in `channel_outbound`).
     pub fn instance_acks(&self, instance_id: &str) -> bool {
         self.registry.instance_acks(instance_id)
@@ -147,16 +244,38 @@ impl RegistryOutboundSink {
         self.finish(turn_id, "", Some(error), OutboundRich::default()).await
     }
 
+    /// Binds a RESUMED turn (turn resume T3) to its instance. A resumed turn runs in a process that may not have seen the adapter attach
+    /// yet, so the instance is made known to the registry first (as [`Self::end_recovered`] does); without it the turn's End finds no
+    /// instance entry (`UnknownInstance`) and is dropped instead of buffered or stored for the next attach (HA R7 carry a).
+    pub fn bind_resumed(&self, turn_id: &str, instance_id: &str) {
+        self.registry.ensure_instance(instance_id);
+        self.bind_turn(turn_id, instance_id);
+    }
+
     /// Drops a turn's recorded Start fields; for turns that ended without a terminal message through the sink.
     pub fn forget_turn(&self, turn_id: &str) {
         self.start_meta.lock().unwrap().remove(turn_id);
         self.turn_conversations.lock().unwrap().remove(turn_id);
         self.consumed.lock().unwrap().remove(turn_id);
         self.turn_sessions.lock().unwrap().remove(turn_id);
+        self.staged_ends.lock().unwrap().remove(turn_id);
+        self.fenced_ends.lock().unwrap().remove(turn_id);
+        if let Some(active) = self.active.get() {
+            active.streams.release(turn_id);
+        }
     }
 
-    fn target_of(&self, turn_id: &str) -> Option<SessionId> {
+    pub(super) fn target_of(&self, turn_id: &str) -> Option<SessionId> {
         self.turn_sessions.lock().unwrap().get(turn_id).copied()
+    }
+
+    /// Where a best-effort frame of `turn_id` goes. Single mode: the turn's pin. Active mode: only the local session that took the turn's
+    /// Start (plan decision 5); until then, and when another replica took it, nothing streams.
+    fn stream_target(&self, turn_id: &str) -> StreamTarget {
+        match self.active.get() {
+            Some(active) => active.streams.target(turn_id),
+            None => StreamTarget::Route(self.target_of(turn_id)),
+        }
     }
 
     /// Did the session this turn is pinned to (else the instance's current features) declare `Features.redaction`?
@@ -167,8 +286,20 @@ impl RegistryOutboundSink {
             .unwrap_or(false)
     }
 
+    /// [`Self::redaction_declared_for_turn`] for the caller that can wait: in active mode the declared `redaction` of the session the turn's
+    /// frames are sent to (the session it arrived on while alive, else the instance's current session), wherever it is.
+    pub async fn redaction_declared_for_turn_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => self
+                .turn_features_active(active, turn_id, instance_id)
+                .await
+                .is_some_and(|f| f.redaction),
+            None => self.redaction_declared_for_turn(turn_id, instance_id),
+        }
+    }
+
     /// The Start frame of `turn_id` (recording its conversation), its instance and pinned session; `None` = never bound.
-    fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
+    pub(super) fn shape_start(&self, turn_id: &str, conversation_ref: &str) -> Option<(String, OutboundStart, Option<SessionId>)> {
         let instance_id = self.instance_for(turn_id)?;
         self.turn_conversations
             .lock()
@@ -193,20 +324,24 @@ impl RegistryOutboundSink {
         Some((instance_id, start, self.target_of(turn_id)))
     }
 
-    fn instance_for(&self, turn_id: &str) -> Option<String> {
+    pub(super) fn instance_for(&self, turn_id: &str) -> Option<String> {
         self.turn_instances.lock().unwrap().get(turn_id).cloned()
     }
 
     /// Best-effort `Redact` of the message a `/secret` command arrived in, to the turn's pinned session. Declared-only (an
     /// adapter that did not declare the feature never receives the frame). The caller ignores the outcome: redaction never
     /// gates storage.
-    pub fn send_redact(
+    pub async fn send_redact(
         &self,
         turn_id: &str,
         instance_id: &str,
         conversation_ref: &str,
         native_message_id: &str,
     ) -> RouteOutcome {
+        if let Some(active) = self.active.get() {
+            let origin = active.origin_of(self.target_of(turn_id));
+            return self.redact_active(active, instance_id, conversation_ref, native_message_id, origin).await;
+        }
         if !self.redaction_declared_for_turn(turn_id, instance_id) {
             return RouteOutcome::Dropped;
         }
@@ -223,6 +358,19 @@ impl RegistryOutboundSink {
 
 #[async_trait::async_trait]
 impl OutboundSink for RegistryOutboundSink {
+    fn stage_end(&self, turn_id: &str, fence: kubeclaw_store::fence::Fence, reason: kubeclaw_store::turn::EndReason) -> bool {
+        let Some(instance) = self.instance_for(turn_id) else { return false };
+        if self.pool.get().is_none() || !self.registry.instance_acks(&instance) {
+            return false;
+        }
+        self.staged_ends.lock().unwrap().insert(turn_id.to_string(), (fence, reason));
+        true
+    }
+
+    fn take_end_fenced(&self, turn_id: &str) -> bool {
+        self.fenced_ends.lock().unwrap().remove(turn_id)
+    }
+
     /// Must be called before the turn this `turn_id` belongs to starts
     /// producing any outbound message -- see `channel::mod`'s
     /// `handle_inbound` and `schedule::fire_one`, its two callers.
@@ -253,17 +401,80 @@ impl OutboundSink for RegistryOutboundSink {
         self.registry.has_session(instance_id)
     }
 
+    async fn session_here(&self, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active.session_here(instance_id).await,
+            None => self.registry.has_session(instance_id),
+        }
+    }
+
+    async fn session_place(&self, instance_id: &str) -> crate::turn::SessionPlace {
+        match self.active.get() {
+            Some(active) => active.session_place(instance_id).await,
+            None if self.registry.has_session(instance_id) => crate::turn::SessionPlace::Here,
+            None => crate::turn::SessionPlace::Nowhere,
+        }
+    }
+
+    async fn may_fire_schedule(&self, instance_id: &str, due_since: chrono::DateTime<chrono::Utc>) -> bool {
+        match self.active.get() {
+            Some(active) => active.may_fire_schedule(instance_id, due_since).await,
+            None => true,
+        }
+    }
+
     fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
         self.registry
             .features_for(instance_id, self.target_of(turn_id))
             .is_some_and(|f| f.attachments)
     }
 
+    async fn end_is_stored(&self, instance_id: &str, turn_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => active.end_stored(instance_id, turn_id).await,
+            None => false,
+        }
+    }
+
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
+        if let Some(active) = self.active.get() {
+            self.start_active(active, turn_id, conversation_ref).await;
+            return Ok(());
+        }
         if let Some((instance_id, start, target)) = self.shape_start(turn_id, conversation_ref) {
             self.registry.route_start_to(&instance_id, start, target);
         }
         Ok(())
+    }
+
+    async fn presence_enabled_for(&self, turn_id: &str) -> bool {
+        match (self.active.get(), self.instance_for(turn_id)) {
+            (Some(active), Some(instance)) => self
+                .turn_features_active(active, turn_id, &instance)
+                .await
+                .is_some_and(|f| f.presence),
+            _ => self.presence_enabled(turn_id),
+        }
+    }
+
+    async fn declared_features_for(&self, turn_id: &str) -> Option<Features> {
+        match self.active.get() {
+            Some(active) => {
+                let instance = self.instance_for(turn_id)?;
+                self.turn_features_active(active, turn_id, &instance).await
+            }
+            None => self.declared_features(turn_id),
+        }
+    }
+
+    async fn accepts_attachments_for(&self, turn_id: &str, instance_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => self
+                .turn_features_active(active, turn_id, instance_id)
+                .await
+                .is_some_and(|f| f.attachments),
+            None => self.accepts_attachments(turn_id, instance_id),
+        }
     }
 
     fn presence_enabled(&self, turn_id: &str) -> bool {
@@ -278,7 +489,9 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return Ok(());
         };
-        let target = self.target_of(turn_id);
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return Ok(());
+        };
         if !self
             .registry
             .features_for(&instance_id, target)
@@ -314,14 +527,20 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return;
         };
-        self.registry.route_tool_activity_to(&instance_id, event, level, self.target_of(turn_id));
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return;
+        };
+        self.registry.route_tool_activity_to(&instance_id, event, level, target);
     }
 
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let Some(instance_id) = self.instance_for(turn_id) else {
             return;
         };
-        self.registry.route_thinking_to(&instance_id, frame, self.target_of(turn_id));
+        let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+            return;
+        };
+        self.registry.route_thinking_to(&instance_id, frame, target);
     }
 
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
@@ -340,7 +559,9 @@ impl OutboundSink for RegistryOutboundSink {
             // `ConnectionRegistry` recorded what every channel negotiated
             // and then no code ever asked. That is exactly how this stayed
             // dead through M2a while looking implemented.
-            let target = self.target_of(turn_id);
+            let StreamTarget::Route(target) = self.stream_target(turn_id) else {
+                return Ok(());
+            };
             let streams = self
                 .registry
                 .features_for(&instance_id, target)
@@ -430,6 +651,10 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
+        if let Some(active) = self.active.get() {
+            let origin = active.origin_of(self.target_of(running_turn_id));
+            return self.ephemeral_reply_active(active, &instance_id, fresh_turn_id, conversation_ref, text, origin).await;
+        }
         // Cheap early out (no state to set up when nobody is attached); correctness does not rely on it, the Start below
         // is unbuffered.
         if !self.registry.has_session(&instance_id) {
@@ -474,6 +699,13 @@ impl OutboundSink for RegistryOutboundSink {
         })
     }
 
+    async fn approvals_enabled_for(&self, running_turn_id: &str) -> bool {
+        match self.active.get() {
+            Some(active) => self.approvals_enabled_active(active, running_turn_id).await,
+            None => self.approvals_enabled(running_turn_id),
+        }
+    }
+
     /// Spec 4.4: one `ApprovalRequest` frame, live only, pinned to the session the running turn arrived on. A frame has no
     /// turn binding to set up or release, so `fresh_turn_id` is unused.
     async fn send_approval_request(
@@ -486,6 +718,9 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
+        if let Some(active) = self.active.get() {
+            return self.approval_request_active(active, &instance_id, running_turn_id, msg).await;
+        }
         self.registry
             .route_approval_request_to(&instance_id, msg, self.target_of(running_turn_id))
     }
@@ -494,6 +729,10 @@ impl OutboundSink for RegistryOutboundSink {
         let Some(instance_id) = self.instance_for(running_turn_id) else {
             return;
         };
+        if let Some(active) = self.active.get() {
+            self.approval_resolved_active(active, &instance_id, running_turn_id, msg).await;
+            return;
+        }
         self.registry
             .route_approval_resolved_to(&instance_id, msg, self.target_of(running_turn_id));
     }
@@ -567,16 +806,28 @@ impl RegistryOutboundSink {
         error: Option<WireError>,
         rich: OutboundRich,
     ) -> RouteOutcome {
+        // Taken before the parts: releasing the turn's binding (`forget_turn`) drops everything staged for it.
+        let staged = self.staged_ends.lock().unwrap().remove(turn_id);
         let Some(parts) = self.take_end_parts(turn_id) else {
             return RouteOutcome::UnknownInstance;
         };
         let instance_id = parts.instance_id.as_str();
+        // W32: owner admission before the End leaves this process, a stored one (first-frame-wins `enqueue`: a fenced zombie's End must
+        // never land ahead of the new owner's) and a live one alike.
+        if !self.admits_end(turn_id) {
+            tracing::warn!(instance_id, turn_id, "a fenced turn's End was not sent: this process no longer owns the turn");
+            self.fenced_ends.lock().unwrap().insert(turn_id.to_string());
+            return RouteOutcome::Dropped;
+        }
         let pinned_features = || {
             self.registry
                 .features_for(instance_id, parts.target)
                 .unwrap_or_default()
         };
         let end = Self::shape_end(turn_id, text, error, rich, &parts);
+        if let Some(active) = self.active.get() {
+            return self.finish_active(active, turn_id, &parts, end, staged).await;
+        }
         let store_in = self
             .pool
             .get()
@@ -586,15 +837,16 @@ impl RegistryOutboundSink {
             return self.registry.route_end_to(instance_id, end, parts.target);
         };
         let frame = end.encode_to_vec();
-        match kubeclaw_store::channel_outbound::enqueue(
-            pool,
-            instance_id,
-            turn_id,
-            &parts.conversation_ref,
-            &frame,
-        )
-        .await
-        {
+        let stored = match self.store_end(pool, instance_id, turn_id, &parts.conversation_ref, &frame, staged).await {
+            Ok(outcome) => Ok(outcome),
+            Err(StoreEndError::Fenced) => {
+                tracing::warn!(instance_id, turn_id, "a fenced turn's End was not stored: another process holds the turn row");
+                self.fenced_ends.lock().unwrap().insert(turn_id.to_string());
+                return RouteOutcome::Dropped;
+            }
+            Err(StoreEndError::Other(e)) => Err(e),
+        };
+        match stored {
             Ok(EnqueueOutcome::Stored) => {
                 // Accepted race: the row is inserted with `next_resend_at = now()`, and `mark_sent_by_turn` below runs
                 // only after the live send. A resend tick landing in that window resends the End just sent, so an
@@ -614,28 +866,36 @@ impl RegistryOutboundSink {
                 }
                 outcome
             }
-            Ok(EnqueueOutcome::NoConversation) => {
-                // Not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never
-                // created, or an erased one): live to the originating session if any, else dropped.
-                let end = apply_features(end, &pinned_features());
-                let outcome = self
-                    .registry
-                    .route_end_unbuffered_to(instance_id, end, parts.target);
-                if outcome == RouteOutcome::Dropped {
-                    tracing::debug!(
-                        instance_id,
-                        turn_id,
-                        "end of a conversation with no stored state dropped: no live session"
-                    );
-                }
-                outcome
-            }
+            Ok(EnqueueOutcome::NoConversation) => self.route_unstored_end(instance_id, turn_id, end, parts.target),
             Err(e) => {
                 tracing::warn!(error = %e, instance_id, turn_id, "storing a channel end failed; using the in-memory path");
-                let end = apply_features(end, &pinned_features());
-                self.registry.route_end_to(instance_id, end, parts.target)
+                self.route_end_in_memory(instance_id, end, parts.target)
             }
         }
+    }
+
+    /// An End that is not durable by design (refusal, duplicate or auth-refusal end for a conversation that was never created, or an
+    /// erased one): live to the originating session if any, else dropped.
+    pub(super) fn route_unstored_end(&self, instance_id: &str, turn_id: &str, end: OutboundEnd, target: Option<SessionId>) -> RouteOutcome {
+        let features = self.registry.features_for(instance_id, target).unwrap_or_default();
+        let outcome = self
+            .registry
+            .route_end_unbuffered_to(instance_id, apply_features(end, &features), target);
+        if outcome == RouteOutcome::Dropped {
+            tracing::debug!(
+                instance_id,
+                turn_id,
+                "end of a conversation with no stored state dropped: no live session"
+            );
+        }
+        outcome
+    }
+
+    /// The in-memory path of an End whose store failed: delivered live or buffered for the next attach.
+    pub(super) fn route_end_in_memory(&self, instance_id: &str, end: OutboundEnd, target: Option<SessionId>) -> RouteOutcome {
+        let features = self.registry.features_for(instance_id, target).unwrap_or_default();
+        self.registry
+            .route_end_to(instance_id, apply_features(end, &features), target)
     }
 }
 
@@ -1324,7 +1584,7 @@ mod tests {
         assert!(!sink.redaction_declared_for_turn("t", "no"));
         assert!(!sink.redaction_declared_for_turn("t", "never-registered"));
         assert_eq!(
-            sink.send_redact("t", "yes", "conv", "evt-1"),
+            sink.send_redact("t", "yes", "conv", "evt-1").await,
             RouteOutcome::Delivered
         );
         assert!(matches!(
@@ -1332,7 +1592,7 @@ mod tests {
             Some(CoordinatorPayload::Redact(r)) if r.native_message_id == "evt-1" && r.conversation_ref == "conv"
         ));
         assert_eq!(
-            sink.send_redact("t", "no", "conv", "evt-2"),
+            sink.send_redact("t", "no", "conv", "evt-2").await,
             RouteOutcome::Dropped
         );
         assert!(rx_no.try_recv().is_err());
@@ -1494,7 +1754,7 @@ mod tests {
         let sink = RegistryOutboundSink::new(registry);
         sink.bind_turn("t", "chan");
         sink.pin_turn("t", a);
-        sink.send_redact("t", "chan", "conv", "native-1");
+        sink.send_redact("t", "chan", "conv", "native-1").await;
         assert!(matches!(
             rx_a.try_recv().unwrap().unwrap().payload,
             Some(CoordinatorPayload::Redact(_))

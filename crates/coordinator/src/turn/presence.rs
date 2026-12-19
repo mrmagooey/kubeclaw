@@ -24,7 +24,7 @@ impl PresenceGuard {
         turn_id: &str,
         conversation_ref: &str,
     ) -> Option<PresenceGuard> {
-        if !sink.presence_enabled(turn_id) {
+        if !sink.presence_enabled_for(turn_id).await {
             return None;
         }
         let _ = sink.send_start(turn_id, conversation_ref).await;
@@ -48,6 +48,14 @@ impl PresenceGuard {
             refresher: Some(refresher),
             finished: false,
         })
+    }
+
+    /// Stops the refresher and sends nothing: a fenced turn (another process owns it) must not speak for it, not even `typing = false`.
+    pub fn abandon(mut self) {
+        if let Some(h) = self.refresher.take() {
+            h.abort();
+        }
+        self.finished = true;
     }
 
     /// Stops the refresher and sends the one `typing = false`, awaited.

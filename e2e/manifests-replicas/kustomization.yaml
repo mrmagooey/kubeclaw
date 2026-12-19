@@ -1,0 +1,26 @@
+# The e2e overlay with two ACTIVE coordinator replicas (docs/specs/2026-12-11-v2-coordinator-ha.md). Selected by
+# KUBECLAW_E2E_COORDINATOR_REPLICAS=2 (harness-lib.sh harness_apply_overlay). Only e2e/tests/replica_recovery.rs and the later HA
+# smoke tests need it; a 2-replica profile is not the gate profile until R11's HA profile. The drain is 0: this overlay keeps the
+# base's Recreate strategy and the default grace of 30 s, below the default 120 s drain plus its 45 s tail (the HA overlay raises the grace).
+resources:
+  - ../manifests
+components:
+  - ../../deploy/components/coordinator-peers
+patches:
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_COORDINATOR_MODE
+          value: active
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_COORDINATOR_DRAIN_SECONDS
+          value: "0"

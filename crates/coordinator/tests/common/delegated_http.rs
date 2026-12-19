@@ -149,7 +149,7 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
         parent_run_id: None,
         api_key: None,
     };
-    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
+    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60), None)
         .await
         .unwrap();
     let approval = Uuid::new_v4();
@@ -183,9 +183,11 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let mut conn = pool.acquire().await.unwrap();
-    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true)
+    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true, None)
         .await
         .unwrap();
     (run, approval)
@@ -313,6 +315,32 @@ impl Sse {
             Next::Timeout => panic!("no frame within 30 s (the stream is still open)"),
             Next::Closed => panic!("the stream ended"),
         }
+    }
+
+    /// Like [`Sse::keepalives`], but returns the frames that arrived meanwhile. A keepalive that begins after the call is queued behind
+    /// everything the server had already queued, so the frames returned are all it sent before then (an ordering barrier, not a duration).
+    pub async fn keepalives_recording(&mut self, n: usize) -> Vec<Frame> {
+        let (mut seen, mut frames) = (0, Vec::new());
+        while seen < n {
+            match self.raw(Duration::from_secs(30)).await {
+                Raw::Frame(f) if f.starts_with(':') => seen += 1,
+                Raw::Frame(f) => {
+                    let field = |k: &str| {
+                        f.lines()
+                            .find_map(|l| l.strip_prefix(k))
+                            .map(|s| s.trim().to_string())
+                    };
+                    frames.push(Frame {
+                        name: field("event:").unwrap_or_default(),
+                        id: field("id:"),
+                        data: serde_json::from_str(&field("data:").unwrap_or_default()).unwrap(),
+                    });
+                }
+                Raw::Timeout => panic!("no keepalive within 30 s"),
+                Raw::Closed => panic!("the stream ended"),
+            }
+        }
+        frames
     }
 
     /// Waits for `n` keepalive comments: a keepalive tick that began after this call has reloaded the stream's grants.

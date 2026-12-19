@@ -222,6 +222,7 @@ async fn nested_opts(
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let w = W {
+        wired: None,
         pool,
         _g: g,
         alice,
@@ -851,6 +852,7 @@ async fn agent_run_nested_call_is_still_refused() {
         },
         Uuid::new_v4(),
         Duration::from_secs(60),
+        None,
     )
     .await
     .unwrap();

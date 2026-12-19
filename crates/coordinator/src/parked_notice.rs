@@ -36,7 +36,7 @@ enum Step {
 /// backlog cannot crowd a healthy one out.
 pub async fn run_parked_notice_pass(pool: &PgPool, outbound: &dyn OutboundSink) -> anyhow::Result<usize> {
     store::prune(pool).await?;
-    let live: Vec<String> = store::pending_instances(pool).await?.into_iter().filter(|i| outbound.has_session(i)).collect();
+    let live = outbound.filter_session_here(store::pending_instances(pool).await?).await;
     let mut sent = 0;
     for instance in live {
         for _ in 0..BATCH {
@@ -69,7 +69,7 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
         tx.commit().await?;
         return Ok(Step::Dropped);
     }
-    if !outbound.has_session(&n.channel_instance) {
+    if !outbound.session_here(&n.channel_instance).await {
         return Ok(Step::Stop); // went offline since the selection; the transaction rolls back and the row waits
     }
     let turn_id = uuid::Uuid::new_v4().to_string();

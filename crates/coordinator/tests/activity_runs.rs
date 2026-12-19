@@ -1040,3 +1040,157 @@ async fn resumed_background_run_reuses_nothing_stale() {
         "the old approval is not repeated in the new entry: {k:?}"
     );
 }
+
+/// Registers `owner` as the replica serving `w`'s admin router and starts a second replica B over the same database, with its own hub
+/// and a forwarder; returns B's address and a token for alice on it.
+async fn replica_b(w: &W, owner: Uuid) -> (std::net::SocketAddr, String) {
+    use kubeclaw_store::coordinator_instance::{register, NewInstance};
+    let new = |id: Uuid, port: u16| NewInstance {
+        id,
+        pod_name: format!("pod-{id}"),
+        pod_ip: "127.0.0.1".into(),
+        gateway_port: i32::from(port),
+        admin_port: i32::from(port),
+        grpc_port: 9004,
+        tls: false,
+        binary_version: "0.1.0".into(),
+        schema_version: i32::try_from(kubeclaw_store::known_schema_version()).unwrap(),
+        mode: "active".into(),
+    };
+    register(&w.pool, &new(owner, w.addr.port())).await.unwrap();
+    let b = Uuid::new_v4();
+    let fwd = kubeclaw_coordinator::forward::Forwarder::new(
+        Arc::new(kubeclaw_coordinator::forward::PgOwners(w.pool.clone())),
+        b,
+        Duration::from_secs(2),
+    );
+    let addr = common::spawn_admin_server_tuned(
+        w.pool.clone(),
+        Arc::new(TurnControl::default()),
+        |s| s.with_forwarder(Some(fwd)),
+    )
+    .await;
+    register(&w.pool, &new(b, addr.port())).await.unwrap();
+    let token = common::http_login(addr, "alice", PASSWORD).await;
+    (addr, token)
+}
+
+async fn detail_on(w: &W, addr: std::net::SocketAddr, token: &str, id: &str) -> (u16, Value) {
+    let r = w
+        .http
+        .get(format!("http://{addr}/v1/activity/turns/{id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_capability_started_runs_detail_on_b_is_served_by_its_owner() {
+    let router = Router::new(vec![]).run(
+        "go",
+        vec![calls(&[("r1", "plain", json!({}))]), text_turn("REPORT")],
+    );
+    let w = world(router, false).await;
+    let ctx = common::turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    let _live = w
+        .deps
+        .live_turns
+        .register(&ctx.turn_id.0, ctx.principal, 0, 4)
+        .unwrap();
+    let parent_info = activity::open_info(&w.deps, &ctx).await.unwrap();
+    let _parent = hub(&w).open(parent_info);
+    let req = AgentRunRequest {
+        principal: ctx.principal,
+        channel_instance: CHAN.to_string(),
+        conversation_ref: "thread-1".to_string(),
+        turn_id: ctx.turn_id.0.clone(),
+        via: "capability:echo".to_string(),
+        token_exp: chrono::Utc::now().timestamp() + 125,
+        profile: "general".to_string(),
+        task: "go".to_string(),
+        attachments: vec![],
+    };
+    let out = tokio::time::timeout(WAIT, TurnAgentLauncher::new(w.deps.clone()).start(req))
+        .await
+        .unwrap();
+    assert!(matches!(out, AgentRunOutcome::Ok(_)), "{out:?}");
+    let entry = run_entries(&w).pop().unwrap().turn_id;
+    let (recorded, owner): (Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT activity_turn_id, owner_instance FROM agent_run")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded.as_deref(), Some(entry.as_str()));
+    let (addr, token) = replica_b(&w, owner.expect("the run row keeps its owner")).await;
+    let (status, v) = detail_on(&w, addr, &token, &entry).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["epoch"], hub(&w).epoch(), "served by the owner's hub");
+}
+
+#[tokio::test]
+async fn a_parked_runs_entry_on_another_replica_is_404() {
+    // Pinned gap (HA R11 Q4): parking clears `owner_instance` and stores no parking replica, so a non-owner has nobody to forward to.
+    let w = parked_world(vec![
+        calls(&[("g", "mail__send", json!({"to": "x@y"}))]),
+        text_turn("REPORT"),
+    ])
+    .await;
+    parent_turn(&w).await;
+    pass(&w).await;
+    wait_status(&w.pool, "waiting").await;
+    idle(&w).await;
+    let entry = run_entries(&w).pop().unwrap().turn_id;
+    let (recorded, owner): (Option<String>, Option<Uuid>) =
+        sqlx::query_as("SELECT activity_turn_id, owner_instance FROM agent_run")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!((recorded.as_deref(), owner), (Some(entry.as_str()), None));
+    let (addr, token) = replica_b(&w, Uuid::new_v4()).await;
+    let (status, _) = detail_on(&w, addr, &token, &entry).await;
+    assert_eq!(status, 404);
+    // The owner's own hub still has it.
+    assert_eq!(detail_on(&w, w.addr, &w.token, &entry).await.0, 200);
+}
+
+#[tokio::test]
+async fn the_run_start_records_the_activity_turn_id_in_both_modes() {
+    // The write is unconditional: this world has no forwarder (single mode), and the column is written all the same.
+    let router = Router::new(vec![
+        calls(&[start_call("c1", "worker", "BG")]),
+        text_turn("started"),
+    ])
+    .run("BG", vec![text_turn("BG-REPORT")]);
+    let w = world(router, false).await;
+    let _ = parent_turn(&w).await;
+    pass(&w).await;
+    idle(&w).await;
+    let own = run_entries(&w);
+    assert_eq!(own.len(), 1, "{:?}", entries(&w));
+    let (run, recorded, owner, execution): (Uuid, Option<String>, Option<Uuid>, i32) =
+        sqlx::query_as("SELECT id, activity_turn_id, owner_instance, execution FROM agent_run")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(own[0].run.as_ref().unwrap().id, run);
+    assert_eq!(recorded.as_deref(), Some(own[0].turn_id.as_str()));
+    // A stale execution or a foreign owner leaves the column as it is (the row is made `running` again so only those guards decide).
+    sqlx::query("UPDATE agent_run SET status = 'running'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let owner = owner.expect("the run row keeps its owner");
+    for (who, exec) in [(owner, i64::from(execution) + 1), (Uuid::new_v4(), i64::from(execution))] {
+        let moved = kubeclaw_store::agent_run::set_activity_turn_id(&w.pool, run, who, exec, "other")
+            .await
+            .unwrap();
+        assert!(!moved);
+    }
+    let now: Option<String> = sqlx::query_scalar("SELECT activity_turn_id FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(now, recorded);
+}

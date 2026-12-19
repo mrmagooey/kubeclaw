@@ -20,6 +20,9 @@ spec:
 {{- end }}
 {{- with .Values.coordinator.extraEnv }}
 {{- range . }}
+{{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}
+{{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}
+{{- end }}
 {{- if has .name (list "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_URL" "OTHER_URL" "POSTGRES_DB" "POSTGRES_USER") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
 {{- end }}

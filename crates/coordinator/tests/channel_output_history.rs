@@ -36,7 +36,7 @@ async fn world() -> (PgPool, kubeclaw_test_support::Guard) {
     let fin = append_message(&pool, conv, "assistant", &serde_json::json!([{"type":"text","text":"full answer"}]), None)
         .await
         .unwrap();
-    set_delivered_summary(&pool, conv, fin, "gist").await.unwrap();
+    set_delivered_summary(&pool, conv, fin, "gist", None).await.unwrap();
     (pool, g)
 }
 

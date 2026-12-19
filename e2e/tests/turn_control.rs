@@ -69,26 +69,38 @@ fn wait_for_new_job(baseline: &[String], budget: Duration) -> Result<String> {
     )
 }
 
-/// Waits (bounded) until the coordinator lists exactly `n` QUEUED turns for `conv`: the arrival order of
-/// the messages is observed, not assumed.
+/// Every live turn, as the coordinator the admin port-forward reaches lists it. With several coordinators (active mode) each one lists
+/// the live turns of all of them, so any one will do (HA R11 P2).
+fn live_turns(admin: &AdminSession) -> Result<Vec<serde_json::Value>> {
+    let listed = admin.json(&["turn", "list"])?;
+    listed.as_array().cloned().with_context(|| format!("turn list is not an array: {listed}"))
+}
+
+/// Waits (bounded) until EACH coordinator lists exactly `n` QUEUED turns for `conv`, and they are the same turns (the arrival order of
+/// the messages is observed, not assumed). Every replica answers the whole cluster's list (HA R11 P2), so one replica listing none and
+/// another listing all of them does not pass.
 fn wait_for_queued(admin: &AdminSession, conv: &str, n: usize, budget: Duration) -> Result<()> {
+    let replicas = coordinator_pods()?.len();
     let last = std::cell::RefCell::new(String::new());
     wait_until(
-        &format!("the coordinator listing {n} queued turn(s) for {conv}"),
+        &format!("every coordinator ({replicas}) listing the same {n} queued turn(s) for {conv}"),
         budget,
         Duration::from_millis(300),
         || {
-            let listed = admin.json(&["turn", "list"])?;
-            let queued = listed
-                .as_array()
-                .map(|ts| {
-                    ts.iter()
+            let lists = admin_list_per_coordinator(&admin.token, "/admin/turns?limit=200")?;
+            *last.borrow_mut() = format!("{lists:?}");
+            let queued_ids: Vec<std::collections::BTreeSet<String>> = lists
+                .iter()
+                .map(|(_, items)| {
+                    items
+                        .iter()
                         .filter(|t| t["conversation_ref"] == conv && t["status"] == "queued")
-                        .count()
+                        .filter_map(|t| t["id"].as_str().map(str::to_string))
+                        .collect()
                 })
-                .unwrap_or(0);
-            *last.borrow_mut() = listed.to_string();
-            Ok((queued == n).then_some(()))
+                .collect();
+            let same = queued_ids.windows(2).all(|w| w[0] == w[1]);
+            Ok((same && queued_ids.iter().all(|ids| ids.len() == n)).then_some(()))
         },
         || last.borrow().clone(),
     )
@@ -246,14 +258,12 @@ fn another_identitys_cancel_is_refused_the_running_turn_survives_and_then_the_ow
         "{refused}"
     );
     // The turn survived: the coordinator still lists it running and NOT cancelling.
-    let listed = admin.json(&["turn", "list"])?;
+    let listed = live_turns(&admin)?;
     let row = listed
-        .as_array()
-        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
         .with_context(|| {
-            format!("the owner's turn disappeared after a stranger's cancel: {listed}")
+            format!("the owner's turn disappeared after a stranger's cancel: {listed:?}")
         })?;
     assert_eq!(row["status"], "running");
     assert_eq!(row["cancelling"], false);
@@ -279,13 +289,11 @@ fn the_operator_can_list_and_cancel_a_running_turn() -> Result<()> {
         .adapter
         .say_in_background(NATIVE_USER, &conv, LONG_TOOL, &unique("k-op"));
     wait_for_new_job(&before, Duration::from_secs(90))?;
-    let listed = admin.json(&["turn", "list"])?;
+    let listed = live_turns(&admin)?;
     let row = listed
-        .as_array()
-        .context("turn list is not an array")?
         .iter()
         .find(|t| t["conversation_ref"] == conv.as_str())
-        .with_context(|| format!("the running turn is not listed: {listed}"))?;
+        .with_context(|| format!("the running turn is not listed: {listed:?}"))?;
     assert_eq!(row["status"], "running");
     let id = row["id"].as_str().context("turn id")?.to_string();
 

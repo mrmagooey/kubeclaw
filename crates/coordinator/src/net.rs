@@ -66,18 +66,25 @@ pub(crate) fn healthz_doc() -> crate::admin::openapi::RouteDoc {
     .errors(&["not_healthy"])
 }
 
-/// `GET /readyz`: 200 "ok" while the readiness state says the database is reachable, else 503 "database unavailable". No auth and no
+/// `GET /readyz`: 200 "ok" while the readiness state says the database is reachable (and, once a startup phase was named, the coordinator
+/// has started), else 503 `starting: <phase>` during startup or "database unavailable". No auth and no
 /// database access in the handler (it reads only the state the checker maintains). Merged outside the layers like [`healthz_router`].
 pub fn readyz_router(readiness: crate::readiness::Readiness) -> Router {
     Router::new().route(
         "/readyz",
         axum::routing::get(move || {
             let ready = readiness.is_ready(std::time::Instant::now());
+            let phase = readiness.starting_phase();
+            let draining = readiness.is_draining();
             async move {
-                if ready {
-                    (StatusCode::OK, "ok")
-                } else {
-                    (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+                match (ready, phase) {
+                    (_, _) if draining => (StatusCode::SERVICE_UNAVAILABLE, "draining".to_string()),
+                    (true, _) => (StatusCode::OK, "ok".to_string()),
+                    (false, Some(p)) => (StatusCode::SERVICE_UNAVAILABLE, format!("starting: {p}")),
+                    (false, None) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database unavailable".to_string(),
+                    ),
                 }
             }
         }),

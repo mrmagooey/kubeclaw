@@ -952,6 +952,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
         },
         w.deps.background.instance_id(),
         w.deps.background.agent_lease(),
+        None,
     )
     .await
     .unwrap();

@@ -50,7 +50,7 @@ fn admin_api_documents_both_approval_groups() {
             "`409 not_pending`",
             "`409 arguments_mismatch`",
             "`429 too_many_streams`",
-            "within 5 seconds",
+            "There is no `202` answer",
             "30 second whole-request timeout",
             "`: keepalive` comment every 15 seconds",
             "64 streams per coordinator process and 4 per principal",
@@ -97,7 +97,7 @@ fn install_chain_documents_grant_label_changelog_and_state() {
         &[
             "### From structured approvals, `docs/specs/2026-11-20-v2-structured-approvals.md`",
             "MERGED to main 2026-11-20",
-            "No cross-replica wake",
+            "No cross-replica wake in single mode",
             "A coordinator restart cancels every pending approval",
             "invisible to the user API",
             "Operator identity",

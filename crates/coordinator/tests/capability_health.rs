@@ -574,6 +574,7 @@ async fn the_prober_loop_probes_and_stops_on_shutdown() {
         fake.clone(),
         KeyRing::generate("k1"),
         ticking,
+        kubeclaw_coordinator::leader::LeaderGate::always(),
         shutdown,
     ));
     // Paused clock (after the real-I/O setup): the 30 s interval costs no wall time, and the tick count is exact.
@@ -1805,4 +1806,39 @@ async fn last_error_never_leaks_the_endpoint_userinfo_or_query_token() {
     }
     assert_eq!(view["health"]["last_error"], "connect_refused");
     assert_eq!(view["health"]["status"], "unreachable");
+}
+
+#[tokio::test]
+async fn two_replicas_health_writes_converge_on_the_later_arrival() {
+    let (pool, _c) = test_pool().await;
+    seed(&pool, "docs").await;
+    seed(&pool, "calm").await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let ha =
+        CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(a);
+    let hb =
+        CapabilityHealth::new_with_clock(pool.clone(), ManualClock::new().clock()).with_writer(b);
+    // "docs": A (seq 3, unreachable) writes first, B (seq 1, healthy) afterwards: B's arrival wins although its seq is lower.
+    let e = ha.epoch("docs");
+    for _ in 0..3 {
+        ha.record("docs", e, fail503());
+    }
+    ha.wait_for_writes().await;
+    hb.record("docs", hb.epoch("docs"), Observation::Success);
+    hb.wait_for_writes().await;
+    let row = store::get(&pool, "docs").await.unwrap().unwrap();
+    assert_eq!(
+        (row.status.as_str(), row.writer, row.seq),
+        ("healthy", Some(b), 1)
+    );
+    // "calm", the other order: B (healthy) first, then A's three failures.
+    hb.record("calm", hb.epoch("calm"), Observation::Success);
+    hb.wait_for_writes().await;
+    let e = ha.epoch("calm");
+    for _ in 0..3 {
+        ha.record("calm", e, fail503());
+    }
+    ha.wait_for_writes().await;
+    let row = store::get(&pool, "calm").await.unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.writer), ("unreachable", Some(a)));
 }

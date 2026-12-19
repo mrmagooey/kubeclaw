@@ -255,7 +255,10 @@ async fn expire_older_than_and_prune_done_older_than_use_their_ages() {
     .await
     .unwrap();
     let expired = expire_older_than(&pool, Duration::days(7)).await.unwrap();
-    assert_eq!(expired, [("chan-a".to_string(), "old".to_string())]);
+    assert_eq!(
+        expired,
+        [("chan-a".to_string(), "old".to_string(), "end".to_string())]
+    );
     assert_eq!(
         state_of(&pool, "chan-a", "old").await,
         Some(("expired".into(), true, true))

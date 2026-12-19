@@ -16,7 +16,7 @@ use crate::ids::{ConversationId, TurnId};
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{
-    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, TaskInjection, TurnContext, TurnDeps,
+    hooks, rich, FinishedInjection, FinishedMember, FlipPlan, OutputPreview, SessionPlace, TaskInjection, TurnContext, TurnDeps,
 };
 use kubeclaw_proto::channel::AttachmentRef;
 use chrono::{DateTime, Utc};
@@ -44,6 +44,9 @@ pub enum DeliveryOutcome {
     Started,
     /// Not now: slot busy, `llm_turn` quota exhausted or a transient error. Retried with backoff.
     Deferred,
+    /// Active mode: another replica holds the instance's current adapter session (or this one is draining), so this replica left the
+    /// row as it was (no attempt counted, no backoff) for the holder's next tick (HA-D17).
+    NotHere,
     /// Terminal, audited, silent: the conversation or channel is gone.
     Undeliverable(&'static str),
     /// Terminal, audited, NO notice: access was lost.
@@ -431,6 +434,10 @@ pub async fn deliver_pending_and_wait_groups(
 
 async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Result<Pass> {
     let mut pass = Pass { rows: Vec::new(), groups: Vec::new(), turns: Vec::new() };
+    // A draining replica starts no delivery: its peers take them (HA-D22).
+    if deps.turn_control.is_draining() {
+        return Ok(pass);
+    }
     // The GROUP pass runs first (spec 4.4): readiness and detach, then the due groups. A failed group read is logged and the pass
     // moves on: it must never stop the ungrouped per-row deliveries of this tick (the next tick retries the groups).
     match task_group::mark_ready_groups(&deps.pool, GROUP_BATCH).await {
@@ -438,7 +445,10 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         Ok(_) => {}
         Err(e) => tracing::warn!(error = ?e, "marking task groups ready failed; continuing with the delivery pass"),
     }
-    let due = task_group::due_groups(&deps.pool, GROUP_BATCH).await.unwrap_or_else(|e| {
+    // Active mode reads only the rows whose current session is here or nowhere (HA R11): rows a peer holds the session for are its own to
+    // deliver and must not fill this replica's batch. `attempt` re-checks the place for the race.
+    let me = deps.background.singletons().is_active().then(|| deps.background.instance_id());
+    let due = task_group::due_groups(&deps.pool, GROUP_BATCH, me).await.unwrap_or_else(|e| {
         tracing::warn!(error = ?e, "listing due task groups failed; continuing with the delivery pass");
         Vec::new()
     });
@@ -447,7 +457,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         // One bad group must never stop the rest of the batch; every failure is logged with its group id and COUNTS as an attempt.
         match attempt_group(deps, group, now).await {
             Ok(GroupAttempt::Done(outcome)) => {
-                if outcome != DeliveryOutcome::Deferred {
+                if !matches!(outcome, DeliveryOutcome::Deferred | DeliveryOutcome::NotHere) {
                     tracing::info!(group = %gid, outcome = ?outcome, "task group delivery");
                 }
                 pass.groups.push((gid, outcome));
@@ -465,7 +475,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
         }
     }
     // A failed read is an Err (logged by the tick), never "no rows".
-    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH).await?;
+    let due = task::pending_deliveries(&deps.pool, DELIVERY_BATCH, me).await?;
     for row in due {
         let id = row.id;
         // One bad row must never stop the rest of the batch; every failure is logged with its task id.
@@ -527,6 +537,15 @@ async fn defer(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<Attempt> {
                 "task result delivery deferred (conversation busy or quota); retrying with backoff"
             );
         }
+    }
+    Ok(Attempt::Done(DeliveryOutcome::Deferred))
+}
+
+/// [`defer`] in active mode with no adapter session anywhere: only a row that is still due is deferred, so several replicas that read
+/// the same due row count one attempt (a row a peer already deferred is reported deferred and left as it is).
+async fn defer_if_due(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<Attempt> {
+    if task::defer_delivery_if_due(&deps.pool, row.id).await? == Some(1) {
+        tracing::info!(task = %row.id.0, "task result delivery deferred (no adapter session); retrying with backoff");
     }
     Ok(Attempt::Done(DeliveryOutcome::Deferred))
 }
@@ -634,8 +653,14 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     // 3. A live adapter session? After a coordinator restart the 5 s tick routinely beats the adapters re-attaching; a
     //    follow-up started now would spend an LLM call and an `llm_turn` token on a reply nobody receives and the
     //    row would end `delivered`. Defer (counted, with backoff) BEFORE the quota peek, the slot and the lease.
-    if !deps.outbound.has_session(&row.channel_instance) {
-        return defer(deps, &row).await;
+    //    Active mode (HA-D17, HA R11): only the replica holding the current session delivers; every other replica leaves the row
+    //    untouched (no attempt, no backoff), so the holder's next tick finds it due. With no session anywhere, any replica may defer
+    //    it, but only while it is still due, so the replicas together count one attempt per due window, as one replica would.
+    match deps.outbound.session_place(&row.channel_instance).await {
+        SessionPlace::Here => {}
+        SessionPlace::Elsewhere => return Ok(Attempt::Done(DeliveryOutcome::NotHere)),
+        SessionPlace::Nowhere if deps.background.singletons().is_active() => return defer_if_due(deps, &row).await,
+        SessionPlace::Nowhere => return defer(deps, &row).await,
     }
     // 4. Quota peek (R8): never send a Start for a turn that cannot pay. A failed read defers.
     match quota::would_allow(
@@ -658,6 +683,17 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         }
     }
     // 5. Try-acquire the conversation (G5a): a running turn or a queue defers; this NEVER waits.
+    //    Active mode first reads the durable row (HA-D7): a running row on another replica defers. A read error defers too (the peek rule).
+    if deps.background.singletons().is_active() {
+        match kubeclaw_store::turn::running_in_conversation(&deps.pool, &row.channel_instance, &row.conversation_ref).await {
+            Ok(false) => {}
+            Ok(true) => return defer(deps, &row).await,
+            Err(e) => {
+                tracing::warn!(task = %row.id.0, error = ?e, "the running-turn check failed; deferring");
+                return defer(deps, &row).await;
+            }
+        }
+    }
     let turn_id = TurnId(uuid::Uuid::new_v4().to_string());
     let Some(slot) = deps.turn_control.try_start(
         SlotKey::new(&row.channel_instance, &row.conversation_ref),
@@ -668,6 +704,15 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         },
     ) else {
         return defer(deps, &row).await;
+    };
+    // Active mode (HA R7): the admission lock and a free key, before anything is audited or leased; held to the row insert below.
+    let lock = match crate::turn::durable::lock_followup_slot(deps, &row.channel_instance, &row.conversation_ref).await {
+        Ok(crate::turn::durable::FollowupLock::Busy) => return defer(deps, &row).await,
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(task = %row.id.0, error = ?e, "the conversation slot lock failed; deferring");
+            return defer(deps, &row).await;
+        }
     };
     // 6. Authorization re-check at delivery (audited by `authorize` itself): the capability resource under the
     //    channel ceiling. A deny releases the slot and refuses the row.
@@ -703,20 +748,21 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     }
     // T11: the follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
     if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
-        crate::turn::durable::insert_followup_row(
-            &deps.pool,
-            crate::turn::durable::running_row(
-                deps.background.instance_id(),
-                kubeclaw_store::turn::TurnKind::TaskResult,
-                id,
-                &row.channel_instance,
-                &row.conversation_ref,
-                row.principal.0,
-                conversation,
-                row.id.0.to_string(),
-            ),
-        )
-        .await;
+        let followup = crate::turn::durable::running_row(
+            deps.background.instance_id(),
+            kubeclaw_store::turn::TurnKind::TaskResult,
+            id,
+            &row.channel_instance,
+            &row.conversation_ref,
+            row.principal.0,
+            conversation,
+            row.id.0.to_string(),
+        );
+        // The unique index is the backstop of the lock: a lost slot defers like a busy one (the lease it took is replaced by the backoff).
+        if crate::turn::durable::record_followup_row(deps, lock, followup).await {
+            drop(slot);
+            return defer(deps, &row).await;
+        }
     }
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
@@ -759,7 +805,16 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound
             .bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await?;
+        let outcome = match crate::turn::run_followup_turn(&deps, ctx, vec![injection]).await {
+            Ok(outcome) => outcome,
+            // HA-D2: another process holds the turn's row. A completed attempt here: the task row stays as the fenced turn left it
+            // and the retry rules below read it; no error, no row end.
+            Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+                tracing::info!(task = %id.0, "a task follow-up turn was fenced: another process holds its row");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         // `attempt` checked for a live session, and the registry never forgets an instance, so `UnknownInstance` here
         // is a wiring bug. The injection is already committed (the row is `delivered` and a retry would be a second
         // LLM call), so it cannot be turned into a deferral: make it loud instead of silent.
@@ -783,7 +838,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     // A failure BEFORE the turn started (building the injection) leaves its row unfinished: end it (a no-op once the turn ended it).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed_early && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     // The turn failed BEFORE the injection (principal disabled in the gap, a quota race, a build error): the
     // row is still pending. Back off, never a tight loop; an injected row is `delivered` and is left alone.
@@ -898,8 +953,17 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         return Ok(GroupAttempt::Done(DeliveryOutcome::Undeliverable("channel_gone")));
     }
     // 5. A live adapter session, then the llm_turn quota peek (one turn for the whole group).
-    if !deps.outbound.has_session(&group.channel_instance_id) {
-        return defer_group_attempt(deps, &group).await;
+    //    Active mode: as for a single task (step 3 of `attempt`), a replica without the session leaves the group untouched.
+    match deps.outbound.session_place(&group.channel_instance_id).await {
+        SessionPlace::Here => {}
+        SessionPlace::Elsewhere => return Ok(GroupAttempt::Done(DeliveryOutcome::NotHere)),
+        SessionPlace::Nowhere if deps.background.singletons().is_active() => {
+            if task_group::defer_group_if_due(&deps.pool, group.id).await? == Some(1) {
+                tracing::info!(group = %group.id, "task group delivery deferred (no adapter session); retrying with backoff");
+            }
+            return Ok(GroupAttempt::Done(DeliveryOutcome::Deferred));
+        }
+        SessionPlace::Nowhere => return defer_group_attempt(deps, &group).await,
     }
     match quota::would_allow(&deps.pool, &principal, Some(&group.channel_instance_id), QuotaKind::LlmTurn).await {
         Ok(QuotaDecision::Allow) => {}
@@ -914,12 +978,32 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         }
     }
     // 6. Try-acquire the conversation (G5a): a running turn or a queue defers; this NEVER waits.
+    //    Active mode first reads the durable row (HA-D7), as for a single task.
+    if deps.background.singletons().is_active() {
+        match kubeclaw_store::turn::running_in_conversation(&deps.pool, &group.channel_instance_id, &group.conversation_ref).await {
+            Ok(false) => {}
+            Ok(true) => return defer_group_attempt(deps, &group).await,
+            Err(e) => {
+                tracing::warn!(group = %group.id, error = ?e, "the running-turn check failed; deferring the group");
+                return defer_group_attempt(deps, &group).await;
+            }
+        }
+    }
     let turn_id = TurnId(uuid::Uuid::new_v4().to_string());
     let Some(slot) = deps.turn_control.try_start(
         SlotKey::new(&group.channel_instance_id, &group.conversation_ref),
         Admission { turn_id: turn_id.0.clone(), owner: Owner::new(principal, ""), idempotency_key: None },
     ) else {
         return defer_group_attempt(deps, &group).await;
+    };
+    // Active mode (HA R7): the admission lock and a free key, before any member is audited or the group leased; held to the row insert.
+    let lock = match crate::turn::durable::lock_followup_slot(deps, &group.channel_instance_id, &group.conversation_ref).await {
+        Ok(crate::turn::durable::FollowupLock::Busy) => return defer_group_attempt(deps, &group).await,
+        Ok(lock) => lock,
+        Err(e) => {
+            tracing::warn!(group = %group.id, error = ?e, "the conversation slot lock failed; deferring the group");
+            return defer_group_attempt(deps, &group).await;
+        }
     };
     // 7. Authorization per member (audited by `authorize` itself): a deny ends THAT member refused and omits it.
     let mut authorized = Vec::with_capacity(included.len());
@@ -961,20 +1045,21 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
     }
     // T11: the group follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
     if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
-        crate::turn::durable::insert_followup_row(
-            &deps.pool,
-            crate::turn::durable::running_row(
-                deps.background.instance_id(),
-                kubeclaw_store::turn::TurnKind::TaskGroupResult,
-                id,
-                &group.channel_instance_id,
-                &group.conversation_ref,
-                principal.0,
-                group.conversation_id,
-                group.id.to_string(),
-            ),
-        )
-        .await;
+        let followup = crate::turn::durable::running_row(
+            deps.background.instance_id(),
+            kubeclaw_store::turn::TurnKind::TaskGroupResult,
+            id,
+            &group.channel_instance_id,
+            &group.conversation_ref,
+            principal.0,
+            group.conversation_id,
+            group.id.to_string(),
+        );
+        // The unique index is the backstop of the lock: a lost slot defers the group like a busy one.
+        if crate::turn::durable::record_followup_row(deps, lock, followup).await {
+            drop(slot);
+            return defer_group_attempt(deps, &group).await;
+        }
     }
     // 9. Run.
     let header = group_header(group.id, authorized.len(), group.size, &cancelled);
@@ -1009,7 +1094,15 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
         let injections = members.iter().map(build_group_injection).collect::<anyhow::Result<Vec<_>>>()?;
         // Bound before the turn's first `send_*`, like a scheduled turn: an originated turn has no wire connection.
         deps.outbound.bind_turn(&ctx.turn_id.0, &ctx.channel_instance);
-        let outcome = crate::turn::run_group_followup_turn(&deps, ctx, crate::turn::GroupInjection { group_id: gid, header }, injections).await?;
+        let outcome = match crate::turn::run_group_followup_turn(&deps, ctx, crate::turn::GroupInjection { group_id: gid, header }, injections).await {
+            Ok(outcome) => outcome,
+            // HA-D2: see `run_followup`: a completed attempt, the group and its members stay as the fenced turn left them.
+            Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+                tracing::info!(group = %gid, "a task group follow-up turn was fenced: another process holds its row");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         if outcome == crate::RouteOutcome::UnknownInstance {
             tracing::error!(group = %gid, "a task group follow-up reached no channel instance (UnknownInstance) although a session was live at the check");
         }
@@ -1030,7 +1123,7 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
     // A failure BEFORE the turn started (building the injections) leaves its row unfinished: end it (a no-op once the turn ended it).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed_early && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     match task_group::get_group(&deps.pool, gid).await {
         Ok(Some(g)) if g.status == "open" => {

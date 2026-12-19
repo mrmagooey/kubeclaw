@@ -137,12 +137,19 @@ metadata:
   name: coordinator
   namespace: {{ .Release.Namespace | quote }}
 spec:
-  replicas: 1
+  replicas: {{ include "kubeclaw.coordinator.replicas" . }}
   selector:
     matchLabels:
       app: coordinator
   strategy:
+{{- if .Values.coordinator.ha.enabled }}
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+{{- else }}
     type: Recreate
+{{- end }}
   template:
     metadata:
       labels:
@@ -167,7 +174,10 @@ spec:
 {{- end }}
 {{- with .Values.coordinator.extraEnv }}
 {{- range . }}
-{{- if has .name (list "KUBECLAW_ADMIN_BIND" "KUBECLAW_ADMIN_OIDC_AUDIENCE" "KUBECLAW_BLOB_BIND" "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" "KUBECLAW_BROKER_INTERNAL_URL" "KUBECLAW_BROKER_MATRIX_VERIFY_URL" "KUBECLAW_BROKER_OIDC_JWKS_URL" "KUBECLAW_BROKER_PROXY_URL" "KUBECLAW_BROKER_VERIFY_BASE_URL" "KUBECLAW_CATALOG_PATH" "KUBECLAW_DATABASE_URL" "KUBECLAW_GATEWAY_BIND" "KUBECLAW_GRPC_BIND" "KUBECLAW_KEYRING_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_OIDC_AUDIENCE" "KUBECLAW_OIDC_ISSUER" "KUBECLAW_RESTRICTED_DNS_IP" "KUBECLAW_SECRET_BACKEND" "KUBECLAW_SERVICE_POLICY_PATH" "KUBECLAW_WORKSPACE_INIT_IMAGE") }}
+{{- if has .name (list "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_POD_IP") }}
+{{- fail (printf "coordinator.extraEnv: %s is already set by the chart: use coordinator.ha" .name) }}
+{{- end }}
+{{- if has .name (list "KUBECLAW_ADMIN_BIND" "KUBECLAW_ADMIN_OIDC_AUDIENCE" "KUBECLAW_BLOB_BIND" "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" "KUBECLAW_BROKER_INTERNAL_URL" "KUBECLAW_BROKER_MATRIX_VERIFY_URL" "KUBECLAW_BROKER_OIDC_JWKS_URL" "KUBECLAW_BROKER_PROXY_URL" "KUBECLAW_BROKER_VERIFY_BASE_URL" "KUBECLAW_CATALOG_PATH" "KUBECLAW_COORDINATOR_DRAIN_SECONDS" "KUBECLAW_COORDINATOR_MODE" "KUBECLAW_DATABASE_URL" "KUBECLAW_GATEWAY_BIND" "KUBECLAW_GRPC_BIND" "KUBECLAW_KEYRING_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE" "KUBECLAW_OIDC_AUDIENCE" "KUBECLAW_OIDC_ISSUER" "KUBECLAW_POD_IP" "KUBECLAW_RESTRICTED_DNS_IP" "KUBECLAW_SECRET_BACKEND" "KUBECLAW_SERVICE_POLICY_PATH" "KUBECLAW_WORKSPACE_INIT_IMAGE") }}
 {{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
 {{- end }}
         - name: {{ .name | quote }}
@@ -211,6 +221,16 @@ spec:
             secretKeyRef:
               key: database-url
               name: postgres-credentials
+{{- if .Values.coordinator.ha.enabled }}
+        - name: KUBECLAW_COORDINATOR_MODE
+          value: active
+        - name: KUBECLAW_COORDINATOR_DRAIN_SECONDS
+          value: {{ include "kubeclaw.coordinator.drain" . | quote }}
+        - name: KUBECLAW_POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+{{- end }}
         image: {{ .Values.image.registry }}/kubeclaw-coordinator:{{ .Values.image.tag | default .Chart.AppVersion }}
         imagePullPolicy: IfNotPresent
         livenessProbe:
@@ -275,6 +295,16 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: coordinator
+{{- if .Values.coordinator.ha.enabled }}
+      terminationGracePeriodSeconds: {{ add (include "kubeclaw.coordinator.drain" . | int) 45 }}
+      topologySpreadConstraints:
+      - labelSelector:
+          matchLabels:
+            app: coordinator
+        maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+{{- end }}
       volumes:
       - emptyDir: {}
         name: tmp

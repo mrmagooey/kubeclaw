@@ -6,7 +6,7 @@ use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::server::{
-    bare_broker_base_url, build_wiring, load_catalog_and_keyring, open_database, serve, Base, Opened,
+    bare_broker_base_url, build_wiring, load_catalog_and_keyring, open_database_with_tls, serve, Base, Opened,
     Externals, StartupParams,
 };
 use kubeclaw_coordinator::{
@@ -162,7 +162,17 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("unknown subcommand: {cmd}");
     }
 
-    run_server().await
+    match run_server().await {
+        Err(e) => match e.downcast_ref::<kubeclaw_coordinator::replica::StartupRefused>() {
+            // A refusal with its own exit code (the pooler check in active mode exits 70); every other startup error exits 1.
+            Some(refused) => {
+                tracing::error!("{e:#}");
+                std::process::exit(refused.code);
+            }
+            None => Err(e),
+        },
+        ok => ok,
+    }
 }
 
 // ---------- mint-workload-token ----------
@@ -379,25 +389,30 @@ async fn run_server_inner(
     serving: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     let params = StartupParams::from_env()?;
-    let db = match open_database(&params.config, shutdown.clone()).await? {
+    // Before any database access: an active replica without its pod address would register 127.0.0.1 and be forwarded to by peers.
+    kubeclaw_coordinator::replica::require_pod_ip(params.config.mode, |k| std::env::var(k).ok())?;
+    let tls = params.listener_tls.as_ref().map(|t| t.acceptor.clone());
+    let mut db = match open_database_with_tls(&params.config, shutdown.clone(), tls).await? {
         Opened::Ready(db) => db,
         // SIGTERM while waiting for the singleton lock: nothing was started.
         Opened::Shutdown => return Ok(()),
     };
-    let stage = load_catalog_and_keyring(&params.config, &db.pool).await?;
-    let externals = build_externals(
-        &params.config,
-        &stage.catalog,
-        &stage.keyring,
-        &stage.egress_profiles,
-    )
-    .await?;
+    // From here the replica row exists: an error before `serve` stops it (row marked stopped, locks released) on its way out.
+    let (stage, externals) = match load_externals(&params, &db.pool).await {
+        Ok(x) => x,
+        Err(e) => {
+            db.stop_replica().await;
+            return Err(e);
+        }
+    };
     let wiring = build_wiring(
         Base {
             params,
             pool: db.pool,
             readiness: db.readiness,
             singleton: db.singleton,
+            replica: db.replica,
+            early_health: db.early_health,
             catalog: stage.catalog,
             keyring: stage.keyring,
             egress_profiles: stage.egress_profiles,
@@ -406,6 +421,16 @@ async fn run_server_inner(
     )
     .await?;
     serve(wiring, shutdown, serving, None).await
+}
+
+/// The catalog, keyring and the three external clients (the stages between the database and the wiring).
+async fn load_externals(
+    params: &StartupParams,
+    pool: &sqlx::PgPool,
+) -> anyhow::Result<(kubeclaw_coordinator::server::CatalogAndKeyring, Externals)> {
+    let stage = load_catalog_and_keyring(&params.config, pool).await?;
+    let externals = build_externals(&params.config, &stage.catalog, &stage.keyring, &stage.egress_profiles).await?;
+    Ok((stage, externals))
 }
 
 /// The three external clients, built here because they need the Kubernetes client and the process environment.

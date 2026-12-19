@@ -1,5 +1,6 @@
 use crate::text::{contains_nul, scrub_nul, scrub_nul_str};
 use anyhow::Context as _;
+use crate::fence::Fence;
 use sqlx::PgPool;
 
 /// A conversation's identifier. `Copy` because `uuid::Uuid` is `Copy` and
@@ -549,7 +550,7 @@ pub async fn idle_counts(pool: &PgPool, default_days: i32, scope: Scope<'_>) -> 
 
 /// Whether the conversation has work retention must not destroy (spec 6.3 step 3): a pending `approval_request` for its instance and
 /// ref, a running task, an `agent_run` that is not terminal (`pending`, `running`, `waiting`; the `agent_run_status_check` set of
-/// migration 0078), a live schedule (`cancelled_at` and `failed_reason` both NULL and a finite `next_fire_at`, a fired one-shot being retired at `infinity`: the erase would cancel it and a reminder months away would never fire), or a durable `turn` row that is not `ended` (`queued` or `running`), matched by `conversation_id` AND by the
+/// migration 0078), a live schedule (`cancelled_at` and `failed_reason` both NULL and a finite `next_fire_at`, a fired one-shot being retired at `infinity`: the erase would cancel it and a reminder months away would never fire), or a durable `turn` row that is not `ended` (`queued` or `running`; never a `maintenance` row, which is the caller's own slot), matched by `conversation_id` AND by the
 /// (instance, ref) pair: a queued inbound row has no `conversation_id` yet, and a row of another or a dead process is invisible to this
 /// process's in-memory turn control. Deleting such a row would drop a queued message's text and the resume record of a cut turn. The caller holds the conversation's turn slot. A read error is an `Err`: the caller skips the conversation.
 pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
@@ -559,7 +560,7 @@ pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool
              OR EXISTS (SELECT 1 FROM task WHERE conversation_id = $1 AND status = 'running') \
              OR EXISTS (SELECT 1 FROM agent_run WHERE conversation_id = $1 AND status IN ('pending', 'running', 'waiting')) \
              OR EXISTS (SELECT 1 FROM turn t JOIN conversation c ON c.id = $1 \
-                        WHERE t.state <> 'ended' AND (t.conversation_id = $1 \
+                        WHERE t.state <> 'ended' AND t.kind <> 'maintenance' AND (t.conversation_id = $1 \
                               OR (t.channel_instance_id = c.channel_instance_id AND t.conversation_ref = c.conversation_ref))) \
              OR EXISTS (SELECT 1 FROM schedule s JOIN conversation c ON c.id = $1 \
                         WHERE s.channel_instance_id = c.channel_instance_id AND s.conversation_ref = c.conversation_ref \
@@ -711,6 +712,21 @@ pub async fn append_message_from(
     prompt_tokens: Option<i32>,
     native_identity: Option<&str>,
 ) -> anyhow::Result<i64> {
+    append_message_fenced(pool, conv, role, content, prompt_tokens, native_identity, None).await
+}
+
+/// [`append_message_from`] for a write attributed to a turn: with `Some(fence)` the insert runs in a transaction that starts with
+/// [`fence`](crate::fence::fence), so a stale owner or execution writes nothing and fails `Fenced` (`is_fenced`). `None` is "not a
+/// turn write": no transaction, the old behaviour (admin and test callers).
+pub async fn append_message_fenced(
+    pool: &PgPool,
+    conv: ConversationId,
+    role: &str,
+    content: &serde_json::Value,
+    prompt_tokens: Option<i32>,
+    native_identity: Option<&str>,
+    fence: Option<&Fence>,
+) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(content) {
         let mut owned = content.clone();
@@ -720,7 +736,7 @@ pub async fn append_message_from(
     } else {
         content
     };
-    let id: i64 = sqlx::query_scalar(
+    let insert = sqlx::query_scalar(
         "INSERT INTO message (conversation_id, role, content, prompt_tokens, native_identity) \
          VALUES ($1, $2, $3, $4, $5) RETURNING id",
     )
@@ -728,9 +744,13 @@ pub async fn append_message_from(
     .bind(role)
     .bind(content)
     .bind(prompt_tokens)
-    .bind(native_identity)
-    .fetch_one(pool)
-    .await?;
+    .bind(native_identity);
+    let Some(f) = fence else {
+        return Ok(insert.fetch_one(pool).await?);
+    };
+    let mut tx = crate::fence::begin_guarded(pool, Some(f)).await?;
+    let id: i64 = insert.fetch_one(&mut *tx).await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -746,6 +766,7 @@ pub async fn finish_assistant_rows(
     final_content: &serde_json::Value,
     prompt_tokens: Option<i32>,
     delivered_summary: Option<&str>,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<i64> {
     fn scrubbed(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
         if contains_nul(v) {
@@ -756,7 +777,7 @@ pub async fn finish_assistant_rows(
             std::borrow::Cow::Borrowed(v)
         }
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     for (id, content) in restores {
         sqlx::query(
             "UPDATE message SET content = $2, delivered_summary = NULL WHERE id = $1 AND conversation_id = $3 AND role = 'assistant'",
@@ -789,8 +810,10 @@ pub async fn set_delivered_summary(
     conv: ConversationId,
     message_id: i64,
     summary: &str,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<bool> {
     let summary = scrub_nul_str(summary);
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let n = sqlx::query(
         "UPDATE message SET delivered_summary = $3 \
          WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' AND retracted_at IS NULL",
@@ -798,9 +821,10 @@ pub async fn set_delivered_summary(
     .bind(message_id)
     .bind(conv.0)
     .bind(&*summary)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    tx.commit().await?;
     Ok(n == 1)
 }
 
@@ -877,6 +901,10 @@ pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Resu
 /// docs/specs/2026-12-01-v2-turn-resume.md section 6 item 2: in the same transaction the turn's `resume` record gets phase `input`,
 /// `input_last_id` and `user_message_id` (the new row), `started_via`, and for an inbound turn the origin fields copied from the row's
 /// own payload (read `FOR UPDATE` just before it is nulled). A turn id with no `running` row records nothing.
+///
+/// The fence is the turn's own (`turn.fence()`), carried by the `merge_resume` and `null_payload` writes in this transaction: a turn another
+/// process took over fails `Fenced` there and the whole transaction (user row, blob binds, tombstone) rolls back. No `FOR SHARE` fence comes
+/// first: those writes take the row `FOR NO KEY UPDATE`, and upgrading from SHARE while a taker waits would deadlock (40P01).
 pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: Option<crate::turn::TurnLink>) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(row.content) {
@@ -906,6 +934,8 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
         .context("append_user_row: consume the pending retraction")?
         .is_some();
         if matched {
+            // Lock order: conversation here, the turn row later (`record_input`); `insert_summary_if_newer` goes turn row, then
+            // conversation. They cannot overlap for one turn (see its doc): the user row is appended before the body that summarises.
             sqlx::query("SELECT 1 FROM conversation WHERE id = $1 FOR UPDATE")
                 .bind(conv)
                 .fetch_one(&mut *tx)
@@ -932,39 +962,49 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
         audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
     }
     if let Some(turn) = turn {
-        let mut patch = crate::turn::ResumePatch {
-            phase: Some(crate::turn::ResumePhase::Input),
-            input_last_id: Some(id),
-            user_message_id: Some(id),
-            started_via: turn.started_via.clone(),
-            ..Default::default()
-        };
-        if turn.kind == crate::turn::TurnKind::Inbound {
-            let payload: Option<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM turn WHERE id = $1 FOR UPDATE")
-                .bind(turn.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("append_user_row: read the turn payload")?
-                .flatten();
-            if let Some(p) = payload {
-                let text = |k: &str| p.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-                patch.direct = p.get("direct").and_then(|v| v.as_bool());
-                patch.conversation_kind = p.get("conversation_kind").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
-                patch.native_identity = text("native_identity");
-                patch.native_message_id = text("native_message_id");
-                patch.owner_anon_subject = text("owner_anon_subject");
-                patch.weak_sender = text("weak_sender");
-            }
-        }
-        let recorded = crate::turn::merge_resume(&mut *tx, turn.id, &patch).await.context("append_user_row: record the turn resume state")?;
-        if !recorded {
-            // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
-            tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
-        }
-        crate::turn::null_payload(&mut *tx, turn.id).await.context("append_user_row: null the turn payload")?;
+        record_input(&mut tx, &turn, id).await?;
     }
     tx.commit().await.context("append_user_row: commit")?;
     Ok(id)
+}
+
+/// The turn-side half of [`append_user_row_for_turn`], in the caller's transaction: records the turn's `resume` phase `input` (with the
+/// new row's id, `started_via` and, for an inbound turn, the origin fields copied from the row's payload, read `FOR UPDATE` just before
+/// it is nulled) and nulls the payload. Both writes carry the turn's fence: a turn another process took over fails `Fenced` and the
+/// caller's transaction rolls back.
+async fn record_input(tx: &mut sqlx::PgConnection, turn: &crate::turn::TurnLink, id: i64) -> anyhow::Result<()> {
+    let mut patch = crate::turn::ResumePatch {
+        phase: Some(crate::turn::ResumePhase::Input),
+        input_last_id: Some(id),
+        user_message_id: Some(id),
+        started_via: turn.started_via.clone(),
+        ..Default::default()
+    };
+    if turn.kind == crate::turn::TurnKind::Inbound {
+        let payload: Option<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM turn WHERE id = $1 FOR UPDATE")
+            .bind(turn.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("append_user_row: read the turn payload")?
+            .flatten();
+        if let Some(p) = payload {
+            let text = |k: &str| p.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+            patch.direct = p.get("direct").and_then(|v| v.as_bool());
+            patch.conversation_kind = p.get("conversation_kind").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+            patch.native_identity = text("native_identity");
+            patch.native_message_id = text("native_message_id");
+            patch.owner_anon_subject = text("owner_anon_subject");
+            patch.weak_sender = text("weak_sender");
+        }
+    }
+    let recorded = crate::turn::merge_resume(&mut *tx, &turn.fence(), &patch).await.context("append_user_row: record the turn resume state")?;
+    if !recorded {
+        // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
+        tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
+    }
+    crate::turn::null_payload(&mut *tx, &turn.fence()).await.context("append_user_row: null the turn payload")?;
+
+    Ok(())
 }
 
 /// One raw `message` row after a turn's input, for resume (docs/specs/2026-12-01-v2-turn-resume.md 10.2): the row as stored, including
@@ -1170,6 +1210,13 @@ pub async fn find_tool_use_name(
 /// The conversation row lock serialises concurrent inserts so NOT EXISTS
 /// cannot pass for both. It is held only for this statement, never across
 /// the summarize LLM call.
+///
+/// Lock order (pinned): with a fence, the TURN row first (`begin_guarded`'s `FOR SHARE`), then the CONVERSATION row. The retraction
+/// branch of [`append_user_row_for_turn`] takes them the other way round (conversation, then the turn row through `record_input`). The
+/// two cannot run concurrently for one turn today: the user row is appended before the turn's body starts and a summary is written only
+/// from the body, in the same task; and another turn of the conversation holds a different turn row. A new caller that could overlap
+/// them for one turn would deadlock (40P01) and must take the turn row first.
+#[allow(clippy::too_many_arguments)] // the turn's fence is the eighth
 pub async fn insert_summary_if_newer(
     pool: &PgPool,
     conv: ConversationId,
@@ -1178,8 +1225,9 @@ pub async fn insert_summary_if_newer(
     trigger_estimate: i32,
     retained_message_ids: &[i64],
     expected_epoch: i32,
+    fence: Option<&Fence>,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let epoch: i32 = sqlx::query_scalar("SELECT retraction_epoch FROM conversation WHERE id = $1 FOR UPDATE")
         .bind(conv.0)
         .fetch_one(&mut *tx)
@@ -1765,10 +1813,11 @@ pub enum EraseBy {
 }
 
 /// The conversation erase's overwrite of `approval_request.conversation_ref` with the `erased:<uuid>` placeholder the tasks and schedules get,
-/// for the rows no longer pending (a pending one is a live request its owner may still decide). The ref names the person on a direct channel
+/// for the rows no longer pending (a pending one is a live request its owner may still decide, and a decision needs its `owner_subject`,
+/// so that stays on pending rows; the same statement clears the anonymous owner's channel-native id on the others). The ref names the person on a direct channel
 /// and the rows live until the 30-day approval prune. Runs after the rationale scrub, which is keyed by the real ref.
 async fn scrub_approval_refs(tx: &mut sqlx::PgConnection, instance: &str, conversation_ref: &str, placeholder: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE approval_request SET conversation_ref = $3 WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
+    sqlx::query("UPDATE approval_request SET conversation_ref = $3, owner_subject = NULL WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
         .bind(instance)
         .bind(conversation_ref)
         .bind(placeholder)
@@ -2042,7 +2091,7 @@ async fn erase_attempt(
         .await
         .context("erase: lock runs")?;
     let cancelled_approvals: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL, owner_subject = NULL \
          FROM agent_run r \
          WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
          RETURNING a.id, r.profile, r.mode",
@@ -2229,12 +2278,14 @@ pub async fn channel_instance_and_conversation_exist(
 /// A synthetic `tool` row answering `tool_use_id` with `content`, unless a `tool` row answering it already exists after
 /// message `after_id` (one `INSERT .. SELECT .. WHERE NOT EXISTS`). Returns the rows written (0 or 1).
 pub async fn insert_tool_result_unless_answered(
-    db: impl sqlx::PgExecutor<'_>,
+    pool: &PgPool,
     conversation: ConversationId,
     content: &serde_json::Value,
     tool_use_id: &str,
     after_id: i64,
-) -> Result<u64, sqlx::Error> {
+    fence: Option<&Fence>,
+) -> anyhow::Result<u64> {
+    let mut tx = crate::fence::begin_guarded(pool, fence).await?;
     let res = sqlx::query(
         "INSERT INTO message (conversation_id, role, content) \
          SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
@@ -2245,7 +2296,8 @@ pub async fn insert_tool_result_unless_answered(
     .bind(content)
     .bind(tool_use_id)
     .bind(after_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }

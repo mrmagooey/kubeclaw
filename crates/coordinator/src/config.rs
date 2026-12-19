@@ -233,14 +233,24 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default 3600; `60..=86400`): a `running` row whose `lease_until` is older than this at
     /// startup is not resumed (`interrupted`).
     pub turn_resume_max_age_secs: u64,
-    /// Test hook (no environment variable; default `true`): the startup recovery claims EVERY unfinished row of another owner whatever
-    /// its lease (spec 7). Tests that run two `Wiring`s on one database set it `false`, so `serve` keeps the lapsed-only claim.
-    #[doc(hidden)]
-    pub startup_claim_all: bool,
     /// Test hook (no environment variable; default `true`): `open_database` takes the Postgres singleton lock before migrating and
     /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
     #[doc(hidden)]
     pub singleton_lock: bool,
+    /// `KUBECLAW_COORDINATOR_MODE` (`single` default | `active`).
+    pub mode: CoordinatorMode,
+    /// `KUBECLAW_COORDINATOR_LEADER_POLL_MS` (default 2000, `500..=10000`): how often a replica tries the leader lock.
+    pub leader_poll: std::time::Duration,
+    /// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook; default 2000, `500..=10000`): the poll period of the signal bus consumers that poll at 2 s.
+    pub signal_poll: std::time::Duration,
+    /// `KUBECLAW_UNSTABLE_RECOVERY_TICK_MS` (hidden; honoured only with `KUBECLAW_UNSTABLE_TEST_HOOKS=1`; `100..=60000`): how often the
+    /// `turn_recovery` loop ticks. Default 30000 in single mode and 5000 in active mode (HA R3); a tick shorter than 30 s runs a
+    /// claim-only pass, the full pass (claim plus orphan sweep) staying at 30 s.
+    pub recovery_tick: std::time::Duration,
+    /// `KUBECLAW_UNSTABLE_BINARY_VERSION` (hidden; honoured only with `KUBECLAW_UNSTABLE_TEST_HOOKS=1`): replaces the crate version in the replica
+    /// row, so a process test can run an "old" binary.
+    pub binary_version: Option<String>,
+
     /// `KUBECLAW_RETENTION_TICK_SECS` (`1..=3600`): both the initial delay and the period of the retention loop. `None` (unset):
     /// 300 s initial delay, 3600 s period. A short period only makes passes more frequent; the batch limits are unchanged.
     pub retention_tick_secs: Option<u64>,
@@ -398,8 +408,12 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
             .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
-            .field("startup_claim_all", &self.startup_claim_all)
             .field("singleton_lock", &self.singleton_lock)
+            .field("mode", &self.mode)
+            .field("leader_poll", &self.leader_poll)
+            .field("signal_poll", &self.signal_poll)
+            .field("recovery_tick", &self.recovery_tick)
+            .field("binary_version", &self.binary_version)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -608,24 +622,8 @@ impl CoordinatorConfig {
     /// passes `std::env::var_os`, tests pass a map. A string setting whose value is not UTF-8 reads as unset, as `std::env::var(..).ok()` did.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
         let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
-        let grpc_bind = var("KUBECLAW_GRPC_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9000".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_GRPC_BIND must be a socket address: {e}"))?;
-        let database_url = var("KUBECLAW_DATABASE_URL")
-            .map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
-        let blob_bind = var("KUBECLAW_BLOB_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9001".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_BLOB_BIND must be a socket address: {e}"))?;
-        let admin_bind = var("KUBECLAW_ADMIN_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9002".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_ADMIN_BIND must be a socket address: {e}"))?;
-        let gateway_bind = var("KUBECLAW_GATEWAY_BIND")
-            .unwrap_or_else(|_| "0.0.0.0:9003".to_string())
-            .parse()
-            .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
+        let (grpc_bind, blob_bind, admin_bind, gateway_bind, database_url) = parse_binds(&var)?;
+        let (mode, leader_poll, recovery_tick, binary_version, signal_poll) = ReplicaSettings::from_lookup(lookup)?;
         let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
@@ -843,8 +841,8 @@ impl CoordinatorConfig {
             turn_recovery_max_age_secs,
             turn_max_resumes,
             turn_resume_max_age_secs,
-            startup_claim_all: true,
             singleton_lock: true,
+            mode, leader_poll, recovery_tick, binary_version, signal_poll,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1119,6 +1117,127 @@ impl BackgroundConfig {
     pub fn effective_deadline(&self, manifest_seconds: u32) -> u64 {
         u64::from(manifest_seconds).min(self.max_deadline_seconds)
     }
+}
+
+/// Whether this process runs alone (`single`, the default) or beside peer replicas (`active`, HA-D27). `as_str` is also the value
+/// stored in `coordinator_instance.mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorMode {
+    Single,
+    Active,
+}
+
+impl CoordinatorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CoordinatorMode::Single => "single",
+            CoordinatorMode::Active => "active",
+        }
+    }
+}
+
+/// `KUBECLAW_COORDINATOR_MODE`: unset or empty = `single`; exactly `single` or `active` (case-sensitive).
+pub fn parse_mode(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<CoordinatorMode> {
+    let Some(raw) = raw else { return Ok(CoordinatorMode::Single) };
+    match raw.to_str() {
+        Some("") | Some("single") => Ok(CoordinatorMode::Single),
+        Some("active") => Ok(CoordinatorMode::Active),
+        _ => Err(anyhow::anyhow!("KUBECLAW_COORDINATOR_MODE must be `single` or `active`, got {raw:?}")),
+    }
+}
+
+/// The active-mode drain window when `KUBECLAW_COORDINATOR_DRAIN_SECONDS` is unset.
+pub const DEFAULT_DRAIN_SECONDS: u64 = 120;
+
+/// `KUBECLAW_COORDINATOR_DRAIN_SECONDS`: how long an active replica drains after a stop signal, `0..=600`, default 120.
+/// Single mode has no drain: a valid value is ignored (one INFO line) and the result is 0; an unparsable or out-of-range value
+/// fails startup in both modes.
+pub fn parse_drain(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode) -> anyhow::Result<std::time::Duration> {
+    let seconds = parse_bounded_seconds("KUBECLAW_COORDINATOR_DRAIN_SECONDS", raw, DEFAULT_DRAIN_SECONDS, 0, 600)?;
+    if mode == CoordinatorMode::Single {
+        if raw.is_some() {
+            tracing::info!("KUBECLAW_COORDINATOR_DRAIN_SECONDS is ignored in single mode");
+        }
+        return Ok(std::time::Duration::ZERO);
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
+
+/// `KUBECLAW_COORDINATOR_SIGNAL_POLL_MS` (hidden test hook): default 2000, `500..=10000`.
+pub fn parse_signal_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
+/// `KUBECLAW_COORDINATOR_PEER_CONNECT_MS` (hidden): the connect timeout of a call forwarded to a peer replica, default 2000, `500..=10000`.
+pub fn parse_peer_connect(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_PEER_CONNECT_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
+/// `KUBECLAW_COORDINATOR_LEADER_POLL_MS`: default 2000, `500..=10000`.
+pub fn parse_leader_poll(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    parse_bounded_seconds("KUBECLAW_COORDINATOR_LEADER_POLL_MS", raw, 2000, 500, 10000).map(std::time::Duration::from_millis)
+}
+
+/// Hidden switch for the two test hooks below: honoured only when exactly `1`. Never documented for operators.
+pub const TEST_HOOKS_VAR: &str = "KUBECLAW_UNSTABLE_TEST_HOOKS";
+/// Hidden override of the recovery loop's tick (HA R3), honoured only with [`TEST_HOOKS_VAR`]=1.
+pub const RECOVERY_TICK_VAR: &str = "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS";
+/// Hidden override of the binary version written to the replica row (HA R3), honoured only with [`TEST_HOOKS_VAR`]=1.
+pub const BINARY_VERSION_VAR: &str = "KUBECLAW_UNSTABLE_BINARY_VERSION";
+
+/// The recovery tick: `raw` (milliseconds, `100..=60000`) or the mode's default, 30 s in single mode and 5 s in active mode.
+pub fn parse_recovery_tick(raw: Option<&std::ffi::OsStr>, mode: CoordinatorMode) -> anyhow::Result<std::time::Duration> {
+    let default = match mode {
+        CoordinatorMode::Single => crate::turn::recovery::FULL_PASS_EVERY,
+        CoordinatorMode::Active => crate::turn::recovery::RECOVERY_TICK_ACTIVE,
+    };
+    let default_ms = u64::try_from(default.as_millis()).unwrap_or(u64::MAX);
+    parse_bounded_seconds(RECOVERY_TICK_VAR, raw, default_ms, 100, 60000).map(std::time::Duration::from_millis)
+}
+
+/// The replica-identity settings (mode, test hooks, leader poll), read together so `CoordinatorConfig::from_lookup` stays short. Active mode's
+/// listener-TLS refusal runs here, right after the mode is known.
+pub struct ReplicaSettings;
+
+impl ReplicaSettings {
+    pub fn from_lookup(
+        lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> anyhow::Result<(CoordinatorMode, std::time::Duration, std::time::Duration, Option<String>, std::time::Duration)> {
+        let test_hooks = lookup(TEST_HOOKS_VAR).is_some_and(|v| v == "1");
+        if test_hooks {
+            tracing::warn!("{TEST_HOOKS_VAR}=1: test hooks are enabled; never set this in production");
+        }
+        let mode = parse_mode(lookup("KUBECLAW_COORDINATOR_MODE").as_deref())?;
+        // Before `ListenerTlsFiles::from_lookup` checks the pair and the files are loaded: active mode refuses either variable (exit 70).
+        crate::replica::refuse_listener_tls(mode, |k| lookup(k).and_then(|v| v.into_string().ok()))?;
+        let leader_poll = parse_leader_poll(lookup("KUBECLAW_COORDINATOR_LEADER_POLL_MS").as_deref())?;
+        let tick_override = lookup(RECOVERY_TICK_VAR).filter(|_| test_hooks);
+        let recovery_tick = parse_recovery_tick(tick_override.as_deref(), mode)?;
+        let binary_version = lookup(BINARY_VERSION_VAR)
+            .filter(|_| test_hooks)
+            .and_then(|v| v.into_string().ok())
+            .filter(|v| !v.is_empty());
+        let signal_poll = parse_signal_poll(lookup("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS").as_deref())?;
+        Ok((mode, leader_poll, recovery_tick, binary_version, signal_poll))
+    }
+}
+
+/// The four listener binds and the database URL, parsed from `var`.
+fn parse_binds(
+    var: &dyn Fn(&str) -> Result<String, ()>,
+) -> anyhow::Result<(SocketAddr, SocketAddr, SocketAddr, SocketAddr, String)> {
+    let bind = |name: &str, default: &str| -> anyhow::Result<SocketAddr> {
+        var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{name} must be a socket address: {e}"))
+    };
+    let grpc_bind = bind("KUBECLAW_GRPC_BIND", "0.0.0.0:9000")?;
+    let database_url = var("KUBECLAW_DATABASE_URL").map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
+    let blob_bind = bind("KUBECLAW_BLOB_BIND", "0.0.0.0:9001")?;
+    let admin_bind = bind("KUBECLAW_ADMIN_BIND", "0.0.0.0:9002")?;
+    let gateway_bind = bind("KUBECLAW_GATEWAY_BIND", "0.0.0.0:9003")?;
+    Ok((grpc_bind, blob_bind, admin_bind, gateway_bind, database_url))
 }
 
 /// The strict digits-only parser of `parse_turn_max`, generalised: unset = `default`; otherwise ASCII digits only
@@ -1572,6 +1691,13 @@ mod tests {
     /// versa) depending on test execution order.
     const ALL_VARS: &[&str] = &[
         "KUBECLAW_JOB_RUNNER",
+        "KUBECLAW_COORDINATOR_MODE",
+        "KUBECLAW_UNSTABLE_ALLOW_ACTIVE",
+        "KUBECLAW_UNSTABLE_TEST_HOOKS",
+        "KUBECLAW_COORDINATOR_LEADER_POLL_MS",
+        "KUBECLAW_COORDINATOR_SIGNAL_POLL_MS",
+        "KUBECLAW_UNSTABLE_RECOVERY_TICK_MS",
+        "KUBECLAW_UNSTABLE_BINARY_VERSION",
         "KUBECLAW_TURN_MAX_SECONDS",
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
@@ -1665,6 +1791,166 @@ mod tests {
         "KUBECLAW_BROKER_PROXY_URL",
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
+
+    fn os(s: &str) -> std::ffi::OsString {
+        s.into()
+    }
+
+    #[test]
+    fn mode_defaults_to_single_and_empty_is_single() {
+        assert_eq!(parse_mode(None).unwrap(), CoordinatorMode::Single);
+        assert_eq!(parse_mode(Some(&os(""))).unwrap(), CoordinatorMode::Single);
+        assert_eq!(CoordinatorMode::Single.as_str(), "single");
+        assert_eq!(CoordinatorMode::Active.as_str(), "active");
+    }
+
+    #[test]
+    fn active_is_accepted_without_any_other_variable() {
+        assert_eq!(parse_mode(Some(&os("active"))).unwrap(), CoordinatorMode::Active);
+        let lookup = |k: &str| -> Option<std::ffi::OsString> { (k == "KUBECLAW_COORDINATOR_MODE").then(|| os("active")) };
+        let (m, ..) = ReplicaSettings::from_lookup(&lookup).unwrap();
+        assert_eq!(m, CoordinatorMode::Active);
+    }
+
+    #[test]
+    fn any_other_value_is_refused_naming_the_variable() {
+        for bad in ["Active", "ha", "true", " active", "ACTIVE"] {
+            let e = parse_mode(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_MODE"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_old_gate_variable_is_ignored() {
+        assert_eq!(parse_mode(None).unwrap(), CoordinatorMode::Single);
+        let lookup = |k: &str| -> Option<std::ffi::OsString> {
+            match k {
+                "KUBECLAW_UNSTABLE_ALLOW_ACTIVE" => Some(os("1")),
+                RECOVERY_TICK_VAR => Some(os("250")),
+                _ => None,
+            }
+        };
+        let (m, _, tick, ..) = ReplicaSettings::from_lookup(&lookup).unwrap();
+        assert_eq!(m, CoordinatorMode::Single);
+        assert_eq!(tick, std::time::Duration::from_secs(30), "the old gate no longer unlocks the hooks");
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Captured {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn parse_drain_bounds_and_single_mode_ignores_a_valid_value() {
+        use std::time::Duration;
+        let logs = Captured::default();
+        let sub = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+        let _guard = tracing::subscriber::set_default(sub);
+        let active = CoordinatorMode::Active;
+        let single = CoordinatorMode::Single;
+        assert_eq!(parse_drain(None, active).unwrap(), Duration::from_secs(120));
+        assert_eq!(parse_drain(Some(&os("0")), active).unwrap(), Duration::ZERO);
+        assert_eq!(parse_drain(Some(&os("600")), active).unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_drain(None, single).unwrap(), Duration::ZERO);
+        assert!(logs.0.lock().unwrap().is_empty(), "an unset value logs nothing");
+        for mode in [active, single] {
+            for bad in ["601", "-1", "1.5", "", "2m"] {
+                let e = parse_drain(Some(&os(bad)), mode).unwrap_err().to_string();
+                assert!(e.contains("KUBECLAW_COORDINATOR_DRAIN_SECONDS"), "{mode:?} {bad}: {e}");
+            }
+        }
+        assert_eq!(parse_drain(Some(&os("30")), single).unwrap(), Duration::ZERO);
+        let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+        assert_eq!(text.matches("is ignored in single mode").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn parse_signal_poll_bounds_and_names_the_variable() {
+        use std::time::Duration;
+        assert_eq!(parse_signal_poll(None).unwrap(), Duration::from_millis(2000));
+        assert_eq!(parse_signal_poll(Some(&os("500"))).unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_signal_poll(Some(&os("10000"))).unwrap(), Duration::from_millis(10000));
+        for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
+            let e = parse_signal_poll(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_SIGNAL_POLL_MS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_peer_connect_bounds_and_names_the_variable() {
+        use std::time::Duration;
+        assert_eq!(parse_peer_connect(None).unwrap(), Duration::from_millis(2000));
+        assert_eq!(parse_peer_connect(Some(&os("500"))).unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_peer_connect(Some(&os("10000"))).unwrap(), Duration::from_millis(10000));
+        for bad in ["499", "10001", "1.5", "-1", "", "2s"] {
+            let e = parse_peer_connect(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_PEER_CONNECT_MS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn leader_poll_parses_within_bounds_and_names_the_variable() {
+        assert_eq!(parse_leader_poll(None).unwrap(), std::time::Duration::from_millis(2000));
+        assert_eq!(parse_leader_poll(Some(&os("500"))).unwrap(), std::time::Duration::from_millis(500));
+        assert_eq!(parse_leader_poll(Some(&os("10000"))).unwrap(), std::time::Duration::from_millis(10000));
+        for bad in ["499", "10001", "abc"] {
+            let e = parse_leader_poll(Some(&os(bad))).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_COORDINATOR_LEADER_POLL_MS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn recovery_tick_defaults_per_mode_and_is_bounded() {
+        use std::time::Duration;
+        assert_eq!(parse_recovery_tick(None, CoordinatorMode::Single).unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_recovery_tick(None, CoordinatorMode::Active).unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_recovery_tick(Some(&os("100")), CoordinatorMode::Active).unwrap(), Duration::from_millis(100));
+        assert_eq!(parse_recovery_tick(Some(&os("60000")), CoordinatorMode::Single).unwrap(), Duration::from_secs(60));
+        for bad in ["99", "60001", "abc", ""] {
+            let e = parse_recovery_tick(Some(&os(bad)), CoordinatorMode::Active).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_UNSTABLE_RECOVERY_TICK_MS"), "{bad}: {e}");
+        }
+    }
+
+    fn hooks_lookup(hooks: Option<&'static str>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |k: &str| -> Option<std::ffi::OsString> {
+            match k {
+                TEST_HOOKS_VAR => hooks.map(os),
+                RECOVERY_TICK_VAR => Some(os("250")),
+                BINARY_VERSION_VAR => Some(os("0.0.1")),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn the_hooks_are_ignored_without_test_hooks() {
+        use std::time::Duration;
+        for hooks in [None, Some("0"), Some("true"), Some("")] {
+            let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&hooks_lookup(hooks)).unwrap();
+            assert_eq!((tick, version), (Duration::from_secs(30), None), "{hooks:?}");
+        }
+    }
+
+    #[test]
+    fn the_hooks_apply_with_test_hooks() {
+        use std::time::Duration;
+        let (_, _, tick, version, _) = ReplicaSettings::from_lookup(&hooks_lookup(Some("1"))).unwrap();
+        assert_eq!((tick, version), (Duration::from_millis(250), Some("0.0.1".to_string())));
+    }
 
     pub(crate) fn clear_all() {
         for v in ALL_VARS {
@@ -1973,8 +2259,12 @@ mod tests {
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
             turn_resume_max_age_secs: 3600,
-            startup_claim_all: true,
             singleton_lock: true,
+            mode: CoordinatorMode::Single,
+            leader_poll: std::time::Duration::from_millis(2000),
+            signal_poll: std::time::Duration::from_millis(2000),
+            recovery_tick: crate::turn::recovery::FULL_PASS_EVERY,
+            binary_version: None,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -2976,8 +3266,10 @@ mod tests {
         set_none_mode_env("http://b/anthropic");
         std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
         let c = CoordinatorConfig::from_env().unwrap();
-        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
+        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs), (3, 3600));
         assert!(c.singleton_lock, "the singleton lock hook defaults on");
+        assert_eq!(c.mode, CoordinatorMode::Single);
+        assert_eq!(c.leader_poll, std::time::Duration::from_millis(2000));
         for (v, want) in [("0", 0), ("10", 10), ("1", 1)] {
             std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", v);
             assert_eq!(CoordinatorConfig::from_env().unwrap().turn_max_resumes, want);

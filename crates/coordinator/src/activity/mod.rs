@@ -9,6 +9,7 @@
 pub mod access;
 pub mod event;
 pub mod roster;
+mod row;
 pub mod tap;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -303,6 +304,7 @@ impl Entry {
             pending_approvals: self.pending_approvals,
             dropped: self.dropped,
             level,
+            buffered: true,
         }
     }
 }
@@ -322,6 +324,31 @@ struct State {
 }
 
 impl State {
+    /// The entries `r` may see (optionally of one conversation or turn), live first, then newest first, with whether `r` owns each.
+    fn visible(
+        &self,
+        r: &impl Viewer,
+        conversation: Option<Uuid>,
+        turn: Option<&str>,
+    ) -> Vec<(TurnSummary, bool)> {
+        let mut v: Vec<(TurnSummary, bool)> = self
+            .entries
+            .values()
+            .filter(|e| {
+                conversation.is_none_or(|c| e.meta.conversation_id == c)
+                    && turn.is_none_or(|t| e.meta.turn_id == t)
+            })
+            .filter_map(|e| r.level_of(&e.meta).map(|l| (e.summary(l), r.owns(&e.meta))))
+            .collect();
+        v.sort_by(|(a, _), (b, _)| {
+            a.ended
+                .cmp(&b.ended)
+                .then(b.started_at.cmp(&a.started_at))
+                .then(a.turn_id.cmp(&b.turn_id))
+        });
+        v
+    }
+
     /// The oldest ended entry still present, dropping stale queue items on the way.
     fn oldest_ended(&mut self) -> Option<(Instant, String)> {
         while let Some((at, order, id)) = self.ended_queue.front() {
@@ -881,23 +908,24 @@ impl ActivityHub {
         conversation: Option<Uuid>,
         turn: Option<&str>,
     ) -> (u64, Vec<(TurnSummary, bool)>) {
+        self.with_state(|st| (st.last_seq, st.visible(r, conversation, turn)))
+    }
+
+    /// The turn ids of every entry the hub holds, whoever may see them.
+    pub fn turn_ids(&self) -> Vec<String> {
+        self.with_state(|st| st.entries.keys().cloned().collect())
+    }
+
+    /// [`ActivityHub::visible_summaries`] with the turn ids of EVERY entry the hub holds (whoever may see them), read under one lock: the
+    /// activity list leaves those ids out of its row query, so an entry opened between two reads is in one source or the other.
+    pub fn visible_with_ids(
+        &self,
+        r: &impl Viewer,
+        conversation: Option<Uuid>,
+    ) -> (Vec<TurnSummary>, Vec<String>) {
         self.with_state(|st| {
-            let mut v: Vec<(TurnSummary, bool)> = st
-                .entries
-                .values()
-                .filter(|e| {
-                    conversation.is_none_or(|c| e.meta.conversation_id == c)
-                        && turn.is_none_or(|t| e.meta.turn_id == t)
-                })
-                .filter_map(|e| r.level_of(&e.meta).map(|l| (e.summary(l), r.owns(&e.meta))))
-                .collect();
-            v.sort_by(|(a, _), (b, _)| {
-                a.ended
-                    .cmp(&b.ended)
-                    .then(b.started_at.cmp(&a.started_at))
-                    .then(a.turn_id.cmp(&b.turn_id))
-            });
-            (st.last_seq, v)
+            let summaries = st.visible(r, conversation, None).into_iter().map(|(s, _)| s).collect();
+            (summaries, st.entries.keys().cloned().collect())
         })
     }
 

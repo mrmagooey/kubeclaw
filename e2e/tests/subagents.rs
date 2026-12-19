@@ -255,21 +255,31 @@ fn a_background_run_resumes_after_a_coordinator_restart() -> Result<()> {
     let (it0, tc0, mc0) = counters(&before);
     // A graceful `Recreate` rollout releases the lease (lease_until = now), so the new Pod recovers the row on its first agent pass;
     // after a crash it would take up to one lease (15 s in this profile).
+    //
+    // On the HA profile the restart is a rolling one: each replica drains in turn and releases what it owns, so a run claimed by a
+    // replica that has not rolled yet is released and resumed again when that replica drains (observed: resume_count 1 then 2 a few
+    // seconds later). Each rolled replica can hand the run on at most once, so 1..=replicas resumes; one replica is exactly one.
+    let replicas: i64 = kubectl(&["-n", NAMESPACE, "get", "deployment/coordinator", "-o", "jsonpath={.spec.replicas}"])?
+        .trim()
+        .parse()
+        .unwrap_or(1);
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
     wait_until(
-        "the run to be requeued and claimed again (resume_count 1, a new owner)",
+        "the run to be requeued and claimed again (resume_count >= 1, a new owner)",
         Duration::from_secs(90),
         Duration::from_secs(1),
         || {
-            let claimed = run("resume_count")? == "1" && run("status")? == "running" && run(&format!("owner_instance IS NOT NULL AND owner_instance <> '{old_owner}'::uuid"))? == "t";
+            let resumed = run("resume_count")?.parse::<i64>().unwrap_or(0) >= 1;
+            let claimed = resumed && run("status")? == "running" && run(&format!("owner_instance IS NOT NULL AND owner_instance <> '{old_owner}'::uuid"))? == "t";
             Ok(claimed.then_some(()))
         },
         || format!("run {:?} resume_count {:?} owner {:?}", run("status"), run("resume_count"), run("owner_instance::text")),
     )?;
     // The resumed run repeats the held call (another 60 s) and then ends with the model's real result.
     wait_for("the run to complete", || format!("{:?}", run("status")), || Ok((run("status")? == "completed").then_some(())))?;
-    assert_eq!(run("resume_count")?, "1", "exactly one resume");
-    assert_eq!(run("execution")?, "1", "the resumed run is the claim's execution 1");
+    let resumes: i64 = run("resume_count")?.parse()?;
+    assert!((1..=replicas).contains(&resumes), "one resume per rolled replica at most ({replicas} replica(s)): {resumes}");
+    assert_eq!(run("execution")?, resumes.to_string(), "the resumed run is the last claim's execution (resume_count + approvals, no approvals)");
     let after = run("iterations || '/' || tool_calls || '/' || model_calls")?;
     let (it1, tc1, mc1) = counters(&after);
     assert!(it1 >= it0 && tc1 >= tc0 && mc1 >= mc0, "counters continue across the resume: before {before}, after {after}");

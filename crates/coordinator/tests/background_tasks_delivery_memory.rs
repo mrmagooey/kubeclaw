@@ -36,7 +36,7 @@ async fn a_batch_of_large_results_loads_only_the_injected_rows_content() {
         ids.push(r.id);
     }
     // The queue read itself carries no content (4 x 8 MiB would otherwise be in memory).
-    let due = task::pending_deliveries(&pool, 20).await.unwrap();
+    let due = task::pending_deliveries(&pool, 20, None).await.unwrap();
     assert_eq!(due.len(), 4);
     assert!(due.iter().all(|r| r.result_content.is_none()));
 

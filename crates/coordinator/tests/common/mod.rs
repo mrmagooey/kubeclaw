@@ -23,7 +23,12 @@ use uuid::Uuid;
 pub mod activity_world;
 pub mod admin_http;
 pub mod approvals_world;
+pub mod binary;
 pub mod delegated_http;
+pub mod forward_world;
+pub mod llm_stub;
+pub mod mcp_stub;
+pub mod process;
 pub mod runs_world;
 pub mod upstream_stub;
 
@@ -1308,4 +1313,69 @@ pub fn wire_approver(
         .set_approver(Arc::downgrade(&approver))
         .expect("the approver is set once");
     launcher
+}
+
+/// `/approve CODE` or `/deny CODE` for a live approval of `key`'s conversation, as the chat command decides it (the row's conditional
+/// write; the registry no longer decides). `Err` for every failure, as the one failure text.
+pub async fn decide_code(
+    deps: &TurnDeps,
+    key: &kubeclaw_coordinator::turn::control::SlotKey,
+    owner: &kubeclaw_coordinator::turn::control::Owner,
+    code: &str,
+    decision: kubeclaw_coordinator::turn::approval::Decision,
+) -> Result<(), kubeclaw_coordinator::turn::approval::NoMatch> {
+    // The prompt reaches the user before the row exists; a decision before the row is a no-match, so wait for it.
+    until_row_exists(|| deps.turn_control.approvals().unpublished(key)).await;
+    let decided = kubeclaw_coordinator::turn::approval_decide::decide_live_code(
+        deps,
+        &key.channel_instance,
+        &key.conversation_ref,
+        owner,
+        code,
+        decision,
+    )
+    .await;
+    decided
+        .then_some(())
+        .ok_or(kubeclaw_coordinator::turn::approval::NoMatch)
+}
+
+/// One decision of approval `id` through the row's conditional write, as `surface` makes it. On a commit the owner's gate (this
+/// process's) is woken and the resolution announced, as the routes do.
+pub async fn decide_row(
+    deps: &TurnDeps,
+    id: Uuid,
+    decider: kubeclaw_store::approval_request::Decider,
+    check: kubeclaw_store::approval_request::Check<'_>,
+    digest: &str,
+    decision: kubeclaw_coordinator::turn::approval::Decision,
+    surface: kubeclaw_coordinator::turn::approval::Surface,
+) -> kubeclaw_store::approval_request::LiveOutcome {
+    use kubeclaw_coordinator::turn::approval_decide::Fields;
+    until_row_exists(|| deps.turn_control.approvals().unpublished_id(id)).await;
+    let fields = Fields::of(decision, &surface, "chan-1");
+    let live = fields.live(id, decider, check, Some(digest));
+    let out = kubeclaw_store::approval_request::decide_live(&deps.pool, &live)
+        .await
+        .expect("decide_live");
+    if let kubeclaw_store::approval_request::LiveOutcome::Decided(row) = &out {
+        kubeclaw_coordinator::turn::approval_wait::decided_here(
+            &deps.turn_control,
+            &deps.pool,
+            row,
+        );
+    }
+    out
+}
+
+/// Polls (bounded) while `unpublished()` holds.
+async fn until_row_exists(unpublished: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while unpublished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the approval row never appeared"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
 }

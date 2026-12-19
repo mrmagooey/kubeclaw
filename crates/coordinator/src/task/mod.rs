@@ -10,6 +10,7 @@ pub mod delivery;
 pub mod events;
 pub mod meta;
 pub mod store_result;
+pub mod supervision;
 pub mod sweep;
 pub mod tools;
 pub mod volume_sweep;
@@ -191,8 +192,12 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
     match tick {
         Ok(Ok(outcomes)) => {
             for (id, outcome) in outcomes {
-                // A deferral logs once per row (the first attempt); a line per tick would be noise.
-                if !matches!(outcome, delivery::DeliveryOutcome::Deferred | delivery::DeliveryOutcome::ApiRun) {
+                // A deferral logs once per row (the first attempt); a line per tick would be noise, and so would a row left to the replica
+                // holding the session.
+                if !matches!(
+                    outcome,
+                    delivery::DeliveryOutcome::Deferred | delivery::DeliveryOutcome::ApiRun | delivery::DeliveryOutcome::NotHere
+                ) {
                     tracing::info!(task = %id.0, outcome = ?outcome, "task delivery");
                 }
             }

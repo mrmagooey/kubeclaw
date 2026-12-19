@@ -96,6 +96,7 @@ async fn run_on(w: &World, instance: &str, principal: Uuid, profile: &str, by: S
         },
         OWNER,
         LEASE,
+        None,
     )
     .await
     .unwrap();
@@ -756,7 +757,7 @@ async fn a_fresh_api_run_view_matches_the_row_read_back() {
         parent_run_id: None,
         api_key: None,
     };
-    agent_run::insert(&w.pool, &new, OWNER, LEASE)
+    agent_run::insert(&w.pool, &new, OWNER, LEASE, None)
         .await
         .unwrap();
     let read = agent_run::get_api_run(&w.pool, id, w.alice)

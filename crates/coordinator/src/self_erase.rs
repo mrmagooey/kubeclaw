@@ -11,6 +11,9 @@ use kubeclaw_metrics::CounterVec;
 use kubeclaw_store::{PrincipalId, ANONYMOUS_PRINCIPAL};
 use uuid::Uuid;
 
+use kubeclaw_broker::shutdown::Shutdown;
+
+use crate::leader::LeaderGate;
 use crate::principal_erase::{erase_principal, EraseActor, EraseDeps};
 use crate::secrets::writer::SecretWriter;
 use crate::turn::TurnDeps;
@@ -410,9 +413,9 @@ pub const RESUME_PER_USER: std::time::Duration = std::time::Duration::from_secs(
 /// [`RESUME_MAX_USERS`] users, [`RESUME_PER_USER`] each, run once after startup recovery; a failure is an ERROR log, an audit row
 /// `self-erase failed` and `kubeclaw_self_erase_total{outcome="failed"}`, and the next restart tries again. Returns the number erased.
 /// Each user is re-validated right before the erase (`erase_principal` also refuses a user who is not `disabled` before any destructive
-/// step), and `stop` (the shutdown signal) ends the pass between users. The caller (`server::serve`) starts it only after `open_database`
-/// took the singleton lock, which the watchdog loop holds for the process's life and exits the process on losing, so no other coordinator
-/// runs this pass or serves concurrently.
+/// step), and `stop` (the shutdown signal) ends the pass between users. Only the leader runs it (HA-D7), through [`run_on_leadership`]:
+/// in single mode the process holds the singleton lock, which the watchdog loop holds for the process's life and exits the process on
+/// losing; in active mode the leader gate says so. The erase is idempotent, so a pass that overlaps a demoted leader's last one is safe.
 pub async fn resume_interrupted(
     deps: &TurnDeps,
     writer: Arc<dyn SecretWriter>,
@@ -436,7 +439,7 @@ pub async fn resume_interrupted(
     let mut done = 0;
     for user in users {
         if stop() {
-            tracing::info!("self-erase resume: stopping on shutdown; the next start continues");
+            tracing::info!("self-erase resume: stopping (shutdown or no longer leader); the next start continues");
             break;
         }
         // Asked again right before the erase: an operator may have re-enabled the user since the listing (a re-enabled user keeps their data).
@@ -478,6 +481,69 @@ pub async fn resume_interrupted(
         tracing::error!(principal = %user, error = %failure, "self-erase resume failed; the account stays disabled and part-erased until an operator runs `user erase` or the next start retries");
     }
     done
+}
+
+/// Runs `resume` once when `gate` is the leader at the call, then once more at every promotion that leaves it leader, until `stop`
+/// fires (HA-D7: a failover must finish the erases the old leader left half done). Single mode (`LeaderGate::always`) runs it once.
+/// `promotions()` marks the current generation as seen when it subscribes, so leadership is read from `is_leader()` first.
+pub async fn run_each_leadership<F, Fut>(gate: LeaderGate, stop: Shutdown, mut resume: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // Subscribe before the check: a promotion between the two is then seen by `changed()` (a second, idempotent run) rather than lost.
+    let mut promotions = gate.promotions();
+    if gate.is_leader() {
+        resume().await;
+    }
+    loop {
+        tokio::select! {
+            _ = stop.clone().wait() => return,
+            changed = promotions.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                if gate.is_leader() {
+                    resume().await;
+                }
+            }
+        }
+    }
+}
+
+/// The self-erase resume as a leader duty: [`resume_interrupted`] at start when leader and at each later promotion (see
+/// [`run_each_leadership`]). `stop` ends it, also between users of a pass.
+pub async fn run_on_leadership(
+    deps: Arc<TurnDeps>,
+    writer: Arc<dyn SecretWriter>,
+    gate: LeaderGate,
+    stop: Shutdown,
+) {
+    let stopping = stop.clone();
+    let leader = gate.clone();
+    run_each_leadership(gate, stop, move || {
+        let deps = deps.clone();
+        let writer = writer.clone();
+        let stopping = stopping.clone();
+        let gate = leader.clone();
+        async move {
+            resume_while_leader(&deps, writer, &gate, &stopping).await;
+        }
+    })
+    .await;
+}
+
+/// One resume pass that also ends, between users, when `gate` stops being the leader: a demoted replica must not carry on erasing.
+pub async fn resume_while_leader(
+    deps: &TurnDeps,
+    writer: Arc<dyn SecretWriter>,
+    gate: &LeaderGate,
+    stopping: &Shutdown,
+) -> usize {
+    resume_interrupted(deps, writer, &|| {
+        stopping.is_triggered() || !gate.is_leader()
+    })
+    .await
 }
 
 #[cfg(test)]

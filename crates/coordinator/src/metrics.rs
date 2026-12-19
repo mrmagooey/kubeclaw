@@ -21,6 +21,8 @@ pub fn render_all() -> String {
     out.push_str(&crate::output_rules::metrics::render());
     crate::supervise::render(&mut out);
     crate::singleton::render(&mut out);
+    crate::leader::render(&mut out);
+    crate::signal_bus::render(&mut out);
     crate::db_metrics::render(&mut out);
     crate::outbox_metrics::render(&mut out);
     crate::retention::render(&mut out);
@@ -90,10 +92,18 @@ mod tests {
             ("kubeclaw_loop_last_success_timestamp_seconds", "gauge"),
             ("kubeclaw_loop_running", "gauge"),
             ("kubeclaw_coordinator_singleton_held", "gauge"),
+            ("kubeclaw_coordinator_leader", "gauge"),
+            ("kubeclaw_signal_bus_reconnects_total", "counter"),
+            ("kubeclaw_signal_bus_connected", "gauge"),
+            ("kubeclaw_signal_bus_probe_failures_total", "counter"),
+            ("kubeclaw_signal_bus_probe_send_failures_total", "counter"),
+            ("kubeclaw_signal_bus_probe_roundtrip_seconds", "gauge"),
             ("kubeclaw_outbox_backlog", "gauge"),
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
             ("kubeclaw_outbox_gave_up", "gauge"),
             ("kubeclaw_outbox_gave_up_total", "counter"),
+            ("kubeclaw_channel_frames_waiting", "gauge"),
+            ("kubeclaw_channel_frames_oldest_age_seconds", "gauge"),
             ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turns_recovered_total", "counter"),
@@ -116,6 +126,10 @@ mod tests {
             ("kubeclaw_gateway_in_flight", "gauge"),
             ("kubeclaw_gateway_tool_calls_total", "counter"),
             ("kubeclaw_gateway_tool_call_seconds", "histogram"),
+            ("kubeclaw_gateway_forwarded_total", "counter"),
+            ("kubeclaw_gateway_not_owner_total", "counter"),
+            ("kubeclaw_admin_forwarded_total", "counter"),
+            ("kubeclaw_peer_reachable", "gauge"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

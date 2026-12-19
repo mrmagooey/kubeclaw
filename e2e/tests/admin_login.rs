@@ -72,12 +72,28 @@ fn logout_via_the_cli_then_the_token_is_401() -> Result<()> {
     Ok(())
 }
 
+/// Forgets the loopback address's login failures when dropped (`support::forget_loopback_login_failures`).
+struct ForgetLoopbackFailures;
+
+impl Drop for ForgetLoopbackFailures {
+    fn drop(&mut self) {
+        if let Err(e) = forget_loopback_login_failures() {
+            eprintln!("admin_login: could not forget the loopback login failures: {e:#}");
+        }
+    }
+}
+
 #[test]
 fn six_bad_passwords_are_throttled_audited_and_recover_after_the_backoff() -> Result<()> {
     let pid = std::process::id();
     let username = format!("login-e2e-throttle-{pid}");
     let password = "correct-horse-battery-throttle-e2e";
     ensure_control_plane()?;
+    // Every login arrives through a port-forward, so the limiter's `ip:127.0.0.1` key holds the failures of every earlier file on
+    // the cluster (never reset by a success, kept across restarts). This test counts from zero, so it starts from a clean key, and
+    // leaves none of its own five failures behind for the files after it.
+    forget_loopback_login_failures()?;
+    let _forget = ForgetLoopbackFailures;
     let pg_pf = PortForward::start("postgres", 5432)?;
     let database_url = format!(
         "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",

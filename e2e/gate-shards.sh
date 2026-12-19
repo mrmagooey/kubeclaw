@@ -16,6 +16,10 @@
 # concurrently with its cluster files. The plan is written to DIR/plan.txt ("<shard> <profile> <kind> <secs> <stem>").
 # A missing shard1-only.txt or baseline is an error (it would silently disable pinning or balancing). An empty selection
 # exits 0 without running anything.
+# HA RUN (HA-D28): the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3, fixture-less, e2e/manifests-ha) runs `ha_*` and replaces
+# shard 2 while it runs; see the THE HA GATE RUN comment in gate.sh for what it selects and drops (shard-1-only stems and the
+# gate/single-coordinator.txt stems, `replica_*` among them, are dropped and named). The plan's own selection (gate.sh --dry-run)
+# always runs with KUBECLAW_E2E_HOST_FIXTURES=1, so a value of 0 exported for an HA run cannot drop the shard-1 files from the plan.
 # BASELINE: refresh e2e/gate/baseline-durations.txt (gate/refresh-baseline.sh) only from a SERIAL full run (gate.sh alone):
 # per-file seconds from a sharded run are inflated by the other shards' load and would skew every later plan.
 #
@@ -95,7 +99,8 @@ list_file() { grep -vE '^[[:space:]]*(#|$)' "$1" | awk '{print $1}' | sort -u; }
 # Prints the plan on stdout: "<shard> <profile> <kind> <secs> <stem>" (kind nocluster|cluster), shard 1 first.
 make_plan() {
   local sel profiles
-  sel="$(bash "${GATE_SH}" --dry-run "${TIER_ARGS[@]}")" || { echo "gate-shards: gate.sh --dry-run failed" >&2; return 2; }
+  # Shard 1 owns the host fixtures: the plan selects with them, whatever the caller's shell exported.
+  sel="$(KUBECLAW_E2E_HOST_FIXTURES=1 bash "${GATE_SH}" --dry-run "${TIER_ARGS[@]}")" || { echo "gate-shards: gate.sh --dry-run failed" >&2; return 2; }
   if [ -n "${GATE_SHARD_PROFILES:-}" ]; then
     profiles="${GATE_SHARD_PROFILES}"
     [ "$(wc -w <<<"$profiles")" -eq "$N" ] || { echo "gate-shards: GATE_SHARD_PROFILES names $(wc -w <<<"$profiles") profiles for --shards $N" >&2; return 2; }
@@ -105,7 +110,7 @@ make_plan() {
   fi
   [ "$(tr ' ' '\n' <<<"$profiles" | sort -u | grep -c .)" -eq "$N" ] || { echo "gate-shards: the shard profiles are not distinct: $profiles" >&2; return 2; }
   # "kind stem" from gate.sh's two sections
-  awk '$0 == "== no-cluster" { k = "nocluster"; next } $0 == "== cluster" { k = "cluster"; next } /^selected / { next } k != "" && NF { print k, $1 }' <<<"$sel" \
+  awk '$0 == "== no-cluster" { k = "nocluster"; next } $0 == "== cluster" { k = "cluster"; next } /^selected / { next } /^dropped / { next } k != "" && NF { print k, $1 }' <<<"$sel" \
     | awk -v n="$N" -v profiles="$profiles" -v pinfile="$PIN_FILE" -v basefile="$BASELINE" '
       BEGIN {
         split(profiles, prof, " ")

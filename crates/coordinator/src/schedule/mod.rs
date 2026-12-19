@@ -25,13 +25,12 @@ use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{TurnContext, TurnDeps};
 use crate::RouteOutcome;
 use futures::FutureExt;
-use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
-use kubeclaw_store::conversation::load_conversation;
 use kubeclaw_store::schedule::{ScheduleId, ScheduleRow, Trigger};
-use kubeclaw_store::ChannelInstanceId;
 use serde::Deserialize;
 use crate::turn::tools::{user_bail, user_err};
 
+mod claim;
+mod fire;
 pub mod lifecycle;
 pub use lifecycle::{
     CancelScheduleBuiltin, ListSchedulesBuiltin, CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL,
@@ -330,6 +329,10 @@ async fn fire_due_inner(
     Vec<(ScheduleId, FireOutcome)>,
     Vec<tokio::task::JoinHandle<()>>,
 )> {
+    // A draining replica fires nothing: the schedules stay due for its peers (HA-D22).
+    if deps.turn_control.is_draining() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let due = kubeclaw_store::schedule::due_schedules(&deps.pool, now).await?;
     // A schedule that is no longer due (cancelled, failed) ends its deferral episode.
     let still_due: HashSet<uuid::Uuid> = due.iter().map(|r| r.id.0).collect();
@@ -338,6 +341,10 @@ async fn fire_due_inner(
     let mut turns = Vec::new();
     for row in due {
         let id = row.id;
+        // HA-D17: a replica that may not fire takes no claim, no quota and no admission lock; the schedule stays due.
+        if !deps.outbound.may_fire_schedule(&row.channel_instance, row.next_fire_at).await {
+            continue;
+        }
         // Task 10 fix (kept): one bad row must never stop the rest of the batch, and every
         // failure is logged with its `schedule_id`.
         match prepare_fire(deps, &row, now).await {
@@ -390,7 +397,15 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
         schedule,
         _slot,
     } = run;
-    let route_outcome = crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await?;
+    let route_outcome = match crate::turn::run_turn(deps, ctx, Some(payload), Vec::new()).await {
+        Ok(outcome) => outcome,
+        // HA-D2: another process holds the turn's row and settles it; nothing here is a failure, and `pending_delivery` stays as it is.
+        Err(e) if kubeclaw_store::fence::is_fenced(&e) => {
+            tracing::info!(schedule_id = %schedule.0, "a scheduled turn was fenced: another process holds its row");
+            return Ok(FireOutcome::Ran);
+        }
+        Err(e) => return Err(e),
+    };
     // Cleared only on genuine delivery (M2a spec §6.3): `Buffered`, `Deduped` and
     // `UnknownInstance` all mean the terminal message has NOT reached the channel yet.
     if route_outcome == RouteOutcome::Delivered {
@@ -429,12 +444,13 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
     // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
     // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
     if failed && !deps.turn_control.is_shut_down() {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+        crate::turn::durable::end_row(&deps, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }
 
-/// The first half of a fire: every check and write up to the turn itself. The conversation's slot
-/// is acquired before any of them.
+/// The first half of a fire: every check and write up to the turn itself. Single mode acquires the conversation's slot before any of
+/// them; active mode claims the schedule row first (HA-D7), then the slot, so a peer's fire of the same occurrence defers without
+/// consuming quota or writing an audit row.
 async fn prepare_fire(
     deps: &TurnDeps,
     row: &ScheduleRow,
@@ -451,6 +467,16 @@ async fn prepare_fire(
         );
         return Ok(Prepared::Done(FireOutcome::Suppressed));
     }
+
+    // HA-D7: the claim comes before the slot and quota in active mode. Dropping it (a busy slot, any early return) rolls back.
+    let claim = if deps.background.singletons().is_active() {
+        match claim::claim_first(deps, row).await? {
+            claim::Claimed::Held(held) => Some(*held),
+            claim::Claimed::Done(outcome) => return Ok(Prepared::Done(outcome)),
+        }
+    } else {
+        None
+    };
 
     // G5a D6: try-acquire the conversation's slot BEFORE anything is consumed or written.
     // A busy conversation defers the schedule: no quota, no `advance_next_fire_at`, not
@@ -471,249 +497,11 @@ async fn prepare_fire(
         }
         None => {
             // Busy: the schedule stays due. One line per deferral episode (spec R9).
-            if deps.turn_control.note_deferred(row.id.0) {
-                tracing::info!(
-                    schedule_id = %row.id.0,
-                    channel_instance = ?row.channel_instance,
-                    conversation_ref = ?row.conversation_ref,
-                    "schedule fire deferred: conversation busy"
-                );
-            }
+            claim::note_busy(deps, row);
             return Ok(Prepared::Done(FireOutcome::Deferred));
         }
     };
-
-    // M2a spec §7: quota also bounds schedule FIRING -- this is the control
-    // that stops a recurring schedule from generating unbounded spend once
-    // it exists. Checked before conversation load/authorize, same position
-    // `run_turn_body` gives its own per-turn quota check. Unlike the deny
-    // cases below, a quota-exceeded firing never reaches `authorize()`, so
-    // it is audited directly here via `deny`, exactly like the other three
-    // deny cases that never call `authorize()`.
-    match quota::check_and_consume(
-        &deps.pool,
-        &row.principal,
-        Some(&row.channel_instance),
-        QuotaKind::ScheduleFire,
-    )
-    .await?
-    {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return deny(
-                deps,
-                row,
-                &format!("quota exceeded for schedule_fire; retry after {retry_after_secs}s"),
-            )
-            .await
-            .map(Prepared::Done);
-        }
-        // fu-11: never a numeric retry-after for the anonymous fail-closed
-        // case -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc comment.
-        QuotaDecision::AnonymousDenied => {
-            tracing::warn!(reason = crate::turn::ANONYMOUS_NO_BUCKET_REASON, schedule_id = ?row.id, "scheduled turn refused: anonymous sender with no schedule_fire bucket");
-            return deny(deps, row, quota::ANONYMOUS_DENIED_MESSAGE)
-                .await
-                .map(Prepared::Done);
-        }
-    }
-
-    // Property 4: an originated turn has no wire payload -- there is no
-    // `Inbound`, so architecture §7 steps 2-3 (signature verification,
-    // identity resolution) are meaningless and are skipped entirely, not
-    // faked. The conversation is loaded, never created: for an originated
-    // turn it is the premise, and `load_conversation` (unlike
-    // `load_or_create_conversation`) returns `None` rather than silently
-    // manufacturing a fresh, history-free one (M2a spec §6.2).
-    let Some(conversation) =
-        load_conversation(&deps.pool, &row.channel_instance, &row.conversation_ref).await?
-    else {
-        return deny(deps, row, "conversation was deleted or garbage-collected")
-            .await
-            .map(Prepared::Done);
-    };
-
-    // Deny case: deactivated principal. `authorize()` only evaluates
-    // grants, never `user.status` -- this task checks status explicitly
-    // because nothing else in the call graph does.
-    let active: Option<bool> =
-        kubeclaw_store::rbac::user_is_active(&deps.pool, row.principal.0).await?;
-    match active {
-        Some(true) => {}
-        Some(false) => {
-            return deny(deps, row, "principal was deactivated")
-                .await
-                .map(Prepared::Done)
-        }
-        None => {
-            return deny(deps, row, "principal no longer exists")
-                .await
-                .map(Prepared::Done)
-        }
-    }
-
-    // Deny case: deleted channel instance. Must run BEFORE `authorize()`,
-    // not after: `role_binding` rows ceilinging a channel are not foreign-
-    // keyed to `channel_instance` (crates/store/migrations/0002_rbac.sql),
-    // so a deleted channel instance's stale ceiling grants would otherwise
-    // let `authorize()` say `Allow`.
-    let channel_exists: bool =
-        kubeclaw_store::registry::channel_instance_exists(&deps.pool, &row.channel_instance).await?;
-    if !channel_exists {
-        return deny(deps, row, "channel instance was deleted")
-            .await
-            .map(Prepared::Done);
-    }
-
-    // Property 2: a FRESH authorize() against current state -- never a
-    // decision captured when the schedule was created (M2a spec §6.2;
-    // architecture §7 step 9 sets this precedent for inline tool calls).
-    // Covers deny cases "revoked grant" and "narrowed ceiling" in one call;
-    // `SqlPolicyEngine` writes its own audit row for both allow and deny,
-    // so this task does not audit this branch itself.
-    let resource = format!("schedule:{}", row.id.0);
-    let decision = deps
-        .policy
-        .authorize(&AuthzRequest {
-            principal: row.principal,
-            verb: Verb::Invoke,
-            resource: ResourceRef(resource),
-            channel: Some(ChannelInstanceId(row.channel_instance.clone())),
-            via: None,
-            rationale: None,
-            agent_run: None,
-        })
-        .await?;
-    if let Decision::Deny { reason } = decision {
-        return match kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, &reason)
-            .await?
-        {
-            kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
-                Ok(Prepared::Done(FireOutcome::SkippedCancelled))
-            }
-            // `Missing`: deleted underneath us; the deny stands.
-            _ => Ok(Prepared::Done(FireOutcome::Denied(reason))),
-        };
-    }
-
-    // Property 4 (continued): the turn enters at architecture §7 step 4
-    // onward, built directly from the schedule row -- no `Inbound` is
-    // synthesized anywhere in this path.
-    let ctx = TurnContext {
-        started_via: None,
-        kind: crate::turn::TurnKind::Scheduled,
-        native_identity: None,
-        native_message_id: None,
-        origin: crate::secrets::resolve::TurnOrigin::not_direct(), // a scheduled turn is never DIRECT (spec 5.1)
-        conversation,
-        principal: row.principal,
-        channel_instance: row.channel_instance.clone(),
-        conversation_ref: row.conversation_ref.clone(),
-        turn_id,
-    };
-
-    // G2 R7: advance FIRST. A cancel that landed between the authorize()
-    // above and here makes this UPDATE match no row (its SQL predicate is
-    // `cancelled_at IS NULL`); we then stop before ANY side effect -- no
-    // bind_turn, no last_turn_id, no pending flag, no turn. The reasoning
-    // below about advancing before the turn still holds (at most one
-    // attempt per due occurrence; a crash loses one firing, accepted).
-    // Advanced BEFORE the turn runs, not after (Task 10's second fix, same
-    // reasoning as `pending_delivery` immediately below): the guarantee is
-    // "at most one attempt per due occurrence", and this occurrence stops
-    // being due the moment this turn starts, not once it finishes.
-    // Advancing only on success would mean a schedule whose turn keeps
-    // hitting an internal error (not a *deny* -- every deny case above
-    // already returned) re-fires on every single poll forever, which is
-    // this very task's original wedge bug wearing a different coat. The
-    // tradeoff: a crash between this line and `run_turn` completing loses
-    // that one firing. Accepted -- the alternative is an unbounded retry
-    // storm of paid LLM/Job cost, which is strictly worse than skipping one
-    // occurrence.
-    //
-    // T10 (docs/specs/2026-11-30-v2-durable-turns.md): the advance, `last_turn_id`, `pending_delivery` and the turn's durable row
-    // (`running`: the slot is already held) are ONE transaction, so a crash leaves either none of them or all of them. After a
-    // crash with all of them, recovery ends the row `interrupted` and the redelivery state stays consistent. A cancel that wins
-    // (SkippedCancelled / Missing) wrote nothing, so the transaction is simply dropped (rolled back).
-    // The turn id was minted as a uuid above; the parse cannot fail.
-    let mut turn_row = crate::turn::durable::running_row(
-        deps.background.instance_id(),
-        kubeclaw_store::turn::TurnKind::Scheduled,
-        uuid::Uuid::parse_str(&ctx.turn_id.0)?,
-        &row.channel_instance,
-        &row.conversation_ref,
-        row.principal.0,
-        ctx.conversation.0,
-        row.id.0.to_string(),
-    );
-    // Spec 6 item 1 (turn resume): the `pre_input` record rides the same insert, so a crash before the prompt is stored is re-runnable.
-    turn_row.resume = Some(kubeclaw_store::turn::ResumeRecord::pre_input(row.id.0));
-    let mut tx = deps.pool.begin().await?;
-    match kubeclaw_store::schedule::advance_next_fire_at_tx(&mut tx, row.id, &row.trigger, now).await? {
-        kubeclaw_store::schedule::ScheduleWrite::Applied => {}
-        kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
-            return Ok(Prepared::Done(FireOutcome::SkippedCancelled));
-        }
-        kubeclaw_store::schedule::ScheduleWrite::Missing => {
-            anyhow::bail!("schedule {} vanished while firing", row.id.0);
-        }
-    }
-    // Fix A (final review round): records the turn_id -> schedule mapping that `ConnectionRegistry`'s redelivery hook (wired in
-    // `kubeclaw-coordinator`'s `run_server`) needs to clear `pending_delivery` when a buffered result set below is later redelivered
-    // on reconnect -- a transition the immediate `RouteOutcome::Delivered` check further down can only ever catch for a connection
-    // that was already live when this turn ran.
-    kubeclaw_store::schedule::set_last_turn_id_tx(&mut tx, row.id, &ctx.turn_id.0).await?;
-    // Marked pending BEFORE the turn runs, not after: the guarantee is "at most one undelivered result", and the result becomes
-    // undelivered the moment this turn starts producing one, not once it finishes.
-    kubeclaw_store::schedule::set_pending_delivery_tx(&mut tx, row.id, true).await?;
-    kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
-    tx.commit().await?;
-
-    // Bind before `run_turn`'s first `send_*`, after the commit: an originated turn never passes through `channel::mod`'s
-    // `handle_inbound` (the only other `bind_turn` caller), so without this call `send_end` below has no `instance_id` to route
-    // through, `RouteOutcome::Delivered` could never happen for a fired schedule, and `pending_delivery` would wedge forever.
-    deps.outbound
-        .bind_turn(&ctx.turn_id.0, &row.channel_instance);
-    Ok(Prepared::Run(Box::new(ScheduledRun {
-        ctx,
-        payload: row.payload.clone(),
-        schedule: row.id,
-        _slot: slot,
-    })))
-}
-
-/// Writes an audit row directly into `authz_audit`
-/// (`crates/store/migrations/0004_audit_quota.sql`) and marks the schedule
-/// failed (first; if the schedule is cancelled nothing is written, G2 R6).
-/// Used only for the deny cases that never call `authorize()`
-/// (quota exceeded, deactivated principal, deleted channel instance, deleted
-/// conversation) -- the two that do call `authorize()` (revoked grant,
-/// narrowed ceiling) get their audit row from `SqlPolicyEngine` itself and
-/// must not double-audit by also calling this. "Never a silent drop" (M2a
-/// spec §6.2) applies to every deny case equally; it would be a real gap if
-/// only the `authorize()`-routed cases were audited and the rest no longer
-/// wrote anything the moment their checks moved out of the `authorize()`
-/// call path.
-async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Result<FireOutcome> {
-    use kubeclaw_store::schedule::ScheduleWrite;
-    // Cancelled wins (G2 D3a): a cancelled schedule is neither failed nor
-    // audited as a failure by the scheduler. The audit row is written after
-    // the mark; if that INSERT fails the error is logged by
-    // `fire_due_schedules` and the schedule stays failed (accepted, spec 5.3).
-    if kubeclaw_store::schedule::mark_schedule_failed(&deps.pool, row.id, reason).await?
-        == ScheduleWrite::SkippedCancelled
-    {
-        return Ok(FireOutcome::SkippedCancelled);
-    }
-    kubeclaw_store::audit::insert_schedule_deny_audit(
-        &deps.pool,
-        row.principal.0,
-        &format!("schedule:{}", row.id.0),
-        reason,
-    )
-    .await?;
-
-    Ok(FireOutcome::Denied(reason.to_string()))
+    fire::fire_checked(deps, row, now, slot, claim).await
 }
 
 /// The `BuiltinTool` adapter that makes `kubeclaw/schedule_turn` reachable

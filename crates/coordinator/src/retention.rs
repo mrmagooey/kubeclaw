@@ -12,7 +12,7 @@
 use crate::config::CoordinatorConfig;
 use crate::supervise::{self, FailureEpisode, PassResult, Transition};
 use futures::FutureExt;
-use crate::turn::control::{Admission, Owner, SlotKey};
+use crate::turn::control::SlotKey;
 use crate::turn::TurnDeps;
 use kubeclaw_metrics::CounterVec;
 use kubeclaw_store::conversation::{self, EraseBy, Scope};
@@ -445,9 +445,15 @@ impl ConversationReport {
 /// post-commit steps as the admin and channel deletes. Never cancels a turn. Per-conversation failures are counted and the next one runs.
 pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts: ConversationOptions, stop: &(dyn Fn() -> bool + Sync)) -> ConversationReport {
     let mut r = ConversationReport::default();
+    let gate = deps.background.singletons().gate();
     let default = i32::try_from(default_days).unwrap_or(i32::MAX);
     let mut after = None;
     for _ in 0..opts.max_batches {
+        // Leader duty (HA-D7): the in-memory slot cannot see a turn on another replica, so only the leader runs this step. Verified
+        // before every batch, so a replica that loses leadership partway through a pass stops erasing.
+        if !gate.verify().await {
+            break;
+        }
         let batch = match conversation::idle_candidates(&deps.pool, default, Scope::Policy(None), after, opts.batch).await {
             Ok(b) => b,
             Err(e) => {
@@ -459,18 +465,13 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
         after = Some((last.last_activity, last.id));
         let full = batch.len() as i64 >= opts.batch;
         for c in batch {
-            if stop() {
+            if stop() || !gate.is_leader() {
                 r.stopped = true;
                 return r;
             }
             r.examined += 1;
             let key = SlotKey::new(&c.instance, &c.conversation_ref);
-            let admission = Admission {
-                turn_id: format!("retention-{}", uuid::Uuid::new_v4()),
-                owner: Owner::new(kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL), ""),
-                idempotency_key: None,
-            };
-            let Some(_slot) = deps.turn_control.try_start(key, admission) else {
+            let Some(_slot) = crate::turn::maintenance::acquire(&deps.turn_control, &key, "retention", true).await else {
                 r.skip(c.id, "busy");
                 continue;
             };

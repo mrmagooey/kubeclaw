@@ -1516,7 +1516,7 @@ async fn a_racing_turns_stale_anchor_over_estimates_and_does_not_loop() {
     )
     .await
     .unwrap();
-    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000, &[], 0)
+    let won = insert_summary_if_newer(&pool, conv, "SUMMARY: u1", u1, 1_000, &[], 0, None)
         .await
         .unwrap();
     assert!(won, "the first summary insert must win");
@@ -2057,7 +2057,7 @@ async fn after_summary_deletion_a_long_conversation_converges_over_multiple_pass
         ids.push(big_row(&pool, conv, &format!("row{i:02}-"), &format!("m{i}")).await);
     }
     // a summary over the whole history, then a retraction of row 5 deletes it: no summary, 24 unsummarised rows (~115 000 tokens)
-    assert!(insert_summary_if_newer(&pool, conv, "S0", ids[23], 1, &[], 0).await.unwrap());
+    assert!(insert_summary_if_newer(&pool, conv, "S0", ids[23], 1, &[], 0, None).await.unwrap());
     retract_message(&pool, "chan-m", "thread-1", "m5").await.unwrap();
     assert_eq!(summary_count(&pool, conv).await, 0, "the retraction deleted the covering summary");
 

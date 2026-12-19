@@ -138,6 +138,7 @@ pub async fn world_with(
     let admin_token = super::http_login(addr, "root", PASSWORD).await;
     AW {
         w: W {
+            wired: None,
             pool,
             _g: g,
             alice,
@@ -281,6 +282,14 @@ pub struct Sse {
 }
 
 impl Sse {
+    /// A reader over a response the caller made (another listener, extra headers).
+    pub fn from_response(resp: reqwest::Response) -> Sse {
+        Sse {
+            resp,
+            buf: String::new(),
+        }
+    }
+
     pub async fn open(
         aw: &AW,
         bearer: &str,

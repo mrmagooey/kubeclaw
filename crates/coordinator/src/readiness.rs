@@ -7,6 +7,7 @@
 //! a dead checker cannot hold the pod ready.
 
 use crate::supervise::{self, PassResult};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// Deadline of one `SELECT 1` (also the checker pool's `acquire_timeout`).
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// The `application_name` of the checker's connection.
+pub const APPLICATION_NAME: &str = "kubeclaw-readiness";
 /// Consecutive failures that make the state unready.
 pub const FAILURES_TO_UNREADY: u32 = 3;
 /// A last completed check older than this many intervals makes the state unready.
@@ -24,6 +27,13 @@ struct State {
     ready: bool,
     failures: u32,
     last_check: Option<Instant>,
+    /// The startup phase last named by [`Readiness::set_phase`]; setting one also arms the `started` latch requirement.
+    phase: Option<&'static str>,
+    /// Whether `serve` has marked the coordinator started. Only consulted once a phase was set (a `Readiness` that never had one
+    /// follows the database check alone, as before).
+    started: bool,
+    /// Set by [`Readiness::mark_draining`] (HA-D22): the replica is draining, so it answers not-ready for good.
+    draining: bool,
 }
 
 /// Shared readiness state (cheap to clone).
@@ -41,6 +51,9 @@ impl Readiness {
                 ready: false,
                 failures: 0,
                 last_check: None,
+                phase: None,
+                started: false,
+                draining: false,
             })),
             interval,
         }
@@ -70,8 +83,41 @@ impl Readiness {
         s.last_check = Some(now);
     }
 
+    /// Names the startup phase (`/readyz` answers `starting: <phase>` until [`mark_started`](Self::mark_started)). The first call also
+    /// makes readiness wait for that latch.
+    pub fn set_phase(&self, phase: &'static str) {
+        self.state().phase = Some(phase);
+    }
+
+    /// The latch: `serve` calls it right before it awaits the gRPC server. Idempotent.
+    pub fn mark_started(&self) {
+        self.state().started = true;
+    }
+
+    /// The drain began: `/readyz` answers 503 `draining` from now on, whatever the database checks say. Idempotent, never undone.
+    pub fn mark_draining(&self) {
+        self.state().draining = true;
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.state().draining
+    }
+
+    /// The startup phase while the coordinator has not started (`None` once it has, or when no phase was ever set).
+    pub fn starting_phase(&self) -> Option<&'static str> {
+        let s = self.state();
+        if s.started {
+            None
+        } else {
+            s.phase
+        }
+    }
+
     pub fn is_ready(&self, now: Instant) -> bool {
         let s = self.state();
+        if s.draining || (s.phase.is_some() && !s.started) {
+            return false;
+        }
         let Some(last) = s.last_check else {
             return false;
         };
@@ -85,10 +131,12 @@ pub fn spawn_checker(
     readiness: Readiness,
     database_url: &str,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let options = sqlx::postgres::PgConnectOptions::from_str(database_url)?
+        .application_name(APPLICATION_NAME);
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(CHECK_TIMEOUT)
-        .connect_lazy(database_url)?;
+        .connect_lazy_with(options);
     Ok(supervise::spawn_loop(
         "readiness_checker",
         |handle| async move {
@@ -202,6 +250,53 @@ mod tests {
         let st = resp.status();
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         (st, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_phase_is_the_503_body_until_started() {
+        let r = Readiness::new(I);
+        r.set_phase("migrating");
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "starting: migrating".into()
+            )
+        );
+        r.set_phase("starting");
+        assert_eq!(status(&r).await.1, "starting: starting");
+        r.mark_started();
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database unavailable".into()
+            )
+        );
+    }
+
+    #[test]
+    fn ready_requires_the_started_latch_even_after_a_check_succeeds() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.set_phase("starting");
+        r.record_success(t);
+        assert!(!r.is_ready(t));
+        r.mark_started();
+        assert!(r.is_ready(t));
+    }
+
+    #[tokio::test]
+    async fn with_no_phase_the_body_is_still_database_unavailable() {
+        let r = Readiness::new(I);
+        r.mark_started();
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database unavailable".into()
+            )
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,16 @@
+# The e2e overlay for the HA profile: three active coordinator replicas (KUBECLAW_E2E_COORDINATOR_REPLICAS=3, docs/specs/2026-12-11-v2-coordinator-ha.md R11).
+# It is the e2e manifests plus deploy/components/coordinator-ha, which already includes coordinator-peers, plus one patch: the
+# namespace is set in e2e/manifests, one level below where the component is attached, so its PodDisruptionBudget would render with
+# no namespace (and land in the kubectl context's namespace); the patch puts it in kubeclaw-e2e.
+resources:
+  - ../manifests
+components:
+  - ../../deploy/components/coordinator-ha
+patches:
+  - target:
+      kind: PodDisruptionBudget
+      name: coordinator
+    patch: |-
+      - op: add
+        path: /metadata/namespace
+        value: kubeclaw-e2e

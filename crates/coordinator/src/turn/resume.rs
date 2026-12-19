@@ -24,7 +24,6 @@ use kubeclaw_store::turn::{ResumePhase, ResumeRecord, TurnRow};
 
 use super::control::SlotGuard;
 use super::resume_decide::Outcome;
-use super::OutboundSink as _;
 use super::TurnDeps;
 use crate::channel::sink::RegistryOutboundSink;
 
@@ -199,18 +198,27 @@ pub(super) async fn close_dangling(
     else {
         return Ok(());
     };
-    let fail = |e: &dyn std::fmt::Debug| {
+    // A fenced write is the turn's own `Fenced` ending (another process holds the row), not a refusal of the resume.
+    let fail = |e: anyhow::Error| {
+        if kubeclaw_store::fence::is_fenced(&e) {
+            return e;
+        }
         tracing::error!(error = ?e, turn_id = %ctx.turn_id.0, "turn resume: closing a dangling tool call failed");
         refused(Outcome::Failed)
     };
-    // `sweep_on_start` has cancelled every pending request at startup; this per-turn form is the same rule for a row it did not see.
-    kubeclaw_store::approval_request::cancel_pending_for_turn(&deps.pool, &ctx.turn_id.0)
-        .await
-        .map_err(|e| fail(&e))?;
+    // The claim transaction of a resumed row already cancelled its pending requests; this per-turn form covers one raised since.
+    let fence = super::durable::fence_of(deps, &ctx.turn_id.0);
+    kubeclaw_store::approval_request::cancel_pending_for_turn_fenced(
+        &deps.pool,
+        &ctx.turn_id.0,
+        fence.as_ref(),
+    )
+    .await
+    .map_err(|e| fail(e.into()))?;
     let cancelled =
         kubeclaw_store::approval_request::restart_cancelled_for_turn(&deps.pool, &ctx.turn_id.0)
             .await
-            .map_err(|e| fail(&e))?;
+            .map_err(fail)?;
     let assistant = rows.iter().find(|r| r.id == *assistant_row_id);
     // Only approval rows raised after the dangling assistant row can belong to its calls: a row cancelled by an EARLIER restart of the
     // same turn (a turn resumed more than once) must not make a later identical call "did not run".
@@ -233,9 +241,10 @@ pub(super) async fn close_dangling(
             &content,
             &id,
             *assistant_row_id,
+            fence.as_ref(),
         )
         .await
-        .map_err(|e| fail(&e))?;
+        .map_err(fail)?;
     }
     Ok(())
 }
@@ -336,13 +345,16 @@ async fn rebuild_ctx(
         }
     };
     let inbound = row.kind == Stored::Inbound;
+    let kind = match row.kind {
+        Stored::Inbound => super::TurnKind::Inbound,
+        Stored::Scheduled => super::TurnKind::Scheduled,
+        Stored::TaskResult | Stored::TaskGroupResult => super::TurnKind::TaskResult,
+        // A maintenance row has no turn to run.
+        Stored::Maintenance => return Err(Outcome::Refused),
+    };
     Ok(super::TurnContext {
         started_via: record.started_via.as_deref().map(Arc::from),
-        kind: match row.kind {
-            Stored::Inbound => super::TurnKind::Inbound,
-            Stored::Scheduled => super::TurnKind::Scheduled,
-            Stored::TaskResult | Stored::TaskGroupResult => super::TurnKind::TaskResult,
-        },
+        kind,
         origin: crate::secrets::resolve::TurnOrigin {
             direct: inbound && record.direct.unwrap_or(false),
         },
@@ -414,6 +426,10 @@ pub async fn run_resumed(deps: &Arc<TurnDeps>, sink: &RegistryOutboundSink, run:
                     &turn_id,
                     &row.channel_instance_id,
                     route,
+                    Some(&super::recovery::taken_fence(
+                        deps.background.instance_id(),
+                        &row,
+                    )),
                 )
                 .await;
             }
@@ -422,6 +438,9 @@ pub async fn run_resumed(deps: &Arc<TurnDeps>, sink: &RegistryOutboundSink, run:
             super::recovery::end_resume_refused(deps, sink, &row, outcome).await;
         }
         // The turn ran and ended its row; only its terminal send failed (as `run_turn`'s `Err` for any turn).
+        Err(Stop::Sent(e)) if kubeclaw_store::fence::is_fenced(&e) => {
+            tracing::info!(turn_id = %turn_id, "a resumed turn was fenced: another process holds its row");
+        }
         Err(Stop::Sent(e)) => {
             tracing::error!(error = %e, turn_id = %turn_id, "a resumed turn's own terminal delivery failed");
         }
@@ -446,7 +465,7 @@ async fn resume_body(
         .await
         .map_err(Stop::Refused)?;
     let turn_id = ctx.turn_id.0.clone();
-    sink.bind_turn(&turn_id, &row.channel_instance_id);
+    sink.bind_resumed(&turn_id, &row.channel_instance_id);
     if row.kind == Stored::Inbound {
         // The raw idempotency key is not stored (only its scoped hash), so the key field stays empty; the native id is restored.
         sink.set_start_meta(

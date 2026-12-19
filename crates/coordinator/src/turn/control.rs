@@ -134,6 +134,8 @@ pub enum Denied {
     Cancelled(Canceller),
     /// `TurnControl::shutdown` ran (process shutdown) while the message waited.
     Shutdown,
+    /// Another replica took the row over (or it ended elsewhere) while this one waited: nothing is written and nothing is sent.
+    Fenced,
 }
 
 /// What a queued message eventually receives: the slot, or why it will not run.
@@ -162,6 +164,13 @@ pub enum Entered {
     Busy(BusyReason),
     /// `TurnControl::shutdown` ran: nothing new is admitted.
     Shutdown,
+}
+
+/// How [`TurnControl::admit`] treats a caller.
+#[derive(Clone, Copy)]
+enum Mode {
+    Fresh { may_queue: bool, owner_cap: bool },
+    Granted,
 }
 
 struct Running {
@@ -425,8 +434,6 @@ pub struct TurnControl {
     approval_max_args_bytes: usize,
     /// The parked-approval notice settings (`KUBECLAW_PARKED_APPROVAL_NOTICES`, `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS`, `KUBECLAW_APPROVAL_UI_URL`).
     parked_notices: super::approval::ParkedNoticeSettings,
-    /// A12: failed `/approve` / `/deny` codes against parked requests.
-    code_limiter: super::approval::CodeLimiter,
     /// How a channel code is generated; only tests replace it (to force collisions).
     code_generator: fn() -> String,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
@@ -446,6 +453,46 @@ pub struct TurnControl {
     output_rules: Arc<crate::output_rules::OutputRules>,
     /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
     stt: Option<Arc<super::stt::Stt>>,
+    /// The database slot waiter; `Some` in active mode only (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D9).
+    db_slots: Option<Arc<super::db_slots::DbSlots>>,
+    /// The owner's approval waiters (docs/specs/2026-12-11-v2-coordinator-ha.md HA-D12): installed by the wiring in both modes, else
+    /// built poll-only on first use (a control made without the wiring, as tests do).
+    approval_waits: std::sync::OnceLock<Arc<super::approval_wait::ApprovalWaits>>,
+    /// This replica's instance id, set together with the slot waiter by `with_db_slots` (active mode): the owner of the maintenance rows
+    /// it writes (R7).
+    instance_id: Option<uuid::Uuid>,
+    /// Set by `begin_drain` (HA-D22): nothing new is admitted to this replica's own queue and no row is claimed. Never cleared.
+    draining: std::sync::atomic::AtomicBool,
+    /// Admissions between taking their guard and committing their row (`admissions_in_flight`).
+    admissions: Arc<AdmissionCount>,
+    /// A test pause point inside an admission, before its transaction commits.
+    admission_pause: Mutex<Option<AdmissionPause>>,
+}
+
+/// How many admissions hold an [`AdmissionGuard`], with the wake-up `admissions_settled` waits on.
+#[derive(Default)]
+pub struct AdmissionCount {
+    in_flight: std::sync::atomic::AtomicUsize,
+    settled: Notify,
+    /// Test signal: `admissions_settled` is parked on a non-zero count (a stored permit, `notify_one`).
+    parked: Notify,
+}
+
+/// Held by `enter_active` from before its transaction to after the commit.
+pub struct AdmissionGuard(Arc<AdmissionCount>);
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.settled.notify_waiters();
+        }
+    }
+}
+
+/// The two halves of [`TurnControl::pause_admission_before_commit`].
+struct AdmissionPause {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -564,7 +611,6 @@ impl TurnControl {
             agent_run_approval: Duration::from_secs(DEFAULT_AGENT_RUN_APPROVAL_SECONDS),
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             parked_notices: super::approval::ParkedNoticeSettings::default(),
-            code_limiter: super::approval::CodeLimiter::default(),
             code_generator: super::approval::generate_code,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
@@ -575,6 +621,12 @@ impl TurnControl {
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
             stt: None,
+            db_slots: None,
+            approval_waits: std::sync::OnceLock::new(),
+            instance_id: None,
+            draining: std::sync::atomic::AtomicBool::new(false),
+            admissions: Arc::new(AdmissionCount::default()),
+            admission_pause: Mutex::new(None),
         }
     }
 
@@ -669,6 +721,47 @@ impl TurnControl {
 
     pub fn stt(&self) -> Option<&Arc<super::stt::Stt>> {
         self.stt.as_ref()
+    }
+
+    /// Installs the database slot waiter and this replica's instance id (active mode), the owner of its maintenance rows. One setter
+    /// for both, so a control never has the waiter without the id (or the reverse): either alone would silently take the single path.
+    pub fn with_db_slots(
+        mut self,
+        slots: Arc<super::db_slots::DbSlots>,
+        instance_id: uuid::Uuid,
+    ) -> Self {
+        self.db_slots = Some(slots);
+        self.instance_id = Some(instance_id);
+        self
+    }
+
+    /// Installs the approval waiters (the wiring, both modes).
+    pub fn with_approval_waits(self, waits: Arc<super::approval_wait::ApprovalWaits>) -> Self {
+        let _ = self.approval_waits.set(waits);
+        self
+    }
+
+    /// The approval waiters the wiring installed, if any (the bus loop starts their dispatcher).
+    pub fn installed_approval_waits(&self) -> Option<&Arc<super::approval_wait::ApprovalWaits>> {
+        self.approval_waits.get()
+    }
+
+    /// The approval waiters: the installed set, else a poll-only set over `pool` (built once; every gate and decider of this control
+    /// shares it, so a decision committed here wakes the gate here at once).
+    pub fn approval_waits(&self, pool: &sqlx::PgPool) -> Arc<super::approval_wait::ApprovalWaits> {
+        self.approval_waits
+            .get_or_init(|| super::approval_wait::ApprovalWaits::local(pool.clone()))
+            .clone()
+    }
+
+    /// The replica's instance id when the control runs in active mode (`None` in single mode).
+    pub fn instance_id(&self) -> Option<uuid::Uuid> {
+        self.instance_id
+    }
+
+    /// The database slot waiter; `None` in single mode.
+    pub fn db_slots(&self) -> Option<&Arc<super::db_slots::DbSlots>> {
+        self.db_slots.as_ref()
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -782,10 +875,6 @@ impl TurnControl {
         (self.code_generator)()
     }
 
-    pub fn code_limiter(&self) -> &super::approval::CodeLimiter {
-        &self.code_limiter
-    }
-
     pub fn parked_notices(&self) -> &super::approval::ParkedNoticeSettings {
         &self.parked_notices
     }
@@ -837,7 +926,8 @@ impl TurnControl {
             running += usize::from(slot.running.is_some());
             queued += slot.queue.len();
         }
-        TurnCounts { queued, running }
+        let waiting = self.db_slots.as_ref().map_or(0, |d| d.waiting());
+        TurnCounts { queued: queued + waiting, running }
     }
 
     /// The wall-clock turn deadline `run_turn` applies (spec D13).
@@ -886,13 +976,27 @@ impl TurnControl {
         }
     }
 
+    /// A turn the database already granted (`running` row, active mode): no duplicate check, no caps. Its slot may still be held by a
+    /// local turn that just ended, so it queues behind it (FIFO) without a second row. `Running` or `Queued`, or `Shutdown`.
+    pub fn enter_granted(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
+        self.admit_with(key, adm, Mode::Granted)
+    }
+
     fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool, owner_cap: bool) -> Entered {
+        self.admit_with(key, adm, Mode::Fresh { may_queue, owner_cap })
+    }
+
+    fn admit_with(self: &Arc<Self>, key: SlotKey, adm: Admission, mode: Mode) -> Entered {
+        let (may_queue, owner_cap, granted) = match mode {
+            Mode::Fresh { may_queue, owner_cap } => (may_queue, owner_cap, false),
+            Mode::Granted => (true, false, true),
+        };
         let now = Utc::now();
         let mut inner = self.lock();
         if inner.shut_down {
             return Entered::Shutdown;
         }
-        if let (Some(k), Some(slot)) = (adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
+        if let (false, Some(k), Some(slot)) = (granted, adm.idempotency_key.as_deref(), inner.slots.get(&key)) {
             if slot.has_key(k) {
                 return Entered::Duplicate;
             }
@@ -937,7 +1041,7 @@ impl TurnControl {
         if !may_queue {
             return Entered::Busy(BusyReason::Busy);
         }
-        if queued_len >= MAX_QUEUED_PER_KEY {
+        if !granted && queued_len >= MAX_QUEUED_PER_KEY {
             return Entered::Busy(BusyReason::QueueFull);
         }
         if owner_cap && owner_queued >= MAX_QUEUED_PER_OWNER {
@@ -1262,6 +1366,11 @@ impl TurnControl {
         for id in gone {
             inner.by_turn.remove(&id);
         }
+        drop(inner);
+        // Waiters of the database slot see the flag on their next pass; wake them now.
+        if let Some(d) = &self.db_slots {
+            d.wake_all();
+        }
     }
 
     /// Sets the restart bounds (see [`RestartPolicy`]).
@@ -1277,6 +1386,75 @@ impl TurnControl {
     /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
     pub fn is_shut_down(&self) -> bool {
         self.lock().shut_down
+    }
+
+    /// Starts the drain (HA-D22): from now on `is_draining` is true. Idempotent; running turns and queued waiters are untouched.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(d) = &self.db_slots {
+            d.wake_all();
+        }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The channel instances that have a running turn here (their sessions stay open through a drain).
+    pub fn running_instances(&self) -> HashSet<String> {
+        let inner = self.lock();
+        inner
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.running.is_some())
+            .map(|(key, _)| key.channel_instance.clone())
+            .collect()
+    }
+
+    /// Counts one admission as in flight until the guard drops. Taken BEFORE the drain flag is read, so an admission that read "not
+    /// draining" is always counted by the time `admissions_settled` is asked.
+    pub fn admissions_in_flight(&self) -> AdmissionGuard {
+        self.admissions.in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AdmissionGuard(self.admissions.clone())
+    }
+
+    /// Resolves once no admission holds a guard.
+    pub async fn admissions_settled(&self) {
+        loop {
+            let notified = self.admissions.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.admissions.in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            self.admissions.parked.notify_one();
+            notified.await;
+        }
+    }
+
+    /// Test signal: resolves once `admissions_settled` has parked waiting for an admission (the drain is at that wait).
+    #[doc(hidden)]
+    pub async fn admissions_settle_parked(&self) {
+        self.admissions.parked.notified().await;
+    }
+
+    /// Test hook: the next admission stops before its transaction commits. Returns `(reached, release)`: `reached` is notified when an
+    /// admission is parked at the point, and the admission continues once `release` is notified (both use `notify_one`).
+    #[doc(hidden)]
+    pub fn pause_admission_before_commit(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *self.admission_pause.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(AdmissionPause { reached: reached.clone(), release: release.clone() });
+        (reached, release)
+    }
+
+    /// The pause point of [`Self::pause_admission_before_commit`]; a no-op unless a test armed it (once).
+    pub(crate) async fn admission_pause_point(&self) {
+        let pause = self.admission_pause.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(p) = pause {
+            p.reached.notify_one();
+            p.release.notified().await;
+        }
     }
 
     fn is_busy(&self, key: &SlotKey) -> bool {
@@ -1926,6 +2104,27 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), idle)
             .await
             .expect("hang guard: the release must wake wait_idle");
+    }
+
+    #[tokio::test]
+    async fn enter_granted_skips_duplicate_and_cap_checks_and_queues_behind_a_held_slot() {
+        let c = Arc::new(TurnControl::default());
+        // An idle key: runs at once, even with an idempotency key a running turn of the key already carries elsewhere.
+        let g1 = running(c.enter_granted(key(), adm("g1", 1, Some("k"))));
+        // Behind a held slot, the same idempotency key is not a duplicate and more than the per-key cap queues: the rows exist.
+        let mut waiters = Vec::new();
+        for i in 0..(MAX_QUEUED_PER_KEY + 2) {
+            waiters.push(queued(c.enter_granted(key(), adm(&format!("g{}", i + 2), 1, Some("k")))));
+        }
+        assert_eq!(c.counts(), TurnCounts { queued: MAX_QUEUED_PER_KEY + 2, running: 1 });
+        // FIFO: releasing hands the slot to the first.
+        drop(g1);
+        let mut it = waiters.into_iter();
+        let g2 = granted(it.next().unwrap(), "g2 is first").await;
+        assert_eq!(g2.turn_id(), "g2");
+        // After shutdown nothing new is admitted, as `enter`.
+        c.shutdown();
+        assert!(matches!(c.enter_granted(key(), adm("late", 1, None)), Entered::Shutdown));
     }
 
     /// Awaits a grant with a hang guard (a broken hand-off must fail, not hang).

@@ -39,6 +39,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # delete -- already present transitively (several other workspace crates
 # pull it in), this just names it directly for `channel::registry`.
 tokio-util = "0.7"
+# The `features` jsonb of a `channel_session` row carries the proto bytes as hex.
+hex = "0.4"
 anyhow = { workspace = true }
 uuid = { workspace = true }
 tracing = "0.1"
@@ -144,7 +146,6 @@ multer = { version = "3", default-features = false }
 # package, same "promoted to direct" reasoning as that crate's own doc
 # comment for the same two crates.
 hmac = "0.12"
-hex = "0.4"
 # Temp-dir fixtures for workspace_frame.rs's/kubeclaw-coordinator.rs's
 # unpack_workspace tests (Task 1, A1/A4/A5) -- already pinned workspace-wide
 # via crates/broker/Cargo.toml's own test-only use, same version here.

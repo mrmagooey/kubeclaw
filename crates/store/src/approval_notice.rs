@@ -385,30 +385,8 @@ pub struct CodeMatch {
     pub id: Uuid,
     pub arguments_sha256: String,
     pub channel_approve: bool,
-}
-
-/// The first (oldest) pending, unexpired parked request whose `channel_code_hash` is `code_hash`, in exactly this instance and
-/// conversation and owned by exactly this principal. The hash is never logged by this function.
-pub async fn find_parked_by_code(
-    pool: &PgPool,
-    code_hash: &str,
-    channel_instance: &str,
-    conversation_ref: &str,
-    principal: Uuid,
-) -> anyhow::Result<Option<CodeMatch>> {
-    sqlx::query_as(
-        "SELECT id, arguments_sha256, channel_approve FROM approval_request \
-         WHERE parked AND state = 'pending' AND expires_at > now() AND channel_code_hash = $1 \
-           AND channel_instance = $2 AND conversation_ref = $3 AND principal = $4 \
-         ORDER BY created_at, id LIMIT 1",
-    )
-    .bind(code_hash)
-    .bind(channel_instance)
-    .bind(conversation_ref)
-    .bind(principal)
-    .fetch_optional(pool)
-    .await
-    .context("approval_notice find_parked_by_code")
+    /// Whether the match is a parked request (decided with `decide_parked`) rather than a live one (`decide_live`).
+    pub parked: bool,
 }
 
 #[cfg(test)]

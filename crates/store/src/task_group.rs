@@ -212,14 +212,18 @@ pub async fn mark_ready_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<
     Ok(made_ready)
 }
 
-/// Ready groups whose lease or backoff has run out, oldest ready first.
-pub async fn due_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<GroupRow>> {
+/// Ready groups whose lease or backoff has run out, oldest ready first. `me` filters as `task::pending_deliveries` does (active mode:
+/// only groups whose instance's current session is on `me` or nowhere; `None`: every due group).
+pub async fn due_groups(pool: &PgPool, limit: i64, me: Option<uuid::Uuid>) -> anyhow::Result<Vec<GroupRow>> {
+    let current = crate::channel_session::effective_sql("cs.instance", "task_group.channel_instance_id", "NULL::uuid");
     Ok(sqlx::query_as(&format!(
         "SELECT {GROUP_COLS} FROM task_group \
          WHERE status = 'open' AND ready_at IS NOT NULL AND next_attempt_at <= now() \
+           AND ($2::uuid IS NULL OR COALESCE({current}, $2) = $2) \
          ORDER BY ready_at, id LIMIT $1"
     ))
     .bind(limit)
+    .bind(me)
     .fetch_all(pool)
     .await?)
 }
@@ -227,11 +231,23 @@ pub async fn due_groups(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<GroupRo
 /// One failed attempt: `delivery_attempts += 1`, `next_attempt_at` backs off exactly like a row (`task::delivery_backoff_secs`).
 /// `None` = the group is no longer open (someone else finished it).
 pub async fn defer_group(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<i32>> {
+    defer_group_where(pool, id, false).await
+}
+
+/// [`defer_group`] of a group that is STILL due (`next_attempt_at <= now()`), a compare-and-set (see `task::defer_delivery_if_due`):
+/// several replicas reading one due group count one attempt. `None` = not open or not due any more.
+pub async fn defer_group_if_due(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<i32>> {
+    defer_group_where(pool, id, true).await
+}
+
+async fn defer_group_where(pool: &PgPool, id: uuid::Uuid, only_due: bool) -> anyhow::Result<Option<i32>> {
     let mut tx = pool.begin().await?;
     let attempts: Option<i32> = sqlx::query_scalar(
-        "SELECT delivery_attempts FROM task_group WHERE id = $1 AND status = 'open' FOR UPDATE",
+        "SELECT delivery_attempts FROM task_group WHERE id = $1 AND status = 'open' \
+         AND (NOT $2 OR next_attempt_at <= now()) FOR UPDATE",
     )
     .bind(id)
+    .bind(only_due)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(before) = attempts else {
@@ -393,9 +409,10 @@ pub async fn inject_group_results(
     }
     // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
     if let Some(turn) = turn {
+        let fence = turn.fence();
         crate::turn::merge_resume(
             &mut *tx,
-            turn.id,
+            &fence,
             &crate::turn::ResumePatch {
                 phase: Some(crate::turn::ResumePhase::Input),
                 input_last_id: ids.last().copied(),

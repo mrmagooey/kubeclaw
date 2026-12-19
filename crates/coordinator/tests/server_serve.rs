@@ -133,6 +133,7 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
         },
         instance,
         Duration::from_secs(3600),
+        None,
     )
     .await
     .unwrap();

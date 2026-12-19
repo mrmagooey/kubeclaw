@@ -1,0 +1,17 @@
+# Cluster files that need ONE single-mode coordinator, or that switch the profile to two active replicas themselves
+# (support::replicas::ensure_active_replicas), and so cannot run on the HA profile (KUBECLAW_E2E_COORDINATOR_REPLICAS=3:
+# three active replicas, e2e/manifests-ha). gate.sh drops them there and names them in the selection output, like
+# gate/shard1-only.txt on a fixture-less profile; `--tier files` refuses one by name. One stem per line.
+# Expect one triage round after the first HA run for the files that scrape /metrics of `.items[0]` or read
+# `kubectl logs deployment/coordinator` (metrics_endpoint, runtime_visibility, retention, ...): adapt each or list it here.
+graceful_shutdown
+replica_admin_state
+replica_approvals
+replica_conversation_slots
+replica_forwarding
+replica_outbound
+replica_recovery
+replica_signal_bus
+replica_singletons
+restart_recovery
+singleton_lock

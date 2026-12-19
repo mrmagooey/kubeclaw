@@ -523,12 +523,12 @@ async fn a_foreign_principal_gets_404_a_wrong_digest_409_and_nothing_changes() {
     assert_eq!(run_status(&w.pool).await, "waiting");
     assert!(approval_audits(&w.pool).await.is_empty());
     assert_eq!(["approved", "denied", "expired", "cancelled"].map(|o| outcome(&w.profile, o)), [0; 4]);
-    // A pending parked row is never stale-closed by a read, whatever its expiry says.
+    // A pending parked row is never closed by a read, whatever its expiry says; the views render it `expired` past its deadline.
     sqlx::query("UPDATE approval_request SET expires_at = now() - interval '10 minutes'").execute(&w.pool).await.unwrap();
     let (_, all) = api(&w.a, &w.a.alice, "GET", "/v1/approvals", None).await;
-    assert_eq!(all["items"][0]["status"], "pending", "{all}");
+    assert_eq!(all["items"][0]["status"], "expired", "{all}");
     let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
-    assert_eq!(one["status"], "pending");
+    assert_eq!(one["status"], "expired");
     assert!(one.get("arguments").is_none(), "no arguments once it is past its expiry");
     assert_eq!(requests(&w.pool).await[0].1, "pending", "the read closed nothing");
 }
@@ -678,9 +678,16 @@ async fn a_grant_revoked_during_the_park_refuses_the_call_at_resume() {
 async fn a_restart_while_waiting_keeps_the_request_listed_and_deciding_it_resumes_the_run() {
     let w = world("rs_restart", vec![park_batch("x@y")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
-    // The restart: a new process (empty registry), the startup sweep, the same database.
+    // The restart: a new process (empty registry), the same database. The startup recovery cancels a dead owner's pending approvals
+    // (`cancel_pending_for_dead_owners`) and leaves a parked row alone.
     drop(w.a.deps.clone());
-    kubeclaw_store::approval_request::sweep_pending(&w.pool).await.unwrap();
+    kubeclaw_store::approval_request::cancel_pending_for_dead_owners(
+        &w.pool,
+        &[w.a.deps.background.instance_id()],
+        kubeclaw_store::approval_request::STALE_PENDING_AFTER,
+    )
+    .await
+    .unwrap();
     let b = instance(&w.pool, Router::new(vec![], vec![text("REPORT")]), Duration::from_secs(3600), None, 0).await;
     assert!(b.deps.turn_control.approvals().pending_all().is_empty(), "nothing is in memory");
     let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?status=pending", None).await;

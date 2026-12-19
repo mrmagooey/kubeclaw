@@ -42,7 +42,7 @@ fn install_documents_activity_knobs() {
 fn project_state_has_risks_390_to_394() {
     let doc = read_norm("docs/PROJECT-STATE.md");
     let risks: [&str; 5] = [
-        "390. Activity is per process (one replica); a restart loses every buffer.",
+        "390. Activity buffers are per process; a restart loses every buffer.",
         "391. Background-task settles from store-layer sweeps, principal disable and capability removal are not reported; the UI says \"outcome not reported here\".",
         "392. Detail text (arguments, results, rationale) is untrusted and unscrubbed; operators redact with `on_tool_result` guards; admins reading it are audited once per turn.",
         "393. Under memory pressure detail of live turns is stripped oldest first (`detail_dropped`).",

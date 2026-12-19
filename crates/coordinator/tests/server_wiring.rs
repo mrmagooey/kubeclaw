@@ -130,6 +130,20 @@ async fn row1_the_gateway_uses_the_configured_token_reviewer_and_admin_knows_the
     );
 }
 
+/// HA-D7: recovery's `ClaimPolicy` and the singleton duties use the one lock probe the wiring built (no second probe connection).
+#[tokio::test]
+async fn recovery_and_singletons_share_one_probe() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = wiring(pool, config(), Catalog::default(), trusting())
+        .await
+        .unwrap();
+    let singletons = w.deps.background.singletons();
+    assert!(singletons.gate().is_leader() && !singletons.is_active());
+    // The Recovery `serve` runs (built by the same function `start_recovery` calls), not a policy the test builds itself.
+    let recovery = kubeclaw_coordinator::server::build_recovery(&w);
+    assert!(Arc::ptr_eq(&recovery.claims.probe, singletons.probe()));
+}
+
 // ------------------------------------------------------------------------------------------------ row 2, row 12
 
 /// Row 2 (builtins half): the task tools are registered. The loops half is in `server_serve.rs`.

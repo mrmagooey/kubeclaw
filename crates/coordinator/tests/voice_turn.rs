@@ -569,10 +569,16 @@ mod resume {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        turn_store::null_payload(&w.pool, id).await.unwrap();
-        turn_store::set_conversation_id(&w.pool, id, conv.0)
+        turn_store::null_payload(&w.pool, &kubeclaw_store::fence::Fence::fresh(id, dead))
             .await
             .unwrap();
+        turn_store::set_conversation_id(
+            &w.pool,
+            &kubeclaw_store::fence::Fence::fresh(id, dead),
+            conv.0,
+        )
+        .await
+        .unwrap();
         let patch = ResumePatch {
             phase: Some(ResumePhase::Input),
             input_last_id: Some(input),
@@ -583,7 +589,13 @@ mod resume {
             native_message_id: Some("native-1".into()),
             ..Default::default()
         };
-        assert!(turn_store::merge_resume(&w.pool, id, &patch).await.unwrap());
+        assert!(turn_store::merge_resume(
+            &w.pool,
+            &kubeclaw_store::fence::Fence::fresh(id, dead),
+            &patch
+        )
+        .await
+        .unwrap());
         sqlx::query("UPDATE turn SET owner_instance = $2, lease_until = now() - interval '10 seconds' WHERE id = $1")
             .bind(id)
             .bind(dead)
@@ -607,11 +619,8 @@ mod resume {
         let llm = Arc::new(FakeLlm::scripted(vec![done()]));
         let mut d = deps(&w, llm.clone(), true, None);
         d.outbound = sink.clone();
-        let rec = Recovery::new(Arc::new(d), sink, Duration::from_secs(900)).with_resume(
-            3,
-            Duration::from_secs(3600),
-            true,
-        );
+        let rec = Recovery::new(Arc::new(d), sink, Duration::from_secs(900))
+            .with_resume(3, Duration::from_secs(3600));
         recover_startup(&rec, Phase1Gate::new().signal())
             .await
             .unwrap();

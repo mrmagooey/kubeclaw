@@ -347,7 +347,7 @@ fn new_run(w: &World, parent: Option<Uuid>) -> NewRun {
 
 /// A run with the given status; `created_days` / `ended_days` backdate it (`ended_at` only when terminal).
 async fn run(w: &World, status: &str, created_days: i32, ended_days: i32, parent: Option<Uuid>) -> Uuid {
-    let id = agent_run::insert(&w.pool, &new_run(w, parent), OWNER, Duration::from_secs(60)).await.unwrap();
+    let id = agent_run::insert(&w.pool, &new_run(w, parent), OWNER, Duration::from_secs(60), None).await.unwrap();
     let terminal = TERMINAL_STATUSES.contains(&status);
     sqlx::query(
         "UPDATE agent_run SET status = $2, created_at = now() - make_interval(days => $3), \
@@ -578,9 +578,11 @@ async fn agent_runs_references_are_nulled_not_blocking() {
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
+        channel_code_hash: None,
+        owner_subject: None,
     };
     let mut conn = w.pool.acquire().await.unwrap();
-    ar::insert_in(&mut conn, &approval, Some(parent), false).await.unwrap();
+    ar::insert_in(&mut conn, &approval, Some(parent), false, None).await.unwrap();
     drop(conn);
     let deleted = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap().deleted;
     assert_eq!(deleted, 1);
