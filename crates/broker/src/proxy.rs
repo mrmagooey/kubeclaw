@@ -98,16 +98,8 @@ fn log_line(line: String) {
 /// freshly-minted self-signed cert) can still chain it before `.build()`.
 ///
 /// Also installs a fresh `decision::PinnedResolver` as this client's only DNS resolver: the decision resolves and
-/// checks the addresses itself and pins them for the request, so the client never looks a name up on its own. A
-/// caller whose client serves the static catalog path needs the handle: use [`hardened_client_builder_pinned`].
-pub fn hardened_client_builder(
-    internal_ranges: &[ipnet::Ipv4Net],
-    api_server: Option<std::net::Ipv4Addr>,
-) -> reqwest::ClientBuilder {
-    hardened_client_builder_pinned(internal_ranges, api_server).0
-}
-
-/// [`hardened_client_builder`] and the `PinnedResolver` it installed. `AppState.static_pins` must be the handle of
+/// checks the addresses itself and pins them for the request, so the client never looks a name up on its own. Returns the
+/// builder and that resolver. `AppState.static_pins` must be the handle of
 /// the client in `AppState.http`: the decision pins the addresses it checked on that instance.
 pub fn hardened_client_builder_pinned(
     _internal_ranges: &[ipnet::Ipv4Net],
@@ -501,7 +493,7 @@ pub(crate) fn escape_for_audit_line(s: &str) -> String {
 /// a `Host` entry logs `"allowed"` always, and now (I10) also logs
 /// `"denied"` for an internal-range deny-list hit -- via
 /// `destination_denied_response`, shared by both the ways such a hit can be
-/// caught (`FilteringResolver`, for a genuine hostname; the pre-dial
+/// caught (the resolve-and-filter step, for a genuine hostname; the pre-dial
 /// literal-IP check, for a configured address hyper-util's connector would
 /// otherwise never hand to that resolver at all).
 ///

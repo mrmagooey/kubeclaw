@@ -21,7 +21,6 @@ pub(crate) mod token;
 mod verdict;
 mod websocket;
 
-pub use headers::removal_list;
 pub use meta::{Mode, RequestMeta};
 pub use pinned::{PinGuard, PinnedResolver};
 pub use verdict::{

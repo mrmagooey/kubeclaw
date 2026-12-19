@@ -388,7 +388,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         );
     }
 
-    let allow = match decide(&DecisionCtx::new(&state), request_meta(&req)).await {
+    let mut allow = match decide(&DecisionCtx::new(&state), request_meta(&req)).await {
         Verdict::Allow(allow) => allow,
         Verdict::Deny(deny) => return deny.into_response(),
     };
@@ -530,6 +530,8 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         None,
     );
     let pipe_actor = allow.actor.clone();
+    // Only the cap slot outlives the handler: the rest of the `Allow` (the stamped secret included) drops on return.
+    let pipe_cap = allow.cap.take();
 
     let workload_upgrade = hyper::upgrade::on(req);
     let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
@@ -554,7 +556,7 @@ async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
         let mut upstream_io = hyper_util::rt::TokioIo::new(upstream_upgraded);
         let (sent, received) =
             copy_with_idle_timeout(&mut client_io, &mut upstream_io, idle_timeout).await;
-        drop(allow);
+        drop(pipe_cap);
         audit_tunnel_close(
             Actor::who(&pipe_actor),
             &entry_id,

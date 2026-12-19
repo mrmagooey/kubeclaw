@@ -11,6 +11,14 @@ use axum::response::{IntoResponse, Response};
 use crate::connect::TunnelPermit;
 use crate::egress_report::{Actor, Reason};
 
+/// `target` with its query replaced by `?<redacted>`: a credential may be stamped (or sent by a client) in the query.
+pub(crate) fn redact_query(target: &str) -> String {
+    match target.split_once('?') {
+        Some((path, _)) => format!("{path}?<redacted>"),
+        None => target.to_string(),
+    }
+}
+
 /// The outcome of one decision.
 #[derive(Debug)]
 pub enum Verdict {
@@ -120,7 +128,7 @@ impl fmt::Debug for Allow {
             .field("dial", &self.dial)
             .field("scheme", &self.scheme)
             .field("authority", &self.authority)
-            .field("path_and_query", &self.path_and_query)
+            .field("path_and_query", &redact_query(&self.path_and_query))
             .field("set_headers", &set_names)
             .field("remove_headers", &self.remove_headers)
             .field("body", &self.body.as_ref().map(|_| "<redacted>"))
@@ -311,6 +319,37 @@ mod tests {
         assert!(!text.contains("Bearer"), "{text}");
         let verdict = format!("{:?}", Verdict::Allow(Box::new(sample_allow())));
         assert!(!verdict.contains("sk-secret"), "{verdict}");
+    }
+
+    #[test]
+    fn allow_debug_redacts_a_query_position_secret() {
+        let mut allow = sample_allow();
+        allow.path_and_query = "/v1/x?api_key=sk-query-secret&b=2".into();
+        let text = format!("{allow:?}");
+        assert!(!text.contains("sk-query-secret"), "{text}");
+        assert!(text.contains("/v1/x?<redacted>"), "{text}");
+        allow.audit.dest = "example.test:443".into();
+        allow.cap = None;
+        assert!(!format!("{:?}", allow.audit).contains("sk-"));
+        let plain = Allow {
+            path_and_query: "/plain".into(),
+            ..sample_allow()
+        };
+        assert!(format!("{plain:?}").contains("\"/plain\""));
+    }
+
+    #[test]
+    fn cap_slot_debug_has_no_permit_or_secret() {
+        let concurrency = std::sync::Arc::new(crate::connect::TunnelConcurrency::default());
+        let slot = CapSlot {
+            kind: CapKind::Tunnel,
+            key: "entry-1".into(),
+            permit: crate::connect::TunnelConcurrency::try_acquire(&concurrency, "entry-1")
+                .unwrap(),
+        };
+        let text = format!("{slot:?}");
+        assert!(text.contains("entry-1"), "{text}");
+        assert!(!text.contains("permit"), "{text}");
     }
 
     #[test]

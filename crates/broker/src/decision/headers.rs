@@ -11,7 +11,7 @@ use super::Mode;
 /// `Authorization` always; for every mode but WebSocket also the hop-by-hop set, every `Sec-WebSocket-*` header and
 /// the names the first `Connection` value lists (a WebSocket handshake to the upstream is built fresh and needs
 /// them). Order is stable: the fixed names, then the computed ones sorted by name.
-pub fn removal_list(headers: &HeaderMap, mode: Mode) -> Vec<HeaderName> {
+pub(crate) fn removal_list(headers: &HeaderMap, mode: Mode) -> Vec<HeaderName> {
     let mut names = vec![
         header::HOST,
         HeaderName::from_static(TOKEN_HEADER),

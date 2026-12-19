@@ -17,8 +17,9 @@ pub enum Mode {
     WebSocket,
 }
 
-/// Everything `decide` reads from the request.
-#[derive(Debug, Clone)]
+/// Everything `decide` reads from the request. `Debug` prints header names only (the capability token and
+/// `Authorization` travel here), the target without its query and the body's length.
+#[derive(Clone)]
 pub struct RequestMeta {
     pub mode: Mode,
     pub method: Method,
@@ -29,4 +30,55 @@ pub struct RequestMeta {
     pub body: Option<Bytes>,
     /// The peer address. `None` from the Rust handlers: nothing consumes it before N3.
     pub peer: Option<SocketAddr>,
+}
+
+impl std::fmt::Debug for RequestMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.headers.keys().map(|n| n.as_str()).collect();
+        f.debug_struct("RequestMeta")
+            .field("mode", &self.mode)
+            .field("method", &self.method)
+            .field("target", &super::verdict::redact_query(&self.target))
+            .field("headers", &names)
+            .field("body_len", &self.body.as_ref().map(|b| b.len()))
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn request_meta_debug_hides_header_values_query_and_body() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-kubeclaw-token",
+            HeaderValue::from_static("cap-token-123"),
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer client-secret"),
+        );
+        let meta = RequestMeta {
+            mode: Mode::Path,
+            method: Method::POST,
+            target: "/e/x?key=query-secret".into(),
+            headers,
+            body: Some(Bytes::from_static(b"body-secret")),
+            peer: None,
+        };
+        let text = format!("{meta:?}");
+        for hidden in [
+            "cap-token-123",
+            "client-secret",
+            "query-secret",
+            "body-secret",
+        ] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        assert!(text.contains("x-kubeclaw-token"), "{text}");
+    }
 }

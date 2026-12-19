@@ -146,7 +146,7 @@ async fn build_secret_store(
 /// in `main()` and in the mutation tests below so those tests exercise the
 /// real construction rather than a copy of it that could drift out of
 /// sync. Delegates the actual `.redirect(Policy::none())`/`.no_proxy()`
-/// settings (spec E14) to `kubeclaw_broker::proxy::hardened_client_builder`,
+/// settings (spec E14) to `kubeclaw_broker::proxy::hardened_client_builder_pinned`,
 /// the one place those two settings are defined -- shared with
 /// `tests/proxy.rs`'s `spawn_broker`, which builds its own client starting
 /// from the same function.
@@ -603,7 +603,7 @@ mod tests {
     /// merely declared the same setting, not the client `main()` actually
     /// constructs. Deleting `.redirect(Policy::none())` from
     /// `build_http_client()` (or, now, from the
-    /// `hardened_client_builder()` it delegates to) would have left every
+    /// `hardened_client_builder_pinned()`) would have left every
     /// test in the workspace green. This test exercises `build_http_client`
     /// directly, so a regression there is caught here regardless of
     /// whether `spawn_broker`'s client construction ever drifts.

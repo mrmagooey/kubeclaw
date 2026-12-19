@@ -462,8 +462,8 @@ impl CheckError {
 /// second lookup could return a different, unchecked address).
 ///
 /// Final review, finding #3: this is stricter than the ordinary HTTP
-/// path's `dns_filter::FilteringResolver` on a mixed answer -- that
-/// resolver keeps every surviving (non-denied) address and dials one of
+/// path's `dns_filter::filter_addrs` on a mixed answer -- that
+/// policy keeps every surviving (non-denied) address and dials one of
 /// those, where this function fails the whole resolution instead; both
 /// are fail-closed, they just draw the "how much of a mixed answer do
 /// you trust" line in different places (documented identically at
@@ -479,14 +479,14 @@ impl CheckError {
 /// entry must resolve under EXACTLY the same address policy as that same
 /// entry's ordinary HTTP requests (spec W1's "runs the same steps as
 /// `proxy_handler`"), which already exempts a `.svc.cluster.local` name
-/// via `dns_filter::FilteringResolver` -- without this, any WS-opted
+/// via `dns_filter::filter_addrs` -- without this, any WS-opted
 /// `Host` entry naming a real in-cluster Service would be denied by the
 /// Service CIDR in `KUBECLAW_INTERNAL_RANGES`, something the identical,
 /// non-WS entry (same host/port) never was.
 ///
 /// `pub(crate)`: D3 Task 4's `websocket::handle` calls this directly
 /// (I10/T4/T5 parity) rather than reimplementing the deny-list check --
-/// `reqwest`'s `FilteringResolver` is not in the loop on the WS path at
+/// the reqwest client is not in the loop on the WS path at
 /// all, since the upstream dial is hand-rolled.
 pub(crate) async fn resolve_and_check(
     resolver: &dyn Resolver,

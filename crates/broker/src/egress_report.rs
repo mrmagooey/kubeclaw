@@ -597,18 +597,11 @@ pub(crate) fn io_reason(e: &std::io::Error) -> Reason {
     }
 }
 
-/// The reason of a failed reqwest exchange with an admitted upstream, read from the error's source chain: the broker's own
-/// resolver refusal is `not_ipv4` (every answer was IPv6) or `deny_list`; a failed name lookup is `dns_failed`; a connect
+/// The reason of a failed reqwest exchange with an admitted upstream, read from the error's source chain: a failed name
+/// lookup (the pinned resolver found nothing) is `dns_failed`; a connect
 /// failure caused by TLS is `tls_failed`, any other connect failure `dial_failed`; everything else (a timeout, a protocol or
 /// body error after connecting) is `upstream_error`.
 pub(crate) fn send_error_reason(e: &reqwest::Error) -> Reason {
-    if let Some(d) = crate::dns_filter::resolver_denied(e) {
-        return if d.not_ipv4 {
-            Reason::NotIpv4
-        } else {
-            Reason::DenyList
-        };
-    }
     if !e.is_connect() {
         return Reason::UpstreamError;
     }

@@ -34,9 +34,7 @@ pub use catalog::{
     Catalog, CatalogEntry, CredentialId, CredentialPosition, Destination, PublicError,
     PublicPolicy, RangeError, SecretRef, ServableCatalog, TcpError, TcpPolicy, UpstreamScheme,
 };
-pub use dns_filter::{
-    cluster_local_service_parts, is_resolver_denied, FilteringResolver, ResolverDenied,
-};
+pub use dns_filter::cluster_local_service_parts;
 pub use dynamic::DynamicEgress;
 pub use internal::{
     build_internal_router, InternalSecretWrite, InternalSecretWriteResponse, InternalState,

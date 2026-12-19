@@ -46,7 +46,7 @@ fn ensure_crypto_provider() {
 /// needs to agree on the exact same address (the catalog's declared cidr
 /// and the URL a test dials against it must match).
 ///
-/// I10: `spawn_broker`'s client is now built from `hardened_client_builder`,
+/// I10: `spawn_broker`'s client is now built from `hardened_client_builder_pinned`,
 /// which installs `FilteringResolver` as its DNS resolver -- and that
 /// resolver enforces the exact same non-overridable `127.0.0.0/8` denial
 /// this function's own doc above describes, unconditionally, for every
