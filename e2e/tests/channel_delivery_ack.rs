@@ -53,18 +53,48 @@ impl Drop for ScheduleGuard {
     }
 }
 
-/// Rows of this instance that are not DONE: `pending_only` counts the undelivered Ends. Otherwise every row except a `sent` one,
-/// so a failed or expired row cannot satisfy the "acked" polls. Done is "deleted" in single mode and a `sent` tombstone in active
-/// mode (HA profile): there an acked End is kept with its frame nulled so a second End of the turn still dedupes
-/// (`channel_outbound::ack_keep`), and a Start row is claimed `sent` when it goes out; both are pruned later, not at the ack.
+/// True on the active-mode (HA) profiles, where an acked End is kept as a tombstone instead of deleted.
+fn active_mode() -> bool {
+    overlay_mode_of(profile_overlay_dir()) == "active"
+}
+
+/// SQL for an acked End tombstone (`channel_outbound::ack_keep`): state `sent`, frame nulled, and `done_at` set by the ack's own
+/// statement AFTER the send recorded `sent_at` (`mark_sent`). A `claim` also sets state `sent` and nulls the frame, but with
+/// `done_at = sent_at` in the same statement, so a delivered-but-never-acked End does not match.
+const ACKED_END: &str =
+    "kind = 'end' AND state = 'sent' AND end_frame IS NULL AND done_at > sent_at";
+/// A Start row claimed `sent` when it goes out (`claim`): never acked, so `sent` is its done state.
+const SENT_START: &str = "kind = 'start' AND state = 'sent'";
+
+/// Rows of this instance that are not DONE: `pending_only` counts the undelivered Ends. Otherwise every row that is not done, so a
+/// failed or expired row cannot satisfy the "acked" polls. Single mode: done is "deleted", so every row counts (exactly the old
+/// check). Active mode: done is an acked End tombstone ([`ACKED_END`]) or a sent Start ([`SENT_START`]); a delivered End whose ack
+/// never came stays counted.
 fn outbound_rows(pending_only: bool) -> Result<usize> {
     let filter = if pending_only {
-        " AND state = 'pending' AND kind = 'end'"
+        // Active mode also holds pending Start rows; the stored End is the pending `end`. Single mode: the old check, every pending row.
+        if active_mode() {
+            " AND state = 'pending' AND kind = 'end'"
+        } else {
+            " AND state = 'pending'"
+        }
+        .to_string()
+    } else if active_mode() {
+        format!(" AND NOT ({ACKED_END}) AND NOT ({SENT_START})")
     } else {
-        " AND state <> 'sent'"
+        String::new()
     };
     psql_scalar(&format!(
         "SELECT count(*) FROM channel_outbound WHERE channel_instance_id = '{CHANNEL}'{filter}"
+    ))?
+    .parse()
+    .context("count(*) was not a number")
+}
+
+/// Active mode: how many acked End tombstones this instance holds.
+fn acked_end_rows() -> Result<usize> {
+    psql_scalar(&format!(
+        "SELECT count(*) FROM channel_outbound WHERE channel_instance_id = '{CHANNEL}' AND {ACKED_END}"
     ))?
     .parse()
     .context("count(*) was not a number")
@@ -133,6 +163,8 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
         || format!("pending rows = {:?}", outbound_rows(true)),
     )?;
 
+    let acked_before = if active_mode() { acked_end_rows()? } else { 0 };
+
     // 3. Restart the coordinator: the stored End must survive it.
     restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
     assert_eq!(
@@ -156,6 +188,15 @@ fn a_schedule_end_stored_while_disconnected_survives_a_coordinator_restart_and_i
             )
         },
     )?;
+
+    if active_mode() {
+        // The scheduled End was acked (a tombstone with done_at after sent_at), not merely claimed.
+        assert!(
+            acked_end_rows()? > acked_before,
+            "the schedule's End left an acked tombstone: before {acked_before}, now {:?}",
+            acked_end_rows()
+        );
+    }
 
     // 5. The End reached the adapter's inbox with the schedule's reply text, exactly once.
     let body: serde_json::Value = reqwest::blocking::Client::new()
