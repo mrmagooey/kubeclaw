@@ -43,6 +43,12 @@ overload_manager:
     triggers:
     - name: envoy.resource_monitors.fixed_heap
       threshold: {value: 0.95}
+  # Refuses new connections once the global downstream connection monitor is
+  # fully saturated (1024 active downstream connections).
+  - name: envoy.overload_actions.reject_incoming_connections
+    triggers:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      threshold: {value: 1.0}
 static_resources:
   listeners:
   # ---------------- 8443: path routes and CONNECT, ONE HCM (R1) ----------------
@@ -308,6 +314,9 @@ static_resources:
   - name: authz
     type: STATIC
     connect_timeout: 1s
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -337,6 +346,9 @@ static_resources:
   - name: broker_router
     type: STATIC
     connect_timeout: 1s
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
     load_assignment:
       cluster_name: broker_router
       endpoints:
@@ -350,6 +362,9 @@ static_resources:
   - name: admin_local
     type: STATIC
     connect_timeout: 1s
+    circuit_breakers:
+      thresholds:
+      - max_connections: 1024
     load_assignment:
       cluster_name: admin_local
       endpoints:

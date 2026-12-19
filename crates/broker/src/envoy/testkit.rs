@@ -229,6 +229,40 @@ pub fn render(template: &str, o: &Overrides) -> String {
     out
 }
 
+/// Runs `envoy --mode validate -c` on `cfg_yaml` in the pinned image (a
+/// throwaway container named `kc-n3-validate-<random>`, removed on exit).
+/// `Ok(stderr)` on exit 0, `Err(stderr)` otherwise.
+pub fn validate_config(cfg_yaml: &str, roots_pem: &str) -> Result<String, String> {
+    let suffix: u64 = rand::thread_rng().gen();
+    let name = format!("kc-n3-validate-{suffix:016x}");
+    let dir = std::env::temp_dir().join(&name);
+    let (cfg, roots) = (dir.join("cfg"), dir.join("roots"));
+    for d in [&cfg, &roots] {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(cfg.join("envoy.yaml"), cfg_yaml).map_err(|e| e.to_string())?;
+    std::fs::write(roots.join("ca.pem"), roots_pem).map_err(|e| e.to_string())?;
+    let out = Command::new("docker")
+        .args(["run", "--rm", "--name", &name, "--user", "65532:65532"])
+        .arg("-v")
+        .arg(format!("{}:/cfg:ro", cfg.display()))
+        .arg("-v")
+        .arg(format!("{}:/roots:ro", roots.display()))
+        .arg(image())
+        .args(["--mode", "validate", "-c", "/cfg/envoy.yaml"])
+        .output();
+    let _ = Command::new("docker").args(["rm", "-f", &name]).output();
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out.map_err(|e| e.to_string())?;
+    let text =
+        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
 /// Host-side files mounted into the container.
 pub struct Mounts {
     /// The PEM trust bundle written to `/roots/ca.pem`.

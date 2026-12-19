@@ -122,6 +122,8 @@ protoc-bin-vendored = "3"
 test-support = []
 
 [dev-dependencies]
+# tests/envoy_config_lint.rs parses crates/broker/envoy/envoy.yaml (already locked, used elsewhere in the workspace).
+serde_yaml = "0.9"
 # graceful_shutdown.rs integration test: send SIGTERM to the spawned binary.
 libc = "0.2"
 # shutdown.rs unit tests use tokio's paused clock (no real 20 s waits).
