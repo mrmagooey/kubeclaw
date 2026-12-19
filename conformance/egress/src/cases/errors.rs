@@ -420,7 +420,7 @@ fn error_hop_by_hop_not_forwarded_and_bad_method(plane: &dyn DataPlane) -> BoxFu
         let seen = &s.up.seen()[0];
         let has = |n: &str| seen.headers.iter().any(|(k, _)| k == n);
         assert!(has("x-keep"), "control header lost: {:?}", seen.headers);
-        // SPEC-DELTA: `x-drop-me` (named by `Connection`) not forwarded vs forwarded (the broker strips the fixed
+        // SPEC-DELTA: spec assumed `x-drop-me` (named by `Connection`) is not forwarded; today it is forwarded (the broker strips the fixed
         // hop-by-hop set, not the headers a `Connection` value names).
         assert!(has("x-drop-me"), "{:?}", seen.headers);
         for dropped in ["keep-alive", "te", "upgrade"] {

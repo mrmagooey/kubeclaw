@@ -127,7 +127,7 @@ fn ws_upgrade_echo_and_stamping(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         }
         for n in &names {
             // The upstream sent neither protocol nor extensions, so those two are not expected either.
-            // SPEC-DELTA: only the allow-listed upgrade headers vs those plus `date` (hyper's server adds it to the
+            // SPEC-DELTA: spec assumed only the allow-listed upgrade headers; today also `date` (hyper's server adds it to the
             // broker's own 101; it is not relayed from the upstream).
             assert!(
                 allowed[..3].contains(&n.as_str()) || n == "date",
@@ -329,7 +329,7 @@ fn ws_destination_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         );
         assert_eq!(up.hits(), hits, "a refused dial reached the upstream");
 
-        // SPEC-DELTA: 403 destination not allowed (spec 4.5 variant 3: every denied address fails the attempt) vs 101
+        // SPEC-DELTA: spec 4.5 variant 3 assumed 403 destination not allowed (every denied address fails the attempt); today 101
         // (the `.svc.cluster.local` exemption skips the IPv4 deny-list, so loopback is dialled).
         let mut s = open(
             w,

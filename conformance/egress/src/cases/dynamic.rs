@@ -481,7 +481,7 @@ fn dynamic_without_service_policy(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
         let resp = send(handle.workload, get(s.svc, "/x", &s.token))
             .await
             .expect("response");
-        // SPEC-DELTA: 404 `no catalog entry for this path` vs observed 403 `service not authorized`
+        // SPEC-DELTA: spec assumed 404 `no catalog entry for this path`; today 403 `service not authorized`
         assert_eq!(resp.status, 403, "{}", resp.text());
         assert_eq!(resp.text(), "service not authorized");
         assert_eq!(s.up.hits(), 0, "a service was served without a policy");

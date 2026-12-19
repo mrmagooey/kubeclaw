@@ -577,12 +577,7 @@ fn events_only_for_denied_and_failed(plane: &dyn DataPlane) -> BoxFuture<'_, ()>
         expect_event(obs, &loop_id, "deny_list").await;
         expect_event(obs, &dead_id, "dial_failed").await;
         expect_event(obs, &pub_id, "tls_failed").await;
-        let all = obs.events(&up_id);
-        assert!(
-            all.iter().all(|e| e.reason != "upstream_error"),
-            "the allowed request emitted: {all:?}"
-        );
-        assert!(obs.events(&redir_id).is_empty(), "a relayed 3xx emitted");
+        assert_quiet_window(obs, &up_id, &redir_id, &r.up).await;
         cap_event(obs, w, &r.echo, &tun_id, &r.tun_token).await;
     }
     .boxed()
@@ -970,6 +965,33 @@ fn entry_ids_isolate_parallel_cases(plane: &dyn DataPlane) -> BoxFuture<'_, ()> 
         }
     }
     .boxed()
+}
+
+/// The reporter flushes at most every 200 ms (`egress_report::FLUSH_INTERVAL`) and delivers in batches, so after the
+/// positive events were seen, hold a quiet window of three flush intervals, polling throughout: the redirect entry
+/// stays at zero events and the allowed entry carries exactly the three denials, nothing else.
+async fn assert_quiet_window(obs: &dyn Observe, up_id: &str, redir_id: &str, up: &Upstream) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+    loop {
+        let redirect = obs.events(redir_id);
+        assert!(redirect.is_empty(), "a relayed 3xx emitted: {redirect:?}");
+        let mut got: Vec<(String, String)> = obs
+            .events(up_id)
+            .into_iter()
+            .map(|e| (e.reason, e.dest))
+            .collect();
+        got.sort();
+        let dest = dest_of(up);
+        let want: Vec<(String, String)> = ["invalid_token", "no_credential", "not_admitted"]
+            .iter()
+            .map(|r| ((*r).to_string(), dest.clone()))
+            .collect();
+        assert_eq!(got, want, "events of the allowed entry");
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 #[cfg(test)]
