@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+spec:
+  template:
+    metadata:
+      annotations:
+        # kubectl logs/exec deployment/broker keeps reaching the broker, not Envoy.
+        kubectl.kubernetes.io/default-container: broker
+    spec:
+      initContainers:
+        - name: envoy-roots
+          # Same image string as the broker container: an overlay `images:` entry retargets both.
+          image: kubeclaw-broker:e2e
+          args: ["write-roots", "/roots/ca.pem"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: envoy-roots
+              mountPath: /roots
+      containers:
+        - name: broker
+          ports:
+            - name: http
+              containerPort: 8443
+              $patch: delete
+            - name: broker-health
+              containerPort: 9008
+          env:
+            - name: KUBECLAW_BROKER_DATA_PLANE
+              value: envoy
+            - name: KUBECLAW_BROKER_AUTHZ_BIND
+              value: "127.0.0.1:18081"
+            - name: KUBECLAW_BROKER_ROUTER_BIND
+              value: "127.0.0.1:18443"
+            - name: KUBECLAW_BROKER_HEALTH_BIND
+              value: "0.0.0.0:9008"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9008
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9008
+        - name: envoy
+          image: envoyproxy/envoy:distroless-v1.40.2
+          args: ["-c", "/etc/envoy/envoy.yaml", "--disable-hot-restart"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8443
+            - name: envoy-stats
+              containerPort: 9006
+            - name: envoy-health
+              containerPort: 9007
+          resources:
+            requests:
+              memory: 1536Mi
+            limits:
+              memory: 1536Mi
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 9007
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 9007
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: envoy-config
+              mountPath: /etc/envoy
+              readOnly: true
+            - name: envoy-roots
+              mountPath: /roots
+              readOnly: true
+            - name: envoy-sock
+              mountPath: /sock
+      volumes:
+        - name: envoy-config
+          configMap:
+            name: envoy-config
+        - name: envoy-roots
+          emptyDir: {}
+        - name: envoy-sock
+          emptyDir: {}

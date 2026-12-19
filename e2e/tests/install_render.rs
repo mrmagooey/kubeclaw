@@ -4459,3 +4459,390 @@ fn e2e_manifests_ha_is_manifests_plus_the_component() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// N4: the opt-in `envoy-egress` component (docs/specs/2026-12-19-v2-envoy-egress.md 5.8 to 5.12).
+// ---------------------------------------------------------------------------
+
+const ENVOY_PIN: &str = "envoyproxy/envoy:distroless-v1.40.2";
+
+/// Renders a copy of `deploy/overlays/<overlay>` with the `envoy-egress` component added. The copy lives under
+/// `<repo>/target/` (kustomize forbids absolute paths and parent escapes outside the root's own tree) and is removed
+/// afterwards; its `../../` resource paths are repointed at `deploy/`. The component sits in the SAME kustomization as the
+/// overlay's `images:`, exactly as an operator would write it.
+fn envoy_overlay_render(overlay: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let root = repo_root();
+    let dir = root.join("target").join(format!(
+        "envoy-render-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch overlay dir");
+    for entry in std::fs::read_dir(root.join("deploy/overlays").join(overlay)).expect("overlay dir")
+    {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "kustomization.yaml" {
+            continue;
+        }
+        std::fs::copy(entry.path(), dir.join(&name)).expect("copy overlay file");
+    }
+    let text = std::fs::read_to_string(
+        root.join("deploy/overlays")
+            .join(overlay)
+            .join("kustomization.yaml"),
+    )
+    .expect("overlay kustomization");
+    let mut text = text.replace("- ../../", "- ../../deploy/");
+    text.push_str("components:\n  - ../../deploy/components/envoy-egress\n");
+    std::fs::write(dir.join("kustomization.yaml"), text).expect("write scratch kustomization");
+    let rel = format!("target/{}", dir.file_name().unwrap().to_string_lossy());
+    let out = std::panic::catch_unwind(|| kustomize(&rel));
+    let _ = std::fs::remove_dir_all(&dir);
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+fn find_obj(docs: &[serde_yaml::Value], kind: &str, name: &str) -> serde_yaml::Value {
+    docs.iter()
+        .find(|d| d["kind"].as_str() == Some(kind) && d["metadata"]["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("{kind}/{name} not rendered"))
+        .clone()
+}
+
+fn pod_spec(dep: &serde_yaml::Value) -> serde_yaml::Value {
+    dep["spec"]["template"]["spec"].clone()
+}
+
+fn named<'a>(list: &'a serde_yaml::Value, name: &str) -> &'a serde_yaml::Value {
+    list.as_sequence()
+        .expect("a list")
+        .iter()
+        .find(|c| c["name"].as_str() == Some(name))
+        .unwrap_or_else(|| panic!("no entry named {name}"))
+}
+
+fn port_pairs(c: &serde_yaml::Value) -> Vec<(String, u64)> {
+    c["ports"]
+        .as_sequence()
+        .map(|p| {
+            p.iter()
+                .map(|x| {
+                    (
+                        x["name"].as_str().unwrap_or("").to_string(),
+                        x["containerPort"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort();
+    v
+}
+
+fn broker_with_envoy() -> serde_yaml::Value {
+    pod_spec(&find_obj(
+        &yaml_docs(&envoy_overlay_render("production")),
+        "Deployment",
+        "broker",
+    ))
+}
+
+fn probe(c: &serde_yaml::Value, which: &str) -> (String, u64) {
+    let p = &c[which]["httpGet"];
+    (
+        p["path"].as_str().unwrap().to_string(),
+        p["port"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn envoy_component_port_plan_matches_spec_5_9() {
+    let spec = broker_with_envoy();
+    let broker = named(&spec["containers"], "broker");
+    let envoy = named(&spec["containers"], "envoy");
+    assert_eq!(
+        sorted(port_pairs(broker)),
+        sorted(vec![
+            ("internal".to_string(), 8444),
+            ("broker-health".to_string(), 9008)
+        ])
+    );
+    assert_eq!(
+        sorted(port_pairs(envoy)),
+        sorted(vec![
+            ("http".to_string(), 8443),
+            ("envoy-stats".to_string(), 9006),
+            ("envoy-health".to_string(), 9007)
+        ])
+    );
+    assert!(
+        port_pairs(broker).iter().all(|(_, p)| *p != 8443),
+        "the broker must not declare 8443"
+    );
+}
+
+#[test]
+fn envoy_component_container_port_names_are_unique_across_containers_and_init_containers() {
+    let spec = broker_with_envoy();
+    let mut seen = Vec::new();
+    for list in ["containers", "initContainers"] {
+        for c in spec[list].as_sequence().expect("list") {
+            for (n, _) in port_pairs(c) {
+                assert!(!n.is_empty(), "every port in the envoy render is named");
+                seen.push(n);
+            }
+        }
+    }
+    let n = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), n, "duplicate container port name in {seen:?}");
+}
+
+#[test]
+fn envoy_component_probes() {
+    let spec = broker_with_envoy();
+    let broker = named(&spec["containers"], "broker");
+    let envoy = named(&spec["containers"], "envoy");
+    assert_eq!(probe(broker, "readinessProbe"), ("/healthz".into(), 9008));
+    assert_eq!(probe(broker, "livenessProbe"), ("/healthz".into(), 9008));
+    assert_eq!(probe(envoy, "readinessProbe"), ("/ready".into(), 9007));
+    assert_eq!(probe(envoy, "livenessProbe"), ("/live".into(), 9007));
+}
+
+fn mount<'a>(c: &'a serde_yaml::Value, name: &str) -> &'a serde_yaml::Value {
+    named(&c["volumeMounts"], name)
+}
+
+#[test]
+fn envoy_component_security_and_resources() {
+    let spec = broker_with_envoy();
+    let envoy = named(&spec["containers"], "envoy");
+    let init = named(&spec["initContainers"], "envoy-roots");
+    for c in [envoy, init] {
+        let sc = &c["securityContext"];
+        assert_eq!(sc["runAsUser"].as_u64(), Some(65532));
+        assert_eq!(sc["runAsGroup"].as_u64(), Some(65532));
+        assert_eq!(sc["runAsNonRoot"].as_bool(), Some(true));
+        assert_eq!(sc["readOnlyRootFilesystem"].as_bool(), Some(true));
+        assert_eq!(sc["allowPrivilegeEscalation"].as_bool(), Some(false));
+        assert_eq!(sc["capabilities"]["drop"][0].as_str(), Some("ALL"));
+        assert_eq!(sc["capabilities"]["drop"].as_sequence().unwrap().len(), 1);
+    }
+    assert_eq!(
+        envoy["resources"]["requests"]["memory"].as_str(),
+        Some("1536Mi")
+    );
+    assert_eq!(
+        envoy["resources"]["limits"]["memory"].as_str(),
+        Some("1536Mi")
+    );
+    let args: Vec<&str> = envoy["args"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        args,
+        ["-c", "/etc/envoy/envoy.yaml", "--disable-hot-restart"]
+    );
+    assert_eq!(envoy["image"].as_str(), Some(ENVOY_PIN));
+    assert_eq!(
+        mount(envoy, "envoy-roots")["mountPath"].as_str(),
+        Some("/roots")
+    );
+    assert_eq!(
+        mount(envoy, "envoy-roots")["readOnly"].as_bool(),
+        Some(true)
+    );
+    assert_ne!(
+        mount(init, "envoy-roots")["readOnly"].as_bool(),
+        Some(true),
+        "envoy-roots writes /roots"
+    );
+    assert_eq!(
+        mount(init, "envoy-roots")["mountPath"].as_str(),
+        Some("/roots")
+    );
+    assert_eq!(
+        mount(envoy, "envoy-sock")["mountPath"].as_str(),
+        Some("/sock")
+    );
+    assert_ne!(
+        mount(envoy, "envoy-sock")["readOnly"].as_bool(),
+        Some(true),
+        "/sock is writable"
+    );
+    assert_eq!(
+        mount(envoy, "envoy-config")["mountPath"].as_str(),
+        Some("/etc/envoy")
+    );
+    for v in ["envoy-roots", "envoy-sock"] {
+        assert!(
+            named(&spec["volumes"], v)["emptyDir"].is_mapping(),
+            "{v} is an emptyDir"
+        );
+    }
+    assert_eq!(
+        named(&spec["volumes"], "envoy-config")["configMap"]["name"].as_str(),
+        Some("envoy-config")
+    );
+}
+
+#[test]
+fn envoy_component_broker_env() {
+    let spec = broker_with_envoy();
+    let broker = named(&spec["containers"], "broker");
+    let env = |n: &str| {
+        named(&broker["env"], n)["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(env("KUBECLAW_BROKER_DATA_PLANE"), "envoy");
+    assert_eq!(env("KUBECLAW_BROKER_AUTHZ_BIND"), "127.0.0.1:18081");
+    assert_eq!(env("KUBECLAW_BROKER_ROUTER_BIND"), "127.0.0.1:18443");
+    assert_eq!(env("KUBECLAW_BROKER_HEALTH_BIND"), "0.0.0.0:9008");
+    let init = named(&spec["initContainers"], "envoy-roots");
+    let args: Vec<&str> = init["args"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(args, ["write-roots", "/roots/ca.pem"]);
+    assert_eq!(
+        init["image"], broker["image"],
+        "an overlay `images:` entry must retarget both"
+    );
+}
+
+#[test]
+fn envoy_component_service_and_default_container() {
+    let with = yaml_docs(&envoy_overlay_render("production"));
+    let without = yaml_docs(&kustomize("deploy/overlays/production"));
+    assert_eq!(
+        find_obj(&with, "Service", "broker"),
+        find_obj(&without, "Service", "broker")
+    );
+    let dep = find_obj(&with, "Deployment", "broker");
+    assert_eq!(
+        dep["spec"]["template"]["metadata"]["annotations"]
+            ["kubectl.kubernetes.io/default-container"]
+            .as_str(),
+        Some("broker")
+    );
+    let spec = pod_spec(&dep);
+    let names: Vec<&str> = spec["containers"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["broker", "envoy"]);
+}
+
+#[test]
+fn envoy_stats_ingress_policy_uses_the_metrics_peer_selector() {
+    let docs = yaml_docs(&envoy_overlay_render("production"));
+    let np = find_obj(&docs, "NetworkPolicy", "envoy-stats-ingress");
+    assert_eq!(
+        np["spec"]["podSelector"]["matchLabels"]["app"].as_str(),
+        Some("broker")
+    );
+    let rules = np["spec"]["ingress"].as_sequence().unwrap();
+    assert_eq!(rules.len(), 1);
+    let metrics_text = read_doc("deploy/components/metrics/networkpolicy.yaml");
+    let metrics = yaml_docs(&metrics_text);
+    let broker_metrics = find_obj(&metrics, "NetworkPolicy", "broker-metrics-ingress");
+    assert_eq!(
+        rules[0]["from"],
+        broker_metrics["spec"]["ingress"][0]["from"]
+    );
+    let ports = rules[0]["ports"].as_sequence().unwrap();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0]["protocol"].as_str(), Some("TCP"));
+    assert_eq!(ports[0]["port"].as_u64(), Some(9006));
+}
+
+#[test]
+fn envoy_component_config_copy_equals_the_production_file() {
+    let root = repo_root();
+    let prod =
+        std::fs::read(root.join("crates/broker/envoy/envoy.yaml")).expect("production envoy.yaml");
+    let copy = std::fs::read(root.join("deploy/components/envoy-egress/envoy.yaml"))
+        .expect("component envoy.yaml");
+    assert!(
+        prod == copy,
+        "deploy/components/envoy-egress/envoy.yaml drifted from crates/broker/envoy/envoy.yaml"
+    );
+    let docs = yaml_docs(&envoy_overlay_render("production"));
+    let cm = find_obj(&docs, "ConfigMap", "envoy-config");
+    assert_eq!(
+        cm["data"]["envoy.yaml"].as_str().unwrap().as_bytes(),
+        prod.as_slice()
+    );
+    // Tags are trailing comments only, so the file is valid Envoy config as it stands (the N3 lint test runs it through
+    // `envoy --mode validate`); here: it parses as YAML and carries no tag outside a comment.
+    let parsed: serde_yaml::Value = serde_yaml::from_slice(&prod).expect("envoy.yaml is YAML");
+    assert!(parsed["static_resources"].is_mapping());
+    for line in String::from_utf8(prod)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("@n:") || l.contains("@path:"))
+    {
+        let code = line.split(" # ").next().unwrap();
+        assert!(!code.contains('@'), "tag outside a comment: {line}");
+    }
+}
+
+#[test]
+fn envoy_image_pin_is_one_value_everywhere() {
+    let root = repo_root();
+    let testkit = std::fs::read_to_string(root.join("crates/broker/src/envoy/testkit.rs")).unwrap();
+    let ci = std::fs::read_to_string(root.join("scripts/ci.sh")).unwrap();
+    assert!(
+        testkit.contains(&format!("const DEFAULT_IMAGE: &str = \"{ENVOY_PIN}\"")),
+        "testkit pin drifted"
+    );
+    assert!(
+        ci.contains(&format!(
+            "ENVOY_IMAGE=\"${{KUBECLAW_ENVOY_IMAGE:-{ENVOY_PIN}}}\""
+        )),
+        "ci.sh pin drifted"
+    );
+    let spec = broker_with_envoy();
+    assert_eq!(
+        named(&spec["containers"], "envoy")["image"].as_str(),
+        Some(ENVOY_PIN)
+    );
+    let (name, tag) = ENVOY_PIN.split_once(':').unwrap();
+    let kust =
+        std::fs::read_to_string(root.join("deploy/components/envoy-egress/kustomization.yaml"))
+            .unwrap();
+    assert!(kust.contains(&format!("newName: {name}")) && kust.contains(&format!("newTag: {tag}")));
+}
+
+#[test]
+fn rust_render_is_unchanged_without_the_component() {
+    let plain = kustomize("deploy/overlays/production");
+    assert!(
+        !plain.contains("name: envoy"),
+        "no envoy container or object without the component"
+    );
+    assert!(!plain.contains("envoy-config") && !plain.contains("envoy-stats-ingress"));
+    let dep = find_obj(&yaml_docs(&plain), "Deployment", "broker");
+    assert!(pod_spec(&dep)["initContainers"].is_null());
+    assert_eq!(pod_spec(&dep)["containers"].as_sequence().unwrap().len(), 1);
+    let with = envoy_overlay_render("production");
+    assert!(
+        with.contains("name: envoy-config") && with.contains("name: envoy-stats-ingress"),
+        "positive control"
+    );
+}
