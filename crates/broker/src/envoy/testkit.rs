@@ -404,6 +404,8 @@ pub struct AlsRecord {
     pub code: u32,
     pub authority: String,
     pub slot: Option<String>,
+    /// The logged `x-kubeclaw-slot` request header (empty in practice: see `SLOT_CARRIER`).
+    pub slot_header: Option<String>,
     pub req_bytes: u64,
     pub resp_bytes: u64,
     pub request_id: String,
@@ -535,6 +537,11 @@ impl AccessLogService for AlsSvc {
                     code: resp.response_code.unwrap_or(0),
                     authority: req.authority.clone(),
                     slot: slot_of(e),
+                    slot_header: e
+                        .request
+                        .as_ref()
+                        .and_then(|r| r.request_headers.get("x-kubeclaw-slot"))
+                        .cloned(),
                     req_bytes: req.request_body_bytes,
                     resp_bytes: resp.response_body_bytes,
                     request_id: req.request_id.clone(),

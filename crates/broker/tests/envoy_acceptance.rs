@@ -112,6 +112,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Arc<Mutex
             .find(|(k, _)| k == "content-length")
             .and_then(|(_, v)| v.parse().ok())
             .unwrap_or(0);
+        // Recorded when the HEAD is parsed: an upstream that was reached at all is seen,
+        // whether or not the body ever completes.
+        seen.lock().unwrap().push(Seen { headers });
         let mut got = carry.len().min(cl);
         carry.drain(..got);
         let mut buf = vec![0u8; 65536];
@@ -122,7 +125,6 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Arc<Mutex
                 Ok(n) => got += n,
             }
         }
-        seen.lock().unwrap().push(Seen { headers });
         if let Some(ms) = target
             .strip_prefix("/stall?ms=")
             .and_then(|v| v.parse::<u64>().ok())
@@ -198,15 +200,19 @@ async fn spawn_echo() -> (u16, tokio::task::JoinHandle<()>) {
     (port, task)
 }
 
-/// A WebSocket echo server (axum); records the handshake request headers.
+/// A WebSocket echo server (axum) behind a counting front: every ACCEPTED
+/// connection is recorded as `["<conn>"]` (so "the upstream was never reached"
+/// cannot be vacuous), and the handshake's header names follow as one entry.
 async fn spawn_ws() -> (
     u16,
     Arc<Mutex<Vec<Vec<String>>>>,
     tokio::task::JoinHandle<()>,
 ) {
     use axum::extract::ws::{Message, WebSocketUpgrade};
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
+    let back = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let back_port = back.local_addr().unwrap().port();
+    let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = front.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
     let seen2 = seen.clone();
     let app =
@@ -227,8 +233,22 @@ async fn spawn_ws() -> (
                 })
             }
         });
+    let seen3 = seen.clone();
     let task = tokio::spawn(async move {
-        let _ = axum::serve(l, app).await;
+        tokio::spawn(async move {
+            let _ = axum::serve(back, app).await;
+        });
+        loop {
+            let Ok((mut c, _)) = front.accept().await else {
+                return;
+            };
+            seen3.lock().unwrap().push(vec!["<conn>".into()]);
+            tokio::spawn(async move {
+                if let Ok(mut b) = TcpStream::connect(("127.0.0.1", back_port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut b).await;
+                }
+            });
+        }
     });
     (port, seen, task)
 }
@@ -378,8 +398,19 @@ async fn get(port: u16, target: &str, headers: &[(&str, &str)]) -> Resp {
 }
 
 async fn connect_head(port: u16, token: &str, target: &str) -> (TcpStream, Resp) {
+    connect_head_with(port, token, target, &[]).await
+}
+
+async fn connect_head_with(
+    port: u16,
+    token: &str,
+    target: &str,
+    extra: &[(&str, &str)],
+) -> (TcpStream, Resp) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let head = req("CONNECT", target, &[("x-kubeclaw-token", token)], None);
+    let mut hs = vec![("x-kubeclaw-token", token)];
+    hs.extend_from_slice(extra);
+    let head = req("CONNECT", target, &hs, None);
     s.write_all(&head).await.unwrap();
     let mut carry = Vec::new();
     let head = read_head(&mut s, &mut carry)
@@ -419,19 +450,20 @@ async fn connect_head(port: u16, token: &str, target: &str) -> (TcpStream, Resp)
 }
 
 async fn ws_handshake(port: u16, token: &str) -> (TcpStream, Resp) {
+    ws_handshake_with(port, token, &[]).await
+}
+
+async fn ws_handshake_with(port: u16, token: &str, extra: &[(&str, &str)]) -> (TcpStream, Resp) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let head = req(
-        "GET",
-        "/ws",
-        &[
-            ("upgrade", "websocket"),
-            ("connection", "Upgrade"),
-            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
-            ("sec-websocket-version", "13"),
-            ("x-kubeclaw-token", token),
-        ],
-        None,
-    );
+    let mut hs = vec![
+        ("upgrade", "websocket"),
+        ("connection", "Upgrade"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+        ("x-kubeclaw-token", token),
+    ];
+    hs.extend_from_slice(extra);
+    let head = req("GET", "/ws", &hs, None);
     s.write_all(&head).await.unwrap();
     let mut carry = Vec::new();
     let head = read_head(&mut s, &mut carry)
@@ -821,25 +853,26 @@ async fn r3_route_selection_and_idle_timeouts_by_class() {
         "{}",
         env.envoy.logs()
     );
-    // A tls_public response that pauses 4 s fails (idle 2 s).
-    let r = send(
-        env.ports.http,
-        req(
-            "GET",
-            "/stall?ms=4000",
-            &[("x-kubeclaw-token", "tls-public")],
-            None,
-        ),
-        Duration::from_secs(15),
+    // A tls_public response that pauses 4 s is CUT by the 2 s public idle: the head
+    // arrives (200) and the body is truncated to the first five bytes.
+    let (head, body) = raw_stall(env.ports.http, "tls-public", 4000).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "01234", "public idle must truncate the stalled body");
+    eventually(
+        "an SI/UT flag for the cut public stream",
+        Duration::from_secs(10),
+        || {
+            env.authz
+                .als()
+                .into_iter()
+                .find(|r| r.flags.iter().any(|f| f == "SI" || f == "UT"))
+        },
     )
     .await;
-    if let Ok(r) = r {
-        assert_ne!(
-            r.text(),
-            "0123456789",
-            "public idle must cut the stall: {r:?}"
-        );
-    }
+    // Control: the same stall through the non-public tls class (idle 0) completes.
+    let (head, body) = raw_stall(env.ports.http, "tls-a", 4000).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "0123456789", "the tls class must not be cut");
     // connect_timeout per cluster, read back from the config dump.
     let dump = env.envoy.admin_get("/config_dump").unwrap();
     let v: serde_json::Value = serde_json::from_str(&dump).expect("config dump json");
@@ -906,6 +939,12 @@ async fn m1_slot_header_and_request_id_survive_upstream_stripping_in_the_access_
     })
     .await;
     assert_eq!(rec.request_id, "R1");
+    // Why the fallback exists: the logged request header is EMPTY (the upstream filter's
+    // removal reaches the access log), while dynamic metadata carries the slot.
+    assert_eq!(
+        rec.slot_header, None,
+        "the header carrier works: SLOT_CARRIER can be Header"
+    );
     // Decided fallback: the slot rides ext_authz dynamic metadata, not a logged header.
     assert_eq!(SLOT_CARRIER, SlotCarrier::DynamicMetadata);
 }
@@ -1050,6 +1089,32 @@ async fn m6_uid_65532_read_only_root_disable_hot_restart_ready_and_live() {
     .unwrap();
     assert_eq!(post.status, 404);
     assert!(envoy.is_running());
+}
+
+/// GET /stall through `token`, reading until EOF or reset (never failing on a reset):
+/// returns the response head and whatever body arrived.
+async fn raw_stall(port: u16, token: &str, ms: u64) -> (String, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(&req(
+        "GET",
+        &format!("/stall?ms={ms}"),
+        &[("x-kubeclaw-token", token)],
+        None,
+    ))
+    .await
+    .unwrap();
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        match tokio::time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => all.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&all).to_string();
+    let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    (h.to_string(), b.to_string())
 }
 
 fn slot_records(authz: &ScriptedAuthz, slot: &str) -> Vec<AlsRecord> {
@@ -1279,6 +1344,10 @@ async fn r2_3_and_m3_san_per_name_on_a_shared_ip_and_ws_buffer_exemption() {
     assert_eq!(ws_echo(&mut ws, "hi").await, "hi");
     // POST + upgrade with a body over the cap: 413, upstream never reached.
     let hits = _ws.lock().unwrap().len();
+    assert!(
+        hits >= 2,
+        "the WS upstream counter is live (connection + handshake): {hits}"
+    );
     let mut payload = req(
         "POST",
         "/ws",
@@ -1319,24 +1388,14 @@ async fn r2_3_and_m3_san_per_name_on_a_shared_ip_and_ws_buffer_exemption() {
     ))
     .await
     .unwrap();
+    // Held by the buffer filter: no response at all, and the upstream is never dialled.
     let r = tokio::time::timeout(Duration::from_secs(4), read_response(&mut s)).await;
-    eprintln!(
-        "WS toward tls_public: {:?}; upstream saw {} more requests",
-        r.as_ref().map(|r| r.as_ref().map(|r| r.status)),
-        tls.seen().len() - upstream_before
+    assert!(r.is_err(), "a public-class WS must be held, got {r:?}");
+    assert_eq!(
+        tls.seen().len(),
+        upstream_before,
+        "held by the buffer, upstream untouched"
     );
-    match r {
-        Err(_) => assert_eq!(
-            tls.seen().len(),
-            upstream_before,
-            "held by the buffer, upstream untouched"
-        ),
-        Ok(r) => assert_ne!(
-            r.map(|r| r.status).unwrap_or(0),
-            101,
-            "a public-class WS must not complete"
-        ),
-    }
 }
 
 /// Names Envoy would honour or the platform keeps internal; none may reach
@@ -1358,7 +1417,9 @@ async fn strip_first_removes_every_client_x_envoy_and_internal_header_on_every_r
     let plain = spawn_http(None, None).await;
     let pki = pki(&["a.test"]);
     let tls = spawn_http(Some(pki.server.clone()), None).await;
-    let t = targets(&plain, &tls, 0, 0);
+    let (echo, _e) = spawn_echo().await;
+    let (wsp, ws_seen, _wt) = spawn_ws().await;
+    let t = targets(&plain, &tls, wsp, echo);
     let env = start_env(token_handler(t), |_| {}, pki.ca_pem.clone(), 2).await;
     let mut headers: Vec<(&str, &str)> = CLIENT_INTERNAL.to_vec();
     headers.push(("x-kubeclaw-delegation", "d"));
@@ -1403,6 +1464,50 @@ async fn strip_first_removes_every_client_x_envoy_and_internal_header_on_every_r
             .get("x-kubeclaw-delegation"),
         Some("d")
     );
+    // The CONNECT and WebSocket routes strip them too (authz and the WS upstream see none).
+    let mut extra = CLIENT_INTERNAL.to_vec();
+    extra.push(("x-kubeclaw-delegation", "d"));
+    let (_tunnel, c) =
+        connect_head_with(env.ports.connect(), "connect", "e.test:443", &extra).await;
+    assert_eq!(c.status, 200, "{}", env.envoy.logs());
+    let reqs = env.authz.requests();
+    let connect_req = reqs
+        .iter()
+        .rev()
+        .find(|r| method_of(r) == "CONNECT")
+        .expect("a CONNECT check");
+    for (k, _) in CLIENT_INTERNAL {
+        assert!(
+            header_values(connect_req, k).is_empty(),
+            "CONNECT authz saw {k}"
+        );
+    }
+    assert_eq!(
+        header_values(connect_req, "x-kubeclaw-delegation"),
+        vec!["d".to_string()]
+    );
+    let (_ws, h) = ws_handshake_with(env.ports.http, "ws", &extra).await;
+    assert_eq!(h.status, 101, "{}", env.envoy.logs());
+    let reqs = env.authz.requests();
+    let ws_req = reqs.last().unwrap();
+    for (k, _) in CLIENT_INTERNAL {
+        assert!(header_values(ws_req, k).is_empty(), "WS authz saw {k}");
+    }
+    let names = ws_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.first().map(String::as_str) != Some("<conn>"))
+        .cloned()
+        .expect("ws handshake reached the upstream");
+    for (k, _) in CLIENT_INTERNAL {
+        assert!(
+            !names.iter().any(|n| n == k),
+            "{k} reached the WS upstream: {names:?}"
+        );
+    }
+    assert!(names.iter().any(|n| n == "x-kubeclaw-delegation"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
