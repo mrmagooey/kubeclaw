@@ -60,6 +60,8 @@ pub mod api {
     }
 }
 
+pub mod slots;
+
 #[cfg(feature = "test-support")]
 pub mod testkit;
 

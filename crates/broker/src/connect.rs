@@ -141,6 +141,17 @@ impl TunnelConcurrency {
         })
     }
 
+    /// Envoy plane re-adoption (N3): counts a slot an access-log entry reports for a stream this broker no longer
+    /// holds a permit for. No cap check: the rebuilt count may exceed the cap, and new requests are then refused
+    /// until it drains.
+    pub(crate) fn adopt(arc: &Arc<TunnelConcurrency>, key: &str) -> TunnelPermit {
+        *arc.counts.lock().unwrap().entry(key.to_string()).or_insert(0) += 1;
+        TunnelPermit {
+            concurrency: arc.clone(),
+            entry_id: key.to_string(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_keys(&self) -> usize {
         self.counts.lock().unwrap().len()
