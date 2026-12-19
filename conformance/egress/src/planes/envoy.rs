@@ -82,6 +82,7 @@ impl Drop for Guard {
 struct EnvoyObs {
     process: ProcessObs,
     container: Arc<EnvoyContainer>,
+    stats: SocketAddr,
 }
 
 impl Observe for EnvoyObs {
@@ -91,11 +92,29 @@ impl Observe for EnvoyObs {
     fn events(&self, entry: &str) -> Vec<EgressEvent> {
         self.process.events(entry)
     }
+    /// The access log reaches the decision service after the client has its response, and a request's `ok` outcome is
+    /// counted from it (the Rust plane counts before the response ends). A read therefore waits, bounded, until two
+    /// samples 10 ms apart agree: loopback delivery is far inside that.
     fn metrics(&self) -> String {
-        self.process.metrics()
+        let mut last = self.process.metrics();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(10));
+            let now = self.process.metrics();
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        last
     }
     fn log_text(&self) -> String {
         format!("{}\n{}", self.process.log_text(), self.container.logs())
+    }
+    fn aux_addr(&self, name: &str) -> Option<SocketAddr> {
+        (name == "stats").then_some(self.stats)
+    }
+    fn wire_entries(&self) -> Vec<Vec<u8>> {
+        kubeclaw_broker::envoy::testkit::als_wire()
     }
 }
 
@@ -106,6 +125,7 @@ impl Observe for EnvoyObs {
 /// start one plane instance at a time.
 pub struct EnvoyPlane {
     heap: Option<u64>,
+    roots: Option<String>,
     starts: Mutex<Vec<std::sync::Weak<Mutex<Option<Services>>>>>,
 }
 
@@ -113,6 +133,7 @@ impl EnvoyPlane {
     pub fn new() -> EnvoyPlane {
         EnvoyPlane {
             heap: None,
+            roots: None,
             starts: Mutex::new(Vec::new()),
         }
     }
@@ -120,6 +141,12 @@ impl EnvoyPlane {
     /// Renders `max_heap_size_bytes` as `bytes` instead of the production 1280 MiB.
     pub fn with_heap(mut self, bytes: u64) -> EnvoyPlane {
         self.heap = Some(bytes);
+        self
+    }
+
+    /// Uses `pem` as the trust bundle of the `tls` clusters instead of the fixture's CA (the synthesized-anchor test).
+    pub fn with_roots(mut self, pem: String) -> EnvoyPlane {
+        self.roots = Some(pem);
         self
     }
 
@@ -218,6 +245,24 @@ async fn wait_ready(
     }
 }
 
+/// One `GET /healthz` through the listener (a control route: never audited or metered), so Envoy has opened its
+/// access-log stream to the decision service before a case's first request ends: the first stream's setup would
+/// otherwise delay that request's metric past the response.
+async fn warm_up(workload: SocketAddr) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(workload).await?;
+    s.write_all(b"GET /healthz HTTP/1.1\r\nhost: warm\r\nconnection: close\r\n\r\n")
+        .await?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut raw)).await??;
+    anyhow::ensure!(
+        raw.starts_with(b"HTTP/1.1 200"),
+        "warm-up /healthz answered {:?}",
+        String::from_utf8_lossy(&raw[..raw.len().min(40)])
+    );
+    Ok(())
+}
+
 /// The last 40 lines of a container log.
 fn log_tail(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
@@ -244,6 +289,7 @@ impl DataPlane for EnvoyPlane {
 
     async fn start(&self, fx: Fixtures) -> anyhow::Result<PlaneHandle> {
         init_process();
+        kubeclaw_broker::envoy::testkit::clear_als_wire();
         let ports = Ports::new();
         let loopback = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         let binds = EnvoyBinds {
@@ -253,7 +299,11 @@ impl DataPlane for EnvoyPlane {
         };
         // The test plane's roots file is the fixture CA itself; the synthesized-roots path is Task 10's.
         // Envoy refuses an empty roots file, so a case without an upstream CA gets a throwaway one (no upstream uses it).
-        let roots = fx.ca_pem.clone().unwrap_or_else(placeholder_ca);
+        let roots = self
+            .roots
+            .clone()
+            .or_else(|| fx.ca_pem.clone())
+            .unwrap_or_else(placeholder_ca);
         let idle = idle_secs(fx.idle_timeout);
         let state = build_state(fx)?;
 
@@ -275,9 +325,11 @@ impl DataPlane for EnvoyPlane {
         let container = Arc::new(EnvoyContainer::start(cfg, Mounts::new(roots))?);
         guard.container = Some(container.clone());
         wait_ready(&container, loopback(ports.health), binds.authz).await?;
+        warm_up(loopback(ports.http)).await?;
         let obs = Arc::new(EnvoyObs {
             process: ProcessObs,
             container,
+            stats: loopback(ports.stats),
         });
         Ok(PlaneHandle::new(loopback(ports.http), obs, guard))
     }

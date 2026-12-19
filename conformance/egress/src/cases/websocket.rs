@@ -10,7 +10,7 @@ use kubeclaw_broker::{CatalogEntry, Destination};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use crate::client::{ws_echo_roundtrip, ws_handshake, RawResp};
+use crate::client::{send_raw, ws_echo_roundtrip, ws_handshake, RawResp};
 use crate::contract::WS_CAP;
 use crate::fixtures::{local_ip, slug, tunnel_entry, ws_entry, Fixtures};
 use crate::plane::{wait_audit, wait_event_matching, DataPlane, WAIT};
@@ -33,6 +33,7 @@ pub fn cases() -> Vec<Case> {
         case!(ws_upgrade_echo_and_stamping),
         case!(ws_101_response_headers_allow_list),
         case!(ws_refusals),
+        case!(websocket_handshake_chunked_body_is_refused),
         case!(websocket_routing_headers_stripped),
         case!(ws_destination_policy),
         case!(ws_cap_8_per_entry_and_release),
@@ -321,6 +322,30 @@ fn ws_refusals(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
             controls,
             "a refused handshake reached the upstream"
         );
+    }
+    .boxed()
+}
+
+/// A handshake that announces a chunked body (and sends one) is refused like one that announces a content-length: the
+/// Rust plane refuses any `transfer-encoding` before it dials. A control handshake on the same entry is upgraded first.
+fn websocket_handshake_chunked_body_is_refused(plane: &dyn DataPlane) -> BoxFuture<'_, ()> {
+    async move {
+        let up = spawn_ws_echo(None).await;
+        let (fx, id) = ws_fixtures("websocket_handshake_chunked_body_is_refused", &up);
+        let token = fx.token("job-1", "user:alice", &[&id]);
+        let handle = plane.start(fx).await.expect("plane starts");
+        drop(open(handle.workload, &id, &token, "control").await);
+        let raw = format!(
+            "GET /{id}/chat HTTP/1.1\r\nhost: broker\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n{TOKEN}: {token}\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        );
+        let r = send_raw(handle.workload, raw.as_bytes())
+            .await
+            .expect("response");
+        assert_eq!(
+            (r.status, r.text().as_str()),
+            (400, "websocket handshake must not carry a body")
+        );
+        assert_eq!(up.hits(), 1, "a refused handshake reached the upstream");
     }
     .boxed()
 }

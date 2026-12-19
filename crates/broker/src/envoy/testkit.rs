@@ -749,3 +749,64 @@ pub async fn eventually<T>(what: &str, deadline: Duration, mut f: impl FnMut() -
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Access-log wire recorder (conformance: the stamped-credential scan)
+// ---------------------------------------------------------------------------
+
+static ALS_WIRE: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// Called by the access-log consumer for every entry it receives: keeps the entry's protobuf bytes so a test can scan
+/// what crossed the loopback gRPC stream. Never formatted, never printed.
+pub fn record_als_entry(entry: &super::api::envoy::data::accesslog::v3::HttpAccessLogEntry) {
+    use prost::Message;
+    ALS_WIRE.lock().unwrap().push(entry.encode_to_vec());
+}
+
+/// Forgets every recorded entry (a plane start does this).
+pub fn clear_als_wire() {
+    ALS_WIRE.lock().unwrap().clear();
+}
+
+/// The recorded entries, each as its protobuf bytes.
+pub fn als_wire() -> Vec<Vec<u8>> {
+    ALS_WIRE.lock().unwrap().clone()
+}
+
+/// What a carried-item test reads of a recorded access-log entry.
+#[derive(Clone, Debug)]
+pub struct AlsSummary {
+    pub route_name: String,
+    pub response_code: u32,
+    pub response_code_details: String,
+    /// The request path as the entry holds it (test memory only; never printed by the harness).
+    pub path: String,
+}
+
+/// The recorded entries, decoded.
+pub fn als_summaries() -> Vec<AlsSummary> {
+    use super::api::envoy::data::accesslog::v3::HttpAccessLogEntry;
+    use prost::Message;
+    als_wire()
+        .iter()
+        .filter_map(|b| HttpAccessLogEntry::decode(b.as_slice()).ok())
+        .map(|e| AlsSummary {
+            route_name: e
+                .common_properties
+                .as_ref()
+                .map(|c| c.route_name.clone())
+                .unwrap_or_default(),
+            response_code: e
+                .response
+                .as_ref()
+                .and_then(|r| r.response_code)
+                .unwrap_or(0),
+            response_code_details: e
+                .response
+                .as_ref()
+                .map(|r| r.response_code_details.clone())
+                .unwrap_or_default(),
+            path: e.request.map(|r| r.path).unwrap_or_default(),
+        })
+        .collect()
+}

@@ -28,9 +28,13 @@ log sinks are process-global.
 | `Errors` | `cases/errors.rs` | statuses and bodies of every refusal, token reading, body and head limits, hop-by-hop |
 | `Headers` | `cases/headers.rs` | request-target forms, the exact upstream header set, internal-looking client headers, strips |
 | `Observability` | `cases/observe.rs` | audit line formats, egress events, metric deltas, no secret or token in any log, event or audit line |
+| `Errors` (codec) | `cases/codec.rs` | what the HTTP codec answers for malformed or odd request bytes before any handler (`errors_codec_*`) |
+| `Envoy` | `cases/envoy.rs` | Envoy-only (`Scope::Only(&["envoy"])`): client routing headers ignored, SAN per name, resolver before dial, stats listener, no stamped credential in logs or the access-log wire, Envoy's codec answers pinned |
 
 Client `x-envoy-*`, `x-kubeclaw-cluster`, `x-kubeclaw-slot` and `Connection`-nominated request headers are stripped on
-every route (R10); other `x-kubeclaw-*` headers (such as `x-kubeclaw-delegation`) and `x-request-id` are forwarded.
+every route (R10); other `x-kubeclaw-*` headers (such as `x-kubeclaw-delegation`) and `x-request-id` are forwarded on
+BOTH planes (the Envoy HCM has `generate_request_id: false` and `preserve_external_request_id: true`; the slot is minted
+by the decision service, so a client-chosen request id is harmless).
 
 Measured constants live in `contract.rs` (`REQUEST_HEAD_LIMIT_BYTES`, the limits and timeouts, checked against the
 broker by a unit test) and `cases/headers.rs` (`EXPECTED_STATIC_UPSTREAM_HEADERS`). `grep -rn SPEC-DELTA` lists every
@@ -42,7 +46,16 @@ The Rust-plane suite runs inside `scripts/ci.sh test-core` (it is a workspace me
 (`scripts/ci.sh conformance-envoy`, needs docker and the pre-pulled `envoyproxy/envoy:distroless-v1.40.2`) runs the same
 cases against the Envoy plane (`planes/envoy.rs`, tests `tests/envoy_plane.rs`, all `#[ignore]`): the decision service
 runs in the test process, Envoy in a `kc-n3-*` container on free loopback ports, and the plane is ready only when Envoy
-`/ready` is 200 and the gRPC port accepts. A missing docker fails the job, it never skips.
+`/ready` is 200 and the gRPC port accepts. A missing docker fails the job, it never skips. The job runs the nine
+`envoy_plane_*` area tests (the eight areas and `Envoy`), `tests/envoy_carries.rs` (the synthesized trust anchors of an
+ECDSA and an RSA CA, the control route's access-log entry, Envoy's own 413, a handshake with a body) and the Envoy
+acceptance and config-lint tests of the broker crate.
+
+The Envoy plane differs from the Rust plane in when it knows things: the access log reaches the decision service after
+the client has its response, so `EnvoyObs::metrics()` waits (bounded) until two samples 10 ms apart agree, and a start
+sends one `GET /healthz` so the access-log stream is open before a case's first request ends. Envoy's own local replies
+(a codec refusal, the 413 of the body cap, a CONNECT refusal) are shaped by `local_reply_config` and the response Lua
+filter of `crates/broker/envoy/envoy.yaml` to carry the Rust plane's status and body.
 
 ## Add a case
 
@@ -104,4 +117,16 @@ allow-list line with a reason. The cases:
 ## Allow-list
 
 `allowlist::DIVERGENCES` entries name a plane, a case and a non-empty reason. The case is skipped for that plane and
-listed in the report. The list for `rust` stays empty. Entries naming an unknown plane or case fail a test.
+listed in the report. The list for `rust` stays empty. Entries naming an unknown plane or case fail a test. Every line
+says in its reason whether the spec 6.3 allow-list (or a controller ruling) approved it or it is a NEW-DIVERGENCE that
+needs review. The list for `envoy` as it stands:
+
+| Case | Why Envoy differs |
+|---|---|
+| `path_body_form_stamped`, `path_basic_stamped`, `path_json_body_stamped`, `dynamic_positions_stamped` | body credential positions: ext_authz never sees the body, so the request is refused 403 `unsupported_position` (spec 6.3, D4; pre-approved) |
+| `error_request_header_limit_recorded` | `max_request_headers_kb: 496` measures 507 828 bytes on Envoy against hyper's 507 904 (pre-approved ruling: fail closed) |
+| `errors_codec_laxity_differences` | Envoy's codec reads missing/odd `Host`, `content-length` with `chunked`, HTTP/1.0, double spaces, broken chunks and asterisk-form differently from hyper; pinned by `envoy_codec_answers_are_pinned` (NEW-DIVERGENCE) |
+| `websocket_handshake_chunked_body_is_refused` | the codec hides `transfer-encoding: chunked` from ext_authz and ext_authz does not buffer an upgrade's body (NEW-DIVERGENCE) |
+| `envoy_query_stamped_value_absent_from_access_log_wire` | Envoy puts the request path as it ends (the query-stamped one) into the access-log entry it sends to the decision service on loopback; no setting omits it (NEW-DIVERGENCE) |
+
+The multi-address fallback, 503 `overloaded` and cap-restart cases of Task 11 are the other pre-approved lines.

@@ -86,6 +86,12 @@ fn certificate_for(index: usize, anchor: &rustls::pki_types::TrustAnchor<'_>) ->
     tlv(0x30, &cat(&[&tbs, SIG_ALG, &signature]))
 }
 
+/// The PEM of the certificate synthesized for one trust anchor: what [`bundle`] writes for every webpki root (the
+/// carried-item test hands it the anchor of a CA it made, to prove Envoy accepts the synthesis).
+pub fn anchor_pem(index: usize, anchor: &rustls::pki_types::TrustAnchor<'_>) -> String {
+    pem(&certificate_for(index, anchor))
+}
+
 fn pem(der: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -125,7 +131,7 @@ fn pem_certificates(raw: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
 pub fn bundle(extra_bundle: Option<&[u8]>) -> anyhow::Result<String> {
     let mut out = String::new();
     for (i, anchor) in webpki_roots::TLS_SERVER_ROOTS.iter().enumerate() {
-        out.push_str(&pem(&certificate_for(i, anchor)));
+        out.push_str(&anchor_pem(i, anchor));
     }
     if let Some(raw) = extra_bundle {
         let certs = pem_certificates(raw)?;

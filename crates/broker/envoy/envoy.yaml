@@ -86,11 +86,39 @@ static_resources:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.grpc.v3.HttpGrpcAccessLogConfig
               common_config:
                 log_name: http
+                # No batching: an entry is sent as its stream ends, so audit lines and metrics follow the request
+                # in order and promptly (audit_one_line_per_path_request, audit_public_and_dynamic_line_formats).
+                buffer_size_bytes: 0
                 transport_api_version: V3
                 grpc_service: {envoy_grpc: {cluster_name: authz}}
               additional_request_headers_to_log: [x-kubeclaw-slot]
           local_reply_config:
             mappers:
+            # The decision's own refusals (ext_authz denials, flag UAEX) keep their status, body and headers: the
+            # first matching mapper wins and this one changes nothing.
+            - filter:
+                response_flag_filter: {flags: ["UAEX"]}
+            # connect_tunnel_refusals_are_empty_bodies (C11, C5): the 400 Envoy's own codec or HCM answers for a
+            # malformed request (e.g. a CONNECT authority without a port; the request headers are not available to a
+            # mapper there, and no response flag is set yet) is empty, as hyper answers on the Rust plane.
+            - filter:
+                status_code_filter: {comparison: {op: EQ, value: {default_value: 400, runtime_key: kc.local_reply_400}}}
+              status_code: 400
+              body: {inline_string: ""}
+              body_format_override:
+                text_format_source: {inline_string: ""}
+            # errors_codec_refusals_match (C5): a Transfer-Encoding Envoy does not implement (501) and an HTTP version
+            # it does not speak (426: HTTP/1.0 and unknown versions) are the 400 hyper answers on the Rust plane
+            # (except HTTP/1.0, which hyper serves: errors_codec_laxity_differences).
+            - filter:
+                or_filter:
+                  filters:
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 501, runtime_key: kc.local_reply_501}}}
+                  - status_code_filter: {comparison: {op: EQ, value: {default_value: 426, runtime_key: kc.local_reply_426}}}
+              status_code: 400
+              body: {inline_string: ""}
+              body_format_override:
+                text_format_source: {inline_string: ""}
             - filter:
                 and_filter:
                   filters:
@@ -122,12 +150,17 @@ static_resources:
                 text_format_source: {inline_string: "overloaded"}
                 content_type: text/plain
           http_filters:
-          # 1. strip-first: every client x-envoy-* and the two internal names.
+          # 1. strip-first: every client x-envoy-* and the two internal names (request flow); and the
+          #    response-flow rules of the Rust plane (see the comments in envoy_on_response).
           - name: envoy.filters.http.lua
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
               default_source_code:
                 inline_string: |
+                  local ws101 = {
+                    ["upgrade"] = true, ["connection"] = true, ["sec-websocket-accept"] = true,
+                    ["sec-websocket-protocol"] = true, ["sec-websocket-extensions"] = true, ["date"] = true,
+                  }
                   function envoy_on_request(handle)
                     local headers = handle:headers()
                     local drop = {}
@@ -139,6 +172,48 @@ static_resources:
                     end
                     for _, key in ipairs(drop) do
                       headers:remove(key)
+                    end
+                    -- remembered for the response flow
+                    local meta = handle:streamInfo():dynamicMetadata()
+                    meta:set("kc", "upgrade", headers:get("upgrade") ~= nil)
+                    meta:set("kc", "head", headers:get(":method") == "HEAD")
+                  end
+                  function envoy_on_response(handle)
+                    local headers = handle:headers()
+                    local meta = handle:streamInfo():dynamicMetadata()
+                    local status = headers:get(":status")
+                    -- Only answers an upstream gave: the decision's own refusals (local replies) have no slot.
+                    local from_upstream = meta:get("envoy.filters.http.ext_authz") ~= nil
+                    if status == "101" and from_upstream and not meta:get("kc").upgrade then
+                      local drop = {}
+                      for key, _ in pairs(headers) do
+                        if string.sub(key, 1, 1) ~= ":" then
+                          drop[#drop + 1] = key
+                        end
+                      end
+                      for _, key in ipairs(drop) do
+                        headers:remove(key)
+                      end
+                      headers:replace(":status", "502")
+                      headers:add("content-type", "text/plain; charset=utf-8")
+                      handle:body():setBytes("upstream request failed")
+                    elseif status == "101" and from_upstream then
+                      -- websocket_today_101_carries_date, ws_101_response_headers_allow_list: only the upgrade
+                      -- headers (and date) of an upstream 101 reach the workload (the Rust plane's allow-list).
+                      local drop = {}
+                      for key, _ in pairs(headers) do
+                        local k = string.lower(key)
+                        if string.sub(k, 1, 1) ~= ":" and not ws101[k] then
+                          drop[#drop + 1] = key
+                        end
+                      end
+                      for _, key in ipairs(drop) do
+                        headers:remove(key)
+                      end
+                    elseif from_upstream and not meta:get("kc").head and status ~= "204" and status ~= "304" then
+                      -- path_response_headers_stripped: the Rust plane re-frames every body as chunked and never
+                      -- forwards the upstream's content-length; without it Envoy chunks the response as well.
+                      headers:remove("content-length")
                     end
                   end
           # 2. the decision service.

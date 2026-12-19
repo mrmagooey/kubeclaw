@@ -1279,3 +1279,76 @@ fn the_raw_path_bytes_are_parsed_not_a_lossy_string() {
     let m = to_request_meta(&get("/e/caf\u{e9}", &[])).unwrap();
     assert_eq!(m.target, "/e/caf\u{e9}");
 }
+
+const WS_HANDSHAKE: [(&str, &[u8]); 4] = [
+    ("upgrade", b"websocket"),
+    ("connection", b"upgrade"),
+    ("sec-websocket-version", b"13"),
+    ("sec-websocket-key", b"k"),
+];
+
+/// C10 (M3): the Rust plane refuses a WebSocket handshake that carries a body (`content-length` above 0 or any
+/// `transfer-encoding`) with 400 before it decides anything; the adapter answers the same, whatever the size.
+#[tokio::test]
+async fn websocket_handshake_with_a_body_is_a_400_like_the_rust_plane() {
+    let r = rig();
+    let t = r.token("user:alice", &["s-hdr"]);
+    let with = |extra: (&'static str, &'static [u8])| {
+        let mut h: Vec<(&str, &[u8])> = WS_HANDSHAKE.to_vec();
+        h.push(extra);
+        h
+    };
+    for extra in [
+        ("content-length", &b"5"[..]),
+        ("content-length", &b"9437184"[..]),
+        ("transfer-encoding", &b"chunked"[..]),
+    ] {
+        let mut headers = with(extra);
+        headers.push(("x-kubeclaw-token", t.as_bytes()));
+        let resp = r.check(get("/s-hdr/chat", &headers)).await;
+        assert_eq!(
+            deny_status(&resp),
+            (400, "websocket handshake must not carry a body".to_string()),
+            "{extra:?}"
+        );
+    }
+    // No body: the decision answers (this entry is not a websocket entry).
+    let mut headers = with(("content-length", &b"0"[..]));
+    headers.push(("x-kubeclaw-token", t.as_bytes()));
+    let resp = r.check(get("/s-hdr/chat", &headers)).await;
+    assert_eq!(deny_status(&resp).0, 403);
+}
+
+fn counted(entry: &str, outcome: &str) -> f64 {
+    let series =
+        format!("kubeclaw_broker_requests_total{{entry=\"{entry}\",outcome=\"{outcome}\"}} ");
+    crate::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(series.as_str()))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// C8: an adapter-level 400 is counted as the Rust plane counts the same request. A CONNECT whose authority the
+/// handler cannot use is `none`/`bad_request` there (`connect::handle` records every response); a request line hyper
+/// refuses before any handler is counted nowhere.
+#[tokio::test]
+async fn adapter_level_400s_are_counted_as_the_rust_plane_counts_them() {
+    let r = rig();
+    let before = counted("none", "bad_request");
+    let resp = r.check(check_req("CONNECT", "", "no-port", &[])).await;
+    assert_eq!(deny_status(&resp).0, 400);
+    assert_eq!(counted("none", "bad_request"), before + 1.0, "CONNECT");
+    // An authority hyper refuses itself is counted nowhere.
+    let resp = r.check(check_req("CONNECT", "", "a b:443", &[])).await;
+    assert_eq!(deny_status(&resp).0, 400);
+    let resp = r.check(get("/e/x y", &[])).await;
+    assert_eq!(deny_status(&resp).0, 400);
+    let resp = r.check(get("", &[])).await;
+    assert_eq!(deny_status(&resp).0, 400);
+    assert_eq!(
+        counted("none", "bad_request"),
+        before + 1.0,
+        "a request line hyper refuses is not counted"
+    );
+}

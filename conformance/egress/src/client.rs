@@ -188,6 +188,37 @@ pub async fn send(addr: SocketAddr, req: RawReq) -> anyhow::Result<RawResp> {
     build_response(&raw)
 }
 
+/// Writes `bytes` verbatim (no normalisation, no added headers) and returns the first response: the head and as many
+/// body bytes as its `content-length` promises (or everything up to the close). For requests a codec may refuse.
+pub async fn send_raw(addr: SocketAddr, bytes: &[u8]) -> anyhow::Result<RawResp> {
+    let mut stream = dial(addr).await?;
+    stream.write_all(bytes).await.context("write")?;
+    let read = async {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(end) = find_head_end(&raw) {
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok());
+                if want.is_some_and(|n| raw.len() >= end + 4 + n) {
+                    return raw;
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return raw,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    let raw = tokio::time::timeout(WAIT, read)
+        .await
+        .context("response timed out")?;
+    build_response(&raw)
+}
+
 /// Reads one byte at a time to the end of the head so no byte after it is consumed.
 async fn read_head(stream: &mut TcpStream) -> anyhow::Result<String> {
     let mut buf = Vec::new();

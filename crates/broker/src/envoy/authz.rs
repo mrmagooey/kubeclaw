@@ -457,6 +457,46 @@ fn refuse_allow(allow: &Allow) -> Option<Deny> {
     None
 }
 
+/// Whether a CONNECT's authority is one hyper delivers to the handler (it parses as an authority), so that the Rust
+/// plane's CONNECT handler is the one that answered its 400 (and counted it). `false` for a non-CONNECT and for an
+/// authority hyper itself refuses.
+fn connect_refused_by_handler(req: &CheckRequest) -> bool {
+    let Some(http) = req
+        .attributes
+        .as_ref()
+        .and_then(|a| a.request.as_ref())
+        .and_then(|r| r.http.as_ref())
+    else {
+        return false;
+    };
+    if pseudo(http, ":method").unwrap_or(http.method.as_bytes()) != b"CONNECT" {
+        return false;
+    }
+    let raw: Vec<u8> = pseudo(http, ":authority")
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| http.host.clone().into_bytes());
+    Authority::from_maybe_shared(Bytes::from(raw)).is_ok()
+}
+
+/// The body of the refusal of a WebSocket handshake that carries a body (the Rust handler's text).
+const WS_BODY_REFUSAL: &str = "websocket handshake must not carry a body";
+
+/// Whether this is a WebSocket handshake with a body: `content-length` above 0 or any `transfer-encoding`. The Rust
+/// handler (`websocket::handle`) refuses it with 400 before it decides anything, whatever the size (M3, C10). Envoy's
+/// codec removes `transfer-encoding: chunked` from the headers ext_authz sees, and ext_authz does not buffer the body
+/// of an upgrade request, so a chunked handshake cannot be refused here (`websocket_handshake_chunked_body_is_refused`).
+fn websocket_handshake_has_body(meta: &RequestMeta) -> bool {
+    use axum::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+    meta.mode == Mode::WebSocket
+        && (meta
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+            || meta.headers.contains_key(TRANSFER_ENCODING))
+}
+
 /// The response and, for a refusal, its status (for the request counter).
 fn respond(verdict: Verdict, book: &SlotBook) -> (CheckResponse, Option<StatusCode>) {
     match verdict {
@@ -500,10 +540,28 @@ impl AuthzService {
     async fn answer(&self, req: &CheckRequest) -> CheckResponse {
         let meta = match to_request_meta(req) {
             Ok(m) => m,
-            Err(deny) => return deny_response(deny).0,
+            Err(deny) => {
+                // The Rust plane counts the CONNECT handler's own 400 (`connect::handle` records every response it
+                // gives) and counts nothing for a request line hyper refuses before any handler (C8).
+                if connect_refused_by_handler(req) {
+                    crate::metrics::record_request(
+                        crate::metrics::ENTRY_NONE,
+                        Outcome::classify(deny.status, false),
+                    );
+                }
+                return deny_response(deny).0;
+            }
         };
         let ctx = DecisionCtx::new(&self.state);
-        let verdict = decide(&ctx, meta.clone()).await;
+        let verdict = if websocket_handshake_has_body(&meta) {
+            Verdict::Deny(Deny::text(
+                StatusCode::BAD_REQUEST,
+                WS_BODY_REFUSAL,
+                Reason::NotAdmitted,
+            ))
+        } else {
+            decide(&ctx, meta.clone()).await
+        };
         let label = metrics_entry(&ctx, &meta, &verdict);
         let (response, refused) = respond(verdict, &self.book);
         if let Some(status) = refused {

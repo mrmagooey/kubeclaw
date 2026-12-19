@@ -124,3 +124,13 @@ async fn envoy_plane_concurrent_starts_are_independent() {
     let line = status(b_addr).await;
     assert!(line.starts_with("HTTP/1.1 "), "after restart: {line}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker and the pinned Envoy image"]
+async fn envoy_plane_envoy_only() {
+    docker_available().expect("docker and the pinned Envoy image");
+    let _serial = serial().await;
+    let r = run_area(&EnvoyPlane::new(), Area::Envoy).await;
+    assert!(r.failed.is_empty(), "{:#?}", r.failed);
+    assert!(!r.passed.is_empty());
+}

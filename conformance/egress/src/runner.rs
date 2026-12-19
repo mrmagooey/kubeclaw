@@ -19,6 +19,8 @@ pub enum Area {
     Errors,
     Headers,
     Observability,
+    /// Cases only the Envoy plane can be asked (Envoy-only security cases and pins).
+    Envoy,
 }
 
 pub enum Scope {

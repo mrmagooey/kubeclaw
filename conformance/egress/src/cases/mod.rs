@@ -2,8 +2,10 @@
 
 use crate::runner::Case;
 
+pub mod codec;
 pub mod connect;
 pub mod dynamic;
+pub mod envoy;
 pub mod errors;
 pub mod headers;
 pub mod observe;
@@ -20,6 +22,8 @@ pub fn all() -> Vec<Case> {
     v.extend(connect::cases());
     v.extend(websocket::cases());
     v.extend(errors::cases());
+    v.extend(codec::cases());
+    v.extend(envoy::cases());
     v.extend(headers::cases());
     v.extend(observe::cases());
     v
@@ -41,8 +45,10 @@ pub const TODAY_CASES: &[&str] = &[
 
 /// The source of every case module, for the `SPEC-DELTA` check.
 pub const SOURCES: &[&str] = &[
+    include_str!("codec.rs"),
     include_str!("connect.rs"),
     include_str!("dynamic.rs"),
+    include_str!("envoy.rs"),
     include_str!("errors.rs"),
     include_str!("headers.rs"),
     include_str!("observe.rs"),

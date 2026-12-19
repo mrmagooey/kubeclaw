@@ -263,6 +263,47 @@ fn strip_first_filter_precedes_authz() {
     );
 }
 
+/// N3 Task 10: the response side the conformance suite needs. The first local-reply mapper leaves the decision's own
+/// refusals (flag UAEX) untouched, every later one carries an empty or fixed body, the access log is not batched, and
+/// the Lua filter owns the 101 header allow-list and the content-length strip.
+#[test]
+fn response_side_follows_task_10() {
+    let d = doc();
+    let h = hcm(listener(&d, "http"));
+    let mappers = seq(path(h, "local_reply_config.mappers"));
+    let first = &mappers[0];
+    assert_eq!(
+        path(first, "filter.response_flag_filter.flags.0"),
+        &Value::String("UAEX".into())
+    );
+    assert!(
+        first.get("status_code").is_none() && first.get("body").is_none(),
+        "{first:?}"
+    );
+    assert!(
+        mappers[1..].iter().all(|m| m.get("body").is_some()),
+        "a mapper after the pass-through has no body"
+    );
+    let log = &seq(at(h, "access_log"))[0];
+    assert_eq!(
+        path(log, "typed_config.common_config.buffer_size_bytes").as_u64(),
+        Some(0)
+    );
+    let lua = s(path(
+        http_filter(&d, "envoy.filters.http.lua"),
+        "typed_config.default_source_code.inline_string",
+    ));
+    for needle in [
+        "function envoy_on_response",
+        "sec-websocket-accept",
+        "sec-websocket-extensions",
+        "upstream request failed",
+        "content-length",
+    ] {
+        assert!(lua.contains(needle), "the Lua filter lost {needle}");
+    }
+}
+
 #[test]
 fn buffer_cap_is_8_mib_and_disabled_exactly_on_connect_and_ws() {
     let d = doc();

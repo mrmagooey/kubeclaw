@@ -30,6 +30,15 @@ pub trait Observe: Send + Sync {
     fn events(&self, entry: &str) -> Vec<EgressEvent>;
     fn metrics(&self) -> String;
     fn log_text(&self) -> String;
+    /// An address a plane serves besides the workload listener (`"stats"` on the Envoy plane).
+    fn aux_addr(&self, _name: &str) -> Option<SocketAddr> {
+        None
+    }
+    /// The protobuf bytes of every access-log entry the decision service received since the plane started (the Envoy
+    /// plane; the Rust plane has no such wire). Scanned, never printed.
+    fn wire_entries(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 /// A running plane. Dropping it tears the plane down.

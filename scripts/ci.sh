@@ -404,7 +404,7 @@ job_conformance_envoy() {
   docker info >/dev/null 2>&1 || { echo "ci.sh: conformance-envoy needs a running docker daemon (docker info failed)" >&2; exit 1; }
   docker image inspect "$ENVOY_IMAGE" >/dev/null 2>&1 || run docker pull "$ENVOY_IMAGE"
   run scripts/test.sh -p kubeclaw-broker --test envoy_acceptance --test envoy_config_lint -- --ignored --test-threads=1
-  run scripts/test.sh -p kubeclaw-conformance-egress --test envoy_plane -- --ignored --test-threads=1
+  run scripts/test.sh -p kubeclaw-conformance-egress --test envoy_plane --test envoy_carries -- --ignored --test-threads=1
 }
 
 # ---------------------------------------------------------------- dispatch

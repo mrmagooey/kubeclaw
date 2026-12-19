@@ -1051,3 +1051,38 @@ fn a_websocket_that_ended_with_no_response_is_not_audited_relayed() {
         .all(|l| !l.contains("relayed")));
     assert_eq!(r.book.open_count(), 0);
 }
+
+/// C3: Envoy's own 413 for the body of a request the decision had allowed carries response code details, so it is
+/// metered `bad_request` as on the Rust plane (which refuses the body before any decision: no audit line, no `ok`).
+#[test]
+fn an_envoy_413_after_an_allow_is_a_bad_request_with_no_audit_line() {
+    let r = rig();
+    let info = who_info("s-big", None, Route::Static, 21);
+    let (ok, bad) = (requests("s-big", "ok"), requests("s-big", "bad_request"));
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            slot: Some(&info.encode()),
+            code: 413,
+            details: "request_payload_too_large",
+            ..Default::default()
+        })],
+    );
+    assert_eq!(requests("s-big", "bad_request"), bad + 1);
+    assert_eq!(requests("s-big", "ok"), ok);
+    assert!(lines_with("entry=s-big ").is_empty());
+    assert!(events_for("s-big").is_empty());
+    // An upstream answer of the same status stays `ok` and is audited.
+    let info = who_info("s-up413", None, Route::Static, 22);
+    r.feed(
+        1,
+        &[log_entry(&Shape {
+            slot: Some(&info.encode()),
+            code: 413,
+            details: "via_upstream",
+            ..Default::default()
+        })],
+    );
+    assert_eq!(requests("s-up413", "ok"), 1);
+    assert_eq!(lines_with("entry=s-up413 ").len(), 1);
+}
